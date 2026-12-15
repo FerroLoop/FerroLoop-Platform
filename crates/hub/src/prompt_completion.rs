@@ -1077,6 +1077,7 @@ mod tests {
         assert!(!matches(&wrong_reply, "prompt"));
 
         // A real user can type the exact same text. It must still count as the first input.
+        assert!(matches(&test_turn(TIME, "turn", environment), environment));
         for (path, value) in [
             ("/turn_id", json!("other")),
             ("/content_item_kinds/0", json!("user.text")),
