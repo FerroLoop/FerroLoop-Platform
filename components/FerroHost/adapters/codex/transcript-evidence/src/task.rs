@@ -52,6 +52,8 @@ pub enum ReportedAnswer<'a> {
 /// Message evidence associated with progress in a native task.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskMessage<'a> {
+    /// The harness can insert environment context under the user role before the first input.
+    EnvironmentContext { id: Option<&'a str> },
     User {
         id: Option<&'a str>,
         text: Option<&'a str>,
@@ -122,14 +124,20 @@ pub fn task_record(row: &Value) -> TaskRecord<'_> {
 }
 
 fn task_response_item(payload: &Value) -> TaskRecord<'_> {
+    let metadata = &payload["internal_chat_message_metadata_passthrough"];
     let message = match response_item(payload) {
         RolloutRecord::Message {
             role: "user",
             content,
-        } => Some(TaskMessage::User {
-            id: native_id(&payload["id"]),
-            text: single_text_part(content, "input_text"),
-        }),
+        } => {
+            let id = native_id(&payload["id"]);
+            let text = single_text_part(content, "input_text");
+            Some(if is_harness_environment(metadata, text) {
+                TaskMessage::EnvironmentContext { id }
+            } else {
+                TaskMessage::User { id, text }
+            })
+        }
         RolloutRecord::Message {
             role: "assistant",
             content,
@@ -153,10 +161,25 @@ fn task_response_item(payload: &Value) -> TaskRecord<'_> {
         | RolloutRecord::ToolOutput(_) => None,
         RolloutRecord::Ignored | RolloutRecord::Message { .. } => return TaskRecord::Other,
     };
-    progress(
-        &payload["internal_chat_message_metadata_passthrough"]["turn_id"],
-        message,
-    )
+    progress(&metadata["turn_id"], message)
+}
+
+fn is_harness_environment(metadata: &Value, text: Option<&str>) -> bool {
+    // Text alone is ambiguous: an operator can submit the same markup verbatim.
+    let (Some([kind]), Some([item])) = (
+        metadata["content_item_kinds"].as_array().map(Vec::as_slice),
+        metadata["content_item_metadata"]
+            .as_array()
+            .map(Vec::as_slice),
+    ) else {
+        return false;
+    };
+    kind == "environments.environment_context"
+        && item["provenance"]["type"] == "harness"
+        && item["provenance"]["hook"].as_bool() == Some(false)
+        && text.is_some_and(|text| {
+            text.starts_with("<environment_context>") && text.ends_with("</environment_context>")
+        })
 }
 
 fn native_id(value: &Value) -> Option<&str> {
