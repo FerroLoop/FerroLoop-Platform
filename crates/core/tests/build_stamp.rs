@@ -489,49 +489,93 @@ mod as_a_build_script {
 mod closure {
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
+    use std::process::Command;
 
     fn crates_dir() -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
     }
 
-    /// The local path dependencies of `[dependencies]` and `[build-dependencies]`.
-    fn path_deps(krate: &Path) -> BTreeSet<PathBuf> {
-        let text = std::fs::read_to_string(krate.join("Cargo.toml")).unwrap();
-        let mut in_deps = false;
-        let mut out = BTreeSet::new();
-        for line in text.lines() {
-            let line = line.trim();
-            if line.starts_with('[') {
-                let name = line.trim_matches(|c| c == '[' || c == ']');
-                in_deps = name == "dependencies"
-                    || name == "build-dependencies"
-                    || (name.starts_with("target.")
-                        && name.ends_with("dependencies")
-                        && !name.contains("dev-"));
-            } else if in_deps && let Some(rest) = line.split("path = \"").nth(1) {
-                out.insert(
-                    krate
-                        .join(rest.split('"').next().unwrap())
-                        .canonicalize()
-                        .unwrap(),
-                );
-            }
-        }
-        out
+    fn dependency_tree(krate: &Path, edges: &str) -> String {
+        let output = Command::new(env!("CARGO"))
+            .current_dir(krate)
+            .args([
+                "tree",
+                "--offline",
+                "--locked",
+                "--target",
+                "all",
+                "--edges",
+                edges,
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+                "--color",
+                "never",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}: {}",
+            krate.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
     }
 
-    fn closure(krate: &Path) -> BTreeSet<PathBuf> {
-        let krate = krate.canonicalize().unwrap();
-        let mut seen = BTreeSet::from([krate.clone()]);
-        let mut todo = vec![krate];
-        while let Some(k) = todo.pop() {
-            for d in path_deps(&k) {
-                if seen.insert(d.clone()) {
-                    todo.push(d);
-                }
-            }
+    fn assert_store_boundary<'a>(packages: impl Iterator<Item = &'a str>) {
+        let implementations: BTreeSet<_> = packages
+            .filter(|&name| {
+                name == "fl-host"
+                    || (name.starts_with("ferrohost-") && name != "ferrohost-contracts")
+            })
+            .collect();
+        assert!(implementations.is_empty(), "{implementations:?}");
+    }
+
+    #[test]
+    fn store_builds_and_tests_use_only_neutral_ferrohost_contracts() {
+        let tree = dependency_tree(&crates_dir().join("store"), "normal,build,dev");
+        assert_store_boundary(
+            tree.lines()
+                .filter_map(|line| line.split_whitespace().next()),
+        );
+    }
+
+    #[test]
+    fn standalone_store_disables_core_defaults_and_locks_only_neutral_ferrohost_contracts() {
+        // The standalone lock can resolve versions outside the platform's offline cache.
+        let store = crates_dir().join("../components/FerroStore");
+        let manifest: toml::Table =
+            toml::from_str(&std::fs::read_to_string(store.join("Cargo.toml")).unwrap()).unwrap();
+        for section in ["dependencies", "dev-dependencies"] {
+            assert_eq!(
+                manifest[section]["fl-core"]["default-features"].as_bool(),
+                Some(false),
+                "{section}.fl-core"
+            );
         }
-        seen
+        let lock: toml::Table =
+            toml::from_str(&std::fs::read_to_string(store.join("Cargo.lock")).unwrap()).unwrap();
+        let packages = lock["package"].as_array().unwrap();
+        assert_store_boundary(
+            packages
+                .iter()
+                .map(|package| package["name"].as_str().unwrap()),
+        );
+    }
+
+    /// Local packages in this binary's default build across all supported targets.
+    fn closure(krate: &Path) -> BTreeSet<PathBuf> {
+        dependency_tree(krate, "normal,build")
+            .lines()
+            .map(|line| line.strip_suffix(" (*)").unwrap_or(line))
+            .filter_map(|line| line.split_once(" (")?.1.strip_suffix(')'))
+            .map(Path::new)
+            .filter(|path| path.is_absolute())
+            .map(|path| path.canonicalize().unwrap())
+            .collect()
     }
 
     /// The crates a `build.rs` hands to `stamp::emit(&[...])`: `"."` is the package itself.
@@ -574,21 +618,6 @@ mod closure {
                 crates.join("store"),
                 crates.join("core"),
                 ferrohost.join("contracts"),
-                ferrohost.join("adapters/antigravity/mcp-target"),
-                ferrohost.join("adapters/claude/mcp-target"),
-                ferrohost.join("adapters/codex/mcp-target"),
-                ferrohost.join("adapters/grok/mcp-target"),
-                ferrohost.join("adapters/muse/mcp-target"),
-                ferrohost.join("adapters/mcp-rendering"),
-                ferrohost.join("adapters/antigravity/permission-syntax"),
-                ferrohost.join("adapters/claude/settings-syntax"),
-                ferrohost.join("adapters/claude/terminal"),
-                ferrohost.join("adapters/claude/session-maintenance"),
-                ferrohost.join("adapters/codex/config-syntax"),
-                ferrohost.join("adapters/codex/permission-syntax"),
-                ferrohost.join("adapters/grok/permission-syntax"),
-                ferrohost.join("adapters/muse/permission-syntax"),
-                ferrohost.join("adapters/tool-permission-syntax"),
             ])
         );
         assert_eq!(

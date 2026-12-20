@@ -231,76 +231,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
-name = "ferrohost-antigravity-mcp-target"
-version = "0.1.0"
-dependencies = [
- "ferrohost-contracts",
-]
-
-[[package]]
-name = "ferrohost-antigravity-permission-syntax"
-version = "0.1.0"
-dependencies = [
- "ferrohost-contracts",
- "serde_json",
-]
-
-[[package]]
-name = "ferrohost-claude-mcp-target"
-version = "0.1.0"
-dependencies = [
- "ferrohost-contracts",
- "ferrohost-mcp-rendering",
-]
-
-[[package]]
-name = "ferrohost-claude-session-maintenance"
-version = "0.1.0"
-dependencies = [
- "ferrohost-claude-terminal",
- "ferrohost-contracts",
- "serde_json",
-]
-
-[[package]]
-name = "ferrohost-claude-settings-syntax"
-version = "0.1.0"
-dependencies = [
- "ferrohost-contracts",
- "ferrohost-tool-permission-syntax",
- "serde_json",
-]
-
-[[package]]
-name = "ferrohost-claude-terminal"
-version = "0.1.0"
-dependencies = [
- "ferrohost-contracts",
-]
-
-[[package]]
-name = "ferrohost-codex-config-syntax"
-version = "0.1.0"
-dependencies = [
- "toml",
-]
-
-[[package]]
-name = "ferrohost-codex-mcp-target"
-version = "0.1.0"
-dependencies = [
- "ferrohost-contracts",
- "ferrohost-mcp-rendering",
-]
-
-[[package]]
-name = "ferrohost-codex-permission-syntax"
-version = "0.1.0"
-dependencies = [
- "ferrohost-contracts",
-]
-
-[[package]]
 name = "ferrohost-contracts"
 version = "0.1.0"
 dependencies = [
@@ -309,50 +239,6 @@ dependencies = [
  "serde_json",
  "thiserror",
 ]
-
-[[package]]
-name = "ferrohost-grok-mcp-target"
-version = "0.1.0"
-dependencies = [
- "ferrohost-contracts",
- "ferrohost-mcp-rendering",
-]
-
-[[package]]
-name = "ferrohost-grok-permission-syntax"
-version = "0.1.0"
-dependencies = [
- "ferrohost-contracts",
- "ferrohost-tool-permission-syntax",
- "toml",
-]
-
-[[package]]
-name = "ferrohost-mcp-rendering"
-version = "0.1.0"
-dependencies = [
- "ferrohost-contracts",
-]
-
-[[package]]
-name = "ferrohost-muse-mcp-target"
-version = "0.1.0"
-dependencies = [
- "ferrohost-contracts",
- "ferrohost-mcp-rendering",
-]
-
-[[package]]
-name = "ferrohost-muse-permission-syntax"
-version = "0.1.0"
-dependencies = [
- "ferrohost-contracts",
- "serde_json",
-]
-
-[[package]]
-name = "ferrohost-tool-permission-syntax"
-version = "0.1.0"
 
 [[package]]
 name = "find-msvc-tools"
@@ -366,21 +252,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "chrono-tz",
- "ferrohost-antigravity-mcp-target",
- "ferrohost-antigravity-permission-syntax",
- "ferrohost-claude-mcp-target",
- "ferrohost-claude-session-maintenance",
- "ferrohost-claude-settings-syntax",
- "ferrohost-claude-terminal",
- "ferrohost-codex-config-syntax",
- "ferrohost-codex-mcp-target",
- "ferrohost-codex-permission-syntax",
  "ferrohost-contracts",
- "ferrohost-grok-mcp-target",
- "ferrohost-grok-permission-syntax",
- "ferrohost-muse-mcp-target",
- "ferrohost-muse-permission-syntax",
- "ferrohost-tool-permission-syntax",
  "globset",
  "semver",
  "serde",

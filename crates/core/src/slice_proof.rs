@@ -748,6 +748,7 @@ mod tests {
         };
         assert!(evaluate_slice_bounds(std::slice::from_ref(&p), &installed(&p)).is_err());
     }
+    #[cfg(feature = "host-integrations")]
     #[test]
     fn builtins_are_manual_only_and_legacy_deserialization_defaults_empty() {
         for vendor in crate::VendorRegistry::with_builtins().list() {
@@ -758,6 +759,7 @@ mod tests {
             assert!(legacy.slice_bounds.is_empty());
         }
     }
+    #[cfg(feature = "host-integrations")]
     #[test]
     fn runtime_vendor_registration_cannot_create_reviewed_proofs() {
         let registry = crate::VendorRegistry::with_builtins();

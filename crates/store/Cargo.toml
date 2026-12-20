@@ -6,7 +6,7 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
-fl-core = { path = "../core" }
+fl-core = { path = "../core", default-features = false }
 redb.workspace = true
 thiserror.workspace = true
 serde.workspace = true
@@ -43,4 +43,4 @@ required-features = ["cli"]
 
 [dev-dependencies]
 tempfile.workspace = true
-fl-core = { path = "../core", features = ["conformance"] }
+fl-core = { path = "../core", default-features = false, features = ["conformance"] }

@@ -22,6 +22,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
+#[cfg(feature = "host-integrations")]
 pub use ferrohost_claude_session_maintenance::{
     ClaudeQueuedPromptEvidence, MAX_CLAUDE_TAIL_REPAIR_SCAN_BYTES,
     MAX_CLAUDE_TRANSCRIPT_READ_BYTES, classify_claude_turn_role, claude_queued_prompt,
@@ -30,6 +31,7 @@ pub use ferrohost_claude_session_maintenance::{
     find_claude_session_transcript_path, is_claude_skipped_record_type,
     repair_claude_session_transcript_tail,
 };
+#[cfg(feature = "host-integrations")]
 pub use ferrohost_claude_terminal::{
     ClaudeWorkflowPath, claude_workflow_path, is_valid_session_id as is_valid_claude_session_id,
     validate_session_id as validate_claude_session_id,

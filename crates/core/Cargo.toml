@@ -6,20 +6,20 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
-ferrohost-claude-session-maintenance = { path = "../../components/FerroHost/adapters/claude/session-maintenance" }
-ferrohost-antigravity-mcp-target = { path = "../../components/FerroHost/adapters/antigravity/mcp-target" }
-ferrohost-claude-mcp-target = { path = "../../components/FerroHost/adapters/claude/mcp-target" }
-ferrohost-codex-mcp-target = { path = "../../components/FerroHost/adapters/codex/mcp-target" }
-ferrohost-grok-mcp-target = { path = "../../components/FerroHost/adapters/grok/mcp-target" }
-ferrohost-muse-mcp-target = { path = "../../components/FerroHost/adapters/muse/mcp-target" }
-ferrohost-antigravity-permission-syntax = { path = "../../components/FerroHost/adapters/antigravity/permission-syntax" }
-ferrohost-claude-settings-syntax = { path = "../../components/FerroHost/adapters/claude/settings-syntax" }
-ferrohost-claude-terminal = { path = "../../components/FerroHost/adapters/claude/terminal" }
-ferrohost-codex-config-syntax = { path = "../../components/FerroHost/adapters/codex/config-syntax" }
-ferrohost-codex-permission-syntax = { path = "../../components/FerroHost/adapters/codex/permission-syntax" }
-ferrohost-grok-permission-syntax = { path = "../../components/FerroHost/adapters/grok/permission-syntax" }
-ferrohost-muse-permission-syntax = { path = "../../components/FerroHost/adapters/muse/permission-syntax" }
-ferrohost-tool-permission-syntax = { path = "../../components/FerroHost/adapters/tool-permission-syntax" }
+ferrohost-claude-session-maintenance = { path = "../../components/FerroHost/adapters/claude/session-maintenance", optional = true }
+ferrohost-antigravity-mcp-target = { path = "../../components/FerroHost/adapters/antigravity/mcp-target", optional = true }
+ferrohost-claude-mcp-target = { path = "../../components/FerroHost/adapters/claude/mcp-target", optional = true }
+ferrohost-codex-mcp-target = { path = "../../components/FerroHost/adapters/codex/mcp-target", optional = true }
+ferrohost-grok-mcp-target = { path = "../../components/FerroHost/adapters/grok/mcp-target", optional = true }
+ferrohost-muse-mcp-target = { path = "../../components/FerroHost/adapters/muse/mcp-target", optional = true }
+ferrohost-antigravity-permission-syntax = { path = "../../components/FerroHost/adapters/antigravity/permission-syntax", optional = true }
+ferrohost-claude-settings-syntax = { path = "../../components/FerroHost/adapters/claude/settings-syntax", optional = true }
+ferrohost-claude-terminal = { path = "../../components/FerroHost/adapters/claude/terminal", optional = true }
+ferrohost-codex-config-syntax = { path = "../../components/FerroHost/adapters/codex/config-syntax", optional = true }
+ferrohost-codex-permission-syntax = { path = "../../components/FerroHost/adapters/codex/permission-syntax", optional = true }
+ferrohost-grok-permission-syntax = { path = "../../components/FerroHost/adapters/grok/permission-syntax", optional = true }
+ferrohost-muse-permission-syntax = { path = "../../components/FerroHost/adapters/muse/permission-syntax", optional = true }
+ferrohost-tool-permission-syntax = { path = "../../components/FerroHost/adapters/tool-permission-syntax", optional = true }
 ferrohost-contracts = { path = "../../components/FerroHost/contracts" }
 thiserror.workspace = true
 serde.workspace = true
@@ -38,6 +38,24 @@ syn = { version = "3", features = ["full", "visit"] }
 tempfile.workspace = true
 
 [features]
+# Full platform consumers get the native permission, MCP, and session integrations by default.
+default = ["host-integrations"]
+host-integrations = [
+    "dep:ferrohost-claude-session-maintenance",
+    "dep:ferrohost-antigravity-mcp-target",
+    "dep:ferrohost-claude-mcp-target",
+    "dep:ferrohost-codex-mcp-target",
+    "dep:ferrohost-grok-mcp-target",
+    "dep:ferrohost-muse-mcp-target",
+    "dep:ferrohost-antigravity-permission-syntax",
+    "dep:ferrohost-claude-settings-syntax",
+    "dep:ferrohost-claude-terminal",
+    "dep:ferrohost-codex-config-syntax",
+    "dep:ferrohost-codex-permission-syntax",
+    "dep:ferrohost-grok-permission-syntax",
+    "dep:ferrohost-muse-permission-syntax",
+    "dep:ferrohost-tool-permission-syntax",
+]
 conformance = []
 # Exact o200k_base token counts beside the chars/4 estimate (`token_count`).
 # Off by default so light dependents (fl-gate) never build the vocabulary.
