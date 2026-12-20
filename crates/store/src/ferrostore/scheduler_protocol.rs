@@ -774,26 +774,37 @@ mod tests {
     }
 
     fn set_runtime(store: &FerroStore, persona: &str, hosted: bool) -> fl_core::state::StateEntry {
+        set_runtime_with(store, persona, hosted, |_| {})
+    }
+
+    fn set_runtime_with(
+        store: &FerroStore,
+        persona: &str,
+        hosted: bool,
+        edit: impl FnOnce(&mut serde_json::Value),
+    ) -> fl_core::state::StateEntry {
         use fl_core::ferrowire::hosted_codex_runtime_slug;
         use fl_core::state::{
             MergeMode, RuntimeEntry, SensitivityPatch, StatePayload, StateScope, UpsertStateArgs,
         };
         use fl_core::store::StateStore;
 
+        let mut value = json!({
+            "hosted": hosted,
+            "status": "running",
+            "role": "assistant",
+            "persona": persona,
+            "vendor": "codex",
+            "session_id": format!("codex:{persona}"),
+        });
+        edit(&mut value);
         store
             .upsert_state(UpsertStateArgs {
                 scope: StateScope::Workspace,
                 slug: hosted_codex_runtime_slug(persona),
                 sensitivity: SensitivityPatch::Inherit,
                 payload: StatePayload::Runtime(RuntimeEntry {
-                    value: json!({
-                        "hosted": hosted,
-                        "status": "running",
-                        "role": "assistant",
-                        "persona": persona,
-                        "vendor": "codex",
-                        "session_id": format!("codex:{persona}"),
-                    }),
+                    value,
                     merge_mode: MergeMode::LastWriter,
                 }),
                 at: At::from_unix_millis(9),
@@ -959,6 +970,48 @@ mod tests {
             }
             assert!(store.list_wire_delivery_admissions().unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn scheduler_enrolled_send_rejects_other_vendor_without_changing_ordinary_enrollment() {
+        let (_dir, _path, store) = fixture();
+        guarded_receipt(&store, "seed", 102);
+        let revision = set_runtime_with(&store, "recipient", true, |value| {
+            value["vendor"] = json!(fl_core::telemetry::AdapterKind::Claude.vendor_id());
+        })
+        .head_revision;
+        let term = RevisionId(seq_iri(101));
+        let lease = SchedulerLease::acquire(store.clone()).unwrap();
+        lease
+            .mutate_retention(&Op::BeginWithHeads {
+                previous: None,
+                term: term.clone(),
+            })
+            .unwrap();
+        let before = store.last_seq().unwrap();
+        let args = send_args();
+        let queued_at = At::from_unix_millis(11);
+        let error = lease
+            .enrolled_send_for_protocol(&args, &queued_at, &term, &revision, 2, REQUEST_BYTES)
+            .unwrap_err();
+        assert!(
+            matches!(&error, SchedulerLeaseError::Store(error)
+                if error.to_string().contains("requires an exact hosted runtime")),
+            "{error:?}"
+        );
+        assert_eq!(store.last_seq().unwrap(), before);
+        assert!(store.list_wire_delivery_admissions().unwrap().is_empty());
+        assert_eq!(
+            store.get_wire_message(args.id.as_ref().unwrap()).unwrap(),
+            None
+        );
+
+        let enrolled = store.send_wire_enrolled(args, &term, queued_at).unwrap();
+        assert_eq!(store.last_seq().unwrap(), before + 1);
+        assert_eq!(
+            store.get_wire_message(&enrolled.message.id).unwrap(),
+            Some(enrolled.message)
+        );
     }
 
     #[test]
