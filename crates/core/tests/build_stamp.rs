@@ -574,9 +574,11 @@ mod as_a_build_script {
                 .unwrap();
             assert!(
                 out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stderr),
+                String::from_utf8_lossy(&out.stdout)
             );
+            out.stdout
         };
         cargo(&["generate-lockfile"]);
         assert!(git(&repo, &["init", "-q"]));
@@ -584,13 +586,27 @@ mod as_a_build_script {
         assert!(git(&repo, &["commit", "-qm", "clean installer sources"]));
 
         let dirty = |extra: &[&str]| {
-            let mut args = vec!["build", "--locked", "-p", "fl-store", "--bin", "ferrostore"];
+            let mut args = vec![
+                "build",
+                "--locked",
+                "--message-format=json",
+                "-p",
+                "fl-store",
+                "--bin",
+                "ferrostore",
+            ];
             args.extend_from_slice(extra);
-            cargo(&args);
-            let binary = format!("ferrostore{}", std::env::consts::EXE_SUFFIX);
-            let out = Command::new(target.join("debug").join(binary))
-                .output()
-                .unwrap();
+            let stdout = String::from_utf8(cargo(&args)).unwrap();
+            let executable = stdout
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|message| {
+                    message["reason"] == "compiler-artifact"
+                        && message["target"]["name"] == "ferrostore"
+                })
+                .find_map(|message| message["executable"].as_str().map(PathBuf::from))
+                .expect("Cargo did not report the ferrostore executable");
+            let out = Command::new(executable).output().unwrap();
             assert!(out.status.success());
             String::from_utf8(out.stdout).unwrap().trim().to_string()
         };
