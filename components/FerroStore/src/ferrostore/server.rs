@@ -1840,14 +1840,21 @@ pub(super) struct RemoteShared {
     counter: FrameCounter,
 }
 
-/// A call that got no reply in [`CALL_TIMEOUT`].
-struct TimedOut;
+enum CallFailure {
+    /// No reply in [`CALL_TIMEOUT`].
+    TimedOut,
+    /// The encoded request exceeded the local frame limit before transport.
+    FrameTooLarge,
+}
 
 impl RemoteShared {
     pub(super) fn call(&self, method: &str, params: Value) -> Result<Value, StoreError> {
         match self.call_once(method, &params) {
             Ok(result) => result,
-            Err(TimedOut) => Err(backend("timed out waiting for the FerroStore server")),
+            Err(CallFailure::TimedOut) => {
+                Err(backend("timed out waiting for the FerroStore server"))
+            }
+            Err(CallFailure::FrameTooLarge) => Err(ws::too_long(MAX_FRAME_BYTES as usize)),
         }
     }
 
@@ -1855,20 +1862,27 @@ impl RemoteShared {
         &self,
         method: &str,
         params: &Value,
-    ) -> Result<Result<Value, StoreError>, TimedOut> {
+    ) -> Result<Result<Value, StoreError>, CallFailure> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel();
-        lock_mutex(&self.pending).insert(id, tx);
         let request = json!({
             "id": id,
             "method": method,
             "params": params,
         });
+        let bytes = match serde_json::to_vec(&request) {
+            Ok(bytes) => bytes,
+            Err(err) => return Ok(Err(backend(format!("encode frame: {err}")))),
+        };
+        if bytes.len() > MAX_FRAME_BYTES as usize {
+            return Err(CallFailure::FrameTooLarge);
+        }
+        let (tx, rx) = mpsc::channel();
+        lock_mutex(&self.pending).insert(id, tx);
         // Release the write lock before waiting. The reader must run, and a
         // response must not need this task to still hold the mutex.
         {
             let mut stream = lock_mutex(&self.write);
-            if let Err(err) = stream.write_value(&request) {
+            if let Err(err) = stream.write_json_bytes(&bytes) {
                 lock_mutex(&self.pending).remove(&id);
                 return Ok(Err(err));
             }
@@ -1877,7 +1891,7 @@ impl RemoteShared {
             Ok(result) => Ok(result),
             Err(RecvTimeoutError::Timeout) => {
                 lock_mutex(&self.pending).remove(&id);
-                Err(TimedOut)
+                Err(CallFailure::TimedOut)
             }
             Err(RecvTimeoutError::Disconnected) => Ok(Err(backend("FerroStore connection closed"))),
         }
@@ -1892,7 +1906,16 @@ impl RemoteShared {
     /// ([`session::DEDUP_FULL`]) ran nothing: it is a lost attempt, sent
     /// again with the same id after the backoff of a lost commit
     /// ([`retry::Backoff`]), within [`retry::REMOTE_ATTEMPTS`] sends.
-    pub(super) fn call_req(&self, method: &str, mut params: Value) -> Result<Value, StoreError> {
+    pub(super) fn call_req(&self, method: &str, params: Value) -> Result<Value, StoreError> {
+        self.call_req_inner(method, params, None)
+    }
+
+    fn call_req_inner(
+        &self,
+        method: &str,
+        mut params: Value,
+        session: Option<u64>,
+    ) -> Result<Value, StoreError> {
         if let Some(object) = params.as_object_mut() {
             object.insert("req".into(), Value::String(session::new_request_id()));
         }
@@ -1908,7 +1931,19 @@ impl RemoteShared {
                     backoff.wait(refusals);
                 }
                 Ok(result) => return result,
-                Err(TimedOut) => {
+                Err(CallFailure::FrameTooLarge) => {
+                    let err = ws::too_long(MAX_FRAME_BYTES as usize);
+                    if timeouts > 0 {
+                        return Err(backend(format!(
+                            "cannot retry the request after a timeout: {err}; the write may have committed"
+                        )));
+                    }
+                    if let Some(session) = session {
+                        self.send_only("close_session", json!({"session": session}));
+                    }
+                    return Err(err);
+                }
+                Err(CallFailure::TimedOut) => {
                     timeouts += 1;
                     if timeouts == 2 {
                         return Err(backend(
@@ -2003,7 +2038,22 @@ impl RemoteClient {
         if silent {
             params.insert("silent".into(), Value::Bool(true));
         }
-        let value = self.call_req("commit_txn", Value::Object(params))?;
+        let value = self
+            .shared
+            .call_req_inner(
+                "commit_txn",
+                Value::Object(params),
+                session.map(|(id, _)| id),
+            )
+            .inspect_err(|err| {
+                if session::is_dedup_full(err)
+                    && let Some((id, _)) = session
+                {
+                    // Admission refused the write before it could consume the pin.
+                    self.shared
+                        .send_only("close_session", json!({"session": id}));
+                }
+            })?;
         match value.get("committed").and_then(Value::as_bool) {
             Some(false) => Ok(None),
             Some(true) => value
@@ -2416,6 +2466,129 @@ fn fail_pending(shared: &RemoteShared, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refused_commits_release_only_their_own_sessions() {
+        let mut state = new_state(FerroStore::in_memory(), ServerAuth::new());
+        Arc::get_mut(&mut state).unwrap().dedup = Dedup::with_limits(8, 512, 512);
+        let (client, server) = UnixStream::pair().unwrap();
+        let accepted = unix_accepted(server).unwrap();
+        assert!(begin_handshake(&state, 1, false));
+        let _retry = retry::hook::install(|_| false, false);
+        thread::scope(|scope| {
+            let server_state = Arc::clone(&state);
+            scope.spawn(move || {
+                serve_connection(
+                    accepted.read,
+                    Arc::new(Mutex::new(accepted.write)),
+                    accepted.peer,
+                    server_state,
+                    1,
+                );
+            });
+            let client = client_from_unix(client, &auth::ClientCred::None).unwrap();
+            let params = json!({"collection":"fixture", "id":"admitted", "doc":true});
+            client.call_req("put_doc", params).unwrap();
+            let live = client.call("open_session", json!({})).unwrap();
+            for _ in 0..3 {
+                let pin = client.call("open_session", json!({})).unwrap();
+                let session = pin["session"].as_u64().zip(pin["base_seq"].as_u64());
+                let ops = [Op::Put {
+                    collection: "fixture".into(),
+                    id: "refused".into(),
+                    doc: json!(true),
+                }];
+                let err = client.commit_txn(session, &[], &ops, true).unwrap_err();
+                assert!(err.to_string().contains("reply byte budget"), "{err}");
+                let read = json!({"p":"get", "collection":"fixture", "id":"refused"});
+                let result = client
+                    .call("txn_read", json!({"session":live["session"], "read":read}))
+                    .unwrap();
+                assert_eq!(result["result"], Value::Null);
+                assert_eq!(state.sessions.count(), 1);
+                assert_eq!(
+                    client
+                        .call("get_doc", json!({"collection":"fixture", "id":"refused"}))
+                        .unwrap(),
+                    Value::Null
+                );
+            }
+            assert_eq!(
+                state.dedup.stats().byte_refusals,
+                3 * u64::from(retry::REMOTE_ATTEMPTS)
+            );
+        });
+    }
+
+    #[test]
+    fn oversized_commits_release_their_pins_before_reusing_the_connection() {
+        let state = new_state(FerroStore::in_memory(), ServerAuth::new());
+        let (client, server) = UnixStream::pair().unwrap();
+        let accepted = unix_accepted(server).unwrap();
+        assert!(begin_handshake(&state, 1, false));
+        thread::scope(|scope| {
+            let server_state = Arc::clone(&state);
+            scope.spawn(move || {
+                serve_connection(
+                    accepted.read,
+                    Arc::new(Mutex::new(accepted.write)),
+                    accepted.peer,
+                    server_state,
+                    1,
+                );
+            });
+            let client = client_from_unix(client, &auth::ClientCred::None).unwrap();
+            let live = client.call("open_session", json!({})).unwrap();
+            let ops = [Op::Put {
+                collection: "fixture".into(),
+                id: "oversized".into(),
+                doc: json!("\0".repeat(MAX_FRAME_BYTES as usize / 6 + 1)),
+            }];
+            for _ in 0..3 {
+                let pin = client.call("open_session", json!({})).unwrap();
+                let session = pin["session"].as_u64().zip(pin["base_seq"].as_u64());
+                let err = client.commit_txn(session, &[], &ops, true).unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("frame length is outside 1..=16MiB"),
+                    "{err}"
+                );
+                // The fresh read also waits for any preceding close to be handled.
+                assert_eq!(
+                    client
+                        .call("get_doc", json!({"collection":"fixture", "id":"oversized"}))
+                        .unwrap(),
+                    Value::Null
+                );
+                assert_eq!(state.sessions.count(), 1);
+            }
+            let ops = [Op::Put {
+                collection: "fixture".into(),
+                id: "admitted".into(),
+                doc: json!(true),
+            }];
+            let pin = client.call("open_session", json!({})).unwrap();
+            let session = pin["session"].as_u64().zip(pin["base_seq"].as_u64());
+            assert!(
+                client
+                    .commit_txn(session, &[], &ops, true)
+                    .unwrap()
+                    .is_some()
+            );
+            let read = json!({"p":"get", "collection":"fixture", "id":"admitted"});
+            let pinned = client
+                .call("txn_read", json!({"session":live["session"], "read":read}))
+                .unwrap();
+            assert_eq!(pinned["result"], Value::Null);
+            assert_eq!(state.sessions.count(), 1);
+            assert_eq!(
+                client
+                    .call("get_doc", json!({"collection":"fixture", "id":"admitted"}))
+                    .unwrap(),
+                json!({"doc":true})
+            );
+        });
+    }
 
     #[test]
     fn unknown_method_errors_and_the_connection_stays_up() {
