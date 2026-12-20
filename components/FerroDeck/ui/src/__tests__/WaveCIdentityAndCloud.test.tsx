@@ -317,7 +317,6 @@ describe("Wave C UI — Record 11 (Multi-Operator Auth, Passkeys, TOTP & RBAC) +
       expect(secretManager).not.toBeChecked();
       expect(modelArmor).not.toBeChecked();
       fireEvent.click(secretManager);
-      fireEvent.click(modelArmor);
 
       const productsTab = screen.getByRole("tab", { name: "Products" });
       fireEvent.click(productsTab);
@@ -325,10 +324,11 @@ describe("Wave C UI — Record 11 (Multi-Operator Auth, Passkeys, TOTP & RBAC) +
       expect(gateConfig).toBeVisible();
       expect(gateConfig).toHaveTextContent("Cloud adapters inactive");
       expect(gateConfig).toHaveTextContent("Secret Manager preference: On");
-      expect(gateConfig).toHaveTextContent("Model Armor preference: On");
+      expect(gateConfig).toHaveTextContent("Model Armor preference: Off");
       expect(updateCloudSpy).not.toHaveBeenCalled();
 
       fireEvent.click(screen.getByRole("tab", { name: "System" }));
+      fireEvent.click(modelArmor);
       fireEvent.click(
         cloud.getByRole("button", { name: "Save Cloud Preferences" }),
       );
