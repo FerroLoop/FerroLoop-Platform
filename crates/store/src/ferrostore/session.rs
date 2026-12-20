@@ -784,6 +784,11 @@ struct Entry {
     reply: Option<Arc<[u8]>>,
 }
 
+struct CompletedReply {
+    key: Key,
+    bytes_before: usize,
+}
+
 #[derive(Default)]
 struct PrincipalEntries {
     count: usize,
@@ -794,9 +799,10 @@ struct PrincipalEntries {
 struct Table {
     entries: HashMap<Key, Entry>,
     // Both indexes contain completed ids only. Eviction updates both by key.
-    completed: BTreeMap<Completion, Key>,
+    completed: BTreeMap<Completion, CompletedReply>,
     principals: HashMap<Principal, PrincipalEntries>,
     next_completion: u64,
+    finished_reply_bytes: usize,
     cached_reply_bytes: usize,
     entry_refusals: u64,
     byte_refusals: u64,
@@ -873,9 +879,17 @@ impl Table {
     fn finish(&mut self, key: &Key, reply: Arc<[u8]>, at: Instant) {
         let order = (at, self.next_completion);
         self.next_completion += 1;
+        let bytes_before = self.finished_reply_bytes;
+        self.finished_reply_bytes = bytes_before.wrapping_add(reply.len());
         self.cached_reply_bytes += reply.len();
         self.entries.get_mut(key).expect("running claim").reply = Some(reply);
-        self.completed.insert(order, key.clone());
+        self.completed.insert(
+            order,
+            CompletedReply {
+                key: key.clone(),
+                bytes_before,
+            },
+        );
         if let Some(held) = self.principals.get_mut(&*key.0) {
             held.completed.insert(order);
         }
@@ -893,7 +907,7 @@ impl Table {
     }
 
     fn evict(&mut self, order: Completion) {
-        let key = self.completed.remove(&order).expect("completed request");
+        let CompletedReply { key, .. } = self.completed.remove(&order).expect("completed request");
         if let Some(held) = self.principals.get_mut(&*key.0) {
             held.completed.remove(&order);
         }
@@ -910,6 +924,13 @@ impl Table {
         }
     }
 
+    fn oldest_protected(&self, now: Instant) -> Option<(&Completion, &CompletedReply)> {
+        match now.checked_sub(DEDUP_MIN_AGE) {
+            Some(cutoff) => self.completed.range((cutoff, 0)..).next(),
+            None => self.completed.first_key_value(),
+        }
+    }
+
     fn make_room(
         &mut self,
         principal: &str,
@@ -917,12 +938,12 @@ impl Table {
         now: Instant,
     ) -> Result<(), StoreError> {
         let quota = limits.entries / 4;
-        if let Some(held) = self.principals.get(principal)
+        let quota_eviction = if let Some(held) = self.principals.get(principal)
             && held.count >= quota
         {
             let oldest = held.completed.first().copied();
             if let Some(oldest) = oldest.filter(|&order| evictable_in_ms(order, now) == 0) {
-                self.evict(oldest);
+                Some(oldest)
             } else {
                 self.principal_refusals += 1;
                 let delay = retry_after_ms(oldest, now);
@@ -931,43 +952,59 @@ impl Table {
                      retry_after_ms={delay}"
                 )));
             }
+        } else {
+            None
+        };
+
+        // Reserve a maximum-sized reply before dispatch, including for an
+        // error. Completion replaces that reservation with actual bytes.
+        let running = self.running();
+        let reserved = (running + 1) * limits.max_reply_bytes;
+        let needs_room = |table: &Self| {
+            table.entries.len() >= limits.entries
+                || table.cached_reply_bytes + reserved > limits.reply_bytes
+        };
+        if needs_room(self) {
+            // The completion window is an intact suffix of the bytes ever
+            // finished. Its size fits in the budget even if the total wraps.
+            let protected = self.oldest_protected(now);
+            let protected_bytes = protected.map_or(0, |(_, reply)| {
+                self.finished_reply_bytes.wrapping_sub(reply.bytes_before)
+            });
+            let oldest_protected = protected.map(|(&order, _)| order);
+            // One eligible reply is enough to free an entry at the cap.
+            let count_full =
+                self.entries.len() >= limits.entries && self.oldest() == oldest_protected;
+            if count_full || protected_bytes + reserved > limits.reply_bytes {
+                let reason = if count_full {
+                    self.entry_refusals += 1;
+                    "server entry limit reached"
+                } else {
+                    self.byte_refusals += 1;
+                    "server replay reply byte budget has no room for another reply reservation"
+                };
+                let delay = retry_after_ms(oldest_protected, now);
+                // A running write can shrink its byte reservation on completion.
+                let delay = if !count_full && running > 0 {
+                    delay.min(DEDUP_RETRY_POLL_MS)
+                } else {
+                    delay
+                };
+                return Err(backend(format!(
+                    "{DEDUP_FULL}: {reason}; retry_after_ms={delay}"
+                )));
+            }
         }
 
-        loop {
-            let count_full = self.entries.len() >= limits.entries;
-            // Reserve a maximum-sized reply before dispatch, including for an
-            // error. Completion replaces that reservation with actual bytes.
-            let bytes_full = self.cached_reply_bytes
-                + (self.running() + 1) * limits.max_reply_bytes
-                > limits.reply_bytes;
-            if !count_full && !bytes_full {
-                return Ok(());
-            }
-
-            let oldest = self.oldest();
-            if let Some(oldest) = oldest.filter(|&order| evictable_in_ms(order, now) == 0) {
-                self.evict(oldest);
-                continue;
-            }
-
-            let reason = if count_full {
-                self.entry_refusals += 1;
-                "server entry limit reached"
-            } else {
-                self.byte_refusals += 1;
-                "server replay reply byte budget has no room for another reply reservation"
-            };
-            let delay = retry_after_ms(oldest, now);
-            // A running write can shrink its byte reservation on completion.
-            let delay = if !count_full && self.running() > 0 {
-                delay.min(DEDUP_RETRY_POLL_MS)
-            } else {
-                delay
-            };
-            return Err(backend(format!(
-                "{DEDUP_FULL}: {reason}; retry_after_ms={delay}"
-            )));
+        if let Some(oldest) = quota_eviction {
+            self.evict(oldest);
         }
+        while needs_room(self) {
+            let oldest = self.oldest().expect("admission checked evictable capacity");
+            debug_assert_eq!(evictable_in_ms(oldest, now), 0);
+            self.evict(oldest);
+        }
+        Ok(())
     }
 }
 

@@ -822,6 +822,79 @@ fn replay_cache_reserves_worst_case_replies_and_keeps_them_under_byte_pressure()
 }
 
 #[test]
+fn replay_cache_keeps_eligible_replies_when_running_reservations_block_admission() {
+    let dedup = Dedup::with_limits(8, 2 * 512 + 16, 512);
+    let unix = Principal::from("unix:1000");
+    let base = Instant::now();
+    let reply = run_as(&dedup, &unix, 1, base).finish_at(&json!("old"), || base);
+    let _first = run_as(&dedup, &unix, 2, base);
+    let second = run_as(&dedup, &unix, 3, base);
+
+    let now = base + DEDUP_MIN_AGE + Duration::from_nanos(1);
+    let err = dedup.claim_at(&unix, "put_doc", 4, || now).err().unwrap();
+    assert!(err.to_string().contains("reply byte budget"), "{err}");
+    assert!(err.to_string().ends_with("retry_after_ms=50"), "{err}");
+    let stats = dedup.stats_at(|| now);
+    assert_eq!(stats.byte_refusals, 1);
+    assert_eq!(stats.entries, 3);
+    assert_eq!(stats.cached_reply_bytes, reply.len());
+    assert!(matches!(dedup.claim_at(&unix, "put_doc", 1, || now),
+        Ok(Claim::Replay(bytes)) if bytes == reply));
+
+    drop(second);
+    let _fresh = run_as(&dedup, &unix, 4, now);
+    assert_eq!(dedup.reply_of(&unix, 1), Some(json!("old")));
+}
+
+#[test]
+fn replay_cache_defers_quota_and_global_eviction_until_byte_admission_succeeds() {
+    let dedup = Dedup::with_limits(8, 3 * 512 + 256, 512);
+    let unix = Principal::from("unix:1000");
+    let tcp = Principal::from("token:writer");
+    let base = Instant::now();
+    let eligible = json!("x".repeat(62));
+    let protected = json!("y".repeat(254));
+    for (principal, req) in [(&unix, 1), (&tcp, 1), (&unix, 2)] {
+        run_as(&dedup, principal, req, base).finish_at(&eligible, || base);
+    }
+    let finish = base + Duration::from_nanos(1);
+    for req in [3, 4] {
+        run_as(&dedup, &unix, req, finish).finish_at(&protected, || finish);
+    }
+    let _tcp_running = run_as(&dedup, &tcp, 2, finish);
+    let unix_running = run_as(&dedup, &unix, 5, finish);
+
+    // The oldest replies are eligible, but the two protected replies and
+    // three reservations would exceed the budget even after all evictions.
+    let boundary = finish + DEDUP_MIN_AGE;
+    let err = dedup
+        .claim_at(&tcp, "put_doc", 3, || boundary)
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("reply byte budget"), "{err}");
+    assert!(err.to_string().ends_with("retry_after_ms=1"), "{err}");
+    let stats = dedup.stats_at(|| boundary);
+    assert_eq!(stats.byte_refusals, 1);
+    assert_eq!(stats.principal_refusals, 0);
+    for (principal, req) in [(&unix, 1), (&tcp, 1), (&unix, 2)] {
+        assert!(
+            matches!(dedup.claim_at(principal, "put_doc", req, || boundary),
+            Ok(Claim::Replay(bytes)) if decode_reply(&bytes) == eligible)
+        );
+    }
+
+    drop(unix_running);
+    let _fresh = run_as(&dedup, &tcp, 3, boundary);
+    assert_eq!(dedup.reply_of(&tcp, 1), None);
+    for req in [1, 2] {
+        assert_eq!(dedup.reply_of(&unix, req), Some(eligible.clone()));
+    }
+    for req in [3, 4] {
+        assert_eq!(dedup.reply_of(&unix, req), Some(protected.clone()));
+    }
+}
+
+#[test]
 fn replay_cache_reuses_bounded_error_when_a_reply_is_too_large() {
     let dedup = Dedup::with_limits(8, 1024, 512);
     let unix = Principal::from("unix:1000");

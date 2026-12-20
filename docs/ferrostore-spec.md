@@ -382,7 +382,7 @@ Every address the bind's argument resolves to is checked before anything is boun
 | --- | --- |
 | `read` | `open_session`, `close_session`, `txn_read`, `get_doc`, `query_by_field`, `search_bm25`, `poll_mq_group`, `subscribe_mq`, `scan_column_table`, `attempt_rollup`, `gate_run_rollup`, `has_vector_collection`, `get_vector`, `search_vectors`, `search_hybrid`, `search_knowledge` |
 | `write` | `commit_registry_import`, `commit_txn` (even with empty `ops`: it takes the write lock, and its answer says whether the reads still match), `put_doc`, `delete_doc`, `publish_mq`, `ack_mq`, `create_column_table`, `append_column_rows`, `create_vector_collection`, `upsert_vector`, `delete_vector` |
-| `admin` | `checkpoint`, `compact`, `apply_sync_batches` |
+| `admin` | `checkpoint`, `compact`, `apply_sync_batches`, `replay_cache_stats` |
 
 Creating a column table or a vector collection is `write`: the same op staged in a `commit_txn` is. A `commit_txn` may raise the schema version, as an ordinary write body does on first use of a feature; it lowers or deletes it only in a store that holds nothing outside `__meta` (see Remote transactions), so `write` cannot move the version of a store with data. `apply_sync_batches` is `admin`: it applies another replica's batches at their own sequence numbers, which is replication, not a client write. The one table is `METHODS` in `crates/store/src/ferrostore/auth.rs`; a test checks it names every method the server dispatches, once.
 
