@@ -184,6 +184,7 @@ pub(super) const METHODS: &[MethodRule] = &[
     method("create_vector_collection", Scope::Write, true),
     method("upsert_vector", Scope::Write, true),
     method("delete_vector", Scope::Write, true),
+    method("replay_cache_stats", Scope::Admin, false),
     method("checkpoint", Scope::Admin, false),
     method("compact", Scope::Admin, false),
     method("apply_sync_batches", Scope::Admin, true),

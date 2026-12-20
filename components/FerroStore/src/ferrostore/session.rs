@@ -19,7 +19,7 @@ use fl_core::{StoreError, iri::Iri};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -42,10 +42,12 @@ pub(super) const SESSIONS_PER_PRINCIPAL: usize = SESSIONS_PER_SERVER / 4;
 /// The start of the error a principal at [`SESSIONS_PER_PRINCIPAL`] gets.
 pub(super) const SESSION_QUOTA: &str = "session quota for this credential reached";
 /// The most request ids the exactly-once table remembers.
-pub(super) const DEDUP_ENTRIES: usize = 10_000;
-/// The most request ids one TCP principal (`token:*`, `psk`) holds in the table: a
-/// quarter of it. A `unix:<uid>` principal has no such quota, only the table's own limit.
-pub(super) const DEDUP_PER_PRINCIPAL: usize = DEDUP_ENTRIES / 4;
+const DEDUP_ENTRIES: usize = 65_536;
+/// One shared budget for compact JSON bodies and maximum-sized reservations.
+/// Leave 64 MiB for completed replies alongside 64 frame-sized reservations.
+const DEDUP_REPLY_BYTES: usize = 64 * super::server::MAX_FRAME_BYTES as usize + 64 * 1024 * 1024;
+const MAX_CACHED_REPLY_BYTES: usize =
+    super::server::MAX_FRAME_BYTES as usize - super::server::REPLY_ID_BYTES;
 
 /// `true` when the per-principal quotas apply to `principal`: a TCP credential
 /// (`token:*`, `psk`). A `unix:<uid>` principal is the server's own user, shared by
@@ -63,7 +65,7 @@ pub(super) const DEDUP_MIN_AGE: Duration =
 /// full of ids it may not forget yet.
 pub(super) const DEDUP_FULL: &str = "dedup table full, retry";
 /// The start of the error a new write gets while its principal holds
-/// [`DEDUP_PER_PRINCIPAL`] ids the table may not forget yet. Like
+/// its quarter of the server entries, all still protected. Like
 /// [`DEDUP_FULL`] it ran nothing.
 pub(super) const DEDUP_QUOTA: &str = "dedup quota for this credential reached, retry";
 /// The start of the error a write gets when its principal already used its
@@ -744,97 +746,229 @@ impl Sessions {
 /// A request id in the table: ids are per principal, so one principal's id
 /// never answers another's request.
 type Key = (Principal, u128);
+// Break ties in finish order, even when the clock has not advanced.
+type Completion = (Instant, u64);
 
 struct Entry {
-    /// The method it was claimed for: the same id for another method is
-    /// refused.
     method: &'static str,
-    /// Its reply, without the frame id; `None` while the first request with
-    /// this id is running.
-    reply: Option<Value>,
+    // Compact JSON without the frame id. None while the write is running.
+    reply: Option<Arc<[u8]>>,
+}
+
+#[derive(Default)]
+struct PrincipalEntries {
+    count: usize,
+    completed: BTreeSet<Completion>,
 }
 
 #[derive(Default)]
 struct Table {
     entries: HashMap<Key, Entry>,
-    /// Completed ids in finish order, each with a reply in `entries`.
-    completed: VecDeque<(Instant, Key)>,
-    /// How many entries each principal holds.
-    held: HashMap<Principal, usize>,
+    // Both indexes contain completed ids only. Eviction updates both by key.
+    completed: BTreeMap<Completion, Key>,
+    principals: HashMap<Principal, PrincipalEntries>,
+    next_completion: u64,
+    cached_reply_bytes: usize,
+    entry_refusals: u64,
+    byte_refusals: u64,
+    principal_refusals: u64,
+}
+
+struct Limits {
+    entries: usize,
+    reply_bytes: usize,
+    max_reply_bytes: usize,
+}
+
+/// The server's aggregate write replay cache occupancy and admission refusals.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct ReplayCacheStats {
+    pub entries: usize,
+    pub running: usize,
+    pub entry_limit: usize,
+    pub per_principal_entry_limit: usize,
+    pub cached_reply_bytes: usize,
+    pub reserved_reply_bytes: usize,
+    pub reply_byte_limit: usize,
+    pub max_reply_bytes: usize,
+    /// Delay until the oldest completed reply may be evicted under pressure.
+    /// Zero means it is eligible now. None means there are no completed replies.
+    pub oldest_evictable_in_ms: Option<u64>,
+    /// Cumulative refusals since this server started, by admission limit.
+    pub entry_refusals: u64,
+    pub byte_refusals: u64,
+    pub principal_refusals: u64,
+}
+
+fn evictable_in_ms((at, _): Completion, now: Instant) -> u64 {
+    let age = now.saturating_duration_since(at);
+    if age > DEDUP_MIN_AGE {
+        0
+    } else {
+        // The boundary itself is protected. Round strictly above it.
+        millis(DEDUP_MIN_AGE - age) + 1
+    }
+}
+
+const DEDUP_RETRY_POLL_MS: u64 = 50;
+
+fn retry_after_ms(oldest: Option<Completion>, now: Instant) -> u64 {
+    // A running write can free capacity, but its timing is unknown.
+    // Suggest a bounded poll if no reply can age out.
+    oldest.map_or(DEDUP_RETRY_POLL_MS, |oldest| evictable_in_ms(oldest, now))
 }
 
 impl Table {
-    fn held_by(&self, principal: &str) -> usize {
-        self.held.get(principal).copied().unwrap_or(0)
+    fn running(&self) -> usize {
+        self.entries.len() - self.completed.len()
     }
 
-    fn insert(&mut self, key: Key, entry: Entry) {
-        *self.held.entry(Arc::clone(&key.0)).or_default() += 1;
-        self.entries.insert(key, entry);
+    fn oldest(&self) -> Option<Completion> {
+        self.completed.keys().next().copied()
     }
 
-    fn remove(&mut self, key: &Key) {
-        if self.entries.remove(key).is_none() {
-            return;
+    fn insert(&mut self, key: Key, method: &'static str) {
+        if quota_applies(&key.0) {
+            self.principals.entry(Arc::clone(&key.0)).or_default().count += 1;
         }
-        if let Some(count) = self.held.get_mut(&*key.0) {
-            *count -= 1;
-            if *count == 0 {
-                self.held.remove(&*key.0);
+        self.entries.insert(
+            key,
+            Entry {
+                method,
+                reply: None,
+            },
+        );
+    }
+
+    fn finish(&mut self, key: &Key, reply: Arc<[u8]>, at: Instant) {
+        let order = (at, self.next_completion);
+        self.next_completion += 1;
+        self.cached_reply_bytes += reply.len();
+        self.entries.get_mut(key).expect("running claim").reply = Some(reply);
+        self.completed.insert(order, key.clone());
+        if let Some(held) = self.principals.get_mut(&*key.0) {
+            held.completed.insert(order);
+        }
+    }
+
+    fn remove(&mut self, key: &Key) -> Entry {
+        let entry = self.entries.remove(key).expect("held request");
+        if let Some(held) = self.principals.get_mut(&*key.0) {
+            held.count -= 1;
+            if held.count == 0 {
+                self.principals.remove(&*key.0);
             }
         }
+        entry
     }
 
-    /// Forget answered ids older than [`DEDUP_TTL`], then, while the table
-    /// holds [`DEDUP_ENTRIES`] or more, the oldest answered ids older than
-    /// [`DEDUP_MIN_AGE`]. A running id is never forgotten: its reply is
-    /// still to be kept. Neither is one answered so recently that a client
-    /// may still resend it after a call timeout.
-    fn evict(&mut self, now: Instant) {
-        while let Some((at, _)) = self.completed.front() {
-            let age = now.duration_since(*at);
-            let full = self.entries.len() >= DEDUP_ENTRIES;
-            if age <= DEDUP_TTL && !(full && age > DEDUP_MIN_AGE) {
-                // Every id behind it is younger still.
+    fn evict(&mut self, order: Completion) {
+        let key = self.completed.remove(&order).expect("completed request");
+        if let Some(held) = self.principals.get_mut(&*key.0) {
+            held.completed.remove(&order);
+        }
+        let reply = self.remove(&key).reply.expect("completed reply");
+        self.cached_reply_bytes -= reply.len();
+    }
+
+    fn expire(&mut self, now: Instant) {
+        while let Some(oldest) = self.oldest() {
+            if now.saturating_duration_since(oldest.0) <= DEDUP_TTL {
                 break;
             }
-            let (_, key) = self.completed.pop_front().expect("checked the front");
-            self.remove(&key);
+            self.evict(oldest);
         }
     }
 
-    /// At the principal's quota, make room for one id by forgetting its
-    /// oldest reply if it is older than [`DEDUP_MIN_AGE`].
-    fn evict_own(&mut self, principal: &str, now: Instant) {
-        let oldest = self
-            .completed
-            .iter()
-            .take_while(|(at, _)| now.duration_since(*at) > DEDUP_MIN_AGE)
-            .position(|(_, key)| &*key.0 == principal);
-        if let Some(index) = oldest {
-            let (_, key) = self.completed.remove(index).expect("index from the queue");
-            self.remove(&key);
+    fn make_room(
+        &mut self,
+        principal: &str,
+        limits: &Limits,
+        now: Instant,
+    ) -> Result<(), StoreError> {
+        let quota = limits.entries / 4;
+        if let Some(held) = self.principals.get(principal)
+            && held.count >= quota
+        {
+            let oldest = held.completed.first().copied();
+            if let Some(oldest) = oldest.filter(|&order| evictable_in_ms(order, now) == 0) {
+                self.evict(oldest);
+            } else {
+                self.principal_refusals += 1;
+                let delay = retry_after_ms(oldest, now);
+                return Err(backend(format!(
+                    "{DEDUP_QUOTA}: this credential holds {quota} protected entries; \
+                     retry_after_ms={delay}"
+                )));
+            }
+        }
+
+        loop {
+            let count_full = self.entries.len() >= limits.entries;
+            // Reserve a maximum-sized reply before dispatch, including for an
+            // error. Completion replaces that reservation with actual bytes.
+            let bytes_full = self.cached_reply_bytes
+                + (self.running() + 1) * limits.max_reply_bytes
+                > limits.reply_bytes;
+            if !count_full && !bytes_full {
+                return Ok(());
+            }
+
+            let oldest = self.oldest();
+            if let Some(oldest) = oldest.filter(|&order| evictable_in_ms(order, now) == 0) {
+                self.evict(oldest);
+                continue;
+            }
+
+            let reason = if count_full {
+                self.entry_refusals += 1;
+                "server entry limit reached"
+            } else {
+                self.byte_refusals += 1;
+                "server replay reply byte budget has no room for another reply reservation"
+            };
+            let delay = retry_after_ms(oldest, now);
+            // A running write can shrink its byte reservation on completion.
+            let delay = if !count_full && self.running() > 0 {
+                delay.min(DEDUP_RETRY_POLL_MS)
+            } else {
+                delay
+            };
+            return Err(backend(format!(
+                "{DEDUP_FULL}: {reason}; retry_after_ms={delay}"
+            )));
         }
     }
 }
 
 /// The server's recent request ids and their replies (spec §6.1).
-#[derive(Default)]
 pub(super) struct Dedup {
+    limits: Limits,
     table: Mutex<Table>,
     cv: Condvar,
 }
 
+impl Default for Dedup {
+    fn default() -> Self {
+        Self::new(Limits {
+            entries: DEDUP_ENTRIES,
+            reply_bytes: DEDUP_REPLY_BYTES,
+            max_reply_bytes: MAX_CACHED_REPLY_BYTES,
+        })
+    }
+}
+
 /// What a request with an id does.
 pub(super) enum Claim<'a> {
-    /// The first with this id: run it and [`Running::finish`] with its reply.
+    /// The first with this id: run it and finish the claim with its reply.
     Run(Running<'a>),
     /// Seen before: send this reply and apply nothing.
-    Replay(Value),
+    Replay(Arc<[u8]>),
 }
 
 /// The claim of a request that runs. Dropped without a reply (an unwind),
-/// it releases the id, so a later request with it runs.
+/// it releases the id and reservation, so a later request with it runs.
 pub(super) struct Running<'a> {
     dedup: &'a Dedup,
     key: Key,
@@ -842,20 +976,18 @@ pub(super) struct Running<'a> {
 }
 
 impl Running<'_> {
-    pub(super) fn finish(self, reply: &Value) {
-        self.finish_at(reply, Instant::now);
+    pub(super) fn finish(self, reply: &Value) -> Arc<[u8]> {
+        self.finish_at(reply, Instant::now)
     }
 
-    pub(super) fn finish_at(mut self, reply: &Value, now: impl FnOnce() -> Instant) {
-        let reply = reply.clone();
+    pub(super) fn finish_at(mut self, reply: &Value, now: impl FnOnce() -> Instant) -> Arc<[u8]> {
+        let reply = encode_reply(reply, self.dedup.limits.max_reply_bytes);
         let mut table = lock_mutex(&self.dedup.table);
-        // Read the clock under the lock so timestamps follow queue order.
-        let at = now();
-        let entry = table.entries.get_mut(&self.key).expect("running claim");
-        entry.reply = Some(reply);
-        table.completed.push_back((at, self.key.clone()));
+        // Read the clock under the lock so timestamps follow completion order.
+        table.finish(&self.key, Arc::clone(&reply), now());
         self.done = true;
         self.dedup.cv.notify_all();
+        reply
     }
 }
 
@@ -870,14 +1002,103 @@ impl Drop for Running<'_> {
     }
 }
 
+fn encode_reply(reply: &Value, limit: usize) -> Arc<[u8]> {
+    let mut buffer = ReplyBuffer {
+        data: Vec::new(),
+        limit,
+    };
+    if serde_json::to_writer(&mut buffer, reply).is_ok() {
+        return buffer.data.into();
+    }
+
+    // The original cannot be kept for a retry with the largest frame id.
+    // Keep a bounded reply, including any known durable sequence.
+    let message = "write reply exceeds frame limit; check the store before starting a new write";
+    let fallback = if reply["kind"] == "undelivered" {
+        json!({
+            "ok": false, "kind": "undelivered", "seq": reply["seq"],
+            "error": message, "cause": message,
+        })
+    } else {
+        json!({"ok": false, "error": message, "backend": message})
+    };
+    let bytes = serde_json::to_vec(&fallback).expect("write frame error encodes as JSON");
+    debug_assert!(bytes.len() <= limit);
+    bytes.into()
+}
+
+struct ReplyBuffer {
+    data: Vec<u8>,
+    limit: usize,
+}
+
+impl Write for ReplyBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let needed = self.data.len() + bytes.len();
+        if needed > self.limit {
+            return Err(io::Error::other("write reply exceeds replay frame budget"));
+        }
+        if needed > self.data.capacity() {
+            let capacity = needed
+                .max(2 * self.data.capacity())
+                .max(128)
+                .min(self.limit);
+            self.data.reserve_exact(capacity - self.data.len());
+        }
+        self.data.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Dedup {
-    /// Claim `principal`'s `req` for `method`. A request with the same id
-    /// still running elsewhere is waited for, then replayed; one with the
-    /// same id for another method is refused with [`DEDUP_OTHER_METHOD`]. A
-    /// new id is refused, and nothing runs (the client may send it again),
-    /// with [`DEDUP_FULL`] when the table holds [`DEDUP_ENTRIES`] ids it may
-    /// not forget yet, and with [`DEDUP_QUOTA`] when `principal` holds
-    /// [`DEDUP_PER_PRINCIPAL`] of them.
+    fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            table: Mutex::default(),
+            cv: Condvar::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_limits(entries: usize, reply_bytes: usize, max_reply_bytes: usize) -> Self {
+        assert!(entries >= 4 && reply_bytes >= max_reply_bytes && max_reply_bytes >= 256);
+        Self::new(Limits {
+            entries,
+            reply_bytes,
+            max_reply_bytes,
+        })
+    }
+
+    pub(super) fn stats(&self) -> ReplayCacheStats {
+        self.stats_at(Instant::now)
+    }
+
+    pub(super) fn stats_at(&self, now: impl FnOnce() -> Instant) -> ReplayCacheStats {
+        let mut table = lock_mutex(&self.table);
+        let now = now();
+        table.expire(now);
+        ReplayCacheStats {
+            entries: table.entries.len(),
+            running: table.running(),
+            entry_limit: self.limits.entries,
+            per_principal_entry_limit: self.limits.entries / 4,
+            cached_reply_bytes: table.cached_reply_bytes,
+            reserved_reply_bytes: table.running() * self.limits.max_reply_bytes,
+            reply_byte_limit: self.limits.reply_bytes,
+            max_reply_bytes: self.limits.max_reply_bytes,
+            oldest_evictable_in_ms: table.oldest().map(|oldest| evictable_in_ms(oldest, now)),
+            entry_refusals: table.entry_refusals,
+            byte_refusals: table.byte_refusals,
+            principal_refusals: table.principal_refusals,
+        }
+    }
+
+    /// Claim a new write before it runs. The same id for this method waits
+    /// or replays. The same id for another method is refused.
     pub(super) fn claim(
         &self,
         principal: &Principal,
@@ -887,17 +1108,20 @@ impl Dedup {
         self.claim_at(principal, method, req, Instant::now)
     }
 
-    /// The reply the table keeps for `principal`'s `req`, without evicting
-    /// anything.
+    /// The reply the table keeps for this principal and id, without evicting.
     #[cfg(test)]
     pub(super) fn reply_of(&self, principal: &Principal, req: u128) -> Option<Value> {
-        lock_mutex(&self.table)
-            .entries
-            .get(&(Arc::clone(principal), req))
-            .and_then(|entry| entry.reply.clone())
+        let reply = Arc::clone(
+            lock_mutex(&self.table)
+                .entries
+                .get(&(Arc::clone(principal), req))?
+                .reply
+                .as_ref()?,
+        );
+        Some(serde_json::from_slice(&reply).expect("cached JSON reply"))
     }
 
-    /// [`Self::claim`] with the clock `now`, which a test sets.
+    /// Claim using an injected clock.
     pub(super) fn claim_at(
         &self,
         principal: &Principal,
@@ -909,7 +1133,7 @@ impl Dedup {
         let mut table = lock_mutex(&self.table);
         loop {
             let now = now();
-            table.evict(now);
+            table.expire(now);
             match table.entries.get(&key) {
                 Some(entry) if entry.method != method => {
                     return Err(backend(format!(
@@ -920,32 +1144,11 @@ impl Dedup {
                 }
                 Some(Entry {
                     reply: Some(reply), ..
-                }) => return Ok(Claim::Replay(reply.clone())),
+                }) => return Ok(Claim::Replay(Arc::clone(reply))),
                 Some(_) => table = wait_mutex(&self.cv, table),
                 None => {
-                    let capped = quota_applies(principal);
-                    if capped && table.held_by(principal) >= DEDUP_PER_PRINCIPAL {
-                        table.evict_own(principal, now);
-                    }
-                    if table.entries.len() >= DEDUP_ENTRIES {
-                        return Err(backend(format!(
-                            "{DEDUP_FULL}: the server holds {DEDUP_ENTRIES} recent writes it \
-                             cannot forget yet"
-                        )));
-                    }
-                    if capped && table.held_by(principal) >= DEDUP_PER_PRINCIPAL {
-                        return Err(backend(format!(
-                            "{DEDUP_QUOTA}: it holds {DEDUP_PER_PRINCIPAL} of the server's \
-                             {DEDUP_ENTRIES} recent writes, which cannot be forgotten yet"
-                        )));
-                    }
-                    table.insert(
-                        key.clone(),
-                        Entry {
-                            method,
-                            reply: None,
-                        },
-                    );
+                    table.make_room(principal, &self.limits, now)?;
+                    table.insert(key.clone(), method);
                     return Ok(Claim::Run(Running {
                         dedup: self,
                         key,

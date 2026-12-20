@@ -91,6 +91,7 @@ pub use inspect::{
 };
 pub use migrate::migrate_redb_to_ferrostore;
 pub use server::FerroStoreServer;
+pub use session::ReplayCacheStats;
 pub use state::MqRecord;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
