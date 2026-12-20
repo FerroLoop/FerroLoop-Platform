@@ -6541,17 +6541,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   fontSize: "11.5px",
                 }}
               >
+                <strong style={{ flexBasis: "100%" }}>
+                  Cloud adapters inactive
+                </strong>
                 <span style={{ color: "var(--text-secondary)" }}>
-                  Secret Manager:{" "}
+                  Secret Manager preference:{" "}
                   <strong>
-                    {cloudAdapters.gate_cloud.secret_manager_enabled
-                      ? "Enabled"
-                      : "Off"}
+                    {cloudAdapters.gate_cloud.secret_manager_enabled ? "On" : "Off"}
                   </strong>
                 </span>
-                <span className="fd-badge">
-                  Model Armor:{" "}
-                  {cloudAdapters.gate_cloud.model_armor_enabled ? "On" : "Off"}
+                <span style={{ color: "var(--text-secondary)" }}>
+                  Model Armor preference:{" "}
+                  <strong>
+                    {cloudAdapters.gate_cloud.model_armor_enabled ? "On" : "Off"}
+                  </strong>
                 </span>
               </div>
             </div>

@@ -243,7 +243,7 @@ describe("Wave C UI — Record 11 (Multi-Operator Auth, Passkeys, TOTP & RBAC) +
   });
 
   describe("Records 52 & 53 — SettingsModal Cloud Sync & Edge Gate Adapters Section", () => {
-    it("explains that cloud adapters are inactive before and after saving preferences", async () => {
+    it("keeps cloud adapters inactive while showing and saving checked preferences", async () => {
       const client = new HubApiClient({ baseUrl: "http://localhost:9000" });
       const initialCloud: CloudAdaptersConfig = {
         store_sync: {
@@ -308,13 +308,27 @@ describe("Wave C UI — Record 11 (Multi-Operator Auth, Passkeys, TOTP & RBAC) +
         cloud.getByTestId("cloud-relay-endpoint-input"),
         { target: { value: "https://gate-relay.example.com" } },
       );
-      fireEvent.click(
-        cloud.getByTestId("toggle-cloud-secret-manager"),
-      );
-      fireEvent.click(
-        cloud.getByTestId("toggle-cloud-model-armor"),
-      );
+      const secretManager = cloud.getByRole("checkbox", {
+        name: "Secret Manager + IAM Vault",
+      });
+      const modelArmor = cloud.getByRole("checkbox", {
+        name: "Model Armor Edge Guard",
+      });
+      expect(secretManager).not.toBeChecked();
+      expect(modelArmor).not.toBeChecked();
+      fireEvent.click(secretManager);
+      fireEvent.click(modelArmor);
 
+      const productsTab = screen.getByRole("tab", { name: "Products" });
+      fireEvent.click(productsTab);
+      const gateConfig = screen.getByTestId("product-config-ferrogate");
+      expect(gateConfig).toBeVisible();
+      expect(gateConfig).toHaveTextContent("Cloud adapters inactive");
+      expect(gateConfig).toHaveTextContent("Secret Manager preference: On");
+      expect(gateConfig).toHaveTextContent("Model Armor preference: On");
+      expect(updateCloudSpy).not.toHaveBeenCalled();
+
+      fireEvent.click(screen.getByRole("tab", { name: "System" }));
       fireEvent.click(
         cloud.getByRole("button", { name: "Save Cloud Preferences" }),
       );
@@ -344,7 +358,16 @@ describe("Wave C UI — Record 11 (Multi-Operator Auth, Passkeys, TOTP & RBAC) +
         "Cloud preferences saved. Cloud sync and gate adapters remain inactive.",
       );
       expect(notice).toBeVisible();
+      expect(secretManager).toBeChecked();
+      expect(modelArmor).toBeChecked();
 
+      fireEvent.click(productsTab);
+      expect(gateConfig).toBeVisible();
+      expect(gateConfig).toHaveTextContent("Cloud adapters inactive");
+      expect(gateConfig).toHaveTextContent("Secret Manager preference: On");
+      expect(gateConfig).toHaveTextContent("Model Armor preference: On");
+
+      fireEvent.click(screen.getByRole("tab", { name: "System" }));
       fireEvent.click(syncPreference);
       expect(status).toBeEmptyDOMElement();
       expect(notice).toBeVisible();
