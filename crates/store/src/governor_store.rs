@@ -11,8 +11,7 @@ use std::sync::Mutex;
 
 use fl_core::governor::{
     AdmissionOutcome, AdmissionRequest, GovernorError, GovernorPolicy, GovernorSnapshot,
-    GovernorStore, MemGovernorStore, ReplayDecision, ReplayRecordAction, ReplayRequest,
-    SettleRequest,
+    GovernorStore, MemGovernorStore, ReplayDecision, ReplayRequest, SettleRequest,
 };
 use fl_core::state::{
     MergeMode, RuntimeEntry, SensitivityPatch, StateConcern, StatePayload, StateScope,
@@ -172,21 +171,9 @@ impl GovernorStore for PersistentGovernorStore {
         req: &ReplayRequest,
     ) -> Result<ReplayDecision, GovernorError> {
         self.with_state(|snapshot| {
-            // Clearing an absent record or recording an identical outcome can be a no-op.
-            let replay_before = match req.record {
-                Some(ReplayRecordAction::ClearDispatching | ReplayRecordAction::Outcome(_)) => {
-                    Some(snapshot.replay.clone())
-                }
-                _ => None,
-            };
             let mem = MemGovernorStore::from_snapshot(snapshot);
-            let decision = mem.record_and_check_replay(req)?;
-            let update = req
-                .record
-                .is_some()
-                .then(|| mem.snapshot())
-                .filter(|updated| replay_before.as_ref() != Some(&updated.replay));
-            Ok((decision, update))
+            let (decision, changed) = mem.record_and_check_replay_with_change(req)?;
+            Ok((decision, changed.then(|| mem.snapshot())))
         })
     }
     fn unconfirmed_permits(&self) -> Vec<Permit> {
@@ -378,7 +365,7 @@ mod tests {
     #[test]
     fn replay_advances_snapshot_head_only_on_changes() {
         use fl_core::governor::{
-            LogicalOperationId, RecordedOutcome, ReplayAttempt, SideEffectClass,
+            LogicalOperationId, RecordedOutcome, ReplayAttempt, ReplayRecordAction, SideEffectClass,
         };
 
         let dir = tempfile::tempdir().unwrap();
