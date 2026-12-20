@@ -3453,22 +3453,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
         )}
 
-        {cloudAdaptersSaved && (
-          <div
-            role="status"
-            data-testid="cloud-adapters-saved-banner"
-            className="fd-card"
-            style={{
-              borderColor: "var(--diff-add-border)",
-              backgroundColor: "var(--diff-add-bg)",
-              color: "var(--diff-add-text)",
-              fontSize: "12px",
-              padding: "8px 12px",
-            }}
-          >
-            Cloud sync &amp; gate adapters saved successfully.
-          </div>
-        )}
+        <div
+          role="status"
+          style={cloudAdaptersSaved ? undefined : { position: "absolute" }}
+        >
+          {cloudAdaptersSaved && (
+            <div
+              data-testid="cloud-adapters-saved-banner"
+              className="fd-card"
+              style={{
+                borderColor: "var(--diff-add-border)",
+                backgroundColor: "var(--diff-add-bg)",
+                color: "var(--diff-add-text)",
+                fontSize: "12px",
+                padding: "8px 12px",
+              }}
+            >
+              Cloud preferences saved. Cloud sync and gate adapters remain inactive.
+            </div>
+          )}
+        </div>
 
         {lastResult && (
           <div
@@ -5581,9 +5585,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   color: "var(--text-secondary)",
                 }}
               >
-                Configure multi-cloud FerroStore synchronization (`GCP`, `AWS`,
-                `Azure`) and FerroGate cloud registry, Secret Manager + IAM, and
-                Model Armor edge protection.
+                Configuration only. Cloud sync and gate adapters are inactive.
               </p>
             </div>
 
@@ -5749,7 +5751,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     }));
                   }}
                 />
-                <span>Enable Cloud Store Sync</span>
+                <span>Store Sync Preference</span>
               </label>
 
               <label
@@ -5813,7 +5815,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 disabled={savingCloudAdapters}
                 onClick={() => void handleSaveCloudAdapters()}
               >
-                {savingCloudAdapters ? "Saving..." : "Save Cloud Adapters"}
+                {savingCloudAdapters ? "Saving..." : "Save Cloud Preferences"}
               </button>
             </div>
           </div>
