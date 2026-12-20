@@ -3,15 +3,16 @@
 //! State lives in ONE Runtime state entry (Workspace scope, slug
 //! `gate-governor-state`) holding the JSON snapshot of the in-memory
 //! governor engine. Updates load the snapshot and its head revision, run
-//! the `MemGovernorStore` logic, and commit only if the revision still
-//! matches. A revision mismatch triggers a bounded retry from a fresh
-//! snapshot.
+//! the `MemGovernorStore` logic, and commit changed snapshots only if the
+//! revision still matches. A revision mismatch triggers a bounded retry
+//! from a fresh snapshot.
 
 use std::sync::Mutex;
 
 use fl_core::governor::{
-    AdmissionOutcome, AdmissionRequest, GovernorError, GovernorPolicy, GovernorStore,
-    MemGovernorStore, ReplayDecision, ReplayRequest, SettleRequest,
+    AdmissionOutcome, AdmissionRequest, GovernorError, GovernorPolicy, GovernorSnapshot,
+    GovernorStore, MemGovernorStore, ReplayDecision, ReplayRecordAction, ReplayRequest,
+    SettleRequest,
 };
 use fl_core::state::{
     MergeMode, RuntimeEntry, SensitivityPatch, StateConcern, StatePayload, StateScope,
@@ -49,7 +50,7 @@ impl PersistentGovernorStore {
     /// Missing entry means a fresh governor. A present but corrupt or
     /// unparseable snapshot is `GovernorError::Unavailable`, never a
     /// silent reset to fresh state.
-    fn load(&self) -> Result<(MemGovernorStore, Option<RevisionId>), GovernorError> {
+    fn load(&self) -> Result<(GovernorSnapshot, Option<RevisionId>), GovernorError> {
         let Some(entry) = self
             .store
             .get_state_by_key(
@@ -59,23 +60,23 @@ impl PersistentGovernorStore {
             )
             .map_err(|_| GovernorError::Unavailable)?
         else {
-            return Ok((MemGovernorStore::new(self.policy.clone()), None));
+            return Ok((MemGovernorStore::new(self.policy.clone()).snapshot(), None));
         };
         let StatePayload::Runtime(runtime) = entry.payload else {
             return Err(GovernorError::Unavailable);
         };
         let json = runtime.value.as_str().ok_or(GovernorError::Unavailable)?;
-        let mem = MemGovernorStore::try_from_snapshot_json(json)?;
-        Ok((mem, Some(entry.head_revision)))
+        let snapshot = serde_json::from_str(json).map_err(|_| GovernorError::Unavailable)?;
+        Ok((snapshot, Some(entry.head_revision)))
     }
 
     /// Returns false when the stored head differs from the expected revision.
     fn save(
         &self,
-        mem: &MemGovernorStore,
+        snapshot: &GovernorSnapshot,
         expected: Option<&RevisionId>,
     ) -> Result<bool, GovernorError> {
-        let json = mem.snapshot_json();
+        let json = serde_json::to_string(snapshot).map_err(|_| GovernorError::Unavailable)?;
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -99,16 +100,20 @@ impl PersistentGovernorStore {
             .map_err(|e| GovernorError::Invalid(e.to_string()))
     }
 
-    /// Apply the operation to an isolated snapshot. It may run again on a newer revision.
+    /// Apply the operation to an isolated snapshot. Read-only results take effect at
+    /// the read. A proposed update may be recomputed on a newer revision.
     fn with_state<T>(
         &self,
-        f: impl Fn(&MemGovernorStore) -> Result<T, GovernorError>,
+        f: impl Fn(GovernorSnapshot) -> Result<(T, Option<GovernorSnapshot>), GovernorError>,
     ) -> Result<T, GovernorError> {
         let _g = self.lock.lock().map_err(|_| GovernorError::Unavailable)?;
         for _ in 0..STATE_UPDATE_ATTEMPTS {
-            let (mem, revision) = self.load()?;
-            let out = f(&mem)?;
-            if self.save(&mem, revision.as_ref())? {
+            let (snapshot, revision) = self.load()?;
+            let (out, update) = f(snapshot)?;
+            let Some(update) = update else {
+                return Ok(out);
+            };
+            if self.save(&update, revision.as_ref())? {
                 return Ok(out);
             }
         }
@@ -143,16 +148,46 @@ impl GovernorStore for PersistentGovernorStore {
         req: &AdmissionRequest,
         now_ms: u64,
     ) -> Result<AdmissionOutcome, GovernorError> {
-        self.with_state(|mem| mem.reserve(req, now_ms))
+        self.with_state(|snapshot| {
+            let mem = MemGovernorStore::from_snapshot(snapshot);
+            let outcome = mem.reserve(req, now_ms)?;
+            // The policy engine checks every scope before consuming any capacity.
+            let update = matches!(outcome, AdmissionOutcome::Admitted(_)).then(|| mem.snapshot());
+            Ok((outcome, update))
+        })
     }
     fn settle(&self, req: &SettleRequest) -> Result<(), GovernorError> {
-        self.with_state(|mem| mem.settle(req))
+        self.with_state(|snapshot| {
+            let already_settled = snapshot
+                .permits
+                .get(&req.permit_id)
+                .is_some_and(|record| record.settled);
+            let mem = MemGovernorStore::from_snapshot(snapshot);
+            mem.settle(req)?;
+            Ok(((), (!already_settled).then(|| mem.snapshot())))
+        })
     }
     fn record_and_check_replay(
         &self,
         req: &ReplayRequest,
     ) -> Result<ReplayDecision, GovernorError> {
-        self.with_state(|mem| mem.record_and_check_replay(req))
+        self.with_state(|snapshot| {
+            // Clearing an absent record or recording an identical outcome can be a no-op.
+            let replay_before = match req.record {
+                Some(ReplayRecordAction::ClearDispatching | ReplayRecordAction::Outcome(_)) => {
+                    Some(snapshot.replay.clone())
+                }
+                _ => None,
+            };
+            let mem = MemGovernorStore::from_snapshot(snapshot);
+            let decision = mem.record_and_check_replay(req)?;
+            let update = req
+                .record
+                .is_some()
+                .then(|| mem.snapshot())
+                .filter(|updated| replay_before.as_ref() != Some(&updated.replay));
+            Ok((decision, update))
+        })
     }
     fn unconfirmed_permits(&self) -> Vec<Permit> {
         // Read-only: no save needed.
@@ -161,7 +196,7 @@ impl GovernorStore for PersistentGovernorStore {
             Err(_) => return Vec::new(),
         };
         self.load()
-            .map(|(mem, _)| mem.unconfirmed_permits())
+            .map(|(snapshot, _)| MemGovernorStore::from_snapshot(snapshot).unconfirmed_permits())
             .unwrap_or_default()
     }
     fn load_failover_journal(
@@ -228,6 +263,158 @@ mod tests {
         GovernorPolicy {
             budget_units_per_scope: 1000,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn refused_reservations_leave_snapshot_head_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("governor.fls");
+        let policy = GovernorPolicy {
+            freshness_max_age_ms: 100,
+            ..policy1000()
+        };
+        let governor = PersistentGovernorStore::with_policy(
+            crate::FerroStore::open(&path).unwrap().into(),
+            policy,
+        );
+        let mut stale = req(1);
+        stale.quota_observed_at_ms = Some(0);
+
+        let assert_refused_without_advancing = || {
+            let head = governor.load().unwrap().1;
+            assert!(matches!(
+                governor.reserve(&stale, 1_000).unwrap(),
+                AdmissionOutcome::Deferred { .. }
+            ));
+            assert_eq!(governor.load().unwrap().1, head);
+            assert!(matches!(
+                governor.reserve(&req(1_001), 1_000).unwrap(),
+                AdmissionOutcome::Denied { .. }
+            ));
+            assert_eq!(governor.load().unwrap().1, head);
+        };
+        assert!(governor.load().unwrap().1.is_none());
+        assert_refused_without_advancing();
+        assert!(matches!(
+            governor.reserve(&req(1), 1_000).unwrap(),
+            AdmissionOutcome::Admitted(_)
+        ));
+        assert!(governor.load().unwrap().1.is_some());
+        assert_refused_without_advancing();
+    }
+
+    #[test]
+    fn settlement_commits_during_denial_burst() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("governor.fls");
+        let policy = GovernorPolicy {
+            concurrency_per_scope: 2,
+            ..policy1000()
+        };
+        let connect = || {
+            PersistentGovernorStore::with_policy(
+                crate::FerroStore::open(&path).unwrap().into(),
+                policy.clone(),
+            )
+        };
+        let governor = connect();
+        let denier = connect();
+        let AdmissionOutcome::Admitted(permit) = governor.reserve(&req(10), 1_000).unwrap() else {
+            panic!("initial reservation must be admitted");
+        };
+        let request = SettleRequest {
+            permit_id: permit.id,
+            actual_units: 4,
+            outcome: SettledOutcome::Executed,
+            complete: true,
+        };
+        let denied = req(1_001);
+        governor
+            .with_state(|snapshot| {
+                let mem = MemGovernorStore::from_snapshot(snapshot);
+                mem.settle(&request)?;
+                // Repeat the interleaving on every retry, including the last possible attempt.
+                for _ in 0..STATE_UPDATE_ATTEMPTS {
+                    assert!(matches!(
+                        denier.reserve(&denied, 2_000)?,
+                        AdmissionOutcome::Denied { .. }
+                    ));
+                }
+                Ok(((), Some(mem.snapshot())))
+            })
+            .unwrap();
+        assert!(denier.unconfirmed_permits().is_empty());
+        assert!(matches!(
+            denier.reserve(&req(997), 2_000).unwrap(),
+            AdmissionOutcome::Denied { .. }
+        ));
+        assert!(matches!(
+            denier.reserve(&req(996), 2_000).unwrap(),
+            AdmissionOutcome::Admitted(_)
+        ));
+    }
+
+    #[test]
+    fn repeating_settlement_does_not_advance_snapshot_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::open_redb(&dir.path().join("governor.redb")).unwrap();
+        let governor = PersistentGovernorStore::with_policy(store, policy1000());
+        let AdmissionOutcome::Admitted(permit) = governor.reserve(&req(10), 1_000).unwrap() else {
+            panic!("initial reservation must be admitted");
+        };
+        let request = SettleRequest {
+            permit_id: permit.id,
+            actual_units: 4,
+            outcome: SettledOutcome::Executed,
+            complete: true,
+        };
+        governor.settle(&request).unwrap();
+        let head = governor.load().unwrap().1;
+        governor.settle(&request).unwrap();
+        assert_eq!(governor.load().unwrap().1, head);
+    }
+
+    #[test]
+    fn replay_advances_snapshot_head_only_on_changes() {
+        use fl_core::governor::{
+            LogicalOperationId, RecordedOutcome, ReplayAttempt, SideEffectClass,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::open_redb(&dir.path().join("governor.redb")).unwrap();
+        let governor = PersistentGovernorStore::with_policy(store, policy1000());
+        let mut request = ReplayRequest {
+            attempt: ReplayAttempt {
+                operation: LogicalOperationId {
+                    digest: "operation".into(),
+                    principal: Principal::Owner,
+                    project: "proj".into(),
+                    endpoint_set_digest: "endpoints".into(),
+                },
+                endpoint: "api.example.com/v1".into(),
+                original_key: None,
+                side_effect_class: SideEffectClass::SideEffectful,
+                owner_fresh_action: false,
+            },
+            now_ms: 1_000,
+            record: None,
+        };
+
+        let executed = Some(ReplayRecordAction::Outcome(RecordedOutcome::Executed));
+        for (record, changed) in [
+            (None, false),
+            (Some(ReplayRecordAction::ClearDispatching), false),
+            (Some(ReplayRecordAction::Dispatching), true),
+            (None, false),
+            (Some(ReplayRecordAction::ClearDispatching), true),
+            (executed.clone(), true),
+            (executed, false),
+        ] {
+            let head = governor.load().unwrap().1;
+            request.record = record;
+            governor.record_and_check_replay(&request).unwrap();
+            assert_eq!(governor.load().unwrap().1 != head, changed, "{request:?}");
         }
     }
 
@@ -408,7 +595,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("governor.fls");
         let policy = GovernorPolicy {
-            concurrency_per_scope: 1,
+            concurrency_per_scope: 2,
             ..policy1000()
         };
         let governor =
@@ -426,14 +613,15 @@ mod tests {
         }));
 
         let outcome = governor
-            .with_state(|mem| {
-                let outcome = mem.reserve(&req(996), 2_000)?;
+            .with_state(|snapshot| {
+                let mem = MemGovernorStore::from_snapshot(snapshot);
+                let outcome = mem.reserve(&req(990), 2_000)?;
                 if let Some(request) = settle.take() {
-                    assert!(matches!(outcome, AdmissionOutcome::Deferred { .. }));
                     // Advance the head after the first decision, before its save.
                     settler.settle(&request)?;
                 }
-                Ok(outcome)
+                assert!(matches!(outcome, AdmissionOutcome::Admitted(_)));
+                Ok((outcome, Some(mem.snapshot())))
             })
             .unwrap();
         let AdmissionOutcome::Admitted(second) = outcome else {
