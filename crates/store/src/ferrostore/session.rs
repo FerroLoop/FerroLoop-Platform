@@ -775,8 +775,6 @@ impl Sessions {
 type Key = (Principal, u128);
 
 struct Entry {
-    /// When it was claimed.
-    at: Instant,
     /// The method it was claimed for: the same id for another method is
     /// refused.
     method: &'static str,
@@ -788,8 +786,8 @@ struct Entry {
 #[derive(Default)]
 struct Table {
     entries: HashMap<Key, Entry>,
-    /// Ids in arrival order, with the time each was claimed.
-    order: VecDeque<(Instant, Key)>,
+    /// Completed ids in finish order, each with a reply in `entries`.
+    completed: VecDeque<(Instant, Key)>,
     /// How many entries each principal holds.
     held: HashMap<Principal, usize>,
 }
@@ -801,7 +799,6 @@ impl Table {
 
     fn insert(&mut self, key: Key, entry: Entry) {
         *self.held.entry(Arc::clone(&key.0)).or_default() += 1;
-        self.order.push_back((entry.at, key.clone()));
         self.entries.insert(key, entry);
     }
 
@@ -817,72 +814,35 @@ impl Table {
         }
     }
 
-    /// The entry an `order` item stands for, unless it was released or
-    /// claimed again since.
-    fn live(&self, at: Instant, key: &Key) -> Option<&Entry> {
-        self.entries.get(key).filter(|entry| entry.at == at)
-    }
-
     /// Forget answered ids older than [`DEDUP_TTL`], then, while the table
     /// holds [`DEDUP_ENTRIES`] or more, the oldest answered ids older than
     /// [`DEDUP_MIN_AGE`]. A running id is never forgotten: its reply is
     /// still to be kept. Neither is one answered so recently that a client
     /// may still resend it after a call timeout.
     fn evict(&mut self, now: Instant) {
-        // Running ids at the front, set aside and put back in order.
-        let mut running = Vec::new();
-        while let Some((at, key)) = self.order.front().cloned() {
-            let Some(entry) = self.live(at, &key) else {
-                // Released, or claimed again since: nothing to forget.
-                self.order.pop_front();
-                continue;
-            };
-            if entry.reply.is_none() {
-                running.extend(self.order.pop_front());
-                continue;
-            }
-            let age = now.duration_since(at);
+        while let Some((at, _)) = self.completed.front() {
+            let age = now.duration_since(*at);
             let full = self.entries.len() >= DEDUP_ENTRIES;
             if age <= DEDUP_TTL && !(full && age > DEDUP_MIN_AGE) {
                 // Every id behind it is younger still.
                 break;
             }
-            self.order.pop_front();
+            let (_, key) = self.completed.pop_front().expect("checked the front");
             self.remove(&key);
-        }
-        for item in running.into_iter().rev() {
-            self.order.push_front(item);
         }
     }
 
-    /// For `principal` at its quota: forget its own oldest answered ids
-    /// older than [`DEDUP_MIN_AGE`] until it is below the quota, under the
-    /// same rule as [`Self::evict`] for a full table.
+    /// At the principal's quota, make room for one id by forgetting its
+    /// oldest reply if it is older than [`DEDUP_MIN_AGE`].
     fn evict_own(&mut self, principal: &str, now: Instant) {
-        let excess = (self.held_by(principal) + 1).saturating_sub(DEDUP_PER_PRINCIPAL);
-        let mut gone = Vec::new();
-        for (at, key) in &self.order {
-            if gone.len() >= excess || now.duration_since(*at) <= DEDUP_MIN_AGE {
-                // Every id behind it is younger still.
-                break;
-            }
-            if *key.0 == *principal
-                && self
-                    .live(*at, key)
-                    .is_some_and(|entry| entry.reply.is_some())
-            {
-                gone.push(key.clone());
-            }
-        }
-        for key in &gone {
-            self.remove(key);
-        }
-        // Items of forgotten ids stay in `order` until they reach its front;
-        // keep it from growing past twice the table.
-        if self.order.len() > 2 * DEDUP_ENTRIES {
-            let entries = &self.entries;
-            self.order
-                .retain(|(at, key)| entries.get(key).is_some_and(|entry| entry.at == *at));
+        let oldest = self
+            .completed
+            .iter()
+            .take_while(|(at, _)| now.duration_since(*at) > DEDUP_MIN_AGE)
+            .position(|(_, key)| &*key.0 == principal);
+        if let Some(index) = oldest {
+            let (_, key) = self.completed.remove(index).expect("index from the queue");
+            self.remove(&key);
         }
     }
 }
@@ -907,18 +867,22 @@ pub(super) enum Claim<'a> {
 pub(super) struct Running<'a> {
     dedup: &'a Dedup,
     key: Key,
-    at: Instant,
     done: bool,
 }
 
 impl Running<'_> {
-    pub(super) fn finish(mut self, reply: &Value) {
+    pub(super) fn finish(self, reply: &Value) {
+        self.finish_at(reply, Instant::now);
+    }
+
+    pub(super) fn finish_at(mut self, reply: &Value, now: impl FnOnce() -> Instant) {
+        let reply = reply.clone();
         let mut table = lock_mutex(&self.dedup.table);
-        if let Some(entry) = table.entries.get_mut(&self.key)
-            && entry.at == self.at
-        {
-            entry.reply = Some(reply.clone());
-        }
+        // Read the clock under the lock so timestamps follow queue order.
+        let at = now();
+        let entry = table.entries.get_mut(&self.key).expect("running claim");
+        entry.reply = Some(reply);
+        table.completed.push_back((at, self.key.clone()));
         self.done = true;
         self.dedup.cv.notify_all();
     }
@@ -930,9 +894,7 @@ impl Drop for Running<'_> {
             return;
         }
         let mut table = lock_mutex(&self.dedup.table);
-        if table.live(self.at, &self.key).is_some() {
-            table.remove(&self.key);
-        }
+        table.remove(&self.key);
         self.dedup.cv.notify_all();
     }
 }
@@ -1009,7 +971,6 @@ impl Dedup {
                     table.insert(
                         key.clone(),
                         Entry {
-                            at: now,
                             method,
                             reply: None,
                         },
@@ -1017,7 +978,6 @@ impl Dedup {
                     return Ok(Claim::Run(Running {
                         dedup: self,
                         key,
-                        at: now,
                         done: false,
                     }));
                 }

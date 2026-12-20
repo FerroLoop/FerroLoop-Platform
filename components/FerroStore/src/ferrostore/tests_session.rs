@@ -651,28 +651,90 @@ fn reply_of(dedup: &Dedup, req: u128) -> Option<Value> {
 }
 
 #[test]
+fn a_slow_write_replays_under_global_pressure() {
+    slow_write_replays_at_limit("unix:1000", DEDUP_ENTRIES, DEDUP_FULL);
+}
+
+#[test]
+fn a_slow_write_replays_under_principal_pressure() {
+    slow_write_replays_at_limit("token:writer", DEDUP_PER_PRINCIPAL, DEDUP_QUOTA);
+}
+
+fn slow_write_replays_at_limit(principal: &str, limit: usize, refusal: &str) {
+    let dedup = Dedup::default();
+    let principal = Principal::from(principal);
+    let store = FerroStore::in_memory();
+    let base = Instant::now();
+    let finished = base + DEDUP_MIN_AGE + Duration::from_secs(1);
+    let claim = |req, at| dedup.claim_at(&principal, "publish_mq", req, || at);
+    // Model the server's dispatch: only a running claim may append a message.
+    let append = |running: session::Running<'_>| {
+        let reply = json!(store.publish_mq("t", "k", &json!(1)).unwrap());
+        running.finish_at(&reply, || finished);
+        reply
+    };
+    let slow = match claim(0, base).unwrap() {
+        Claim::Run(running) => running,
+        Claim::Replay(_) => panic!("the first write replayed"),
+    };
+    for req in 1..limit as u128 {
+        run_as(&dedup, &principal, req, finished).finish_at(&json!(req), || finished);
+    }
+    let first = append(slow);
+    let assert_refused = |at| {
+        let err = claim(u128::MAX, at)
+            .err()
+            .expect("a new write took a protected slot");
+        assert!(err.to_string().contains(refusal), "{err}");
+    };
+    // Only a fresh id triggers eviction at the per-principal quota.
+    if limit == DEDUP_PER_PRINCIPAL {
+        assert_refused(finished);
+    }
+    let retry = match claim(0, finished).unwrap() {
+        Claim::Replay(reply) => reply,
+        Claim::Run(running) => append(running),
+    };
+    assert_eq!(store.poll_mq_group("t", "g", 10).unwrap().len(), 1);
+    assert_eq!(retry, first);
+
+    let boundary = finished + DEDUP_MIN_AGE;
+    assert_refused(boundary);
+    let later = boundary + Duration::from_nanos(1);
+    run_as(&dedup, &principal, u128::MAX, later).finish_at(&json!("new"), || later);
+    // All completions had the same timestamp. The first to finish is evicted.
+    assert_eq!(dedup.reply_of(&principal, 1), None);
+    assert_eq!(dedup.reply_of(&principal, 2), Some(json!(2)));
+    assert_eq!(dedup.reply_of(&principal, 0), Some(first));
+}
+
+#[test]
 fn a_running_request_id_survives_eviction_pressure() {
     let dedup = Dedup::default();
     let base = Instant::now();
     let first = run_at(&dedup, 0, base);
     for req in 1..DEDUP_ENTRIES as u128 {
-        run_at(&dedup, req, base).finish(&json!(req));
+        run_at(&dedup, req, base).finish_at(&json!(req), || base);
     }
     // Full, and every id is old enough to forget by count: the oldest
     // answered one goes, not the running one.
     let later = base + DEDUP_MIN_AGE + Duration::from_secs(1);
-    run_as(&dedup, &newcomer(), u128::MAX, later).finish(&json!("new"));
-    assert_eq!(reply_of(&dedup, 1), None, "the oldest answered id stays");
+    run_as(&dedup, &newcomer(), u128::MAX, later).finish_at(&json!("new"), || later);
+    assert_eq!(reply_of(&dedup, 1), None);
+    assert_eq!(reply_of(&dedup, 2), Some(json!(2)));
     // Past the TTL every answered id goes; the running one is kept.
     let late = base + DEDUP_TTL + Duration::from_secs(1);
-    run_as(&dedup, &newcomer(), u128::MAX - 1, late).finish(&json!("newer"));
-    assert_eq!(reply_of(&dedup, 2), None, "an id past the TTL stays");
-    first.finish(&json!("first"));
+    run_as(&dedup, &newcomer(), u128::MAX - 1, late).finish_at(&json!("newer"), || late);
+    assert_eq!(reply_of(&dedup, 2), None);
+    first.finish_at(&json!("first"), || late);
     assert_eq!(
         reply_of(&dedup, 0),
         Some(json!("first")),
         "the running id was forgotten: a resend of its write would apply it again"
     );
+    let ttl = late + DEDUP_TTL;
+    assert_eq!(replays(&dedup, 0, ttl), Some(json!("first")));
+    assert_eq!(replays(&dedup, 0, ttl + Duration::from_nanos(1)), None);
 }
 
 #[test]
@@ -680,7 +742,7 @@ fn an_answered_request_id_younger_than_two_call_timeouts_is_kept_when_full() {
     let dedup = Dedup::default();
     let base = Instant::now();
     for req in 0..DEDUP_ENTRIES as u128 {
-        run_at(&dedup, req, base).finish(&json!(req));
+        run_at(&dedup, req, base).finish_at(&json!(req), || base);
     }
     let young = base + DEDUP_MIN_AGE;
     let err = match dedup.claim_at(&newcomer(), "put_doc", u128::MAX, || young) {
@@ -695,7 +757,7 @@ fn an_answered_request_id_younger_than_two_call_timeouts_is_kept_when_full() {
     );
     // Older than that, the oldest goes by count and the new id runs.
     let old = young + Duration::from_secs(1);
-    run_as(&dedup, &newcomer(), u128::MAX, old).finish(&json!("new"));
+    run_as(&dedup, &newcomer(), u128::MAX, old).finish_at(&json!("new"), || old);
     assert_eq!(reply_of(&dedup, 0), None);
     assert_eq!(reply_of(&dedup, 1), Some(json!(1)));
 }
@@ -715,7 +777,7 @@ fn a_table_full_of_running_request_ids_refuses_a_new_write() {
     assert!(err.to_string().contains(DEDUP_FULL), "{err}");
     // Released (each dropped unanswered), the ids make room again.
     drop(running);
-    run_as(&dedup, &newcomer(), u128::MAX, late).finish(&json!("new"));
+    run_as(&dedup, &newcomer(), u128::MAX, late).finish_at(&json!("new"), || late);
 }
 
 #[test]
@@ -735,10 +797,10 @@ fn one_credential_holds_at_most_a_quarter_of_the_dedup_table() {
     assert!(err.to_string().contains(DEDUP_QUOTA), "{err}");
     assert!(session::is_dedup_full(&err), "a quota refusal ran nothing");
     // Another credential is not refused.
-    run_as(&dedup, &newcomer(), 1, base).finish(&json!("other"));
+    run_as(&dedup, &newcomer(), 1, base).finish_at(&json!("other"), || base);
     // Answered ids younger than two call timeouts are still kept.
     for (req, claim) in running.into_iter().enumerate() {
-        claim.finish(&json!(req));
+        claim.finish_at(&json!(req), || base);
     }
     let young = base + DEDUP_MIN_AGE;
     let err = match dedup.claim_at(&hog, "put_doc", u128::MAX, || young) {
@@ -748,7 +810,7 @@ fn one_credential_holds_at_most_a_quarter_of_the_dedup_table() {
     assert!(err.to_string().contains(DEDUP_QUOTA), "{err}");
     // Older, the credential's own oldest goes, and nobody else's.
     let old = young + Duration::from_secs(1);
-    run_as(&dedup, &hog, u128::MAX, old).finish(&json!("new"));
+    run_as(&dedup, &hog, u128::MAX, old).finish_at(&json!("new"), || old);
     assert_eq!(dedup.reply_of(&hog, 0), None);
     assert_eq!(dedup.reply_of(&hog, 1), Some(json!(1)));
     assert_eq!(dedup.reply_of(&newcomer(), 1), Some(json!("other")));
@@ -783,9 +845,9 @@ fn a_request_id_is_kept_per_credential_and_per_method() {
     let dedup = Dedup::default();
     let (a, b) = (Principal::from("a"), Principal::from("b"));
     let now = Instant::now();
-    run_as(&dedup, &a, 7, now).finish(&json!("a's reply"));
+    run_as(&dedup, &a, 7, now).finish_at(&json!("a's reply"), || now);
     // B's equal id is B's own: it runs.
-    run_as(&dedup, &b, 7, now).finish(&json!("b's reply"));
+    run_as(&dedup, &b, 7, now).finish_at(&json!("b's reply"), || now);
     match dedup.claim_at(&a, "put_doc", 7, || now) {
         Ok(Claim::Replay(reply)) => assert_eq!(reply, json!("a's reply")),
         _ => panic!("a's replay was not answered with a's reply"),
