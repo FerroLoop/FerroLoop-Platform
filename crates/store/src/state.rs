@@ -1891,6 +1891,54 @@ impl RedbStore {
     }
 }
 
+/// Commit against the head that supplied the memory body. A concurrent edit
+/// or deletion must not be overwritten with the stale snapshot.
+pub(crate) fn retire_memory_if_current(
+    store: &impl StateStore,
+    scope: &StateScope,
+    slug: &str,
+    lifecycle: MemoryLifecycle,
+    superseded_by: Option<StateId>,
+    at: At,
+    by: &str,
+) -> Result<StateEntry, StoreError> {
+    let slug = validate_slug(slug).map_err(|e| StoreError::InvalidState(e.to_string()))?;
+    if matches!(lifecycle, MemoryLifecycle::Active) {
+        return Err(StoreError::InvalidState(
+            "retire_memory requires `retired` or `superseded` lifecycle".into(),
+        ));
+    }
+    let current = store
+        .get_state_by_key(scope, StateConcern::Memory, &slug)?
+        .ok_or_else(|| StoreError::NoSuchState(format!("{}:memory:{slug}", scope.as_wire())))?;
+    let StatePayload::Memory(mut memory) = current.payload else {
+        return Err(StoreError::InvalidState(format!(
+            "state entry `{}` is not a Memory entry",
+            current.id
+        )));
+    };
+    #[cfg(test)]
+    after_memory_retirement_read();
+    memory.lifecycle = lifecycle;
+    memory.superseded_by = superseded_by;
+    let args = UpsertStateArgs {
+        scope: scope.clone(),
+        slug,
+        sensitivity: SensitivityPatch::Inherit,
+        payload: StatePayload::Memory(memory),
+        at,
+        by: by.to_string(),
+    };
+    store
+        .upsert_state_if_current(args, Some(&current.head_revision))?
+        .ok_or_else(|| {
+            StoreError::InvalidState(format!(
+                "memory `{}` changed or was deleted during retirement",
+                current.id
+            ))
+        })
+}
+
 impl StateStore for RedbStore {
     fn upsert_state(&self, args: UpsertStateArgs) -> Result<StateEntry, StoreError> {
         self.upsert_state_when(args, None)
@@ -1914,31 +1962,7 @@ impl StateStore for RedbStore {
         at: At,
         by: &str,
     ) -> Result<StateEntry, StoreError> {
-        let slug = validate_slug(slug).map_err(|e| StoreError::InvalidState(e.to_string()))?;
-        if matches!(lifecycle, MemoryLifecycle::Active) {
-            return Err(StoreError::InvalidState(
-                "retire_memory requires `retired` or `superseded` lifecycle".into(),
-            ));
-        }
-        let current = self
-            .get_state_by_key(scope, StateConcern::Memory, &slug)?
-            .ok_or_else(|| StoreError::NoSuchState(format!("{}:memory:{slug}", scope.as_wire())))?;
-        let StatePayload::Memory(mut mem) = current.payload else {
-            return Err(StoreError::InvalidState(format!(
-                "state entry `{}` is not a Memory entry",
-                current.id
-            )));
-        };
-        mem.lifecycle = lifecycle;
-        mem.superseded_by = superseded_by;
-        self.upsert_state(UpsertStateArgs {
-            scope: scope.clone(),
-            slug,
-            sensitivity: SensitivityPatch::Inherit,
-            payload: StatePayload::Memory(mem),
-            at,
-            by: by.to_string(),
-        })
+        retire_memory_if_current(self, scope, slug, lifecycle, superseded_by, at, by)
     }
 
     fn get_state(&self, id: &StateId) -> Result<Option<StateEntry>, StoreError> {
@@ -2247,8 +2271,119 @@ impl StateStore for RedbStore {
 }
 
 #[cfg(test)]
+fn after_memory_retirement_read() {
+    if let Some(action) = BEFORE_RETIRE_COMMIT.take() {
+        action();
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static BEFORE_RETIRE_COMMIT: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::BackendKind;
+    use std::rc::Rc;
+
+    fn memory_args(body: &str) -> UpsertStateArgs {
+        use fl_core::state::{MemoryBasis, MemoryCategory, MemoryEntry};
+
+        UpsertStateArgs {
+            scope: StateScope::Workspace,
+            slug: "memory-under-edit".into(),
+            sensitivity: SensitivityPatch::Inherit,
+            payload: StatePayload::Memory(MemoryEntry {
+                category: MemoryCategory::Rule,
+                basis: MemoryBasis::Ruling,
+                lifecycle: MemoryLifecycle::Active,
+                superseded_by: None,
+                pinned: false,
+                summary: "Memory fixture".into(),
+                body: body.into(),
+            }),
+            at: At::from_unix_millis(1),
+            by: "fixture".into(),
+        }
+    }
+
+    fn assert_stale_retirement_rejected(backend: BackendKind, edit: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, writer): (Rc<dyn StateStore>, Rc<dyn StateStore>) = match backend {
+            BackendKind::Redb => {
+                let store = Rc::new(RedbStore::open(&dir.path().join("state.redb")).unwrap());
+                (store.clone(), store)
+            }
+            BackendKind::Ferro => {
+                let path = dir.path().join("state.fls");
+                (
+                    Rc::new(crate::FerroStore::open(&path).unwrap()),
+                    Rc::new(crate::FerroStore::open(&path).unwrap()),
+                )
+            }
+        };
+        let original = store.upsert_state(memory_args("original")).unwrap();
+        let slug = original.slug.clone();
+        BEFORE_RETIRE_COMMIT.set(Some(Box::new(move || {
+            if edit {
+                writer.upsert_state(memory_args("updated")).unwrap();
+            } else {
+                assert!(
+                    writer
+                        .delete_state_by_key(&StateScope::Workspace, StateConcern::Memory, &slug)
+                        .unwrap()
+                );
+            }
+        })));
+
+        let result = store.retire_memory(
+            &StateScope::Workspace,
+            &original.slug,
+            MemoryLifecycle::Retired,
+            None,
+            At::from_unix_millis(2),
+            "fixture",
+        );
+        assert!(
+            matches!(&result, Err(StoreError::InvalidState(detail))
+                if *detail == format!("memory `{}` changed or was deleted during retirement", original.id)),
+            "{result:?}"
+        );
+        let current = store
+            .get_state_by_key(&StateScope::Workspace, StateConcern::Memory, &original.slug)
+            .unwrap();
+        assert_eq!(
+            current.map(|entry| entry.payload),
+            edit.then(|| memory_args("updated").payload)
+        );
+        assert_eq!(
+            store.state_revisions(&original.id).unwrap().len(),
+            if edit { 2 } else { 1 }
+        );
+    }
+
+    #[test]
+    fn state_retirement_redb_rejects_intervening_edit() {
+        assert_stale_retirement_rejected(BackendKind::Redb, true);
+    }
+
+    #[test]
+    fn state_retirement_redb_rejects_intervening_delete() {
+        assert_stale_retirement_rejected(BackendKind::Redb, false);
+    }
+
+    #[test]
+    fn state_retirement_ferro_rejects_intervening_edit() {
+        assert_stale_retirement_rejected(BackendKind::Ferro, true);
+    }
+
+    #[test]
+    fn state_retirement_ferro_rejects_intervening_delete() {
+        assert_stale_retirement_rejected(BackendKind::Ferro, false);
+    }
 
     #[test]
     fn state_revision_import_rejects_stale_collision_source() {

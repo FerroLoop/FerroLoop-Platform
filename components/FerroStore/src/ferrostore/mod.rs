@@ -54,6 +54,8 @@ mod tests_retry;
 #[cfg(test)]
 mod tests_session;
 #[cfg(test)]
+mod tests_sync_budget;
+#[cfg(test)]
 mod tests_tls;
 #[cfg(test)]
 mod tests_track0;
@@ -93,14 +95,19 @@ pub use migrate::migrate_redb_to_ferrostore;
 pub use server::FerroStoreServer;
 pub use session::ReplayCacheStats;
 pub use state::MqRecord;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+
+const MQ_SUBSCRIBER_BUFFER: usize = 1024;
+// A plain std receiver cannot notify its sender when dropped on a quiet topic.
+// Bound retained public queues independently of server-owned forwarders.
+const MQ_PUBLIC_SUBSCRIPTION_LIMIT: usize = 128;
 use std::thread::ThreadId;
 pub use sync::{EnvelopeKind, RecordEnvelope, SyncAdapter, SyncBatch, SyncMode, SyncOp};
 pub use transaction::Transaction;
@@ -208,7 +215,12 @@ struct SyncSlot {
     mode: Option<SyncMode>,
     adapter: Option<Arc<dyn SyncAdapter>>,
     synced_seq: u64,
-    pending: Vec<SyncBatch>,
+    pending: VecDeque<QueuedSync>,
+    /// Includes admitted commits awaiting publication and the head during delivery.
+    used_bytes: usize,
+    admissions: usize,
+    #[cfg(test)]
+    budget_override: Option<usize>,
     /// `on_commit` is running. Another thread's `sync_flush` waits until this is clear.
     notify_in_flight: bool,
     /// Thread that set `notify_in_flight`. Cleared with the flag.
@@ -216,17 +228,63 @@ struct SyncSlot {
 }
 
 impl SyncSlot {
-    /// No queued batch and no `on_commit` running. A batch that a notify owns is
-    /// in neither `pending` nor `synced_seq` until the notify returns, so a check
-    /// of `pending` alone would call that window idle.
+    /// No committed batch awaiting delivery and no incompatible operation in flight.
     fn is_idle(&self) -> bool {
         self.pending.is_empty() && !self.notify_in_flight
     }
 }
 
-struct Committed {
-    seq: u64,
-    ops: Vec<Op>,
+const SYNC_QUEUE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+struct QueuedSync {
+    batch: Arc<SyncBatch>,
+    bytes: usize,
+}
+
+struct PreparedSync<'a> {
+    admission: Option<SyncAdmission<'a>>,
+    batch: Option<SyncBatch>,
+}
+
+/// Pins the adapter selection without holding its mutex across a publish or RPC.
+/// A failed publish, conflict or unwind releases the reserved bytes.
+struct SyncAdmission<'a> {
+    sync: &'a Mutex<SyncSlot>,
+    enabled: bool,
+    bytes: usize,
+}
+
+impl SyncAdmission<'_> {
+    fn charge(&mut self, bytes: usize) -> Result<(), StoreError> {
+        let mut slot = lock_mutex(self.sync);
+        #[cfg(test)]
+        let limit = slot.budget_override.unwrap_or(SYNC_QUEUE_BUDGET_BYTES);
+        #[cfg(not(test))]
+        let limit = SYNC_QUEUE_BUDGET_BYTES;
+        if bytes > limit.saturating_sub(self.bytes) {
+            let total = self.bytes.saturating_add(bytes);
+            return Err(backend(format!(
+                "sync queue batch exceeds the {limit}-byte limit (needs {total} bytes); reduce the batch size"
+            )));
+        }
+        if bytes > limit.saturating_sub(slot.used_bytes) {
+            return Err(backend(format!(
+                "sync queue byte budget exhausted (need {bytes} bytes, {} of {limit} bytes charged). Flush pending sync batches and retry",
+                slot.used_bytes
+            )));
+        }
+        slot.used_bytes += bytes;
+        self.bytes += bytes;
+        Ok(())
+    }
+}
+
+impl Drop for SyncAdmission<'_> {
+    fn drop(&mut self) {
+        let mut slot = lock_mutex(self.sync);
+        slot.used_bytes -= self.bytes;
+        slot.admissions -= 1;
+    }
 }
 
 /// What registering a commit with the sync adapter leaves its committer to
@@ -240,7 +298,7 @@ enum Registered {
     /// `WriteThrough` with nothing queued or in flight: the committer owns
     /// the notify (`notify_in_flight` is set for its thread) and sends the
     /// batch itself.
-    Owned(Arc<dyn SyncAdapter>, SyncBatch),
+    Owned(Arc<dyn SyncAdapter>, Arc<SyncBatch>),
     /// `WriteThrough` behind a queued batch or a notify in flight: the batch
     /// was queued at this sequence, and the committer drains the queue until
     /// it is sent.
@@ -1301,6 +1359,68 @@ impl Txn {
     }
 }
 
+#[derive(Clone, Copy)]
+enum MqSubscriberOwner {
+    Receiver { limit: usize },
+    Forwarder,
+}
+
+struct MqSubscribers<T> {
+    topics: HashMap<String, Vec<Arc<T>>>,
+    public: VecDeque<(String, Weak<T>)>,
+}
+
+impl<T> Default for MqSubscribers<T> {
+    fn default() -> Self {
+        Self {
+            topics: HashMap::new(),
+            public: VecDeque::new(),
+        }
+    }
+}
+
+impl<T> MqSubscribers<T> {
+    fn insert(&mut self, topic: &str, subscriber: Arc<T>, owner: MqSubscriberOwner) -> Weak<T> {
+        let registration = Arc::downgrade(&subscriber);
+        self.track_public(topic, &registration, owner);
+        self.topics
+            .entry(topic.to_owned())
+            .or_default()
+            .push(subscriber);
+        registration
+    }
+
+    fn track_public(&mut self, topic: &str, registration: &Weak<T>, owner: MqSubscriberOwner) {
+        if let MqSubscriberOwner::Receiver { limit } = owner {
+            self.public.retain(|(_, entry)| entry.strong_count() != 0);
+            if self.public.len() == limit
+                && let Some((old_topic, oldest)) = self.public.pop_front()
+            {
+                self.remove(&old_topic, &oldest);
+            }
+            self.public
+                .push_back((topic.to_owned(), registration.clone()));
+        }
+    }
+
+    /// Returns whether this removal left the topic without subscribers.
+    fn remove(&mut self, topic: &str, registration: &Weak<T>) -> bool {
+        self.retain(topic, |entry| Arc::as_ptr(entry) != registration.as_ptr())
+    }
+
+    /// Returns whether this removal left the topic without subscribers.
+    fn retain(&mut self, topic: &str, keep: impl FnMut(&Arc<T>) -> bool) -> bool {
+        if let Some(entries) = self.topics.get_mut(topic) {
+            entries.retain(keep);
+            if entries.is_empty() {
+                self.topics.remove(topic);
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Document store and FerroMQ log.
 ///
 /// `mem://` keeps the map in this process. `file://` is a `.fls` container:
@@ -1309,7 +1429,7 @@ impl Txn {
 /// [`Self::auto`] is that client when the default socket is listening, and [`Self::open`] otherwise.
 pub struct FerroStore {
     inner: Inner,
-    subs: Mutex<HashMap<String, Vec<Sender<MqRecord>>>>,
+    subs: Mutex<MqSubscribers<SyncSender<MqRecord>>>,
     /// Named in `NotOwned`: where a lookup looked.
     label: String,
     /// Process memory only. Not part of the `.fls` file.
@@ -1350,7 +1470,7 @@ impl FerroStore {
     fn assemble(inner: Inner, label: String) -> Self {
         Self {
             inner,
-            subs: Mutex::new(HashMap::new()),
+            subs: Mutex::default(),
             label,
             sync: Mutex::new(SyncSlot::default()),
             commit_gate: Mutex::new(()),
@@ -2122,18 +2242,20 @@ impl FerroStore {
         if let Inner::Remote(remote) = &self.inner {
             let registered = {
                 let _gate = lock_mutex(&self.commit_gate);
+                let mut prepared = self.prepare_sync_with(
+                    false,
+                    || mq_publish_queue_bytes(topic, key, payload),
+                    || mq_publish_batch(topic, key, payload),
+                )?;
                 let value = remote.call_req(
                     "publish_mq",
                     json!({"topic": topic, "key": key, "payload": payload}),
                 )?;
                 let (mq_seq, store_seq) = parse_publish_result(&value)?;
-                let registered = self.register_committed(
-                    &Committed {
-                        seq: store_seq,
-                        ops: mq_publish_ops(topic, key, payload, mq_seq),
-                    },
-                    false,
-                );
+                if let Some(batch) = &mut prepared.batch {
+                    set_mq_publish_sequence(batch, mq_seq);
+                }
+                let registered = self.register_committed(store_seq, prepared);
                 (mq_seq, store_seq, registered)
             };
             self.deliver_owned(registered.2)?;
@@ -2228,16 +2350,38 @@ impl FerroStore {
     }
 
     /// Later publishes on this handle. History is not replayed.
+    ///
+    /// A live receiver buffers at most 1024 records. If it falls behind or
+    /// its remote forwarder stops, it drains its buffered records and then
+    /// disconnects. Each handle retains at most 128 public subscriptions,
+    /// or fewer if the server advertises a smaller topic limit.
+    /// A subscription beyond that limit retires the oldest registered
+    /// public subscription, which can still drain its buffered records.
+    /// Connections to older servers that cannot unsubscribe accept at most
+    /// 128 distinct topics per connection and can reuse earlier topics.
+    /// Use a fresh subscription and consumer-group polling to recover
+    /// records from the durable log.
     pub fn subscribe_mq(&self, topic: &str) -> Receiver<MqRecord> {
         if let Inner::Remote(remote) = &self.inner {
             return remote.subscribe_topic(topic);
         }
-        let (tx, rx) = mpsc::channel();
-        lock_mutex(&self.subs)
-            .entry(topic.to_string())
-            .or_default()
-            .push(tx);
-        rx
+        self.subscribe_local_mq(
+            topic,
+            MqSubscriberOwner::Receiver {
+                limit: MQ_PUBLIC_SUBSCRIPTION_LIMIT,
+            },
+        )
+        .0
+    }
+
+    fn subscribe_local_mq(
+        &self,
+        topic: &str,
+        owner: MqSubscriberOwner,
+    ) -> (Receiver<MqRecord>, Weak<SyncSender<MqRecord>>) {
+        let (tx, rx) = mpsc::sync_channel(MQ_SUBSCRIBER_BUFFER);
+        let registration = lock_mutex(&self.subs).insert(topic, Arc::new(tx), owner);
+        (rx, registration)
     }
 
     /// Attach `adapter` in `mode`. A pending batch keeps the current adapter.
@@ -2248,7 +2392,7 @@ impl FerroStore {
     ) -> Result<(), StoreError> {
         self.refuse_reentry()?;
         let mut slot = lock_mutex(&self.sync);
-        if !slot.is_idle() {
+        if !slot.is_idle() || slot.admissions != 0 {
             return Err(backend(
                 "cannot attach a sync adapter while batches are pending",
             ));
@@ -2275,7 +2419,7 @@ impl FerroStore {
     pub fn detach_sync_adapter(&self) -> Result<(), StoreError> {
         self.refuse_reentry()?;
         let mut slot = lock_mutex(&self.sync);
-        if !slot.is_idle() {
+        if !slot.is_idle() || slot.admissions != 0 {
             return Err(backend(
                 "cannot detach a sync adapter while batches are pending",
             ));
@@ -2314,55 +2458,31 @@ impl FerroStore {
     /// outside every body, is not.
     pub fn sync_flush(&self) -> Result<u64, StoreError> {
         self.refuse_reentry()?;
-        let adapter = {
-            let slot = lock_mutex(&self.sync);
-            slot.adapter
-                .clone()
-                .ok_or_else(|| backend("no sync adapter is attached"))?
-        };
+        let mut slot = lock_mutex(&self.sync);
+        if slot.adapter.is_none() {
+            return Err(backend("no sync adapter is attached"));
+        }
         loop {
-            let batch = {
-                let mut slot = lock_mutex(&self.sync);
-                while slot.notify_in_flight {
-                    if slot.notify_owner == Some(std::thread::current().id()) {
-                        return Ok(slot.synced_seq);
-                    }
-                    slot = wait_mutex(&self.sync_cv, slot);
+            while slot.notify_in_flight {
+                if slot.notify_owner == Some(std::thread::current().id()) {
+                    return Ok(slot.synced_seq);
                 }
-                match slot.pending.first() {
-                    Some(batch) => {
-                        let batch = batch.clone();
-                        slot.notify_in_flight = true;
-                        slot.notify_owner = Some(std::thread::current().id());
-                        batch
-                    }
-                    None => return Ok(slot.synced_seq),
-                }
-            };
-            let result = self.call_on_commit(&adapter, &batch);
-            let mut slot = lock_mutex(&self.sync);
-            slot.notify_in_flight = false;
-            slot.notify_owner = None;
-            let failed = match result {
-                Ok(()) => {
-                    if slot
-                        .pending
-                        .first()
-                        .is_some_and(|pending| pending.seq == batch.seq)
-                    {
-                        slot.pending.remove(0);
-                        if batch.seq > slot.synced_seq {
-                            slot.synced_seq = batch.seq;
-                        }
-                    }
-                    None
-                }
-                Err(err) => Some(err),
-            };
-            self.sync_cv.notify_all();
-            if let Some(err) = failed {
-                return Err(err);
+                slot = wait_mutex(&self.sync_cv, slot);
             }
+            let Some(head) = slot.pending.front() else {
+                return Ok(slot.synced_seq);
+            };
+            let batch = Arc::clone(&head.batch);
+            let adapter = slot
+                .adapter
+                .clone()
+                .expect("queued sync batch has an adapter");
+            slot.notify_in_flight = true;
+            slot.notify_owner = Some(std::thread::current().id());
+            drop(slot);
+            self.call_on_commit(&adapter, batch)?;
+            drop(adapter);
+            slot = lock_mutex(&self.sync);
         }
     }
 
@@ -2456,7 +2576,7 @@ impl FerroStore {
             Inner::Memory(slot) => {
                 let registered = {
                     let _gate = lock_mutex(&self.commit_gate);
-                    let committed = {
+                    let (seq, prepared) = {
                         let mut state = lock_mutex(slot);
                         if state.last_seq != expected_seq {
                             return Ok(false);
@@ -2464,14 +2584,12 @@ impl FerroStore {
                         if ops.is_empty() {
                             return Ok(true);
                         }
-                        let owned = ops.to_vec();
-                        state::commit_ops(&mut state, &owned)?;
-                        Committed {
-                            seq: state.last_seq,
-                            ops: owned,
-                        }
+                        let (overlay, seq) = stage_ops(&state, ops)?;
+                        let prepared = self.prepare_sync(ops, silent)?;
+                        publish_overlay(&mut state, overlay, seq);
+                        (seq, prepared)
                     };
-                    self.register_committed(&committed, silent)
+                    self.register_committed(seq, prepared)
                 };
                 self.deliver_owned(registered)?;
                 Ok(true)
@@ -2589,15 +2707,18 @@ impl FerroStore {
                                 .last_seq
                                 .checked_add(1)
                                 .ok_or_else(|| backend("transaction sequence overflow"))?;
+                            let prepared = self.prepare_sync(&ops, silent)?;
                             publish_overlay(&mut state, overlay, seq);
-                            Some(Committed { seq, ops })
+                            Some((seq, prepared))
                         };
                         (result, committed)
                     };
-                    let seq = committed.as_ref().map(|committed| committed.seq);
-                    let registered = committed.as_ref().map_or(Registered::Nothing, |committed| {
-                        self.register_committed(committed, silent)
-                    });
+                    let (seq, registered) = match committed {
+                        Some((seq, prepared)) => {
+                            (Some(seq), self.register_committed(seq, prepared))
+                        }
+                        None => (None, Registered::Nothing),
+                    };
                     (result, seq, registered)
                 };
                 self.deliver_owned(registered)?;
@@ -2702,6 +2823,17 @@ impl FerroStore {
         ops: Vec<Op>,
         silent: bool,
     ) -> Result<Option<RemoteCommit>, StoreError> {
+        let prepared = match self.prepare_sync(&ops, silent) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                if let Some((session, _)) = session {
+                    remote
+                        .shared()
+                        .send_only("close_session", json!({"session": session}));
+                }
+                return Err(err);
+            }
+        };
         let (seq, server) = match remote.commit_txn(session, reads, &ops, silent) {
             Ok(None) => return Ok(None),
             Ok(Some(seq)) => (seq, None),
@@ -2713,7 +2845,7 @@ impl FerroStore {
             }
             Err(err) => return Err(err),
         };
-        let registered = self.register_committed(&Committed { seq, ops }, silent);
+        let registered = self.register_committed(seq, prepared);
         Ok(Some(RemoteCommit {
             seq,
             registered,
@@ -2789,19 +2921,16 @@ impl FerroStore {
             Inner::Memory(slot) => {
                 let (extra, registered) = {
                     let _gate = lock_mutex(&self.commit_gate);
-                    let (extra, committed) = {
+                    let (extra, seq, prepared) = {
                         let mut state = lock_mutex(slot);
                         let (op, extra) = build()?;
-                        apply_commit(&mut state, op.clone())?;
-                        (
-                            extra,
-                            Committed {
-                                seq: state.last_seq,
-                                ops: vec![op],
-                            },
-                        )
+                        let ops = std::slice::from_ref(&op);
+                        let (overlay, seq) = stage_ops(&state, ops)?;
+                        let prepared = self.prepare_sync(ops, silent)?;
+                        publish_overlay(&mut state, overlay, seq);
+                        (extra, seq, prepared)
                     };
-                    (extra, self.register_committed(&committed, silent))
+                    (extra, self.register_committed(seq, prepared))
                 };
                 self.deliver_owned(registered)?;
                 Ok(extra)
@@ -2979,7 +3108,7 @@ impl FerroStore {
             Inner::Memory(slot) => {
                 let (seq, registered) = {
                     let _gate = lock_mutex(&self.commit_gate);
-                    let committed = {
+                    let (seq, prepared) = {
                         let mut state = lock_mutex(slot);
                         if let Some(existing) = state.docs.get(&key.0, &key.1).cloned() {
                             return Ok(IfAbsent {
@@ -2993,19 +3122,13 @@ impl FerroStore {
                             id: key.1.clone(),
                             doc: doc.clone(),
                         };
-                        apply_commit(&mut state, op.clone())?;
-                        (state.last_seq, op)
+                        let ops = std::slice::from_ref(&op);
+                        let (overlay, seq) = stage_ops(&state, ops)?;
+                        let prepared = self.prepare_sync(ops, silent)?;
+                        publish_overlay(&mut state, overlay, seq);
+                        (seq, prepared)
                     };
-                    (
-                        committed.0,
-                        self.register_committed(
-                            &Committed {
-                                seq: committed.0,
-                                ops: vec![committed.1],
-                            },
-                            silent,
-                        ),
-                    )
+                    (seq, self.register_committed(seq, prepared))
                 };
                 self.deliver_owned(registered)?;
                 Ok(IfAbsent {
@@ -3096,23 +3219,36 @@ impl FerroStore {
                     "cannot apply sync batches while commits are pending",
                 ));
             }
-            let (seq, prepared, due) = publish_sync_batches(&self.inner, &batches)?;
+            let mut admission = (!silent).then(|| self.sync_admission());
+            let mut charges = Vec::new();
+            if let Some(admission) = &mut admission
+                && admission.enabled
+            {
+                for batch in &batches {
+                    let bytes = batch.queue_bytes();
+                    admission.charge(bytes)?;
+                    charges.push(bytes);
+                }
+            }
+            let (seq, _, due) = publish_sync_batches(&self.inner, &batches)?;
             let mut slot = lock_mutex(&self.sync);
             if silent {
-                if slot.is_idle() && seq > slot.synced_seq {
-                    slot.synced_seq = seq;
+                if slot.is_idle() {
+                    slot.synced_seq = slot.synced_seq.max(seq);
                 }
                 (seq, false, due)
+            } else if charges.is_empty() {
+                (seq, false, due)
             } else {
-                let queue = slot.adapter.is_some() && slot.mode.is_some();
-                let flush = queue && slot.mode == Some(SyncMode::WriteThrough);
-                if queue {
-                    // The batches as they came in, not as applied: a reserved
-                    // op this store dropped is still the next store's to
-                    // judge, and a batch whose every op was dropped must not
-                    // go out empty.
-                    debug_assert_eq!(prepared.len(), batches.len());
-                    slot.pending.extend(batches);
+                let flush = slot.mode == Some(SyncMode::WriteThrough);
+                for (batch, bytes) in batches.into_iter().zip(charges) {
+                    slot.pending.push_back(QueuedSync {
+                        batch: Arc::new(batch),
+                        bytes,
+                    });
+                }
+                if let Some(admission) = &mut admission {
+                    admission.bytes = 0;
                 }
                 (seq, flush, due)
             }
@@ -3132,91 +3268,131 @@ impl FerroStore {
         Ok(seq)
     }
 
-    /// Caller holds the commit gate and no document lock. Does not call `on_commit`.
-    fn register_committed(&self, committed: &Committed, silent: bool) -> Registered {
-        self.register_committed_for(committed, silent, std::thread::current().id())
+    /// Caller holds the commit gate. The admission also covers the adapter-disabled
+    /// case so an adapter cannot attach between the capacity check and publication.
+    fn sync_admission(&self) -> SyncAdmission<'_> {
+        let mut slot = lock_mutex(&self.sync);
+        slot.admissions += 1;
+        SyncAdmission {
+            sync: &self.sync,
+            enabled: slot.adapter.is_some() && slot.mode.is_some(),
+            bytes: 0,
+        }
     }
 
-    /// [`Self::register_committed`] for a commit whose `on_commit` runs on
-    /// `owner`: a group's leader registers each member's commit, and the
-    /// member sends it (spec §4.3).
+    fn prepare_sync(&self, ops: &[Op], silent: bool) -> Result<PreparedSync<'_>, StoreError> {
+        self.prepare_sync_with(
+            silent,
+            || Self::outbound_queue_bytes(ops),
+            || Self::outbound_batch(ops),
+        )
+    }
+
+    fn prepare_sync_with(
+        &self,
+        silent: bool,
+        estimate: impl FnOnce() -> usize,
+        build_batch: impl FnOnce() -> SyncBatch,
+    ) -> Result<PreparedSync<'_>, StoreError> {
+        let mut admission = (!silent).then(|| self.sync_admission());
+        let mut batch = None;
+        if let Some(admission) = &mut admission
+            && admission.enabled
+        {
+            let bytes = estimate();
+            admission.charge(bytes)?;
+            let prepared = build_batch();
+            debug_assert!(prepared.queue_bytes() <= bytes);
+            batch = Some(prepared);
+        }
+        Ok(PreparedSync { admission, batch })
+    }
+
+    fn outbound_queue_bytes(ops: &[Op]) -> usize {
+        sync::batch_queue_bytes(ops.len(), ops.iter().map(sync::op_heap_bytes))
+    }
+
+    fn outbound_batch(ops: &[Op]) -> SyncBatch {
+        SyncBatch {
+            seq: 0,
+            ops: ops.iter().map(SyncOp::from_op).collect(),
+        }
+    }
+
+    /// Caller holds the commit gate. Registration only transfers already admitted
+    /// bytes, and adapter delivery runs on the committing thread outside the gate.
+    fn register_committed(&self, seq: u64, prepared: PreparedSync<'_>) -> Registered {
+        self.register_committed_for(seq, prepared, std::thread::current().id())
+    }
+
     fn register_committed_for(
         &self,
-        committed: &Committed,
-        silent: bool,
+        seq: u64,
+        mut prepared: PreparedSync<'_>,
         owner: ThreadId,
     ) -> Registered {
-        if committed.ops.is_empty() {
-            return Registered::Nothing;
-        }
-        {
-            let mut slot = lock_mutex(&self.sync);
-            if silent {
-                if slot.is_idle() && committed.seq > slot.synced_seq {
-                    slot.synced_seq = committed.seq;
-                }
-                return Registered::Nothing;
-            }
-            if slot.adapter.is_none() || slot.mode.is_none() {
-                return Registered::Nothing;
-            }
-        }
-        // Only a batch that is queued or sent is built: it clones every op,
-        // vector and column bytes included, and a group's leader builds its
-        // members' under the gate, the write mutex and the `flock`. It is
-        // built with the sync mutex released; the slot as the second lock
-        // finds it decides where the batch goes.
-        let batch = SyncBatch {
-            seq: committed.seq,
-            ops: committed.ops.iter().map(SyncOp::from_op).collect(),
-        };
         let mut slot = lock_mutex(&self.sync);
-        let (Some(adapter), Some(mode)) = (slot.adapter.clone(), slot.mode) else {
+        let Some(admission) = &mut prepared.admission else {
+            if slot.is_idle() {
+                slot.synced_seq = slot.synced_seq.max(seq);
+            }
             return Registered::Nothing;
         };
-        match mode {
-            SyncMode::WriteThrough => {
-                if !slot.is_idle() {
-                    let seq = batch.seq;
-                    slot.pending.push(batch);
-                    Registered::Queued(seq)
-                } else {
-                    slot.notify_in_flight = true;
-                    slot.notify_owner = Some(owner);
-                    Registered::Owned(adapter, batch)
-                }
-            }
-            SyncMode::WriteBehind | SyncMode::LocalCache | SyncMode::CloudPreCache => {
-                slot.pending.push(batch);
-                Registered::Nothing
-            }
+        let Some(mut batch) = prepared.batch else {
+            return Registered::Nothing;
+        };
+        batch.seq = seq;
+        let batch = Arc::new(batch);
+        let idle = slot.is_idle();
+        slot.pending.push_back(QueuedSync {
+            batch: Arc::clone(&batch),
+            bytes: std::mem::take(&mut admission.bytes),
+        });
+        if slot.mode != Some(SyncMode::WriteThrough) {
+            return Registered::Nothing;
+        }
+        if idle {
+            let adapter = slot
+                .adapter
+                .clone()
+                .expect("admitted sync batch has an adapter");
+            slot.notify_in_flight = true;
+            slot.notify_owner = Some(owner);
+            Registered::Owned(adapter, batch)
+        } else {
+            Registered::Queued(seq)
         }
     }
 
-    /// Run `adapter.on_commit(batch)` for a caller that has set `notify_in_flight`.
-    ///
-    /// If the adapter panics, the flag, the owner and the queue are put right before the panic
-    /// goes on: the batch stays queued, so a later `sync_flush` sends it. Without this, the flag
-    /// would stay set for good and every other thread's `sync_flush` would wait on `sync_cv`
-    /// forever, while `attach`, `detach` and `sync_pull` would refuse for good.
+    /// The notify owner keeps the head in the deque during the callback. Failures
+    /// and panics leave it there for retry. No store lock is held across the call.
     fn call_on_commit(
         &self,
         adapter: &Arc<dyn SyncAdapter>,
-        batch: &SyncBatch,
+        batch: Arc<SyncBatch>,
     ) -> Result<(), StoreError> {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| adapter.on_commit(batch))) {
-            Ok(result) => result,
-            Err(payload) => {
-                let mut slot = lock_mutex(&self.sync);
-                slot.notify_in_flight = false;
-                slot.notify_owner = None;
-                if !slot.pending.iter().any(|p| p.seq == batch.seq) {
-                    slot.pending.insert(0, batch.clone());
-                }
-                self.sync_cv.notify_all();
-                drop(slot);
-                std::panic::resume_unwind(payload)
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| adapter.on_commit(&batch)));
+        let seq = batch.seq;
+        drop(batch);
+        {
+            let mut slot = lock_mutex(&self.sync);
+            if matches!(result, Ok(Ok(()))) {
+                let sent = slot
+                    .pending
+                    .pop_front()
+                    .expect("notify owns the queue head");
+                debug_assert_eq!(sent.batch.seq, seq);
+                slot.used_bytes -= sent.bytes;
+                slot.synced_seq = slot.synced_seq.max(seq);
             }
+            slot.notify_in_flight = false;
+            slot.notify_owner = None;
+            self.sync_cv.notify_all();
+        }
+        match result {
+            Ok(result) => result,
+            Err(payload) => std::panic::resume_unwind(payload),
         }
     }
 
@@ -3246,31 +3422,11 @@ impl FerroStore {
 
     /// [`Self::deliver_owned`] with the adapter's own error.
     fn deliver_registered(&self, registered: Registered) -> Result<(), StoreError> {
-        let (adapter, batch) = match registered {
-            Registered::Nothing => return Ok(()),
-            Registered::Queued(seq) => return self.drain_through(seq),
-            Registered::Owned(adapter, batch) => (adapter, batch),
-        };
-        let result = self.call_on_commit(&adapter, &batch);
-        let mut slot = lock_mutex(&self.sync);
-        slot.notify_in_flight = false;
-        slot.notify_owner = None;
-        match result {
-            Ok(()) => {
-                if batch.seq > slot.synced_seq {
-                    slot.synced_seq = batch.seq;
-                }
-            }
-            Err(err) => {
-                if !slot.pending.iter().any(|pending| pending.seq == batch.seq) {
-                    slot.pending.insert(0, batch);
-                }
-                self.sync_cv.notify_all();
-                return Err(err);
-            }
+        match registered {
+            Registered::Nothing => Ok(()),
+            Registered::Queued(seq) => self.drain_through(seq),
+            Registered::Owned(adapter, batch) => self.call_on_commit(&adapter, batch),
         }
-        self.sync_cv.notify_all();
-        Ok(())
     }
 
     /// Send queued batches, oldest first, with [`Self::sync_flush`] (which
@@ -3295,14 +3451,7 @@ impl FerroStore {
     }
 
     fn notify(&self, topic: &str, record: &MqRecord) {
-        let mut subs = lock_mutex(&self.subs);
-        let Some(senders) = subs.get_mut(topic) else {
-            return;
-        };
-        senders.retain(|sender| sender.send(record.clone()).is_ok());
-        if senders.is_empty() {
-            subs.remove(topic);
-        }
+        lock_mutex(&self.subs).retain(topic, |sender| sender.try_send(record.clone()).is_ok());
     }
 }
 
@@ -3372,19 +3521,71 @@ fn parse_if_absent(value: &Value) -> Result<(bool, Value, Option<u64>), StoreErr
     Ok((true, doc, Some(store_seq)))
 }
 
-fn mq_publish_ops(topic: &str, key: &str, payload: &Value, mq_seq: u64) -> Vec<Op> {
-    vec![
-        Op::Put {
-            collection: mq_message_collection(topic),
-            id: mq_seq.to_string(),
-            doc: json!({"seq": mq_seq, "key": key, "payload": payload}),
+// The server allocates the message sequence. Reserve space for any u64 key.
+const MQ_SEQUENCE_DIGITS: usize = 20;
+
+fn mq_publish_queue_bytes(topic: &str, key: &str, payload: &Value) -> usize {
+    use sync::{JSON_OBJECT_BYTES, allocation_bytes, object_entry_bytes, value_heap_bytes};
+
+    let message = allocation_bytes(state::MQ_MESSAGE_PREFIX.len().saturating_add(topic.len()))
+        .saturating_add(allocation_bytes(MQ_SEQUENCE_DIGITS))
+        .saturating_add(JSON_OBJECT_BYTES)
+        .saturating_add(object_entry_bytes("seq".len()))
+        .saturating_add(object_entry_bytes("key".len()))
+        .saturating_add(object_entry_bytes("payload".len()))
+        .saturating_add(allocation_bytes(key.len()))
+        .saturating_add(value_heap_bytes(payload));
+    let high_water = allocation_bytes(
+        state::MQ_HIGH_WATER_PREFIX
+            .len()
+            .saturating_add(topic.len()),
+    )
+    .saturating_add(allocation_bytes(MQ_HIGH_WATER_ID.len()))
+    .saturating_add(JSON_OBJECT_BYTES)
+    .saturating_add(object_entry_bytes("seq".len()));
+    sync::batch_queue_bytes(2, [message, high_water].into_iter())
+}
+
+fn mq_publish_batch(topic: &str, key: &str, payload: &Value) -> SyncBatch {
+    let message = serde_json::Map::from_iter([
+        ("seq".to_owned(), Value::from(0)),
+        ("key".to_owned(), Value::String(key.to_owned())),
+        ("payload".to_owned(), payload.clone()),
+    ]);
+    SyncBatch {
+        seq: 0,
+        ops: vec![
+            SyncOp::PutDoc {
+                collection: mq_message_collection(topic),
+                id: String::with_capacity(MQ_SEQUENCE_DIGITS),
+                doc: Value::Object(message),
+            },
+            SyncOp::PutDoc {
+                collection: mq_hw_collection(topic),
+                id: MQ_HIGH_WATER_ID.to_owned(),
+                doc: json!({"seq": 0}),
+            },
+        ],
+    }
+}
+
+fn set_mq_publish_sequence(batch: &mut SyncBatch, sequence: u64) {
+    use std::fmt::Write as _;
+
+    let [
+        SyncOp::PutDoc {
+            id, doc: message, ..
         },
-        Op::Put {
-            collection: mq_hw_collection(topic),
-            id: MQ_HIGH_WATER_ID.to_string(),
-            doc: json!({"seq": mq_seq}),
+        SyncOp::PutDoc {
+            doc: high_water, ..
         },
-    ]
+    ] = batch.ops.as_mut_slice()
+    else {
+        unreachable!("the prepared MQ batch contains a message and its high-water");
+    };
+    write!(id, "{sequence}").expect("writing to a String cannot fail");
+    message["seq"] = Value::from(sequence);
+    high_water["seq"] = Value::from(sequence);
 }
 
 struct PreparedBatch {

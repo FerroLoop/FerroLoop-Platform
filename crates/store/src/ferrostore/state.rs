@@ -1226,12 +1226,15 @@ pub(super) fn tokenize(text: &str) -> Vec<String> {
 /// cannot reuse a sequence.
 pub(super) const MQ_HIGH_WATER_ID: &str = "high_water";
 
+pub(super) const MQ_MESSAGE_PREFIX: &str = "mq:";
+pub(super) const MQ_HIGH_WATER_PREFIX: &str = "mq_hw:";
+
 pub(super) fn mq_message_collection(topic: &str) -> String {
-    format!("mq:{topic}")
+    [MQ_MESSAGE_PREFIX, topic].concat()
 }
 
 pub(super) fn mq_hw_collection(topic: &str) -> String {
-    format!("mq_hw:{topic}")
+    [MQ_HIGH_WATER_PREFIX, topic].concat()
 }
 
 /// The next message sequence for `topic`, read through `txn`.
@@ -1259,7 +1262,7 @@ pub(super) fn next_mq_seq_for_memory(txn: &Txn, topic: &str) -> Result<u64, Stor
         .ok_or_else(|| backend("mq sequence overflow"))
 }
 
-fn mq_high_water(txn: &Txn, topic: &str) -> Result<Option<u64>, StoreError> {
+pub(super) fn mq_high_water(txn: &Txn, topic: &str) -> Result<Option<u64>, StoreError> {
     let Some(doc) = txn.get(&mq_hw_collection(topic), MQ_HIGH_WATER_ID) else {
         return Ok(None);
     };

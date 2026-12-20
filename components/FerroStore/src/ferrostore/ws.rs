@@ -5,6 +5,7 @@
 //! Server frames are not. There is no 4-byte length prefix inside the payload.
 
 use super::layout::backend;
+use super::server::FrameWriteError;
 use fl_core::StoreError;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -189,28 +190,42 @@ pub(super) fn write_frame<S: Write>(
     opcode: u8,
     payload: &[u8],
 ) -> Result<(), StoreError> {
+    write_frame_classified(stream, client, opcode, payload).map_err(StoreError::from)
+}
+
+pub(super) fn write_frame_classified<S: Write>(
+    stream: &mut S,
+    client: bool,
+    opcode: u8,
+    payload: &[u8],
+) -> Result<(), FrameWriteError> {
     if payload.len() > MAX_PAYLOAD {
-        return Err(backend("frame length is outside 1..=16MiB"));
+        return Err(FrameWriteError::Rejected(backend(
+            "frame length is outside 1..=16MiB",
+        )));
     }
     let mut buf = Vec::with_capacity(14 + payload.len());
     buf.push(0x80 | opcode);
     let mask_bit: u8 = if client { 0x80 } else { 0 };
     let len = payload.len();
     if len < 126 {
-        let small = u8::try_from(len).map_err(|_| backend("frame length exceeds u8"))?;
+        let small = u8::try_from(len)
+            .map_err(|_| FrameWriteError::Rejected(backend("frame length exceeds u8")))?;
         buf.push(mask_bit | small);
     } else if len <= usize::from(u16::MAX) {
-        let medium = u16::try_from(len).map_err(|_| backend("frame length exceeds u16"))?;
+        let medium = u16::try_from(len)
+            .map_err(|_| FrameWriteError::Rejected(backend("frame length exceeds u16")))?;
         buf.push(mask_bit | 126);
         buf.extend_from_slice(&medium.to_be_bytes());
     } else {
         buf.push(mask_bit | 127);
-        let wide = u64::try_from(len).map_err(|_| backend("frame length exceeds u64"))?;
+        let wide = u64::try_from(len)
+            .map_err(|_| FrameWriteError::Rejected(backend("frame length exceeds u64")))?;
         buf.extend_from_slice(&wide.to_be_bytes());
     }
     if client {
         let mut mask = [0u8; 4];
-        random_bytes(&mut mask)?;
+        random_bytes(&mut mask).map_err(FrameWriteError::Rejected)?;
         buf.extend_from_slice(&mask);
         for (i, byte) in payload.iter().enumerate() {
             buf.push(byte ^ mask[i & 3]);
@@ -218,7 +233,7 @@ pub(super) fn write_frame<S: Write>(
     } else {
         buf.extend_from_slice(payload);
     }
-    stream.write_all(&buf).map_err(backend)?;
+    stream.write_all(&buf).map_err(FrameWriteError::Transport)?;
     Ok(())
 }
 

@@ -68,6 +68,8 @@ mod tests_retry;
 #[cfg(test)]
 mod tests_session;
 #[cfg(test)]
+mod tests_sync_budget;
+#[cfg(test)]
 mod tests_tls;
 #[cfg(test)]
 mod tests_track0;
@@ -127,15 +129,18 @@ pub(crate) const RECOVERY_ENGINE: u32 = layout::ENGINE_SNAPSHOT_WAL;
 pub use server::FerroStoreServer;
 pub use session::ReplayCacheStats;
 pub use state::MqRecord;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 
 const MQ_SUBSCRIBER_BUFFER: usize = 1024;
+// A plain std receiver cannot notify its sender when dropped on a quiet topic.
+// Bound retained public queues independently of server-owned forwarders.
+const MQ_PUBLIC_SUBSCRIPTION_LIMIT: usize = 128;
 use std::thread::ThreadId;
 pub use sync::{EnvelopeKind, RecordEnvelope, SyncAdapter, SyncBatch, SyncMode, SyncOp};
 pub use transaction::Transaction;
@@ -252,7 +257,12 @@ struct SyncSlot {
     mode: Option<SyncMode>,
     adapter: Option<Arc<dyn SyncAdapter>>,
     synced_seq: u64,
-    pending: Vec<SyncBatch>,
+    pending: VecDeque<QueuedSync>,
+    /// Includes admitted commits awaiting publication and the head during delivery.
+    used_bytes: usize,
+    admissions: usize,
+    #[cfg(test)]
+    budget_override: Option<usize>,
     /// `on_commit` is running. Another thread's `sync_flush` waits until this is clear.
     notify_in_flight: bool,
     /// Thread that set `notify_in_flight`. Cleared with the flag.
@@ -264,9 +274,15 @@ struct SyncSlot {
 }
 
 impl SyncSlot {
-    /// No queued batch and no `on_commit` running. A batch that a notify owns is
-    /// in neither `pending` nor `synced_seq` until the notify returns, so a check
-    /// of `pending` alone would call that window idle.
+    fn budget(&self) -> usize {
+        #[cfg(test)]
+        if let Some(limit) = self.budget_override {
+            return limit;
+        }
+        SYNC_QUEUE_BUDGET_BYTES
+    }
+
+    /// No committed batch awaiting delivery and no incompatible operation in flight.
     fn is_idle(&self) -> bool {
         self.pending.is_empty()
             && !self.notify_in_flight
@@ -275,9 +291,54 @@ impl SyncSlot {
     }
 }
 
-struct Committed {
-    seq: u64,
-    ops: Vec<Op>,
+const SYNC_QUEUE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+struct QueuedSync {
+    batch: Arc<SyncBatch>,
+    bytes: usize,
+}
+
+struct PreparedSync<'a> {
+    admission: Option<SyncAdmission<'a>>,
+    batch: Option<SyncBatch>,
+}
+
+/// Pins the adapter selection without holding its mutex across a publish or RPC.
+/// A failed publish, conflict or unwind releases the reserved bytes.
+struct SyncAdmission<'a> {
+    sync: &'a Mutex<SyncSlot>,
+    enabled: bool,
+    bytes: usize,
+}
+
+impl SyncAdmission<'_> {
+    fn charge(&mut self, bytes: usize) -> Result<(), StoreError> {
+        let mut slot = lock_mutex(self.sync);
+        let limit = slot.budget();
+        if bytes > limit.saturating_sub(self.bytes) {
+            let total = self.bytes.saturating_add(bytes);
+            return Err(backend(format!(
+                "sync queue batch exceeds the {limit}-byte limit (needs {total} bytes); reduce the batch size"
+            )));
+        }
+        if bytes > limit.saturating_sub(slot.used_bytes) {
+            return Err(backend(format!(
+                "sync queue byte budget exhausted (need {bytes} bytes, {} of {limit} bytes charged). Flush pending sync batches and retry",
+                slot.used_bytes
+            )));
+        }
+        slot.used_bytes += bytes;
+        self.bytes += bytes;
+        Ok(())
+    }
+}
+
+impl Drop for SyncAdmission<'_> {
+    fn drop(&mut self) {
+        let mut slot = lock_mutex(self.sync);
+        slot.used_bytes -= self.bytes;
+        slot.admissions -= 1;
+    }
 }
 
 /// What registering a commit with the sync adapter leaves its committer to
@@ -291,7 +352,7 @@ enum Registered {
     /// `WriteThrough` with nothing queued or in flight: the committer owns
     /// the notify (`notify_in_flight` is set for its thread) and sends the
     /// batch itself.
-    Owned(Arc<dyn SyncAdapter>, SyncBatch),
+    Owned(Arc<dyn SyncAdapter>, Arc<SyncBatch>),
     /// `WriteThrough` behind a queued batch or a notify in flight: the batch
     /// was queued at this sequence, and the committer drains the queue until
     /// it is sent.
@@ -1371,6 +1432,68 @@ impl Txn {
     }
 }
 
+#[derive(Clone, Copy)]
+enum MqSubscriberOwner {
+    Receiver { limit: usize },
+    Forwarder,
+}
+
+struct MqSubscribers<T> {
+    topics: HashMap<String, Vec<Arc<T>>>,
+    public: VecDeque<(String, Weak<T>)>,
+}
+
+impl<T> Default for MqSubscribers<T> {
+    fn default() -> Self {
+        Self {
+            topics: HashMap::new(),
+            public: VecDeque::new(),
+        }
+    }
+}
+
+impl<T> MqSubscribers<T> {
+    fn insert(&mut self, topic: &str, subscriber: Arc<T>, owner: MqSubscriberOwner) -> Weak<T> {
+        let registration = Arc::downgrade(&subscriber);
+        self.track_public(topic, &registration, owner);
+        self.topics
+            .entry(topic.to_owned())
+            .or_default()
+            .push(subscriber);
+        registration
+    }
+
+    fn track_public(&mut self, topic: &str, registration: &Weak<T>, owner: MqSubscriberOwner) {
+        if let MqSubscriberOwner::Receiver { limit } = owner {
+            self.public.retain(|(_, entry)| entry.strong_count() != 0);
+            if self.public.len() == limit
+                && let Some((old_topic, oldest)) = self.public.pop_front()
+            {
+                self.remove(&old_topic, &oldest);
+            }
+            self.public
+                .push_back((topic.to_owned(), registration.clone()));
+        }
+    }
+
+    /// Returns whether this removal left the topic without subscribers.
+    fn remove(&mut self, topic: &str, registration: &Weak<T>) -> bool {
+        self.retain(topic, |entry| Arc::as_ptr(entry) != registration.as_ptr())
+    }
+
+    /// Returns whether this removal left the topic without subscribers.
+    fn retain(&mut self, topic: &str, keep: impl FnMut(&Arc<T>) -> bool) -> bool {
+        if let Some(entries) = self.topics.get_mut(topic) {
+            entries.retain(keep);
+            if entries.is_empty() {
+                self.topics.remove(topic);
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Document store and FerroMQ log.
 ///
 /// `mem://` keeps the map in this process. `file://` is a `.fls` container:
@@ -1379,7 +1502,7 @@ impl Txn {
 /// [`Self::auto`] is that client when the default socket is listening, and [`Self::open`] otherwise.
 pub struct FerroStore {
     inner: Inner,
-    subs: Mutex<HashMap<String, Vec<SyncSender<MqRecord>>>>,
+    subs: Mutex<MqSubscribers<SyncSender<MqRecord>>>,
     mq_runtime: Mutex<mq_runtime::Runtime>,
     mq_busy_cv: Condvar,
     mq_used: AtomicBool,
@@ -1459,7 +1582,7 @@ impl FerroStore {
     fn assemble(inner: Inner, label: String) -> Self {
         Self {
             inner,
-            subs: Mutex::new(HashMap::new()),
+            subs: Mutex::default(),
             mq_runtime: Mutex::new(mq_runtime::Runtime::default()),
             mq_busy_cv: Condvar::new(),
             mq_used: AtomicBool::new(false),
@@ -1619,54 +1742,195 @@ impl FerroStore {
         Ok(())
     }
 
-    /// Persist owner-local Adaptive payloads, buffered acknowledgements, and high-water marks.
-    /// This runs without the MQ mutex; the caller retains an `MqBusyGuard` until finalization.
+    /// The caller holds the MQ claim across staging, commits, and finalization.
     fn mq_persist_snapshots(
         &self,
         snapshots: &[(String, mq_runtime::Topic)],
-        extra: Option<(&str, &MqRecord)>,
+        extra: Option<&MqPublish<'_>>,
     ) -> Result<(usize, Option<u64>), StoreError> {
-        let count = snapshots
-            .iter()
-            .map(|(_, state)| {
-                state
-                    .messages
-                    .values()
-                    .filter(|entry| entry.durability == MqDurability::Adaptive)
-                    .count()
-            })
-            .sum();
-        let (_, committed) = self.with_write_outcome(|txn| {
+        // Keep the adapter selection stable across the capacity check and every chunk.
+        let admission = self.sync_admission();
+        let limit = admission.enabled.then(|| lock_mutex(&self.sync).budget());
+        let extra_heaps = limit.and_then(|_| extra.map(MqPublish::op_heaps));
+        if limit
+            .is_some_and(|limit| mq_snapshots_exceed_limit(snapshots, extra, extra_heaps, limit))
+        {
+            // The whole transaction would validate every high-water before deciding to split.
+            // Keep that check ahead of the first chunk even when payload staging can be skipped.
+            let txn = Txn::new(self.read_state()?);
             for (topic, state) in snapshots {
-                for entry in state.messages.values().filter(|entry| entry.durability == MqDurability::Adaptive) {
-                    txn.put(mq_message_collection(topic), entry.record.seq.to_string(), json!({"seq":entry.record.seq,"key":entry.record.key,"payload":entry.record.payload}));
-                }
-                for (group, seqs) in &state.acks {
-                    for seq in seqs {
-                        txn.put(format!("mq_ack:{topic}:{group}"), seq.to_string(), json!({"seq":seq}));
-                    }
-                }
-                if state.high_water > state.persisted_high_water || !state.acks.is_empty() || state.messages.values().any(|entry| entry.durability == MqDurability::Adaptive) {
-                    let collection = mq_hw_collection(topic);
-                    let existing = match txn.get(&collection, MQ_HIGH_WATER_ID) {
-                        Some(doc) => doc.get("seq").and_then(Value::as_u64).ok_or_else(|| corrupt(format!("mq high-water for {topic} has no seq")))?,
-                        None => 0,
-                    };
-                    txn.put(collection, MQ_HIGH_WATER_ID.to_owned(), json!({"seq":existing.max(state.high_water)}));
+                if mq_snapshot_high_water(topic, state, extra).is_some() {
+                    state::mq_high_water(&txn, topic)?;
                 }
             }
-            if let Some((topic, record)) = extra {
-                txn.put(mq_message_collection(topic), record.seq.to_string(), json!({"seq":record.seq,"key":record.key,"payload":record.payload}));
-                txn.put(mq_hw_collection(topic), MQ_HIGH_WATER_ID.to_owned(), json!({"seq":record.seq}));
+        } else if let Some(result) =
+            self.mq_write_with_limit(limit, |txn| mq_stage_snapshots(txn, snapshots, extra))
+        {
+            let count = if result.is_ok() || matches!(&result, Err(StoreError::Undelivered { .. }))
+            {
+                self.mq_finalize_snapshots(snapshots)
+            } else {
+                0
+            };
+            return result.map(|seq| (count, seq));
+        }
+
+        let limit = limit.expect("only adapted MQ writes have a sync limit");
+        // An impossible publish must fail before the split can commit older work.
+        if let Some(bytes) =
+            extra_heaps.map(|heaps| sync::batch_queue_bytes(heaps.len(), heaps.into_iter()))
+            && bytes > limit
+        {
+            return Err(backend(format!(
+                "sync queue batch exceeds the {limit}-byte limit (needs {bytes} bytes); reduce the batch size"
+            )));
+        }
+        let mut parts = Vec::new();
+        for (topic, state) in snapshots {
+            let mut high_water = state.persisted_high_water;
+            // Persist ACKs before their payloads so a replica cannot read already ACKed work.
+            for part in mq_snapshot_entries(state) {
+                high_water = high_water.max(part.seq());
+                parts.push((topic.as_str(), part));
             }
-            Ok(())
+            if state.high_water > high_water {
+                parts.push((topic.as_str(), MqSpillPart::HighWater(state.high_water)));
+            }
+        }
+
+        let count = self.mq_persist_parts(&parts, limit).map_err(|error| {
+            if extra.is_some() && matches!(error, StoreError::Undelivered { .. }) {
+                // A receipt for earlier work must not claim that this publish committed.
+                backend(format!(
+                    "publish did not commit; earlier MQ spill failed: {error}"
+                ))
+            } else {
+                error
+            }
         })?;
-        Ok((count, committed))
+        if let Some(publish) = extra {
+            let (_, seq) = self.write_local(false, |txn| {
+                publish.stage(txn);
+                Ok(())
+            })?;
+            return Ok((count, seq));
+        }
+        Ok((count, None))
     }
 
-    fn mq_finalize_snapshots(&self, snapshots: &[(String, mq_runtime::Topic)]) {
+    /// `None` means the whole batch is too large even with an empty sync queue.
+    /// Other failures, including temporary budget exhaustion, retain their normal semantics.
+    fn mq_write_with_limit(
+        &self,
+        limit: Option<usize>,
+        mut stage: impl FnMut(&mut Txn) -> Result<(), StoreError>,
+    ) -> Option<Result<Option<u64>, StoreError>> {
+        let mut too_large = false;
+        let result = self.write_local(false, |txn| {
+            stage(txn)?;
+            if let Some(limit) = limit
+                && !txn.ops.is_empty()
+                && Self::outbound_queue_bytes(&txn.ops) > limit
+            {
+                too_large = true;
+                return Err(backend(format!(
+                    "MQ spill exceeds the {limit}-byte sync queue limit"
+                )));
+            }
+            Ok(())
+        });
+        (!too_large).then_some(result.map(|(_, seq)| seq))
+    }
+
+    fn mq_persist_parts(
+        &self,
+        parts: &[(&str, MqSpillPart<'_>)],
+        limit: usize,
+    ) -> Result<usize, StoreError> {
+        if parts.is_empty() {
+            return Ok(0);
+        }
+        let heaps = parts.iter().flat_map(|(topic, part)| {
+            [
+                part.op_heap_lower_bound(topic),
+                Some(mq_high_water_heap_bytes(topic)),
+            ]
+            .into_iter()
+            .flatten()
+        });
+        let result = if mq_spill_exceeds_limit(heaps, limit) {
+            None
+        } else {
+            self.mq_write_with_limit(Some(limit), |txn| {
+                for (topic, part) in parts {
+                    match part {
+                        MqSpillPart::Ack { group, seq } => mq_stage_ack(txn, topic, group, *seq),
+                        MqSpillPart::Message(record) => {
+                            mq_stage_message(txn, topic, record.seq, &record.key, &record.payload)
+                        }
+                        MqSpillPart::HighWater(_) => {}
+                    }
+                    mq_stage_high_water(txn, topic, part.seq())?;
+                }
+                Ok(())
+            })
+        };
+        match result {
+            Some(result) => {
+                if result.is_ok() || matches!(&result, Err(StoreError::Undelivered { .. })) {
+                    let count = self.mq_finalize_parts(parts);
+                    return result.map(|_| count);
+                }
+                result.map(|_| 0)
+            }
+            None if parts.len() > 1 => {
+                let (first, rest) = parts.split_at(parts.len() / 2);
+                let count = self.mq_persist_parts(first, limit)?;
+                Ok(count + self.mq_persist_parts(rest, limit)?)
+            }
+            None => Err(backend(format!(
+                "MQ spill entry exceeds the {limit}-byte sync queue limit"
+            ))),
+        }
+    }
+
+    fn mq_finalize_parts(&self, parts: &[(&str, MqSpillPart<'_>)]) -> usize {
+        let mut mq = lock_mutex(&self.mq_runtime);
+        let mut flushed = 0;
+        let mut removed_acks = 0;
+        for (topic, part) in parts {
+            let state = mq.topics.get_mut(*topic).expect("claimed MQ topic");
+            state.persisted_high_water = state.persisted_high_water.max(part.seq());
+            match part {
+                MqSpillPart::Ack { group, seq } => {
+                    let acks = state.acks.get_mut(*group).expect("claimed MQ ACK group");
+                    if acks.remove(seq) {
+                        removed_acks += 1;
+                    }
+                    if acks.is_empty() {
+                        state.acks.remove(*group);
+                    }
+                }
+                MqSpillPart::Message(record) => {
+                    let removed = state
+                        .messages
+                        .remove(&record.seq)
+                        .expect("claimed MQ message");
+                    state.memory_bytes -= removed.bytes;
+                    state.spilled_messages_total = state.spilled_messages_total.saturating_add(1);
+                    flushed += 1;
+                }
+                MqSpillPart::HighWater(_) => {}
+            }
+        }
+        mq.acks -= removed_acks;
+        flushed
+    }
+
+    fn mq_finalize_snapshots(&self, snapshots: &[(String, mq_runtime::Topic)]) -> usize {
         let mut mq = lock_mutex(&self.mq_runtime);
         let mut removed_acks = 0usize;
+        let mut flushed = 0;
         for (name, snapshot) in snapshots {
             if let Some(state) = mq.topics.get_mut(name) {
                 for entry in snapshot
@@ -1678,6 +1942,7 @@ impl FerroStore {
                         state.memory_bytes -= removed.bytes;
                     }
                     state.spilled_messages_total = state.spilled_messages_total.saturating_add(1);
+                    flushed += 1;
                 }
                 removed_acks = removed_acks
                     .saturating_add(state.acks.values().map(|seqs| seqs.len()).sum::<usize>());
@@ -1686,6 +1951,7 @@ impl FerroStore {
             }
         }
         mq.acks = mq.acks.saturating_sub(removed_acks);
+        flushed
     }
 
     /// Opportunistically spill Adaptive work when owner-wide pressure crosses a watermark.
@@ -1765,22 +2031,16 @@ impl FerroStore {
             }
             MqTierDecision::Spill => {}
         }
-        match self.mq_persist_snapshots(&snapshots, None) {
-            Ok((count, _)) => {
-                self.mq_finalize_snapshots(&snapshots);
-                Ok(count)
-            }
-            Err(error @ StoreError::Undelivered { .. }) => {
-                self.mq_finalize_snapshots(&snapshots);
-                Err(error)
-            }
-            Err(error) => Err(error),
-        }
+        self.mq_persist_snapshots(&snapshots, None)
+            .map(|(count, _)| count)
     }
 
-    /// Flush buffered Adaptive messages and ACKs in one transaction. Ephemeral payloads stay in
-    /// memory. An unclean crash can roll back memory-only sequence allocation to the last persisted
-    /// high-water; separate handles and generic MQ document writes are not coordinated.
+    /// Flush buffered Adaptive messages and ACKs. A spill that exceeds the adapter's
+    /// batch limit commits in order across multiple transactions. If a chunk fails, retry
+    /// after resolving the error to flush the work that has yet to commit.
+    /// Ephemeral payloads stay in memory. An unclean crash can roll back memory-only sequence
+    /// allocation to the last persisted high-water; separate handles and generic MQ document
+    /// writes are not coordinated.
     pub fn flush_mq(&self, topic: Option<&str>) -> Result<usize, StoreError> {
         self.refuse_reentry()?;
         if let Inner::Remote(remote) = &self.inner {
@@ -1823,18 +2083,8 @@ impl FerroStore {
         if resources.free_disk_bytes.is_none_or(|free| free <= minimum) {
             return Err(backend("insufficient disk headroom for MQ flush"));
         }
-        let result = self.mq_persist_snapshots(&snapshots, None);
-        match result {
-            Ok((count, _)) => {
-                self.mq_finalize_snapshots(&snapshots);
-                Ok(count)
-            }
-            Err(error @ StoreError::Undelivered { .. }) => {
-                self.mq_finalize_snapshots(&snapshots);
-                Err(error)
-            }
-            Err(error) => Err(error),
-        }
+        self.mq_persist_snapshots(&snapshots, None)
+            .map(|(count, _)| count)
     }
 
     /// Report owner-local memory tiers and the current host resource sample.
@@ -2905,19 +3155,6 @@ impl FerroStore {
                 ),
                 None => return Err(backend("publish_mq result lacks store_seq")),
             };
-            if let Some(store_seq) = store_seq {
-                let registered = {
-                    let _gate = lock_mutex(&self.commit_gate);
-                    self.register_committed(
-                        &Committed {
-                            seq: store_seq,
-                            ops: mq_publish_ops(topic, key, payload, seq),
-                        },
-                        false,
-                    )
-                };
-                self.deliver_owned(registered)?;
-            }
             return Ok((seq, store_seq));
         }
 
@@ -3089,19 +3326,14 @@ impl FerroStore {
                 },
             );
         }
-        // An Ephemeral candidate is not part of this durable spill. Prevent an adapter
-        // attaching between admission and the commit, which would otherwise make an
-        // unrelated spill error falsely claim that the candidate is durable.
-        let fence_adapter = durability == MqDurability::Ephemeral;
-        if fence_adapter {
-            sync.mq_remote_flush_in_flight = true;
-        }
+        // An unadapted spill may include a candidate that is not yet in the runtime.
+        // Keep attachment from bypassing the size check for that candidate.
+        sync.mq_remote_flush_in_flight = true;
         drop(mq);
         drop(sync);
         drop(gate);
         let _claim = MqBusyGuard(self);
-        // Drop this before `_claim` so a new MQ admission cannot overlap the marker's release.
-        let _sync_claim = fence_adapter.then(|| MqRemoteFlushGuard(self));
+        let _sync_claim = MqRemoteFlushGuard(self);
         #[cfg(test)]
         BEFORE_MQ_SPILL.with(|hook| {
             if let Some(hook) = hook.borrow_mut().take() {
@@ -3111,7 +3343,6 @@ impl FerroStore {
         let result = self.mq_persist_snapshots(&snapshots, None);
         let committed = result.is_ok() || matches!(&result, Err(StoreError::Undelivered { .. }));
         if committed {
-            self.mq_finalize_snapshots(&snapshots);
             let mut mq = lock_mutex(&self.mq_runtime);
             let state = mq.topics.get_mut(topic).expect("seeded topic");
             state.high_water = seq;
@@ -3164,19 +3395,21 @@ impl FerroStore {
                 let _gate = lock_mutex(&self.commit_gate);
                 let claim = self.mq_begin_remote_unadapted()?;
                 let require_single = claim.is_none();
+                let mut prepared = self.prepare_sync_with(
+                    false,
+                    || mq_publish_queue_bytes(topic, key, payload),
+                    || mq_publish_batch(topic, key, payload),
+                )?;
                 let mut params = json!({"topic": topic, "key": key, "payload": payload});
                 if require_single {
                     params["require_single_publish"] = Value::Bool(true);
                 }
                 let value = remote.call_req("publish_mq", params)?;
                 let (mq_seq, store_seq) = parse_publish_result(&value)?;
-                let registered = self.register_committed(
-                    &Committed {
-                        seq: store_seq,
-                        ops: mq_publish_ops(topic, key, payload, mq_seq),
-                    },
-                    false,
-                );
+                if let Some(batch) = &mut prepared.batch {
+                    set_mq_publish_sequence(batch, mq_seq);
+                }
+                let registered = self.register_committed(store_seq, prepared);
                 (mq_seq, store_seq, registered)
             };
             self.deliver_owned(registered.2)?;
@@ -3300,7 +3533,7 @@ impl FerroStore {
                 Err(error) => Err(error),
             };
         }
-        let (snapshots, record, probe, minimum, had_pending) = {
+        let (snapshots, seq, probe, minimum, had_pending) = {
             let mut mq = lock_mutex(&self.mq_runtime);
             self.mq_seed(&mut mq, topic)?;
             let state = mq.topics.get(topic).expect("seeded topic");
@@ -3319,15 +3552,9 @@ impl FerroStore {
                     "buffered MQ work exists; flush on the owner before publishing with a client SyncAdapter",
                 ));
             }
-            let mut snapshot = state.clone();
-            snapshot.high_water = seq;
             (
-                vec![(topic.to_owned(), snapshot)],
-                MqRecord {
-                    seq,
-                    key: key.to_owned(),
-                    payload: payload.clone(),
-                },
+                vec![(topic.to_owned(), state.clone())],
+                seq,
                 Arc::clone(&mq.probe),
                 mq.policy.min_free_disk_bytes,
                 had_pending,
@@ -3343,26 +3570,36 @@ impl FerroStore {
         }
         // A remote client adapter reconstructs exactly the legacy publish pair. A clean topic
         // needs no snapshot high-water write ahead of that pair.
+        let publish = MqPublish {
+            topic,
+            seq,
+            key,
+            payload,
+        };
         let result = if require_single {
-            self.mq_persist_snapshots(&[], Some((topic, &record)))
+            self.mq_persist_snapshots(&[], Some(&publish))
         } else {
-            self.mq_persist_snapshots(&snapshots, Some((topic, &record)))
+            self.mq_persist_snapshots(&snapshots, Some(&publish))
         };
         let committed = result.is_ok() || matches!(&result, Err(StoreError::Undelivered { .. }));
         if committed {
-            if !require_single {
-                self.mq_finalize_snapshots(&snapshots);
-            }
             let mut mq = lock_mutex(&self.mq_runtime);
             let state = mq.topics.get_mut(topic).expect("seeded topic");
-            state.high_water = record.seq;
-            state.persisted_high_water = record.seq;
+            state.high_water = seq;
+            state.persisted_high_water = seq;
             drop(mq);
-            self.notify(topic, &record);
+            self.notify(
+                topic,
+                &MqRecord {
+                    seq,
+                    key: key.to_owned(),
+                    payload: payload.clone(),
+                },
+            );
         }
         let (_, store_seq) = result?;
         Ok((
-            record.seq,
+            seq,
             store_seq.ok_or_else(|| backend("publish_mq did not commit"))?,
         ))
     }
@@ -3477,23 +3714,6 @@ impl FerroStore {
                 ),
                 None => return Err(backend("ack_mq_v2 result lacks store_seq")),
             };
-            let registered = store_seq.map(|commit| {
-                self.register_committed(
-                    &Committed {
-                        seq: commit,
-                        ops: vec![Op::Put {
-                            collection: format!("mq_ack:{topic}:{group}"),
-                            id: seq.to_string(),
-                            doc: json!({"seq":seq}),
-                        }],
-                    },
-                    false,
-                )
-            });
-            drop(gate);
-            if let Some(registered) = registered {
-                self.deliver_owned(registered)?;
-            }
             return Ok(store_seq);
         }
         if self.mq_used.load(Ordering::Acquire) {
@@ -3566,19 +3786,42 @@ impl FerroStore {
     }
 
     /// Later publishes on this handle. History is not replayed.
+    ///
+    /// A live receiver buffers at most 1024 records. If it falls behind or
+    /// its remote forwarder stops, it drains its buffered records and then
+    /// disconnects. Each handle retains at most 128 public subscriptions,
+    /// or fewer if the server advertises a smaller topic limit.
+    /// A subscription beyond that limit retires the oldest registered
+    /// public subscription, which can still drain its buffered records.
+    /// Connections to older servers that cannot unsubscribe accept at most
+    /// 128 distinct topics per connection and can reuse earlier topics.
+    /// Use a fresh subscription and consumer-group polling to recover
+    /// records from the durable log.
     pub fn subscribe_mq(&self, topic: &str) -> Receiver<MqRecord> {
         if let Inner::Remote(remote) = &self.inner {
             return remote.subscribe_topic(topic);
         }
+        self.subscribe_local_mq(
+            topic,
+            MqSubscriberOwner::Receiver {
+                limit: MQ_PUBLIC_SUBSCRIPTION_LIMIT,
+            },
+        )
+        .0
+    }
+
+    fn subscribe_local_mq(
+        &self,
+        topic: &str,
+        owner: MqSubscriberOwner,
+    ) -> (Receiver<MqRecord>, Weak<SyncSender<MqRecord>>) {
         let (tx, rx) = mpsc::sync_channel(MQ_SUBSCRIBER_BUFFER);
-        lock_mutex(&self.subs)
-            .entry(topic.to_string())
-            .or_default()
-            .push(tx);
-        rx
+        let registration = lock_mutex(&self.subs).insert(topic, Arc::new(tx), owner);
+        (rx, registration)
     }
 
     /// Attach `adapter` in `mode`. A pending batch keeps the current adapter.
+    /// Flush buffered MQ work first if any record exceeds the adapter's batch limit.
     pub fn attach_sync_adapter(
         &self,
         mode: SyncMode,
@@ -3586,10 +3829,33 @@ impl FerroStore {
     ) -> Result<(), StoreError> {
         self.refuse_reentry()?;
         let mut slot = lock_mutex(&self.sync);
-        if !slot.is_idle() {
+        if !slot.is_idle() || slot.admissions != 0 {
             return Err(backend(
                 "cannot attach a sync adapter while batches are pending",
             ));
+        }
+        if !matches!(&self.inner, Inner::Remote(_)) {
+            // Memory admission takes the sync lock before changing the MQ buffer. Avoid
+            // waiting here because an MQ reader may hold its lock while reading store state.
+            let mq = self.mq_runtime.try_lock().or_else(|error| match error {
+                std::sync::TryLockError::Poisoned(error) => Ok(error.into_inner()),
+                std::sync::TryLockError::WouldBlock => Err(backend("MQ busy; retry attachment")),
+            })?;
+            if mq.topics.iter().any(|(topic, state)| {
+                state.messages.values().any(|entry| {
+                    entry.durability == MqDurability::Adaptive
+                        && mq_publish_queue_bytes_for_id(
+                            topic,
+                            &entry.record.key,
+                            &entry.record.payload,
+                            entry.record.seq.to_string().capacity(),
+                        ) > slot.budget()
+                })
+            }) {
+                return Err(backend(
+                    "buffered Adaptive MQ record exceeds the sync queue batch limit; flush MQ before attaching",
+                ));
+            }
         }
         slot.mode = Some(mode);
         slot.adapter = Some(adapter);
@@ -3613,7 +3879,7 @@ impl FerroStore {
     pub fn detach_sync_adapter(&self) -> Result<(), StoreError> {
         self.refuse_reentry()?;
         let mut slot = lock_mutex(&self.sync);
-        if !slot.is_idle() {
+        if !slot.is_idle() || slot.admissions != 0 {
             return Err(backend(
                 "cannot detach a sync adapter while batches are pending",
             ));
@@ -3652,55 +3918,31 @@ impl FerroStore {
     /// outside every body, is not.
     pub fn sync_flush(&self) -> Result<u64, StoreError> {
         self.refuse_reentry()?;
-        let adapter = {
-            let slot = lock_mutex(&self.sync);
-            slot.adapter
-                .clone()
-                .ok_or_else(|| backend("no sync adapter is attached"))?
-        };
+        let mut slot = lock_mutex(&self.sync);
+        if slot.adapter.is_none() {
+            return Err(backend("no sync adapter is attached"));
+        }
         loop {
-            let batch = {
-                let mut slot = lock_mutex(&self.sync);
-                while slot.notify_in_flight {
-                    if slot.notify_owner == Some(std::thread::current().id()) {
-                        return Ok(slot.synced_seq);
-                    }
-                    slot = wait_mutex(&self.sync_cv, slot);
+            while slot.notify_in_flight {
+                if slot.notify_owner == Some(std::thread::current().id()) {
+                    return Ok(slot.synced_seq);
                 }
-                match slot.pending.first() {
-                    Some(batch) => {
-                        let batch = batch.clone();
-                        slot.notify_in_flight = true;
-                        slot.notify_owner = Some(std::thread::current().id());
-                        batch
-                    }
-                    None => return Ok(slot.synced_seq),
-                }
-            };
-            let result = self.call_on_commit(&adapter, &batch);
-            let mut slot = lock_mutex(&self.sync);
-            slot.notify_in_flight = false;
-            slot.notify_owner = None;
-            let failed = match result {
-                Ok(()) => {
-                    if slot
-                        .pending
-                        .first()
-                        .is_some_and(|pending| pending.seq == batch.seq)
-                    {
-                        slot.pending.remove(0);
-                        if batch.seq > slot.synced_seq {
-                            slot.synced_seq = batch.seq;
-                        }
-                    }
-                    None
-                }
-                Err(err) => Some(err),
-            };
-            self.sync_cv.notify_all();
-            if let Some(err) = failed {
-                return Err(err);
+                slot = wait_mutex(&self.sync_cv, slot);
             }
+            let Some(head) = slot.pending.front() else {
+                return Ok(slot.synced_seq);
+            };
+            let batch = Arc::clone(&head.batch);
+            let adapter = slot
+                .adapter
+                .clone()
+                .expect("queued sync batch has an adapter");
+            slot.notify_in_flight = true;
+            slot.notify_owner = Some(std::thread::current().id());
+            drop(slot);
+            self.call_on_commit(&adapter, batch)?;
+            drop(adapter);
+            slot = lock_mutex(&self.sync);
         }
     }
 
@@ -3796,7 +4038,7 @@ impl FerroStore {
                 crate::note_preparatory_write_attempt();
                 let registered = {
                     let _gate = lock_mutex(&self.commit_gate);
-                    let committed = {
+                    let (seq, prepared) = {
                         let mut state = lock_mutex(slot);
                         if state.last_seq != expected_seq {
                             return Ok(false);
@@ -3804,14 +4046,12 @@ impl FerroStore {
                         if ops.is_empty() {
                             return Ok(true);
                         }
-                        let owned = ops.to_vec();
-                        state::commit_ops(&mut state, &owned)?;
-                        Committed {
-                            seq: state.last_seq,
-                            ops: owned,
-                        }
+                        let (overlay, seq) = stage_ops(&state, ops)?;
+                        let prepared = self.prepare_sync(ops, silent)?;
+                        publish_overlay(&mut state, overlay, seq);
+                        (seq, prepared)
                     };
-                    self.register_committed(&committed, silent)
+                    self.register_committed(seq, prepared)
                 };
                 self.deliver_owned(registered)?;
                 Ok(true)
@@ -3933,15 +4173,18 @@ impl FerroStore {
                                 .last_seq
                                 .checked_add(1)
                                 .ok_or_else(|| backend("transaction sequence overflow"))?;
+                            let prepared = self.prepare_sync(&ops, silent)?;
                             publish_overlay(&mut state, overlay, seq);
-                            Some(Committed { seq, ops })
+                            Some((seq, prepared))
                         };
                         (result, committed)
                     };
-                    let seq = committed.as_ref().map(|committed| committed.seq);
-                    let registered = committed.as_ref().map_or(Registered::Nothing, |committed| {
-                        self.register_committed(committed, silent)
-                    });
+                    let (seq, registered) = match committed {
+                        Some((seq, prepared)) => {
+                            (Some(seq), self.register_committed(seq, prepared))
+                        }
+                        None => (None, Registered::Nothing),
+                    };
                     (result, seq, registered)
                 };
                 self.deliver_owned(registered)?;
@@ -4042,6 +4285,17 @@ impl FerroStore {
         mode: CommitMode,
     ) -> Result<Option<RemoteCommit>, StoreError> {
         let silent = matches!(mode, CommitMode::Silent);
+        let prepared = match self.prepare_sync(&ops, silent) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                if let Some((session, _)) = session {
+                    remote
+                        .shared()
+                        .send_only("close_session", json!({"session": session}));
+                }
+                return Err(err);
+            }
+        };
         let (seq, server) = match remote.commit_txn(session, reads, &ops, mode) {
             Ok(None) => return Ok(None),
             Ok(Some(seq)) => (seq, None),
@@ -4053,7 +4307,7 @@ impl FerroStore {
             }
             Err(err) => return Err(err),
         };
-        let registered = self.register_committed(&Committed { seq, ops }, silent);
+        let registered = self.register_committed(seq, prepared);
         Ok(Some(RemoteCommit {
             seq,
             registered,
@@ -4141,20 +4395,17 @@ impl FerroStore {
                 crate::note_preparatory_write_attempt();
                 let (extra, registered) = {
                     let _gate = lock_mutex(&self.commit_gate);
-                    let (extra, committed) = {
+                    let (extra, seq, prepared) = {
                         let mut state = lock_mutex(slot);
                         let (op, extra) = build()?;
                         refuse_pinned_wire_document_write(&state, &op)?;
-                        apply_commit(&mut state, op.clone())?;
-                        (
-                            extra,
-                            Committed {
-                                seq: state.last_seq,
-                                ops: vec![op],
-                            },
-                        )
+                        let ops = std::slice::from_ref(&op);
+                        let (overlay, seq) = stage_ops(&state, ops)?;
+                        let prepared = self.prepare_sync(ops, silent)?;
+                        publish_overlay(&mut state, overlay, seq);
+                        (extra, seq, prepared)
                     };
-                    (extra, self.register_committed(&committed, silent))
+                    (extra, self.register_committed(seq, prepared))
                 };
                 self.deliver_owned(registered)?;
                 Ok(extra)
@@ -4337,7 +4588,7 @@ impl FerroStore {
             Inner::Memory(slot) => {
                 let (seq, registered) = {
                     let _gate = lock_mutex(&self.commit_gate);
-                    let committed = {
+                    let (seq, prepared) = {
                         let mut state = lock_mutex(slot);
                         if let Some(existing) = state.docs.get(&key.0, &key.1).cloned() {
                             return Ok(IfAbsent {
@@ -4352,19 +4603,13 @@ impl FerroStore {
                             doc: doc.clone(),
                         };
                         refuse_pinned_wire_document_write(&state, &op)?;
-                        apply_commit(&mut state, op.clone())?;
-                        (state.last_seq, op)
+                        let ops = std::slice::from_ref(&op);
+                        let (overlay, seq) = stage_ops(&state, ops)?;
+                        let prepared = self.prepare_sync(ops, silent)?;
+                        publish_overlay(&mut state, overlay, seq);
+                        (seq, prepared)
                     };
-                    (
-                        committed.0,
-                        self.register_committed(
-                            &Committed {
-                                seq: committed.0,
-                                ops: vec![committed.1],
-                            },
-                            silent,
-                        ),
-                    )
+                    (seq, self.register_committed(seq, prepared))
                 };
                 self.deliver_owned(registered)?;
                 Ok(IfAbsent {
@@ -4431,7 +4676,11 @@ impl FerroStore {
     /// A loud apply queues every prepared batch. Only `WriteThrough` then calls
     /// `sync_flush`. The other modes leave the batches pending.
     /// The commit gate covers the idle check, the publish, and that registration.
-    fn apply_sync_batches(&self, batches: Vec<SyncBatch>, silent: bool) -> Result<u64, StoreError> {
+    fn apply_sync_batches(
+        &self,
+        mut batches: Vec<SyncBatch>,
+        silent: bool,
+    ) -> Result<u64, StoreError> {
         self.refuse_reentry()?;
         if batches.is_empty() {
             return Ok(self.synced_seq());
@@ -4461,24 +4710,45 @@ impl FerroStore {
                     "cannot apply sync batches while commits are pending",
                 ));
             }
-            let (seq, prepared, due) = publish_sync_batches(&self.inner, &batches)?;
+            let mut admission = (!silent).then(|| self.sync_admission());
+            let mut charges = Vec::new();
+            if let Some(admission) = &mut admission
+                && admission.enabled
+            {
+                for batch in &batches {
+                    let bytes = forwarded_sync_bytes(batch);
+                    admission.charge(bytes)?;
+                    charges.push(bytes);
+                }
+            }
+            let (seq, _, due) = publish_sync_batches(&self.inner, &batches)?;
+            if !charges.is_empty() {
+                // Forward what arrived, including ops skipped by local apply,
+                // while removing local-only state.
+                for batch in &mut batches {
+                    batch.ops.retain(forwards_inbound_op);
+                    ensure_sync_sequence(&mut batch.ops);
+                }
+            }
             let mut slot = lock_mutex(&self.sync);
             if silent {
-                if slot.is_idle() && seq > slot.synced_seq {
-                    slot.synced_seq = seq;
+                if slot.is_idle() {
+                    slot.synced_seq = slot.synced_seq.max(seq);
                 }
                 (seq, false, due)
+            } else if charges.is_empty() {
+                (seq, false, due)
             } else {
-                let queue = slot.adapter.is_some() && slot.mode.is_some();
-                let flush = queue && slot.mode == Some(SyncMode::WriteThrough);
-                if queue {
-                    // The batches as they came in, not as applied: a reserved
-                    // op this store dropped is still the next store's to
-                    // judge, and a batch whose every op was dropped must not
-                    // go out empty.
-                    debug_assert_eq!(prepared.len(), batches.len());
-                    slot.pending
-                        .extend(batches.into_iter().map(redact_wire_retention));
+                let flush = slot.mode == Some(SyncMode::WriteThrough);
+                for (batch, bytes) in batches.into_iter().zip(charges) {
+                    debug_assert!(batch.queue_bytes() <= bytes);
+                    slot.pending.push_back(QueuedSync {
+                        batch: Arc::new(batch),
+                        bytes,
+                    });
+                }
+                if let Some(admission) = &mut admission {
+                    admission.bytes = 0;
                 }
                 (seq, flush, due)
             }
@@ -4498,102 +4768,140 @@ impl FerroStore {
         Ok(seq)
     }
 
-    /// Caller holds the commit gate and no document lock. Does not call `on_commit`.
-    fn register_committed(&self, committed: &Committed, silent: bool) -> Registered {
-        self.register_committed_for(committed, silent, std::thread::current().id())
+    /// Pin the adapter selection, including the adapter-disabled case. Commit
+    /// reservations take the admission under the commit gate.
+    fn sync_admission(&self) -> SyncAdmission<'_> {
+        let mut slot = lock_mutex(&self.sync);
+        slot.admissions += 1;
+        SyncAdmission {
+            sync: &self.sync,
+            enabled: slot.adapter.is_some() && slot.mode.is_some(),
+            bytes: 0,
+        }
     }
 
-    /// [`Self::register_committed`] for a commit whose `on_commit` runs on
-    /// `owner`: a group's leader registers each member's commit, and the
-    /// member sends it (spec §4.3).
+    fn prepare_sync(&self, ops: &[Op], silent: bool) -> Result<PreparedSync<'_>, StoreError> {
+        self.prepare_sync_with(
+            silent,
+            || Self::outbound_queue_bytes(ops),
+            || Self::outbound_batch(ops),
+        )
+    }
+
+    fn prepare_sync_with(
+        &self,
+        silent: bool,
+        estimate: impl FnOnce() -> usize,
+        build_batch: impl FnOnce() -> SyncBatch,
+    ) -> Result<PreparedSync<'_>, StoreError> {
+        let mut admission = (!silent).then(|| self.sync_admission());
+        let mut batch = None;
+        if let Some(admission) = &mut admission
+            && admission.enabled
+        {
+            let bytes = estimate();
+            admission.charge(bytes)?;
+            let prepared = build_batch();
+            debug_assert!(prepared.queue_bytes() <= bytes);
+            batch = Some(prepared);
+        }
+        Ok(PreparedSync { admission, batch })
+    }
+
+    fn outbound_queue_bytes(ops: &[Op]) -> usize {
+        let outbound = ops.iter().filter(|op| forwards_local_op(op));
+        let count = outbound.clone().count();
+        if count == 0 {
+            return sync::batch_queue_bytes(1, std::iter::once(local_commit_heap_bytes()));
+        }
+        sync::batch_queue_bytes(count, outbound.map(sync::op_heap_bytes))
+    }
+
+    fn outbound_batch(ops: &[Op]) -> SyncBatch {
+        let outbound = ops.iter().filter(|op| forwards_local_op(op));
+        let mut sync_ops = Vec::with_capacity(outbound.clone().count().max(1));
+        sync_ops.extend(outbound.map(SyncOp::from_op));
+        ensure_sync_sequence(&mut sync_ops);
+        SyncBatch {
+            seq: 0,
+            ops: sync_ops,
+        }
+    }
+
+    /// Caller holds the commit gate. Registration only transfers already admitted
+    /// bytes, and adapter delivery runs on the committing thread outside the gate.
+    fn register_committed(&self, seq: u64, prepared: PreparedSync<'_>) -> Registered {
+        self.register_committed_for(seq, prepared, std::thread::current().id())
+    }
+
     fn register_committed_for(
         &self,
-        committed: &Committed,
-        silent: bool,
+        seq: u64,
+        mut prepared: PreparedSync<'_>,
         owner: ThreadId,
     ) -> Registered {
-        if committed.ops.is_empty() {
-            return Registered::Nothing;
-        }
-        {
-            let mut slot = lock_mutex(&self.sync);
-            if silent {
-                if slot.is_idle() && committed.seq > slot.synced_seq {
-                    slot.synced_seq = committed.seq;
-                }
-                return Registered::Nothing;
-            }
-            if slot.adapter.is_none() || slot.mode.is_none() {
-                return Registered::Nothing;
-            }
-        }
-        // Only a batch that is queued or sent is built: it clones every op,
-        // vector and column bytes included, and a group's leader builds its
-        // members' under the gate, the write mutex and the `flock`. It is
-        // built with the sync mutex released; the slot as the second lock
-        // finds it decides where the batch goes.
-        let batch = with_sync_sequence(
-            committed.seq,
-            committed
-                .ops
-                .iter()
-                .filter(|op| {
-                    !matches!(
-                        op,
-                        Op::Put { collection, .. } | Op::Delete { collection, .. }
-                            if collection == doc::WIRE_QUEUE_RETENTION
-                    )
-                })
-                .map(SyncOp::from_op)
-                .collect(),
-        );
         let mut slot = lock_mutex(&self.sync);
-        let (Some(adapter), Some(mode)) = (slot.adapter.clone(), slot.mode) else {
+        let Some(admission) = &mut prepared.admission else {
+            if slot.is_idle() {
+                slot.synced_seq = slot.synced_seq.max(seq);
+            }
             return Registered::Nothing;
         };
-        match mode {
-            SyncMode::WriteThrough => {
-                if !slot.is_idle() {
-                    let seq = batch.seq;
-                    slot.pending.push(batch);
-                    Registered::Queued(seq)
-                } else {
-                    slot.notify_in_flight = true;
-                    slot.notify_owner = Some(owner);
-                    Registered::Owned(adapter, batch)
-                }
-            }
-            SyncMode::WriteBehind | SyncMode::LocalCache | SyncMode::CloudPreCache => {
-                slot.pending.push(batch);
-                Registered::Nothing
-            }
+        let Some(mut batch) = prepared.batch else {
+            return Registered::Nothing;
+        };
+        batch.seq = seq;
+        let batch = Arc::new(batch);
+        let idle = slot.is_idle();
+        slot.pending.push_back(QueuedSync {
+            batch: Arc::clone(&batch),
+            bytes: std::mem::take(&mut admission.bytes),
+        });
+        if slot.mode != Some(SyncMode::WriteThrough) {
+            return Registered::Nothing;
+        }
+        if idle {
+            let adapter = slot
+                .adapter
+                .clone()
+                .expect("admitted sync batch has an adapter");
+            slot.notify_in_flight = true;
+            slot.notify_owner = Some(owner);
+            Registered::Owned(adapter, batch)
+        } else {
+            Registered::Queued(seq)
         }
     }
 
-    /// Run `adapter.on_commit(batch)` for a caller that has set `notify_in_flight`.
-    ///
-    /// If the adapter panics, the flag, the owner and the queue are put right before the panic
-    /// goes on: the batch stays queued, so a later `sync_flush` sends it. Without this, the flag
-    /// would stay set for good and every other thread's `sync_flush` would wait on `sync_cv`
-    /// forever, while `attach`, `detach` and `sync_pull` would refuse for good.
+    /// The notify owner keeps the head in the deque during the callback. Failures
+    /// and panics leave it there for retry. No store lock is held across the call.
     fn call_on_commit(
         &self,
         adapter: &Arc<dyn SyncAdapter>,
-        batch: &SyncBatch,
+        batch: Arc<SyncBatch>,
     ) -> Result<(), StoreError> {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| adapter.on_commit(batch))) {
-            Ok(result) => result,
-            Err(payload) => {
-                let mut slot = lock_mutex(&self.sync);
-                slot.notify_in_flight = false;
-                slot.notify_owner = None;
-                if !slot.pending.iter().any(|p| p.seq == batch.seq) {
-                    slot.pending.insert(0, batch.clone());
-                }
-                self.sync_cv.notify_all();
-                drop(slot);
-                std::panic::resume_unwind(payload)
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| adapter.on_commit(&batch)));
+        let seq = batch.seq;
+        drop(batch);
+        {
+            let mut slot = lock_mutex(&self.sync);
+            if matches!(result, Ok(Ok(()))) {
+                let sent = slot
+                    .pending
+                    .pop_front()
+                    .expect("notify owns the queue head");
+                debug_assert_eq!(sent.batch.seq, seq);
+                slot.used_bytes -= sent.bytes;
+                slot.synced_seq = slot.synced_seq.max(seq);
             }
+            slot.notify_in_flight = false;
+            slot.notify_owner = None;
+            self.sync_cv.notify_all();
+        }
+        match result {
+            Ok(result) => result,
+            Err(payload) => std::panic::resume_unwind(payload),
         }
     }
 
@@ -4623,31 +4931,11 @@ impl FerroStore {
 
     /// [`Self::deliver_owned`] with the adapter's own error.
     fn deliver_registered(&self, registered: Registered) -> Result<(), StoreError> {
-        let (adapter, batch) = match registered {
-            Registered::Nothing => return Ok(()),
-            Registered::Queued(seq) => return self.drain_through(seq),
-            Registered::Owned(adapter, batch) => (adapter, batch),
-        };
-        let result = self.call_on_commit(&adapter, &batch);
-        let mut slot = lock_mutex(&self.sync);
-        slot.notify_in_flight = false;
-        slot.notify_owner = None;
-        match result {
-            Ok(()) => {
-                if batch.seq > slot.synced_seq {
-                    slot.synced_seq = batch.seq;
-                }
-            }
-            Err(err) => {
-                if !slot.pending.iter().any(|pending| pending.seq == batch.seq) {
-                    slot.pending.insert(0, batch);
-                }
-                self.sync_cv.notify_all();
-                return Err(err);
-            }
+        match registered {
+            Registered::Nothing => Ok(()),
+            Registered::Queued(seq) => self.drain_through(seq),
+            Registered::Owned(adapter, batch) => self.call_on_commit(&adapter, batch),
         }
-        self.sync_cv.notify_all();
-        Ok(())
     }
 
     /// Send queued batches, oldest first, with [`Self::sync_flush`] (which
@@ -4672,14 +4960,7 @@ impl FerroStore {
     }
 
     fn notify(&self, topic: &str, record: &MqRecord) {
-        let mut subs = lock_mutex(&self.subs);
-        let Some(senders) = subs.get_mut(topic) else {
-            return;
-        };
-        senders.retain(|sender| sender.try_send(record.clone()).is_ok());
-        if senders.is_empty() {
-            subs.remove(topic);
-        }
+        lock_mutex(&self.subs).retain(topic, |sender| sender.try_send(record.clone()).is_ok());
     }
 }
 
@@ -4749,42 +5030,344 @@ fn parse_if_absent(value: &Value) -> Result<(bool, Value, Option<u64>), StoreErr
     Ok((true, doc, Some(store_seq)))
 }
 
-fn mq_publish_ops(topic: &str, key: &str, payload: &Value, mq_seq: u64) -> Vec<Op> {
-    vec![
-        Op::Put {
-            collection: mq_message_collection(topic),
-            id: mq_seq.to_string(),
-            doc: json!({"seq": mq_seq, "key": key, "payload": payload}),
+enum MqSpillPart<'a> {
+    Ack { group: &'a str, seq: u64 },
+    Message(&'a MqRecord),
+    HighWater(u64),
+}
+
+impl MqSpillPart<'_> {
+    fn seq(&self) -> u64 {
+        match self {
+            Self::Ack { seq, .. } | Self::HighWater(seq) => *seq,
+            Self::Message(record) => record.seq,
+        }
+    }
+
+    fn op_heap_lower_bound(&self, topic: &str) -> Option<usize> {
+        match self {
+            Self::Ack { group, seq } => Some(mq_seq_doc_heap_bytes(
+                "mq_ack::"
+                    .len()
+                    .saturating_add(topic.len())
+                    .saturating_add(group.len()),
+                mq_sequence_digits(*seq),
+            )),
+            Self::Message(record) => Some(mq_message_heap_lower_bound(topic, record)),
+            // Each chunk stages high-water writes separately from these entry ops.
+            Self::HighWater(_) => None,
+        }
+    }
+}
+
+fn mq_snapshot_entries(state: &mq_runtime::Topic) -> impl Iterator<Item = MqSpillPart<'_>> {
+    let acks = state
+        .acks
+        .iter()
+        .flat_map(|(group, seqs)| seqs.iter().map(|&seq| MqSpillPart::Ack { group, seq }));
+    let messages = state
+        .messages
+        .values()
+        .filter(|entry| entry.durability == MqDurability::Adaptive)
+        .map(|entry| MqSpillPart::Message(&entry.record));
+    acks.chain(messages)
+}
+
+fn mq_snapshot_high_water(
+    topic: &str,
+    state: &mq_runtime::Topic,
+    extra: Option<&MqPublish<'_>>,
+) -> Option<u64> {
+    let high_water = extra
+        .filter(|publish| publish.topic == topic)
+        .map_or(state.high_water, |publish| publish.seq);
+    (high_water > state.persisted_high_water
+        || !state.acks.is_empty()
+        || state
+            .messages
+            .values()
+            .any(|entry| entry.durability == MqDurability::Adaptive))
+    .then_some(high_water)
+}
+
+fn mq_snapshots_exceed_limit(
+    snapshots: &[(String, mq_runtime::Topic)],
+    extra: Option<&MqPublish<'_>>,
+    extra_heaps: Option<[usize; 2]>,
+    limit: usize,
+) -> bool {
+    let heaps = snapshots.iter().flat_map(|(topic, state)| {
+        let high_water =
+            mq_snapshot_high_water(topic, state, extra).map(|_| mq_high_water_heap_bytes(topic));
+        mq_snapshot_entries(state)
+            .filter_map(|part| part.op_heap_lower_bound(topic))
+            .chain(high_water)
+    });
+    mq_spill_exceeds_limit(extra_heaps.into_iter().flatten().chain(heaps), limit)
+}
+
+// The estimator can use lengths in place of capacities. Only a strict lower-bound
+// overflow can bypass staging, and staged writes still run the full size check.
+fn mq_spill_exceeds_limit(mut op_heaps: impl Iterator<Item = usize>, limit: usize) -> bool {
+    let base = sync::batch_queue_bytes(0, std::iter::empty());
+    op_heaps
+        .try_fold(base, |bytes, heap| {
+            let bytes = bytes
+                .saturating_add(size_of::<SyncOp>())
+                .saturating_add(heap);
+            (bytes <= limit).then_some(bytes)
+        })
+        .is_none()
+}
+
+fn mq_stage_message(txn: &mut Txn, topic: &str, seq: u64, key: &str, payload: &Value) {
+    txn.put(
+        mq_message_collection(topic),
+        seq.to_string(),
+        json!({"seq":seq,"key":key,"payload":payload}),
+    );
+}
+
+fn mq_stage_ack(txn: &mut Txn, topic: &str, group: &str, seq: u64) {
+    txn.put(
+        format!("mq_ack:{topic}:{group}"),
+        seq.to_string(),
+        json!({"seq":seq}),
+    );
+}
+
+fn mq_stage_high_water(txn: &mut Txn, topic: &str, seq: u64) -> Result<(), StoreError> {
+    let collection = mq_hw_collection(topic);
+    let existing = match txn.get(&collection, MQ_HIGH_WATER_ID) {
+        Some(doc) => doc
+            .get("seq")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| corrupt(format!("mq high-water for {topic} has no seq")))?,
+        None => 0,
+    };
+    txn.put(
+        collection,
+        MQ_HIGH_WATER_ID,
+        json!({"seq":existing.max(seq)}),
+    );
+    Ok(())
+}
+
+fn mq_stage_snapshots(
+    txn: &mut Txn,
+    snapshots: &[(String, mq_runtime::Topic)],
+    extra: Option<&MqPublish<'_>>,
+) -> Result<(), StoreError> {
+    for (topic, state) in snapshots {
+        for entry in state.messages.values() {
+            if entry.durability == MqDurability::Adaptive {
+                let record = &entry.record;
+                mq_stage_message(txn, topic, record.seq, &record.key, &record.payload);
+            }
+        }
+        for (group, seqs) in &state.acks {
+            for &seq in seqs {
+                mq_stage_ack(txn, topic, group, seq);
+            }
+        }
+        if let Some(high_water) = mq_snapshot_high_water(topic, state, extra) {
+            mq_stage_high_water(txn, topic, high_water)?;
+        }
+    }
+    if let Some(publish) = extra {
+        publish.stage(txn);
+    }
+    Ok(())
+}
+
+struct MqPublish<'a> {
+    topic: &'a str,
+    seq: u64,
+    key: &'a str,
+    payload: &'a Value,
+}
+
+impl MqPublish<'_> {
+    fn op_heaps(&self) -> [usize; 2] {
+        // Staging through json! sizes strings and arrays by length, regardless of
+        // spare capacity in the caller's value. The formatted ID keeps its capacity.
+        let message = mq_message_heap_bytes(
+            self.topic,
+            self.key.len(),
+            sync::value_heap_bytes_lower_bound(self.payload),
+            self.seq.to_string().capacity(),
+        );
+        [message, mq_high_water_heap_bytes(self.topic)]
+    }
+
+    fn stage(&self, txn: &mut Txn) {
+        mq_stage_message(txn, self.topic, self.seq, self.key, self.payload);
+        txn.put(
+            mq_hw_collection(self.topic),
+            MQ_HIGH_WATER_ID,
+            json!({"seq":self.seq}),
+        );
+    }
+}
+
+// The server allocates the message sequence. Reserve space for any u64 key.
+const MQ_SEQUENCE_DIGITS: usize = 20;
+
+fn mq_sequence_digits(seq: u64) -> usize {
+    seq.checked_ilog10().unwrap_or(0) as usize + 1
+}
+
+fn mq_publish_queue_bytes(topic: &str, key: &str, payload: &Value) -> usize {
+    mq_publish_queue_bytes_for_id(topic, key, payload, MQ_SEQUENCE_DIGITS)
+}
+
+fn mq_publish_queue_bytes_for_id(
+    topic: &str,
+    key: &str,
+    payload: &Value,
+    id_bytes: usize,
+) -> usize {
+    let message =
+        mq_message_heap_bytes(topic, key.len(), sync::value_heap_bytes(payload), id_bytes);
+    sync::batch_queue_bytes(2, [message, mq_high_water_heap_bytes(topic)].into_iter())
+}
+
+fn mq_message_heap_lower_bound(topic: &str, record: &MqRecord) -> usize {
+    mq_message_heap_bytes(
+        topic,
+        record.key.len(),
+        sync::value_heap_bytes_lower_bound(&record.payload),
+        mq_sequence_digits(record.seq),
+    )
+}
+
+fn mq_message_heap_bytes(
+    topic: &str,
+    key_bytes: usize,
+    payload_heap: usize,
+    id_bytes: usize,
+) -> usize {
+    use sync::{allocation_bytes, object_entry_bytes};
+
+    mq_seq_doc_heap_bytes(
+        state::MQ_MESSAGE_PREFIX.len().saturating_add(topic.len()),
+        id_bytes,
+    )
+    .saturating_add(object_entry_bytes("key".len()))
+    .saturating_add(object_entry_bytes("payload".len()))
+    .saturating_add(allocation_bytes(key_bytes))
+    .saturating_add(payload_heap)
+}
+
+fn mq_high_water_heap_bytes(topic: &str) -> usize {
+    mq_seq_doc_heap_bytes(
+        state::MQ_HIGH_WATER_PREFIX
+            .len()
+            .saturating_add(topic.len()),
+        MQ_HIGH_WATER_ID.len(),
+    )
+}
+
+fn mq_seq_doc_heap_bytes(collection_bytes: usize, id_bytes: usize) -> usize {
+    sync::allocation_bytes(collection_bytes)
+        .saturating_add(sync::allocation_bytes(id_bytes))
+        .saturating_add(sync::JSON_OBJECT_BYTES)
+        .saturating_add(sync::object_entry_bytes("seq".len()))
+}
+
+fn mq_publish_batch(topic: &str, key: &str, payload: &Value) -> SyncBatch {
+    let message = serde_json::Map::from_iter([
+        ("seq".to_owned(), Value::from(0)),
+        ("key".to_owned(), Value::String(key.to_owned())),
+        ("payload".to_owned(), payload.clone()),
+    ]);
+    SyncBatch {
+        seq: 0,
+        ops: vec![
+            SyncOp::PutDoc {
+                collection: mq_message_collection(topic),
+                id: String::with_capacity(MQ_SEQUENCE_DIGITS),
+                doc: Value::Object(message),
+            },
+            SyncOp::PutDoc {
+                collection: mq_hw_collection(topic),
+                id: MQ_HIGH_WATER_ID.to_owned(),
+                doc: json!({"seq": 0}),
+            },
+        ],
+    }
+}
+
+fn set_mq_publish_sequence(batch: &mut SyncBatch, sequence: u64) {
+    use std::fmt::Write as _;
+
+    let [
+        SyncOp::PutDoc {
+            id, doc: message, ..
         },
-        Op::Put {
-            collection: mq_hw_collection(topic),
-            id: MQ_HIGH_WATER_ID.to_string(),
-            doc: json!({"seq": mq_seq}),
+        SyncOp::PutDoc {
+            doc: high_water, ..
         },
-    ]
+    ] = batch.ops.as_mut_slice()
+    else {
+        unreachable!("the prepared MQ batch contains a message and its high-water");
+    };
+    write!(id, "{sequence}").expect("writing to a String cannot fail");
+    message["seq"] = Value::from(sequence);
+    high_water["seq"] = Value::from(sequence);
+}
+
+const LOCAL_COMMIT_ID: &str = "local_commit";
+
+fn forwards_local_op(op: &Op) -> bool {
+    !matches!(
+        op,
+        Op::Put { collection, .. } | Op::Delete { collection, .. }
+            if collection == doc::WIRE_QUEUE_RETENTION
+    )
+}
+
+fn forwards_inbound_op(op: &SyncOp) -> bool {
+    !matches!(
+        op,
+        SyncOp::PutDoc { collection, .. } | SyncOp::DeleteDoc { collection, .. }
+            if collection == doc::WIRE_QUEUE_RETENTION
+    )
+}
+
+fn local_commit_heap_bytes() -> usize {
+    sync::allocation_bytes(doc::SCHEMA_COLLECTION.len())
+        .saturating_add(sync::allocation_bytes(LOCAL_COMMIT_ID.len()))
+}
+
+fn forwarded_sync_bytes(batch: &SyncBatch) -> usize {
+    let mut heaps = batch
+        .ops
+        .iter()
+        .filter(|op| forwards_inbound_op(op))
+        .map(SyncOp::heap_bytes)
+        .peekable();
+    if heaps.peek().is_none() {
+        return sync::batch_queue_bytes(
+            batch.ops.capacity().max(1),
+            std::iter::once(local_commit_heap_bytes()),
+        );
+    }
+    sync::batch_queue_bytes(batch.ops.capacity(), heaps)
 }
 
 /// Keep a sequence occupied when every op was local. Older peers discard
 /// this ordinary reserved delete and advance without teaching them a new op.
-fn with_sync_sequence(seq: u64, mut ops: Vec<SyncOp>) -> SyncBatch {
+fn ensure_sync_sequence(ops: &mut Vec<SyncOp>) {
     if ops.is_empty() {
+        if ops.capacity() == 0 {
+            ops.reserve_exact(1);
+        }
         ops.push(SyncOp::DeleteDoc {
             collection: doc::SCHEMA_COLLECTION.into(),
-            id: "local_commit".into(),
+            id: LOCAL_COMMIT_ID.into(),
         });
     }
-    SyncBatch { seq, ops }
-}
-
-fn redact_wire_retention(mut batch: SyncBatch) -> SyncBatch {
-    batch.ops.retain(|op| {
-        !matches!(
-            op,
-            SyncOp::PutDoc { collection, .. } | SyncOp::DeleteDoc { collection, .. }
-                if collection == doc::WIRE_QUEUE_RETENTION
-        )
-    });
-    with_sync_sequence(batch.seq, batch.ops)
 }
 
 fn pinned_wire_key(

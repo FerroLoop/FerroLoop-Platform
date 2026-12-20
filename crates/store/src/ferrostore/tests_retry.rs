@@ -214,11 +214,6 @@ const NOT_REMOTE: &[(&str, &str, &str)] = &[
     ),
     (
         "mod.rs",
-        "let (_, committed) = self.with_write_outcome(|txn| {",
-        "`mq_persist_snapshots`: only the owner calls this after remote flush/publish returns through its RPC branch",
-    ),
-    (
-        "mod.rs",
         "let result = self.with_write_outcome(|txn| {",
         "`mq_publish_durable_buffered`: reached only for a local owner; remote publish returns through its RPC branch",
     ),

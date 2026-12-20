@@ -176,6 +176,140 @@ pub struct SyncBatch {
     pub ops: Vec<SyncOp>,
 }
 
+impl SyncBatch {
+    /// Conservative charge for the owned batch and its queue entry. Count
+    /// capacity and container overhead as well as the payload, so tiny ops
+    /// and densely nested JSON cannot create an unbounded number of allocations.
+    pub(super) fn queue_bytes(&self) -> usize {
+        batch_queue_bytes(self.ops.capacity(), self.ops.iter().map(SyncOp::heap_bytes))
+    }
+}
+
+pub(super) fn batch_queue_bytes(capacity: usize, heaps: impl Iterator<Item = usize>) -> usize {
+    let inline = capacity.saturating_mul(size_of::<SyncOp>());
+    heaps.fold(256usize.saturating_add(inline), usize::saturating_add)
+}
+
+/// Bounds the heap used by a SyncOp cloned from an Op.
+pub(super) fn op_heap_bytes(op: &Op) -> usize {
+    match op {
+        Op::Put {
+            collection,
+            id,
+            doc,
+        } => doc_key_bytes(collection, id).saturating_add(value_heap_bytes(doc)),
+        Op::Delete { collection, id } | Op::DeleteVector { collection, id } => {
+            doc_key_bytes(collection, id)
+        }
+        Op::CreateColumnTable { name, columns } => column_table_heap_bytes(name, columns),
+        Op::AppendColumnGroup { name, bytes } => {
+            allocation_bytes(name.capacity()).saturating_add(allocation_bytes(bytes.capacity()))
+        }
+        Op::CreateVectorCollection { name, .. } => allocation_bytes(name.capacity()),
+        Op::UpsertVector {
+            collection,
+            id,
+            bytes,
+            metadata,
+        } => doc_key_bytes(collection, id)
+            .saturating_add(allocation_bytes(bytes.capacity()))
+            .saturating_add(metadata.as_ref().map_or(0, value_heap_bytes)),
+    }
+}
+
+impl SyncOp {
+    pub(super) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::PutDoc {
+                collection,
+                id,
+                doc,
+            } => doc_key_bytes(collection, id).saturating_add(value_heap_bytes(doc)),
+            Self::DeleteDoc { collection, id } | Self::DeleteVector { collection, id } => {
+                doc_key_bytes(collection, id)
+            }
+            Self::CreateColumnTable { name, columns } => column_table_heap_bytes(name, columns),
+            Self::AppendColumnGroup { name, bytes } => {
+                allocation_bytes(name.capacity()).saturating_add(allocation_bytes(bytes.capacity()))
+            }
+            Self::CreateVectorCollection { name, .. } => allocation_bytes(name.capacity()),
+            Self::UpsertVector {
+                collection,
+                id,
+                bytes,
+                metadata,
+            } => doc_key_bytes(collection, id)
+                .saturating_add(allocation_bytes(bytes.capacity()))
+                .saturating_add(metadata.as_ref().map_or(0, value_heap_bytes)),
+        }
+    }
+}
+
+fn doc_key_bytes(collection: &String, id: &String) -> usize {
+    allocation_bytes(collection.capacity()).saturating_add(allocation_bytes(id.capacity()))
+}
+
+fn column_table_heap_bytes(name: &String, columns: &Vec<ColumnDef>) -> usize {
+    columns.iter().fold(
+        allocation_bytes(name.capacity()).saturating_add(allocation_bytes(
+            columns.capacity().saturating_mul(size_of::<ColumnDef>()),
+        )),
+        |total, col| total.saturating_add(allocation_bytes(col.name.capacity())),
+    )
+}
+
+pub(super) fn allocation_bytes(capacity: usize) -> usize {
+    capacity.saturating_add(32)
+}
+
+pub(super) const JSON_OBJECT_BYTES: usize = 1024;
+
+pub(super) fn object_entry_bytes(key_capacity: usize) -> usize {
+    256usize.saturating_add(allocation_bytes(key_capacity))
+}
+
+pub(super) fn value_heap_bytes(value: &Value) -> usize {
+    value_heap_bytes_impl::<true>(value)
+}
+
+pub(super) fn value_heap_bytes_lower_bound(value: &Value) -> usize {
+    value_heap_bytes_impl::<false>(value)
+}
+
+fn value_heap_bytes_impl<const COUNT_CAPACITY: bool>(value: &Value) -> usize {
+    match value {
+        Value::String(text) => allocation_bytes(if COUNT_CAPACITY {
+            text.capacity()
+        } else {
+            text.len()
+        }),
+        Value::Array(values) => {
+            let slots = if COUNT_CAPACITY {
+                values.capacity()
+            } else {
+                values.len()
+            };
+            values.iter().fold(
+                allocation_bytes(slots.saturating_mul(size_of::<Value>())),
+                |total, value| total.saturating_add(value_heap_bytes_impl::<COUNT_CAPACITY>(value)),
+            )
+        }
+        // JSON objects use a B-tree. Allow for its root node and spare slots
+        // in partially filled nodes, including the inline keys and values.
+        Value::Object(map) => map.iter().fold(JSON_OBJECT_BYTES, |total, (key, value)| {
+            let key_bytes = if COUNT_CAPACITY {
+                key.capacity()
+            } else {
+                key.len()
+            };
+            total
+                .saturating_add(object_entry_bytes(key_bytes))
+                .saturating_add(value_heap_bytes_impl::<COUNT_CAPACITY>(value))
+        }),
+        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+    }
+}
+
 /// When the store calls [`SyncAdapter::on_commit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncMode {
@@ -190,6 +324,11 @@ pub enum SyncMode {
 }
 
 /// Cloud or peer replication. The store does not link a cloud SDK.
+///
+/// Each handle budgets 64 MiB for outbound batches, including the batch being
+/// sent. A write that would exceed the budget returns a backend error before
+/// commit. Flush pending batches to recover space, or reduce a batch that
+/// exceeds the whole budget. The budget and queue are process-local.
 pub trait SyncAdapter: Send + Sync {
     fn name(&self) -> &str;
 
