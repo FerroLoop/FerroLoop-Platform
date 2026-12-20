@@ -1228,12 +1228,29 @@ mod tests {
         other.operation.principal = Principal::Bundle("b1".into());
         store.record_outcome(other, RecordedOutcome::Executed, request.now_ms);
 
+        let mut expected_replay = store.snapshot().replay;
+        let [owner, bundle] = expected_replay.as_mut_slice() else {
+            panic!("expected two replay records");
+        };
+        assert_eq!(owner.operation.principal, Principal::Owner);
+        assert_eq!(bundle.operation.principal, Principal::Bundle("b1".into()));
+
+        request.record = Some(ReplayRecordAction::Outcome(
+            RecordedOutcome::UnknownAfterSend,
+        ));
+        assert_changed_once(&request);
         request.now_ms += 1;
         assert_changed_once(&request);
         request.attempt.endpoint = "h/b".into();
         assert_changed_once(&request);
         request.attempt.original_key = Some("k1".into());
         assert_changed_once(&request);
+
+        owner.outcome = Some(RecordedOutcome::UnknownAfterSend);
+        owner.recorded_at_ms = request.now_ms;
+        owner.endpoint.clone_from(&request.attempt.endpoint);
+        owner.original_key.clone_from(&request.attempt.original_key);
+        assert_eq!(store.snapshot().replay, expected_replay);
     }
 
     #[test]
