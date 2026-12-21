@@ -479,6 +479,25 @@ pub fn hosted_codex_runtime_slug(persona: &str) -> String {
     format!("hosted-session-codex-{persona}")
 }
 
+/// Project a State payload into the exact hosted assignment accepted by the private scheduler.
+pub(crate) fn matches_hosted_codex_scheduler_runtime(
+    persona: &str,
+    payload: &crate::state::StatePayload,
+) -> bool {
+    let crate::state::StatePayload::Runtime(runtime) = payload else {
+        return false;
+    };
+    let vendor = crate::telemetry::AdapterKind::Codex.vendor_id();
+    let session = format!("{vendor}:{persona}");
+    let value = &runtime.value;
+    value["hosted"].as_bool() == Some(true)
+        && value["status"].as_str() == Some("running")
+        && value["role"].as_str() == Some("assistant")
+        && value["persona"].as_str() == Some(persona)
+        && value["vendor"].as_str() == Some(vendor)
+        && value["session_id"].as_str() == Some(session.as_str())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireDeliveryClaim {
     Claimed,

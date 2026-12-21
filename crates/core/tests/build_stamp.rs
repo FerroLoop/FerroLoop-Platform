@@ -22,12 +22,16 @@ mod as_a_build_script {
             ),
         )
         .unwrap();
-        let exe = dir.join("stamper");
+        compile_file(&main, dir)
+    }
+
+    pub(super) fn compile_file(source: &Path, dir: &Path) -> PathBuf {
+        let exe = dir.join(format!("stamper{}", std::env::consts::EXE_SUFFIX));
         let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
         let out = Command::new(rustc)
             .args(["--edition", "2024", "-o"])
             .arg(&exe)
-            .arg(&main)
+            .arg(source)
             .output()
             .unwrap();
         assert!(
@@ -38,7 +42,12 @@ mod as_a_build_script {
         exe
     }
 
-    fn run(exe: &Path, manifest_dir: &Path, ceiling: &Path, env: &[(&str, &str)]) -> Vec<String> {
+    pub(super) fn run(
+        exe: &Path,
+        manifest_dir: &Path,
+        ceiling: &Path,
+        env: &[(&str, &str)],
+    ) -> Vec<String> {
         let mut cmd = Command::new(exe);
         cmd.env_remove("SOURCE_DATE_EPOCH")
             .env_remove("FL_RELEASE_ID")
@@ -482,6 +491,133 @@ mod as_a_build_script {
             unchanged_bytes
         );
     }
+
+    #[test]
+    fn editing_an_adapter_refreshes_only_the_joint_store_stamp() {
+        // Exercise Cargo's metadata and fingerprinting with the real build scripts and a
+        // small, dependency-free version of the installer's package graph.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let write = |relative: &str, content: &str| {
+            let path = repo.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\n",
+        );
+        let adapter = "components/FerroHost/adapters/grok/mcp-target";
+        let core_manifest: toml::Table = toml::from_str(
+            &std::fs::read_to_string(source.join("crates/core/Cargo.toml")).unwrap(),
+        )
+        .unwrap();
+        let links = core_manifest["package"]["links"].as_str().unwrap();
+        for (dir, name, manifest) in [
+            (
+                "crates/core",
+                "fl-core",
+                format!(
+                    "links = {links:?}\n[features]\ndefault = [\"host-integrations\"]\n\
+                     host-integrations = [\"dep:adapter\"]\n[dependencies]\n\
+                     adapter = {{ path = \"../../{adapter}\", optional = true }}\n"
+                ),
+            ),
+            (
+                "crates/cli",
+                "fl-cli",
+                "[[bin]]\nname = \"fl\"\npath = \"src/main.rs\"\n\
+                 [dependencies]\nfl-core = { path = \"../core\" }\n"
+                    .into(),
+            ),
+            (
+                "crates/store",
+                "fl-store",
+                "[[bin]]\nname = \"ferrostore\"\npath = \"src/main.rs\"\n\
+                 [dependencies]\nfl-core = { path = \"../core\", default-features = false }\n"
+                    .into(),
+            ),
+            (adapter, "adapter", String::new()),
+        ] {
+            write(
+                &format!("{dir}/Cargo.toml"),
+                &format!(
+                    "[package]\nname = {name:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n{manifest}"
+                ),
+            );
+        }
+        let adapter_source = format!("{adapter}/src/lib.rs");
+        write(&adapter_source, "");
+        write("crates/core/src/lib.rs", "");
+        write("crates/cli/src/main.rs", "fn main() {}");
+        write(
+            "crates/store/src/main.rs",
+            r#"fn main() { println!("{}", env!("FL_BUILD_DIRTY")); }"#,
+        );
+        for path in [
+            "crates/core/build.rs",
+            "crates/core/build/stamp.rs",
+            "crates/store/build.rs",
+        ] {
+            write(path, &std::fs::read_to_string(source.join(path)).unwrap());
+        }
+
+        let target = tmp.path().join("target");
+        let cargo = |args: &[&str]| {
+            let out = Command::new(env!("CARGO"))
+                .current_dir(&repo)
+                .env("CARGO_TARGET_DIR", &target)
+                .args(args)
+                .arg("--offline")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stderr),
+                String::from_utf8_lossy(&out.stdout)
+            );
+            out.stdout
+        };
+        cargo(&["generate-lockfile"]);
+        assert!(git(&repo, &["init", "-q"]));
+        assert!(git(&repo, &["add", "."]));
+        assert!(git(&repo, &["commit", "-qm", "clean installer sources"]));
+
+        let dirty = |extra: &[&str]| {
+            let mut args = vec![
+                "build",
+                "--locked",
+                "--message-format=json",
+                "-p",
+                "fl-store",
+                "--bin",
+                "ferrostore",
+            ];
+            args.extend_from_slice(extra);
+            let stdout = String::from_utf8(cargo(&args)).unwrap();
+            let executable = stdout
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|message| {
+                    message["reason"] == "compiler-artifact"
+                        && message["target"]["name"] == "ferrostore"
+                })
+                .find_map(|message| message["executable"].as_str().map(PathBuf::from))
+                .expect("Cargo did not report the ferrostore executable");
+            let out = Command::new(executable).output().unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let joint = ["-p", "fl-cli", "--bin", "fl"];
+        assert_eq!(dirty(&[]), "false");
+        assert_eq!(dirty(&joint), "false");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        write(&adapter_source, "// modified adapter");
+        assert_eq!(dirty(&joint), "true");
+        assert_eq!(dirty(&[]), "false");
+    }
 }
 
 /// Every `build.rs` names the crates its package builds from. A crate added to the package's
@@ -489,49 +625,100 @@ mod as_a_build_script {
 mod closure {
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
+    use std::process::Command;
 
     fn crates_dir() -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
     }
 
-    /// The local path dependencies of `[dependencies]` and `[build-dependencies]`.
-    fn path_deps(krate: &Path) -> BTreeSet<PathBuf> {
-        let text = std::fs::read_to_string(krate.join("Cargo.toml")).unwrap();
-        let mut in_deps = false;
-        let mut out = BTreeSet::new();
-        for line in text.lines() {
-            let line = line.trim();
-            if line.starts_with('[') {
-                let name = line.trim_matches(|c| c == '[' || c == ']');
-                in_deps = name == "dependencies"
-                    || name == "build-dependencies"
-                    || (name.starts_with("target.")
-                        && name.ends_with("dependencies")
-                        && !name.contains("dev-"));
-            } else if in_deps && let Some(rest) = line.split("path = \"").nth(1) {
-                out.insert(
-                    krate
-                        .join(rest.split('"').next().unwrap())
-                        .canonicalize()
-                        .unwrap(),
-                );
-            }
+    fn dependency_tree(krate: &Path, edges: &str, selection: &[&str]) -> String {
+        let mut cargo = Command::new(env!("CARGO"));
+        cargo.current_dir(krate).args([
+            "tree",
+            "--offline",
+            "--locked",
+            "--edges",
+            edges,
+            "--format",
+            "{p}",
+            "--color",
+            "never",
+        ]);
+        // The verification workflow's all-target registry check fetches foreign dependencies
+        // before running these tests. A native Cargo cache is sufficient for local runs.
+        if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
+            cargo.args(["--target", "all"]);
         }
-        out
+        let output = cargo.args(selection).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}: {}",
+            krate.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
     }
 
-    fn closure(krate: &Path) -> BTreeSet<PathBuf> {
-        let krate = krate.canonicalize().unwrap();
-        let mut seen = BTreeSet::from([krate.clone()]);
-        let mut todo = vec![krate];
-        while let Some(k) = todo.pop() {
-            for d in path_deps(&k) {
-                if seen.insert(d.clone()) {
-                    todo.push(d);
-                }
-            }
+    fn assert_store_boundary<'a>(packages: impl Iterator<Item = &'a str>) {
+        let implementations: BTreeSet<_> = packages
+            .filter(|&name| {
+                name == "fl-host"
+                    || (name.starts_with("ferrohost-") && name != "ferrohost-contracts")
+            })
+            .collect();
+        assert!(implementations.is_empty(), "{implementations:?}");
+    }
+
+    #[test]
+    fn store_builds_and_tests_use_only_neutral_ferrohost_contracts() {
+        let tree = dependency_tree(
+            &crates_dir().join("store"),
+            "normal,build,dev",
+            &["--prefix", "none"],
+        );
+        assert_store_boundary(
+            tree.lines()
+                .filter_map(|line| line.split_whitespace().next()),
+        );
+    }
+
+    #[test]
+    fn standalone_store_disables_core_defaults_and_locks_only_neutral_ferrohost_contracts() {
+        // The standalone lock can resolve versions outside the platform's offline cache.
+        let store = crates_dir().join("../components/FerroStore");
+        let manifest: toml::Table =
+            toml::from_str(&std::fs::read_to_string(store.join("Cargo.toml")).unwrap()).unwrap();
+        for section in ["dependencies", "dev-dependencies"] {
+            assert_eq!(
+                manifest[section]["fl-core"]["default-features"].as_bool(),
+                Some(false),
+                "{section}.fl-core"
+            );
         }
-        seen
+        let lock: toml::Table =
+            toml::from_str(&std::fs::read_to_string(store.join("Cargo.lock")).unwrap()).unwrap();
+        let packages = lock["package"].as_array().unwrap();
+        assert_store_boundary(
+            packages
+                .iter()
+                .map(|package| package["name"].as_str().unwrap()),
+        );
+    }
+
+    /// Local packages in this binary's default build.
+    fn closure(krate: &Path) -> BTreeSet<PathBuf> {
+        let tree = dependency_tree(krate, "normal,build", &["--prefix", "none"]);
+        path_packages(tree.lines())
+    }
+
+    fn path_packages<'a>(lines: impl Iterator<Item = &'a str>) -> BTreeSet<PathBuf> {
+        lines
+            .map(|line| line.strip_suffix(" (*)").unwrap_or(line))
+            .filter_map(|line| line.split_once(" (")?.1.strip_suffix(')'))
+            .map(Path::new)
+            .filter(|path| path.is_absolute())
+            .map(|path| path.canonicalize().unwrap())
+            .collect()
     }
 
     /// The crates a `build.rs` hands to `stamp::emit(&[...])`: `"."` is the package itself.
@@ -552,15 +739,60 @@ mod closure {
     fn each_build_script_names_its_whole_path_dependency_closure() {
         let crates = crates_dir();
         let host = crates.join("../components/FerroHost/host");
-        for krate in [
-            crates.join("cli"),
-            crates.join("store"),
-            crates.join("hub"),
-            host,
-        ] {
+        for krate in [crates.join("cli"), crates.join("hub"), host] {
             let want = closure(&krate);
             assert!(want.len() > 1, "{}: {want:?}", krate.display());
             assert_eq!(listed(&krate), want, "{}/build.rs", krate.display());
+        }
+    }
+
+    #[test]
+    fn store_watches_exact_path_dependencies_in_direct_and_joint_builds() {
+        use super::as_a_build_script::{compile_file, run};
+
+        let store = crates_dir().join("store").canonicalize().unwrap();
+        let root = store.parent().unwrap().parent().unwrap();
+        let joint = dependency_tree(
+            &store,
+            "normal,build",
+            &[
+                "-p",
+                "fl-cli",
+                "-p",
+                "fl-store",
+                "--prefix",
+                "depth",
+                "--no-dedupe",
+            ],
+        );
+        let mut lines = joint.lines();
+        let store_root = lines.find(|line| line.starts_with("0fl-store ")).unwrap();
+        let store_tree =
+            std::iter::once(store_root).chain(lines.take_while(|l| !l.starts_with('0')));
+        let joint_paths = path_packages(store_tree);
+        let direct_paths = closure(&store);
+        assert!(joint_paths.is_superset(&direct_paths));
+        assert!(joint_paths.len() > direct_paths.len());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = compile_file(&store.join("build.rs"), tmp.path());
+        for (host_integrations, expected) in [("0", direct_paths), ("1", joint_paths)] {
+            let lines = run(
+                &exe,
+                &store,
+                tmp.path(),
+                &[("DEP_FL_CORE_BUILD_HOST_INTEGRATIONS", host_integrations)],
+            );
+            let watched: BTreeSet<_> = lines
+                .iter()
+                .filter_map(|line| line.strip_prefix("cargo:rerun-if-changed="))
+                .map(Path::new)
+                .filter(|path| path.ends_with("Cargo.toml"))
+                .filter_map(Path::parent)
+                .filter(|&path| path != root && path != root.join("components/FerroHost"))
+                .map(Path::to_path_buf)
+                .collect();
+            assert_eq!(watched, expected, "host-integrations={host_integrations}");
         }
     }
 
@@ -574,21 +806,6 @@ mod closure {
                 crates.join("store"),
                 crates.join("core"),
                 ferrohost.join("contracts"),
-                ferrohost.join("adapters/antigravity/mcp-target"),
-                ferrohost.join("adapters/claude/mcp-target"),
-                ferrohost.join("adapters/codex/mcp-target"),
-                ferrohost.join("adapters/grok/mcp-target"),
-                ferrohost.join("adapters/muse/mcp-target"),
-                ferrohost.join("adapters/mcp-rendering"),
-                ferrohost.join("adapters/antigravity/permission-syntax"),
-                ferrohost.join("adapters/claude/settings-syntax"),
-                ferrohost.join("adapters/claude/terminal"),
-                ferrohost.join("adapters/claude/session-maintenance"),
-                ferrohost.join("adapters/codex/config-syntax"),
-                ferrohost.join("adapters/codex/permission-syntax"),
-                ferrohost.join("adapters/grok/permission-syntax"),
-                ferrohost.join("adapters/muse/permission-syntax"),
-                ferrohost.join("adapters/tool-permission-syntax"),
             ])
         );
         assert_eq!(

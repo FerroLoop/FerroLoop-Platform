@@ -3,11 +3,11 @@
 use crate::ferrowire::{
     DeliveryReceipt, DeliveryStatus, WIRE_QUEUE_GUARD_BATCH_LIMIT, WireDeliveryClaim,
     WireDeliveryRuntime, WireMessage, WireQueueGuardEvidence, WireQueueGuardHeads,
-    hosted_codex_runtime_slug,
+    hosted_codex_runtime_slug, matches_hosted_codex_scheduler_runtime,
 };
 use crate::ids::{MessageId, RevisionId};
 use crate::iri::Iri;
-use crate::state::validate_slug;
+use crate::state::{StatePayload, validate_slug};
 use crate::store::StoreError;
 use crate::wire_delivery::{Digest, canonical_generation};
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,27 @@ pub const WIRE_QUEUE_STARTUP_HEAD_LIMIT: usize = 128;
 /// One reservation per active (512) or retained (128) scheduler lane.
 pub const WIRE_QUEUE_RETENTION_LIMIT: usize =
     WIRE_QUEUE_GUARD_BATCH_LIMIT + WIRE_QUEUE_STARTUP_HEAD_LIMIT;
+
+/// Workspace Runtime key and assignment check for a canonical scheduler lane.
+#[doc(hidden)]
+pub struct SchedulerRuntime<'a> {
+    lane: &'a str,
+}
+
+impl<'a> SchedulerRuntime<'a> {
+    pub fn for_lane(lane: &'a str) -> Self {
+        Self { lane }
+    }
+
+    pub fn slug(&self) -> String {
+        hosted_codex_runtime_slug(self.lane)
+    }
+
+    /// Match the running assignment used for admission. Delivery readiness is checked separately.
+    pub fn matches(&self, payload: &StatePayload) -> bool {
+        matches_hosted_codex_scheduler_runtime(self.lane, payload)
+    }
+}
 
 /// The original local message incarnation and receipts committed by a fresh
 /// scheduler send. This is process-local admission evidence.
@@ -101,7 +122,7 @@ impl WireQueueTailAdmission {
     ) -> Result<bool, StoreError> {
         Ok(selected.id == receipt.message_id
             && selected.to.is_direct()
-            && runtime.slug == hosted_codex_runtime_slug(&self.acknowledged.lane)
+            && runtime.slug == SchedulerRuntime::for_lane(&self.acknowledged.lane).slug()
             && canonical_generation(selected)? == self.tail_fingerprint)
     }
 }
@@ -568,4 +589,84 @@ fn check_startup_head_count(count: usize) -> Result<(), StoreError> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{MergeMode, RuntimeEntry};
+    use crate::telemetry::AdapterKind;
+    use serde_json::json;
+
+    #[test]
+    fn scheduler_runtime_requires_exact_running_hosted_assistant() {
+        let lane = "recipient";
+        let vendor = AdapterKind::Codex.vendor_id();
+        let runtime = SchedulerRuntime::for_lane(lane);
+        let value = json!({
+            "hosted": true,
+            "status": "running",
+            "role": "assistant",
+            "persona": lane,
+            "vendor": vendor,
+            "session_id": format!("{vendor}:{lane}"),
+        });
+        let payload = |value| {
+            StatePayload::Runtime(RuntimeEntry {
+                value,
+                merge_mode: MergeMode::LastWriter,
+            })
+        };
+
+        assert_eq!(runtime.slug(), hosted_codex_runtime_slug(lane));
+        assert!(runtime.matches(&payload(value.clone())));
+        assert!(!SchedulerRuntime::for_lane("other").matches(&payload(value.clone())));
+
+        for (field, wrong) in [
+            ("hosted", json!("true")),
+            ("hosted", json!(false)),
+            ("status", json!("stopped")),
+            ("role", json!("lead")),
+            ("persona", json!("Recipient")),
+            ("vendor", json!(vendor.to_ascii_uppercase())),
+            ("session_id", json!(format!("{vendor}:Recipient"))),
+            ("session_id", json!(format!(" {vendor}:{lane}"))),
+        ] {
+            let mut wrong_value = value.clone();
+            wrong_value[field] = wrong;
+            assert!(!runtime.matches(&payload(wrong_value)), "{field}");
+        }
+
+        for field in value.as_object().unwrap().keys() {
+            let mut missing = value.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(!runtime.matches(&payload(missing)), "missing {field}");
+        }
+    }
+
+    #[test]
+    fn scheduler_runtime_rejects_other_vendor_at_the_expected_key() {
+        let lane = "recipient";
+        let runtime = SchedulerRuntime::for_lane(lane);
+        let other_vendor = AdapterKind::Claude.vendor_id();
+        let mut value = json!({
+            "hosted": true,
+            "status": "running",
+            "role": "assistant",
+            "persona": lane,
+            "vendor": other_vendor,
+            "session_id": format!("{}:{lane}", AdapterKind::Codex.vendor_id()),
+        });
+        let matches = |value| {
+            runtime.matches(&StatePayload::Runtime(RuntimeEntry {
+                value,
+                merge_mode: MergeMode::LastWriter,
+            }))
+        };
+
+        // Isolate the vendor check, then try a session for that same other vendor.
+        assert!(!matches(value.clone()));
+        value["session_id"] = json!(format!("{other_vendor}:{lane}"));
+        assert!(!matches(value));
+    }
 }

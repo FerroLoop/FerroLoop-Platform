@@ -38,6 +38,7 @@ pub mod mem;
 pub mod mem_issues;
 pub mod model;
 pub mod notifications;
+#[cfg(feature = "host-integrations")]
 pub mod permissions;
 pub mod pr_policy;
 pub mod private_dir;
@@ -55,6 +56,7 @@ pub mod telemetry;
 pub mod tiered;
 pub mod token_count;
 pub mod ui_bundle;
+#[cfg(feature = "host-integrations")]
 pub mod vendor;
 pub mod vendor_adapter;
 pub mod verdict;
@@ -219,6 +221,7 @@ pub use store::{
 };
 pub use tiered::{FindingPlacement, Placement, RecordSeen, TieredTracker};
 pub use token_count::{CountUnit, count_unit, counted_tokens};
+#[cfg(feature = "host-integrations")]
 pub use vendor::{
     ApiDialect, VendorDescriptor, VendorError, VendorRegistry, VendorTransport,
     ensure_vendor_registered, lookup_vendor, register_vendor, validate_api_base_url,

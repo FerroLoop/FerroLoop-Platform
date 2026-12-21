@@ -243,12 +243,12 @@ describe("Wave C UI — Record 11 (Multi-Operator Auth, Passkeys, TOTP & RBAC) +
   });
 
   describe("Records 52 & 53 — SettingsModal Cloud Sync & Edge Gate Adapters Section", () => {
-    it("loads and updates CloudAdaptersConfig via getCloudAdapters and updateCloudAdapters", async () => {
+    it("keeps cloud adapters inactive while showing and saving checked preferences", async () => {
       const client = new HubApiClient({ baseUrl: "http://localhost:9000" });
       const initialCloud: CloudAdaptersConfig = {
         store_sync: {
           provider: "none",
-          sync_mode: "write_through",
+          sync_mode: "local_cache",
           endpoint_url: "",
           enabled: false,
         },
@@ -266,47 +266,71 @@ describe("Wave C UI — Record 11 (Multi-Operator Auth, Passkeys, TOTP & RBAC) +
         .mockImplementation(async (cfg) => cfg as CloudAdaptersConfig);
 
       render(
-        <SettingsModal isOpen={true} onClose={vi.fn()} apiClient={client} />,
+        <SettingsModal
+          isOpen={true}
+          initialTab="system"
+          onClose={vi.fn()}
+          apiClient={client}
+        />,
       );
 
-      const cloudSection = screen.getByTestId(
-        "settings-cloud-adapters-section",
+      const cloud = within(screen.getByTestId("settings-cloud-adapters-section"));
+      const notice = cloud.getByText(
+        "Configuration only. Cloud sync and gate adapters are inactive.",
       );
-      expect(cloudSection).toBeInTheDocument();
+      expect(notice).toBeVisible();
+      const status = screen.getByRole("status");
+      expect(status).toBeEmptyDOMElement();
+
+      const syncMode = cloud.getByRole("combobox", { name: "Store Sync Mode" });
+      await waitFor(() => expect(syncMode).toHaveValue("local_cache"));
 
       fireEvent.change(
-        within(cloudSection).getByTestId("cloud-sync-provider-select"),
+        cloud.getByTestId("cloud-sync-provider-select"),
+        { target: { value: "gcp" } },
+      );
+      fireEvent.change(syncMode, { target: { value: "write_behind" } });
+      fireEvent.change(
+        cloud.getByTestId("cloud-sync-endpoint-input"),
+        { target: { value: "https://store-sync.example.com" } },
+      );
+      const syncPreference = cloud.getByRole("checkbox", {
+        name: "Store Sync Preference",
+      });
+      expect(syncPreference).not.toBeChecked();
+      fireEvent.click(syncPreference);
+
+      fireEvent.change(
+        cloud.getByTestId("cloud-gate-provider-select"),
         { target: { value: "gcp" } },
       );
       fireEvent.change(
-        within(cloudSection).getByTestId("cloud-sync-mode-select"),
-        { target: { value: "write_behind" } },
+        cloud.getByTestId("cloud-relay-endpoint-input"),
+        { target: { value: "https://gate-relay.example.com" } },
       );
-      fireEvent.change(
-        within(cloudSection).getByTestId("cloud-sync-endpoint-input"),
-        { target: { value: "https://sql.artificialhumanity.io" } },
-      );
-      fireEvent.click(
-        within(cloudSection).getByTestId("toggle-cloud-sync-enabled"),
-      );
+      const secretManager = cloud.getByRole("checkbox", {
+        name: "Secret Manager + IAM Vault",
+      });
+      const modelArmor = cloud.getByRole("checkbox", {
+        name: "Model Armor Edge Guard",
+      });
+      expect(secretManager).not.toBeChecked();
+      expect(modelArmor).not.toBeChecked();
+      fireEvent.click(secretManager);
 
-      fireEvent.change(
-        within(cloudSection).getByTestId("cloud-gate-provider-select"),
-        { target: { value: "gcp" } },
-      );
-      fireEvent.change(
-        within(cloudSection).getByTestId("cloud-relay-endpoint-input"),
-        { target: { value: "https://ferrogate-relay.a.run.app" } },
-      );
-      fireEvent.click(
-        within(cloudSection).getByTestId("toggle-cloud-secret-manager"),
-      );
-      fireEvent.click(
-        within(cloudSection).getByTestId("toggle-cloud-model-armor"),
-      );
+      const productsTab = screen.getByRole("tab", { name: "Products" });
+      fireEvent.click(productsTab);
+      const gateConfig = screen.getByTestId("product-config-ferrogate");
+      expect(gateConfig).toBeVisible();
+      expect(gateConfig).toHaveTextContent("Cloud adapters inactive");
+      expect(gateConfig).toHaveTextContent("Secret Manager preference: On");
+      expect(gateConfig).toHaveTextContent("Model Armor preference: Off");
+      expect(updateCloudSpy).not.toHaveBeenCalled();
 
+      fireEvent.click(screen.getByRole("tab", { name: "System" }));
+      fireEvent.click(modelArmor);
       fireEvent.click(
-        within(cloudSection).getByTestId("save-cloud-adapters-btn"),
+        cloud.getByRole("button", { name: "Save Cloud Preferences" }),
       );
 
       await waitFor(() => {
@@ -314,21 +338,39 @@ describe("Wave C UI — Record 11 (Multi-Operator Auth, Passkeys, TOTP & RBAC) +
           store_sync: {
             provider: "gcp",
             sync_mode: "write_behind",
-            endpoint_url: "https://sql.artificialhumanity.io",
+            endpoint_url: "https://store-sync.example.com",
             enabled: true,
           },
           gate_cloud: {
             registry_provider: "gcp",
-            relay_endpoint_url: "https://ferrogate-relay.a.run.app",
+            relay_endpoint_url: "https://gate-relay.example.com",
             secret_manager_enabled: true,
             model_armor_enabled: true,
           },
         });
       });
 
-      expect(
-        await screen.findByTestId("cloud-adapters-saved-banner"),
-      ).toBeInTheDocument();
+      const banner = await within(status).findByTestId(
+        "cloud-adapters-saved-banner",
+      );
+      expect(banner).toBeVisible();
+      expect(banner).toHaveTextContent(
+        "Cloud preferences saved. Cloud sync and gate adapters remain inactive.",
+      );
+      expect(notice).toBeVisible();
+      expect(secretManager).toBeChecked();
+      expect(modelArmor).toBeChecked();
+
+      fireEvent.click(productsTab);
+      expect(gateConfig).toBeVisible();
+      expect(gateConfig).toHaveTextContent("Cloud adapters inactive");
+      expect(gateConfig).toHaveTextContent("Secret Manager preference: On");
+      expect(gateConfig).toHaveTextContent("Model Armor preference: On");
+
+      fireEvent.click(screen.getByRole("tab", { name: "System" }));
+      fireEvent.click(syncPreference);
+      expect(status).toBeEmptyDOMElement();
+      expect(notice).toBeVisible();
     });
   });
 

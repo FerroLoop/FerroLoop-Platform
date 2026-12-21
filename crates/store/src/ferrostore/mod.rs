@@ -125,6 +125,7 @@ pub use recovery::{
 };
 pub(crate) const RECOVERY_ENGINE: u32 = layout::ENGINE_SNAPSHOT_WAL;
 pub use server::FerroStoreServer;
+pub use session::ReplayCacheStats;
 pub use state::MqRecord;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;

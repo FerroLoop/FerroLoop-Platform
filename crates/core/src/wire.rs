@@ -40,7 +40,7 @@ macro_rules! wire_names {
             /// The one spelling: what this prints, what the store holds, and
             /// what the CLI accepts. Never render one of these with `Debug` —
             /// that spells a Rust identifier, and the two would drift.
-            pub fn as_wire(self) -> &'static str {
+            pub const fn as_wire(self) -> &'static str {
                 match self { $( Self::$variant => $wire, )+ }
             }
         }

@@ -27,6 +27,8 @@ use fl_core::ids::{Kind, MessageId, RevisionId};
 use fl_core::iri::Iri;
 use fl_core::state::{StateConcern, StateError, StateScope, validate_slug};
 use fl_core::store::{MessageStore, StoreError, WireReceiptSnapshot, check_wire_queue_guard_batch};
+#[cfg(target_os = "linux")]
+use fl_core::wire_queue_retention::SchedulerRuntime;
 use fl_core::wire_queue_retention::{
     WireQueueReceiptPin, WireQueueRetentionOp, WireQueueRetentionResult, WireQueueRetentionState,
     WireQueueTailAdmission, WireQueueTailClaim, WireSendEnrollment,
@@ -519,10 +521,6 @@ impl SchedulerEnrolledSend {
         term: &RevisionId,
         runtime_revision: &RevisionId,
     ) -> Result<Self, StoreError> {
-        use fl_core::ferrowire::hosted_codex_runtime_slug;
-        use fl_core::state::StatePayload;
-        use fl_core::telemetry::AdapterKind;
-
         if !args.to.is_direct() || args.id.is_none() {
             return Err(backend(
                 "scheduler send requires a direct recipient and a message ID",
@@ -538,7 +536,8 @@ impl SchedulerEnrolledSend {
         if recipient != receipt.recipient_name {
             return Err(backend("scheduler send requires a canonical recipient"));
         }
-        let slug = hosted_codex_runtime_slug(&recipient);
+        let runtime = SchedulerRuntime::for_lane(&recipient);
+        let slug = runtime.slug();
         let Some(state) = wire_delivery_runtime_state(txn, label, &slug)? else {
             return Err(backend("scheduler send requires an exact hosted runtime"));
         };
@@ -554,21 +553,7 @@ impl SchedulerEnrolledSend {
                 "scheduler send runtime has an unresolved State conflict",
             ));
         }
-        let StatePayload::Runtime(runtime) = state.payload else {
-            return Err(backend("scheduler send requires an exact hosted runtime"));
-        };
-        let vendor = AdapterKind::Codex.vendor_id();
-        let hosted_session = format!("{vendor}:{recipient}");
-        let value = runtime.value;
-        // The exact running assignment is evidence for admitting mail. It makes
-        // no claim that the vendor thread or transport is ready to deliver it.
-        if value["hosted"].as_bool() != Some(true)
-            || value["status"].as_str() != Some("running")
-            || value["role"].as_str() != Some("assistant")
-            || value["persona"].as_str() != Some(recipient.as_str())
-            || value["vendor"].as_str() != Some(vendor)
-            || value["session_id"].as_str() != Some(hosted_session.as_str())
-        {
+        if !runtime.matches(&state.payload) {
             return Err(backend("scheduler send requires an exact hosted runtime"));
         }
         let receipt_seq = doc::get_json::<u64>(txn, doc::META, NEXT_WIRE_RCPT_SEQ)?
@@ -1140,7 +1125,7 @@ impl SchedulerClaimAfterAck {
             ));
         }
         let runtime = WireDeliveryRuntime {
-            slug: fl_core::ferrowire::hosted_codex_runtime_slug(&pin.lane),
+            slug: SchedulerRuntime::for_lane(&pin.lane).slug(),
             head_revision: Some(runtime_revision),
         };
         let admission =

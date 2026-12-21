@@ -213,11 +213,6 @@ pub fn lookup_vendor(id: &str) -> Option<VendorDescriptor> {
 }
 
 impl AdapterKind {
-    /// This kind's id in the vendor registry.
-    pub const fn vendor_id(self) -> &'static str {
-        self.project_mcp_target().vendor_id
-    }
-
     const fn project_mcp_target(self) -> McpProjectTarget {
         match self {
             Self::Claude => ferrohost_claude_mcp_target::PROJECT_MCP_TARGET,
@@ -478,15 +473,9 @@ mod tests {
         let reg = VendorRegistry::with_builtins();
         let ids: Vec<String> = reg.list().into_iter().map(|v| v.id).collect();
         assert_eq!(ids.len(), 13, "{ids:?}");
-        for kind in [
-            AdapterKind::Claude,
-            AdapterKind::Codex,
-            AdapterKind::Antigravity,
-            AdapterKind::Muse,
-            AdapterKind::Grok,
-        ] {
+        for &kind in AdapterKind::ALL {
             let d = reg.get(kind.vendor_id()).expect("a CLI vendor");
-            assert_eq!(kind.vendor_id(), kind.as_wire());
+            assert_eq!(kind.vendor_id(), kind.project_mcp_target().vendor_id);
             assert_eq!(
                 d.transport,
                 VendorTransport::SubscriptionCli {

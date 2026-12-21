@@ -24,16 +24,35 @@ pub enum AdapterKind {
     Grok,
 }
 
-crate::wire::wire_names!(AdapterKind as adapter_kind_wire {
-    Claude => AdapterKind::Claude.vendor_id(),
-    Codex => AdapterKind::Codex.vendor_id(),
-    Antigravity => AdapterKind::Antigravity.vendor_id(),
-    Muse => AdapterKind::Muse.vendor_id(),
-    Grok => AdapterKind::Grok.vendor_id(),
-});
+// These single-word variants serialize as their lowercase names.
+macro_rules! adapter_kind_wire_names {
+    ($($kind:ident),+ $(,)?) => {
+        crate::wire::wire_names!(AdapterKind as adapter_kind_wire {
+            $($kind => const {
+                const VARIANT: &str = stringify!($kind);
+                const LOWERCASE: [u8; VARIANT.len()] = {
+                    let mut bytes = *VARIANT.as_bytes().first_chunk().unwrap();
+                    bytes.make_ascii_lowercase();
+                    bytes
+                };
+                match str::from_utf8(&LOWERCASE) {
+                    Ok(name) => name,
+                    Err(_) => panic!("lowercasing a variant name must preserve UTF-8"),
+                }
+            }),+
+        });
+    };
+}
+
+adapter_kind_wire_names!(Claude, Codex, Antigravity, Muse, Grok);
 crate::wire::wire_parse!(AdapterKind as adapter_kind_parse);
 
 impl AdapterKind {
+    /// This kind's id in the vendor registry.
+    pub const fn vendor_id(self) -> &'static str {
+        self.as_wire()
+    }
+
     pub const fn default_binary(self) -> &'static str {
         match self {
             Self::Claude => "claude",

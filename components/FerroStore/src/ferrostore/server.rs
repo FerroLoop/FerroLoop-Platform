@@ -11,7 +11,7 @@ use super::bind;
 use super::columnar;
 use super::layout::{Op, backend};
 use super::retry;
-use super::session::{self, Claim, Dedup, ReadKey, Sessions};
+use super::session::{self, Claim, Dedup, ReadKey, ReplayCacheStats, Sessions};
 use super::vector;
 use super::{FerroStore, MqRecord, SyncBatch, lock_mutex};
 use fl_core::StoreError;
@@ -35,6 +35,8 @@ use super::tls::{self, ServerTls, TlsStream, Wire};
 use super::ws;
 
 pub(super) const MAX_FRAME_BYTES: u32 = 16 * 1024 * 1024;
+/// Bytes appended to a replay body for its largest possible frame id.
+pub(super) const REPLY_ID_BYTES: usize = b",\"id\":18446744073709551615".len();
 /// How long a client waits for a reply before it resends a write once.
 pub(super) const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Accept is nonblocking. Drop waits at most one pause to observe the flag.
@@ -80,9 +82,6 @@ struct ServerState {
     /// Requests that reached `dispatch` or a subscription.
     #[cfg(test)]
     dispatched: AtomicU64,
-    /// Writes refused because the exactly-once table was full.
-    #[cfg(test)]
-    dedup_refused: AtomicU64,
 }
 
 struct ConnReg {
@@ -298,6 +297,11 @@ impl FerroStoreServer {
         })
     }
 
+    /// Inspect the server's write replay cache without identifying any credential.
+    pub fn replay_cache_stats(&self) -> ReplayCacheStats {
+        self.state.dedup.stats()
+    }
+
     /// The address actually bound (`127.0.0.1:<port>` for an ephemeral bind).
     pub fn local_addr(&self) -> SocketAddr {
         match &self.bound {
@@ -328,8 +332,6 @@ fn new_state(store: FerroStore, auth: ServerAuth) -> Arc<ServerState> {
         peer_uid: Mutex::new(None),
         #[cfg(test)]
         dispatched: AtomicU64::new(0),
-        #[cfg(test)]
-        dedup_refused: AtomicU64::new(0),
     })
 }
 
@@ -367,11 +369,6 @@ impl FerroStoreServer {
     /// The exactly-once table.
     pub(super) fn dedup(&self) -> &Dedup {
         &self.state.dedup
-    }
-
-    /// Writes refused because the exactly-once table was full.
-    pub(super) fn dedup_refusals(&self) -> u64 {
-        self.state.dedup_refused.load(Ordering::SeqCst)
     }
 
     /// Lower the time a connection has to authenticate, for connections
@@ -817,12 +814,12 @@ fn serve_connection(
                         if matches!(method, "read_state" | "commit_ops" | "commit_if_seq") {
                             LEGACY_CALLS.fetch_add(1, Ordering::SeqCst);
                         }
-                        reply_body(Err(err))
+                        Reply::Value(reply_body(Err(err)))
                     }
                     Ok(rule) if rule.name == "subscribe_mq" => {
                         #[cfg(test)]
                         state.dispatched.fetch_add(1, Ordering::SeqCst);
-                        reply_body(
+                        Reply::Value(reply_body(
                             subscribe_topic(
                                 &state.store,
                                 &params,
@@ -832,7 +829,7 @@ fn serve_connection(
                                 &mut forwarders,
                             )
                             .map(|()| Value::Null),
-                        )
+                        ))
                     }
                     Ok(rule) => exactly_once(&state, conn_id, &principal, rule, &params, id),
                 };
@@ -974,30 +971,24 @@ fn exactly_once(
     rule: &MethodRule,
     params: &Value,
     frame_id: u64,
-) -> Value {
-    let method = rule.name;
+) -> Reply {
+    let dispatch = || {
+        reply_body(dispatch(
+            state, conn, principal, rule.name, params, frame_id,
+        ))
+    };
     if !rule.writes {
-        return reply_body(dispatch(state, conn, principal, method, params, frame_id));
+        return Reply::Value(dispatch());
     }
     let req = match session::request_id(params) {
-        Ok(req) => req,
-        Err(err) => return reply_body(Err(err)),
+        Ok(Some(req)) => req,
+        Ok(None) => return Reply::Value(dispatch()),
+        Err(err) => return Reply::Value(reply_body(Err(err))),
     };
-    let Some(req) = req else {
-        return reply_body(dispatch(state, conn, principal, method, params, frame_id));
-    };
-    match state.dedup.claim(principal, method, req) {
-        Err(full) => {
-            #[cfg(test)]
-            state.dedup_refused.fetch_add(1, Ordering::SeqCst);
-            reply_body(Err(full))
-        }
-        Ok(Claim::Replay(reply)) => reply,
-        Ok(Claim::Run(running)) => {
-            let reply = reply_body(dispatch(state, conn, principal, method, params, frame_id));
-            running.finish(&reply);
-            reply
-        }
+    match state.dedup.claim(principal, rule.name, req) {
+        Err(err) => Reply::Value(reply_body(Err(err))),
+        Ok(Claim::Replay(reply)) => Reply::Cached(reply),
+        Ok(Claim::Run(running)) => Reply::Cached(running.finish(&dispatch())),
     }
 }
 
@@ -1130,6 +1121,8 @@ fn dispatch(
             )?;
             Ok(Value::Null)
         }
+        "replay_cache_stats" => serde_json::to_value(state.dedup.stats())
+            .map_err(|error| backend(format!("encode replay cache stats: {error}"))),
         "checkpoint" => {
             store.checkpoint()?;
             Ok(Value::Null)
@@ -1315,12 +1308,28 @@ fn reply_body(result: Result<Value, StoreError>) -> Value {
     }
 }
 
-fn send_reply(write: &Mutex<Box<dyn JsonIo>>, id: u64, mut body: Value) -> Result<(), StoreError> {
-    if let Some(object) = body.as_object_mut() {
-        object.insert("id".into(), json!(id));
+enum Reply {
+    Value(Value),
+    Cached(Arc<[u8]>),
+}
+
+fn send_reply(write: &Mutex<Box<dyn JsonIo>>, id: u64, reply: Reply) -> Result<(), StoreError> {
+    match reply {
+        Reply::Value(mut body) => {
+            if let Some(object) = body.as_object_mut() {
+                object.insert("id".into(), json!(id));
+            }
+            lock_mutex(write).write_value(&body)
+        }
+        Reply::Cached(body) => {
+            // Append the current frame id without parsing or re-encoding the
+            // cached JSON. Both sends use exactly the same reply body.
+            let mut frame = Vec::with_capacity(body.len() + REPLY_ID_BYTES);
+            frame.extend_from_slice(&body[..body.len() - 1]);
+            write!(&mut frame, ",\"id\":{id}}}").expect("writing to a Vec cannot fail");
+            lock_mutex(write).write_json_bytes(&frame)
+        }
     }
-    let mut stream = lock_mutex(write);
-    stream.write_value(&body)
 }
 
 /// A failure response. `error` is always the error's message. An
@@ -1627,7 +1636,13 @@ pub(super) trait JsonIo: Send {
     /// [`ws::MAX_PAYLOAD`] (16 MiB).
     fn read_value(&mut self, max_len: usize) -> Result<Incoming, StoreError>;
 
-    fn write_value(&mut self, value: &Value) -> Result<(), StoreError>;
+    fn write_value(&mut self, value: &Value) -> Result<(), StoreError> {
+        let bytes =
+            serde_json::to_vec(value).map_err(|err| backend(format!("encode frame: {err}")))?;
+        self.write_json_bytes(&bytes)
+    }
+
+    fn write_json_bytes(&mut self, bytes: &[u8]) -> Result<(), StoreError>;
 
     fn write_pong(&mut self, _payload: &[u8]) -> Result<(), StoreError> {
         Ok(())
@@ -1685,8 +1700,8 @@ impl JsonIo for UnixIo {
         Ok(Incoming::Value(value))
     }
 
-    fn write_value(&mut self, value: &Value) -> Result<(), StoreError> {
-        let len = write_frame(&mut self.stream, value)?;
+    fn write_json_bytes(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
+        let len = write_frame_bytes(&mut self.stream, bytes)?;
         self.counter.add(len);
         Ok(())
     }
@@ -1755,13 +1770,11 @@ impl JsonIo for WsIo {
         }
     }
 
-    fn write_value(&mut self, value: &Value) -> Result<(), StoreError> {
-        let bytes =
-            serde_json::to_vec(value).map_err(|err| backend(format!("encode frame: {err}")))?;
+    fn write_json_bytes(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
         if bytes.is_empty() || bytes.len() > ws::MAX_PAYLOAD {
             return Err(backend("frame length is outside 1..=16MiB"));
         }
-        ws::write_frame(&mut self.stream, self.client, 0x1, &bytes)
+        ws::write_frame(&mut self.stream, self.client, 0x1, bytes)
     }
 
     fn write_pong(&mut self, payload: &[u8]) -> Result<(), StoreError> {
@@ -1778,14 +1791,19 @@ impl JsonIo for WsIo {
 }
 
 /// Write one frame; the bytes it took, length prefix included.
+#[cfg(test)]
 pub(super) fn write_frame(stream: &mut UnixStream, value: &Value) -> Result<usize, StoreError> {
     let bytes = serde_json::to_vec(value).map_err(|err| backend(format!("encode frame: {err}")))?;
+    write_frame_bytes(stream, &bytes)
+}
+
+fn write_frame_bytes(stream: &mut UnixStream, bytes: &[u8]) -> Result<usize, StoreError> {
     let len = u32::try_from(bytes.len()).map_err(|_| backend("frame length exceeds u32"))?;
     if len == 0 || len > MAX_FRAME_BYTES {
         return Err(backend("frame length is outside 1..=16MiB"));
     }
     stream.write_all(&len.to_be_bytes()).map_err(backend)?;
-    stream.write_all(&bytes).map_err(backend)?;
+    stream.write_all(bytes).map_err(backend)?;
     Ok(bytes.len() + 4)
 }
 
@@ -1822,14 +1840,21 @@ pub(super) struct RemoteShared {
     counter: FrameCounter,
 }
 
-/// A call that got no reply in [`CALL_TIMEOUT`].
-struct TimedOut;
+enum CallFailure {
+    /// No reply in [`CALL_TIMEOUT`].
+    TimedOut,
+    /// The encoded request exceeded the local frame limit before transport.
+    FrameTooLarge,
+}
 
 impl RemoteShared {
     pub(super) fn call(&self, method: &str, params: Value) -> Result<Value, StoreError> {
         match self.call_once(method, &params) {
             Ok(result) => result,
-            Err(TimedOut) => Err(backend("timed out waiting for the FerroStore server")),
+            Err(CallFailure::TimedOut) => {
+                Err(backend("timed out waiting for the FerroStore server"))
+            }
+            Err(CallFailure::FrameTooLarge) => Err(ws::too_long(MAX_FRAME_BYTES as usize)),
         }
     }
 
@@ -1837,20 +1862,27 @@ impl RemoteShared {
         &self,
         method: &str,
         params: &Value,
-    ) -> Result<Result<Value, StoreError>, TimedOut> {
+    ) -> Result<Result<Value, StoreError>, CallFailure> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel();
-        lock_mutex(&self.pending).insert(id, tx);
         let request = json!({
             "id": id,
             "method": method,
             "params": params,
         });
+        let bytes = match serde_json::to_vec(&request) {
+            Ok(bytes) => bytes,
+            Err(err) => return Ok(Err(backend(format!("encode frame: {err}")))),
+        };
+        if bytes.len() > MAX_FRAME_BYTES as usize {
+            return Err(CallFailure::FrameTooLarge);
+        }
+        let (tx, rx) = mpsc::channel();
+        lock_mutex(&self.pending).insert(id, tx);
         // Release the write lock before waiting. The reader must run, and a
         // response must not need this task to still hold the mutex.
         {
             let mut stream = lock_mutex(&self.write);
-            if let Err(err) = stream.write_value(&request) {
+            if let Err(err) = stream.write_json_bytes(&bytes) {
                 lock_mutex(&self.pending).remove(&id);
                 return Ok(Err(err));
             }
@@ -1859,7 +1891,7 @@ impl RemoteShared {
             Ok(result) => Ok(result),
             Err(RecvTimeoutError::Timeout) => {
                 lock_mutex(&self.pending).remove(&id);
-                Err(TimedOut)
+                Err(CallFailure::TimedOut)
             }
             Err(RecvTimeoutError::Disconnected) => Ok(Err(backend("FerroStore connection closed"))),
         }
@@ -1874,7 +1906,16 @@ impl RemoteShared {
     /// ([`session::DEDUP_FULL`]) ran nothing: it is a lost attempt, sent
     /// again with the same id after the backoff of a lost commit
     /// ([`retry::Backoff`]), within [`retry::REMOTE_ATTEMPTS`] sends.
-    pub(super) fn call_req(&self, method: &str, mut params: Value) -> Result<Value, StoreError> {
+    pub(super) fn call_req(&self, method: &str, params: Value) -> Result<Value, StoreError> {
+        self.call_req_inner(method, params, None)
+    }
+
+    fn call_req_inner(
+        &self,
+        method: &str,
+        mut params: Value,
+        session: Option<u64>,
+    ) -> Result<Value, StoreError> {
         if let Some(object) = params.as_object_mut() {
             object.insert("req".into(), Value::String(session::new_request_id()));
         }
@@ -1890,7 +1931,19 @@ impl RemoteShared {
                     backoff.wait(refusals);
                 }
                 Ok(result) => return result,
-                Err(TimedOut) => {
+                Err(CallFailure::FrameTooLarge) => {
+                    let err = ws::too_long(MAX_FRAME_BYTES as usize);
+                    if timeouts > 0 {
+                        return Err(backend(format!(
+                            "cannot retry the request after a timeout: {err}; the write may have committed"
+                        )));
+                    }
+                    if let Some(session) = session {
+                        self.send_only("close_session", json!({"session": session}));
+                    }
+                    return Err(err);
+                }
+                Err(CallFailure::TimedOut) => {
                     timeouts += 1;
                     if timeouts == 2 {
                         return Err(backend(
@@ -1985,7 +2038,22 @@ impl RemoteClient {
         if silent {
             params.insert("silent".into(), Value::Bool(true));
         }
-        let value = self.call_req("commit_txn", Value::Object(params))?;
+        let value = self
+            .shared
+            .call_req_inner(
+                "commit_txn",
+                Value::Object(params),
+                session.map(|(id, _)| id),
+            )
+            .inspect_err(|err| {
+                if session::is_dedup_full(err)
+                    && let Some((id, _)) = session
+                {
+                    // Admission refused the write before it could consume the pin.
+                    self.shared
+                        .send_only("close_session", json!({"session": id}));
+                }
+            })?;
         match value.get("committed").and_then(Value::as_bool) {
             Some(false) => Ok(None),
             Some(true) => value
@@ -2398,6 +2466,129 @@ fn fail_pending(shared: &RemoteShared, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refused_commits_release_only_their_own_sessions() {
+        let mut state = new_state(FerroStore::in_memory(), ServerAuth::new());
+        Arc::get_mut(&mut state).unwrap().dedup = Dedup::with_limits(8, 512, 512);
+        let (client, server) = UnixStream::pair().unwrap();
+        let accepted = unix_accepted(server).unwrap();
+        assert!(begin_handshake(&state, 1, false));
+        let _retry = retry::hook::install(|_| false, false);
+        thread::scope(|scope| {
+            let server_state = Arc::clone(&state);
+            scope.spawn(move || {
+                serve_connection(
+                    accepted.read,
+                    Arc::new(Mutex::new(accepted.write)),
+                    accepted.peer,
+                    server_state,
+                    1,
+                );
+            });
+            let client = client_from_unix(client, &auth::ClientCred::None).unwrap();
+            let params = json!({"collection":"fixture", "id":"admitted", "doc":true});
+            client.call_req("put_doc", params).unwrap();
+            let live = client.call("open_session", json!({})).unwrap();
+            for _ in 0..3 {
+                let pin = client.call("open_session", json!({})).unwrap();
+                let session = pin["session"].as_u64().zip(pin["base_seq"].as_u64());
+                let ops = [Op::Put {
+                    collection: "fixture".into(),
+                    id: "refused".into(),
+                    doc: json!(true),
+                }];
+                let err = client.commit_txn(session, &[], &ops, true).unwrap_err();
+                assert!(err.to_string().contains("reply byte budget"), "{err}");
+                let read = json!({"p":"get", "collection":"fixture", "id":"refused"});
+                let result = client
+                    .call("txn_read", json!({"session":live["session"], "read":read}))
+                    .unwrap();
+                assert_eq!(result["result"], Value::Null);
+                assert_eq!(state.sessions.count(), 1);
+                assert_eq!(
+                    client
+                        .call("get_doc", json!({"collection":"fixture", "id":"refused"}))
+                        .unwrap(),
+                    Value::Null
+                );
+            }
+            assert_eq!(
+                state.dedup.stats().byte_refusals,
+                3 * u64::from(retry::REMOTE_ATTEMPTS)
+            );
+        });
+    }
+
+    #[test]
+    fn oversized_commits_release_their_pins_before_reusing_the_connection() {
+        let state = new_state(FerroStore::in_memory(), ServerAuth::new());
+        let (client, server) = UnixStream::pair().unwrap();
+        let accepted = unix_accepted(server).unwrap();
+        assert!(begin_handshake(&state, 1, false));
+        thread::scope(|scope| {
+            let server_state = Arc::clone(&state);
+            scope.spawn(move || {
+                serve_connection(
+                    accepted.read,
+                    Arc::new(Mutex::new(accepted.write)),
+                    accepted.peer,
+                    server_state,
+                    1,
+                );
+            });
+            let client = client_from_unix(client, &auth::ClientCred::None).unwrap();
+            let live = client.call("open_session", json!({})).unwrap();
+            let ops = [Op::Put {
+                collection: "fixture".into(),
+                id: "oversized".into(),
+                doc: json!("\0".repeat(MAX_FRAME_BYTES as usize / 6 + 1)),
+            }];
+            for _ in 0..3 {
+                let pin = client.call("open_session", json!({})).unwrap();
+                let session = pin["session"].as_u64().zip(pin["base_seq"].as_u64());
+                let err = client.commit_txn(session, &[], &ops, true).unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("frame length is outside 1..=16MiB"),
+                    "{err}"
+                );
+                // The fresh read also waits for any preceding close to be handled.
+                assert_eq!(
+                    client
+                        .call("get_doc", json!({"collection":"fixture", "id":"oversized"}))
+                        .unwrap(),
+                    Value::Null
+                );
+                assert_eq!(state.sessions.count(), 1);
+            }
+            let ops = [Op::Put {
+                collection: "fixture".into(),
+                id: "admitted".into(),
+                doc: json!(true),
+            }];
+            let pin = client.call("open_session", json!({})).unwrap();
+            let session = pin["session"].as_u64().zip(pin["base_seq"].as_u64());
+            assert!(
+                client
+                    .commit_txn(session, &[], &ops, true)
+                    .unwrap()
+                    .is_some()
+            );
+            let read = json!({"p":"get", "collection":"fixture", "id":"admitted"});
+            let pinned = client
+                .call("txn_read", json!({"session":live["session"], "read":read}))
+                .unwrap();
+            assert_eq!(pinned["result"], Value::Null);
+            assert_eq!(state.sessions.count(), 1);
+            assert_eq!(
+                client
+                    .call("get_doc", json!({"collection":"fixture", "id":"admitted"}))
+                    .unwrap(),
+                json!({"doc":true})
+            );
+        });
+    }
 
     #[test]
     fn unknown_method_errors_and_the_connection_stays_up() {

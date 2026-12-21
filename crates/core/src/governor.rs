@@ -787,97 +787,8 @@ impl GovernorStore for MemGovernorStore {
         &self,
         req: &ReplayRequest,
     ) -> Result<ReplayDecision, GovernorError> {
-        let mut g = self.inner.lock().map_err(|_| GovernorError::Unavailable)?;
-        if let Some(action) = &req.record {
-            match action {
-                ReplayRecordAction::Dispatching => {
-                    g.replay.push(ReplayRecord {
-                        operation: req.attempt.operation.clone(),
-                        outcome: None,
-                        original_key: req.attempt.original_key.clone(),
-                        side_effect_class: req.attempt.side_effect_class,
-                        endpoint: req.attempt.endpoint.clone(),
-                        recorded_at_ms: req.now_ms,
-                        dispatching: true,
-                        owner_fresh_action: req.attempt.owner_fresh_action,
-                    });
-                    return Ok(
-                        if req.attempt.owner_fresh_action
-                            && req.attempt.operation.principal.is_owner()
-                        {
-                            ReplayDecision::AllowedOwnerFresh
-                        } else {
-                            ReplayDecision::Allowed
-                        },
-                    );
-                }
-                ReplayRecordAction::ClearDispatching => {
-                    if let Some(pos) = g.replay.iter().rposition(|r| {
-                        r.operation.digest == req.attempt.operation.digest
-                            && r.operation.principal == req.attempt.operation.principal
-                            && r.operation.project == req.attempt.operation.project
-                            && r.operation.endpoint_set_digest
-                                == req.attempt.operation.endpoint_set_digest
-                            && r.outcome.is_none()
-                    }) {
-                        g.replay.remove(pos);
-                    }
-                    return Ok(ReplayDecision::Allowed);
-                }
-                ReplayRecordAction::Outcome(outcome) => {
-                    // update latest matching dispatching row or push new
-                    let mut found = false;
-                    for r in g.replay.iter_mut().rev() {
-                        if r.operation.digest == req.attempt.operation.digest
-                            && r.operation.principal == req.attempt.operation.principal
-                            && r.operation.project == req.attempt.operation.project
-                            && r.operation.endpoint_set_digest
-                                == req.attempt.operation.endpoint_set_digest
-                        {
-                            r.outcome = Some(*outcome);
-                            r.recorded_at_ms = req.now_ms;
-                            r.original_key = req.attempt.original_key.clone();
-                            r.endpoint = req.attempt.endpoint.clone();
-                            found = true;
-                            break;
-                        }
-                    }
-                    if !found {
-                        g.replay.push(ReplayRecord {
-                            operation: req.attempt.operation.clone(),
-                            outcome: Some(*outcome),
-                            original_key: req.attempt.original_key.clone(),
-                            side_effect_class: req.attempt.side_effect_class,
-                            endpoint: req.attempt.endpoint.clone(),
-                            recorded_at_ms: req.now_ms,
-                            dispatching: true,
-                            owner_fresh_action: req.attempt.owner_fresh_action,
-                        });
-                    }
-                    return Ok(ReplayDecision::Allowed);
-                }
-            }
-        }
-        // Lookup matches principal too, except the Owner-fresh path, which
-        // may bypass a record owned by another principal.
-        let owner_fresh =
-            req.attempt.owner_fresh_action && req.attempt.operation.principal.is_owner();
-        let guard = g.policy.replay_guard_window_ms;
-        let record = g
-            .replay
-            .iter()
-            .rev()
-            .find(|r| {
-                r.operation.digest == req.attempt.operation.digest
-                    && r.operation.project == req.attempt.operation.project
-                    && r.operation.endpoint_set_digest == req.attempt.operation.endpoint_set_digest
-                    && (owner_fresh || r.operation.principal == req.attempt.operation.principal)
-            })
-            .cloned();
-        if let Some(r) = record {
-            return Ok(replay_decision(&r, &req.attempt, req.now_ms, guard));
-        }
-        Ok(ReplayDecision::Allowed)
+        self.record_and_check_replay_with_change(req)
+            .map(|(decision, _)| decision)
     }
 
     fn unconfirmed_permits(&self) -> Vec<Permit> {
@@ -907,6 +818,100 @@ impl GovernorStore for MemGovernorStore {
             .map_err(|_| GovernorError::Unavailable)?;
         *g = entries.to_vec();
         Ok(())
+    }
+}
+
+impl MemGovernorStore {
+    /// Return the replay decision and whether the operation changed the replay history.
+    pub fn record_and_check_replay_with_change(
+        &self,
+        req: &ReplayRequest,
+    ) -> Result<(ReplayDecision, bool), GovernorError> {
+        let mut g = self.inner.lock().map_err(|_| GovernorError::Unavailable)?;
+        if let Some(action) = &req.record {
+            match action {
+                ReplayRecordAction::Dispatching => {
+                    g.replay.push(ReplayRecord {
+                        operation: req.attempt.operation.clone(),
+                        outcome: None,
+                        original_key: req.attempt.original_key.clone(),
+                        side_effect_class: req.attempt.side_effect_class,
+                        endpoint: req.attempt.endpoint.clone(),
+                        recorded_at_ms: req.now_ms,
+                        dispatching: true,
+                        owner_fresh_action: req.attempt.owner_fresh_action,
+                    });
+                    let decision = if req.attempt.owner_fresh_action
+                        && req.attempt.operation.principal.is_owner()
+                    {
+                        ReplayDecision::AllowedOwnerFresh
+                    } else {
+                        ReplayDecision::Allowed
+                    };
+                    return Ok((decision, true));
+                }
+                ReplayRecordAction::ClearDispatching => {
+                    let pos = g
+                        .replay
+                        .iter()
+                        .rposition(|r| r.operation == req.attempt.operation && r.outcome.is_none());
+                    if let Some(pos) = pos {
+                        g.replay.remove(pos);
+                    }
+                    return Ok((ReplayDecision::Allowed, pos.is_some()));
+                }
+                ReplayRecordAction::Outcome(outcome) => {
+                    if let Some(record) = g
+                        .replay
+                        .iter_mut()
+                        .rfind(|r| r.operation == req.attempt.operation)
+                    {
+                        let changed = record.outcome != Some(*outcome)
+                            || record.recorded_at_ms != req.now_ms
+                            || record.original_key != req.attempt.original_key
+                            || record.endpoint != req.attempt.endpoint;
+                        if changed {
+                            record.outcome = Some(*outcome);
+                            record.recorded_at_ms = req.now_ms;
+                            record.original_key.clone_from(&req.attempt.original_key);
+                            record.endpoint.clone_from(&req.attempt.endpoint);
+                        }
+                        return Ok((ReplayDecision::Allowed, changed));
+                    }
+                    g.replay.push(ReplayRecord {
+                        operation: req.attempt.operation.clone(),
+                        outcome: Some(*outcome),
+                        original_key: req.attempt.original_key.clone(),
+                        side_effect_class: req.attempt.side_effect_class,
+                        endpoint: req.attempt.endpoint.clone(),
+                        recorded_at_ms: req.now_ms,
+                        dispatching: true,
+                        owner_fresh_action: req.attempt.owner_fresh_action,
+                    });
+                    return Ok((ReplayDecision::Allowed, true));
+                }
+            }
+        }
+        // Lookup matches principal too, except the Owner-fresh path, which
+        // may bypass a record owned by another principal.
+        let owner_fresh =
+            req.attempt.owner_fresh_action && req.attempt.operation.principal.is_owner();
+        let guard = g.policy.replay_guard_window_ms;
+        let record = g
+            .replay
+            .iter()
+            .rev()
+            .find(|r| {
+                r.operation.digest == req.attempt.operation.digest
+                    && r.operation.project == req.attempt.operation.project
+                    && r.operation.endpoint_set_digest == req.attempt.operation.endpoint_set_digest
+                    && (owner_fresh || r.operation.principal == req.attempt.operation.principal)
+            })
+            .cloned();
+        let decision = record.map_or(ReplayDecision::Allowed, |r| {
+            replay_decision(&r, &req.attempt, req.now_ms, guard)
+        });
+        Ok((decision, false))
     }
 }
 
@@ -1192,6 +1197,62 @@ mod tests {
             ReplayDecision::Refused { .. }
         ));
     }
+    #[test]
+    fn replay_change_detection_includes_outcome_metadata() {
+        let store = MemGovernorStore::new(policy());
+        let mut request = ReplayRequest {
+            attempt: attempt(
+                "d1",
+                Principal::Owner,
+                "h/a",
+                None,
+                SideEffectClass::SideEffectful,
+            ),
+            now_ms: 1000,
+            record: Some(ReplayRecordAction::Outcome(RecordedOutcome::Executed)),
+        };
+        let assert_changed_once = |request: &ReplayRequest| {
+            assert_eq!(
+                store.record_and_check_replay_with_change(request).unwrap(),
+                (ReplayDecision::Allowed, true)
+            );
+            assert_eq!(
+                store.record_and_check_replay_with_change(request).unwrap(),
+                (ReplayDecision::Allowed, false)
+            );
+        };
+
+        assert_changed_once(&request);
+        // Place a different record with the same digest after the target.
+        let mut other = request.attempt.clone();
+        other.operation.principal = Principal::Bundle("b1".into());
+        store.record_outcome(other, RecordedOutcome::Executed, request.now_ms);
+
+        let mut expected_replay = store.snapshot().replay;
+        let [owner, bundle] = expected_replay.as_mut_slice() else {
+            panic!("expected two replay records");
+        };
+        assert_eq!(owner.operation.principal, Principal::Owner);
+        assert_eq!(bundle.operation.principal, Principal::Bundle("b1".into()));
+
+        request.record = Some(ReplayRecordAction::Outcome(
+            RecordedOutcome::UnknownAfterSend,
+        ));
+        assert_changed_once(&request);
+        request.now_ms += 1;
+        assert_changed_once(&request);
+        request.attempt.endpoint = "h/b".into();
+        assert_changed_once(&request);
+        request.attempt.original_key = Some("k1".into());
+        assert_changed_once(&request);
+
+        owner.outcome = Some(RecordedOutcome::UnknownAfterSend);
+        owner.recorded_at_ms = request.now_ms;
+        owner.endpoint.clone_from(&request.attempt.endpoint);
+        owner.original_key.clone_from(&request.attempt.original_key);
+        assert_eq!(store.snapshot().replay, expected_replay);
+    }
+
     #[test]
     fn executed_never_reconciles_even_with_original_key() {
         let store = MemGovernorStore::new(policy());

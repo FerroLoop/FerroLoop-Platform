@@ -239,6 +239,7 @@ pub(super) const METHODS: &[MethodRule] = &[
         writes: false,
         local_owner_only: true,
     },
+    method("replay_cache_stats", Scope::Admin, false),
     method("checkpoint", Scope::Admin, false),
     method("compact", Scope::Admin, false),
     method("apply_sync_batches", Scope::Admin, true),
