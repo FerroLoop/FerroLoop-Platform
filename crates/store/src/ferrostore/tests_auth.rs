@@ -688,7 +688,13 @@ fn a_bearer_token_gets_its_scope(net: Net) {
     // The connection stays open after a refusal.
     assert_eq!(reader.get_doc("docs", "b").unwrap(), None);
     let reads_mq = reader.subscribe_mq("t");
-    drop(reads_mq);
+    remote(&reader)
+        .call(auth::UNSUBSCRIBE_MQ, json!({"topic": "t"}))
+        .unwrap();
+    assert_eq!(
+        reads_mq.recv_timeout(Duration::from_secs(2)).unwrap_err(),
+        std::sync::mpsc::RecvTimeoutError::Disconnected
+    );
 
     // write: writes, but no compact, checkpoint or sync apply.
     let writer = token_client(addr, WRITE_TOKEN).unwrap();
@@ -1067,6 +1073,8 @@ fn every_method_the_server_dispatches_is_classified_once() {
     // `subscribe_mq` is answered by the connection loop, not by `dispatch`.
     assert!(source.contains("rule.name == \"subscribe_mq\""));
     dispatched.insert("subscribe_mq");
+    assert!(source.contains("rule.name == auth::UNSUBSCRIBE_MQ"));
+    dispatched.insert(auth::UNSUBSCRIBE_MQ);
     assert!(
         dispatched.len() >= 29,
         "only {} methods found",

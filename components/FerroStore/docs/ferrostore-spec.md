@@ -232,7 +232,7 @@ Every connection authenticates before the server reads its first request (see Au
 | `replay_cache_stats` | none | aggregate write replay cache occupancy and refusals (admin) |
 | `checkpoint` | none | `null` |
 | `compact` | none | `null`. The server compacts its store (see Compaction) |
-| `subscribe_mq` | `topic` | `null`, then push frames |
+| `subscribe_mq` | `topic`, optional `mq_gap` (boolean) | `null`, then push frames |
 | `create_vector_collection` | `name`, `dim`, `storage`, `metric`, `m`, `ef_construction`, `ef_search` | `null` |
 | `upsert_vector` | `collection`, `id`, `values` (finite JSON numbers), `metadata` optional | `null`. Absent `metadata` stores none. Present `metadata`, including `null`, is stored |
 | `delete_vector` | `collection`, `id` | `null` |
@@ -253,6 +253,8 @@ Every connection authenticates before the server reads its first request (see Au
 ```json
 {"method": "mq", "params": {"topic": "orders", "record": {"seq": 1, "key": "k", "payload": {}}}}
 ```
+
+A client sending `mq_gap: true` receives `{"method":"mq_gap","params":{"topic":"orders"}}` if the server forwarder overflows and retires. The connection remains open and a new `subscribe_mq` starts a fresh forwarder for that topic. For clients that omit the flag, the server closes the connection on overflow so the client sees EOF. A frame write failure also closes the connection.
 
 A write method that supports replay takes an optional `req`, a client-chosen ID of 32 hex digits for one logical attempt. Its key is the authenticated principal and `req`. A repeat of that key and method waits for any running write, then returns the first reply, including errors. A repeat for another method is refused with `request id already used for another method`. A write without `req` bypasses the replay cache. Methods that do not support replay ignore `req`.
 
@@ -493,7 +495,9 @@ Acks are documents in collection `mq_ack:{topic}:{group}`, id the decimal sequen
 
 `poll_mq_group` returns the oldest unacked messages for that topic and group, up to `limit`, and does not ack them. A second poll without an ack returns the same messages. `limit == 0` returns an empty vector. Another group has its own ack set.
 
-Subscribers are in-process only: a `Mutex<Vec<Sender<MqRecord>>>` map. `publish_mq` sends a clone after the durable commit and after the file lock is released. A publish that returns `StoreError::Undelivered` (durable, its batch not sent to the `WriteThrough` adapter) still sends it, so live push goes on through an adapter outage, server-side subscribers included. A publish that returns any other error committed nothing and sends nothing. A disconnected subscriber is dropped. `subscribe_mq` does not replay history; it receives only later publishes on this handle.
+A live receiver buffers up to 1024 records. Publishing and the remote reader enqueue without waiting for subscribers. A full receiver is disconnected after its buffered records drain. The same applies when a served subscription receives a topic gap or loses its connection. Subscribe again for live delivery and use `poll_mq_group` and `ack_mq` to recover unacked records from the durable log.
+
+`publish_mq` notifies local subscribers after the durable commit and after releasing the file lock. A publish returning `StoreError::Undelivered` still notifies subscribers, including server forwarders, because the record committed and only the `WriteThrough` send failed. Other publish errors send no notifications.
 
 On a remote handle, a `publish_mq` that the server answers with `Undelivered` is durable on the server, and the server's subscribers get the message. The client registers no batch with its own adapter for it, because the error carries the store sequence and not the message sequence the batch's ops need, and the caller gets no message sequence either.
 

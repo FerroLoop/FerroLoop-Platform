@@ -948,6 +948,28 @@ const PROJECT_OPEN_BUDGET: Duration = Duration::from_secs(2);
 /// Pause between tries on a file another process holds; the same as the store's own (`fl_store::StoreOptions::retries`).
 const PROJECT_OPEN_RETRY: Duration = Duration::from_millis(15);
 
+/// Retry budget for external redb contention during a Hub-wide open. A single
+/// backend open may still have to connect to a server or migrate a legacy store.
+const HUB_STORE_OPEN_BUDGET: Duration = Duration::from_secs(3);
+const HUB_STORE_OPEN_RETRY: Duration = Duration::from_millis(15);
+
+#[cfg(test)]
+thread_local! {
+    static HUB_STORE_RETRY_OBSERVER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn pause_hub_store_retry(duration: Duration) {
+    #[cfg(test)]
+    HUB_STORE_RETRY_OBSERVER.with(|observer| {
+        let observe = observer.take();
+        if let Some(observe) = observe {
+            observe();
+        }
+    });
+    std::thread::sleep(duration);
+}
+
 /// An in-process lock for one store file that a waiter can give up on: redb opens a file
 /// exclusively within a process, so two requests for one project must take turns, and a request
 /// must not wait forever behind a long one.
@@ -1022,6 +1044,45 @@ impl Drop for HubStoreGuard<'_> {
     fn drop(&mut self) {
         // Release the redb file lock before the mutex guard unlocks.
         self.store.take();
+    }
+}
+
+/// Serialize each open attempt and the lifetime of a successfully opened store.
+/// Between attempts, another Hub operation may use the store lock.
+fn open_with_hub_store_lock<'a, OpenError, Error>(
+    lock: impl Fn() -> Result<std::sync::MutexGuard<'a, ()>, Error>,
+    open: impl Fn() -> Result<AnyStore, OpenError>,
+    is_busy: impl Fn(&OpenError) -> bool,
+) -> Result<HubStoreGuard<'a>, Error>
+where
+    Error: From<OpenError>,
+{
+    let mut guard = lock()?;
+    let deadline = Instant::now() + HUB_STORE_OPEN_BUDGET;
+    loop {
+        let error = match open() {
+            Ok(store) => {
+                return Ok(HubStoreGuard {
+                    store: Some(store),
+                    _guard: Some(guard),
+                });
+            }
+            Err(error) => error,
+        };
+        drop(guard);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !is_busy(&error) || remaining.is_zero() {
+            return Err(error.into());
+        }
+        pause_hub_store_retry(HUB_STORE_OPEN_RETRY.min(remaining));
+        if Instant::now() >= deadline {
+            return Err(error.into());
+        }
+        guard = lock()?;
+        // The in-process lock can wait behind an operation that already has a store.
+        if Instant::now() >= deadline {
+            return Err(error.into());
+        }
     }
 }
 
@@ -2716,51 +2777,27 @@ impl HubState {
         &self,
         assignments: &lifecycle::RegistryAuthorityGuard,
     ) -> Result<HubStoreGuard<'_>, lifecycle::LifecycleError> {
+        use fl_store::registry_authority::RegistryAuthorityError;
+
         #[cfg(test)]
         discovery::cost_counters::bump(&discovery::cost_counters::STORE_OPENS);
-        let guard = self.store_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let store = assignments.reopen_store()?;
-        Ok(HubStoreGuard {
-            store: Some(store),
-            _guard: Some(guard),
-        })
+        open_with_hub_store_lock(
+            || Ok(self.store_lock.lock().unwrap_or_else(|e| e.into_inner())),
+            || assignments.try_reopen_store(),
+            |error| matches!(error, RegistryAuthorityError::Store(store) if fl_store::is_redb_busy(store)),
+        )
     }
 
-    /// [`HubState::open_store`] for another `.redb` file (a per-project store): the same retry
-    /// loop and the same `store_lock`, so every open the hub makes stays serialized.
+    /// Open another store with the same serialization and redb retry policy as
+    /// [`HubState::open_store`].
     pub fn open_store_at(&self, path: &Path) -> Result<HubStoreGuard<'_>, StoreError> {
         #[cfg(test)]
         discovery::cost_counters::bump(&discovery::cost_counters::STORE_OPENS);
-        let guard = Some(self.store_lock.lock().unwrap_or_else(|e| e.into_inner()));
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            let _ = fl_store::private::create_private_dir_all(parent);
-        }
-        let mut last_err = None;
-        for attempt in 0..200 {
-            match fl_store::open_store_with(
-                path,
-                &fl_store::StoreOptions {
-                    backend: self.store_backend,
-                    ..fl_store::StoreOptions::default()
-                },
-            ) {
-                Ok(store) => {
-                    return Ok(HubStoreGuard {
-                        store: Some(store),
-                        _guard: guard,
-                    });
-                }
-                Err(e) => {
-                    last_err = Some(e);
-                    if attempt < 199 {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                }
-            }
-        }
-        Err(last_err.expect("at least one attempt ran"))
+        open_with_hub_store_lock(
+            || Ok(self.store_lock.lock().unwrap_or_else(|e| e.into_inner())),
+            || self.open_store_once(path),
+            fl_store::is_redb_busy,
+        )
     }
 
     /// Pre-fence candidate selection may refuse a busy local guard. Owned operations use
@@ -2768,46 +2805,35 @@ impl HubState {
     pub(crate) fn try_open_lifecycle_store(
         &self,
     ) -> Result<HubStoreGuard<'_>, lifecycle::LifecycleError> {
-        let guard = match self.store_lock.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                return Err(lifecycle::LifecycleError::Conflict(
-                    "workspace store is busy with another operation; retry".into(),
-                ));
-            }
-        };
-        if let Some(parent) = self.config.store_path.parent()
+        open_with_hub_store_lock(
+            || match self.store_lock.try_lock() {
+                Ok(guard) => Ok(guard),
+                Err(std::sync::TryLockError::Poisoned(error)) => Ok(error.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    Err(lifecycle::LifecycleError::Conflict(
+                        "workspace store is busy with another operation; retry".into(),
+                    ))
+                }
+            },
+            || self.open_store_once(&self.config.store_path),
+            fl_store::is_redb_busy,
+        )
+    }
+
+    fn open_store_once(&self, path: &Path) -> Result<AnyStore, StoreError> {
+        if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             let _ = fl_store::private::create_private_dir_all(parent);
         }
-        let mut last_err = None;
-        for attempt in 0..200 {
-            match fl_store::open_store_with(
-                &self.config.store_path,
-                &fl_store::StoreOptions {
-                    backend: self.store_backend,
-                    ..fl_store::StoreOptions::default()
-                },
-            ) {
-                Ok(store) => {
-                    return Ok(HubStoreGuard {
-                        store: Some(store),
-                        _guard: Some(guard),
-                    });
-                }
-                Err(e) => {
-                    last_err = Some(e);
-                    if attempt < 199 {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                }
-            }
-        }
-        Err(lifecycle::LifecycleError::from(
-            last_err.expect("at least one attempt ran"),
-        ))
+        fl_store::open_store_with(
+            path,
+            &fl_store::StoreOptions {
+                backend: self.store_backend,
+                retries: 0,
+                ..fl_store::StoreOptions::default()
+            },
+        )
     }
 
     /// Open a per-project store (`<slug>.redb`) for one operation, waiting at most
@@ -5990,6 +6016,67 @@ mod tests {
         );
         assert_eq!(mode(&old_redb), 0o644);
         assert_eq!(mode(&old_dir), 0o755);
+    }
+
+    #[test]
+    fn hub_store_open_releases_global_lock_before_retrying_busy_redb() {
+        for pre_fence in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let mut state = test_hub_state(&tmp);
+            state.store_backend = Some(fl_store::BackendKind::Redb);
+            let writer = fl_store::RedbStore::open(&state.config.store_path).unwrap();
+
+            let probe_state = state.clone();
+            let other_path = tmp.path().join("other.redb");
+            HUB_STORE_RETRY_OBSERVER.with(|observer| {
+                observer.replace(Some(Box::new(move || {
+                    assert!(
+                        probe_state.store_lock.try_lock().is_ok(),
+                        "a busy redb open held the Hub lock between attempts"
+                    );
+                    drop(
+                        probe_state
+                            .open_store_at(&other_path)
+                            .expect("open unrelated store"),
+                    );
+                    drop(writer);
+                })));
+            });
+            let store = if pre_fence {
+                state
+                    .try_open_lifecycle_store()
+                    .expect("retry pre-fence open")
+            } else {
+                state.open_store().expect("retry workspace open")
+            };
+            assert!(
+                state.store_lock.try_lock().is_err(),
+                "the successful retry must return a serialized store guard"
+            );
+            drop(store);
+        }
+    }
+
+    #[test]
+    fn hub_store_open_returns_permanent_errors_without_retrying() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = test_hub_state(&tmp);
+        state.store_backend = Some(fl_store::BackendKind::Redb);
+        // The configured database path is a directory, which redb cannot open.
+        fs::create_dir(&state.config.store_path).unwrap();
+
+        for pre_fence in [false, true] {
+            HUB_STORE_RETRY_OBSERVER.with(|observer| {
+                observer.replace(Some(Box::new(|| panic!("retried a permanent open error"))));
+            });
+            let failed = if pre_fence {
+                state.try_open_lifecycle_store().is_err()
+            } else {
+                state.open_store().is_err()
+            };
+            HUB_STORE_RETRY_OBSERVER.with(|observer| drop(observer.take()));
+            assert!(failed, "a directory cannot be opened as a redb store");
+        }
     }
 
     #[test]

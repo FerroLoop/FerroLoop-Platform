@@ -996,6 +996,271 @@ mod tests {
         );
     }
 
+    #[derive(Default)]
+    struct SpillRecorder {
+        batches: Mutex<Vec<SyncBatch>>,
+        offline: AtomicBool,
+    }
+
+    impl SyncAdapter for SpillRecorder {
+        fn name(&self) -> &str {
+            "spill recorder"
+        }
+
+        fn on_commit(&self, batch: &SyncBatch) -> Result<(), StoreError> {
+            if self.offline.load(Ordering::SeqCst) {
+                return Err(backend("adapter offline"));
+            }
+            lock_mutex(&self.batches).push(batch.clone());
+            Ok(())
+        }
+    }
+
+    fn buffer_records_for_split(store: &FerroStore) -> Value {
+        let payload = json!(vec![0; 128]);
+        store
+            .configure_mq(MqTierPolicy::default(), false, Arc::new(Resources))
+            .unwrap();
+        for seq in 1..=2 {
+            assert_eq!(
+                store
+                    .publish_mq_with("events", "key", &payload, MqDurability::Adaptive)
+                    .unwrap(),
+                seq
+            );
+        }
+        // A publish pair fits; two dense values do not fit together.
+        lock_mutex(&store.sync).budget_override =
+            Some(mq_publish_queue_bytes("events", "key", &payload) + 512);
+        payload
+    }
+
+    #[test]
+    fn oversized_adaptive_flush_replicates_each_record_once_in_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("spill.fls");
+        let store = FerroStore::open(&file).unwrap();
+        let payload = buffer_records_for_split(&store);
+        store.ack_mq("events", "group", 1).unwrap();
+        let adapter = Arc::new(SpillRecorder::default());
+        store
+            .attach_sync_adapter(SyncMode::WriteThrough, adapter.clone())
+            .unwrap();
+
+        let (result, attempts) =
+            crate::observe_preparatory_writes(|| store.flush_mq(Some("events")));
+        assert_eq!(result.unwrap(), 2);
+        assert_eq!(store.flush_mq(Some("events")).unwrap(), 0);
+        let batches = lock_mutex(&adapter.batches);
+        assert!(batches.len() >= 2);
+        assert_eq!(attempts, batches.len() as u64, "skip oversized staging");
+        assert_eq!(store.last_seq().unwrap(), batches.len() as u64);
+        assert!(matches!(
+            &batches[0].ops[0],
+            SyncOp::PutDoc { collection, id, .. } if collection == "mq_ack:events:group" && id == "1"
+        ));
+        let ids: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| &batch.ops)
+            .filter_map(|op| match op {
+                SyncOp::PutDoc { collection, id, .. } if collection == "mq:events" => {
+                    Some(id.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, ["1", "2"]);
+
+        let replica = FerroStore::in_memory();
+        replica.apply_inbound(batches.clone()).unwrap();
+        drop(batches);
+        drop(store);
+        let reopened = FerroStore::open(&file).unwrap();
+        for persisted in [&reopened, &replica] {
+            let records = persisted.poll_mq_group("events", "group", 10).unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].seq, 2);
+            assert_eq!(records[0].payload, payload);
+            assert_eq!(
+                persisted.publish_mq("events", "next", &json!(0)).unwrap(),
+                3
+            );
+        }
+    }
+
+    #[test]
+    fn adaptive_spill_at_the_exact_limit_commits_atomically() {
+        let store = FerroStore::in_memory();
+        store
+            .configure_mq(MqTierPolicy::default(), false, Arc::new(Resources))
+            .unwrap();
+        let payload = json!({"text": "\u{0}\n\"\\", "nested": [[1, null, false]]});
+        for (key, durability) in [
+            ("first", MqDurability::Adaptive),
+            ("second", MqDurability::Adaptive),
+            ("memory-only", MqDurability::Ephemeral),
+        ] {
+            store
+                .publish_mq_with("events", key, &payload, durability)
+                .unwrap();
+        }
+        store.ack_mq("events", "group", 1).unwrap();
+        let snapshot = lock_mutex(&store.mq_runtime).topics["events"].clone();
+        let mut txn = Txn::new(store.read_state().unwrap());
+        mq_stage_snapshots(&mut txn, &[("events".to_owned(), snapshot)], None).unwrap();
+        lock_mutex(&store.sync).budget_override = Some(FerroStore::outbound_queue_bytes(&txn.ops));
+
+        let adapter = Arc::new(SpillRecorder::default());
+        store
+            .attach_sync_adapter(SyncMode::WriteThrough, adapter.clone())
+            .unwrap();
+        let (result, attempts) = crate::observe_preparatory_writes(|| store.flush_mq(None));
+        assert_eq!(result.unwrap(), 2);
+        assert_eq!(attempts, 1);
+        assert_eq!(lock_mutex(&adapter.batches).len(), 1);
+        assert!(store.get_doc("mq:events", "3").unwrap().is_none());
+        assert_eq!(
+            store.get_doc("mq_hw:events", MQ_HIGH_WATER_ID).unwrap(),
+            Some(json!({"seq": 3}))
+        );
+    }
+
+    #[test]
+    fn oversized_spill_checks_all_high_water_documents_before_committing() {
+        let store = FerroStore::in_memory();
+        let payload = buffer_records_for_split(&store);
+        store
+            .publish_mq_with("later", "key", &payload, MqDurability::Adaptive)
+            .unwrap();
+        store
+            .put_doc("mq_hw:later", MQ_HIGH_WATER_ID, &json!({"seq": "invalid"}))
+            .unwrap();
+        store
+            .attach_sync_adapter(SyncMode::WriteThrough, Arc::new(SpillRecorder::default()))
+            .unwrap();
+
+        let before = store.last_seq().unwrap();
+        let error = store.flush_mq(None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("mq high-water for later has no seq")
+        );
+        assert_eq!(store.last_seq().unwrap(), before);
+        assert!(store.get_doc("mq:events", "1").unwrap().is_none());
+    }
+
+    #[test]
+    fn oversized_publish_leaves_older_adaptive_records_buffered() {
+        let store = FerroStore::in_memory();
+        let mut payload = buffer_records_for_split(&store);
+        payload.as_array_mut().unwrap().reserve(128);
+
+        let mut txn = Txn::new(store.read_state().unwrap());
+        txn.put(
+            mq_message_collection("events"),
+            3_u64.to_string(),
+            json!({"seq": 3, "key": "key", "payload": &payload}),
+        );
+        txn.put(
+            mq_hw_collection("events"),
+            MQ_HIGH_WATER_ID,
+            json!({"seq": 3}),
+        );
+        lock_mutex(&store.sync).budget_override = Some(FerroStore::outbound_queue_bytes(&txn.ops));
+        let adapter = Arc::new(SpillRecorder::default());
+        store
+            .attach_sync_adapter(SyncMode::WriteThrough, adapter.clone())
+            .unwrap();
+
+        let before = store.last_seq().unwrap();
+        let (result, attempts) =
+            crate::observe_preparatory_writes(|| store.publish_mq("events", "key!", &payload));
+        assert!(matches!(result, Err(StoreError::Backend(_))), "{result:?}");
+        assert_eq!(store.last_seq().unwrap(), before);
+        assert_eq!(attempts, 0);
+        assert!(lock_mutex(&adapter.batches).is_empty());
+        assert!(!store.has_pending_sync());
+        assert_eq!(
+            store.mq_telemetry(Some("events")).unwrap().topics[0].memory_messages,
+            2
+        );
+
+        assert_eq!(store.publish_mq("events", "key", &payload).unwrap(), 3);
+        assert_eq!(store.flush_mq(None).unwrap(), 0);
+        assert_eq!(lock_mutex(&adapter.batches).len(), 3);
+    }
+
+    #[test]
+    fn split_spill_failure_does_not_commit_the_new_publish() {
+        let store = FerroStore::in_memory();
+        let payload = buffer_records_for_split(&store);
+        let adapter = Arc::new(SpillRecorder {
+            offline: AtomicBool::new(true),
+            ..Default::default()
+        });
+        store
+            .attach_sync_adapter(SyncMode::WriteThrough, adapter.clone())
+            .unwrap();
+        let result = store.publish_mq("events", "candidate", &payload);
+        assert!(matches!(result, Err(StoreError::Backend(_))), "{result:?}");
+        assert_eq!(store.last_seq().unwrap(), 1);
+        assert!(store.has_pending_sync());
+        assert!(store.get_doc("mq:events", "1").unwrap().is_some());
+        assert!(store.get_doc("mq:events", "2").unwrap().is_none());
+        assert!(store.get_doc("mq:events", "3").unwrap().is_none());
+
+        adapter.offline.store(false, Ordering::SeqCst);
+        store.sync_flush().unwrap();
+        assert_eq!(
+            store
+                .publish_mq_detail("events", "candidate", &payload)
+                .unwrap(),
+            (3, 3)
+        );
+        assert_eq!(store.flush_mq(None).unwrap(), 0);
+        assert_eq!(store.last_seq().unwrap(), 3);
+        assert_eq!(lock_mutex(&adapter.batches).len(), 3);
+    }
+
+    #[test]
+    fn split_write_behind_flush_resumes_after_queue_backpressure() {
+        let store = FerroStore::in_memory();
+        buffer_records_for_split(&store);
+        let adapter = Arc::new(SpillRecorder::default());
+        store
+            .attach_sync_adapter(SyncMode::WriteBehind, adapter.clone())
+            .unwrap();
+        assert!(matches!(store.flush_mq(None), Err(StoreError::Backend(_))));
+        assert_eq!(store.last_seq().unwrap(), 1);
+        assert!(store.get_doc("mq:events", "1").unwrap().is_some());
+        assert!(store.get_doc("mq:events", "2").unwrap().is_none());
+        assert!(lock_mutex(&adapter.batches).is_empty());
+        assert_eq!(store.sync_flush().unwrap(), 1);
+        assert_eq!(store.flush_mq(None).unwrap(), 1);
+        assert_eq!(store.sync_flush().unwrap(), 2);
+        assert_eq!(store.flush_mq(None).unwrap(), 0);
+        assert_eq!(lock_mutex(&adapter.batches).len(), 2);
+    }
+
+    #[test]
+    fn attachment_refuses_a_buffered_record_that_cannot_fit_even_alone() {
+        let store = FerroStore::in_memory();
+        buffer_records_for_split(&store);
+        lock_mutex(&store.sync).budget_override = Some(1024);
+        let adapter = Arc::new(SpillRecorder::default());
+        assert!(
+            store
+                .attach_sync_adapter(SyncMode::WriteThrough, adapter.clone())
+                .is_err()
+        );
+        assert_eq!(store.sync_mode(), None);
+        assert_eq!(store.flush_mq(None).unwrap(), 2);
+        store
+            .attach_sync_adapter(SyncMode::WriteThrough, adapter)
+            .unwrap();
+    }
+
     #[test]
     fn durable_publish_spills_existing_adaptive_work_in_the_same_commit() {
         let dir = tempfile::tempdir().unwrap();

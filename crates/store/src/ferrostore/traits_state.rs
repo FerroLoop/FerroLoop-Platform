@@ -14,6 +14,7 @@ use crate::director::{
     ProjectAreaBindings, ProjectAreaEdit, ProjectAreaOperation, ProjectAreaResolution,
     RepositoryBindingSnapshot, effective_area_events,
 };
+use crate::state::retire_memory_if_current;
 use crate::{FORMAT_WITH_AREA_DELETE, FORMAT_WITH_AREA_PARENT, FORMAT_WITH_STATE, decode, mint};
 use fl_core::agent::{
     AgentRecord, AgentRegistrationPolicy, AgentRole, AgentStatus, AreaRecord, RegisterAgentArgs,
@@ -1316,31 +1317,7 @@ impl StateStore for FerroStore {
         at: At,
         by: &str,
     ) -> Result<StateEntry, StoreError> {
-        let slug = validate_slug(slug).map_err(|err| StoreError::InvalidState(err.to_string()))?;
-        if matches!(lifecycle, MemoryLifecycle::Active) {
-            return Err(StoreError::InvalidState(
-                "retire_memory requires `retired` or `superseded` lifecycle".into(),
-            ));
-        }
-        let current = self
-            .get_state_by_key(scope, StateConcern::Memory, &slug)?
-            .ok_or_else(|| StoreError::NoSuchState(format!("{}:memory:{slug}", scope.as_wire())))?;
-        let StatePayload::Memory(mut memory) = current.payload else {
-            return Err(StoreError::InvalidState(format!(
-                "state entry `{}` is not a Memory entry",
-                current.id
-            )));
-        };
-        memory.lifecycle = lifecycle;
-        memory.superseded_by = superseded_by;
-        self.upsert_state(UpsertStateArgs {
-            scope: scope.clone(),
-            slug,
-            sensitivity: SensitivityPatch::Inherit,
-            payload: StatePayload::Memory(memory),
-            at,
-            by: by.to_string(),
-        })
+        retire_memory_if_current(self, scope, slug, lifecycle, superseded_by, at, by)
     }
 
     fn get_state(&self, id: &StateId) -> Result<Option<StateEntry>, StoreError> {

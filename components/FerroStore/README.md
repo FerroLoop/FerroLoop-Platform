@@ -118,7 +118,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 * Messages are stored as documents, so a publish is one ordinary durable transaction. Each topic has its own sequence, starting at 1 and increasing by 1 per publish. A sequence is not reused after its message document is deleted.
 * `poll_mq_group` returns the oldest messages that a consumer group has not acked, up to `limit`, without acking them. A second poll without an ack returns the same messages. Each group has its own ack set. `ack_mq` is durable and idempotent.
-* `subscribe_mq` returns an in-process `Receiver` of later publishes on that handle. It does not replay history, and it is not durable.
+* `subscribe_mq` returns a bounded `Receiver` of later publishes on that handle. After overflow or a served delivery gap, it drains buffered records and disconnects. Subscribe again and poll the durable group to recover unacked records.
 
 ## Served mode
 
@@ -175,6 +175,7 @@ A process may attach one `SyncAdapter` to replicate commits to a cloud service o
 
 * `SyncMode` is `WriteThrough` (call `on_commit` after each commit), `WriteBehind` (queue until `sync_flush`), `LocalCache` (queue, and fill a document miss from `fetch_document`) or `CloudPreCache` (queue and fill misses, as `LocalCache` does).
 * A commit becomes a `SyncBatch` of its sequence and ops. A failed `on_commit` leaves the commit applied and the batch pending, in order. `sync_flush` sends pending batches oldest first. `sync_pull` and `sync_prewarm` need an attached adapter and an empty pending buffer, and apply the adapter's batches only if every batch is valid and in sequence.
+* Each handle budgets 64 MiB for outbound batches, including the batch being sent. If a write would exceed the budget, it returns a backend error before committing. Flush pending batches to free space. Split a batch that exceeds the whole budget.
 * The adapter, the mode, the pending batches and `synced_seq` are process memory. They are not written to the `.fls` file.
 * `RecordEnvelope` and `EnvelopeKind` give a lossless per-op record form of a batch for replication.
 

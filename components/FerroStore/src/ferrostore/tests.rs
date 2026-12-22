@@ -719,6 +719,96 @@ fn unix_socket_serves_concurrent_clients_without_opening_the_file() {
 }
 
 #[test]
+fn remote_mq_retired_forwarder_disconnects_and_resubscribes() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("mq.sock");
+    let server = FerroStoreServer::bind_unix(&sock, FerroStore::in_memory()).unwrap();
+    let client = FerroStore::connect_uri(&format!("unix://{}", sock.display())).unwrap();
+    let affected = client.subscribe_mq("orders");
+    let unaffected = client.subscribe_mq("other");
+    let timeout = Duration::from_secs(2);
+
+    // Detach the local sender like notify does when its queue overflows.
+    super::lock_mutex(&server.store().subs)
+        .topics
+        .remove("orders")
+        .unwrap();
+    let missed = server
+        .store()
+        .publish_mq("orders", "k", &json!("missed"))
+        .unwrap();
+    assert_eq!(
+        affected.recv_timeout(timeout).unwrap_err(),
+        RecvTimeoutError::Disconnected
+    );
+
+    let fresh = client.subscribe_mq("orders");
+    let next = server
+        .store()
+        .publish_mq("orders", "k", &json!("next"))
+        .unwrap();
+    assert_eq!(fresh.recv_timeout(timeout).unwrap().seq, next);
+    let other = server
+        .store()
+        .publish_mq("other", "k", &json!("other"))
+        .unwrap();
+    assert_eq!(unaffected.recv_timeout(timeout).unwrap().seq, other);
+
+    let polled = client.poll_mq_group("orders", "catch-up", 2).unwrap();
+    assert_eq!(
+        polled.iter().map(|record| record.seq).collect::<Vec<_>>(),
+        [missed, next]
+    );
+}
+
+#[test]
+fn remote_mq_slow_receiver_disconnects_and_catches_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("mq.sock");
+    let server = FerroStoreServer::bind_unix(&sock, FerroStore::in_memory()).unwrap();
+    let client = FerroStore::connect_uri(&format!("unix://{}", sock.display())).unwrap();
+    let slow = client.subscribe_mq("orders");
+    let fast = client.subscribe_mq("orders");
+    let capacity = 1024;
+    let timeout = Duration::from_secs(2);
+
+    for i in 0..=capacity {
+        let seq = server.store().publish_mq("orders", "k", &json!(i)).unwrap();
+        assert_eq!(fast.recv_timeout(timeout).unwrap().seq, seq);
+    }
+    for i in 0..capacity {
+        assert_eq!(slow.try_recv().unwrap().payload, json!(i));
+    }
+    assert_eq!(
+        slow.try_recv().unwrap_err(),
+        std::sync::mpsc::TryRecvError::Disconnected
+    );
+
+    let durable = client
+        .poll_mq_group("orders", "catch-up", capacity + 1)
+        .unwrap();
+    assert_eq!(durable.len(), capacity + 1);
+    assert_eq!(durable[capacity].payload, json!(capacity));
+    client
+        .ack_mq("orders", "catch-up", durable[capacity].seq)
+        .unwrap();
+
+    let fresh = client.subscribe_mq("orders");
+    let seq = server
+        .store()
+        .publish_mq("orders", "k", &json!("new"))
+        .unwrap();
+    assert_eq!(fresh.recv_timeout(timeout).unwrap().seq, seq);
+    assert_eq!(fast.recv_timeout(timeout).unwrap().seq, seq);
+    let durable = client
+        .poll_mq_group("orders", "catch-up", capacity + 2)
+        .unwrap();
+    assert_eq!(durable.len(), capacity + 1);
+    assert_eq!(durable[capacity - 1].payload, json!(capacity - 1));
+    assert_eq!(durable[capacity].seq, seq);
+}
+
+#[test]
 fn unix_socket_mq_subscribe_does_not_replay_and_ack_matches_local() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("store.fls");
@@ -4566,4 +4656,25 @@ fn wal_decode_rejects_well_formed_frames_with_bad_contents() {
     frame.extend_from_slice(&layout::crc32(&payload).to_le_bytes());
     frame.extend_from_slice(&payload);
     assert!(layout::decode_wal(&frame).is_err());
+}
+
+#[test]
+fn bounded_subscribe_mq_evicts_full_subscriber_after_1024_items_without_blocking() {
+    let store = FerroStore::in_memory();
+    let slow_rx = store.subscribe_mq("events");
+    let total = 1024 + 16;
+    for i in 0..total {
+        store.publish_mq("events", "k", &json!(i)).unwrap();
+    }
+    for i in 0..1024 {
+        let rec = slow_rx.try_recv().expect("buffered item");
+        assert_eq!(rec.payload, json!(i));
+    }
+    assert!(
+        matches!(
+            slow_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ),
+        "slow subscriber must be evicted and disconnected after 1024 queued items"
+    );
 }

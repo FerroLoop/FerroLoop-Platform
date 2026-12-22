@@ -51,7 +51,7 @@ use super::container_io::ContainerIo;
 use super::layout::{Op, backend, encode_frame};
 use super::state::{DocState, Overlay, publish_overlay};
 use super::{
-    Change, Committed, Disk, DiskCache, FerroStore, Registered, auto_checkpoint, checkpoint_due,
+    Change, Disk, DiskCache, FerroStore, PreparedSync, Registered, auto_checkpoint, checkpoint_due,
     lock_mutex, wait_mutex,
 };
 use fl_core::StoreError;
@@ -258,11 +258,11 @@ impl Running {
 
 /// The frames of the publish being gathered, and whose they are.
 #[derive(Default)]
-struct Pending {
+struct Pending<'a> {
     frames: Vec<Vec<u8>>,
     bytes: usize,
     /// `(member position, its commit)`, in sequence order.
-    committed: Vec<(usize, Committed)>,
+    committed: Vec<(usize, u64, PreparedSync<'a>)>,
     /// Members whose bodies wrote nothing. They may have read the changes in
     /// `frames`, so they too wait for this publish.
     readers: Vec<usize>,
@@ -464,16 +464,17 @@ impl FerroStore {
                     }
                 };
             }
+            let prepared = match self.prepare_sync(&staged.ops, member.silent) {
+                Ok(prepared) => prepared,
+                Err(err) => {
+                    lead.results[pos] = Some(Err(err));
+                    continue;
+                }
+            };
             running.add(staged.overlay, seq);
             pending.bytes += frame.len();
             pending.frames.push(frame);
-            pending.committed.push((
-                pos,
-                Committed {
-                    seq,
-                    ops: staged.ops,
-                },
-            ));
+            pending.committed.push((pos, seq, prepared));
         }
         match self.publish(disk, file, running, &mut pending, lead) {
             Ok(done) => Some(done),
@@ -491,7 +492,7 @@ impl FerroStore {
         disk: &Disk,
         file: &dyn ContainerIo,
         mut running: Running,
-        pending: &mut Pending,
+        pending: &mut Pending<'_>,
         lead: &mut Leadership<'_>,
     ) -> Result<Running, StoreError> {
         let published =
@@ -504,11 +505,11 @@ impl FerroStore {
             running.index ^= 1;
             running.published = true;
         }
-        for (pos, committed) in pending.committed.drain(..) {
+        for (pos, seq, prepared) in pending.committed.drain(..) {
             let member = &lead.members[pos];
-            let delivery = self.register_committed_for(&committed, member.silent, member.thread);
+            let delivery = self.register_committed_for(seq, prepared, member.thread);
             lead.results[pos] = Some(Ok(Acked {
-                seq: Some(committed.seq),
+                seq: Some(seq),
                 delivery,
             }));
         }

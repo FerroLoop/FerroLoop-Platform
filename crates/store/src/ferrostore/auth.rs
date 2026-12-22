@@ -186,6 +186,7 @@ pub(super) const METHODS: &[MethodRule] = &[
     method("search_bm25", Scope::Read, false),
     method("poll_mq_group", Scope::Read, false),
     method("subscribe_mq", Scope::Read, false),
+    method(UNSUBSCRIBE_MQ, Scope::Read, false),
     method("mq_telemetry", Scope::Read, false),
     method("scan_column_table", Scope::Read, false),
     method("attempt_rollup", Scope::Read, false),
@@ -945,8 +946,15 @@ pub(super) fn refuse(write: &mut dyn JsonIo, frame: bool) {
     write.shutdown_both();
 }
 
+pub(super) const UNSUBSCRIBE_MQ: &str = "unsubscribe_mq";
+
 fn send_ok(write: &mut dyn JsonIo, scope: Scope, proof: Option<&[u8; 32]>) -> Result<Scope, ()> {
-    let mut frame = json!({"auth": "ok", "scope": scope.name()});
+    let mut frame = json!({
+        "auth": "ok",
+        "scope": scope.name(),
+        UNSUBSCRIBE_MQ: true,
+        "mq_topic_limit": super::server::MAX_SUBSCRIPTIONS_PER_CONN,
+    });
     if let Some(proof) = proof {
         frame["proof"] = Value::String(hex(proof));
     }
@@ -1410,6 +1418,11 @@ fn missing_server_id() -> StoreError {
     backend("a FerroStore PSK needs `server_id`: the name of the server it expects")
 }
 
+pub(super) struct ServerCapabilities {
+    pub(super) unsubscribe_mq: bool,
+    pub(super) mq_topic_limit: Option<usize>,
+}
+
 /// The client's half of the handshake, before any request: read the
 /// server's first frame and answer it as `cred` allows. `Ok` once the
 /// server accepted the client and, for a PSK, proved itself.
@@ -1417,12 +1430,12 @@ pub(super) fn client_handshake(
     read: &mut dyn JsonIo,
     write: &mut dyn JsonIo,
     cred: &ClientCred,
-) -> Result<Scope, StoreError> {
+) -> Result<ServerCapabilities, StoreError> {
     let first = recv_auth(read)?;
     match first.get("auth").and_then(Value::as_str) {
         Some("ok") => match cred {
             ClientCred::Psk(psk) => Err(unproven(psk)),
-            ClientCred::None | ClientCred::Bearer(_) => ok_scope(&first),
+            ClientCred::None | ClientCred::Bearer(_) => ok_capabilities(&first),
         },
         Some("challenge") => {
             let ClientCred::Psk(psk) = cred else {
@@ -1466,7 +1479,7 @@ pub(super) fn client_handshake(
                     if !psk.verify_server(&nc, &ns, binding.as_ref(), &proof) {
                         return Err(unproven(psk));
                     }
-                    ok_scope(&answer)
+                    ok_capabilities(&answer)
                 }
                 Some("failed") => Err(backend(AUTH_FAILED)),
                 _ => Err(backend(
@@ -1489,12 +1502,19 @@ fn unproven(psk: &Psk) -> StoreError {
     ))
 }
 
-fn ok_scope(frame: &Value) -> Result<Scope, StoreError> {
+fn ok_capabilities(frame: &Value) -> Result<ServerCapabilities, StoreError> {
     frame
         .get("scope")
         .and_then(Value::as_str)
         .and_then(Scope::parse)
-        .ok_or_else(|| backend("the FerroStore server accepted the connection with no scope"))
+        .ok_or_else(|| backend("the FerroStore server accepted the connection with no scope"))?;
+    Ok(ServerCapabilities {
+        unsubscribe_mq: frame.get(UNSUBSCRIBE_MQ).and_then(Value::as_bool) == Some(true),
+        mq_topic_limit: frame["mq_topic_limit"]
+            .as_u64()
+            .and_then(|limit| usize::try_from(limit).ok())
+            .filter(|&limit| limit != 0),
+    })
 }
 
 fn recv_auth(read: &mut dyn JsonIo) -> Result<Value, StoreError> {

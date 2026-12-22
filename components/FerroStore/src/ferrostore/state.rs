@@ -925,12 +925,15 @@ pub(super) fn tokenize(text: &str) -> Vec<String> {
 /// cannot reuse a sequence.
 pub(super) const MQ_HIGH_WATER_ID: &str = "high_water";
 
+pub(super) const MQ_MESSAGE_PREFIX: &str = "mq:";
+pub(super) const MQ_HIGH_WATER_PREFIX: &str = "mq_hw:";
+
 pub(super) fn mq_message_collection(topic: &str) -> String {
-    format!("mq:{topic}")
+    [MQ_MESSAGE_PREFIX, topic].concat()
 }
 
 pub(super) fn mq_hw_collection(topic: &str) -> String {
-    format!("mq_hw:{topic}")
+    [MQ_HIGH_WATER_PREFIX, topic].concat()
 }
 
 /// The next message sequence for `topic`, read through `txn`.
