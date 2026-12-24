@@ -491,6 +491,7 @@ pub(super) fn admit(
     journal: &Journal,
     checkpoint: &Checkpoint,
     binding: &Binding,
+    resolve_owner: impl FnOnce() -> io::Result<StoreOwner>,
 ) -> io::Result<()> {
     check_unpublished(&journal.authority)?;
     let record = checked_record(journal, checkpoint)?;
@@ -501,7 +502,7 @@ pub(super) fn admit(
         || byte_path(&binding.physical_path),
         MoveRecord::effective_path,
     );
-    let owner = workspace.owner()?;
+    let owner = resolve_owner()?;
     if owner.path != path {
         return Err(unsafe_journal());
     }
@@ -546,7 +547,7 @@ pub fn codex_journal(logical: &Path, action: CodexJournalAction) -> io::Result<C
         let path = authority_path(&workspace.logical)?;
         return match action {
             CodexJournalAction::Status => {
-                unclaimed_owner(&workspace, &path)?;
+                unclaimed_owner(&workspace, &path, || workspace.owner())?;
                 Ok(CodexJournalStatus {
                     phase: "uninitialized",
                     operation_id: None,

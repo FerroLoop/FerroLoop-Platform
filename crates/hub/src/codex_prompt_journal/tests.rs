@@ -571,6 +571,109 @@ fn uncertain_attempt_survives_store_owner_rebind_and_hub_restart() {
 }
 
 #[test]
+fn reappearing_served_owner_cannot_admit_prompt_or_compact_checked_against_embedded_store() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let mut hub = state(&tmp);
+    hub.store_backend = Some(fl_store::BackendKind::Ferro);
+    let workspace = Workspace::from_hub(&hub).unwrap();
+    let socket = workspace.served_socket().unwrap();
+    let served_socket = tmp.path().join("owner.sock");
+    let served_file = tmp.path().join("served.fls");
+    let generation = Uuid::now_v7();
+    install_route(&hub, THREAD, generation);
+
+    let _server = fl_store::FerroStoreServer::bind_unix(
+        &served_socket,
+        fl_store::FerroStore::open(&served_file).unwrap(),
+    )
+    .unwrap();
+    symlink(&served_socket, &socket).unwrap();
+    save_record(&hub, &hosted_record(THREAD, generation));
+    assert_eq!(
+        hub.open_store().unwrap().registry_path().unwrap(),
+        served_file
+    );
+
+    // With one authenticated owner, both native entry points can admit work.
+    let calls = tmp.path().join("calls");
+    {
+        let (_control, listener) = queue_listener(&tmp);
+        post_with_queue_ack(&hub, &listener, THREAD, &calls);
+        assert_fixture_idle(&listener);
+    }
+    hub.clear_session_in_flight(THREAD);
+    let control = tmp.path().join("compact.sock");
+    let _control = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &control);
+    assert_compact_under_shared_authority(CompactEntry::Direct, &hub, &control);
+    assert_compact_under_shared_authority(CompactEntry::Bulk, &hub, &control);
+
+    let recovery: lifecycle::HostedRespawnState = serde_json::from_value(json!({
+        "handback": {
+            "generation": generation,
+            "predecessor": THREAD,
+            "successor": OTHER,
+            "successor_route": VendorRoute::codex(OTHER.into(), Some(tmp.path().into())),
+            "assignment": format!("urn:uuid:{}", Uuid::now_v7()),
+            "predecessor_route": VendorRoute::codex(THREAD.into(), Some(tmp.path().into())),
+            "primary": hub.route_files().primary(),
+        }
+    }))
+    .unwrap();
+    lifecycle::save_hosted_respawn_state(
+        &*hub.open_store().unwrap(),
+        "codex:seat",
+        &recovery,
+        "fixture",
+    )
+    .unwrap();
+    let authority = authority_path(&workspace.logical).unwrap();
+    let witness = witness_path(&authority);
+    let checkpoint = fs::read(&witness).unwrap();
+    let listener = UnixListener::bind(&control).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let response = post(&hub, THREAD, false, false);
+    assert_eq!(
+        response["refusal_reason"], "route_registration_busy",
+        "{response}"
+    );
+    assert_fixture_idle(&listener);
+
+    for compact in [None, Some(CompactEntry::Direct), Some(CompactEntry::Bulk)] {
+        fs::remove_file(&socket).unwrap();
+        assert!(!hub.open_store().unwrap().is_remote());
+        // Keep the original server and socket inode alive. Return its alias
+        // immediately after the lifecycle read of the embedded running record.
+        let (alias, endpoint) = (socket.clone(), served_socket.clone());
+        AFTER_DISPATCH_LIFECYCLE.set(Some(Box::new(move || symlink(endpoint, alias).unwrap())));
+        if let Some(entry) = compact {
+            entry.assert_refused(entry.call(&hub));
+        } else {
+            let response = post(&hub, THREAD, false, false);
+            assert_eq!(response["delivery_stage"], "refused", "{response}");
+            assert_eq!(
+                response["refusal_reason"], "codex_journal_unavailable",
+                "{response}"
+            );
+        }
+        assert_fixture_idle(&listener);
+        assert!(AFTER_DISPATCH_LIFECYCLE.take().is_none());
+        let store = hub.open_store().unwrap();
+        assert_eq!(store.registry_path().unwrap(), served_file);
+        assert_eq!(
+            lifecycle::load_hosted_respawn_state(&*store, "codex:seat").unwrap(),
+            recovery
+        );
+        assert!(matches!(
+            lifecycle::reject_pending_handback(&*store, "seat"),
+            Err(LifecycleError::Conflict(_))
+        ));
+        assert_eq!(fs::read(&witness).unwrap(), checkpoint);
+    }
+}
+
+#[test]
 fn relocated_owner_refuses_both_known_unbound_legacy_sidecars() {
     for use_canonical in [false, true] {
         let tmp = private_dir();
@@ -2243,13 +2346,14 @@ fn owner_claim_files_reserve_an_empty_namespace_and_verify_both_records() {
 
     assert!(OwnerClaim::verify(&owner, &authority, hub_id).is_err());
     assert!(records.iter().all(|path| !path.exists()));
-    assert_eq!(unclaimed_owner(&workspace, &authority).unwrap().path, owner);
+    let unclaimed = || unclaimed_owner(&workspace, &authority, || workspace.owner());
+    assert_eq!(unclaimed().unwrap().path, owner);
 
     OwnerClaim::reserve(&owner, &authority, hub_id).unwrap();
     OwnerClaim::verify(&owner, &authority, hub_id).unwrap();
     let original = records.each_ref().map(|path| fs::read(path).unwrap());
     assert_eq!(original[0], original[1]);
-    assert!(unclaimed_owner(&workspace, &authority).is_err());
+    assert!(unclaimed().is_err());
 
     OwnerClaim::reserve(&owner, &authority, hub_id).unwrap();
     assert!(OwnerClaim::reserve(&owner, &authority, Uuid::now_v7()).is_err());
@@ -2268,7 +2372,7 @@ fn owner_claim_files_refuse_to_repair_either_missing_record() {
         let surviving = &records[1 - missing];
         let original = fs::read(surviving).unwrap();
 
-        assert!(unclaimed_owner(&workspace, &authority).is_err());
+        assert!(unclaimed_owner(&workspace, &authority, || workspace.owner()).is_err());
         assert!(OwnerClaim::verify(&owner, &authority, hub_id).is_err());
         assert!(OwnerClaim::reserve(&owner, &authority, hub_id).is_err());
         assert!(!records[missing].exists());
@@ -2330,7 +2434,7 @@ fn owner_claim_serializes_competing_initializers_and_survives_missing_authority(
     let initialize = |hub: &HubState| {
         let workspace = Workspace::from_hub(hub).unwrap();
         let authority = authority_path(&workspace.logical).unwrap();
-        let owner = unclaimed_owner(&workspace, &authority).unwrap();
+        let owner = unclaimed_owner(&workspace, &authority, || workspace.owner()).unwrap();
         let hub_id = Uuid::now_v7();
         barrier.wait();
         OwnerClaim::reserve(&owner.path, &authority, hub_id)
@@ -2848,9 +2952,15 @@ fn bulk_compact_accepts_codex_discovered_from_an_empty_saved_table() {
 #[test]
 fn bulk_compact_refuses_replaced_registration_before_workspace_admission() {
     let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    for replacement in [THREAD, OTHER] {
+    for (replacement, unavailable) in [
+        (THREAD, false),
+        (OTHER, false),
+        (THREAD, true),
+        (OTHER, true),
+    ] {
         let tmp = private_dir();
-        let hub = state(&tmp);
+        let mut hub = state(&tmp);
+        hub.store_backend = Some(fl_store::BackendKind::Ferro);
         install_route(&hub, THREAD, Uuid::now_v7());
         let path = hub.route_files().primary();
         let observed = RouteTable::load_for_write(Some(&path))
@@ -2864,6 +2974,7 @@ fn bulk_compact_refuses_replaced_registration_before_workspace_admission() {
         let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
 
         let cwd = hub.config.home_override.clone();
+        let store_socket = Workspace::from_hub(&hub).unwrap().served_socket().unwrap();
         crate::api::after_next_bulk_compact_selection(move || {
             let _writer = RouteTable::lock_registration_file(&path).unwrap();
             let mut table = RouteTable::load_for_write(Some(&path)).unwrap();
@@ -2874,14 +2985,19 @@ fn bulk_compact_refuses_replaced_registration_before_workspace_admission() {
                 entry.route = VendorRoute::codex(replacement.into(), cwd);
             }
             table.save(Some(&path)).unwrap();
+            if unavailable {
+                // Leave a stale endpoint entry with an otherwise usable
+                // embedded Store. The exact route evidence still takes priority.
+                drop(UnixListener::bind(store_socket).unwrap());
+            }
         });
 
         let response = CompactEntry::Bulk.call(&hub);
-        assert!(lifecycle_authorizes(&hub, &observed, THREAD).unwrap());
+        assert!(lifecycle_authorizes(&hub.open_store().unwrap(), &observed, THREAD).unwrap());
         assert_fixture_idle(&listener);
         let observation = observe(&hub);
         assert!(
-            observation.available && observation.snapshot.is_none(),
+            observation.available != unavailable && observation.snapshot.is_none(),
             "stale bulk selection reached workspace admission: {response}"
         );
         assert_eq!(response["total"], 1);
@@ -3047,9 +3163,15 @@ fn missing_authority_witness_fences_control_without_reinitializing() {
 #[test]
 fn first_use_compact_bootstraps_authority_before_vendor_io() {
     let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    for entry in [CompactEntry::Direct, CompactEntry::Bulk] {
+    for (entry, backend) in [
+        (CompactEntry::Direct, fl_store::BackendKind::Ferro),
+        (CompactEntry::Bulk, fl_store::BackendKind::Ferro),
+        (CompactEntry::Direct, fl_store::BackendKind::Redb),
+        (CompactEntry::Bulk, fl_store::BackendKind::Redb),
+    ] {
         let tmp = private_dir();
-        let hub = state(&tmp);
+        let mut hub = state(&tmp);
+        hub.store_backend = Some(backend);
         install_route(&hub, THREAD, Uuid::now_v7());
         let socket = tmp.path().join("compact.sock");
         let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);

@@ -2992,18 +2992,22 @@ impl HubState {
         &self,
     ) -> Result<HubStoreGuard<'_>, lifecycle::LifecycleError> {
         open_with_hub_store_lock(
-            || match self.store_lock.try_lock() {
-                Ok(guard) => Ok(guard),
-                Err(std::sync::TryLockError::Poisoned(error)) => Ok(error.into_inner()),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    Err(lifecycle::LifecycleError::Conflict(
-                        "workspace store is busy with another operation; retry".into(),
-                    ))
-                }
-            },
+            || self.try_lock_lifecycle_store(),
             || self.open_store_once(&self.config.store_path),
             fl_store::is_redb_busy,
         )
+    }
+
+    fn try_lock_lifecycle_store(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, ()>, lifecycle::LifecycleError> {
+        match self.store_lock.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(error)) => Ok(error.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => Err(lifecycle::LifecycleError::Conflict(
+                "workspace store is busy with another operation; retry".into(),
+            )),
+        }
     }
 
     fn open_store_once(&self, path: &Path) -> Result<AnyStore, StoreError> {

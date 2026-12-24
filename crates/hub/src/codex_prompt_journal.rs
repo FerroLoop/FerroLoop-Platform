@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use fl_core::{StateConcern, StateScope, StateStore, validate_slug};
+use fl_store::AnyStore;
 use fl_wire::dispatcher::{
     CodexNativeQueueReceipt, CodexSteerError, OperatorPromptError, OperatorPromptIntent,
     OperatorPromptOutcome, push_exact_codex_operator_prompt,
@@ -183,6 +184,7 @@ struct Workspace {
 
 struct StoreOwner {
     path: PathBuf,
+    file_identity: Option<(u64, u64)>,
     literal: PathBuf,
     ferro_spelling: PathBuf,
     configured: Option<PathBuf>,
@@ -247,37 +249,61 @@ impl Workspace {
     }
 
     fn resolve_owner(&self, discover_served: bool) -> io::Result<StoreOwner> {
+        self.resolve_owner_with(|| {
+            if let Some(socket) = self.served_socket().filter(|_| discover_served)
+                && let Some(endpoint) = StoreEndpoint::read(&socket)?
+            {
+                let store = StoreEndpoint::connect(&socket)?;
+                return Ok(Some((
+                    endpoint.registry_path(&socket, &store)?,
+                    endpoint.path,
+                )));
+            }
+            Ok(None)
+        })
+    }
+
+    fn served_socket(&self) -> Option<PathBuf> {
+        (self.backend == fl_store::BackendKind::Ferro)
+            .then(|| fl_store::default_socket_path_for_store(&self.physical))
+    }
+
+    fn resolve_owner_with(
+        &self,
+        attached: impl FnOnce() -> io::Result<Option<(PathBuf, PathBuf)>>,
+    ) -> io::Result<StoreOwner> {
         let physical = &self.physical;
         let logical = &self.logical;
         let literal = logical.with_file_name(physical.file_name().ok_or_else(unsafe_journal)?);
         let configured = existing_store_file(physical)?;
+        let configured_path = configured.as_ref().map(|file| file.path.clone());
         if configured.is_none() && *logical != literal && entry_exists(logical)? {
             // A lone legacy DB may still be the backing Store until migration.
             return Err(unsafe_journal());
         }
         check_restore_guard(physical)?;
-        let attached = if discover_served && self.backend == fl_store::BackendKind::Ferro {
-            attached_store_path(physical)?
-        } else {
-            None
-        };
-        let (path, endpoint) = match attached {
+        let (file, endpoint) = match attached()? {
             Some((path, endpoint)) => {
                 // The authenticated owner must still name its bound namespace.
-                if existing_store_file(&path)?.as_deref() != Some(path.as_path()) {
-                    return Err(unsafe_journal());
-                }
-                (path, Some(endpoint))
+                let file = existing_store_file(&path)?
+                    .filter(|file| file.path == path)
+                    .ok_or_else(unsafe_journal)?;
+                (Some(file), Some(endpoint))
             }
-            None => (configured.clone().unwrap_or_else(|| literal.clone()), None),
+            None => (configured, None),
         };
+        let (path, file_identity) = file.map_or_else(
+            || (literal.clone(), None),
+            |file| (file.path, Some(file.identity)),
+        );
         // The socket may refer to another physical owner with its own guard.
         check_restore_guard(&path)?;
         Ok(StoreOwner {
             path,
+            file_identity,
             literal,
             ferro_spelling: fl_store::physical_path(logical, fl_store::BackendKind::Ferro),
-            configured,
+            configured: configured_path,
             endpoint,
         })
     }
@@ -638,10 +664,14 @@ fn establish(
     .publish(authority)
 }
 
-fn unclaimed_owner(workspace: &Workspace, path: &Path) -> io::Result<StoreOwner> {
+fn unclaimed_owner(
+    workspace: &Workspace,
+    path: &Path,
+    owner: impl FnOnce() -> io::Result<StoreOwner>,
+) -> io::Result<StoreOwner> {
     verify_private_ancestors(path.parent().ok_or_else(unsafe_journal)?)?;
     require_absent(&witness_path(path))?;
-    let owner = workspace.owner()?;
+    let owner = owner()?;
     verify_private_ancestors(owner.path.parent().ok_or_else(unsafe_journal)?)?;
     workspace.require_no_other_authority(&owner, &[])?;
     for record in OwnerClaim::paths(&owner.path) {
@@ -656,8 +686,12 @@ thread_local! {
         std::cell::RefCell::new(None);
 }
 
-fn initialize_authority(workspace: &Workspace, path: PathBuf) -> io::Result<()> {
-    let owner = unclaimed_owner(workspace, &path)?;
+fn initialize_authority(
+    workspace: &Workspace,
+    path: PathBuf,
+    resolve_owner: &impl Fn() -> io::Result<StoreOwner>,
+) -> io::Result<()> {
+    let owner = unclaimed_owner(workspace, &path, resolve_owner)?;
     let snapshot = Snapshot::empty();
     // Claim the canonical owner before creating any logical authority. Two
     // different leaf symlinks can have different logical slots for this owner.
@@ -672,7 +706,7 @@ fn initialize_authority(workspace: &Workspace, path: PathBuf) -> io::Result<()> 
         hook();
     }
     authority.lock(LockMode::Exclusive)?;
-    if workspace.owner()?.path != owner.path {
+    if resolve_owner()?.path != owner.path {
         return Err(unsafe_journal());
     }
     workspace.require_no_other_authority(&owner, &[])?;
@@ -692,15 +726,22 @@ fn lock_workspace_journal(workspace: &Workspace, mode: LockMode) -> io::Result<O
 
 fn open_workspace_journal(state: &HubState) -> io::Result<Journal> {
     let workspace = Workspace::from_hub(state)?;
+    open_journal(&workspace, || workspace.owner())
+}
+
+fn open_journal(
+    workspace: &Workspace,
+    resolve_owner: impl Fn() -> io::Result<StoreOwner>,
+) -> io::Result<Journal> {
     let path = authority_path(&workspace.logical)?;
     if !entry_exists(&path)? {
-        initialize_authority(&workspace, path)?;
+        initialize_authority(workspace, path, &resolve_owner)?;
     }
     let journal =
-        lock_workspace_journal(&workspace, LockMode::Exclusive)?.ok_or_else(unsafe_journal)?;
+        lock_workspace_journal(workspace, LockMode::Exclusive)?.ok_or_else(unsafe_journal)?;
     let checkpoint = journal.admission_checkpoint()?;
     let binding_dir = journal.authority.child(BINDING_DIR, false)?;
-    journal.verify_binding(&workspace, &binding_dir, &checkpoint)?;
+    journal.verify_binding(workspace, &binding_dir, &checkpoint, resolve_owner)?;
     if checkpoint.move_record.is_some() {
         // Agreement is visible before the terminal witness rename is durable.
         handoff::sync_checkpoint(&journal.authority)?;
@@ -710,31 +751,48 @@ fn open_workspace_journal(state: &HubState) -> io::Result<Journal> {
     Ok(journal)
 }
 
-fn attached_store_path(physical: &Path) -> io::Result<Option<(PathBuf, PathBuf)>> {
-    let socket = fl_store::default_socket_path_for_store(physical);
-    if !entry_exists(&socket)? {
-        return Ok(None);
-    }
-    let endpoint = socket.canonicalize()?;
-    let expected = endpoint.symlink_metadata()?;
-    if !expected.file_type().is_socket() {
-        return Err(unsafe_journal());
+#[derive(PartialEq, Eq)]
+struct StoreEndpoint {
+    path: PathBuf,
+    identity: (u64, u64),
+}
+
+impl StoreEndpoint {
+    fn read(socket: &Path) -> io::Result<Option<Self>> {
+        if !entry_exists(socket)? {
+            return Ok(None);
+        }
+        let path = socket.canonicalize()?;
+        let metadata = path.symlink_metadata()?;
+        if !metadata.file_type().is_socket() {
+            return Err(unsafe_journal());
+        }
+        Ok(Some(Self {
+            path,
+            identity: (metadata.dev(), metadata.ino()),
+        }))
     }
 
-    // Connect explicitly: a normal Store open can fall back to embedded mode
-    // when the owner is unavailable. An endpoint entry requires owner evidence.
-    let store = fl_store::AnyStore::from(
-        fl_store::FerroStore::connect_unix_path(&socket).map_err(io::Error::other)?,
-    );
-    let path = store.registry_path().map_err(io::Error::other)?;
-    let current = endpoint.symlink_metadata()?;
-    if socket.canonicalize()? != endpoint
-        || current.dev() != expected.dev()
-        || current.ino() != expected.ino()
-    {
-        return Err(unsafe_journal());
+    fn connect(socket: &Path) -> io::Result<AnyStore> {
+        // An ordinary open may fall back to an unrelated embedded Store.
+        fl_store::FerroStore::connect_unix_path(socket)
+            .map(AnyStore::from)
+            .map_err(io::Error::other)
     }
-    Ok(Some((path, endpoint)))
+
+    fn registry_path(&self, socket: &Path, store: &AnyStore) -> io::Result<PathBuf> {
+        self.check_named(socket)?;
+        let path = store.registry_path().map_err(io::Error::other)?;
+        self.check_named(socket)?;
+        Ok(path)
+    }
+
+    fn check_named(&self, socket: &Path) -> io::Result<()> {
+        if Self::read(socket)?.as_ref() != Some(self) {
+            return Err(unsafe_journal());
+        }
+        Ok(())
+    }
 }
 
 fn entry_exists(path: &Path) -> io::Result<bool> {
@@ -768,7 +826,14 @@ fn require_absent(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn existing_store_file(path: &Path) -> io::Result<Option<PathBuf>> {
+struct StoreFile {
+    path: PathBuf,
+    identity: (u64, u64),
+    // Keep the inode allocated during authorization without holding a Store lock.
+    _file: File,
+}
+
+fn existing_store_file(path: &Path) -> io::Result<Option<StoreFile>> {
     if !entry_exists(path)? {
         return Ok(None);
     }
@@ -786,7 +851,11 @@ fn existing_store_file(path: &Path) -> io::Result<Option<PathBuf>> {
     if opened.dev() != expected.dev() || opened.ino() != expected.ino() {
         return Err(unsafe_journal());
     }
-    Ok(Some(resolved))
+    Ok(Some(StoreFile {
+        path: resolved,
+        identity: (opened.dev(), opened.ino()),
+        _file: file,
+    }))
 }
 
 fn unsafe_journal() -> io::Error {
@@ -1061,9 +1130,10 @@ impl Journal {
         workspace: &Workspace,
         binding_dir: &PrivateDirectory,
         checkpoint: &Checkpoint,
+        resolve_owner: impl FnOnce() -> io::Result<StoreOwner>,
     ) -> io::Result<()> {
         let binding = self.checked_binding(binding_dir, checkpoint)?;
-        handoff::admit(workspace, self, checkpoint, &binding)
+        handoff::admit(workspace, self, checkpoint, &binding, resolve_owner)
     }
 
     fn checked_binding(
@@ -1182,12 +1252,12 @@ pub(crate) fn observe(state: &HubState) -> Observation {
     let validate = || -> io::Result<Option<Snapshot>> {
         let workspace = Workspace::from_hub(state)?;
         let Some(journal) = lock_workspace_journal(&workspace, LockMode::Shared)? else {
-            unclaimed_owner(&workspace, &path)?;
+            unclaimed_owner(&workspace, &path, || workspace.owner())?;
             return Ok(None);
         };
         let checkpoint = journal.admission_checkpoint()?;
         let binding_dir = journal.authority.child(BINDING_DIR, false)?;
-        journal.verify_binding(&workspace, &binding_dir, &checkpoint)?;
+        journal.verify_binding(&workspace, &binding_dir, &checkpoint, || workspace.owner())?;
         Ok(Some(checkpoint.snapshot))
     };
     match validate() {
@@ -1289,23 +1359,119 @@ pub(crate) fn lock_queue_registration(
 
 type Delivery = (OperatorPromptOutcome, Option<CodexNativeQueueReceipt>);
 
+struct DispatchOwner {
+    workspace: Workspace,
+    file: StoreFile,
+    served: Option<(StoreEndpoint, AnyStore)>,
+}
+
+impl DispatchOwner {
+    fn authorize(
+        state: &HubState,
+        entry: &RouteEntry,
+        thread_id: &str,
+    ) -> Result<Self, DispatchError> {
+        let unavailable = |_| DispatchError::Refused(Refusal::Unavailable);
+        let workspace = Workspace::from_hub(state).map_err(unavailable)?;
+        let (file, served) = if let Some(socket) = workspace.served_socket()
+            && let Some(endpoint) = StoreEndpoint::read(&socket).map_err(unavailable)?
+        {
+            let _lock = state
+                .try_lock_lifecycle_store()
+                .map_err(lifecycle_refusal)?;
+            let store = StoreEndpoint::connect(&socket).map_err(unavailable)?;
+            let path = endpoint
+                .registry_path(&socket, &store)
+                .map_err(unavailable)?;
+            let file = existing_store_file(&path);
+            verify_lifecycle(&store, entry, thread_id)?;
+            let file = file
+                .map_err(unavailable)?
+                .filter(|file| file.path == path)
+                .ok_or(DispatchError::Refused(Refusal::Unavailable))?;
+            (file, Some((endpoint, store)))
+        } else {
+            // Retain normal embedded opening and Redb lock handling. An owner
+            // appearing during the open must not silently switch transports.
+            let before = existing_store_file(&workspace.physical);
+            let store = state
+                .try_open_lifecycle_store()
+                .map_err(lifecycle_refusal)?;
+            if store.is_remote() {
+                return Err(DispatchError::Refused(Refusal::Unavailable));
+            }
+            let path = store.registry_path();
+            let file = existing_store_file(&workspace.physical);
+            verify_lifecycle(&store, entry, thread_id)?;
+            let path = path.map_err(|_| DispatchError::Refused(Refusal::Unavailable))?;
+            let file = file
+                .map_err(unavailable)?
+                .filter(|file| file.path == path && store.kind() == workspace.backend)
+                .ok_or(DispatchError::Refused(Refusal::Unavailable))?;
+            if before
+                .map_err(unavailable)?
+                .is_some_and(|before| before.path != file.path || before.identity != file.identity)
+            {
+                return Err(DispatchError::Refused(Refusal::Unavailable));
+            }
+            (file, None)
+        };
+        Ok(Self {
+            workspace,
+            file,
+            served,
+        })
+    }
+
+    fn resolve(&self) -> io::Result<StoreOwner> {
+        let owner = self.workspace.resolve_owner_with(|| {
+            let Some(socket) = self.workspace.served_socket() else {
+                return Ok(None);
+            };
+            if let Some((endpoint, store)) = &self.served {
+                // Use the lifecycle reader's authenticated connection. A new
+                // connection here could select a different server generation.
+                let path = endpoint.registry_path(&socket, store)?;
+                Ok(Some((path, endpoint.path.clone())))
+            } else if entry_exists(&socket)? {
+                Err(unsafe_journal())
+            } else {
+                Ok(None)
+            }
+        })?;
+        if owner.path != self.file.path || owner.file_identity != Some(self.file.identity) {
+            return Err(unsafe_journal());
+        }
+        Ok(owner)
+    }
+}
+
+fn verify_lifecycle(
+    store: &AnyStore,
+    entry: &RouteEntry,
+    thread_id: &str,
+) -> Result<(), DispatchError> {
+    if !lifecycle_authorizes(store, entry, thread_id).map_err(lifecycle_refusal)? {
+        return Err(DispatchError::Refused(Refusal::Route));
+    }
+    Ok(())
+}
+
 fn lifecycle_authorizes(
-    state: &HubState,
+    store: &AnyStore,
     entry: &RouteEntry,
     thread_id: &str,
 ) -> Result<bool, LifecycleError> {
-    // A caller already holding the Hub Store must get a pre-write refusal.
-    let store = state.try_open_lifecycle_store()?;
     let Some(persona) = normalize_persona(&entry.persona) else {
         return Ok(false);
     };
-    lifecycle::reject_pending_handback(&*store, &persona)?;
+    lifecycle::reject_pending_handback(store, &persona)?;
     let vendor = ferrohost_codex_route_evidence::VENDOR_ID;
     if let Some((hosted_id, generation)) = entry.registered_hosted_launch(&entry.persona) {
         // Generation-bound registration supplies the native proof when spin-up
         // could not record a Codex thread ID.
         return Ok(
-            lifecycle::get_hosted_session_record(&*store, hosted_id)?.is_some_and(|record| {
+            lifecycle::get_hosted_session_record(store, hosted_id)?.is_some_and(|record| {
                 record.hosted
                     && record.session_id == hosted_id
                     && record.persona == persona
@@ -1325,7 +1491,7 @@ fn lifecycle_authorizes(
     let slug = lifecycle::hosted_session_slug(&session_id);
     let has_slot = validate_slug(&slug).is_ok();
     let record = if has_slot {
-        lifecycle::get_hosted_session_record(&*store, &session_id)?
+        lifecycle::get_hosted_session_record(store, &session_id)?
     } else {
         None
     };
@@ -1375,7 +1541,7 @@ fn lifecycle_authorizes(
     for id in [thread_id, legacy_id.as_str(), persona.as_str()] {
         // Routes may use opaque IDs longer than a persisted State slug.
         if validate_slug(&lifecycle::hosted_session_slug(id)).is_ok()
-            && lifecycle::get_hosted_session_record(&*store, id)?.is_some_and(|record| {
+            && lifecycle::get_hosted_session_record(store, id)?.is_some_and(|record| {
                 record.persona == persona
                     && record.vendor == vendor
                     && (record.hosted || record.status == STATUS_DECOMMISSIONING)
@@ -1426,6 +1592,12 @@ fn lifecycle_refusal(error: LifecycleError) -> DispatchError {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static AFTER_DISPATCH_LIFECYCLE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
 fn dispatch_current(
     state: &HubState,
     observed: &RouteEntry,
@@ -1438,13 +1610,16 @@ fn dispatch_current(
         .codex_binding()
         .ok_or_else(|| refuse(Refusal::Route))?;
     let thread_id = binding.raw_thread_id();
-    // Release the Store before taking the writer locks or entering vendor I/O.
-    // The lifecycle fence keeps this read current through the exact reread and send.
-    if !exact_id(thread_id)
-        || !lifecycle_authorizes(state, observed, thread_id).map_err(lifecycle_refusal)?
-    {
+    if !exact_id(thread_id) {
         return Err(refuse(Refusal::Route));
     }
+    // The lifecycle fence spans the exact reread and send. Release the Hub
+    // Store lock and any embedded Store before taking the writer locks.
+    let owner = match DispatchOwner::authorize(state, observed, thread_id) {
+        // Independent route evidence can still diagnose a stale registration.
+        result @ (Ok(_) | Err(DispatchError::Refused(Refusal::Unavailable))) => result,
+        Err(error) => return Err(error),
+    };
     let files = state.route_files();
     let primary = files.primary();
     let fallback = files.durable_fallback(&primary);
@@ -1456,10 +1631,10 @@ fn dispatch_current(
         Instant::now() + Duration::from_secs(2),
     )
     .map_err(|error| {
-        refuse(if error.kind() == io::ErrorKind::TimedOut {
-            Refusal::RouteBusy
-        } else {
-            Refusal::Route
+        refuse(match error.kind() {
+            io::ErrorKind::TimedOut if owner.is_ok() => Refusal::RouteBusy,
+            io::ErrorKind::TimedOut => Refusal::Unavailable,
+            _ => Refusal::Route,
         })
     })?;
     let current = exact_entry(&table, thread_id)
@@ -1475,10 +1650,23 @@ fn dispatch_current(
     if tombstones.iter().any(|id| thread_key(id) == key) {
         return Err(refuse(Refusal::Route));
     }
+    let owner = owner?;
+    #[cfg(test)]
+    if let Some(hook) = AFTER_DISPATCH_LIFECYCLE.with_borrow_mut(Option::take) {
+        hook();
+    }
+    let journal = open_journal(&owner.workspace, || owner.resolve())
+        .map_err(Refusal::from_admission_error)
+        .map_err(refuse)?;
+    drop(owner);
     if ferrohost_codex_terminal::delivery::is_compact_command(body) {
         // Native compaction is a control operation. It neither creates nor
         // settles an unresolved prompt delivery.
-        let _workspace = admit_control(state).map_err(refuse)?;
+        let Journal {
+            files,
+            authority: _workspace,
+        } = journal;
+        drop(files);
         return push_exact_codex_operator_prompt(binding, body, intent, None)
             .map_err(|error| DispatchError::Control(error.into()));
     }
@@ -1493,9 +1681,6 @@ fn dispatch_current(
     .map_err(|_| refuse(Refusal::Route))?;
     let registration_id = format!("{:x}", Sha256::digest(metadata));
     let unavailable = |_| refuse(Refusal::Unavailable);
-    let journal = open_workspace_journal(state)
-        .map_err(Refusal::from_admission_error)
-        .map_err(refuse)?;
     let staged = journal.stage(thread_id, registration_id).map_err(refuse)?;
     // Keep this directory binding but let other threads use it during the RPC.
     journal.files.directory.unlock().map_err(unavailable)?;
