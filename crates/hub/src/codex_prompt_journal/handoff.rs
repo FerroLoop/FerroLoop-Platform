@@ -1,19 +1,19 @@
 //! Local, operator-assisted Store continuity for the exact Codex journal.
 //!
 //! Keep the Hub, Store owner, and all clients that can access the file offline
-//! across prepare, the operator's rename and alias update, and complete.
+//! across prepare and the operator's rename and alias update.
 //! File locks only exclude cooperating active writers. The operator supplies
 //! exclusive offline access, including against old clients and cached handles.
 //! For a formerly served file, prepare can use the recorded canonical file
 //! while the socket is absent. Complete and abort require that the local
-//! configured served owner can authenticate and names the verified file.
+//! configured served owner can authenticate and name the verified file.
 //! The logical Store configuration and anchored journal stay in place. Abort
 //! requires the original file and configuration again. No command moves Store
 //! entries, repairs evidence, or tries to redeliver a pending attempt.
 
 use std::ffi::{CStr, CString};
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io;
+use std::io::{self, Seek};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -24,10 +24,11 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::{
-    BINDING, BINDING_DIR, Binding, CHECKPOINT, Checkpoint, CheckpointPhase, JOURNAL_DIR, Journal,
-    LockMode, MARKER, OwnerClaim, PrivateDirectory, STAGING, StoreOwner, Workspace, authority_path,
-    open_private_sidecar, open_sidecar_parent, require_absent, unclaimed_owner, unsafe_journal,
-    witness_path,
+    BINDING_DIR, Binding, CHECKPOINT, Checkpoint, CheckpointPhase, JOURNAL, JOURNAL_DIR, Journal,
+    LockMode, MARKER, MAX_BYTES, OwnerClaim, PrivateDirectory, STAGING, Snapshot, StoreOwner,
+    Workspace, append_suffix, authority_path, entry_exists, open_private_sidecar,
+    open_sidecar_parent, read_bounded_json, require_absent, sidecar_path, unclaimed_owner,
+    unsafe_journal, verify_private_file, witness_path,
 };
 
 /// A local journal operation. The logical Store path uses the Hub's configuration.
@@ -44,6 +45,9 @@ pub struct CodexJournalStatus {
     pub phase: &'static str,
     pub operation_id: Option<Uuid>,
     pub pending_count: Option<usize>,
+    /// A terminal outcome read from the journal without certifying the current Store.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub recorded_result: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -291,6 +295,7 @@ struct MoveState {
 struct JournalIdentity {
     directory: (u64, u64),
     marker: (u64, u64),
+    primary: (u64, u64),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -316,6 +321,12 @@ impl MoveRecord {
     fn seal(state: MoveState) -> io::Result<Self> {
         let checksum = checksum(&state)?;
         Ok(Self { state, checksum })
+    }
+
+    fn with_phase(&self, phase: Phase) -> io::Result<Self> {
+        let mut state = self.state.clone();
+        state.phase = phase;
+        Self::seal(state)
     }
 
     fn validate(&self) -> io::Result<()> {
@@ -364,20 +375,64 @@ impl MoveRecord {
     }
 }
 
-fn journal_identity(journal: &Journal) -> io::Result<JournalIdentity> {
+fn journal_anchors(journal: &Journal) -> io::Result<((u64, u64), (u64, u64))> {
     journal.authority.verify_link()?;
     journal.files.verify_link()?;
-    Ok(JournalIdentity {
-        directory: file_id(&journal.files.directory.metadata()?),
-        marker: file_id(&journal.files.open_private(MARKER)?.metadata()?),
-    })
+    Ok((
+        file_id(&journal.files.directory.metadata()?),
+        file_id(&journal.files.open_private(MARKER)?.metadata()?),
+    ))
 }
 
-fn check_unpublished(directory: &PrivateDirectory, name: &CStr) -> io::Result<()> {
-    match directory.open_private(name) {
+struct JournalFile {
+    file: File,
+    identity: JournalIdentity,
+}
+
+impl JournalFile {
+    fn open(journal: &Journal, snapshot: &Snapshot) -> io::Result<Self> {
+        let (directory, marker) = journal_anchors(journal)?;
+        let file = journal.files.open_private(JOURNAL)?;
+        let primary = file_id(&file.metadata()?);
+        let held = Self {
+            file,
+            identity: JournalIdentity {
+                directory,
+                marker,
+                primary,
+            },
+        };
+        held.revalidate(journal, snapshot)?;
+        Ok(held)
+    }
+
+    fn revalidate(&self, journal: &Journal, snapshot: &Snapshot) -> io::Result<()> {
+        let mut file = &self.file;
+        verify_private_file(file)?;
+        file.rewind()?;
+        if read_bounded_json::<Snapshot>(file)? != *snapshot
+            || file_id(&journal.files.open_private(JOURNAL)?.metadata()?) != self.identity.primary
+            || journal_anchors(journal)? != (self.identity.directory, self.identity.marker)
+        {
+            return Err(refused(
+                "the original primary Codex journal changed during move verification",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn check_unpublished(directory: &PrivateDirectory) -> io::Result<()> {
+    directory.verify_link()?;
+    match directory.open_private(STAGING) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-        Ok(_) => Err(refused("interrupted Codex journal publication")),
+        result => Err(io::Error::other(format!(
+            "interrupted or unverifiable Codex journal publication at {}; preserve the journal and Store evidence{}",
+            directory.path.join("write.tmp").display(),
+            result
+                .err()
+                .map_or(String::new(), |error| format!(": {error}"))
+        ))),
     }
 }
 
@@ -388,13 +443,15 @@ fn validate_record(
 ) -> io::Result<()> {
     record.validate()?;
     let state = &record.state;
+    let identity = &state.journal_identity;
     if state.binding_digest != checkpoint.binding_digest
-        || state.journal_identity != journal_identity(journal)?
+        || journal_anchors(journal)? != (identity.directory, identity.marker)
         || (state.phase == Phase::Prepared
-            && state.prepared_snapshot != checksum(&checkpoint.snapshot)?)
+            && (state.prepared_snapshot != checksum(&checkpoint.snapshot)?
+                || file_id(&journal.files.open_private(JOURNAL)?.metadata()?) != identity.primary))
     {
         return Err(refused(
-            "move record no longer matches the anchored Codex journal",
+            "move record no longer matches the original Codex journal; preserve the journal and Store evidence",
         ));
     }
     Ok(())
@@ -404,17 +461,21 @@ fn checked_record<'a>(
     journal: &Journal,
     checkpoint: &'a Checkpoint,
 ) -> io::Result<Option<&'a MoveRecord>> {
-    check_unpublished(&journal.authority, STAGING)?;
     match checkpoint.move_record.as_ref() {
         None if checkpoint.phase == CheckpointPhase::Ready => Ok(None),
         Some(record) if checkpoint.phase == record.checkpoint_phase() => {
             validate_record(journal, checkpoint, record)?;
-            for location in [&record.state.source, &record.state.destination] {
+            for location in
+                [&record.state.source, &record.state.destination].map(|name| byte_path(name))
+            {
                 OwnerClaim::verify(
-                    byte_path(location),
+                    location,
                     &journal.authority.path,
                     checkpoint.snapshot.hub_id,
-                )?;
+                ).map_err(|error| io::Error::other(format!(
+                    "cannot verify move owner claim at {}: {error}; preserve the journal and Store evidence",
+                    location.display()
+                )))?;
             }
             Ok(Some(record))
         }
@@ -431,6 +492,7 @@ pub(super) fn admit(
     checkpoint: &Checkpoint,
     binding: &Binding,
 ) -> io::Result<()> {
+    check_unpublished(&journal.authority)?;
     let record = checked_record(journal, checkpoint)?;
     if record.is_some_and(|record| record.state.phase == Phase::Prepared) {
         return Err(refused("Codex journal Store move is prepared"));
@@ -449,9 +511,6 @@ pub(super) fn admit(
     }
     let names = store_names(binding, record);
     workspace.require_no_other_authority(&owner, &names)?;
-    if record.is_some() {
-        sync_checkpoint(&journal.authority)?;
-    }
     Ok(())
 }
 
@@ -492,6 +551,7 @@ pub fn codex_journal(logical: &Path, action: CodexJournalAction) -> io::Result<C
                     phase: "uninitialized",
                     operation_id: None,
                     pending_count: None,
+                    recorded_result: false,
                 })
             }
             _ => {
@@ -503,8 +563,10 @@ pub fn codex_journal(logical: &Path, action: CodexJournalAction) -> io::Result<C
     let files = authority.child(JOURNAL_DIR, false)?;
     files.lock(mode)?;
     let journal = Journal { files, authority };
-    let mut checkpoint = journal.move_checkpoint().map_err(|_| {
-        refused("Codex journal checkpoint could not be verified; preserve the journal and Store evidence")
+    check_unpublished(&journal.authority)?;
+    check_unpublished(&journal.files)?;
+    let mut checkpoint = journal.move_checkpoint().map_err(|error| {
+        io::Error::other(format!("{error}; preserve the journal and Store evidence"))
     })?;
     let binding_dir = journal.authority.child(BINDING_DIR, false)?;
     let binding = journal.checked_binding(&binding_dir, &checkpoint)?;
@@ -516,42 +578,38 @@ pub fn codex_journal(logical: &Path, action: CodexJournalAction) -> io::Result<C
             "local journal Store moves require a FerroStore file",
         ));
     }
-    if !matches!(action, CodexJournalAction::Status) {
-        check_unpublished(&journal.files, STAGING)?;
-        binding_dir.open_private(BINDING)?.sync_all()?;
-        binding_dir.directory.sync_all()?;
-    }
-    match action {
-        CodexJournalAction::Status => {}
+    let recorded_result = match action {
+        CodexJournalAction::Status => checkpoint
+            .move_record
+            .as_ref()
+            .is_some_and(|record| record.state.phase != Phase::Prepared),
         CodexJournalAction::PrepareMove(to) => {
             prepare(&workspace, &journal, &binding, &mut checkpoint, &to)?;
+            false
         }
-        CodexJournalAction::CompleteMove(operation) => {
-            finish(
-                &workspace,
-                &journal,
-                &binding,
-                &mut checkpoint,
-                operation,
-                Phase::Completed,
-            )?;
-        }
-        CodexJournalAction::AbortMove(operation) => {
-            finish(
-                &workspace,
-                &journal,
-                &binding,
-                &mut checkpoint,
-                operation,
-                Phase::Aborted,
-            )?;
-        }
-    }
+        CodexJournalAction::CompleteMove(operation) => finish(
+            &workspace,
+            &journal,
+            &binding,
+            &mut checkpoint,
+            operation,
+            Phase::Completed,
+        )?,
+        CodexJournalAction::AbortMove(operation) => finish(
+            &workspace,
+            &journal,
+            &binding,
+            &mut checkpoint,
+            operation,
+            Phase::Aborted,
+        )?,
+    };
     let record = checkpoint.move_record.as_ref();
     Ok(CodexJournalStatus {
         phase: record.map_or("ready", |record| record.state.phase.as_str()),
         operation_id: record.map(|record| record.state.operation_id),
         pending_count: Some(checkpoint.snapshot.pending.len()),
+        recorded_result,
     })
 }
 
@@ -560,22 +618,138 @@ fn configured_slot(workspace: &Workspace) -> io::Result<StoreSlot> {
     StoreSlot::open(&workspace.logical.with_file_name(name))
 }
 
+fn check_offline(
+    workspace: &Workspace,
+    binding: &Binding,
+    configured: &StoreSlot,
+    from: &StoreSlot,
+    to: &StoreSlot,
+) -> io::Result<()> {
+    let sockets = [&workspace.physical, &configured.path, &from.path, &to.path]
+        .map(fl_store::default_socket_path_for_store);
+    for socket in sockets
+        .iter()
+        .map(PathBuf::as_path)
+        .chain(binding.endpoint.as_deref().map(byte_path))
+    {
+        match entry_exists(socket) {
+            Ok(false) => {}
+            result => {
+                return Err(io::Error::other(format!(
+                    "prepare requires the Store owner offline; endpoint {} {}",
+                    socket.display(),
+                    result.err().map_or_else(
+                        || "exists".to_owned(),
+                        |error| format!("cannot be ruled out: {error}")
+                    )
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn store_artifacts(store: &Path) -> io::Result<[PathBuf; 7]> {
+    let legacy = sidecar_path(store)?;
+    let authority = authority_path(store)?;
+    Ok([
+        append_suffix(&legacy, ".binding"),
+        legacy,
+        witness_path(&authority),
+        authority,
+        OwnerClaim::path(store),
+        append_suffix(store, ".restore-guard"),
+        fl_store::default_socket_path_for_store(store),
+    ])
+}
+
+fn check_destination(
+    workspace: &Workspace,
+    journal: &Journal,
+    binding: &Binding,
+    configured: &StoreSlot,
+    destination: &Path,
+    names: &[Vec<u8>],
+) -> io::Result<()> {
+    let conflict = || refused("Store destination conflicts with Codex journal or Store metadata");
+    if destination.starts_with(&journal.authority.path)
+        || destination == workspace.logical
+        || destination == configured.path
+        || binding
+            .endpoint
+            .as_deref()
+            .is_some_and(|path| destination == byte_path(path))
+        || (destination.parent() == journal.authority.path.parent()
+            && destination
+                .file_name()
+                .is_some_and(|name| name.as_bytes().starts_with(b".codex-witness-")))
+    {
+        return Err(conflict());
+    }
+    let destination_artifacts = store_artifacts(destination)?;
+    for name in names.iter().map(|name| byte_path(name)) {
+        if store_artifacts(name)?
+            .iter()
+            .any(|path| destination.starts_with(path))
+            || destination_artifacts
+                .iter()
+                .any(|path| name.starts_with(path))
+        {
+            return Err(conflict());
+        }
+    }
+    Ok(())
+}
+
+fn check_move_capacity(
+    checkpoint: &Checkpoint,
+    record: &MoveRecord,
+    authority: &Path,
+) -> io::Result<()> {
+    // Keep all prior names for conflict checks. Before reserving another one,
+    // leave room for a full pending set in either terminal outcome, including
+    // the longer Settling phase and the widest possible freshness digest.
+    let mut bound = Checkpoint {
+        revision: checkpoint.revision,
+        binding_digest: checkpoint.binding_digest,
+        phase: CheckpointPhase::Settling,
+        snapshot: Snapshot {
+            version: checkpoint.snapshot.version,
+            hub_id: checkpoint.snapshot.hub_id,
+            pending: Vec::new(),
+        },
+        move_record: None,
+    };
+    let pending_bytes = Snapshot::max_pending_bytes()?;
+    for phase in [Phase::Completed, Phase::Aborted] {
+        bound.move_record = Some(record.with_phase(phase)?);
+        if serde_json::to_vec(&bound.witness(authority, [u8::MAX; 32]))?.len() + pending_bytes
+            > MAX_BYTES
+        {
+            return Err(refused(
+                "Codex journal move metadata exceeds the capacity reserved for pending deliveries",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn prove_owner(
     workspace: &Workspace,
     binding: &Binding,
     configured: &StoreSlot,
     expected: &Path,
     names: &[Vec<u8>],
-    permit_offline_served: bool,
+    offline: bool,
 ) -> io::Result<StoreOwner> {
     configured.check_guard()?;
-    let owner = workspace.owner()?;
+    let owner = workspace.resolve_owner(!offline)?;
     if owner.path != expected || owner.configured.as_deref() != Some(expected) {
         return Err(refused(
             "configured Store owner does not name the expected physical file",
         ));
     }
-    workspace.check_binding_owner(binding, &owner, permit_offline_served)?;
+    workspace.check_binding_owner(binding, &owner, offline)?;
     workspace.require_no_other_authority(&owner, names)?;
     Ok(owner)
 }
@@ -610,29 +784,37 @@ fn prepare(
     }
     let configured = configured_slot(workspace)?;
     let mut names = store_names(binding, record);
+    check_destination(workspace, journal, binding, &configured, &to.path, &names)?;
     names.push(path_bytes(destination));
     let verify_names = || {
+        check_offline(workspace, binding, &configured, &from, &to)?;
         OwnerClaim::verify(&from.path, &journal.authority.path, binding.hub_id)?;
         from.check_guard()?;
         to.check_guard()?;
         to.require_absent()?;
-        let owner = prove_owner(workspace, binding, &configured, &from.path, &names, true)?;
-        from.check_socket(&owner)?;
-        to.check_socket(&owner)
+        prove_owner(workspace, binding, &configured, &from.path, &names, true)?;
+        check_offline(workspace, binding, &configured, &from, &to)
     };
     verify_names()?;
+    let primary = JournalFile::open(journal, &checkpoint.snapshot)?;
     let witness = from.witness()?;
     if witness.proof.identity.0 != from.parent_id.0 {
         return Err(refused("physical Store must share its parent filesystem"));
     }
     if let Some(record) = repeating {
         verify_parents(record, &from, &to)?;
-        if record.state.store != witness.proof {
-            return Err(refused("source differs from the prepared Store witness"));
+        if record.state.store != witness.proof || record.state.journal_identity != primary.identity
+        {
+            return Err(refused(
+                "source or primary journal differs from the prepared witness; preserve the journal and Store evidence",
+            ));
         }
         verify_names()?;
         witness.revalidate(&from)?;
+        primary.revalidate(journal, &checkpoint.snapshot)?;
         OwnerClaim::verify(&to.path, &journal.authority.path, binding.hub_id)?;
+        check_unpublished(&journal.authority)?;
+        check_unpublished(&journal.files)?;
         return sync_checkpoint(&journal.authority);
     }
     let mut prior_locations = record
@@ -640,16 +822,16 @@ fn prepare(
         .unwrap_or_default();
     prior_locations.sort_unstable();
     prior_locations.dedup();
-    witness.file.sync_all()?;
-    from.parent.sync_all()?;
-    verify_names()?;
-    witness.revalidate(&from)?;
+    let previously_reserved = prior_locations
+        .iter()
+        .any(|name| byte_path(name) == destination);
+    prior_locations.retain(|name| byte_path(name) != from.path && byte_path(name) != to.path);
     let record = MoveRecord::seal(MoveState {
         version: MOVE_VERSION,
         operation_id: Uuid::now_v7(),
         phase: Phase::Prepared,
         binding_digest: checkpoint.binding_digest,
-        journal_identity: journal_identity(journal)?,
+        journal_identity: primary.identity.clone(),
         prepared_snapshot: checksum(&checkpoint.snapshot)?,
         logical_path: path_bytes(&workspace.logical),
         source: path_bytes(&from.path),
@@ -659,20 +841,48 @@ fn prepare(
         prior_locations,
         store: witness.proof.clone(),
     })?;
-    // The destination must already exclude other workspaces when Prepared
-    // authorizes the operator to move the file. reserve syncs the claim and
-    // its directory. Keep both claims through completion and abort.
-    OwnerClaim::reserve(&to.path, &journal.authority.path, binding.hub_id).map_err(|error| {
+    check_move_capacity(checkpoint, &record, &journal.authority.path)?;
+    checkpoint.phase = record.checkpoint_phase();
+    checkpoint.move_record = Some(record);
+    let publication = checkpoint
+        .encode_for_publish(&journal.authority.path)
+        .map_err(|error| {
+            io::Error::other(format!(
+                "cannot encode the prepared checkpoint and freshness witness: {error}"
+            ))
+        })?;
+
+    let cannot_reserve = |error| {
         io::Error::other(format!(
             "cannot reserve the destination Store owner: {error}"
         ))
-    })?;
+    };
+    if previously_reserved {
+        OwnerClaim::verify(&to.path, &journal.authority.path, binding.hub_id)
+            .map_err(cannot_reserve)?;
+    } else if entry_exists(&OwnerClaim::path(&to.path))? {
+        OwnerClaim::verify(&to.path, &journal.authority.path, binding.hub_id)
+            .map_err(cannot_reserve)?;
+        return Err(refused(
+            "destination owner claim exists without an agreed move record; preserve the claim and journal evidence",
+        ));
+    }
+    verify_names()?;
+    witness.file.sync_all()?;
+    from.parent.sync_all()?;
+    verify_names()?;
+    witness.revalidate(&from)?;
+    primary.revalidate(journal, &checkpoint.snapshot)?;
+    // The destination must already exclude other workspaces when Prepared
+    // authorizes the operator to move the file. reserve syncs the claim and
+    // its directory. Keep both claims through completion and abort.
+    OwnerClaim::reserve(&to.path, &journal.authority.path, binding.hub_id)
+        .map_err(cannot_reserve)?;
     OwnerClaim::verify(&to.path, &journal.authority.path, binding.hub_id)?;
     verify_names()?;
     witness.revalidate(&from)?;
-    checkpoint.phase = record.checkpoint_phase();
-    checkpoint.move_record = Some(record);
-    checkpoint.publish(&journal.authority)
+    primary.revalidate(journal, &checkpoint.snapshot)?;
+    publication.publish(&journal.authority)
 }
 
 fn verify_parents(record: &MoveRecord, from: &StoreSlot, to: &StoreSlot) -> io::Result<()> {
@@ -691,7 +901,7 @@ fn finish(
     checkpoint: &mut Checkpoint,
     operation: Uuid,
     phase: Phase,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let record = checkpoint
         .move_record
         .as_ref()
@@ -701,23 +911,20 @@ fn finish(
     if byte_path(&state.logical_path) != workspace.logical {
         return Err(refused("logical Store configuration changed after prepare"));
     }
-    let configured = configured_slot(workspace)?;
-    let names = store_names(binding, Some(record));
     if state.phase == phase {
-        // Probe a committed result. The Store and journal can have legitimately
-        // advanced since completion or abort, so never reapply the move.
-        prove_owner(
-            workspace,
-            binding,
-            &configured,
-            record.effective_path(),
-            &names,
-            false,
-        )?;
-        return sync_checkpoint(&journal.authority);
+        // Report the recorded result without probing or syncing the Store.
+        return Ok(true);
     }
     if state.phase != Phase::Prepared {
         return Err(refused("move operation already ended in a different phase"));
+    }
+    let configured = configured_slot(workspace)?;
+    let names = store_names(binding, Some(record));
+    let primary = JournalFile::open(journal, &checkpoint.snapshot)?;
+    if primary.identity != state.journal_identity {
+        return Err(refused(
+            "move record no longer matches the original Codex journal; preserve the journal and Store evidence",
+        ));
     }
     let from = StoreSlot::open(byte_path(&state.source))?;
     let to = StoreSlot::open(byte_path(&state.destination))?;
@@ -759,6 +966,10 @@ fn finish(
             "physical Store differs from the prepared file witness",
         ));
     }
+    let terminal = record.with_phase(phase)?;
+    checkpoint.phase = terminal.checkpoint_phase();
+    checkpoint.move_record = Some(terminal);
+    let publication = checkpoint.encode_for_publish(&journal.authority.path)?;
     // Order the operator's file and name durability ahead of journal admission.
     witness.file.sync_all()?;
     from.parent.sync_all()?;
@@ -766,12 +977,9 @@ fn finish(
     configured.parent.sync_all()?;
     verify_names()?;
     witness.revalidate(expected)?;
-    let mut record = checkpoint.move_record.take().expect("checked above");
-    record.state.phase = phase;
-    let record = MoveRecord::seal(record.state)?;
-    checkpoint.phase = record.checkpoint_phase();
-    checkpoint.move_record = Some(record);
-    checkpoint.publish(&journal.authority)
+    primary.revalidate(journal, &checkpoint.snapshot)?;
+    publication.publish(&journal.authority)?;
+    Ok(false)
 }
 
 #[cfg(test)]

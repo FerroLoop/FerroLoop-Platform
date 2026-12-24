@@ -1616,3 +1616,215 @@ fn the_default_ui_dir_follows_the_repo_root_and_an_explicit_ui_dir_wins() {
     let (_g, base) = env.serve_in(&elsewhere, &[]);
     assert!(hub_get_text(&base, "/").contains("UI-EXPLICIT"));
 }
+
+mod codex_journal_move {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
+    use uuid::Uuid;
+
+    fn private_dir(path: &Path) {
+        fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+
+    fn private_file(path: &Path, bytes: impl AsRef<[u8]>) {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap()
+            .write_all(bytes.as_ref())
+            .unwrap();
+    }
+
+    fn cli(env: &TestEnv, store: &Path, args: &[&str]) -> Command {
+        let mut cmd = env.fl();
+        cmd.env("FL_STORE_BACKEND", "ferro")
+            .arg("--db")
+            .arg(store)
+            .args(["hub", "codex-journal"])
+            .args(args);
+        cmd
+    }
+
+    fn refused(mut cmd: Command, reason: &str) {
+        let out = cmd.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{stderr}");
+        assert!(stderr.contains(reason), "{stderr}");
+        assert!(out.stdout.is_empty());
+    }
+
+    fn seed_ready(store: &Path, authority: &Path, witness: &Path) {
+        // Seed only the local evidence normally created on native dispatch.
+        // The subprocesses use the real CLI without running Hub or Codex.
+        drop(fl_store::FerroStore::open(store).unwrap());
+        private_dir(authority);
+        private_dir(&authority.join("binding"));
+        private_dir(&authority.join("journal"));
+        let hub_id = Uuid::now_v7();
+        let attempt = Uuid::now_v7();
+        let revision = Uuid::now_v7();
+        let owner = json!(store.as_os_str().as_bytes());
+        let authority_bytes = json!(authority.as_os_str().as_bytes());
+        let registration = "a".repeat(64);
+        let snapshot = format!(
+            r#"{{"version":1,"hub_id":"{hub_id}","pending":[{{"attempt_id":"{attempt}","thread_id":"codex-pending","registration_id":"{registration}","staged_at_ms":1,"status":"unresolved"}}]}}"#,
+        );
+        let binding = format!(
+            r#"{{"version":1,"hub_id":"{hub_id}","backend":"ferro","endpoint":null,"physical_path":{owner},"initial_store_names":[{owner}]}}"#,
+        );
+        let binding_digest: [u8; 32] = Sha256::digest(binding.as_bytes()).into();
+        let binding_digest = json!(binding_digest);
+        let checkpoint = format!(
+            r#"{{"revision":"{revision}","binding_digest":{binding_digest},"phase":"ready","snapshot":{snapshot}}}"#,
+        );
+        let digest: [u8; 32] = Sha256::digest(checkpoint.as_bytes()).into();
+        let digest = json!(digest);
+        private_file(&authority.join("binding/owner.json"), binding);
+        private_file(&authority.join("journal/journal.json"), snapshot);
+        private_file(&authority.join("journal/journal.lock"), b"");
+        private_file(&authority.join("checkpoint.json"), &checkpoint);
+        private_file(
+            witness,
+            format!(
+                r#"{{"version":2,"authority_path":{authority_bytes},"checkpoint_digest":{digest},"checkpoint":{checkpoint}}}"#,
+            ),
+        );
+        private_file(
+            &store.with_file_name("store.fls.codex-direct.owner-claim"),
+            format!(
+                r#"{{"version":1,"hub_id":"{hub_id}","owner":{owner},"authority":{authority_bytes}}}"#
+            ),
+        );
+    }
+
+    #[test]
+    fn cli_reports_prepare_fences_and_distinguishes_recorded_completion() {
+        let env = TestEnv::new();
+        fs::set_permissions(&env.root, fs::Permissions::from_mode(0o700)).unwrap();
+        let dir = env.root.canonicalize().unwrap().join("store");
+        private_dir(&dir);
+        let store = dir.join("store.fls");
+        let dest = dir.join("moved.fls");
+        let authority = dir.join("store.codex-direct.workspace");
+        let witness = dir.join("store.codex-direct.workspace.witness");
+        let checkpoint = authority.join("checkpoint.json");
+        let journal = authority.join("journal/journal.json");
+        seed_ready(&store, &authority, &witness);
+        let ready = fs::read(&checkpoint).unwrap();
+        let journal_inode = fs::metadata(&journal).unwrap().ino();
+
+        let prepare = || {
+            cli(
+                &env,
+                &store,
+                &["prepare-move", "--to", dest.to_str().unwrap(), "--json"],
+            )
+        };
+        let help = cli(&env, &store, &["prepare-move", "--help"])
+            .output()
+            .unwrap();
+        assert!(help.status.success());
+        assert!(
+            String::from_utf8_lossy(&help.stdout)
+                .contains("requires the original Store and journal and matching durable evidence")
+        );
+        let socket = fl_store::default_socket_path_for_store(&store);
+        symlink(dir.join("absent.sock"), &socket).unwrap();
+        refused(prepare(), "prepare requires the Store owner offline");
+        assert_eq!(fs::read(&checkpoint).unwrap(), ready);
+        assert!(!dir.join("moved.fls.codex-direct.owner-claim").exists());
+        fs::remove_file(socket).unwrap();
+
+        let conflict = authority.join("unused.fls");
+        refused(
+            cli(
+                &env,
+                &store,
+                &["prepare-move", "--to", conflict.to_str().unwrap()],
+            ),
+            "conflicts with Codex journal or Store metadata",
+        );
+        assert!(
+            !authority
+                .join("unused.fls.codex-direct.owner-claim")
+                .exists()
+        );
+
+        let prepared = run_json(prepare());
+        assert_eq!(prepared["phase"], "prepared");
+        assert_eq!(prepared["pending_count"], 1);
+        let op = prepared["operation_id"].as_str().unwrap();
+        let prepared_checkpoint = fs::read(&checkpoint).unwrap();
+        let prepared_witness = fs::read(&witness).unwrap();
+        let complete = || {
+            cli(
+                &env,
+                &store,
+                &["complete-move", "--operation", op, "--json"],
+            )
+        };
+        fs::write(&checkpoint, &ready).unwrap();
+        refused(
+            prepare(),
+            "inner checkpoint and sibling freshness witness disagree",
+        );
+        assert_eq!(fs::read(&checkpoint).unwrap(), ready);
+        assert_eq!(fs::read(&witness).unwrap(), prepared_witness);
+        fs::write(&checkpoint, prepared_checkpoint).unwrap();
+        let staging = authority.join("write.tmp");
+        private_file(&staging, b"{");
+        refused(prepare(), staging.to_str().unwrap());
+        assert_eq!(fs::read(&staging).unwrap(), b"{");
+        fs::remove_file(staging).unwrap();
+        assert_eq!(run_json(prepare()), prepared);
+
+        let original_journal = dir.join("parked-journal");
+        fs::rename(&journal, &original_journal).unwrap();
+        private_file(&journal, fs::read(&original_journal).unwrap());
+        refused(prepare(), "original Codex journal");
+        refused(complete(), "original Codex journal");
+        fs::rename(original_journal, &journal).unwrap();
+        fs::rename(&store, &dest).unwrap();
+        symlink(&dest, &store).unwrap();
+        let completed = run_json(complete());
+        assert_eq!(completed["phase"], "completed");
+        assert!(completed.get("recorded_result").is_none());
+        assert_eq!(fs::metadata(journal).unwrap().ino(), journal_inode);
+
+        let original_store = dir.join("parked-store");
+        let checkpoint_bytes = fs::read(&checkpoint).unwrap();
+        let witness_bytes = fs::read(&witness).unwrap();
+        fs::rename(&dest, &original_store).unwrap();
+        fs::copy(original_store, &dest).unwrap();
+        let recorded = run_json(complete());
+        assert_eq!(recorded["phase"], "completed");
+        assert_eq!(recorded["operation_id"], op);
+        assert_eq!(recorded["recorded_result"], true);
+        assert_eq!(fs::read(&checkpoint).unwrap(), checkpoint_bytes);
+        assert_eq!(fs::read(&witness).unwrap(), witness_bytes);
+    }
+
+    #[test]
+    fn cli_uninitialized_status_requires_a_private_location() {
+        let env = TestEnv::new();
+        let prefix = tempfile::Builder::new().tempdir().unwrap();
+        let path = prefix.path().canonicalize().unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o750)).unwrap();
+        let dir = path.join("private-store");
+        private_dir(&dir);
+        let store = dir.join("store.fls");
+        let status = || cli(&env, &store, &["status", "--json"]);
+        assert_eq!(
+            run_json(status()),
+            json!({"phase":"uninitialized","operation_id":null,"pending_count":null})
+        );
+        fs::set_permissions(path, fs::Permissions::from_mode(0o770)).unwrap();
+        refused(status(), "unsafe ancestor");
+        assert!(fs::read_dir(dir).unwrap().next().is_none());
+    }
+}

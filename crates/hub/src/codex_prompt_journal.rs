@@ -34,6 +34,7 @@ const VERSION: u8 = 1;
 const AUTHORITY_VERSION: u8 = 1;
 const FRESHNESS_VERSION: u8 = 2;
 const MAX_PENDING: usize = 128;
+const MAX_THREAD_ID: usize = 128;
 const MAX_BYTES: usize = 64 * 1024;
 const JOURNAL: &CStr = c"journal.json";
 const BEFORE_SETTLE: &CStr = c"before-settle.json";
@@ -142,12 +143,24 @@ impl Snapshot {
                     && threads.insert(thread_key(&row.thread_id))
             })
     }
+
+    // Maximum growth relative to the encoding with an empty pending array.
+    fn max_pending_bytes() -> io::Result<usize> {
+        let longest = Intent {
+            attempt_id: Uuid::nil(),
+            thread_id: "a".repeat(MAX_THREAD_ID),
+            registration_id: "a".repeat(64),
+            staged_at_ms: u64::MAX,
+            status: IntentStatus::Unresolved,
+        };
+        Ok(MAX_PENDING * (serde_json::to_vec(&longest)?.len() + 1) - 1)
+    }
 }
 
 fn exact_id(id: &str) -> bool {
     // Persist only bounded native identifiers, including opaque IDs in old route tables.
     !id.is_empty()
-        && id.len() <= 128
+        && id.len() <= MAX_THREAD_ID
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -224,6 +237,10 @@ impl Workspace {
     }
 
     fn owner(&self) -> io::Result<StoreOwner> {
+        self.resolve_owner(true)
+    }
+
+    fn resolve_owner(&self, discover_served: bool) -> io::Result<StoreOwner> {
         let physical = &self.physical;
         let logical = &self.logical;
         let literal = logical.with_file_name(physical.file_name().ok_or_else(unsafe_journal)?);
@@ -233,7 +250,7 @@ impl Workspace {
             return Err(unsafe_journal());
         }
         check_restore_guard(physical)?;
-        let attached = if self.backend == fl_store::BackendKind::Ferro {
+        let attached = if discover_served && self.backend == fl_store::BackendKind::Ferro {
             attached_store_path(physical)?
         } else {
             None
@@ -517,14 +534,47 @@ impl Checkpoint {
     }
 
     fn read(authority: &PrivateDirectory) -> io::Result<Self> {
-        let witness = Self::read_witness(&authority.path)?;
-        let checkpoint = authority.read_json::<Self>(CHECKPOINT)?;
+        let witness = Self::read_witness(&authority.path).map_err(|error| {
+            io::Error::other(format!("cannot verify sibling freshness witness: {error}"))
+        })?;
+        let checkpoint = authority
+            .read_json::<Self>(CHECKPOINT)
+            .map_err(|error| io::Error::other(format!("cannot read inner checkpoint: {error}")))?;
         if checkpoint.as_ref() != Some(&witness) {
-            return Err(unsafe_journal());
+            return Err(io::Error::other(
+                "inner checkpoint and sibling freshness witness disagree",
+            ));
         }
         Ok(witness)
     }
 
+    fn witness<'a>(&'a self, authority: &Path, digest: [u8; 32]) -> FreshnessWitness<&'a Self> {
+        FreshnessWitness {
+            version: FRESHNESS_VERSION,
+            authority_path: authority.as_os_str().as_bytes().to_vec(),
+            checkpoint_digest: digest,
+            checkpoint: self,
+        }
+    }
+
+    fn encode_for_publish(&mut self, authority: &Path) -> io::Result<EncodedCheckpoint> {
+        self.revision = Uuid::now_v7();
+        let inner = bounded_json(self)?;
+        let witness = bounded_json(&self.witness(authority, Sha256::digest(&inner).into()))?;
+        Ok(EncodedCheckpoint { inner, witness })
+    }
+
+    fn publish(&mut self, authority: &PrivateDirectory) -> io::Result<()> {
+        self.encode_for_publish(&authority.path)?.publish(authority)
+    }
+}
+
+struct EncodedCheckpoint {
+    inner: Vec<u8>,
+    witness: Vec<u8>,
+}
+
+impl EncodedCheckpoint {
     // Publish the inner checkpoint first, then replace the independent witness.
     // Until the second rename, the old witness is still usable for observation
     // while any visible mismatch fences admission. A new revision also detects
@@ -532,24 +582,17 @@ impl Checkpoint {
     // snapshots before and after a delivery). An operator must preserve the
     // sibling witness when restoring the authority directory. A consistent
     // rollback of both freshness copies cannot be detected locally.
-    fn publish(&mut self, authority: &PrivateDirectory) -> io::Result<()> {
+    fn publish(self, authority: &PrivateDirectory) -> io::Result<()> {
         authority.verify_link()?;
-        self.revision = Uuid::now_v7();
         let path = witness_path(&authority.path);
         let parent = open_sidecar_parent(&path)?;
-        let bytes = bounded_json(&FreshnessWitness {
-            version: FRESHNESS_VERSION,
-            authority_path: authority.path.as_os_str().as_bytes().to_vec(),
-            checkpoint_digest: self.digest()?,
-            checkpoint: &*self,
-        })?;
         let mut staged = tempfile::Builder::new()
             .prefix(".codex-witness-")
             .tempfile_in(path.parent().ok_or_else(unsafe_journal)?)?;
         verify_private_file(staged.as_file())?;
-        staged.write_all(&bytes)?;
+        staged.write_all(&self.witness)?;
         staged.as_file().sync_all()?;
-        authority.write_json(CHECKPOINT, self)?;
+        authority.publish_bytes(CHECKPOINT, &self.inner)?;
         authority.verify_link()?;
         staged.persist(path).map_err(|error| error.error)?;
         parent.sync_all()
@@ -882,7 +925,10 @@ impl PrivateDirectory {
     }
 
     fn write_json(&self, name: &CStr, data: &impl Serialize) -> io::Result<()> {
-        let bytes = bounded_json(data)?;
+        self.write_json_bytes(name, &bounded_json(data)?)
+    }
+
+    fn write_json_bytes(&self, name: &CStr, bytes: &[u8]) -> io::Result<()> {
         // A crash can leave a known unpublished image behind. The journal lock
         // (or the exclusive authority lock at first use) protects this name.
         match self.open_private(STAGING) {
@@ -890,7 +936,11 @@ impl PrivateDirectory {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        self.create_synced_file(STAGING, &bytes)?;
+        self.publish_bytes(name, bytes)
+    }
+
+    fn publish_bytes(&self, name: &CStr, bytes: &[u8]) -> io::Result<()> {
+        self.create_synced_file(STAGING, bytes)?;
         self.publish(name)?;
         self.directory.sync_all()
     }
@@ -964,15 +1014,13 @@ impl Journal {
     fn move_checkpoint(&self) -> io::Result<Checkpoint> {
         self.files.open_private(MARKER)?;
         let checkpoint = Checkpoint::read(&self.authority)?;
-        let current = self
-            .files
-            .read_json::<Snapshot>(JOURNAL)?
-            .ok_or_else(unsafe_journal)?;
         if checkpoint.phase == CheckpointPhase::Settling
-            || current != checkpoint.snapshot
             || self.files.read_json::<Snapshot>(BEFORE_SETTLE)?.is_some()
         {
-            return Err(unsafe_journal());
+            return Err(io::Error::other("journal settlement is incomplete"));
+        }
+        if self.files.read_json::<Snapshot>(JOURNAL)?.as_ref() != Some(&checkpoint.snapshot) {
+            return Err(io::Error::other("primary journal and checkpoint disagree"));
         }
         Ok(checkpoint)
     }
@@ -1034,11 +1082,13 @@ impl Journal {
         // Native delivery starts only after all copies are durable. Until the
         // witness commits, the new intent cannot have reached the vendor and
         // the witness still exposes every previously admitted intent.
-        self.files
-            .write_json(JOURNAL, snapshot)
+        let primary = bounded_json(snapshot).map_err(|_| Refusal::Unavailable)?;
+        let publication = checkpoint
+            .encode_for_publish(&self.authority.path)
             .map_err(|_| Refusal::Unavailable)?;
-        checkpoint
-            .publish(&self.authority)
+        self.files
+            .write_json_bytes(JOURNAL, &primary)
+            .and_then(|()| publication.publish(&self.authority))
             .map_err(|_| Refusal::Unavailable)?;
         Ok(intent)
     }
@@ -1059,14 +1109,18 @@ impl Journal {
         // An interrupted settlement fences admission, even if the journal has
         // lost the before-image or an older snapshot has been restored.
         checkpoint.phase = CheckpointPhase::Settling;
-        checkpoint.publish(&self.authority)?;
-        self.files.write_json(BEFORE_SETTLE, &checkpoint.snapshot)?;
+        let settling = checkpoint.encode_for_publish(&self.authority.path)?;
+        let before = bounded_json(&checkpoint.snapshot)?;
         checkpoint.snapshot.pending.remove(index);
-        self.files.write_json(JOURNAL, &checkpoint.snapshot)?;
+        let primary = bounded_json(&checkpoint.snapshot)?;
+        checkpoint.phase = CheckpointPhase::Ready;
+        let ready = checkpoint.encode_for_publish(&self.authority.path)?;
+        settling.publish(&self.authority)?;
+        self.files.write_json_bytes(BEFORE_SETTLE, &before)?;
+        self.files.write_json_bytes(JOURNAL, &primary)?;
         self.files.remove_file(BEFORE_SETTLE)?;
         self.files.directory.sync_all()?;
-        checkpoint.phase = CheckpointPhase::Ready;
-        checkpoint.publish(&self.authority)
+        ready.publish(&self.authority)
     }
 }
 

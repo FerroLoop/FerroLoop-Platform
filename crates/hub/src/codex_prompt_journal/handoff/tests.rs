@@ -185,7 +185,19 @@ impl Fixture {
     }
 
     fn journal_bytes(&self) -> Vec<u8> {
-        fs::read(self.authority_path().join("journal/journal.json")).unwrap()
+        fs::read(self.journal_file()).unwrap()
+    }
+
+    fn journal_file(&self) -> PathBuf {
+        self.authority_path().join("journal/journal.json")
+    }
+
+    fn evidence(&self) -> [Vec<u8>; 3] {
+        [
+            self.journal_bytes(),
+            fs::read(self.authority_path().join("checkpoint.json")).unwrap(),
+            fs::read(witness_path(&self.authority_path())).unwrap(),
+        ]
     }
 }
 
@@ -202,6 +214,19 @@ fn served_move_allows_offline_prepare_but_never_embedded_completion() {
     };
     let mut original = serve(&endpoint, &fixture.logical);
     fixture.stage();
+    let evidence = fixture.evidence();
+    let store = fs::read(&fixture.logical).unwrap();
+    let error = fixture
+        .operation(CodexJournalAction::PrepareMove(fixture.destination.clone()))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("prepare requires the Store owner offline")
+    );
+    assert_eq!(fixture.evidence(), evidence);
+    assert_eq!(fs::read(&fixture.logical).unwrap(), store);
+    assert!(!OwnerClaim::path(&fixture.destination).exists());
     original.shutdown().unwrap();
     assert!(super::super::open_workspace_journal(&fixture.hub()).is_err());
     let operation = fixture.prepare();
@@ -240,6 +265,26 @@ fn served_move_allows_offline_prepare_but_never_embedded_completion() {
 }
 
 #[test]
+fn prepare_refuses_an_ambiguous_endpoint_at_the_canonical_source() {
+    let fixture = Fixture::unbound();
+    let physical = fixture.root.path().join("physical.fls");
+    fs::write(&physical, b"Store fixture").unwrap();
+    symlink(&physical, &fixture.logical).unwrap();
+    fixture.stage();
+    let evidence = fixture.evidence();
+    let socket = fl_store::default_socket_path_for_store(&physical);
+    symlink(fixture.root.path().join("missing.sock"), &socket).unwrap();
+    let error = fixture
+        .operation(CodexJournalAction::PrepareMove(fixture.destination.clone()))
+        .unwrap_err();
+    assert!(error.to_string().contains(socket.to_str().unwrap()));
+    assert_eq!(fixture.evidence(), evidence);
+    assert!(!OwnerClaim::path(&fixture.destination).exists());
+    fs::remove_file(socket).unwrap();
+    fixture.prepare();
+}
+
+#[test]
 fn prepared_fence_survives_reopen_and_completes_without_touching_the_journal() {
     let fixture = Fixture::new();
     let journal_bytes = fixture.journal_bytes();
@@ -269,13 +314,14 @@ fn prepared_fence_survives_reopen_and_completes_without_touching_the_journal() {
             .is_err()
     );
 
-    for _ in 0..2 {
+    for recorded_result in [false, true] {
         let status = fixture
             .operation(CodexJournalAction::CompleteMove(prepared))
             .unwrap();
         assert_eq!(status.phase, "completed");
         assert_eq!(status.pending_count, Some(1));
         assert_eq!(status.operation_id, Some(prepared));
+        assert_eq!(status.recorded_result, recorded_result);
     }
     assert_eq!(fixture.journal_bytes(), journal_bytes);
     assert!(super::super::open_workspace_journal(&fixture.hub()).is_ok());
@@ -346,12 +392,13 @@ fn abort_requires_the_original_owner_and_keeps_all_evidence() {
     );
     fs::remove_file(&fixture.logical).unwrap();
     fs::rename(&fixture.destination, &fixture.logical).unwrap();
-    for _ in 0..2 {
+    for recorded_result in [false, true] {
         let status = fixture
             .operation(CodexJournalAction::AbortMove(prepared))
             .unwrap();
         assert_eq!(status.phase, "aborted");
         assert_eq!(status.pending_count, Some(1));
+        assert_eq!(status.recorded_result, recorded_result);
     }
     assert_eq!(fixture.journal_bytes(), journal);
     for (claim, bytes) in claims {
@@ -363,6 +410,78 @@ fn abort_requires_the_original_owner_and_keeps_all_evidence() {
             .operation(CodexJournalAction::CompleteMove(prepared))
             .is_err()
     );
+}
+
+#[test]
+fn terminal_results_are_historical_even_after_a_store_file_is_replaced() {
+    for phase in [Phase::Completed, Phase::Aborted] {
+        let fixture = Fixture::new();
+        let operation = fixture.prepare();
+        let (action, store): (fn(Uuid) -> CodexJournalAction, &Path) = if phase == Phase::Completed
+        {
+            fixture.rename();
+            (CodexJournalAction::CompleteMove, &fixture.destination)
+        } else {
+            (CodexJournalAction::AbortMove, &fixture.logical)
+        };
+        assert!(
+            !fixture
+                .operation(action(operation))
+                .unwrap()
+                .recorded_result
+        );
+        // A normal delivery replaces the primary inode after the move has ended.
+        super::super::open_workspace_journal(&fixture.hub())
+            .unwrap()
+            .stage("codex-later", "a".repeat(64))
+            .unwrap();
+        let terminal = fixture.evidence();
+        let replacement = fixture.root.path().join("different-store");
+        fs::rename(store, &replacement).unwrap();
+        fs::copy(&replacement, store).unwrap();
+        let status = fixture.operation(action(operation)).unwrap();
+        assert_eq!(status.phase, phase.as_str());
+        assert_eq!(status.pending_count, Some(2));
+        assert!(status.recorded_result);
+        assert_eq!(fixture.evidence(), terminal);
+    }
+}
+
+#[test]
+fn prepared_move_requires_the_original_primary_inode_even_for_identical_bytes() {
+    let fixture = Fixture::new();
+    let operation = fixture.prepare();
+    let evidence = fixture.evidence();
+    let primary = fixture.journal_file();
+    let original = fixture.root.path().join("held-original-journal");
+    fs::rename(&primary, &original).unwrap();
+    write_private(&primary, &evidence[0]);
+    for action in [
+        CodexJournalAction::Status,
+        CodexJournalAction::PrepareMove(fixture.destination.clone()),
+        CodexJournalAction::AbortMove(operation),
+    ] {
+        let error = fixture.operation(action).unwrap_err();
+        assert!(error.to_string().contains("original Codex journal"));
+        assert_eq!(fixture.evidence(), evidence);
+    }
+    fixture.rename();
+    assert!(
+        fixture
+            .operation(CodexJournalAction::CompleteMove(operation))
+            .is_err()
+    );
+    fs::rename(&original, &primary).unwrap();
+    let inode = file_id(&primary.metadata().unwrap());
+    assert_eq!(
+        fixture
+            .operation(CodexJournalAction::CompleteMove(operation))
+            .unwrap()
+            .phase,
+        "completed"
+    );
+    assert_eq!(file_id(&primary.metadata().unwrap()), inode);
+    assert_eq!(fixture.journal_bytes(), evidence[0]);
 }
 
 #[test]
@@ -426,20 +545,43 @@ fn stale_checkpoint_and_torn_publication_do_not_reopen_admission() {
     assert!(
         error
             .to_string()
-            .contains("preserve the journal and Store evidence")
+            .contains("inner checkpoint and sibling freshness witness disagree")
     );
     fs::write(&outside, prepared_witness).unwrap();
     assert_eq!(fixture.prepare(), prepared);
 
     let torn = fixture.authority_path().join("write.tmp");
     write_private(&torn, b"{");
+    let evidence = fixture.evidence();
     assert!(super::super::open_workspace_journal(&fixture.hub()).is_err());
-    assert!(
-        fixture
-            .operation(CodexJournalAction::AbortMove(prepared))
-            .is_err()
-    );
+    for action in [
+        CodexJournalAction::PrepareMove(fixture.destination.clone()),
+        CodexJournalAction::AbortMove(prepared),
+    ] {
+        let error = fixture.operation(action).unwrap_err();
+        assert!(error.to_string().contains(torn.to_str().unwrap()));
+    }
     assert_eq!(fs::read(torn).unwrap(), b"{");
+    assert_eq!(fixture.evidence(), evidence);
+}
+
+#[test]
+fn unpublished_matching_claim_is_preserved_without_granting_a_retry() {
+    let fixture = Fixture::new();
+    let evidence = fixture.evidence();
+    let hub_id = Checkpoint::read_witness(&fixture.authority_path())
+        .unwrap()
+        .snapshot
+        .hub_id;
+    OwnerClaim::reserve(&fixture.destination, &fixture.authority_path(), hub_id).unwrap();
+    let claim = OwnerClaim::path(&fixture.destination);
+    let claim_bytes = fs::read(&claim).unwrap();
+    let error = fixture
+        .operation(CodexJournalAction::PrepareMove(fixture.destination.clone()))
+        .unwrap_err();
+    assert!(error.to_string().contains("without an agreed move record"));
+    assert_eq!(fs::read(claim).unwrap(), claim_bytes);
+    assert_eq!(fixture.evidence(), evidence);
 }
 
 #[test]
@@ -497,18 +639,193 @@ fn other_logical_alias_cannot_claim_the_source_or_reserved_destination() {
 
 #[test]
 fn uninitialized_status_checks_ancestors_and_leaves_the_workspace_untouched() {
-    let root = private_fixture();
-    let dir = root.path().join("store-dir");
+    let prefix = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o750))
+        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+        .unwrap();
+    fs::set_permissions(prefix.path(), fs::Permissions::from_mode(0o750)).unwrap();
+    let dir = prefix.path().join("store-dir");
     fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     let store = dir.join("store.fls");
     let status = codex_journal(&store, CodexJournalAction::Status).unwrap();
     assert_eq!(status.phase, "uninitialized");
     assert_eq!(status.pending_count, None);
     assert!(fs::read_dir(&dir).unwrap().next().is_none());
 
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o770)).unwrap();
-    assert!(codex_journal(&store, CodexJournalAction::Status).is_err());
+    fs::set_permissions(prefix.path(), fs::Permissions::from_mode(0o770)).unwrap();
+    let error = codex_journal(&store, CodexJournalAction::Status).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(error.to_string().contains(prefix.path().to_str().unwrap()));
     assert!(fs::read_dir(&dir).unwrap().next().is_none());
+}
+
+#[test]
+fn prepare_rejects_destinations_that_occupy_metadata_names() {
+    let fixture = Fixture::new();
+    let authority = fixture.authority_path();
+    let evidence = fixture.evidence();
+    let nested = authority.join("unused.fls");
+    let mut destinations = store_artifacts(&fixture.logical).unwrap().to_vec();
+    destinations.extend([nested, fixture.journal_file()]);
+    for destination in destinations {
+        let error = fixture
+            .operation(CodexJournalAction::PrepareMove(destination.clone()))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("conflicts with Codex journal or Store metadata"),
+            "{destination:?}: {error}"
+        );
+        assert!(!OwnerClaim::path(&destination).exists());
+        assert_eq!(fixture.evidence(), evidence);
+    }
+}
+
+#[test]
+fn prepare_refuses_history_growth_before_reserving_a_name_or_changing_evidence() {
+    let fixture = Fixture::new();
+    let operation = fixture.prepare();
+    fixture
+        .operation(CodexJournalAction::AbortMove(operation))
+        .unwrap();
+    let opened = super::super::open_workspace_journal(&fixture.hub()).unwrap();
+    let mut checkpoint = opened.admission_checkpoint().unwrap();
+    let mut state = checkpoint.move_record.take().unwrap().state;
+    // Model accumulated names from the pre-qualification implementation.
+    state.prior_locations.extend((0..60).map(|index| {
+        path_bytes(
+            &fixture
+                .root
+                .path()
+                .join(format!("{index}-{}.fls", "x".repeat(170))),
+        )
+    }));
+    checkpoint.move_record = Some(MoveRecord::seal(state).unwrap());
+    checkpoint.publish(&opened.authority).unwrap();
+    drop(opened);
+    let earlier = fixture.evidence();
+    let next = fixture.root.path().join("another.fls");
+    let error = fixture
+        .operation(CodexJournalAction::PrepareMove(next.clone()))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("capacity reserved for pending deliveries")
+    );
+    assert!(!OwnerClaim::path(&next).exists());
+    assert_eq!(fixture.evidence(), earlier);
+    assert!(!fixture.authority_path().join("write.tmp").exists());
+    assert_eq!(
+        fixture
+            .operation(CodexJournalAction::Status)
+            .unwrap()
+            .operation_id,
+        Some(operation)
+    );
+    super::super::open_workspace_journal(&fixture.hub())
+        .unwrap()
+        .stage("codex-still-available", "a".repeat(64))
+        .unwrap();
+}
+
+#[test]
+fn a_completed_move_keeps_the_full_pending_budget() {
+    use super::super::{MAX_PENDING, MAX_THREAD_ID};
+
+    let fixture = Fixture::new();
+    let first = fixture.prepare();
+    fixture
+        .operation(CodexJournalAction::AbortMove(first))
+        .unwrap();
+    // The recorded abort proves the retained destination reservation.
+    let second = fixture.prepare();
+    assert_ne!(first, second);
+    fixture.rename();
+    fixture
+        .operation(CodexJournalAction::CompleteMove(second))
+        .unwrap();
+    let opened = super::super::open_workspace_journal(&fixture.hub()).unwrap();
+    let mut last = None;
+    for index in 1..MAX_PENDING {
+        let thread_id = format!("{index:02x}").repeat(MAX_THREAD_ID / 2);
+        last = Some(opened.stage(&thread_id, "a".repeat(64)).unwrap());
+    }
+    assert_eq!(
+        opened
+            .admission_checkpoint()
+            .unwrap()
+            .snapshot
+            .pending
+            .len(),
+        MAX_PENDING
+    );
+    opened.settle(&last.unwrap()).unwrap();
+    assert_eq!(
+        opened
+            .admission_checkpoint()
+            .unwrap()
+            .snapshot
+            .pending
+            .len(),
+        MAX_PENDING - 1
+    );
+}
+
+#[test]
+fn stage_refuses_an_oversized_witness_before_replacing_the_primary() {
+    use super::super::{Intent, IntentStatus, MAX_THREAD_ID, Refusal, bounded_json};
+
+    let fixture = Fixture::new();
+    let operation = fixture.prepare();
+    fixture
+        .operation(CodexJournalAction::AbortMove(operation))
+        .unwrap();
+    let opened = super::super::open_workspace_journal(&fixture.hub()).unwrap();
+    let mut checkpoint = opened.admission_checkpoint().unwrap();
+    let mut state = checkpoint.move_record.take().unwrap().state;
+    state.prior_locations.push(vec![b'/']);
+    checkpoint.move_record = Some(MoveRecord::seal(state.clone()).unwrap());
+    let baseline = serde_json::to_vec(&checkpoint.witness(&opened.authority.path, [u8::MAX; 32]))
+        .unwrap()
+        .len();
+    // Only the serialization boundary matters here. Leave less than the
+    // longest pending row in the wrapper while the inner record still fits it.
+    state
+        .prior_locations
+        .last_mut()
+        .unwrap()
+        .extend(std::iter::repeat_n(b'x', (MAX_BYTES - baseline - 120) / 4));
+    checkpoint.move_record = Some(MoveRecord::seal(state).unwrap());
+    checkpoint.publish(&opened.authority).unwrap();
+    let earlier = fixture.evidence();
+    let primary = file_id(&fixture.journal_file().metadata().unwrap());
+    let thread_id = "x".repeat(MAX_THREAD_ID);
+    checkpoint.snapshot.pending.push(Intent {
+        attempt_id: Uuid::now_v7(),
+        thread_id: thread_id.clone(),
+        registration_id: "a".repeat(64),
+        staged_at_ms: u64::MAX,
+        status: IntentStatus::Unresolved,
+    });
+    assert!(bounded_json(&checkpoint).is_ok());
+    assert!(
+        checkpoint
+            .encode_for_publish(&opened.authority.path)
+            .is_err()
+    );
+    assert!(matches!(
+        opened.stage(&thread_id, "a".repeat(64)),
+        Err(Refusal::Unavailable)
+    ));
+    assert_eq!(fixture.evidence(), earlier);
+    assert_eq!(
+        file_id(&fixture.journal_file().metadata().unwrap()),
+        primary
+    );
+    assert!(!opened.files.path.join("write.tmp").exists());
 }
 
 #[test]

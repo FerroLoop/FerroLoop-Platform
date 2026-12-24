@@ -158,8 +158,10 @@ same filesystem. Rename the physical FerroStore file offline and point the exist
 Store at the destination. For a served Store, restore the authenticated local owner at the
 new physical file before completing. Keep other users offline until completion. A file
 lock excludes cooperating active writers. The operator must exclude all other access.
-After an interrupted prepare, repeat it with the same destination before moving the file.
-If verification refuses, keep the Store, journal, and both owner claims for recovery.
+After an interruption, use status to inspect the phase. A same-destination retry of a
+prepared move requires the original Store and journal and matching durable evidence.
+Move the file only after prepare succeeds. If verification refuses or reports an
+interrupted publication, preserve the Store, journal, witness, and owner claims.
 Both Store names remain reserved for this workspace after completion or abort."
     )]
     PrepareMove {
@@ -170,7 +172,7 @@ Both Store names remain reserved for this workspace after completion or abort."
         #[arg(long)]
         json: bool,
     },
-    /// Admit the verified destination without moving the Store or the journal.
+    /// Admit the verified destination, or report an already recorded completion.
     CompleteMove {
         /// Operation UUID returned by prepare-move.
         #[arg(long)]
@@ -179,7 +181,7 @@ Both Store names remain reserved for this workspace after completion or abort."
         #[arg(long)]
         json: bool,
     },
-    /// Release a prepared fence after proving the original Store and configuration.
+    /// Verify the original Store to release a fence, or report an already recorded abort.
     AbortMove {
         /// Operation UUID returned by prepare-move.
         #[arg(long)]
@@ -263,7 +265,12 @@ fn cmd_codex_journal(env: &StateEnv<'_>, cmd: CodexJournalCmd) -> Result<i32, (i
     if json {
         print_json(&serde_json::to_value(&status).map_err(|error| (2, error.to_string()))?)?;
     } else {
-        println!("Codex journal: {}", status.phase);
+        let result = if status.recorded_result {
+            " (recorded result)"
+        } else {
+            ""
+        };
+        println!("Codex journal: {}{result}", status.phase);
         if let Some(operation) = status.operation_id {
             println!("Operation: {operation}");
         }
