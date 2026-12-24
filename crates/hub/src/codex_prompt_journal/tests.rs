@@ -23,6 +23,55 @@ fn private_dir() -> TempDir {
         .unwrap()
 }
 
+#[test]
+fn dispatch_owner_consistency_checks_typed_owner_results() {
+    let tmp = private_dir();
+    let path = tmp.path().join("owner.fls");
+    File::create(&path).unwrap();
+    let file = existing_store_file(&path).unwrap().unwrap();
+    let owner = || StoreOwner {
+        path: file.path.clone(),
+        file_identity: Some(file.identity),
+        literal: path.clone(),
+        ferro_spelling: path.clone(),
+        configured: Some(file.path.clone()),
+        endpoint: None,
+    };
+
+    assert!(require_same_owner(&file, Ok(owner())).is_ok());
+    assert!(require_same_owner(&file, Err(io::Error::other("owner unavailable"))).is_err());
+    assert!(
+        require_same_owner(
+            &file,
+            Ok(StoreOwner {
+                file_identity: None,
+                ..owner()
+            })
+        )
+        .is_err()
+    );
+    assert!(
+        require_same_owner(
+            &file,
+            Ok(StoreOwner {
+                file_identity: Some((file.identity.0, file.identity.1.wrapping_add(1))),
+                ..owner()
+            })
+        )
+        .is_err()
+    );
+    assert!(
+        require_same_owner(
+            &file,
+            Ok(StoreOwner {
+                path: tmp.path().join("other.fls"),
+                ..owner()
+            })
+        )
+        .is_err()
+    );
+}
+
 fn state(tmp: &TempDir) -> HubState {
     crate::tests::test_hub_state_at(tmp, tmp.path(), tmp.path())
 }

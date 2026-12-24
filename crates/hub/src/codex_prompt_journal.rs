@@ -224,7 +224,7 @@ impl Workspace {
         };
         Ok(Self {
             logical: Self::logical_path(store)?,
-            // Keep the configured spelling for the Unix socket address.
+            // Keep the configured spelling for Unix socket identity checks.
             physical: fl_store::physical_path(store, backend),
             backend,
         })
@@ -253,7 +253,7 @@ impl Workspace {
             if let Some(socket) = self.served_socket().filter(|_| discover_served)
                 && let Some(endpoint) = StoreEndpoint::read(&socket)?
             {
-                let store = StoreEndpoint::connect(&socket)?;
+                let store = endpoint.connect()?;
                 return Ok(Some((
                     endpoint.registry_path(&socket, &store)?,
                     endpoint.path,
@@ -773,9 +773,9 @@ impl StoreEndpoint {
         }))
     }
 
-    fn connect(socket: &Path) -> io::Result<AnyStore> {
+    fn connect(&self) -> io::Result<AnyStore> {
         // An ordinary open may fall back to an unrelated embedded Store.
-        fl_store::FerroStore::connect_unix_path(socket)
+        fl_store::FerroStore::connect_unix_path(&self.path)
             .map(AnyStore::from)
             .map_err(io::Error::other)
     }
@@ -1379,7 +1379,7 @@ impl DispatchOwner {
             let _lock = state
                 .try_lock_lifecycle_store()
                 .map_err(lifecycle_refusal)?;
-            let store = StoreEndpoint::connect(&socket).map_err(unavailable)?;
+            let store = endpoint.connect().map_err(unavailable)?;
             let path = endpoint
                 .registry_path(&socket, &store)
                 .map_err(unavailable)?;
@@ -1424,7 +1424,7 @@ impl DispatchOwner {
     }
 
     fn resolve(&self) -> io::Result<StoreOwner> {
-        let owner = self.workspace.resolve_owner_with(|| {
+        let resolved = self.workspace.resolve_owner_with(|| {
             let Some(socket) = self.workspace.served_socket() else {
                 return Ok(None);
             };
@@ -1438,12 +1438,24 @@ impl DispatchOwner {
             } else {
                 Ok(None)
             }
-        })?;
-        if owner.path != self.file.path || owner.file_identity != Some(self.file.identity) {
-            return Err(unsafe_journal());
-        }
-        Ok(owner)
+        });
+        require_same_owner(&self.file, resolved)
     }
+
+    fn check_before_dispatch(self) -> Result<(), Refusal> {
+        self.resolve().map(|_| ()).map_err(|_| Refusal::Unavailable)
+    }
+}
+
+fn require_same_owner(
+    file: &StoreFile,
+    resolved: io::Result<StoreOwner>,
+) -> io::Result<StoreOwner> {
+    let owner = resolved?;
+    if owner.path != file.path || owner.file_identity != Some(file.identity) {
+        return Err(unsafe_journal());
+    }
+    Ok(owner)
 }
 
 fn verify_lifecycle(
@@ -1658,8 +1670,8 @@ fn dispatch_current(
     let journal = open_journal(&owner.workspace, || owner.resolve())
         .map_err(Refusal::from_admission_error)
         .map_err(refuse)?;
-    drop(owner);
     if ferrohost_codex_terminal::delivery::is_compact_command(body) {
+        owner.check_before_dispatch().map_err(refuse)?;
         // Native compaction is a control operation. It neither creates nor
         // settles an unresolved prompt delivery.
         let Journal {
@@ -1682,6 +1694,11 @@ fn dispatch_current(
     let registration_id = format!("{:x}", Sha256::digest(metadata));
     let unavailable = |_| refuse(Refusal::Unavailable);
     let staged = journal.stage(thread_id, registration_id).map_err(refuse)?;
+    if let Err(refusal) = owner.check_before_dispatch() {
+        // The adapter has not seen this attempt. Settle it under the journal lock.
+        journal.settle(&staged).map_err(unavailable)?;
+        return Err(refuse(refusal));
+    }
     // Keep this directory binding but let other threads use it during the RPC.
     journal.files.directory.unlock().map_err(unavailable)?;
 
