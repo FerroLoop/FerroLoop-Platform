@@ -12832,23 +12832,13 @@ mod tests {
             .save(Some(&routes))
             .unwrap();
 
-        for (raw, path_segment, expected_queue, expected_http) in [
-            (
-                "codex-Native",
-                "codex-Native",
-                Some("Native"),
-                Some("Native"),
-            ),
-            ("codex-", "codex-", Some(""), Some("")),
-            (" codex-Native ", "%20codex-Native%20", None, Some("Native")),
-            (
-                "codex-Native ",
-                "codex-Native%20",
-                Some("Native "),
-                Some("Native"),
-            ),
-            ("Codex-Native", "Codex-Native", None, None),
-            ("codex:Native", "codex%3ANative", None, None),
+        for (raw, path_segment, expected_queue, expects_codex_pin) in [
+            ("codex-Native", "codex-Native", Some("Native"), true),
+            ("codex-", "codex-", Some(""), true),
+            (" codex-Native ", "%20codex-Native%20", None, true),
+            ("codex-Native ", "codex-Native%20", Some("Native "), true),
+            ("Codex-Native", "Codex-Native", None, false),
+            ("codex:Native", "codex%3ANative", None, false),
         ] {
             let (queued, _) = state.enqueue_session_prompt(
                 raw,
@@ -12864,19 +12854,37 @@ mod tests {
                 "{raw:?}"
             );
 
-            state.mark_session_in_flight_from_turns(raw.trim(), &[]);
-            let response = post_prompt(
-                &state,
-                path_segment,
+            let session = raw.trim();
+            state.mark_session_in_flight_from_turns(session, &[]);
+            let queue_len = state.session_queue(session).len();
+            let req = authed(
+                "POST",
+                &format!("/api/v1/sessions/{path_segment}/prompt"),
                 OWNER,
-                None,
                 &json!({"prompt": "fixture"}),
             );
-            assert_eq!(
-                response["queued_prompt"]["intended_codex_thread_id"].as_str(),
-                expected_http,
-                "{path_segment:?}: {response}",
-            );
+            let response = handle_http_request(&state, &req);
+            let body = response.json_value().unwrap();
+            if expects_codex_pin {
+                assert_eq!(response.status, 409, "{path_segment:?}: {body}");
+                assert_eq!(body["delivery_stage"], "refused", "{path_segment:?}");
+                assert_eq!(
+                    body["refusal_reason"], "target_unverified",
+                    "{path_segment:?}"
+                );
+                assert_eq!(
+                    state.session_queue(session).len(),
+                    queue_len,
+                    "{path_segment:?}"
+                );
+            } else {
+                assert_eq!(response.status, 200, "{path_segment:?}: {body}");
+                assert_eq!(body["queued"], true, "{path_segment:?}: {body}");
+                assert!(
+                    body["queued_prompt"]["intended_codex_thread_id"].is_null(),
+                    "{path_segment:?}: {body}"
+                );
+            }
         }
     }
 
