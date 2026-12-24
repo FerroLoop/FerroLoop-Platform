@@ -6992,10 +6992,33 @@ fn dispatch_operator_prompt_with_intent_for_session(
     let mut terminal_error = None;
     let mut deferred_vendor_mismatch = false;
     let mut rediscovered = None;
-    let route_query = intended_codex_thread_id.map_or_else(
-        || session_route_query(persona, session_id),
-        |thread| session_route_query(None, thread),
-    );
+    let session_query = session_route_query(persona, session_id);
+    let can_retry_codex_mismatch =
+        intended_codex_thread_id.is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
+    // The persona row can establish a pre-write refusal. Keep it out of exact
+    // dispatch so it cannot mask a Codex route found by native ID on the scan.
+    let saved_mismatch = intended_codex_thread_id
+        .zip(persona)
+        .and_then(|(thread, _)| {
+            let route = crate::lifecycle::lookup_saved_route(state.route_files(), session_query)?;
+            let actual_thread = route.codex_binding().map(|binding| binding.raw_thread_id());
+            if actual_thread == Some(thread) {
+                None
+            } else if intent == OperatorPromptIntent::OwnerSendNow {
+                Some(codex_route_refusal())
+            } else {
+                require_intended_vendor(&route, intended_vendor).err()
+            }
+        });
+    if let Some(error) = saved_mismatch.as_ref()
+        && (intent == OperatorPromptIntent::OwnerSendNow
+            || authenticated_peer
+            || !can_retry_codex_mismatch)
+    {
+        return Err(error.clone());
+    }
+    let route_query = intended_codex_thread_id
+        .map_or_else(|| session_query, |thread| session_route_query(None, thread));
     let result = crate::lifecycle::dispatch_with_rediscovery_typed(
         state.route_files(),
         route_query,
@@ -7058,7 +7081,7 @@ fn dispatch_operator_prompt_with_intent_for_session(
             // applying the vendor fence. An authenticated peer request must
             // refuse a different vendor immediately.
             if codex_mismatch
-                && intended_codex_thread_id.is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+                && can_retry_codex_mismatch
                 && (!authenticated_peer || vendor_check.is_ok())
             {
                 deferred_vendor_mismatch = vendor_check.is_err();
@@ -7220,7 +7243,9 @@ fn dispatch_operator_prompt_with_intent_for_session(
         },
     )
     .ok_or_else(|| {
-        if intended_codex_thread_id.is_some() {
+        if let Some(error) = saved_mismatch {
+            error
+        } else if intended_codex_thread_id.is_some() {
             codex_route_refusal()
         } else {
             OperatorPromptError::Push(PushError::NotConnected(no_route_error(persona, session_id)))
@@ -18886,6 +18911,84 @@ mod claude_registration_binding_tests {
         });
         assert!(matches!(result, Err(OperatorPromptError::VendorMismatch)));
         assert_eq!(costs.route_scans, 1);
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    }
+
+    #[test]
+    fn stale_persona_vendor_mismatch_keeps_exact_codex_rediscovery() {
+        let (tmp, state, _path, mut entry, binding) = fixture();
+        let primary = tmp.path().join(".cache/agent-bus/routes.json");
+        fs::create_dir_all(primary.parent().unwrap()).unwrap();
+        let socket = tmp.path().join("stale.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        entry.route = VendorRoute::Webhook {
+            socket_path: socket,
+        };
+        entry.hosted_id = None;
+        write(&primary, &entry);
+        crate::discovery::note_route_file_scan(state.route_files(), std::time::Instant::now());
+
+        let native = binding.native_session();
+        let index = tmp.path().join(".codex/session_index.jsonl");
+        fs::create_dir_all(index.parent().unwrap()).unwrap();
+        let index_row = json!({"id":native, "agentName":"Other", "cwd":tmp.path()});
+        fs::write(index, format!("{index_row}\n")).unwrap();
+
+        let _delivery = stub_queued_delivery_success();
+        reset_queued_delivery_calls();
+        let dispatch = |intent, authenticated_peer| {
+            crate::discovery::cost_counters::measure(|| {
+                dispatch_operator_prompt_with_intent_for_session(
+                    &state,
+                    Some("ada"),
+                    native,
+                    "fiona",
+                    "exact Codex prompt",
+                    intent,
+                    authenticated_peer,
+                    Some(native),
+                    false,
+                    None,
+                    None,
+                    Some("codex"),
+                    &mut CodexDispatchEvidence::new(native, None),
+                    None,
+                    true,
+                )
+            })
+        };
+
+        let (peer, costs) = dispatch(OperatorPromptIntent::Ordinary, true);
+        assert!(matches!(peer, Err(OperatorPromptError::VendorMismatch)));
+        assert_eq!(costs.route_scans, 0);
+        let (send_now, costs) = dispatch(OperatorPromptIntent::OwnerSendNow, false);
+        assert!(matches!(
+            send_now,
+            Err(OperatorPromptError::Steer(CodexSteerError::Refused {
+                stage: fl_wire::dispatcher::CodexSteerStage::Route,
+                ..
+            }))
+        ));
+        assert_eq!(costs.route_scans, 0);
+        assert_eq!(queued_delivery_calls(), 0);
+
+        let (ordinary, costs) = dispatch(OperatorPromptIntent::Ordinary, false);
+        assert!(matches!(
+            ordinary,
+            Ok(OperatorPromptOutcome::TransportAccepted)
+        ));
+        assert_eq!(costs.route_scans, 1);
+        assert_eq!(queued_delivery_calls(), 1);
+        let scanned = RouteTable::load(Some(&primary));
+        assert_eq!(scanned.get("ada").unwrap().route, entry.route);
+        assert!(
+            scanned
+                .get("other")
+                .unwrap()
+                .route
+                .matches_session_id(native)
+        );
         assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
     }
 

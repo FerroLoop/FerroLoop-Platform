@@ -7119,20 +7119,27 @@ fn lookup_route_with_scan(
     query: RouteQuery<'_>,
     scan: RouteScan,
 ) -> Option<RouteLookup> {
-    if crate::discovery::saved_routes_fresh(files, Instant::now()) {
-        let saved = files.load();
-        if let Some(route) = route_in(&saved, query.persona, query.fallback_session_id)
-            .filter(|route| {
-                query
-                    .session_id
-                    .is_none_or(|id| route_serves_session(route, id))
-            })
-            .filter(|route| route_looks_live(route, files.home_override))
-        {
-            return Some(RouteLookup::Saved(route));
-        }
+    if let Some(route) = lookup_saved_route(files, query) {
+        return Some(RouteLookup::Saved(route));
     }
     scan.rescan(files, query).map(RouteLookup::Scanned)
+}
+
+/// Observe a route eligible for saved-route dispatch without starting a host scan.
+pub(crate) fn lookup_saved_route(
+    files: RouteFiles<'_>,
+    query: RouteQuery<'_>,
+) -> Option<VendorRoute> {
+    if !crate::discovery::saved_routes_fresh(files, Instant::now()) {
+        return None;
+    }
+    route_in(&files.load(), query.persona, query.fallback_session_id)
+        .filter(|route| {
+            query
+                .session_id
+                .is_none_or(|id| route_serves_session(route, id))
+        })
+        .filter(|route| route_looks_live(route, files.home_override))
 }
 
 /// Select a reset route without saving discovery or invalidating its cache. Unsupported saved
