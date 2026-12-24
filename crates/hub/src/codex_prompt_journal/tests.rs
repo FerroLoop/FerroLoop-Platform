@@ -2334,15 +2334,22 @@ fn assert_compact_under_shared_authority(entry: CompactEntry, hub: &HubState, so
     let journal_path = journal_path(hub).unwrap();
     let mut route_lock_path = hub.route_files().primary().into_os_string();
     route_lock_path.push(".registration.lock");
+    let server_listener = listener.try_clone().unwrap();
+    let (finished, response_sent) = std::sync::mpsc::channel();
     let server = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(5);
         let stream = loop {
-            match listener.accept() {
+            match server_listener.accept() {
                 Ok((stream, _)) => break stream,
                 Err(error)
                     if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
                 {
-                    std::thread::sleep(Duration::from_millis(5));
+                    if !matches!(
+                        response_sent.recv_timeout(Duration::from_millis(5)),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        return false;
+                    }
                 }
                 Err(error) => panic!("Compact did not reach the test socket: {error}"),
             }
@@ -2372,14 +2379,15 @@ fn assert_compact_under_shared_authority(entry: CompactEntry, hub: &HubState, so
             methods,
             ["initialize", "initialized", "thread/compact/start"]
         );
-        assert_eq!(
-            listener.accept().unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
+        true
     });
     let response = entry.call(hub);
-    server.join().unwrap();
+    let _ = finished.send(());
+    let called = server.join();
     entry.assert_accepted(response);
+    assert!(called.unwrap(), "Compact did not reach the test socket");
+    assert_fixture_idle(&listener);
+    drop(listener);
     fs::remove_file(socket).unwrap();
 }
 
@@ -2580,22 +2588,94 @@ fn compact_requires_durable_terminal_store_move_with_visible_checkpoint() {
 }
 
 #[test]
+fn bulk_compact_accepts_codex_discovered_from_an_empty_saved_table() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let codex_home = tmp.path().join(".codex");
+    let sessions = codex_home.join("sessions/2026/12/07");
+    fs::create_dir_all(&sessions).unwrap();
+    let _home = RestoreEnv::set("CODEX_HOME", &codex_home);
+    let index = json!({"id":THREAD,"agentName":"seat","cwd":tmp.path()});
+    fs::write(codex_home.join("session_index.jsonl"), format!("{index}\n")).unwrap();
+    let meta = json!({"type":"session_meta","payload":{"id":THREAD,"cwd":tmp.path()}});
+    fs::write(
+        sessions.join(format!("rollout-2026-12-07T01-00-00-{THREAD}.jsonl")),
+        format!("{meta}\n"),
+    )
+    .unwrap();
+
+    let opened = journal(&hub);
+    opened.stage(THREAD, "a".repeat(64)).unwrap();
+    let evidence = [
+        opened.files.path.join(JOURNAL.to_str().unwrap()),
+        opened.authority.path.join(CHECKPOINT.to_str().unwrap()),
+        witness_path(&opened.authority.path),
+    ]
+    .map(|path| (fs::read(&path).unwrap(), path));
+    drop(opened);
+    hub.mark_codex_dispatch_unconfirmed(THREAD, crate::UnconfirmedOrigin::Direct);
+
+    let path = hub.route_files().primary();
+    assert!(
+        RouteTable::load_for_write(Some(&path))
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    let socket = tmp.path().join("compact.sock");
+    let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+    assert_compact_under_shared_authority(CompactEntry::Bulk, &hub, &socket);
+
+    let saved = RouteTable::load_for_write(Some(&path)).unwrap();
+    let entry = saved.get("seat").unwrap();
+    assert!(!entry.explicit && entry.hosted_id.is_none());
+    assert_eq!(
+        entry.route,
+        VendorRoute::codex(THREAD.into(), Some(tmp.path().into()))
+    );
+    for (before, path) in evidence {
+        assert_eq!(fs::read(path).unwrap(), before);
+    }
+    let queues = hub.prompt_queues.lock().unwrap();
+    assert!(queues.in_flight[THREAD].direct_unconfirmed.is_some());
+    assert!(!queues.in_flight[THREAD].unknown_overridden);
+}
+
+#[test]
 fn bulk_compact_refuses_replaced_registration_before_workspace_admission() {
     let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for replacement in [THREAD, OTHER] {
         let tmp = private_dir();
-        let hub = std::sync::Arc::new(state(&tmp));
+        let hub = state(&tmp);
         install_route(&hub, THREAD, Uuid::now_v7());
+        let path = hub.route_files().primary();
+        let observed = RouteTable::load_for_write(Some(&path))
+            .unwrap()
+            .get("seat")
+            .unwrap()
+            .clone();
         let socket = tmp.path().join("no-native-control.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
         let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
 
-        let writer = hub.clone();
+        let cwd = hub.config.home_override.clone();
         crate::api::after_next_bulk_compact_selection(move || {
-            install_route(&writer, replacement, Uuid::now_v7());
-            crate::discovery::note_route_file_scan(writer.route_files(), Instant::now());
+            let _writer = RouteTable::lock_registration_file(&path).unwrap();
+            let mut table = RouteTable::load_for_write(Some(&path)).unwrap();
+            let entry = table.entries.get_mut("seat").unwrap();
+            if replacement == THREAD {
+                entry.hydration_generation = Some(Uuid::now_v7().to_string());
+            } else {
+                entry.route = VendorRoute::codex(replacement.into(), cwd);
+            }
+            table.save(Some(&path)).unwrap();
         });
 
         let response = CompactEntry::Bulk.call(&hub);
+        assert!(lifecycle_authorizes(&hub, &observed, THREAD).unwrap());
+        assert_fixture_idle(&listener);
         let observation = observe(&hub);
         assert!(
             observation.available && observation.snapshot.is_none(),

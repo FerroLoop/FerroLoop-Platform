@@ -993,7 +993,9 @@ pub(crate) fn bulk_compact_targets(
     snap: &DiscoveryStoreSnapshot,
     files: RouteFiles<'_>,
 ) -> Vec<(String, Option<String>, Option<RouteEntry>)> {
-    let routes = discovered_route_table(files);
+    // Save the same scan that selects the targets so exact dispatch can re-read
+    // newly discovered Codex registrations under the route writer lock.
+    let routes = scan_and_save_route_table(files);
     discover_sessions_from_routes(snap, files.home_override, false, &routes, None)
         .into_iter()
         .filter(|session| session.source == "route")
