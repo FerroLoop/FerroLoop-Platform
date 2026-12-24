@@ -11687,7 +11687,13 @@ mod tests {
                     origin.is_some(),
                     "{compact}"
                 );
-                assert_eq!(visibility(), before);
+                let mut after = visibility();
+                if before["codex_direct_journal"].is_null() {
+                    // First-use Compact may establish authority with an empty journal.
+                    assert_eq!(after["codex_direct_journal"]["pending"], json!([]));
+                    after["codex_direct_journal"] = Value::Null;
+                }
+                assert_eq!(after, before);
 
                 let after_flight = flight();
                 assert_eq!(flight_fields(&after_flight), flight_fields(&before_flight));

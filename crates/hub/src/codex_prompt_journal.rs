@@ -56,6 +56,9 @@ pub(crate) enum Refusal {
     Pending,
     #[error("Codex delivery journal is unavailable. Check the owner queue observer.")]
     Unavailable,
+    // Keep the public refusal shape while allowing auto-drain to retry.
+    #[error("Codex delivery journal is unavailable. Check the owner queue observer.")]
+    WorkspaceBusy,
 }
 
 impl Refusal {
@@ -64,10 +67,25 @@ impl Refusal {
             Self::Route => "target_unverified",
             Self::RouteBusy => "route_registration_busy",
             Self::Pending => "codex_delivery_pending",
-            Self::Unavailable => "codex_journal_unavailable",
+            Self::Unavailable | Self::WorkspaceBusy => "codex_journal_unavailable",
+        }
+    }
+
+    fn from_admission_error(error: io::Error) -> Self {
+        if error
+            .get_ref()
+            .is_some_and(|source| source.is::<WorkspaceLockContention>())
+        {
+            Self::WorkspaceBusy
+        } else {
+            Self::Unavailable
         }
     }
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("Codex workspace authority lock is busy")]
+struct WorkspaceLockContention;
 
 pub(crate) enum DispatchError {
     Refused(Refusal),
@@ -201,7 +219,7 @@ impl Workspace {
             return Ok(None);
         };
         verify_private_ancestors(authority.path.parent().ok_or_else(unsafe_journal)?)?;
-        authority.lock(mode)?;
+        authority.lock_workspace(mode)?;
         Ok(Some(authority))
     }
 
@@ -583,7 +601,7 @@ fn initialize_authority(workspace: &Workspace, path: PathBuf) -> io::Result<()> 
     // A claim without its authority is an interrupted initialization.
     OwnerClaim::reserve(&owner.path, &path, snapshot.hub_id)?;
     let (authority, created) = PrivateDirectory::open(path, true)?.ok_or_else(unsafe_journal)?;
-    authority.lock(LockMode::Exclusive)?;
+    authority.lock_workspace(LockMode::Exclusive)?;
     if !created || workspace.owner()?.path != owner.path {
         return Err(unsafe_journal());
     }
@@ -768,6 +786,19 @@ impl PrivateDirectory {
     }
 
     fn lock(&self, mode: LockMode) -> io::Result<()> {
+        self.lock_directory(mode).map_err(Into::into)
+    }
+
+    fn lock_workspace(&self, mode: LockMode) -> io::Result<()> {
+        self.lock_directory(mode).map_err(|error| match error {
+            TryLockError::WouldBlock => {
+                io::Error::new(io::ErrorKind::WouldBlock, WorkspaceLockContention)
+            }
+            other => other.into(),
+        })
+    }
+
+    fn lock_directory(&self, mode: LockMode) -> Result<(), TryLockError> {
         let deadline = Instant::now() + Duration::from_millis(250);
         loop {
             let result = match mode {
@@ -779,10 +810,10 @@ impl PrivateDirectory {
                 Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(error),
             }
         }
-        self.verify_link()
+        self.verify_link().map_err(TryLockError::Error)
     }
 
     fn verify_link(&self) -> io::Result<()> {
@@ -1244,6 +1275,23 @@ fn lifecycle_authorizes(
     Ok(true)
 }
 
+#[must_use = "the workspace guard must stay held across native control I/O"]
+pub(crate) struct WorkspaceControlGuard {
+    _authority: PrivateDirectory,
+}
+
+pub(crate) fn admit_control(state: &HubState) -> Result<WorkspaceControlGuard, Refusal> {
+    // First use must establish the same authority that move preparation locks.
+    // Validate the checkpoint and binding under the journal lock, then release
+    // it without staging or settling an intent.
+    let Journal { files, authority } =
+        open_workspace_journal(state).map_err(Refusal::from_admission_error)?;
+    drop(files);
+    Ok(WorkspaceControlGuard {
+        _authority: authority,
+    })
+}
+
 pub(crate) fn dispatch(
     state: &HubState,
     observed: &RouteEntry,
@@ -1317,6 +1365,7 @@ fn dispatch_current(
     if ferrohost_codex_terminal::delivery::is_compact_command(body) {
         // Native compaction is a control operation. It neither creates nor
         // settles an unresolved prompt delivery.
+        let _workspace = admit_control(state).map_err(refuse)?;
         return push_exact_codex_operator_prompt(binding, body, intent, None)
             .map_err(|error| DispatchError::Control(error.into()));
     }
@@ -1331,7 +1380,9 @@ fn dispatch_current(
     .map_err(|_| refuse(Refusal::Route))?;
     let registration_id = format!("{:x}", Sha256::digest(metadata));
     let unavailable = |_| refuse(Refusal::Unavailable);
-    let journal = open_workspace_journal(state).map_err(unavailable)?;
+    let journal = open_workspace_journal(state)
+        .map_err(Refusal::from_admission_error)
+        .map_err(refuse)?;
     let staged = journal.stage(thread_id, registration_id).map_err(refuse)?;
     // Keep this directory binding but let other threads use it during the RPC.
     journal.files.directory.unlock().map_err(unavailable)?;

@@ -7494,7 +7494,8 @@ fn complete_operator_queue_item(
             None,
         ),
         Err(OperatorPromptError::CodexJournal(
-            refusal @ crate::codex_prompt_journal::Refusal::RouteBusy,
+            refusal @ (crate::codex_prompt_journal::Refusal::RouteBusy
+            | crate::codex_prompt_journal::Refusal::WorkspaceBusy),
         )) if auto_drain => {
             state.finish_queued_prompt(key, id, Err(PushError::NotConnected(refusal.to_string())))
         }
@@ -7541,9 +7542,18 @@ fn dispatch_operator_prompt_for_session(
     fallback_session_id: &str,
     sender_name: &str,
     effective_body: &str,
-) -> Result<(), String> {
+) -> Result<OperatorPromptOutcome, String> {
     let result = dispatch_to_session_route(state, persona, fallback_session_id, |route| {
+        if route.codex_binding().is_some()
+            && ferrohost_codex_terminal::delivery::is_compact_command(effective_body)
+        {
+            let _workspace = crate::codex_prompt_journal::admit_control(state)
+                .map_err(|refusal| PushError::Failed(refusal.to_string()))?;
+            push_operator_prompt_to_route(route, sender_name, effective_body)?;
+            return Ok(OperatorPromptOutcome::CompactionAccepted);
+        }
         push_operator_prompt_to_route(route, sender_name, effective_body)
+            .map(|()| OperatorPromptOutcome::TransportAccepted)
     })?;
     #[cfg(test)]
     AFTER_PROMPT_DISPATCH.with(|hook| {
@@ -10235,8 +10245,11 @@ fn compact_session(
     session_id: &str,
     persona: Option<&str>,
 ) -> Result<(), String> {
-    dispatch_operator_prompt_for_session(state, persona, session_id, actor, "/compact")?;
-    state.mark_session_in_flight_released(session_id);
+    let outcome =
+        dispatch_operator_prompt_for_session(state, persona, session_id, actor, "/compact")?;
+    if !matches!(outcome, OperatorPromptOutcome::CompactionAccepted) {
+        state.mark_session_in_flight_released(session_id);
+    }
     Ok(())
 }
 
