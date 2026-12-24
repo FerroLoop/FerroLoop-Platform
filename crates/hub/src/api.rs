@@ -18078,12 +18078,16 @@ mod claude_registration_binding_tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn peer_route_does_not_require_terminal_binding_and_owner_does_not_fallback() {
-        use std::io::Read;
+    fn legacy_peer_socket_fixture() -> (
+        tempfile::TempDir,
+        HubState,
+        std::os::unix::net::UnixListener,
+        String,
+    ) {
         use std::os::unix::net::UnixListener;
         use std::time::Instant;
-        let (tmp, state, _path, mut entry, _binding) = fixture();
+        let (tmp, state, _path, mut entry, binding) = fixture();
+        let native = binding.native_session().to_owned();
         let primary = tmp.path().join(".cache/agent-bus/routes.json");
         std::fs::create_dir_all(primary.parent().unwrap()).unwrap();
         entry.hosted_id = None;
@@ -18109,6 +18113,13 @@ mod claude_registration_binding_tests {
             RouteFiles::for_home(Some(tmp.path())),
             Instant::now(),
         );
+        (tmp, state, listener, native)
+    }
+
+    #[test]
+    fn peer_route_does_not_require_terminal_binding_and_owner_does_not_fallback() {
+        use std::io::Read;
+        let (_tmp, state, listener, _native) = legacy_peer_socket_fixture();
         let request = HttpRequest::new("POST", "/unused")
             .with_json_body(&json!({"prompt":"hello", "send_now":true}));
         let owner = HubAuthority::Owner {
@@ -18130,6 +18141,64 @@ mod claude_registration_binding_tests {
         assert!(frames.contains("fixture-token"));
         assert!(frames.contains("hello"));
         assert!(frames.contains("fiona"));
+    }
+
+    #[test]
+    fn peer_direct_delivery_keeps_older_claude_uncertainty() {
+        assert_peer_delivery_keeps_older_claude_uncertainty(false);
+    }
+
+    #[test]
+    fn peer_queued_delivery_keeps_older_claude_uncertainty() {
+        assert_peer_delivery_keeps_older_claude_uncertainty(true);
+    }
+
+    fn assert_peer_delivery_keeps_older_claude_uncertainty(queued: bool) {
+        use std::io::Read;
+
+        let (_tmp, state, listener, native) = legacy_peer_socket_fixture();
+        let peer = HubAuthority::Peer {
+            agent: Some("fiona".into()),
+        };
+        state.mark_claude_delivery_unconfirmed(&native, crate::UnconfirmedOrigin::Direct);
+        let older = state.prompt_queues.lock().unwrap().in_flight[&native]
+            .direct_unconfirmed
+            .unwrap();
+        let request = HttpRequest::new("POST", "/unused")
+            .with_json_body(&json!({"prompt":"next prompt", "send_now":!queued}));
+        let submitted = handle_post_session_prompt(&state, &peer, &native, &request);
+        assert_eq!(submitted.status, 200, "{:?}", submitted.json_value());
+        let delivered = if queued {
+            let body = submitted.json_value().unwrap();
+            assert_eq!(body["queued"], true, "{body}");
+            handle_post_queued_prompt_send_now(
+                &state,
+                &peer,
+                &native,
+                body["prompt_id"].as_str().unwrap(),
+            )
+        } else {
+            submitted
+        };
+        assert_eq!(delivered.status, 200);
+        let body = delivered.json_value().unwrap();
+        assert_eq!(body["session_id"], native, "{body}");
+        assert_eq!(body["delivered"], true, "{body}");
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut frames = String::new();
+        socket.read_to_string(&mut frames).unwrap();
+        assert!(frames.contains("fixture-token"));
+        assert!(frames.contains("next prompt"));
+
+        assert_eq!(body["in_flight_unconfirmed"], true, "{body}");
+        let guard = state.prompt_queues.lock().unwrap();
+        let flight = &guard.in_flight[&native];
+        assert!(flight.unknown_overridden);
+        assert_eq!(flight.direct_unconfirmed.unwrap().id, older.id);
+        assert_eq!(
+            flight.direct_unconfirmed.unwrap().started_at,
+            older.started_at
+        );
     }
 
     #[test]
