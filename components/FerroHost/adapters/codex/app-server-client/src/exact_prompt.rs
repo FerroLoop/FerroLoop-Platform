@@ -57,7 +57,7 @@ pub fn submit_exact_prompt(
     message_id: &str,
     intent: CodexExactPromptIntent,
     timeout: Duration,
-    check_socket: impl FnOnce(&Path) -> io::Result<()>,
+    check_socket: impl Fn(&Path) -> io::Result<()>,
 ) -> Result<CodexExactPromptAck, CodexExactPromptError> {
     use CodexExactPromptError::{QueueRefused, Steer};
     use CodexSteerRefusalReason as Reason;
@@ -85,7 +85,7 @@ pub fn submit_exact_prompt(
         encode_steering_request(io::sink(), thread_id, "", text).map_err(Steer)?;
     }
 
-    let stream = connect_for_steering(sock, deadline, check_socket).map_err(|_| {
+    let stream = connect_for_steering(sock, deadline, &check_socket).map_err(|_| {
         refuse(
             Stage::Connect,
             Reason::Transport,
@@ -144,6 +144,16 @@ pub fn submit_exact_prompt(
             "thread/read did not prove the requested thread identity",
         ));
     }
+    // Recheck the pathname after proving the thread, at the first mutation boundary.
+    let check_before_write = || {
+        check_socket(sock).map_err(|_| {
+            CodexSteerError::refused(
+                Stage::Connect,
+                Reason::Transport,
+                "Codex control socket identity changed during preflight",
+            )
+        })
+    };
     let owner = intent == CodexExactPromptIntent::OwnerSendNow;
     let refusal = match thread["status"]["type"].as_str() {
         Some("notLoaded") if owner => Reason::NotLoaded,
@@ -153,9 +163,15 @@ pub fn submit_exact_prompt(
             Reason::DirectInputUnavailable
         }
         Some("active") if owner => {
-            return steer_proven_active_thread(&mut conn, thread_id, text, exact_steering_reply)
-                .map(CodexExactPromptAck::Steered)
-                .map_err(Steer);
+            return steer_proven_active_thread(
+                &mut conn,
+                thread_id,
+                text,
+                exact_steering_reply,
+                check_before_write,
+            )
+            .map(CodexExactPromptAck::Steered)
+            .map_err(Steer);
         }
         Some("active" | "idle" | "notLoaded") => {
             // A turn can start after the idle observation. Queue add has no
@@ -166,7 +182,7 @@ pub fn submit_exact_prompt(
             if !supports_add {
                 return Err(QueueRefused(CodexQueueAddRefusal::Unsupported));
             }
-            return queue_add(&mut conn, thread_id, message_id, text);
+            return queue_add(&mut conn, thread_id, message_id, text, check_before_write);
         }
         Some("systemError") => Reason::NotActive,
         _ => Reason::InvalidResponse,
@@ -233,6 +249,7 @@ fn queue_add(
     thread_id: &str,
     message_id: &str,
     text: &str,
+    check_before_write: impl FnOnce() -> Result<(), CodexSteerError>,
 ) -> Result<CodexExactPromptAck, CodexExactPromptError> {
     use CodexExactPromptError::{QueueRefused, QueueUnconfirmed};
     #[derive(Serialize)]
@@ -273,6 +290,7 @@ fn queue_add(
         },
     )
     .map_err(|_| QueueRefused(CodexQueueAddRefusal::RequestTooLarge))?;
+    check_before_write().map_err(CodexExactPromptError::Steer)?;
     conn.send(OP_TEXT, &bytes).map_err(|_| QueueUnconfirmed)?;
     let result = match conn.await_exact_rpc_reply(ADD_ID, ADD_METHOD) {
         Ok(Ok(result)) => {

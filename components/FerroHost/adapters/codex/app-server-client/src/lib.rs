@@ -759,7 +759,13 @@ pub fn steer_active_turn(
             "thread/read did not prove an active thread accepting direct input",
         ));
     }
-    steer_proven_active_thread(&mut conn, thread_id, text, Conn::await_steering_response)
+    steer_proven_active_thread(
+        &mut conn,
+        thread_id,
+        text,
+        Conn::await_steering_response,
+        || Ok(()),
+    )
 }
 
 fn steer_proven_active_thread(
@@ -767,6 +773,7 @@ fn steer_proven_active_thread(
     thread_id: &str,
     text: &str,
     await_response: fn(&mut Conn, i64, &str, CodexSteerStage) -> Result<Value, CodexSteerError>,
+    check_before_write: impl FnOnce() -> Result<(), CodexSteerError>,
 ) -> Result<CodexSteerAck, CodexSteerError> {
     use CodexSteerRefusalReason as Reason;
     use CodexSteerStage as Stage;
@@ -794,6 +801,7 @@ fn steer_proven_active_thread(
     // combined fields can still exceed the cap even though the caller's fields passed above.
     let mut request = Vec::new();
     encode_steering_request(&mut request, thread_id, turn_id, text)?;
+    check_before_write()?;
     // From the first write attempt onward, a transport failure cannot prove non-delivery.
     conn.send(OP_TEXT, &request)
         .map_err(|message| CodexSteerError::failure(Stage::Steer, Reason::Transport, message))?;

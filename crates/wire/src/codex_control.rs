@@ -430,7 +430,7 @@ pub(crate) fn submit_exact_prompt(
     text: &str,
     message_id: &str,
     intent: CodexExactPromptIntent,
-    check_identity: impl FnOnce() -> io::Result<()>,
+    check_identity: impl Fn() -> io::Result<()>,
 ) -> Result<CodexExactPromptAck, CodexExactPromptError> {
     client::submit_exact_prompt(
         sock,

@@ -12898,6 +12898,86 @@ mod tests {
     }
 
     #[test]
+    fn journal_refuses_queue_and_steer_if_socket_changes_during_preflight() {
+        use crate::codex_control::fake_server;
+
+        let _lock = CODEX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for intent in [
+            OperatorPromptIntent::Ordinary,
+            OperatorPromptIntent::OwnerSendNow,
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let socket = tmp.path().join("codex.sock");
+            let _control = EnvGuard::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+            let server_socket = socket.clone();
+            let server = fake_server::spawn_at(&socket, move |c| {
+                c.handshake();
+                assert_eq!(c.expect_json()["method"], "initialize");
+                c.send_text(r#"{"id":1,"result":{"userAgent":"codex/0.177.1"}}"#);
+                assert_eq!(c.expect_json()["method"], "initialized");
+                assert_eq!(c.expect_json()["method"], "thread/read");
+                let thread = r#"{"id":2,"result":{"thread":{"id":"journal-thread","status":{"type":"active"},"canAcceptDirectInput":true}}}"#;
+                if intent == OperatorPromptIntent::OwnerSendNow {
+                    c.send_text(thread);
+                    assert_eq!(c.expect_json()["method"], "thread/turns/list");
+                }
+
+                // Replace the pathname before returning the last read-only proof.
+                fs::remove_file(&server_socket).unwrap();
+                let replacement = crate::test_isolation::bind_unix_fixture(&server_socket).unwrap();
+                replacement.set_nonblocking(true).unwrap();
+                if intent == OperatorPromptIntent::OwnerSendNow {
+                    c.send_text(
+                        r#"{"id":3,"result":{"data":[{"id":"turn-7","status":"inProgress"}]}}"#,
+                    );
+                } else {
+                    c.send_text(thread);
+                }
+                c.drain_until_eof();
+                assert_eq!(
+                    replacement.accept().unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+            });
+            let route = codex_route("journal-thread");
+            let result = push_exact_codex_operator_prompt(
+                route.codex_binding().unwrap(),
+                "journal fixture",
+                intent,
+                Some(uuid::Uuid::from_u128(1)),
+            );
+            let mut expected = vec!["initialize", "initialized", "thread/read"];
+            if intent == OperatorPromptIntent::OwnerSendNow {
+                expected.push("thread/turns/list");
+                assert!(matches!(
+                    result,
+                    Err(ExactCodexOperatorPromptError::Delivery(
+                        OperatorPromptError::Steer(CodexSteerError::Refused {
+                            stage: CodexSteerStage::Connect,
+                            ..
+                        })
+                    ))
+                ));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(ExactCodexOperatorPromptError::Delivery(
+                        OperatorPromptError::CodexQueueNotSpawned { .. }
+                    ))
+                ));
+            }
+            let methods: Vec<_> = server
+                .join()
+                .unwrap()
+                .iter()
+                .filter(|frame| frame.opcode == 1)
+                .map(|frame| frame.json()["method"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(methods, expected);
+        }
+    }
+
+    #[test]
     fn journal_queue_uses_its_own_socket_and_keeps_ack_after_path_replacement() {
         use crate::codex_control::fake_server;
 
