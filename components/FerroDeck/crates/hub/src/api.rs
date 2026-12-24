@@ -4226,9 +4226,7 @@ pub fn drain_ready_session_queues(state: &HubState) {
     let home = state.config.home_override.as_deref();
     for session_id in keys {
         let turns = read_session_transcript_from_snapshot(&session_id, &snap, home);
-        if !state.is_session_busy_from_turns(&session_id, &turns)
-            && let Some((item, queue)) = state.pop_next_queued_prompt(&session_id)
-        {
+        if let Some((item, _reservation)) = state.claim_ready_queued_prompt(&session_id, &turns) {
             let delivery_res = dispatch_operator_prompt_for_session(
                 state,
                 item.persona.as_deref(),
@@ -4238,6 +4236,12 @@ pub fn drain_ready_session_queues(state: &HubState) {
             );
             let after = read_session_transcript_from_snapshot(&session_id, &snap, home);
             state.mark_session_in_flight_from_turns(&session_id, &after);
+            // Observe the current queue and send both events before any subsequent queue mutation.
+            let guard = state
+                .prompt_queues
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let queue = guard.queue(&session_id);
             let sent_data = json!({
                 "session_id": item.session_id,
                 "persona": item.persona,
@@ -4526,10 +4530,8 @@ fn handle_post_session_prompt(
 
     drain_ready_session_queues(state);
     let (canonical_session_id, target_persona) = resolve_session_target(state, session_id);
-    let busy = state.is_session_busy_released(&canonical_session_id);
-    let has_queued = !state.session_queue(&canonical_session_id).is_empty();
-
-    if !payload.send_now && (busy || has_queued) {
+    let busy_or_queued = state.is_session_busy_or_queued_released(&canonical_session_id);
+    if !payload.send_now && busy_or_queued {
         let (item, queue) = state.enqueue_session_prompt(
             &canonical_session_id,
             target_persona.clone(),

@@ -105,7 +105,62 @@ struct InFlightPrompt {
 struct PromptQueueState {
     queues: BTreeMap<String, Vec<QueuedOperatorPrompt>>,
     in_flight: BTreeMap<String, InFlightPrompt>,
+    draining: Option<String>,
     next_seq: u64,
+}
+
+impl PromptQueueState {
+    fn queue(&self, session_key: &str) -> &[QueuedOperatorPrompt] {
+        self.queues
+            .get(session_key)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    fn pop_next(&mut self, session_key: &str) -> Option<QueuedOperatorPrompt> {
+        let queue = self.queues.get_mut(session_key)?;
+        (!queue.is_empty()).then(|| queue.remove(0))
+    }
+
+    fn is_busy(&mut self, session_id: &str, turns: &[TranscriptTurn]) -> bool {
+        if self.draining.as_deref() == Some(session_id) {
+            return true;
+        }
+        let transcript_busy = is_transcript_busy(turns);
+        let now_ms = stamp::now().unix_millis() as i64;
+        let in_flight_active = if let Some(in_flight) = self.in_flight.get(session_id) {
+            let expired = now_ms - in_flight.dispatched_at_ms > 300_000;
+            // An empty slice is not a transcript observation. Do not clear in-flight
+            // just because the caller has no turns yet.
+            let completed = !turns.is_empty()
+                && (turns.len() > in_flight.baseline_turn_count || in_flight.baseline_busy)
+                && !transcript_busy;
+            if expired || completed {
+                self.in_flight.remove(session_id);
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+        in_flight_active || transcript_busy
+    }
+}
+
+/// Keep the session busy from the queue pop through delivery bookkeeping, including on unwind.
+struct DrainingPrompt<'a> {
+    state: &'a HubState,
+}
+
+impl Drop for DrainingPrompt<'_> {
+    fn drop(&mut self) {
+        self.state
+            .prompt_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .draining = None;
+    }
 }
 
 /// Multiplexed WebSocket frame envelope on `/ws/v1` and `/api/v1/stream` (spec §4.1).
@@ -363,7 +418,7 @@ impl HubState {
         let Ok(guard) = self.prompt_queues.lock() else {
             return Vec::new();
         };
-        guard.queues.get(session_key).cloned().unwrap_or_default()
+        guard.queue(session_key).to_vec()
     }
 
     /// Account quota for `session_id`, including the 60-second direct vendor probe cache.
@@ -420,13 +475,23 @@ impl HubState {
         session_key: &str,
     ) -> Option<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>)> {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        let queue = guard.queues.get_mut(session_key)?;
-        if queue.is_empty() {
+        let item = guard.pop_next(session_key)?;
+        Some((item, guard.queue(session_key).to_vec()))
+    }
+
+    // The serialized drain pass dispatches one claimed prompt at a time.
+    fn claim_ready_queued_prompt(
+        &self,
+        session_key: &str,
+        turns: &[TranscriptTurn],
+    ) -> Option<(QueuedOperatorPrompt, DrainingPrompt<'_>)> {
+        let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_busy(session_key, turns) {
             return None;
         }
-        let item = queue.remove(0);
-        let snapshot = queue.clone();
-        Some((item, snapshot))
+        let item = guard.pop_next(session_key)?;
+        guard.draining = Some(session_key.to_string());
+        Some((item, DrainingPrompt { state: self }))
     }
 
     /// Drop queued operator prompts and the in-flight marker for `session_key`.
@@ -484,41 +549,35 @@ impl HubState {
 
     /// Busy check from turns already read. Does not open the store or the transcript file.
     pub fn is_session_busy_from_turns(&self, session_id: &str, turns: &[TranscriptTurn]) -> bool {
-        let transcript_busy = is_transcript_busy(turns);
-        let now_ms = stamp::now().unix_millis() as i64;
-        let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        let in_flight_active = if let Some(in_flight) = guard.in_flight.get(session_id) {
-            let expired = now_ms - in_flight.dispatched_at_ms > 300_000;
-            // An empty slice is not a transcript observation. Do not clear in-flight
-            // just because the caller has no turns yet.
-            let completed = !turns.is_empty()
-                && (turns.len() > in_flight.baseline_turn_count || in_flight.baseline_busy)
-                && !transcript_busy;
-            if expired || completed {
-                guard.in_flight.remove(session_id);
-                false
-            } else {
-                true
-            }
-        } else {
-            false
-        };
-        in_flight_active || transcript_busy
+        self.prompt_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_busy(session_id, turns)
     }
 
     /// Open the store, snapshot attempt rows, drop the guard, then read the transcript.
     /// A failed open still reads vendor files against an empty attempt snapshot.
     pub fn is_session_busy_released(&self, session_id: &str) -> bool {
+        let turns = self.read_prompt_transcript_released(session_id);
+        self.is_session_busy_from_turns(session_id, &turns)
+    }
+
+    fn is_session_busy_or_queued_released(&self, session_id: &str) -> bool {
+        let turns = self.read_prompt_transcript_released(session_id);
+        let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        guard.is_busy(session_id, &turns) || !guard.queue(session_id).is_empty()
+    }
+
+    fn read_prompt_transcript_released(&self, session_id: &str) -> Vec<TranscriptTurn> {
         let snap = match self.open_store() {
             Ok(store) => discovery::snapshot_discovery_store(&store),
             Err(_) => discovery::DiscoveryStoreSnapshot::default(),
         };
-        let turns = discovery::read_session_transcript_from_snapshot(
+        discovery::read_session_transcript_from_snapshot(
             session_id,
             &snap,
             self.config.home_override.as_deref(),
-        );
-        self.is_session_busy_from_turns(session_id, &turns)
+        )
     }
 
     pub fn mark_session_in_flight(&self, store: &RedbStore, session_key: &str) {
@@ -548,15 +607,7 @@ impl HubState {
     /// Open the store, snapshot, drop the guard, then read the transcript and mark in-flight.
     /// A failed open still reads vendor files and records in-flight.
     pub fn mark_session_in_flight_released(&self, session_key: &str) {
-        let snap = match self.open_store() {
-            Ok(store) => discovery::snapshot_discovery_store(&store),
-            Err(_) => discovery::DiscoveryStoreSnapshot::default(),
-        };
-        let turns = discovery::read_session_transcript_from_snapshot(
-            session_key,
-            &snap,
-            self.config.home_override.as_deref(),
-        );
+        let turns = self.read_prompt_transcript_released(session_key);
         self.mark_session_in_flight_from_turns(session_key, &turns);
     }
 
@@ -2217,7 +2268,11 @@ mod tests {
             r#"#!/bin/sh
 set -eu
 fixture=${0%/*}
-printf '%s\n' "$4" >> "$fixture/started"
+if [ -f "$fixture/started" ]; then
+    printf '%s\n' "$4" >> "$fixture/started"
+    exit 0
+fi
+printf '%s\n' "$4" > "$fixture/started"
 waits=0
 while [ -d "$fixture" ] && [ ! -e "$fixture/release" ]; do
     [ "$waits" -lt 1500 ] || exit 1
@@ -2230,17 +2285,20 @@ done
         fs::set_permissions(&agentapi, fs::Permissions::from_mode(0o700)).unwrap();
 
         let session = "conv-queue-drain";
-        install_route(
-            tmp.path(),
-            "worker",
-            fl_wire::identity::VendorRoute::Agy {
-                conversation_id: session.into(),
-                ls_pid: None,
-                ls_address: None,
-                csrf_token: None,
-                agentapi_exe: Some(agentapi),
-            },
-        );
+        let late_session = "conv-late-queue";
+        for (persona, conversation_id) in [("worker", session), ("late-worker", late_session)] {
+            install_route(
+                tmp.path(),
+                persona,
+                fl_wire::identity::VendorRoute::Agy {
+                    conversation_id: conversation_id.into(),
+                    ls_pid: None,
+                    ls_address: None,
+                    csrf_token: None,
+                    agentapi_exe: Some(agentapi.clone()),
+                },
+            );
+        }
 
         let config = test_hub_state(&tmp).config;
         let server = HubServer::bind(config).await.unwrap();
@@ -2248,20 +2306,16 @@ done
         let shutdown = server.shutdown_handle();
         let state = server.state().clone();
         let mut events = state.subscribe();
-        let enqueue = |text: &str| {
-            state
-                .enqueue_session_prompt(
-                    session,
-                    Some("worker".into()),
-                    text.into(),
-                    text.into(),
-                    "operator".into(),
-                    Vec::new(),
-                )
-                .0
-        };
-        let first = enqueue("first");
-        let second = enqueue("second");
+        let first = state
+            .enqueue_session_prompt(
+                session,
+                Some("worker".into()),
+                "first".into(),
+                "first".into(),
+                "operator".into(),
+                Vec::new(),
+            )
+            .0;
         let server_task = tokio::spawn(server.serve());
         let timeout = Duration::from_secs(3);
         tokio::time::timeout(timeout, async {
@@ -2283,8 +2337,45 @@ done
         .expect("new HTTP queue request stalled while vendor delivery was active");
         assert_eq!(response.status, 200);
         let queue = response.json_value().unwrap();
-        assert_eq!(queue["queue"].as_array().unwrap().len(), 1);
-        assert_eq!(queue["queue"][0]["id"], second.id);
+        assert_eq!(queue["queue"], json!([]));
+        // Keep the GET result through the POST so failures can show whether POST sent twice.
+
+        let response = tokio::task::spawn_blocking(move || {
+            send_http_over_tcp(
+                addr,
+                &HttpRequest::new("POST", format!("/api/v1/sessions/{session}/prompt"))
+                    .with_header("Authorization", "Bearer owner-tok-secret")
+                    .with_json_body(&json!({ "prompt": "second" })),
+            )
+        })
+        .await
+        .expect("ordinary POST stalled while vendor delivery was active");
+        assert_eq!(response.status, 200);
+        let posted = response.json_value().unwrap();
+        let calls = fs::read_to_string(&started).unwrap();
+        assert_eq!(
+            (calls.as_str(), &posted["queued"], &queue["is_busy"]),
+            (format!("{session}\n").as_str(), &json!(true), &json!(true)),
+            "only the popped prompt should reach the vendor while GET reports busy and POST queues"
+        );
+        assert_eq!(posted["is_busy"], true);
+        let second = &posted["queued_prompt"];
+        assert_eq!(second["prompt"], "second");
+        let updated = events.try_recv().unwrap();
+        assert_eq!(updated.event, "queue_updated");
+        assert_eq!(updated.data["queue"], json!([second]));
+
+        // This idle session was absent when the active pass collected its queue keys.
+        let late = state
+            .enqueue_session_prompt(
+                late_session,
+                Some("late-worker".into()),
+                "late".into(),
+                "late".into(),
+                "operator".into(),
+                Vec::new(),
+            )
+            .0;
 
         let connected = tokio::task::spawn_blocking(move || {
             let mut client = HubWsClient::connect(
@@ -2306,7 +2397,7 @@ done
             fs::read_to_string(&started).unwrap(),
             format!("{session}\n")
         );
-        assert_eq!(state.session_queue(session)[0].id, second.id);
+        assert_eq!(json!(state.session_queue(session)), json!([second]));
         assert!(matches!(
             events.try_recv(),
             Err(tokio::sync::broadcast::error::TryRecvError::Empty)
@@ -2318,6 +2409,7 @@ done
                 match tokio::net::TcpStream::connect(addr).await {
                     Ok(_) => tokio::time::sleep(Duration::from_millis(10)).await,
                     Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => break,
+                    Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => continue,
                     Err(err) => panic!("unexpected TCP error: {err}"),
                 }
             }
@@ -2339,9 +2431,21 @@ done
         assert_eq!(sent.event, "prompt_sent");
         assert_eq!(sent.data["prompt_id"], first.id);
         assert_eq!(sent.data["delivered"], true);
-        assert_eq!(events.try_recv().unwrap().event, "queue_updated");
+        let updated = events.try_recv().unwrap();
+        assert_eq!(updated.event, "queue_updated");
+        let expected = json!([second]);
+        assert_eq!(
+            [&sent.data["queue"], &updated.data["queue"]],
+            [&expected, &expected],
+            "prompt_sent and queue_updated must both show the intervening POST"
+        );
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
         assert_eq!(fs::read_to_string(started).unwrap(), format!("{session}\n"));
-        assert_eq!(state.session_queue(session)[0].id, second.id);
+        assert_eq!(json!(state.session_queue(session)), json!([second]));
+        assert_eq!(state.session_queue(late_session), vec![late]);
     }
 
     #[cfg(unix)]
