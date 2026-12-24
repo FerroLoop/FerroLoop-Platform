@@ -360,8 +360,8 @@ fn deliver_to_muse_route(
             candidates.push(p.to_string());
         }
         for target in &candidates {
-            if tmux_target_alive(target) {
-                return deliver_via_tmux_paste(target, text);
+            if let Some(pane) = resolve_tmux_pane(target) {
+                return deliver_via_tmux_paste(&pane, text);
             }
         }
     }
@@ -417,8 +417,8 @@ fn deliver_to_grok_route(
             candidates.push(t.to_string());
         }
         for target in &candidates {
-            if tmux_target_alive(target) {
-                return deliver_via_tmux_paste(target, text);
+            if let Some(pane) = resolve_tmux_pane(target) {
+                return deliver_via_tmux_paste(&pane, text);
             }
         }
     }
@@ -1260,15 +1260,29 @@ fn tmux_bin() -> PathBuf {
 }
 
 fn tmux_target_alive(target: &str) -> bool {
-    let Ok(out) = Command::new(tmux_bin())
+    tmux_display_pane(target).is_some()
+}
+
+fn tmux_display_pane(target: &str) -> Option<String> {
+    let out = Command::new(tmux_bin())
         .args(["display-message", "-p", "-t", target, "#{pane_id}"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .output()
-    else {
-        return false;
-    };
-    out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
+        .ok()?;
+    let pane = String::from_utf8_lossy(&out.stdout);
+    let pane = pane.trim();
+    (out.status.success() && !pane.is_empty()).then(|| pane.to_string())
+}
+
+/// Resolve a mutable tmux target once so each command uses the same pane.
+fn resolve_tmux_pane(target: &str) -> Option<String> {
+    tmux_display_pane(target).filter(|pane| is_tmux_pane_id(pane))
+}
+
+fn is_tmux_pane_id(pane: &str) -> bool {
+    pane.strip_prefix('%')
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn deliver_via_tmux_paste(target: &str, text: &str) -> Result<(), String> {
@@ -1371,11 +1385,7 @@ pub fn is_owner_sender(sender_name: &str) -> bool {
 fn claude_live_tmux_pane(key_json: &serde_json::Value) -> Option<String> {
     let raw = key_json.get("tmux")?.as_str()?.trim();
     let pane = raw.rsplit('.').next()?;
-    let digits = pane.strip_prefix('%')?;
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    tmux_target_alive(pane).then(|| pane.to_string())
+    (is_tmux_pane_id(pane) && tmux_target_alive(pane)).then(|| pane.to_string())
 }
 
 /// The body pasted into a terminal for an operator prompt: the FerroDeck prefix, unless the body
@@ -1766,6 +1776,70 @@ mod tests {
     }
 
     #[test]
+    fn muse_and_grok_paste_into_the_pane_resolved_before_a_label_moves() {
+        let _tmux_lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let deliveries = tmp.path().join("deliveries");
+        let pane_for_label = tmp.path().join("pane-for-label");
+        let tmux = write_script(
+            tmp.path(),
+            "moving-tmux.sh",
+            &format!(
+                r#"
+case "$1" in
+    display-message)
+        cat "{pane_for_label}"
+        printf '%%10\n' > "{pane_for_label}"
+        ;;
+    load-buffer)
+        cat >/dev/null
+        ;;
+    paste-buffer|send-keys|capture-pane)
+        command=$1
+        while [ "$1" != "-t" ]; do shift; done
+        target=$2
+        if [ "$target" = "agents:active" ]; then
+            target=$(cat "{pane_for_label}")
+        fi
+        printf '%s %s\n' "$command" "$target" >> "{deliveries}"
+        if [ "$command" = capture-pane ]; then
+            echo "[Pasted Content 4 chars]"
+        fi
+        ;;
+esac
+"#,
+                deliveries = deliveries.display(),
+                pane_for_label = pane_for_label.display(),
+            ),
+        );
+        let _env = EnvGuard::set("FL_WIRE_TMUX_BIN", &tmux);
+        let label = Some("agents:active".into());
+        for route in [
+            VendorRoute::Muse {
+                session_id: "muse-test".into(),
+                cwd: None,
+                tmux_target: label.clone(),
+                tmux_pane: None,
+            },
+            VendorRoute::Grok {
+                session_id: "grok-test".into(),
+                cwd: None,
+                tmux_target: label,
+                tmux_pane: None,
+            },
+        ] {
+            fs::write(&deliveries, "").unwrap();
+            fs::write(&pane_for_label, "%9\n").unwrap();
+            dispatch_operator_prompt_to_route(&route, "owner", "test").unwrap();
+            assert_eq!(
+                fs::read_to_string(&deliveries).unwrap(),
+                "paste-buffer %9\nsend-keys %9\ncapture-pane %9\nsend-keys %9\n",
+                "{route:?}"
+            );
+        }
+    }
+
+    #[test]
     fn muse_and_grok_dispatch_invokes_configured_binaries_with_expected_args() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1880,8 +1954,8 @@ mod tests {
         let tmux_cmds = fs::read_to_string(&tmux_out).unwrap();
         assert!(tmux_cmds.contains("display-message -p -t muse:felicia #{pane_id}"));
         assert!(tmux_cmds.contains("load-buffer -b fl-wire-muse-"));
-        assert!(tmux_cmds.contains("-t muse:felicia"));
-        assert!(tmux_cmds.contains("send-keys -t muse:felicia Enter"));
+        assert!(tmux_cmds.contains("-t %9"));
+        assert!(tmux_cmds.contains("send-keys -t %9 Enter"));
         let pasted_stdin = fs::read_to_string(&tmux_stdin_out).unwrap();
         assert_eq!(pasted_stdin.trim(), "Hello Felicia via tmux");
 
