@@ -2372,7 +2372,8 @@ fn exact_queue_ack() -> Value {
     json!({"id": 3, "result": {"queuedSubmission": {
         "id": "019bd66b-0c00-7333-8222-000000000001",
         "clientUserMessageId": MESSAGE_ID,
-        "input": [{"type": "text", "text": EXACT_TEXT}],
+        "input": [{"type": "text", "text": EXACT_TEXT, "text_elements": []}],
+        "responsesapiClientMetadata": null,
     }}})
 }
 
@@ -2477,8 +2478,23 @@ fn exact_queue_uncertain_ack_never_replays() {
     wrong_thread["result"]["threadId"] = json!("another-thread");
     let mut bad_id = exact_queue_ack();
     bad_id["result"]["queuedSubmission"]["id"] = json!(" ");
-    let mut bad_input = exact_queue_ack();
-    bad_input["result"]["queuedSubmission"]["input"] = Value::Null;
+    let malformed_inputs = [
+        Value::Null,
+        json!([]),
+        json!([null]),
+        json!([{"type": "text", "text": format!("{EXACT_TEXT} ")}]),
+        json!([{"type": "image", "text": EXACT_TEXT}]),
+        json!([{"text": EXACT_TEXT}]),
+        json!([{"type": "text", "text": null}]),
+        json!([{"type": "text", "text": EXACT_TEXT, "text_elements": null}]),
+        json!([{"type": "text", "text": EXACT_TEXT}, null]),
+    ]
+    .into_iter()
+    .map(|input| {
+        let mut reply = exact_queue_ack();
+        reply["result"]["queuedSubmission"]["input"] = input;
+        reply.to_string()
+    });
     for reply in [
         String::new(),
         "{".into(),
@@ -2486,7 +2502,6 @@ fn exact_queue_uncertain_ack_never_replays() {
         wrong_echo.to_string(),
         wrong_thread.to_string(),
         bad_id.to_string(),
-        bad_input.to_string(),
         exact_queue_ack().to_string().replacen(
             "\"clientUserMessageId\":",
             "\"clientUserMessageId\":\"other\",\"clientUserMessageId\":",
@@ -2494,7 +2509,10 @@ fn exact_queue_uncertain_ack_never_replays() {
         ),
         json!({"id": 3, "error": {"code": -32600, "message": EXACT_TEXT}}).to_string(),
         json!({"id": 3, "error": {"code": -32603, "message": EXACT_TEXT}}).to_string(),
-    ] {
+    ]
+    .into_iter()
+    .chain(malformed_inputs)
+    {
         let (result, log) = exact_exchange(
             CodexExactPromptIntent::Ordinary,
             "0.177.1",

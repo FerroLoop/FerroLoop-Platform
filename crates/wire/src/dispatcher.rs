@@ -649,7 +649,13 @@ pub fn push_exact_codex_operator_prompt(
             not_submitted("Codex app-server control socket is unavailable.".into())
         }
     };
-    let socket = resolve_codex_steer_socket().map_err(socket_unavailable)?;
+    let socket = crate::codex_control::resolve_journal_control_socket().map_err(|error| {
+        socket_unavailable(CodexSteerError::Refused {
+            stage: CodexSteerStage::Connect,
+            reason: CodexSteerRefusalReason::Transport,
+            message: error.to_string(),
+        })
+    })?;
     let endpoint = CodexQueueEndpoint::capture_socket(socket).ok_or_else(|| {
         socket_unavailable(CodexSteerError::Refused {
             stage: CodexSteerStage::Connect,
@@ -673,17 +679,21 @@ pub fn push_exact_codex_operator_prompt(
         body,
         &message_id.to_string(),
         native_intent,
+        || {
+            endpoint
+                .is_current()
+                .then_some(())
+                .ok_or_else(|| std::io::Error::other("Codex control socket identity changed"))
+        },
     ) {
-        Ok(CodexExactPromptAck::Queued) if endpoint.is_current() => Ok((
+        Ok(CodexExactPromptAck::Queued) => Ok((
             OperatorPromptOutcome::VendorQueued,
-            Some(CodexNativeQueueReceipt {
+            endpoint.is_current().then(|| CodexNativeQueueReceipt {
                 thread_id: thread_id.to_owned(),
                 endpoint,
             }),
         )),
-        Ok(CodexExactPromptAck::Queued) | Err(CodexExactPromptError::QueueUnconfirmed) => {
-            Err(unconfirmed().into())
-        }
+        Err(CodexExactPromptError::QueueUnconfirmed) => Err(unconfirmed().into()),
         Ok(CodexExactPromptAck::Steered(ack)) => Ok((
             OperatorPromptOutcome::AppServerAccepted {
                 turn_id: ack.turn_id,
@@ -12885,6 +12895,93 @@ mod tests {
             OperatorPromptOutcome::VendorQueued
         );
         assert!(fs::read_to_string(out).unwrap().contains("ordinary"));
+    }
+
+    #[test]
+    fn journal_queue_uses_its_own_socket_and_keeps_ack_after_path_replacement() {
+        use crate::codex_control::fake_server;
+
+        let _lock = CODEX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let (bin, out) = fake_codex_queue_bin(tmp.path());
+        let _bin = EnvGuard::set("FL_WIRE_CODEX_BIN", &bin);
+        let _home = EnvGuard::set("CODEX_HOME", tmp.path());
+        let _control = EnvGuard::remove("FL_WIRE_CODEX_CONTROL_SOCK");
+        let default_socket = tmp.path().join(codex_delivery::CODEX_CONTROL_SOCKET_REL);
+        let explicit_socket = tmp.path().join("explicit.sock");
+        let attempt = uuid::Uuid::from_u128(1);
+        let route = codex_route("journal-thread");
+        let send = || {
+            push_exact_codex_operator_prompt(
+                route.codex_binding().unwrap(),
+                "journal fixture",
+                OperatorPromptIntent::Ordinary,
+                Some(attempt),
+            )
+        };
+
+        for (socket, replace) in [(&default_socket, false), (&explicit_socket, true)] {
+            let _explicit = replace.then(|| EnvGuard::set("FL_WIRE_CODEX_CONTROL_SOCK", socket));
+            let server_socket = socket.clone();
+            let server = fake_server::spawn_at(socket, move |c| {
+                c.handshake();
+                assert_eq!(c.expect_json()["method"], "initialize");
+                c.send_text(r#"{"id":1,"result":{"userAgent":"codex/0.177.1"}}"#);
+                assert_eq!(c.expect_json()["method"], "initialized");
+                assert_eq!(c.expect_json()["params"]["threadId"], "journal-thread");
+                c.send_text(r#"{"id":2,"result":{"thread":{"id":"journal-thread","status":{"type":"idle"}}}}"#);
+                let call = c.expect_json();
+                assert_eq!(call["method"], "thread/queue/add");
+                assert_eq!(call["params"]["clientUserMessageId"], attempt.to_string());
+                assert_eq!(
+                    call["params"]["input"],
+                    serde_json::json!([
+                        {"type": "text", "text": "journal fixture"}
+                    ])
+                );
+                let replacement = replace.then(|| {
+                    fs::remove_file(&server_socket).unwrap();
+                    let listener = std::os::unix::net::UnixListener::bind(&server_socket).unwrap();
+                    listener.set_nonblocking(true).unwrap();
+                    listener
+                });
+                c.send_text(
+                    &serde_json::json!({"id": 3, "result": {"queuedSubmission": {
+                        "id": "native-id",
+                        "clientUserMessageId": attempt,
+                        "input": [{"type": "text", "text": "journal fixture", "text_elements": []}],
+                        "responsesapiClientMetadata": null,
+                    }}})
+                    .to_string(),
+                );
+                c.drain_until_eof();
+                if let Some(listener) = replacement {
+                    assert_eq!(
+                        listener.accept().unwrap_err().kind(),
+                        std::io::ErrorKind::WouldBlock
+                    );
+                }
+            });
+            let result = send();
+            server.join().unwrap();
+            let (outcome, receipt) = result.unwrap();
+            assert_eq!(outcome, OperatorPromptOutcome::VendorQueued);
+            assert_eq!(
+                receipt.as_ref().map(|r| &r.endpoint.socket),
+                (!replace).then_some(socket)
+            );
+        }
+
+        // The explicit replacement exists but was never registered as a fixture.
+        // Wire must not fall back to the default socket or the queue executable.
+        let _explicit = EnvGuard::set("FL_WIRE_CODEX_CONTROL_SOCK", &explicit_socket);
+        assert!(matches!(
+            send(),
+            Err(ExactCodexOperatorPromptError::Delivery(
+                OperatorPromptError::CodexQueueNotSpawned { .. }
+            ))
+        ));
+        assert!(!out.exists());
     }
 
     #[test]

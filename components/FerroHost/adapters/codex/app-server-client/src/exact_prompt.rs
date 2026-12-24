@@ -277,9 +277,23 @@ fn queue_add(
     let result = match conn.await_exact_rpc_reply(ADD_ID, ADD_METHOD) {
         Ok(Ok(result)) => {
             let ack = &result["queuedSubmission"];
+            let echoed_text = ack["input"]
+                .as_array()
+                .and_then(|items| match items.as_slice() {
+                    [item] => item.as_object(),
+                    _ => None,
+                })
+                .filter(|item| {
+                    item.get("type").and_then(Value::as_str) == Some("text")
+                        && item
+                            .get("text_elements")
+                            .is_none_or(|elements| elements.as_array().is_some_and(Vec::is_empty))
+                })
+                .and_then(|item| item.get("text"))
+                .and_then(Value::as_str);
             if ack["id"].as_str().is_some_and(valid_submission_id)
                 && ack["clientUserMessageId"].as_str() == Some(message_id)
-                && ack["input"].is_array()
+                && echoed_text == Some(text)
                 && [result.get("threadId"), ack.get("threadId")]
                     .into_iter()
                     .flatten()

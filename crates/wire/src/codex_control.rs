@@ -80,6 +80,15 @@ pub(crate) fn resolve_control_socket_for_home(
     )
 }
 
+/// Journal delivery speaks directly to the control socket and uses no queue binary.
+pub(crate) fn resolve_journal_control_socket() -> Result<PathBuf, CodexControlSocketError> {
+    resolve_codex_control_socket_path(
+        env::var_os("FL_WIRE_CODEX_CONTROL_SOCK").as_deref(),
+        env::var_os(CODEX_HOME_ENV).as_deref(),
+        env::var_os("HOME").as_deref(),
+    )
+}
+
 #[cfg(unix)]
 struct CodexReadSession {
     ws: crate::ws::WsStream,
@@ -421,6 +430,7 @@ pub(crate) fn submit_exact_prompt(
     text: &str,
     message_id: &str,
     intent: CodexExactPromptIntent,
+    check_identity: impl FnOnce() -> io::Result<()>,
 ) -> Result<CodexExactPromptAck, CodexExactPromptError> {
     client::submit_exact_prompt(
         sock,
@@ -429,7 +439,10 @@ pub(crate) fn submit_exact_prompt(
         message_id,
         intent,
         STEER_TIMEOUT,
-        check_socket,
+        |path| {
+            check_socket(path)?;
+            check_identity()
+        },
     )
 }
 
