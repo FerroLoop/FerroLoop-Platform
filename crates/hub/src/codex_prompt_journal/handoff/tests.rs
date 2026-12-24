@@ -684,6 +684,47 @@ fn prepare_rejects_destinations_that_occupy_metadata_names() {
 }
 
 #[test]
+fn prepare_rejects_vacant_migration_and_owner_witness_names() {
+    let mut fixture = Fixture::unbound();
+    let [_, logical] = OwnerClaim::paths(&fixture.destination);
+    fixture.logical = logical;
+    let alias = fl_store::physical_path(&fixture.logical, fl_store::BackendKind::Ferro);
+    let physical = fixture.root.path().join("physical.fls");
+    fs::write(&physical, b"a quiesced Store witness fixture").unwrap();
+    symlink(&physical, &alias).unwrap();
+    fixture.stage();
+
+    let migration_lock = fl_store::MigrationLock::path_for(&physical);
+    let [_, alias_witness] = OwnerClaim::paths(&alias);
+    let evidence = fixture.evidence();
+    let claims = OwnerClaim::paths(&physical).map(|path| (fs::read(&path).unwrap(), path));
+    for destination in [migration_lock, alias_witness, fixture.destination.clone()] {
+        assert!(!entry_exists(&destination).unwrap());
+        for claim in OwnerClaim::paths(&destination) {
+            assert!(!entry_exists(&claim).unwrap());
+        }
+        let error = fixture
+            .operation(CodexJournalAction::PrepareMove(destination.clone()))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("conflicts with Codex journal or Store metadata"),
+            "{destination:?}: {error}"
+        );
+        for claim in OwnerClaim::paths(&destination) {
+            assert!(!entry_exists(&claim).unwrap());
+        }
+        assert!(!entry_exists(&destination).unwrap());
+        assert_eq!(fixture.evidence(), evidence);
+        for (bytes, path) in &claims {
+            assert_eq!(&fs::read(path).unwrap(), bytes);
+        }
+        assert!(super::super::open_workspace_journal(&fixture.hub()).is_ok());
+    }
+}
+
+#[test]
 fn prepare_refuses_history_growth_before_reserving_a_name_or_changing_evidence() {
     let fixture = Fixture::new();
     let operation = fixture.prepare();

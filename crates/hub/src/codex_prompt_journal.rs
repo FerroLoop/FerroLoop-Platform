@@ -595,8 +595,16 @@ impl EncodedCheckpoint {
         authority.publish_bytes(CHECKPOINT, &self.inner)?;
         authority.verify_link()?;
         staged.persist(path).map_err(|error| error.error)?;
-        parent.sync_all()
+        sync_witness_parent(&parent)
     }
+}
+
+fn sync_witness_parent(parent: &File) -> io::Result<()> {
+    #[cfg(test)]
+    if tests::FAIL_WITNESS_PARENT_SYNC.get() {
+        return Err(io::Error::other("injected witness parent sync failure"));
+    }
+    parent.sync_all()
 }
 
 fn establish(
@@ -674,6 +682,10 @@ fn open_workspace_journal(state: &HubState) -> io::Result<Journal> {
     let checkpoint = journal.admission_checkpoint()?;
     let binding_dir = journal.authority.child(BINDING_DIR, false)?;
     journal.verify_binding(&workspace, &binding_dir, &checkpoint)?;
+    if checkpoint.move_record.is_some() {
+        // Agreement is visible before the terminal witness rename is durable.
+        handoff::sync_checkpoint(&journal.authority)?;
+    }
     binding_dir.open_private(BINDING)?.sync_all()?;
     binding_dir.directory.sync_all()?;
     Ok(journal)

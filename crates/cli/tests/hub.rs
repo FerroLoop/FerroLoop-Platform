@@ -1694,12 +1694,15 @@ mod codex_journal_move {
                 r#"{{"version":2,"authority_path":{authority_bytes},"checkpoint_digest":{digest},"checkpoint":{checkpoint}}}"#,
             ),
         );
-        private_file(
-            &store.with_file_name("store.fls.codex-direct.owner-claim"),
-            format!(
-                r#"{{"version":1,"hub_id":"{hub_id}","owner":{owner},"authority":{authority_bytes}}}"#
-            ),
+        let claim = format!(
+            r#"{{"version":1,"hub_id":"{hub_id}","owner":{owner},"authority":{authority_bytes}}}"#,
         );
+        for name in [
+            "store.fls.codex-direct.owner-claim",
+            "store.fls.codex-direct.owner-claim.witness",
+        ] {
+            private_file(&store.with_file_name(name), &claim);
+        }
     }
 
     #[test]

@@ -2469,6 +2469,109 @@ fn bulk_compact_obeys_workspace_move_gate() {
     check_compact_workspace_move_gate(CompactEntry::Bulk);
 }
 
+thread_local! {
+    pub(super) static FAIL_WITNESS_PARENT_SYNC: std::cell::Cell<bool> = const {
+        std::cell::Cell::new(false)
+    };
+}
+
+#[test]
+fn compact_requires_durable_terminal_store_move_with_visible_checkpoint() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    install_route(&hub, THREAD, Uuid::now_v7());
+    let opened = journal(&hub);
+    let intent = opened.stage(THREAD, "a".repeat(64)).unwrap();
+    let authority = opened.authority.path.clone();
+    let journal_file = opened.files.path.join("journal.json");
+    drop(opened);
+    let logical = &hub.config.store_path;
+    let operation = handoff::codex_journal(
+        logical,
+        handoff::CodexJournalAction::PrepareMove(tmp.path().join("moved.fls")),
+    )
+    .unwrap()
+    .operation_id
+    .unwrap();
+    let abort =
+        || handoff::codex_journal(logical, handoff::CodexJournalAction::AbortMove(operation));
+    FAIL_WITNESS_PARENT_SYNC.set(true);
+    let error = abort().unwrap_err();
+    assert_eq!(error.to_string(), "injected witness parent sync failure");
+
+    let checkpoint_bytes = || fs::read(authority.join("checkpoint.json")).unwrap();
+    let witness_bytes = || fs::read(witness_path(&authority)).unwrap();
+    let terminal = (
+        checkpoint_bytes(),
+        witness_bytes(),
+        fs::read(&journal_file).unwrap(),
+    );
+    let (dir, _) = PrivateDirectory::open(authority.clone(), false)
+        .unwrap()
+        .unwrap();
+    // Reading the checkpoint proves agreement with the sibling witness.
+    assert!(Checkpoint::read(&dir).is_ok_and(|copy| copy.phase == CheckpointPhase::Ready));
+    drop(dir);
+    let recorded = handoff::codex_journal(logical, handoff::CodexJournalAction::Status).unwrap();
+    assert_eq!(recorded.phase, "aborted");
+    assert_eq!(recorded.operation_id, Some(operation));
+    assert_eq!(recorded.pending_count, Some(1));
+    assert!(recorded.recorded_result);
+    assert!(abort().unwrap().recorded_result);
+
+    let next = tmp.path().join("next.fls");
+    let error = handoff::codex_journal(
+        logical,
+        handoff::CodexJournalAction::PrepareMove(next.clone()),
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "injected witness parent sync failure");
+    for path in OwnerClaim::paths(&next) {
+        assert!(!entry_exists(&path).unwrap());
+    }
+
+    let restarted = HubState::new(hub.config.clone());
+    let socket = tmp.path().join("compact.sock");
+    let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let entry = CompactEntry::Direct;
+    entry.assert_refused(entry.call(&restarted));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let notice = observe_http(&restarted, OWNER).json_value().unwrap();
+    assert_eq!(notice["codex_direct_journal_available"], true);
+    assert_eq!(notice["codex_direct_journal"]["pending"], json!([intent]));
+    assert_eq!(
+        notice["unconfirmed_dispatches"][0]["id"],
+        json!(intent.attempt_id)
+    );
+    assert_eq!(
+        (
+            checkpoint_bytes(),
+            witness_bytes(),
+            fs::read(&journal_file).unwrap()
+        ),
+        terminal
+    );
+
+    FAIL_WITNESS_PARENT_SYNC.set(false);
+    drop(listener);
+    fs::remove_file(&socket).unwrap();
+    assert_compact_under_shared_authority(entry, &restarted, &socket);
+    assert_eq!(
+        (
+            checkpoint_bytes(),
+            witness_bytes(),
+            fs::read(&journal_file).unwrap()
+        ),
+        terminal
+    );
+}
+
 #[test]
 fn first_use_compact_bootstraps_authority_before_vendor_io() {
     let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());

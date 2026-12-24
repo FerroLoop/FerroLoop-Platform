@@ -27,8 +27,8 @@ use super::{
     BINDING_DIR, Binding, CHECKPOINT, Checkpoint, CheckpointPhase, JOURNAL, JOURNAL_DIR, Journal,
     LockMode, MARKER, MAX_BYTES, OwnerClaim, PrivateDirectory, STAGING, Snapshot, StoreOwner,
     Workspace, append_suffix, authority_path, entry_exists, open_private_sidecar,
-    open_sidecar_parent, read_bounded_json, require_absent, sidecar_path, unclaimed_owner,
-    unsafe_journal, verify_private_file, witness_path,
+    open_sidecar_parent, read_bounded_json, require_absent, sidecar_path, sync_witness_parent,
+    unclaimed_owner, unsafe_journal, verify_private_file, witness_path,
 };
 
 /// A local journal operation. The logical Store path uses the Hub's configuration.
@@ -522,12 +522,12 @@ fn store_names(binding: &Binding, record: Option<&MoveRecord>) -> Vec<Vec<u8>> {
     names
 }
 
-fn sync_checkpoint(authority: &PrivateDirectory) -> io::Result<()> {
+pub(super) fn sync_checkpoint(authority: &PrivateDirectory) -> io::Result<()> {
     let witness = witness_path(&authority.path);
     authority.open_private(CHECKPOINT)?.sync_all()?;
     authority.directory.sync_all()?;
     open_private_sidecar(&witness)?.sync_all()?;
-    open_sidecar_parent(&witness)?.sync_all()
+    sync_witness_parent(&open_sidecar_parent(&witness)?)
 }
 
 /// Inspect local journal state or certify an operator-performed offline Store move.
@@ -649,16 +649,19 @@ fn check_offline(
     Ok(())
 }
 
-fn store_artifacts(store: &Path) -> io::Result<[PathBuf; 7]> {
+fn store_artifacts(store: &Path) -> io::Result<[PathBuf; 9]> {
     let legacy = sidecar_path(store)?;
     let authority = authority_path(store)?;
+    let [claim, claim_witness] = OwnerClaim::paths(store);
     Ok([
         append_suffix(&legacy, ".binding"),
         legacy,
         witness_path(&authority),
         authority,
-        OwnerClaim::path(store),
+        claim,
+        claim_witness,
         append_suffix(store, ".restore-guard"),
+        fl_store::MigrationLock::path_for(store),
         fl_store::default_socket_path_for_store(store),
     ])
 }
@@ -816,6 +819,10 @@ fn prepare(
         check_unpublished(&journal.authority)?;
         check_unpublished(&journal.files)?;
         return sync_checkpoint(&journal.authority);
+    }
+    if record.is_some() {
+        // Make the previous terminal publication durable before superseding it.
+        sync_checkpoint(&journal.authority)?;
     }
     let mut prior_locations = record
         .map(|record| record.locations().cloned().collect::<Vec<_>>())
