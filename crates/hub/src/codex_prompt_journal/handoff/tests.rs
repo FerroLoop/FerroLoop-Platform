@@ -265,6 +265,51 @@ fn served_move_allows_offline_prepare_but_never_embedded_completion() {
 }
 
 #[test]
+fn prepare_rejects_candidate_claim_at_served_endpoint() {
+    assert_prepare_rejects_claim_at_served_endpoint(0);
+}
+
+#[test]
+fn prepare_rejects_candidate_claim_witness_at_served_endpoint() {
+    assert_prepare_rejects_claim_at_served_endpoint(1);
+}
+
+fn assert_prepare_rejects_claim_at_served_endpoint(member: usize) {
+    let fixture = Fixture::unbound();
+    let claims = OwnerClaim::paths(&fixture.destination);
+    let endpoint = &claims[member];
+    let default_socket = fl_store::default_socket_path_for_store(&fixture.logical);
+    let mut server = fl_store::FerroStoreServer::bind_unix(
+        endpoint,
+        fl_store::FerroStore::open(&fixture.logical).unwrap(),
+    )
+    .unwrap();
+    symlink(endpoint, &default_socket).unwrap();
+    fixture.stage();
+    let evidence = fixture.evidence();
+
+    server.shutdown().unwrap();
+    drop(server);
+    fs::remove_file(&default_socket).unwrap();
+    let claims_present = || claims.each_ref().map(|path| entry_exists(path).unwrap());
+    assert_eq!(claims_present(), [false, false]);
+
+    let error = fixture
+        .operation(CodexJournalAction::PrepareMove(fixture.destination.clone()))
+        .unwrap_err();
+    assert_eq!(fixture.evidence(), evidence);
+    assert_eq!(
+        claims_present(),
+        [false, false],
+        "prepare left candidate claim files after refusing {endpoint:?}: {error}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "Store destination conflicts with Codex journal or Store metadata"
+    );
+}
+
+#[test]
 fn prepare_refuses_an_ambiguous_endpoint_at_the_canonical_source() {
     let fixture = Fixture::unbound();
     let physical = fixture.root.path().join("physical.fls");

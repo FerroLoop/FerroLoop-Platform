@@ -675,13 +675,11 @@ fn check_destination(
     names: &[Vec<u8>],
 ) -> io::Result<()> {
     let conflict = || refused("Store destination conflicts with Codex journal or Store metadata");
+    let endpoint = binding.endpoint.as_deref().map(byte_path);
     if destination.starts_with(&journal.authority.path)
         || destination == workspace.logical
         || destination == configured.path
-        || binding
-            .endpoint
-            .as_deref()
-            .is_some_and(|path| destination == byte_path(path))
+        || endpoint == Some(destination)
         || (destination.parent() == journal.authority.path.parent()
             && destination
                 .file_name()
@@ -690,6 +688,13 @@ fn check_destination(
         return Err(conflict());
     }
     let destination_artifacts = store_artifacts(destination)?;
+    if endpoint.is_some_and(|endpoint| {
+        destination_artifacts
+            .iter()
+            .any(|path| endpoint.starts_with(path))
+    }) {
+        return Err(conflict());
+    }
     for name in names.iter().map(|name| byte_path(name)) {
         if store_artifacts(name)?
             .iter()
