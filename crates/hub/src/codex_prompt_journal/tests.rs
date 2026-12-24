@@ -2332,6 +2332,8 @@ fn assert_compact_under_shared_authority(entry: CompactEntry, hub: &HubState, so
     let listener = UnixListener::bind(socket).unwrap();
     listener.set_nonblocking(true).unwrap();
     let journal_path = journal_path(hub).unwrap();
+    let mut route_lock_path = hub.route_files().primary().into_os_string();
+    route_lock_path.push(".registration.lock");
     let server = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(5);
         let stream = loop {
@@ -2355,7 +2357,12 @@ fn assert_compact_under_shared_authority(entry: CompactEntry, hub: &HubState, so
                         workspace.try_lock(),
                         Err(TryLockError::WouldBlock)
                     ));
+                    workspace.try_lock_shared().unwrap();
                     File::open(&journal_path).unwrap().try_lock().unwrap();
+                    assert!(matches!(
+                        File::open(&route_lock_path).unwrap().try_lock(),
+                        Err(TryLockError::WouldBlock)
+                    ));
                 }
                 method => panic!("unexpected Codex method {method}"),
             }
@@ -2573,6 +2580,188 @@ fn compact_requires_durable_terminal_store_move_with_visible_checkpoint() {
 }
 
 #[test]
+fn bulk_compact_refuses_replaced_registration_before_workspace_admission() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for replacement in [THREAD, OTHER] {
+        let tmp = private_dir();
+        let hub = std::sync::Arc::new(state(&tmp));
+        install_route(&hub, THREAD, Uuid::now_v7());
+        let socket = tmp.path().join("no-native-control.sock");
+        let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+
+        let writer = hub.clone();
+        crate::api::after_next_bulk_compact_selection(move || {
+            install_route(&writer, replacement, Uuid::now_v7());
+            crate::discovery::note_route_file_scan(writer.route_files(), Instant::now());
+        });
+
+        let response = CompactEntry::Bulk.call(&hub);
+        let observation = observe(&hub);
+        assert!(
+            observation.available && observation.snapshot.is_none(),
+            "stale bulk selection reached workspace admission: {response}"
+        );
+        assert_eq!(response["total"], 1);
+        assert_eq!(response["succeeded"], 0);
+        assert_eq!(
+            response["results"],
+            json!([{"session_id": THREAD, "ok": false, "error": Refusal::Route.to_string()}])
+        );
+    }
+}
+
+#[test]
+fn bulk_compact_keeps_generic_delivery_and_refuses_cross_vendor_fallback() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    install_route(&hub, THREAD, Uuid::now_v7());
+    let socket = tmp.path().join("no-native-control.sock");
+    let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+
+    let webhook = tmp.path().join("generic.sock");
+    let listener = UnixListener::bind(&webhook).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let fallback = tmp.path().join("fallback.sock");
+    let fallback_listener = UnixListener::bind(&fallback).unwrap();
+    fallback_listener.set_nonblocking(true).unwrap();
+    let path = hub.route_files().primary();
+    let mut routes = RouteTable::load(Some(&path));
+    routes.upsert(
+        "generic",
+        VendorRoute::Webhook {
+            socket_path: webhook,
+        },
+        stamp::now(),
+    );
+    let replaced = tmp.path().join("replaced.sock");
+    let _replaced_listener = UnixListener::bind(&replaced).unwrap();
+    routes.upsert(
+        "replaced",
+        VendorRoute::Webhook {
+            socket_path: replaced,
+        },
+        stamp::now(),
+    );
+    routes.save(Some(&path)).unwrap();
+    crate::api::after_next_bulk_compact_selection(move || {
+        routes.entries.remove("seat");
+        routes.upsert(
+            "seat",
+            VendorRoute::Webhook {
+                socket_path: fallback,
+            },
+            stamp::now(),
+        );
+        routes.entries.remove("replaced");
+        routes.upsert(
+            "replaced",
+            VendorRoute::codex(OTHER.into(), None),
+            stamp::now(),
+        );
+        routes.save(Some(&path)).unwrap();
+    });
+
+    let response = CompactEntry::Bulk.call(&hub);
+    assert_eq!(response["total"], 3, "{response}");
+    assert_eq!(response["succeeded"], 1, "{response}");
+    let results = response["results"].as_array().unwrap();
+    assert!(results.contains(&json!({"session_id": "webhook-generic", "ok": true})));
+    assert!(results.contains(
+        &json!({"session_id": THREAD, "ok": false, "error": Refusal::Route.to_string()})
+    ));
+    assert!(results.contains(
+        &json!({"session_id": "webhook-replaced", "ok": false, "error": Refusal::Route.to_string()})
+    ));
+    let (stream, _) = listener.accept().unwrap();
+    let event: Value = serde_json::from_reader(stream).unwrap();
+    assert_eq!(event["kind"], "operator_prompt");
+    assert_eq!(event["body"], "/compact");
+    assert_eq!(
+        fallback_listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let observation = observe(&hub);
+    assert!(observation.available);
+    assert!(observation.snapshot.is_none());
+}
+
+#[test]
+fn pristine_authority_contender_cannot_lock_before_creator_publishes() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let workspace = Workspace::from_hub(&hub).unwrap();
+    let path = authority_path(&workspace.logical).unwrap();
+    let (created, wait_for_mkdir) = std::sync::mpsc::channel();
+    let (resume, wait_for_contender) = std::sync::mpsc::channel();
+
+    let (contender, creation) = std::thread::scope(|scope| {
+        let creator = scope.spawn(|| {
+            AFTER_AUTHORITY_MKDIR.with_borrow_mut(|hook| {
+                *hook = Some(Box::new(move || {
+                    created.send(()).unwrap();
+                    wait_for_contender
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                }));
+            });
+            admit_control(&hub)
+        });
+        wait_for_mkdir.recv_timeout(Duration::from_secs(5)).unwrap();
+        let waiting_for_witness = path.is_dir() && !witness_path(&path).exists();
+        let contender = workspace.lock_authority(LockMode::Shared);
+        resume.send(()).unwrap();
+        let creation = creator.join().unwrap();
+        assert!(waiting_for_witness);
+        (contender, creation)
+    });
+    let refusal =
+        Refusal::from_admission_error(contender.err().expect("contender took the creator's lock"));
+    assert!(matches!(refusal, Refusal::Unavailable));
+    drop(creation.expect("creator could not establish authority"));
+
+    install_route(&hub, THREAD, Uuid::now_v7());
+    let socket = tmp.path().join("first-control.sock");
+    let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+    assert_compact_under_shared_authority(CompactEntry::Bulk, &hub, &socket);
+    let observation = observe(&hub);
+    assert!(observation.available);
+    assert!(observation.snapshot.unwrap().pending.is_empty());
+}
+
+#[test]
+fn missing_authority_witness_fences_control_without_reinitializing() {
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let opened = journal(&hub);
+    let pending = opened.stage(THREAD, "a".repeat(64)).unwrap();
+    let checkpoint = opened.authority.path.join(CHECKPOINT.to_str().unwrap());
+    let saved = fs::read(&checkpoint).unwrap();
+    let witness = witness_path(&opened.authority.path);
+    let saved_witness = fs::read(&witness).unwrap();
+    fs::remove_file(&witness).unwrap();
+    drop(opened);
+
+    for _ in 0..2 {
+        assert!(matches!(admit_control(&hub), Err(Refusal::Unavailable)));
+        let observation = observe(&hub);
+        assert!(!observation.available);
+        assert!(observation.snapshot.is_none());
+        assert!(!witness.exists());
+        assert_eq!(fs::read(&checkpoint).unwrap(), saved);
+    }
+
+    fs::write(&witness, saved_witness).unwrap();
+    fs::set_permissions(&witness, fs::Permissions::from_mode(0o600)).unwrap();
+    let observation = observe(&hub);
+    assert!(observation.available);
+    let pending_after_restore = observation.snapshot.unwrap().pending;
+    assert_eq!(pending_after_restore.len(), 1);
+    assert_eq!(pending_after_restore[0].attempt_id, pending.attempt_id);
+}
+
+#[test]
 fn first_use_compact_bootstraps_authority_before_vendor_io() {
     let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for entry in [CompactEntry::Direct, CompactEntry::Bulk] {
@@ -2598,9 +2787,20 @@ fn first_use_compact_bootstraps_authority_before_vendor_io() {
 }
 
 #[test]
-fn drain_retries_workspace_lock_contention_but_holds_unavailable_evidence() {
+fn workspace_admission_retries_only_automatic_drain_on_lock_contention() {
+    enum Fence {
+        Locked,
+        CorruptJournal,
+        PreparedMove,
+    }
     let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    for contended in [true, false] {
+    for (fence, send_now) in [
+        (Fence::Locked, false),
+        (Fence::Locked, true),
+        (Fence::CorruptJournal, false),
+        (Fence::PreparedMove, false),
+        (Fence::PreparedMove, true),
+    ] {
         let tmp = private_dir();
         let hub = state(&tmp);
         install_route(&hub, THREAD, Uuid::now_v7());
@@ -2614,35 +2814,83 @@ fn drain_retries_workspace_lock_contention_but_holds_unavailable_evidence() {
 
         let opened = journal(&hub);
         let primary = opened.files.path.join(JOURNAL.to_str().unwrap());
+        let checkpoint_path = opened.authority.path.join(CHECKPOINT.to_str().unwrap());
         let snapshot = fs::read(&primary).unwrap();
+        let mut checkpoint = saved_checkpoint(&opened);
         drop(opened);
         let workspace = Workspace::from_hub(&hub).unwrap();
-        let exclusive = if contended {
-            workspace.lock_authority(LockMode::Exclusive).unwrap()
-        } else {
-            fs::write(&primary, b"corrupt evidence").unwrap();
-            None
+        let exclusive = match fence {
+            Fence::Locked => workspace.lock_authority(LockMode::Exclusive).unwrap(),
+            Fence::CorruptJournal => {
+                fs::write(&primary, b"corrupt evidence").unwrap();
+                None
+            }
+            Fence::PreparedMove => {
+                let authority = workspace
+                    .lock_authority(LockMode::Exclusive)
+                    .unwrap()
+                    .unwrap();
+                checkpoint.phase = CheckpointPhase::MovePrepared {
+                    operation_id: Uuid::now_v7(),
+                    proof_digest: Sha256::digest(b"move proof fixture").into(),
+                };
+                checkpoint.publish(&authority).unwrap();
+                assert!(
+                    Checkpoint::read(&authority).is_ok_and(|published| published == checkpoint)
+                );
+                None
+            }
         };
 
         let (_socket, listener) = queue_listener(&tmp);
 
-        crate::api::drain_ready_session_queues(&hub);
+        if send_now {
+            let response = send_queued_now(&hub, item);
+            assert_eq!(response["delivery_stage"], "refused", "{response}");
+            assert_eq!(response["refusal_reason"], "codex_journal_unavailable");
+        } else {
+            crate::api::drain_ready_session_queues(&hub);
+        }
         assert_fixture_idle(&listener);
         let blocked = observe(&hub);
         assert!(!blocked.available);
         assert!(blocked.snapshot.unwrap().pending.is_empty());
         let rows = hub.session_queue(THREAD);
         assert_eq!(rows[0].id, item);
-        if contended {
-            assert_eq!(rows[0].delivery_state, crate::QueuedDeliveryState::Pending);
-            drop(exclusive);
-        } else {
-            assert_eq!(rows[0].delivery_state, crate::QueuedDeliveryState::Refused);
-            assert_eq!(fs::read(&primary).unwrap(), b"corrupt evidence");
-            fs::write(&primary, snapshot).unwrap();
+        let retries = matches!(fence, Fence::Locked) && !send_now;
+        assert_eq!(
+            rows[0].delivery_state,
+            if retries {
+                crate::QueuedDeliveryState::Pending
+            } else {
+                crate::QueuedDeliveryState::Refused
+            }
+        );
+        match fence {
+            Fence::Locked => drop(exclusive),
+            Fence::CorruptJournal => {
+                assert_eq!(fs::read(&primary).unwrap(), b"corrupt evidence");
+                fs::write(&primary, snapshot).unwrap();
+            }
+            Fence::PreparedMove => {
+                assert_eq!(
+                    fs::read(&checkpoint_path).unwrap(),
+                    bounded_json(&checkpoint).unwrap()
+                );
+                assert_eq!(fs::read(&primary).unwrap(), snapshot);
+                let authority = workspace
+                    .lock_authority(LockMode::Exclusive)
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    Checkpoint::read(&authority).is_ok_and(|published| published == checkpoint)
+                );
+                checkpoint.phase = CheckpointPhase::Ready;
+                checkpoint.publish(&authority).unwrap();
+            }
         }
 
-        let server = contended.then(|| {
+        let server = retries.then(|| {
             let listener = listener.try_clone().unwrap();
             std::thread::spawn(move || {
                 let deadline = Instant::now() + Duration::from_secs(5);
@@ -2665,7 +2913,7 @@ fn drain_retries_workspace_lock_contention_but_holds_unavailable_evidence() {
             })
         });
         crate::api::drain_ready_session_queues(&hub);
-        if contended {
+        if retries {
             assert!(hub.session_queue(THREAD).is_empty());
             server.unwrap().join().unwrap();
             let after = observe(&hub);

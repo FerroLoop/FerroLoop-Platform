@@ -232,6 +232,10 @@ impl Workspace {
             return Ok(None);
         };
         verify_private_ancestors(authority.path.parent().ok_or_else(unsafe_journal)?)?;
+        // The directory is visible before its creator can take the first lock.
+        // Only the creator can lock during that window. Checkpoint admission
+        // still verifies the witness under the lock.
+        open_private_sidecar(&witness_path(&authority.path))?;
         authority.lock_workspace(mode)?;
         Ok(Some(authority))
     }
@@ -644,6 +648,12 @@ fn unclaimed_owner(workspace: &Workspace, path: &Path) -> io::Result<StoreOwner>
     Ok(owner)
 }
 
+#[cfg(test)]
+thread_local! {
+    static AFTER_AUTHORITY_MKDIR: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
 fn initialize_authority(workspace: &Workspace, path: PathBuf) -> io::Result<()> {
     let owner = unclaimed_owner(workspace, &path)?;
     let snapshot = Snapshot::empty();
@@ -652,8 +662,15 @@ fn initialize_authority(workspace: &Workspace, path: PathBuf) -> io::Result<()> 
     // A claim without its authority is an interrupted initialization.
     OwnerClaim::reserve(&owner.path, &path, snapshot.hub_id)?;
     let (authority, created) = PrivateDirectory::open(path, true)?.ok_or_else(unsafe_journal)?;
-    authority.lock_workspace(LockMode::Exclusive)?;
-    if !created || workspace.owner()?.path != owner.path {
+    if !created {
+        return Err(unsafe_journal());
+    }
+    #[cfg(test)]
+    if let Some(hook) = AFTER_AUTHORITY_MKDIR.with_borrow_mut(Option::take) {
+        hook();
+    }
+    authority.lock(LockMode::Exclusive)?;
+    if workspace.owner()?.path != owner.path {
         return Err(unsafe_journal());
     }
     workspace.require_no_other_authority(&owner, &[])?;

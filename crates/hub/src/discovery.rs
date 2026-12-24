@@ -82,7 +82,7 @@ use fl_core::telemetry::AdapterKind;
 use fl_core::vendor_adapter::ModelContextLookup;
 use fl_exec::stamp;
 use fl_store::AnyStore;
-use fl_wire::identity::{RouteTable, VendorRoute, is_native_session_id};
+use fl_wire::identity::{RouteEntry, RouteTable, VendorRoute, is_native_session_id};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use walkdir::WalkDir;
@@ -982,9 +982,31 @@ pub(crate) fn discover_sessions_impl(
         snap,
         files.home_override,
         with_model_info,
-        discovered_route_table(files),
+        &discovered_route_table(files),
         None,
     )
+}
+
+/// Select the same live targets as session discovery, keeping each Codex
+/// registration from the snapshot that supplied its native thread.
+pub(crate) fn bulk_compact_targets(
+    snap: &DiscoveryStoreSnapshot,
+    files: RouteFiles<'_>,
+) -> Vec<(String, Option<String>, Option<RouteEntry>)> {
+    let routes = discovered_route_table(files);
+    discover_sessions_from_routes(snap, files.home_override, false, &routes, None)
+        .into_iter()
+        .filter(|session| session.source == "route")
+        .map(|session| {
+            let codex_registration = session
+                .persona
+                .as_deref()
+                .and_then(|persona| routes.entries.get(persona))
+                .filter(|entry| entry.route.codex_binding().is_some())
+                .cloned();
+            (session.id, session.persona, codex_registration)
+        })
+        .collect()
 }
 
 /// `true` when `route`'s native session id is in `banned`.
@@ -1057,7 +1079,7 @@ pub(crate) fn lookup_one_route_session(
         (seen.insert(id.clone()) && (id == requested || persona == requested))
             .then(|| persona.clone())
     })?;
-    discover_sessions_from_routes(snap, files.home_override, false, routes, Some(&persona))
+    discover_sessions_from_routes(snap, files.home_override, false, &routes, Some(&persona))
         .into_iter()
         .next()
 }
@@ -1066,7 +1088,7 @@ fn discover_sessions_from_routes(
     snap: &DiscoveryStoreSnapshot,
     home_override: Option<&Path>,
     with_model_info: bool,
-    routes: RouteTable,
+    routes: &RouteTable,
     only_persona: Option<&str>,
 ) -> Vec<DiscoveredSessionSummary> {
     let mut out = Vec::new();
@@ -12864,7 +12886,7 @@ not json
             &DiscoveryStoreSnapshot::default(),
             Some(home.path()),
             true,
-            routes,
+            &routes,
             None,
         );
         let find = |id: &str| sessions.iter().find(|s| s.id == id).unwrap();
@@ -12974,7 +12996,7 @@ not json
             &DiscoveryStoreSnapshot::default(),
             Some(home),
             true,
-            routes,
+            &routes,
             None,
         );
         let grok = sessions
@@ -13078,7 +13100,7 @@ not json
             &DiscoveryStoreSnapshot::default(),
             Some(home.path()),
             true,
-            routes,
+            &routes,
             None,
         );
         let find = |id: &str| {
@@ -13156,7 +13178,7 @@ not json
             &DiscoveryStoreSnapshot::default(),
             Some(home.path()),
             true,
-            untimestamped_only_routes,
+            &untimestamped_only_routes,
             None,
         );
         let idle = untimestamped_sessions

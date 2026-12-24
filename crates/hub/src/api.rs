@@ -10162,6 +10162,17 @@ fn handle_post_session_context_window(
     HttpResponse::json(200, data)
 }
 
+#[cfg(test)]
+thread_local! {
+    static AFTER_BULK_COMPACT_SELECTION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(crate) fn after_next_bulk_compact_selection(f: impl FnOnce() + 'static) {
+    AFTER_BULK_COMPACT_SELECTION.with_borrow_mut(|hook| *hook = Some(Box::new(f)));
+}
+
 /// `POST /api/v1/sessions/bulk-action` (Record 44): run `compact`, `clear` or `reforge` on
 /// sessions with saved routes (Clear/Reforge), or discovered live routes (Compact). Owner only. One failure never stops the
 /// batch; each session reports its own result.
@@ -10192,26 +10203,34 @@ fn handle_post_session_bulk_action(
     }
 
     let snap = load_discovery_snapshot(state);
-    let targets: Vec<(String, Option<String>)> = if action == "compact" {
-        lookup_sessions(&snap, state.route_files())
-            .into_iter()
-            .filter(|s| s.source == "route")
-            .map(|s| (s.id, s.persona))
-            .collect()
+    let targets = if action == "compact" {
+        crate::discovery::bulk_compact_targets(&snap, state.route_files())
     } else {
         // Clear/Reforge enumerate saved routes only; do not probe unsupported sessions
         // merely to discover that their reset cannot be confirmed.
         crate::discovery::saved_reset_targets(&snap, state.route_files())
             .into_iter()
-            .map(|(id, persona, _)| (id, Some(persona)))
+            .map(|(id, persona, _)| (id, Some(persona), None))
             .collect()
     };
+    #[cfg(test)]
+    if action == "compact"
+        && let Some(hook) = AFTER_BULK_COMPACT_SELECTION.with_borrow_mut(Option::take)
+    {
+        hook();
+    }
     let actor = authority.actor_name();
     let mut results = Vec::with_capacity(targets.len());
-    for (id, persona) in &targets {
+    for (id, persona, codex_registration) in &targets {
         let outcome = match action.as_str() {
-            "compact" => compact_session(state, actor, id, persona.as_deref())
-                .map_err(|error| (502, json!({ "error": error }))),
+            "compact" => compact_session(
+                state,
+                actor,
+                id,
+                persona.as_deref(),
+                codex_registration.as_ref(),
+            )
+            .map_err(|error| (502, json!({ "error": error }))),
             mode => reset_session(state, actor, id, id, persona.as_deref(), mode).map(|_| ()),
         };
         results.push(match outcome {
@@ -10238,18 +10257,42 @@ fn handle_post_session_bulk_action(
     HttpResponse::json(200, data)
 }
 
-/// Send `/compact` to one session through the operator-prompt path.
+/// Send `/compact` to one selected session.
 fn compact_session(
     state: &HubState,
     actor: &str,
     session_id: &str,
     persona: Option<&str>,
+    codex_registration: Option<&fl_wire::identity::RouteEntry>,
 ) -> Result<(), String> {
-    let outcome =
-        dispatch_operator_prompt_for_session(state, persona, session_id, actor, "/compact")?;
-    if !matches!(outcome, OperatorPromptOutcome::CompactionAccepted) {
-        state.mark_session_in_flight_released(session_id);
+    if let Some(observed) = codex_registration {
+        use crate::codex_prompt_journal::{self, DispatchError};
+        // Direct Compact validates the registration and holds its writer guard
+        // through workspace admission and the native RPC.
+        return codex_prompt_journal::dispatch(
+            state,
+            observed,
+            &observed.route,
+            "/compact",
+            OperatorPromptIntent::Ordinary,
+        )
+        .map(|_| ())
+        .map_err(|error| match error {
+            DispatchError::Refused(refusal) => refusal.to_string(),
+            DispatchError::Delivery(error) | DispatchError::Control(error) => error.to_string(),
+        });
     }
+
+    dispatch_to_session_route(state, persona, session_id, |route| {
+        if route.codex_binding().is_some() {
+            // A newly discovered Codex route has no registration pinned by bulk selection.
+            return Err(PushError::Failed(
+                crate::codex_prompt_journal::Refusal::Route.to_string(),
+            ));
+        }
+        push_operator_prompt_to_route(route, actor, "/compact")
+    })??;
+    state.mark_session_in_flight_released(session_id);
     Ok(())
 }
 
