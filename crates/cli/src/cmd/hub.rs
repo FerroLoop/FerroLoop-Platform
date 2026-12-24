@@ -11,10 +11,11 @@ use std::time::Duration;
 use clap::Subcommand;
 use fl_core::pr_policy::DEFAULT_OWNER_LOGIN;
 use fl_hub::{
-    DEFAULT_HUB_LISTEN, DEFAULT_PAIRING_TTL_SECS, DEFAULT_SESSION_TTL_SECS, EnsureHubArgs,
-    HubServer, HubServerConfig, NodeView, canonical_node_id, detect_capabilities, ensure_hub_node,
-    find_hub_node, generate_hex_token, list_visible_nodes, local_hostname, mint_enroll_token,
-    mint_pairing_code_in_store, node_id_from_hostname, resolve_owner_token, resolve_peer_token,
+    CodexJournalAction, DEFAULT_HUB_LISTEN, DEFAULT_PAIRING_TTL_SECS, DEFAULT_SESSION_TTL_SECS,
+    EnsureHubArgs, HubServer, HubServerConfig, NodeView, canonical_node_id, detect_capabilities,
+    ensure_hub_node, find_hub_node, generate_hex_token, list_visible_nodes, local_hostname,
+    mint_enroll_token, mint_pairing_code_in_store, node_id_from_hostname, resolve_owner_token,
+    resolve_peer_token,
 };
 use fl_store::{AnyStore, StoreOptions};
 use serde_json::{Value, json};
@@ -80,6 +81,9 @@ pub enum HubCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect the local Codex journal or verify an offline Store move.
+    #[command(subcommand)]
+    CodexJournal(CodexJournalCmd),
     /// Write hub config, tokens, and the primary hub node.
     Init {
         /// TCP listen address (defaults to the configured address or `127.0.0.1:8420`).
@@ -138,6 +142,54 @@ pub enum HubCmd {
     },
 }
 
+#[derive(Subcommand)]
+pub enum CodexJournalCmd {
+    /// Report the journal phase and exact pending count.
+    Status {
+        /// Format output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fence exact Codex delivery and record evidence for an offline rename.
+    #[command(
+        long_about = "Stop the Hub, Store owner, and all Store clients before preparing.
+Use the existing logical Store configuration and an absent canonical destination on the
+same filesystem. Rename the physical FerroStore file offline and point the existing logical
+Store at the destination. For a served Store, restore the authenticated local owner at the
+new physical file before completing. Keep other users offline until completion. A file
+lock excludes cooperating active writers. The operator must exclude all other access.
+After an interrupted prepare, repeat it with the same destination before moving the file.
+If verification refuses, keep the Store, journal, and both owner claims for recovery.
+Both Store names remain reserved for this workspace after completion or abort."
+    )]
+    PrepareMove {
+        /// Exact destination of the physical Store file.
+        #[arg(long)]
+        to: PathBuf,
+        /// Format output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Admit the verified destination without moving the Store or the journal.
+    CompleteMove {
+        /// Operation UUID returned by prepare-move.
+        #[arg(long)]
+        operation: uuid::Uuid,
+        /// Format output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Release a prepared fence after proving the original Store and configuration.
+    AbortMove {
+        /// Operation UUID returned by prepare-move.
+        #[arg(long)]
+        operation: uuid::Uuid,
+        /// Format output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 pub fn run(env: &StateEnv<'_>, cmd: HubCmd) -> Result<i32, (i32, String)> {
     match cmd {
         HubCmd::Serve {
@@ -167,6 +219,7 @@ pub fn run(env: &StateEnv<'_>, cmd: HubCmd) -> Result<i32, (i32, String)> {
             json,
         } => cmd_token(env, generate, output.as_deref(), json),
         HubCmd::Status { url, json } => cmd_status(env, url, json),
+        HubCmd::CodexJournal(cmd) => cmd_codex_journal(env, cmd),
         HubCmd::Init {
             listen,
             name,
@@ -188,6 +241,37 @@ pub fn run(env: &StateEnv<'_>, cmd: HubCmd) -> Result<i32, (i32, String)> {
         } => cmd_join(hub_url, token, name, label, json),
         HubCmd::Nodes { url, json } => cmd_nodes(env, url, json),
     }
+}
+
+fn cmd_codex_journal(env: &StateEnv<'_>, cmd: CodexJournalCmd) -> Result<i32, (i32, String)> {
+    let (action, json) = match cmd {
+        CodexJournalCmd::Status { json } => (CodexJournalAction::Status, json),
+        CodexJournalCmd::PrepareMove { to, json } => (
+            CodexJournalAction::PrepareMove(absolute_path(env.cwd, to)),
+            json,
+        ),
+        CodexJournalCmd::CompleteMove { operation, json } => {
+            (CodexJournalAction::CompleteMove(operation), json)
+        }
+        CodexJournalCmd::AbortMove { operation, json } => {
+            (CodexJournalAction::AbortMove(operation), json)
+        }
+    };
+    let logical = absolute_path(env.cwd, resolve_hub_store_path(env));
+    let status = fl_hub::codex_journal(&logical, action)
+        .map_err(|error| (2, format!("Codex journal: {error}")))?;
+    if json {
+        print_json(&serde_json::to_value(&status).map_err(|error| (2, error.to_string()))?)?;
+    } else {
+        println!("Codex journal: {}", status.phase);
+        if let Some(operation) = status.operation_id {
+            println!("Operation: {operation}");
+        }
+        if let Some(count) = status.pending_count {
+            println!("Pending deliveries: {count}");
+        }
+    }
+    Ok(0)
 }
 
 pub(super) fn resolve_hub_store_path(env: &StateEnv<'_>) -> PathBuf {

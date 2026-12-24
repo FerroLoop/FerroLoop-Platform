@@ -27,6 +27,9 @@ use crate::{
     stamp,
 };
 
+mod handoff;
+pub use handoff::{CodexJournalAction, CodexJournalStatus, codex_journal};
+
 const VERSION: u8 = 1;
 const AUTHORITY_VERSION: u8 = 1;
 const FRESHNESS_VERSION: u8 = 2;
@@ -150,6 +153,7 @@ struct StoreOwner {
     literal: PathBuf,
     ferro_spelling: PathBuf,
     configured: Option<PathBuf>,
+    endpoint: Option<PathBuf>,
 }
 
 impl Workspace {
@@ -216,15 +220,15 @@ impl Workspace {
         } else {
             None
         };
-        let path = match attached {
-            Some(path) => {
+        let (path, endpoint) = match attached {
+            Some((path, endpoint)) => {
                 // The authenticated owner must still name its bound namespace.
                 if existing_store_file(&path)?.as_deref() != Some(path.as_path()) {
                     return Err(unsafe_journal());
                 }
-                path
+                (path, Some(endpoint))
             }
-            None => configured.clone().unwrap_or_else(|| literal.clone()),
+            None => (configured.clone().unwrap_or_else(|| literal.clone()), None),
         };
         // The socket may refer to another physical owner with its own guard.
         check_restore_guard(&path)?;
@@ -233,7 +237,26 @@ impl Workspace {
             literal,
             ferro_spelling: fl_store::physical_path(logical, fl_store::BackendKind::Ferro),
             configured,
+            endpoint,
         })
+    }
+
+    fn check_binding_owner(
+        &self,
+        binding: &Binding,
+        owner: &StoreOwner,
+        offline_source: bool,
+    ) -> io::Result<()> {
+        let endpoint = owner
+            .endpoint
+            .as_deref()
+            .map(|path| path.as_os_str().as_bytes());
+        if binding.backend != self.backend
+            || (binding.endpoint.as_deref() != endpoint && !(offline_source && endpoint.is_none()))
+        {
+            return Err(unsafe_journal());
+        }
+        Ok(())
     }
 
     fn store_names<'a>(&'a self, owner: &'a StoreOwner) -> impl Iterator<Item = &'a Path> {
@@ -288,6 +311,8 @@ fn check_restore_guard(physical: &Path) -> io::Result<()> {
 struct Binding {
     version: u8,
     hub_id: Uuid,
+    backend: fl_store::BackendKind,
+    endpoint: Option<Vec<u8>>,
     physical_path: Vec<u8>,
     initial_store_names: Vec<Vec<u8>>,
 }
@@ -297,6 +322,11 @@ impl Binding {
         Self {
             version: AUTHORITY_VERSION,
             hub_id,
+            backend: workspace.backend,
+            endpoint: owner
+                .endpoint
+                .as_deref()
+                .map(|path| path.as_os_str().as_bytes().to_vec()),
             physical_path: owner.path.as_os_str().as_bytes().to_vec(),
             initial_store_names: workspace
                 .store_names(owner)
@@ -419,6 +449,8 @@ struct Checkpoint {
     binding_digest: [u8; 32],
     phase: CheckpointPhase,
     snapshot: Snapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    move_record: Option<handoff::MoveRecord>,
 }
 
 impl Checkpoint {
@@ -501,6 +533,7 @@ fn establish(
         binding_digest: binding.digest()?,
         phase: CheckpointPhase::Ready,
         snapshot,
+        move_record: None,
     }
     .publish(authority)
 }
@@ -558,12 +591,14 @@ fn open_workspace_journal(state: &HubState) -> io::Result<Journal> {
     Ok(journal)
 }
 
-fn attached_store_path(physical: &Path) -> io::Result<Option<PathBuf>> {
+fn attached_store_path(physical: &Path) -> io::Result<Option<(PathBuf, PathBuf)>> {
     let socket = fl_store::default_socket_path_for_store(physical);
     if !entry_exists(&socket)? {
         return Ok(None);
     }
-    if !fs::metadata(&socket)?.file_type().is_socket() {
+    let endpoint = socket.canonicalize()?;
+    let expected = endpoint.symlink_metadata()?;
+    if !expected.file_type().is_socket() {
         return Err(unsafe_journal());
     }
 
@@ -572,7 +607,15 @@ fn attached_store_path(physical: &Path) -> io::Result<Option<PathBuf>> {
     let store = fl_store::AnyStore::from(
         fl_store::FerroStore::connect_unix_path(&socket).map_err(io::Error::other)?,
     );
-    store.registry_path().map(Some).map_err(io::Error::other)
+    let path = store.registry_path().map_err(io::Error::other)?;
+    let current = endpoint.symlink_metadata()?;
+    if socket.canonicalize()? != endpoint
+        || current.dev() != expected.dev()
+        || current.ino() != expected.ino()
+    {
+        return Err(unsafe_journal());
+    }
+    Ok(Some((path, endpoint)))
 }
 
 fn entry_exists(path: &Path) -> io::Result<bool> {
@@ -853,13 +896,21 @@ struct Journal {
 
 impl Journal {
     fn admission_checkpoint(&self) -> io::Result<Checkpoint> {
+        let checkpoint = self.move_checkpoint()?;
+        if checkpoint.phase != CheckpointPhase::Ready {
+            return Err(unsafe_journal());
+        }
+        Ok(checkpoint)
+    }
+
+    fn move_checkpoint(&self) -> io::Result<Checkpoint> {
         self.files.open_private(MARKER)?;
         let checkpoint = Checkpoint::read(&self.authority)?;
         let current = self
             .files
             .read_json::<Snapshot>(JOURNAL)?
             .ok_or_else(unsafe_journal)?;
-        if checkpoint.phase != CheckpointPhase::Ready
+        if checkpoint.phase == CheckpointPhase::Settling
             || current != checkpoint.snapshot
             || self.files.read_json::<Snapshot>(BEFORE_SETTLE)?.is_some()
         {
@@ -874,6 +925,15 @@ impl Journal {
         binding_dir: &PrivateDirectory,
         checkpoint: &Checkpoint,
     ) -> io::Result<()> {
+        let binding = self.checked_binding(binding_dir, checkpoint)?;
+        handoff::admit(workspace, self, checkpoint, &binding)
+    }
+
+    fn checked_binding(
+        &self,
+        binding_dir: &PrivateDirectory,
+        checkpoint: &Checkpoint,
+    ) -> io::Result<Binding> {
         let binding = binding_dir
             .read_json::<Binding>(BINDING)?
             .ok_or_else(unsafe_journal)?;
@@ -883,12 +943,7 @@ impl Journal {
         {
             return Err(unsafe_journal());
         }
-        let owner = workspace.owner()?;
-        if binding.physical_path != owner.path.as_os_str().as_bytes() {
-            return Err(unsafe_journal());
-        }
-        OwnerClaim::verify(&owner.path, &self.authority.path, binding.hub_id)?;
-        workspace.require_no_other_authority(&owner, &binding.initial_store_names)
+        Ok(binding)
     }
 
     fn stage(&self, thread_id: &str, registration_id: String) -> Result<Intent, Refusal> {

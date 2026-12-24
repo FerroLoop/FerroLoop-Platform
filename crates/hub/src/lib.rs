@@ -93,6 +93,7 @@ pub use auth::{
     mint_pairing_code_in_store, pairing_state_slug, resolve_owner_token, resolve_peer_token,
     session_state_slug, sha256_hex, try_generate_hex_token,
 };
+pub use codex_prompt_journal::{CodexJournalAction, CodexJournalStatus, codex_journal};
 pub use discovery::{
     ContextWindowSource, DiscoveredHostedLaunch, DiscoveredSessionSummary, QuotaWindowUsage,
     SessionContextUsage, SessionQuotaUsage, TranscriptToolCall, TranscriptTurn, WorkspaceArchScan,
