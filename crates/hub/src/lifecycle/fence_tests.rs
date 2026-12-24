@@ -522,11 +522,18 @@ fn lead_review_owned_http_waits_for_poll_store_then_succeeds() {
 
 #[test]
 fn lead_review_missing_endpoint_parent_has_no_effects() {
+    use std::os::unix::fs::PermissionsExt;
+
     let root = TempDir::new().unwrap();
-    let missing = root.path().join("absent");
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let untrusted = root.path().join("group-writable");
+    std::fs::create_dir(&untrusted).unwrap();
+    std::fs::set_permissions(&untrusted, std::fs::Permissions::from_mode(0o770)).unwrap();
+    let missing = untrusted.join("absent");
     let ep = HostEndpoint::unix(missing.join("host.sock")).unwrap();
     assert!(lock::LifecycleFence::acquire_endpoint(ep, None, "ada", "restart").is_err());
     assert!(!missing.exists());
+    assert!(std::fs::read_dir(&untrusted).unwrap().next().is_none());
 }
 
 #[test]
