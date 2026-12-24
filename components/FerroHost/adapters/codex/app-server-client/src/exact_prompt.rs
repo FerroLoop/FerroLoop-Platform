@@ -312,6 +312,9 @@ fn queue_add(
             if ack["id"].as_str().is_some_and(valid_submission_id)
                 && ack["clientUserMessageId"].as_str() == Some(message_id)
                 && echoed_text == Some(text)
+                && ack
+                    .get("responsesapiClientMetadata")
+                    .is_none_or(Value::is_null)
                 && [result.get("threadId"), ack.get("threadId")]
                     .into_iter()
                     .flatten()

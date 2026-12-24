@@ -2351,6 +2351,11 @@ fn exact_exchange(
             } else {
                 assert_eq!(mutation["method"], "thread/queue/add");
                 assert_eq!(mutation["params"]["clientUserMessageId"], MESSAGE_ID);
+                assert!(
+                    mutation["params"]
+                        .get("responsesapiClientMetadata")
+                        .is_none()
+                );
             }
             if reply.is_empty() {
                 return; // Lose the acknowledgment after reading the mutation.
@@ -2388,18 +2393,25 @@ fn exact_queue_ack() -> Value {
 #[test]
 fn exact_prompt_queues_on_the_connection_that_proved_the_thread() {
     use CodexExactPromptIntent::{Ordinary, OwnerSendNow};
-    for (intent, status, version) in [
-        (Ordinary, "active", "0.177.1"),
-        (Ordinary, "notLoaded", "0.175.0"),
-        (Ordinary, "idle", "0.172.0"),
-        (Ordinary, "active", "0.172.0"),
-        (OwnerSendNow, "idle", "0.177.1"),
+    for (intent, status, version, omit_metadata) in [
+        (Ordinary, "active", "0.177.1", false),
+        (Ordinary, "notLoaded", "0.175.0", false),
+        (Ordinary, "idle", "0.172.0", true),
+        (Ordinary, "active", "0.172.0", false),
+        (OwnerSendNow, "idle", "0.177.1", false),
     ] {
+        let mut reply = exact_queue_ack();
+        if omit_metadata {
+            reply["result"]["queuedSubmission"]
+                .as_object_mut()
+                .unwrap()
+                .remove("responsesapiClientMetadata");
+        }
         let (result, log) = exact_exchange(
             intent,
             version,
             exact_thread(status),
-            Some(exact_queue_ack().to_string()),
+            Some(reply.to_string()),
         );
         assert_eq!(result, Ok(CodexExactPromptAck::Queued));
         assert_eq!(
@@ -2489,6 +2501,9 @@ fn exact_queue_uncertain_ack_never_replays() {
     wrong_thread["result"]["threadId"] = json!("another-thread");
     let mut bad_id = exact_queue_ack();
     bad_id["result"]["queuedSubmission"]["id"] = json!(" ");
+    let mut unexpected_metadata = exact_queue_ack();
+    unexpected_metadata["result"]["queuedSubmission"]["responsesapiClientMetadata"] =
+        json!({"fixture": "retained"});
     let malformed_inputs = [
         Value::Null,
         json!([]),
@@ -2513,6 +2528,7 @@ fn exact_queue_uncertain_ack_never_replays() {
         wrong_echo.to_string(),
         wrong_thread.to_string(),
         bad_id.to_string(),
+        unexpected_metadata.to_string(),
         exact_queue_ack().to_string().replacen(
             "\"clientUserMessageId\":",
             "\"clientUserMessageId\":\"other\",\"clientUserMessageId\":",
