@@ -7,7 +7,7 @@ use crate::{
 use fl_core::{AgentRegistry, AgentRole, RegisterAgentArgs};
 use serde_json::{Value, json};
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use tempfile::TempDir;
 
 const THREAD: &str = "73000000-0000-4000-8000-000000000007";
@@ -156,12 +156,18 @@ impl Drop for RestoreEnv {
     }
 }
 
-fn serve_queue_add(
-    listener: UnixListener,
+fn serve_queue_add(listener: UnixListener, thread: &str, add: impl FnMut(&Value) -> Option<Value>) {
+    let (stream, _) = listener.accept().unwrap();
+    serve_queue_add_stream(stream, thread, add);
+    listener.set_nonblocking(true).unwrap();
+    assert_fixture_idle(&listener);
+}
+
+fn serve_queue_add_stream(
+    stream: UnixStream,
     thread: &str,
     mut add: impl FnMut(&Value) -> Option<Value>,
 ) {
-    let (stream, _) = listener.accept().unwrap();
     let methods = crate::tests::serve_mock_codex_control(stream, |request| match request["method"]
         .as_str()
         .unwrap()
@@ -193,11 +199,6 @@ fn serve_queue_add(
             "thread/read",
             "thread/queue/add"
         ]
-    );
-    listener.set_nonblocking(true).unwrap();
-    assert_eq!(
-        listener.accept().unwrap_err().kind(),
-        io::ErrorKind::WouldBlock
     );
 }
 
@@ -2540,11 +2541,24 @@ fn drain_retries_workspace_lock_contention_but_holds_unavailable_evidence() {
 
         let server = contended.then(|| {
             let listener = listener.try_clone().unwrap();
-            listener.set_nonblocking(false).unwrap();
             std::thread::spawn(move || {
-                serve_queue_add(listener, THREAD, |params| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error)
+                            if error.kind() == io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("Queue retry did not reach the test socket: {error}"),
+                    }
+                };
+                serve_queue_add_stream(stream, THREAD, |params| {
                     Some(crate::tests::codex_queue_add_ack(params))
                 });
+                assert_fixture_idle(&listener);
             })
         });
         crate::api::drain_ready_session_queues(&hub);
