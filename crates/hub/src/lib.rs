@@ -12832,6 +12832,17 @@ mod tests {
             .save(Some(&routes))
             .unwrap();
 
+        let total_queued = || {
+            state
+                .prompt_queues
+                .lock()
+                .unwrap()
+                .queues
+                .values()
+                .map(Vec::len)
+                .sum::<usize>()
+        };
+
         for (raw, path_segment, expected_queue, expects_codex_pin) in [
             ("codex-Native", "codex-Native", Some("Native"), true),
             ("codex-", "codex-", Some(""), true),
@@ -12856,7 +12867,7 @@ mod tests {
 
             let session = raw.trim();
             state.mark_session_in_flight_from_turns(session, &[]);
-            let queue_len = state.session_queue(session).len();
+            let queue_len = total_queued();
             let req = authed(
                 "POST",
                 &format!("/api/v1/sessions/{path_segment}/prompt"),
@@ -12872,11 +12883,7 @@ mod tests {
                     body["refusal_reason"], "target_unverified",
                     "{path_segment:?}"
                 );
-                assert_eq!(
-                    state.session_queue(session).len(),
-                    queue_len,
-                    "{path_segment:?}"
-                );
+                assert_eq!(total_queued(), queue_len, "{path_segment:?}");
             } else {
                 assert_eq!(response.status, 200, "{path_segment:?}: {body}");
                 assert_eq!(body["queued"], true, "{path_segment:?}: {body}");
@@ -12886,6 +12893,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn hosted_session_id_codex_http_fallback_pins_trimmed_thread() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        // A non-UUID thread and a different persona keep the legacy URL out of
+        // discovered-session matching while allowing exact registration capture.
+        install_route(
+            tmp.path(),
+            "trim-fixture",
+            fl_wire::identity::VendorRoute::Codex {
+                thread_id: "Native".into(),
+                cwd: Some(tmp.path().into()),
+            },
+        );
+        state.mark_session_in_flight_from_turns("codex-Native", &[]);
+
+        let response = call(
+            &state,
+            "POST",
+            "/api/v1/sessions/codex-Native%20/prompt",
+            OWNER,
+            &json!({"prompt": "fixture"}),
+        );
+        let body = response.json_value().unwrap();
+        assert_eq!(response.status, 200, "{body}");
+        assert_eq!(body["queued"], true, "{body}");
+        assert_eq!(
+            body["queued_prompt"]["intended_codex_thread_id"], "Native",
+            "{body}"
+        );
     }
 
     /// Scripted Codex control transport on a temporary Unix socket, with no vendor process.
