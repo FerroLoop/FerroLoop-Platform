@@ -7918,6 +7918,15 @@ fn handle_post_queued_prompt_send_now(
                     crate::UnconfirmedOrigin::Queued,
                 );
             }
+            Ok(_) if item.claude_terminal => {
+                let snap = load_discovery_snapshot(state);
+                let turns = crate::discovery::read_session_transcript_observation_from_snapshot(
+                    &canonical_id,
+                    &snap,
+                    state.route_files(),
+                );
+                state.mark_claude_prompt_accepted(&canonical_id, turns.as_deref());
+            }
             _ => state.mark_session_in_flight_released(&canonical_id),
         }
         if delivery_res.is_err() {
@@ -7943,6 +7952,7 @@ fn handle_post_queued_prompt_send_now(
             "status": if delivery_res.is_ok() { "sent" } else { "delivery_failed" },
             "queued": delivery_res.is_err(),
             "is_busy": true,
+            "in_flight_unconfirmed": state.session_in_flight_unconfirmed(&canonical_id),
             "accepted_at": accepted_at,
             "queued_at": item.created_at,
             "prompt_id": prompt_id,
@@ -7964,6 +7974,7 @@ fn handle_post_queued_prompt_send_now(
         "session_id": event_session,
         "persona": item.persona.or(target_persona),
         "is_busy": true,
+        "in_flight_unconfirmed": state.session_in_flight_unconfirmed(&canonical_id),
         "queue": queue.iter().filter(|item| !item.retained_as_draft).collect::<Vec<_>>(),
     });
     record_paired_queue_uncertainty(&mut event, paired.as_ref());
@@ -8165,11 +8176,15 @@ fn operator_prompt_queued(
 ) -> HttpResponse {
     let paired = codex_legacy.map(|legacy| state.codex_queue_view(&item.session_id, legacy));
     let queue = paired.as_ref().map_or(queue, |view| view.queue.as_slice());
+    let unconfirmed = state.session_in_flight_unconfirmed(&item.session_id);
     let mut data = json!({
         "session_id": item.session_id, "persona": item.persona, "status": "queued",
         "queued": true, "is_busy": true, "prompt_id": item.id, "queued_prompt": item, "queue": queue,
         "queue_epoch": state.queue_epoch, "attachments": item.attachments,
     });
+    if unconfirmed {
+        data["in_flight_unconfirmed"] = json!(true);
+    }
     record_paired_queue_uncertainty(&mut data, paired.as_ref());
     if let Some(reason) = item.hold_reason.as_deref() {
         data["delivery_stage"] = json!("held");
@@ -8186,6 +8201,9 @@ fn operator_prompt_queued(
         "session_id": item.session_id, "persona": item.persona, "is_busy": true,
         "queue": queue.iter().filter(|item| !item.retained_as_draft).collect::<Vec<_>>(),
     });
+    if unconfirmed {
+        event["in_flight_unconfirmed"] = json!(true);
+    }
     record_paired_queue_uncertainty(&mut event, paired.as_ref());
     state.broadcast("session", "queue_updated", event);
     HttpResponse::json(200, data)
@@ -8737,7 +8755,14 @@ fn handle_post_session_prompt(
                 home,
                 &mut files,
             );
-            state.mark_session_in_flight_from_observation(&canonical_session_id, after.as_deref());
+            if delivery_res.is_ok() && claude_binding.is_some() {
+                state.mark_claude_prompt_accepted(&canonical_session_id, after.as_deref());
+            } else {
+                state.mark_session_in_flight_from_observation(
+                    &canonical_session_id,
+                    after.as_deref(),
+                );
+            }
         }
         _ => {}
     }
@@ -16902,6 +16927,153 @@ mod claude_registration_binding_tests {
         );
         drain_ready_session_queues(&state);
         assert_eq!(state.session_queue(&native)[0].prompt, "later");
+    }
+
+    #[test]
+    fn claude_override_keeps_prior_unconfirmed_dispatch() {
+        let owner = HubAuthority::Owner {
+            login: "owner".into(),
+        };
+        let peer = HubAuthority::Peer {
+            agent: Some("alice".into()),
+        };
+        for (queued_override, second_uncertain) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let (_tmp, state, native, _stream) = parking_fixture();
+            let initial = stub_claude_dispatch(|_, _| {
+                Err(ClaudeBoundError::Delivery(CLAUDE_CHANGED_AFTER_KEYS.into()))
+            });
+            let receipt = owner_post(&state, "first").json_value().unwrap();
+            assert_eq!(receipt["delivery_stage"], "unconfirmed");
+            let queue_path = format!("/api/v1/sessions/{native}/queue");
+            let doctor = || {
+                crate::doctor_api::handle_prompt_queue(&state, &owner)
+                    .json_value()
+                    .unwrap()
+            };
+            let evidence = doctor()["unconfirmed_dispatches"][0].clone();
+            assert_eq!(evidence["session_id"], native);
+            assert!(evidence["id"].is_string());
+            drop(initial);
+
+            let pending = crate::discovery::TranscriptTurn {
+                index: 0,
+                role: "user".into(),
+                content: "some user input".into(),
+                thinking: None,
+                tool_calls: Vec::new(),
+                created_at: None,
+            };
+            assert!(state.is_session_busy_from_turns(&native, std::slice::from_ref(&pending)));
+            let apparent_completion = [
+                pending,
+                crate::discovery::TranscriptTurn {
+                    index: 1,
+                    role: "assistant".into(),
+                    content: "some reply".into(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    created_at: None,
+                },
+            ];
+            let observing = state.clone();
+            let observing_native = native.clone();
+            let during_dispatch = apparent_completion.clone();
+            let override_delivery = stub_claude_dispatch(move |_, body| {
+                assert_eq!(body, "second");
+                assert!(observing.is_session_busy_from_turns(&observing_native, &during_dispatch));
+                if second_uncertain {
+                    Err(ClaudeBoundError::Delivery(CLAUDE_CHANGED_AFTER_KEYS.into()))
+                } else {
+                    Ok(())
+                }
+            });
+            let mut overridden_row = None;
+            let response = if queued_override {
+                let receipt = owner_post(&state, "second").json_value().unwrap();
+                let id = receipt["queued_prompt"]["id"].as_str().unwrap();
+                assert_eq!(
+                    handle_post_queued_prompt_send_now(&state, &peer, &native, id).status,
+                    403
+                );
+                overridden_row = Some(id.to_owned());
+                handle_post_queued_prompt_send_now(&state, &owner, &native, id)
+            } else {
+                let request = HttpRequest::new("POST", "/unused")
+                    .with_json_body(&json!({"prompt": "second", "send_now": true}));
+                handle_post_session_prompt(&state, &owner, "claude:ada", &request)
+            };
+            assert_eq!(response.status, 200);
+            let receipt = response.json_value().unwrap();
+            assert_eq!(receipt["delivered"], !second_uncertain);
+            assert_eq!(receipt["in_flight_unconfirmed"], true);
+            assert!(state.is_session_busy_from_turns(&native, &apparent_completion));
+            if let Some(id) = overridden_row.filter(|_| second_uncertain) {
+                assert_eq!(
+                    handle_post_queued_prompt_send_now(&state, &owner, &native, &id).status,
+                    409
+                );
+                let (row, _) = state.remove_queued_prompt(&native, &id).unwrap();
+                assert_eq!(row.delivery_state, crate::QueuedDeliveryState::Unconfirmed);
+            }
+            assert_eq!(doctor()["unconfirmed_dispatches"][0]["id"], evidence["id"]);
+            assert_eq!(doctor()["unconfirmed_dispatches"][0]["session_id"], native);
+            assert_eq!(
+                crate::doctor_api::handle_prompt_queue(&state, &peer).status,
+                403
+            );
+            drop(override_delivery);
+
+            let _no_replay = stub_claude_dispatch(|_, _| panic!("fenced prompt dispatched"));
+            let later = owner_post(&state, "later").json_value().unwrap();
+            assert_eq!(later["queued"], true);
+            assert_eq!(later["in_flight_unconfirmed"], true);
+            for authority in [&owner, &peer] {
+                let response = handle_dynamic_api_routes(
+                    &state,
+                    authority,
+                    &HttpRequest::new("GET", &queue_path),
+                );
+                assert_eq!(response.status, 200);
+                let view = response.json_value().unwrap();
+                assert_eq!(view["is_busy"], true);
+                assert_eq!(view["in_flight_unconfirmed"], true);
+                assert_eq!(view["queue"][0]["id"], later["queued_prompt"]["id"]);
+            }
+        }
+    }
+
+    #[test]
+    fn claude_override_with_confirmed_delivery_and_readable_transcript_can_clear() {
+        let (tmp, state, native, _stream) = parking_fixture();
+        let owner = HubAuthority::Owner {
+            login: "owner".into(),
+        };
+        let project = tmp.path().join(".claude/projects/fixture");
+        fs::create_dir_all(&project).unwrap();
+        let transcript = project.join(format!("{native}.jsonl"));
+        let history =
+            json!({"type":"assistant", "message":{"role":"assistant", "content":"ready"}});
+        fs::write(&transcript, format!("{history}\n")).unwrap();
+
+        let _dispatch = stub_claude_dispatch(|_, _| Ok(()));
+        let first = owner_post(&state, "first").json_value().unwrap();
+        assert_eq!(first["delivered"], true);
+        assert_eq!(first["in_flight_unconfirmed"], false);
+
+        let request = HttpRequest::new("POST", "/unused")
+            .with_json_body(&json!({"prompt": "second", "send_now": true}));
+        let second = handle_post_session_prompt(&state, &owner, "claude:ada", &request)
+            .json_value()
+            .unwrap();
+        assert_eq!(second["delivered"], true);
+        assert_eq!(second["in_flight_unconfirmed"], false);
+
+        let reply = json!({"type":"assistant", "message":{"role":"assistant", "content":"done"}});
+        fs::write(&transcript, format!("{history}\n{reply}\n")).unwrap();
+        assert!(!state.is_session_busy_released(&native));
+        assert!(!state.session_in_flight_unconfirmed(&native));
     }
 
     #[test]

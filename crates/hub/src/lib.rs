@@ -258,6 +258,8 @@ pub(crate) enum UnconfirmedOrigin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ObservedPromptDispatch {
     Generic,
+    ClaudeAccepted,
+    ClaudeUnconfirmed,
     CodexAccepted,
     CodexUnconfirmed,
 }
@@ -2410,8 +2412,11 @@ impl HubState {
             }
             return guard.in_flight.contains_key(session_id);
         }
+        let dispatching = guard.active_queue_sends.contains(session_id);
         let in_flight_active = if let Some(in_flight) = guard.in_flight.get_mut(session_id) {
-            if in_flight.unknown_overridden {
+            if dispatching || in_flight.unknown_overridden {
+                // Transcript changes while another dispatch is underway cannot prove
+                // completion of the earlier prompt.
                 true
             } else if let Some(baseline) = in_flight.baseline_turn_count {
                 let expired = !in_flight.require_observed_completion
@@ -2598,6 +2603,19 @@ impl HubState {
         );
     }
 
+    pub(crate) fn mark_claude_prompt_accepted(
+        &self,
+        session_key: &str,
+        observation: Option<&[TranscriptTurn]>,
+    ) {
+        self.mark_observed_prompt_dispatch(
+            session_key,
+            observation,
+            ObservedPromptDispatch::ClaudeAccepted,
+            None,
+        );
+    }
+
     pub(crate) fn mark_claude_delivery_unconfirmed(
         &self,
         session_key: &str,
@@ -2606,7 +2624,7 @@ impl HubState {
         self.mark_observed_prompt_dispatch(
             session_key,
             None,
-            ObservedPromptDispatch::Generic,
+            ObservedPromptDispatch::ClaudeUnconfirmed,
             Some(origin),
         );
     }
@@ -2656,7 +2674,26 @@ impl HubState {
                     direct_unconfirmed = flight.direct_unconfirmed;
                 }
             } else {
-                if flight.unknown_overridden || flight.codex_completion.is_some() {
+                if flight.codex_completion.is_some() {
+                    return;
+                }
+                if dispatch == ObservedPromptDispatch::ClaudeUnconfirmed
+                    || (dispatch == ObservedPromptDispatch::ClaudeAccepted
+                        && flight.require_observed_completion)
+                {
+                    // Neither transcript growth nor removal of one queue row can
+                    // account for both dispatches.
+                    flight.require_observed_completion = true;
+                    flight.unknown_overridden = true;
+                    flight.unwind_queue_keys = None;
+                    if unconfirmed_origin == Some(UnconfirmedOrigin::Direct) {
+                        flight
+                            .direct_unconfirmed
+                            .get_or_insert_with(DirectUnconfirmedObservation::new);
+                    }
+                    return;
+                }
+                if flight.unknown_overridden {
                     return;
                 }
                 if flight.dispatch == ObservedPromptDispatch::CodexUnconfirmed
@@ -2743,8 +2780,7 @@ impl HubState {
             && let Some(flight) = guard.in_flight.get_mut(canonical)
             && flight.require_observed_completion
             && flight.codex_completion.is_none()
-            && !(flight.dispatch == ObservedPromptDispatch::CodexUnconfirmed
-                && flight.unknown_overridden)
+            && !flight.unknown_overridden
         {
             flight.unwind_queue_keys = Some((canonical.to_string(), raw.to_string()));
         }
