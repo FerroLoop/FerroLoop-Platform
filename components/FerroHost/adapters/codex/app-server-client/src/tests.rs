@@ -2315,9 +2315,17 @@ fn exact_exchange(
         let init = c.expect_json();
         assert_eq!(init["method"], "initialize");
         assert_eq!(init["params"]["capabilities"]["experimentalApi"], true);
-        c.send_text(
-            &json!({"id": 1, "result": {"userAgent": format!("codex/{version}")}}).to_string(),
-        );
+        let mut initialize = json!({
+            "codexHome": "/fixture/.codex",
+            "platformFamily": "unix",
+            "platformOs": "linux",
+        });
+        if !version.is_empty() {
+            initialize["userAgent"] = json!(format!(
+                "ferroloop/{version} (Ubuntu 26.4.0; x86_64) unknown (ferroloop; 0.1.0)"
+            ));
+        }
+        c.send_text(&json!({"id": 1, "result": initialize}).to_string());
         assert_eq!(c.expect_json()["method"], "initialized");
         assert_eq!(
             c.expect_json(),
@@ -2383,7 +2391,8 @@ fn exact_prompt_queues_on_the_connection_that_proved_the_thread() {
     for (intent, status, version) in [
         (Ordinary, "active", "0.177.1"),
         (Ordinary, "notLoaded", "0.175.0"),
-        (Ordinary, "idle", "0.175.0"),
+        (Ordinary, "idle", "0.172.0"),
+        (Ordinary, "active", "0.172.0"),
         (OwnerSendNow, "idle", "0.177.1"),
     ] {
         let (result, log) = exact_exchange(
@@ -2409,7 +2418,7 @@ fn exact_prompt_queues_on_the_connection_that_proved_the_thread() {
 fn exact_owner_active_uses_the_existing_turn_precondition_even_without_queue_support() {
     let (result, log) = exact_exchange(
         CodexExactPromptIntent::OwnerSendNow,
-        "0.174.0",
+        "0.171.0",
         exact_thread("active"),
         Some(json!({"id": 4, "result": {"turnId": "turn-7"}}).to_string()),
     );
@@ -2440,13 +2449,15 @@ fn exact_prompt_preflight_writes_no_mutation_without_identity_or_eligibility() {
     busy["canAcceptDirectInput"] = json!(false);
     for (intent, version, thread) in [
         (Ordinary, "0.177.1", wrong),
-        (Ordinary, "0.174.0", exact_thread("active")),
-        (OwnerSendNow, "0.174.0", exact_thread("idle")),
+        (Ordinary, "0.171.0", exact_thread("active")),
+        (OwnerSendNow, "0.171.0", exact_thread("idle")),
+        (Ordinary, "0.172.0-beta.1", exact_thread("idle")),
+        (Ordinary, "", exact_thread("idle")),
         (OwnerSendNow, "0.177.1", exact_thread("notLoaded")),
         (OwnerSendNow, "0.177.1", busy),
     ] {
         let (result, log) = exact_exchange(intent, version, thread, None);
-        if version == "0.174.0" {
+        if matches!(version, "0.171.0" | "0.172.0-beta.1" | "") {
             assert_eq!(
                 result,
                 Err(CodexExactPromptError::QueueRefused(

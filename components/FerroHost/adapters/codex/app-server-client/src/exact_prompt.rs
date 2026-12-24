@@ -1,9 +1,9 @@
 //! Single-connection prompt delivery for a journaled exact thread.
 use super::*;
 
-// Both 0.175.0 and 0.177.1 support queue add with experimentalApi. The
-// queue-list version floor applies only to the read-only queue inspection.
-const MIN_QUEUE_ADD_VERSION: Version = Version::new(0, 175, 0);
+// Stable 0.172.0 was verified with experimentalApi for same-socket queue add
+// on loaded idle and active threads. Queue inspection has its own version floor.
+const MIN_QUEUE_ADD_VERSION: Version = Version::new(0, 172, 0);
 const ADD_METHOD: &str = "thread/queue/add";
 const ADD_ID: i64 = 3;
 
