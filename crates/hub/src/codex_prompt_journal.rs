@@ -123,6 +123,21 @@ fn thread_key(id: &str) -> std::borrow::Cow<'_, str> {
 }
 
 fn journal_path(store: &Path) -> io::Result<PathBuf> {
+    let resolved = sidecar_path(&fl_store::store_identity(store))?;
+    let legacy = sidecar_path(store)?;
+    if legacy != resolved {
+        // A journal under the old alias name carries no binding to its Store.
+        // Keep its evidence intact and refuse rather than open a second fence.
+        match legacy.symlink_metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(_) => return Err(unsafe_journal()),
+        }
+    }
+    Ok(resolved)
+}
+
+fn sidecar_path(store: &Path) -> io::Result<PathBuf> {
     let mut name = store
         .file_stem()
         .filter(|_| {
@@ -474,6 +489,12 @@ pub(crate) fn dispatch(
     let key = thread_key(thread_id);
     if tombstones.iter().any(|id| thread_key(id) == key) {
         return Err(refuse(Refusal::Route));
+    }
+    if ferrohost_codex_terminal::delivery::is_compact_command(body) {
+        // Native compaction is a control operation. It neither creates nor
+        // settles an unresolved prompt delivery.
+        return push_exact_codex_operator_prompt(binding, body, intent)
+            .map_err(DispatchError::Delivery);
     }
     // Only opaque registration identity is persisted. Route paths stay in memory.
     let metadata = serde_json::to_vec(&(

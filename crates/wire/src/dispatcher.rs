@@ -591,8 +591,8 @@ fn push_operator_prompt(
     Ok((OperatorPromptOutcome::TransportAccepted, None))
 }
 
-/// Exact native input for the integrated Hub after it has staged a durable intent.
-/// A missing queue command cannot fall back to terminal paste on this path.
+/// Exact native input for the integrated Hub. Prompt delivery requires a
+/// staged intent. Compaction uses the native control RPC without a prompt intent.
 pub fn push_exact_codex_operator_prompt(
     binding: DirectRouteBinding<'_>,
     body: &str,
@@ -603,13 +603,6 @@ pub fn push_exact_codex_operator_prompt(
             message: SessionResetRefusal::for_vendor("codex").to_string(),
             diagnosis: None,
         });
-    }
-    if codex_delivery::is_compact_command(body) {
-        return Err(OperatorPromptError::Steer(CodexSteerError::Refused {
-            stage: CodexSteerStage::Route,
-            reason: CodexSteerRefusalReason::Unsupported,
-            message: "Use the session Compact action for Codex compaction.".into(),
-        }));
     }
     push_codex_operator_prompt(binding, body, intent, true, false)
 }
@@ -622,15 +615,9 @@ fn push_codex_operator_prompt(
     allow_terminal_fallback: bool,
 ) -> Result<(OperatorPromptOutcome, Option<CodexNativeQueueReceipt>), OperatorPromptError> {
     if codex_delivery::is_compact_command(body) {
-        let socket = crate::codex_control::resolve_control_socket_for_home(None)
-            .map_err(|err| OperatorPromptError::Push(PushError::Failed(err.to_string())))?;
-        let _ = deliver_to_codex_route(binding, body, observe_refusals, allow_terminal_fallback)?;
-        let outcome = if socket.is_some() {
-            OperatorPromptOutcome::CompactionAccepted
-        } else {
-            OperatorPromptOutcome::VendorQueued
-        };
-        return Ok((outcome, None));
+        return compact_codex_thread(binding.raw_thread_id())
+            .map(|()| (OperatorPromptOutcome::CompactionAccepted, None))
+            .map_err(|error| OperatorPromptError::Push(PushError::Failed(error)));
     }
     if intent == OperatorPromptIntent::OwnerSendNow {
         let socket = resolve_codex_steer_socket().map_err(OperatorPromptError::Steer)?;
@@ -1585,6 +1572,15 @@ fn deliver_to_codex_route(
     )
 }
 
+/// Codex queue bypasses the slash-command parser. Only the native control
+/// RPC can compact; errors on that path are final.
+fn compact_codex_thread(thread_id: &str) -> Result<(), String> {
+    let socket = crate::codex_control::resolve_control_socket_for_home(None)
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| "Codex app-server control socket is unavailable".to_owned())?;
+    crate::codex_control::compact_thread(&socket, thread_id, crate::codex_control::COMPACT_TIMEOUT)
+}
+
 fn deliver_to_codex_route_classified(
     binding: DirectRouteBinding<'_>,
     text: &str,
@@ -1599,20 +1595,10 @@ fn deliver_to_codex_route_classified(
         ));
     }
 
-    // `codex queue --message` bypasses the TUI slash-command parser and would send the literal
-    // text as a chat turn, so `/compact` goes through the app-server RPC instead. A failure is
-    // returned as is: falling back to `codex queue` would be the bug.
-    if codex_delivery::is_compact_command(text)
-        && let Some(sock) = crate::codex_control::resolve_control_socket_for_home(None)
-            .map_err(|err| push_failed(err.to_string()))?
-    {
-        return crate::codex_control::compact_thread(
-            &sock,
-            thread_id,
-            crate::codex_control::COMPACT_TIMEOUT,
-        )
-        .map(|()| None)
-        .map_err(push_failed);
+    if codex_delivery::is_compact_command(text) {
+        return compact_codex_thread(thread_id)
+            .map(|()| None)
+            .map_err(push_failed);
     }
 
     let (primary, fallback) = codex_delivery::queue_binary_candidates(
@@ -13126,7 +13112,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_with_only_the_fake_binary_override_keeps_the_queue_path() {
+    fn compact_with_only_the_fake_binary_override_fails_without_queue_fallback() {
         let _codex_lock = CODEX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let tmp = TempDir::new().unwrap();
         let (bin, out) = fake_codex_queue_bin(tmp.path());
@@ -13134,21 +13120,8 @@ mod tests {
         let _no_sock = EnvGuard::remove("FL_WIRE_CODEX_CONTROL_SOCK");
 
         let route = codex_route("thread-9");
-        dispatch_operator_prompt_to_route(&route, "owner", "/compact").unwrap();
-        let (outcome, receipt) = push_operator_prompt_with_receipt(
-            &route,
-            "owner",
-            "/compact",
-            OperatorPromptIntent::OwnerSendNow,
-        )
-        .unwrap();
-        assert_eq!(outcome, OperatorPromptOutcome::VendorQueued);
-        assert!(receipt.is_none());
-        let log = fs::read_to_string(&out).unwrap();
-        assert!(log.contains("/compact"), "{log}");
-
-        let failing = write_script(tmp.path(), "failed-compact-queue", "exit 9");
-        let _failing_bin = EnvGuard::set("FL_WIRE_CODEX_BIN", &failing);
+        let error = dispatch_operator_prompt_to_route(&route, "owner", "/compact").unwrap_err();
+        assert!(error.contains("control socket is unavailable"), "{error}");
         let result = push_operator_prompt_with_receipt(
             &route,
             "owner",
@@ -13156,9 +13129,10 @@ mod tests {
             OperatorPromptIntent::OwnerSendNow,
         );
         assert!(
-            matches!(result, Err(OperatorPromptError::CodexQueueUnconfirmed(ref error)) if error.contains("codex queue exited")),
+            matches!(result, Err(OperatorPromptError::Push(PushError::Failed(ref error))) if error.contains("control socket is unavailable")),
             "{result:?}"
         );
+        assert!(!out.exists());
     }
 
     #[test]

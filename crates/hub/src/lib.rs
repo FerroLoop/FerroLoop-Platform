@@ -635,6 +635,7 @@ pub(crate) enum DirectPromptDecision<'a> {
 pub(crate) enum DirectQueueRefusal {
     Full { refused_drafts_hold_room: bool },
     PromptTooLarge,
+    UnverifiedCodex,
 }
 
 impl QueuedOperatorPrompt {
@@ -795,6 +796,10 @@ impl PromptQueueState {
         admission_seq: Option<u64>,
         wait_reason: Option<PromptAdmissionWaitReason>,
     ) -> Result<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>), DirectQueueRefusal> {
+        // A queued Codex prompt must carry its admission-time registration.
+        if input.intended_codex_thread_id.is_some() && input.codex_registration.is_none() {
+            return Err(DirectQueueRefusal::UnverifiedCodex);
+        }
         if !self.has_room(session_key) {
             return Err(DirectQueueRefusal::Full {
                 refused_drafts_hold_room: self.refused_drafts_hold_room(session_key),
@@ -11554,8 +11559,27 @@ mod tests {
 
             let socket = tmp.path().join("compact.sock");
             let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let server = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                serve_mock_codex_control(stream, |request| {
+                    match request["method"].as_str().unwrap() {
+                        "initialize" => Some(json!({})),
+                        "thread/compact/start" => {
+                            assert_eq!(request["params"]["threadId"], thread);
+                            Some(json!({}))
+                        }
+                        other => panic!("unexpected compaction method: {other}"),
+                    }
+                })
+            });
             unsafe { std::env::set_var(CONTROL_SOCKET, &socket) };
-            listener.set_nonblocking(true).unwrap();
+            let before = handle_http_request(
+                &state,
+                &HttpRequest::new("GET", "/api/v1/doctor/prompt-queue")
+                    .with_header("Authorization", format!("Bearer {OWNER}")),
+            )
+            .json_value()
+            .unwrap();
             let compact = post_prompt(
                 &state,
                 thread,
@@ -11563,18 +11587,26 @@ mod tests {
                 None,
                 &json!({"prompt":"/compact","send_now":true}),
             );
-            assert_eq!(compact["delivery_stage"], "refused", "{compact}");
-            assert!(listener.accept().is_err());
-            if !known_queued {
-                assert_eq!(
-                    compact["refusal_reason"], "codex_delivery_pending",
-                    "{compact}"
-                );
-                assert!(state.session_in_flight_unconfirmed(thread));
-                continue;
-            }
-            assert_eq!(compact["refusal_reason"], "Unsupported", "{compact}");
-            assert_eq!(compact["in_flight_unconfirmed"], false, "{compact}");
+            assert_eq!(
+                compact["delivery_stage"], "compaction_accepted",
+                "{compact}"
+            );
+            assert_eq!(compact["in_flight_unconfirmed"], !known_queued, "{compact}");
+            assert_eq!(
+                server.join().unwrap(),
+                ["initialize", "initialized", "thread/compact/start"]
+            );
+            let after = handle_http_request(
+                &state,
+                &HttpRequest::new("GET", "/api/v1/doctor/prompt-queue")
+                    .with_header("Authorization", format!("Bearer {OWNER}")),
+            )
+            .json_value()
+            .unwrap();
+            assert_eq!(
+                after["codex_direct_journal"],
+                before["codex_direct_journal"]
+            );
 
             let later = discovery::parse_jsonl_transcript(concat!(
                 "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"old\"}}\n",

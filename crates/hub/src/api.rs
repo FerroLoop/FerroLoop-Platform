@@ -7422,6 +7422,7 @@ fn complete_operator_queue_item(
     state: &HubState,
     item: &crate::QueuedOperatorPrompt,
     result: &Result<OperatorPromptOutcome, OperatorPromptError>,
+    auto_drain: bool,
 ) -> Vec<crate::QueuedOperatorPrompt> {
     let (key, id) = (item.session_id.as_str(), item.id.as_str());
     match result {
@@ -7456,7 +7457,7 @@ fn complete_operator_queue_item(
         ),
         Err(OperatorPromptError::CodexJournal(
             refusal @ crate::codex_prompt_journal::Refusal::RouteBusy,
-        )) => {
+        )) if auto_drain => {
             state.finish_queued_prompt(key, id, Err(PushError::NotConnected(refusal.to_string())))
         }
         Err(OperatorPromptError::CodexJournal(refusal)) => state.hold_refused_queued_prompt(
@@ -7780,7 +7781,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                 &mut codex_evidence,
                 Some(&mut claim),
             );
-            let completed_queue = complete_operator_queue_item(state, &item, &delivery_res);
+            let completed_queue = complete_operator_queue_item(state, &item, &delivery_res, true);
             #[cfg(test)]
             AFTER_QUEUE_FINISH.with(|hook| {
                 if let Some(f) = hook.borrow_mut().take() {
@@ -8065,7 +8066,7 @@ fn handle_post_queued_prompt_send_now(
             | OperatorPromptError::CodexQueueNotSpawned { .. }
             | OperatorPromptError::Steer(CodexSteerError::Refused { .. }))
     ) || matches!(&delivery_res, Err(OperatorPromptError::Push(PushError::NotConnected(message) | PushError::Failed(message))) if message.contains("re-register and resubmit"));
-    let completed_queue = complete_operator_queue_item(state, &item, &delivery_res);
+    let completed_queue = complete_operator_queue_item(state, &item, &delivery_res, false);
     // Owner Send Now can renew the bounded retry budget of an exact held target.
     if !refused && state.is_composer_held_prompt(&queue_key, prompt_id) {
         state.reset_composer_hold_probe(prompt_id, stamp::now().unix_millis() as i64);
@@ -8324,6 +8325,10 @@ fn handle_delete_queued_prompt(
 fn direct_prompt_queue_refusal(session: &str, error: crate::DirectQueueRefusal) -> HttpResponse {
     match error {
         crate::DirectQueueRefusal::PromptTooLarge => oversized_queued_prompt_refusal(session),
+        crate::DirectQueueRefusal::UnverifiedCodex => {
+            let refusal = crate::codex_prompt_journal::Refusal::Route;
+            operator_prompt_refusal(session, 409, refusal.code(), &refusal.to_string())
+        }
         crate::DirectQueueRefusal::Full {
             refused_drafts_hold_room,
         } => {

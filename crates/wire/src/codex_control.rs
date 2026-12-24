@@ -50,9 +50,8 @@ impl std::fmt::Display for CodexThreadUnavailable {
     }
 }
 
-/// Where `/compact` goes. `Ok(None)` means "use `codex queue`" (the `FL_WIRE_CODEX_BIN` test
-/// override is set and there is no control-socket override). Empty values count as unset,
-/// except `codex_bin`, which is "set" whenever present (as the queue path treats it).
+/// `Ok(None)` means the `FL_WIRE_CODEX_BIN` test override suppresses implicit
+/// socket lookup. An explicit control socket still takes precedence.
 fn resolve_control_socket(
     sock_override: Option<&OsStr>,
     codex_bin: Option<&OsStr>,
