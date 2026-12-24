@@ -1,11 +1,11 @@
 //! The integrated Hub's exact Codex input boundary. The journal is evidence and
 //! an exclusion fence, and contains nothing that could be used to replay input.
 
-use std::ffi::{CStr, OsStr};
+use std::ffi::CStr;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -136,22 +136,19 @@ fn journal_path(state: &HubState) -> io::Result<PathBuf> {
     journal_path_for_store(
         &state.config.store_path,
         state.store_backend,
-        std::env::var_os(fl_store::BACKEND_ENV).as_deref(),
+        std::env::var(fl_store::BACKEND_ENV).ok().as_deref(),
     )
 }
 
 fn journal_path_for_store(
     store: &Path,
     forced_backend: Option<fl_store::BackendKind>,
-    backend_env: Option<&OsStr>,
+    backend_env: Option<&str>,
 ) -> io::Result<PathBuf> {
     let backend = match forced_backend {
         Some(kind) => kind,
-        None => {
-            let backend_env = backend_env.map(OsStr::to_string_lossy);
-            fl_store::choose_backend(store, backend_env.as_deref())
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?
-        }
+        None => fl_store::choose_backend(store, backend_env)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
     };
     let name = store.file_name().ok_or_else(unsafe_journal)?;
     let parent = store
@@ -160,22 +157,31 @@ fn journal_path_for_store(
         .unwrap_or(Path::new("."))
         .canonicalize()?;
     let logical = parent.join(name);
-    let physical = fl_store::physical_path(&logical, backend);
-    let resolved = existing_store_file(&physical)?;
-    let migration_source = logical != physical && existing_store_file(&logical)?.is_some();
-    let resolved = match resolved {
-        Some(path) => path,
-        // The Hub may admit exact deliveries before it has written its DB. Use the
-        // future file's name only when the leaf is genuinely absent. A lone legacy
-        // DB can still be the backing Store until migration, so it is ambiguous.
-        None if !migration_source => {
-            if backend == fl_store::BackendKind::Ferro {
-                // A server endpoint without its file is not an unwritten Store.
-                require_absent(&fl_store::default_socket_path_for_store(&physical))?;
+    // Use the same socket name as a normal workspace Store open, before
+    // resolving any file aliases. The configured file may be a stale copy.
+    let physical = fl_store::physical_path(store, backend);
+    let physical_exists = entry_exists(&physical)?;
+    if !physical_exists && store != physical && entry_exists(&logical)? {
+        // A lone legacy DB may still be the backing Store until migration.
+        return Err(unsafe_journal());
+    }
+    let owner = if backend == fl_store::BackendKind::Ferro {
+        attached_store_path(&physical)?
+    } else {
+        None
+    };
+    let resolved = match owner {
+        Some(path) => {
+            // The owner reports its bound canonical namespace. A new alias at
+            // that path would redirect the journal away from the owner.
+            if existing_store_file(&path)?.as_deref() != Some(path.as_path()) {
+                return Err(unsafe_journal());
             }
-            physical
+            path
         }
-        None => return Err(unsafe_journal()),
+        None if physical_exists => existing_store_file(&physical)?.ok_or_else(unsafe_journal)?,
+        // The Hub may admit exact deliveries before it has written its DB.
+        None => parent.join(physical.file_name().ok_or_else(unsafe_journal)?),
     };
     let resolved = sidecar_path(&resolved)?;
     let legacy = sidecar_path(&logical)?;
@@ -185,6 +191,38 @@ fn journal_path_for_store(
         require_absent(&legacy)?;
     }
     Ok(resolved)
+}
+
+fn attached_store_path(physical: &Path) -> io::Result<Option<PathBuf>> {
+    let socket = fl_store::default_socket_path_for_store(physical);
+    if !entry_exists(&socket)? {
+        return Ok(None);
+    }
+    if !fs::metadata(&socket)?.file_type().is_socket() {
+        return Err(unsafe_journal());
+    }
+
+    fl_store::recovery::admission::check_restore_admission(physical).map_err(io::Error::other)?;
+    // Connect explicitly: a normal Store open can fall back to embedded mode
+    // when the owner is unavailable. An endpoint entry requires owner evidence.
+    let endpoint = socket.to_str().ok_or_else(unsafe_journal)?;
+    let uri = if endpoint.starts_with("localhost/") {
+        format!("unix://./{endpoint}")
+    } else {
+        format!("unix://{endpoint}")
+    };
+    let store = fl_store::AnyStore::from(
+        fl_store::FerroStore::connect_uri(&uri).map_err(io::Error::other)?,
+    );
+    store.registry_path().map(Some).map_err(io::Error::other)
+}
+
+fn entry_exists(path: &Path) -> io::Result<bool> {
+    match path.symlink_metadata() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+        Ok(_) => Ok(true),
+    }
 }
 
 fn sidecar_path(store: &Path) -> io::Result<PathBuf> {
@@ -204,18 +242,15 @@ fn sidecar_path(store: &Path) -> io::Result<PathBuf> {
 }
 
 fn require_absent(path: &Path) -> io::Result<()> {
-    match path.symlink_metadata() {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-        Ok(_) => Err(unsafe_journal()),
+    if entry_exists(path)? {
+        return Err(unsafe_journal());
     }
+    Ok(())
 }
 
 fn existing_store_file(path: &Path) -> io::Result<Option<PathBuf>> {
-    match path.symlink_metadata() {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-        Ok(_) => {}
+    if !entry_exists(path)? {
+        return Ok(None);
     }
     // Once a leaf exists, even a dangling symlink must resolve or fail.
     let resolved = path.canonicalize()?;

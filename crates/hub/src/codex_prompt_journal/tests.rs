@@ -234,7 +234,7 @@ fn store_identity_refuses_unresolvable_or_unreadable_aliases() {
     let physical = logical.with_extension("fls");
     let resolve = |path: &Path| journal_path_for_store(path, None, None);
     assert_eq!(
-        journal_path_for_store(&logical, None, Some(OsStr::new("invalid-backend")))
+        journal_path_for_store(&logical, None, Some("invalid-backend"))
             .unwrap_err()
             .kind(),
         io::ErrorKind::InvalidInput
@@ -274,19 +274,115 @@ fn store_identity_refuses_unresolvable_or_unreadable_aliases() {
             io::ErrorKind::PermissionDenied
         );
     }
-
-    fs::remove_file(&physical).unwrap();
-    fs::write(&physical, b"store").unwrap();
-    symlink(tmp.path().join("missing.redb"), &logical).unwrap();
-    assert!(
-        resolve(&logical).is_err(),
-        "the configured alias itself is dangling"
-    );
-    assert!(!sidecar_path(&physical).unwrap().exists());
 }
 
 #[test]
-fn known_queue_receipt_settles_the_admitted_journal_after_store_alias_retarget() {
+fn selected_store_ignores_unused_logical_leaf_but_checks_its_sidecar() {
+    let tmp = private_dir();
+    let logical = tmp.path().join("alias.redb");
+    let physical = logical.with_extension("fls");
+    let backing = tmp.path().join("backing.fls");
+    drop(fl_store::FerroStore::open(&backing).unwrap());
+    symlink(&backing, &physical).unwrap();
+    symlink(tmp.path().join("missing.redb"), &logical).unwrap();
+
+    let resolve = || journal_path_for_store(&logical, None, None);
+    let path = sidecar_path(&backing.canonicalize().unwrap()).unwrap();
+    assert_eq!(resolve().unwrap(), path);
+    let journal = Journal::open(path, true).unwrap().unwrap();
+    let intent = journal.stage(THREAD, "a".repeat(64)).unwrap();
+    drop(journal);
+
+    let mut hub = state(&tmp);
+    hub.config.store_path = logical.clone();
+    hub.store_backend = Some(fl_store::BackendKind::Ferro);
+    assert_eq!(
+        observe(&hub).unwrap().unwrap().pending[0].attempt_id,
+        intent.attempt_id
+    );
+    fs::create_dir(sidecar_path(&logical).unwrap()).unwrap();
+    assert!(
+        observe(&hub).is_err(),
+        "the old alias journal still conflicts"
+    );
+}
+
+#[test]
+fn attached_store_uses_authenticated_relocated_journal_and_refuses_lost_authority() {
+    let tmp = private_dir();
+    let mut hub = state(&tmp);
+    hub.store_backend = Some(fl_store::BackendKind::Ferro);
+    let physical = hub.config.store_path.with_extension("fls");
+    drop(fl_store::FerroStore::open(&physical).unwrap());
+    let relocated = tmp.path().join("relocated.fls");
+    let custom = tmp.path().join("owner.sock");
+    let socket = fl_store::default_socket_path_for_store(&physical);
+    let mut server = fl_store::FerroStoreServer::bind_unix(
+        &custom,
+        fl_store::FerroStore::open(&relocated).unwrap(),
+    )
+    .unwrap();
+    symlink(&custom, &socket).unwrap();
+
+    let owner_path = relocated.canonicalize().unwrap();
+    {
+        let workspace = hub.open_store().unwrap();
+        assert!(workspace.is_remote());
+        assert_eq!(workspace.registry_path().unwrap(), owner_path);
+    }
+    let relocated_sidecar = sidecar_path(&owner_path).unwrap();
+    let stale_sidecar = sidecar_path(&physical).unwrap();
+    assert_eq!(journal_path(&hub).unwrap(), relocated_sidecar);
+    assert!(observe(&hub).unwrap().is_none());
+
+    let claimed = journal(&hub);
+    let intent = claimed.stage(THREAD, "a".repeat(64)).unwrap();
+    drop(claimed);
+    assert_eq!(
+        observe(&hub).unwrap().unwrap().pending[0].attempt_id,
+        intent.attempt_id
+    );
+    assert!(!stale_sidecar.exists());
+
+    fs::create_dir(&stale_sidecar).unwrap();
+    assert!(observe(&hub).is_err(), "the old sidecar still conflicts");
+    fs::remove_dir(&stale_sidecar).unwrap();
+
+    let moved = tmp.path().join("detached.fls");
+    fs::rename(&relocated, &moved).unwrap();
+    assert!(observe(&hub).is_err(), "the owner's file must still exist");
+    symlink(&moved, &relocated).unwrap();
+    assert!(observe(&hub).is_err(), "the owner's path must not redirect");
+    fs::remove_file(&relocated).unwrap();
+    fs::rename(&moved, &relocated).unwrap();
+    server.shutdown().unwrap();
+    assert!(
+        observe(&hub).is_err(),
+        "the configured endpoint is disconnected"
+    );
+    assert!(!stale_sidecar.exists());
+
+    drop(UnixListener::bind(&custom).unwrap());
+    assert!(!hub.open_store().unwrap().is_remote());
+    assert!(
+        observe(&hub).is_err(),
+        "an endpoint refusing connections is stale"
+    );
+    assert!(!stale_sidecar.exists());
+    fs::remove_file(&custom).unwrap();
+
+    let _unbound =
+        fl_store::FerroStoreServer::bind_unix(&custom, fl_store::FerroStore::in_memory()).unwrap();
+    assert!(hub.open_store().unwrap().is_remote());
+    assert!(
+        observe(&hub).is_err(),
+        "the owner must identify a workspace file"
+    );
+    assert!(!stale_sidecar.exists());
+}
+
+#[test]
+fn known_steer_receipt_settles_the_admitted_journal_after_store_alias_retarget() {
     let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = private_dir();
     let mut hub = state(&tmp);
@@ -301,25 +397,41 @@ fn known_queue_receipt_settles_the_admitted_journal_after_store_alias_retarget()
     hub.config.store_path = alias.clone();
     install_route(&hub, THREAD, Uuid::now_v7());
     let admitted_path = journal_path(&hub).unwrap();
-    let staged = tmp.path().join("staged.json");
-    let binary = tmp.path().join("fake-codex");
-    fs::write(
-        &binary,
-        format!(
-            "#!/bin/sh\nset -eu\n/usr/bin/cp '{}' '{}'\n/usr/bin/mv -T '{}' '{}'\n",
-            admitted_path.join(JOURNAL.to_str().unwrap()).display(),
-            staged.display(),
-            next_alias.display(),
-            alias.display(),
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
-    let _bin = RestoreEnv::set("FL_WIRE_CODEX_BIN", &binary);
+    let socket = tmp.path().join("control.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+    let listener_dir = admitted_path.clone();
+    let listener_alias = alias.clone();
+    let lock_probe = hub.clone();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut staged = None;
+        crate::tests::serve_mock_codex_control(stream, |request| {
+            Some(match request["method"].as_str().unwrap() {
+                "initialize" => json!({}),
+                "thread/read" => json!({"thread":{
+                    "id":THREAD, "status":{"type":"active"}, "canAcceptDirectInput":true
+                }}),
+                "thread/turns/list" => json!({
+                    "data":[{"id":"fixture-turn","status":"inProgress","items":[],"itemsView":"notLoaded"}],
+                    "nextCursor":null,"backwardsCursor":null
+                }),
+                "turn/steer" => {
+                    assert!(lock_probe.store_lock.try_lock().is_ok());
+                    let data = fs::read(listener_dir.join(JOURNAL.to_str().unwrap())).unwrap();
+                    staged = Some(serde_json::from_slice::<Snapshot>(&data).unwrap());
+                    fs::rename(&next_alias, &listener_alias).unwrap();
+                    json!({"turnId":"fixture-turn"})
+                }
+                method => panic!("unexpected Codex method {method}"),
+            })
+        });
+        staged.unwrap()
+    });
 
-    let result = post(&hub, THREAD, false, false);
-    assert_eq!(result["delivery_stage"], "vendor_queued", "{result}");
-    let at_write: Snapshot = serde_json::from_slice(&fs::read(staged).unwrap()).unwrap();
+    let result = post(&hub, THREAD, true, false);
+    assert_eq!(result["delivery_stage"], "app_server_accepted", "{result}");
+    let at_write = server.join().unwrap();
     assert_eq!(at_write.pending.len(), 1);
     assert_eq!(at_write.pending[0].thread_id, THREAD);
     assert_eq!(fs::read_link(&alias).unwrap(), second);
