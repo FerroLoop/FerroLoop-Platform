@@ -254,7 +254,7 @@ pub(crate) fn handle_prompt_queue(state: &HubState, authority: &HubAuthority) ->
             })
         })
         .collect();
-    if let Ok(Some(journal)) = &codex_journal {
+    if let Some(journal) = &codex_journal.snapshot {
         for intent in &journal.pending {
             let legacy = format!("codex-{}", intent.thread_id);
             unconfirmed_dispatches
@@ -280,8 +280,8 @@ pub(crate) fn handle_prompt_queue(state: &HubState, authority: &HubAuthority) ->
         "queue_epoch": state.queue_epoch,
         "queue": queue,
         "unconfirmed_dispatches": unconfirmed_dispatches,
-        "codex_direct_journal_available": codex_journal.is_ok(),
-        "codex_direct_journal": codex_journal.as_ref().ok().and_then(Option::as_ref),
+        "codex_direct_journal_available": codex_journal.available,
+        "codex_direct_journal": codex_journal.snapshot,
         "refusal_history": refusal_history,
         "native_claim_refusals": native_claim_refusals,
         "legacy_registration_refusals": legacy_registration_refusals,

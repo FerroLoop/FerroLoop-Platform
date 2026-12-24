@@ -29,6 +29,7 @@ use crate::{
 
 const VERSION: u8 = 1;
 const AUTHORITY_VERSION: u8 = 1;
+const FRESHNESS_VERSION: u8 = 2;
 const MAX_PENDING: usize = 128;
 const MAX_BYTES: usize = 64 * 1024;
 const JOURNAL: &CStr = c"journal.json";
@@ -309,47 +310,95 @@ impl Binding {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Establishment {
+struct OwnerClaim {
     version: u8,
     hub_id: Uuid,
+    owner: Vec<u8>,
+    authority: Vec<u8>,
+}
+
+impl OwnerClaim {
+    fn path(owner_path: &Path) -> PathBuf {
+        append_suffix(owner_path, ".codex-direct.owner-claim")
+    }
+
+    fn new(owner_path: &Path, authority_path: &Path, hub_id: Uuid) -> Self {
+        Self {
+            version: AUTHORITY_VERSION,
+            hub_id,
+            owner: owner_path.as_os_str().as_bytes().to_vec(),
+            authority: authority_path.as_os_str().as_bytes().to_vec(),
+        }
+    }
+
+    // The caller supplies a verified canonical owner namespace (or the
+    // canonical parent and exact leaf for a Store that does not exist yet).
+    // A torn reservation stays occupied. Only the same authority and Hub ID
+    // can reuse a verified reservation, including for an interrupted move.
+    fn reserve(owner_path: &Path, authority_path: &Path, hub_id: Uuid) -> io::Result<()> {
+        let path = Self::path(owner_path);
+        let parent = open_sidecar_parent(&path)?;
+        let claim = Self::new(owner_path, authority_path, hub_id);
+        let bytes = bounded_json(&claim)?;
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)
+        {
+            Ok(file) => write_private_file(file, &bytes)?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                Self::verify(owner_path, authority_path, hub_id)?;
+                open_private_sidecar(&path)?.sync_all()?;
+            }
+            Err(error) => return Err(error),
+        }
+        parent.sync_all()
+    }
+
+    fn verify(owner_path: &Path, authority_path: &Path, hub_id: Uuid) -> io::Result<()> {
+        let path = Self::path(owner_path);
+        verify_private_ancestors(path.parent().ok_or_else(unsafe_journal)?)?;
+        let actual: Self = read_bounded_json(open_private_sidecar(&path)?)?;
+        if actual != Self::new(owner_path, authority_path, hub_id) {
+            return Err(unsafe_journal());
+        }
+        Ok(())
+    }
+}
+
+fn open_sidecar_parent(path: &Path) -> io::Result<File> {
+    let parent = path.parent().ok_or_else(unsafe_journal)?;
+    verify_private_ancestors(parent)?;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(parent)
+}
+
+fn open_private_sidecar(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    verify_private_file(&file)?;
+    Ok(file)
 }
 
 fn witness_path(authority: &Path) -> PathBuf {
     append_suffix(authority, ".witness")
 }
 
-impl Establishment {
-    fn create(authority: &PrivateDirectory, hub_id: Uuid) -> io::Result<()> {
-        let witness = Self {
-            version: AUTHORITY_VERSION,
-            hub_id,
-        };
-        let bytes = bounded_json(&witness)?;
-        let parent = authority.path.parent().ok_or_else(unsafe_journal)?;
-        let parent = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(parent)?;
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(witness_path(&authority.path))?;
-        write_private_file(file, &bytes)?;
-        parent.sync_all()
-    }
-
-    fn read(authority: &PrivateDirectory) -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(witness_path(&authority.path))?;
-        verify_private_file(&file)?;
-        read_bounded_json(file)
-    }
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FreshnessWitness<T> {
+    version: u8,
+    authority_path: Vec<u8>,
+    checkpoint_digest: [u8; 32],
+    checkpoint: T,
 }
 
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
@@ -363,27 +412,72 @@ enum CheckpointPhase {
     },
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Checkpoint {
+    revision: Uuid,
     binding_digest: [u8; 32],
     phase: CheckpointPhase,
     snapshot: Snapshot,
 }
 
 impl Checkpoint {
-    fn read(authority: &PrivateDirectory) -> io::Result<Self> {
-        let witness = Establishment::read(authority)?;
-        let checkpoint = authority
-            .read_json::<Self>(CHECKPOINT)?
-            .ok_or_else(unsafe_journal)?;
-        if witness.version != AUTHORITY_VERSION
-            || !checkpoint.snapshot.valid()
-            || witness.hub_id != checkpoint.snapshot.hub_id
+    fn digest(&self) -> io::Result<[u8; 32]> {
+        Ok(Sha256::digest(bounded_json(self)?).into())
+    }
+
+    fn read_witness(authority_path: &Path) -> io::Result<Self> {
+        let path = witness_path(authority_path);
+        verify_private_ancestors(path.parent().ok_or_else(unsafe_journal)?)?;
+        let witness: FreshnessWitness<Self> = read_bounded_json(open_private_sidecar(&path)?)?;
+        if witness.version != FRESHNESS_VERSION
+            || witness.authority_path != authority_path.as_os_str().as_bytes()
+            || witness.checkpoint.revision.is_nil()
+            || !witness.checkpoint.snapshot.valid()
+            || witness.checkpoint.digest()? != witness.checkpoint_digest
         {
             return Err(unsafe_journal());
         }
-        Ok(checkpoint)
+        Ok(witness.checkpoint)
+    }
+
+    fn read(authority: &PrivateDirectory) -> io::Result<Self> {
+        let witness = Self::read_witness(&authority.path)?;
+        let checkpoint = authority.read_json::<Self>(CHECKPOINT)?;
+        if checkpoint.as_ref() != Some(&witness) {
+            return Err(unsafe_journal());
+        }
+        Ok(witness)
+    }
+
+    // Publish the inner checkpoint first, then replace the independent witness.
+    // Until the second rename, the old witness is still usable for observation
+    // while any visible mismatch fences admission. A new revision also detects
+    // rollbacks between checkpoints with identical contents (e.g. two empty
+    // snapshots before and after a delivery). An operator must preserve the
+    // sibling witness when restoring the authority directory. A consistent
+    // rollback of both freshness copies cannot be detected locally.
+    fn publish(&mut self, authority: &PrivateDirectory) -> io::Result<()> {
+        authority.verify_link()?;
+        self.revision = Uuid::now_v7();
+        let path = witness_path(&authority.path);
+        let parent = open_sidecar_parent(&path)?;
+        let bytes = bounded_json(&FreshnessWitness {
+            version: FRESHNESS_VERSION,
+            authority_path: authority.path.as_os_str().as_bytes().to_vec(),
+            checkpoint_digest: self.digest()?,
+            checkpoint: &*self,
+        })?;
+        let mut staged = tempfile::Builder::new()
+            .prefix(".codex-witness-")
+            .tempfile_in(path.parent().ok_or_else(unsafe_journal)?)?;
+        verify_private_file(staged.as_file())?;
+        staged.write_all(&bytes)?;
+        staged.as_file().sync_all()?;
+        authority.write_json(CHECKPOINT, self)?;
+        authority.verify_link()?;
+        staged.persist(path).map_err(|error| error.error)?;
+        parent.sync_all()
     }
 }
 
@@ -391,71 +485,74 @@ fn establish(
     authority: &PrivateDirectory,
     workspace: &Workspace,
     owner: &StoreOwner,
+    snapshot: Snapshot,
 ) -> io::Result<()> {
-    let snapshot = Snapshot::empty();
     let binding = Binding::new(workspace, owner, snapshot.hub_id);
-    Establishment::create(authority, snapshot.hub_id)?;
     let journal = authority.child(JOURNAL_DIR, true)?;
     journal.write_json(JOURNAL, &snapshot)?;
     let marker = journal.create_file(MARKER)?;
     verify_private_file(&marker)?;
     marker.sync_all()?;
     journal.directory.sync_all()?;
-    authority.write_json(
-        CHECKPOINT,
-        &Checkpoint {
-            binding_digest: binding.digest()?,
-            phase: CheckpointPhase::Ready,
-            snapshot,
-        },
-    )?;
     let binding_dir = authority.child(BINDING_DIR, true)?;
-    binding_dir.create_json(BINDING, &binding)
+    binding_dir.create_json(BINDING, &binding)?;
+    Checkpoint {
+        revision: Uuid::nil(),
+        binding_digest: binding.digest()?,
+        phase: CheckpointPhase::Ready,
+        snapshot,
+    }
+    .publish(authority)
+}
+
+fn unclaimed_owner(workspace: &Workspace, path: &Path) -> io::Result<StoreOwner> {
+    verify_private_ancestors(path.parent().ok_or_else(unsafe_journal)?)?;
+    require_absent(&witness_path(path))?;
+    let owner = workspace.owner()?;
+    verify_private_ancestors(owner.path.parent().ok_or_else(unsafe_journal)?)?;
+    workspace.require_no_other_authority(&owner, &[])?;
+    require_absent(&OwnerClaim::path(&owner.path))?;
+    Ok(owner)
+}
+
+fn initialize_authority(workspace: &Workspace, path: PathBuf) -> io::Result<()> {
+    let owner = unclaimed_owner(workspace, &path)?;
+    let snapshot = Snapshot::empty();
+    // Claim the canonical owner before creating any logical authority. Two
+    // different leaf symlinks can have different logical slots for this owner.
+    // A claim without its authority is an interrupted initialization.
+    OwnerClaim::reserve(&owner.path, &path, snapshot.hub_id)?;
+    let (authority, created) = PrivateDirectory::open(path, true)?.ok_or_else(unsafe_journal)?;
+    authority.lock(LockMode::Exclusive)?;
+    if !created || workspace.owner()?.path != owner.path {
+        return Err(unsafe_journal());
+    }
+    workspace.require_no_other_authority(&owner, &[])?;
+    establish(&authority, workspace, &owner, snapshot)
+}
+
+fn lock_workspace_journal(workspace: &Workspace, mode: LockMode) -> io::Result<Option<Journal>> {
+    // This logical exclusion lock stays held from admission through settlement.
+    // Only the journal lock may be dropped while the native request is in flight.
+    let Some(authority) = workspace.lock_authority(LockMode::Shared)? else {
+        return Ok(None);
+    };
+    let files = authority.child(JOURNAL_DIR, false)?;
+    files.lock(mode)?;
+    Ok(Some(Journal { files, authority }))
 }
 
 fn open_workspace_journal(state: &HubState) -> io::Result<Journal> {
     let workspace = Workspace::from_hub(state)?;
     let path = authority_path(&workspace.logical)?;
     if !entry_exists(&path)? {
-        require_absent(&witness_path(&path))?;
-        let owner = workspace.owner()?;
-        workspace.require_no_other_authority(&owner, &[])?;
-        let (authority, created) =
-            PrivateDirectory::open(path, true)?.ok_or_else(unsafe_journal)?;
-        authority.lock(LockMode::Exclusive)?;
-        if created {
-            let owner = workspace.owner()?;
-            workspace.require_no_other_authority(&owner, &[])?;
-            establish(&authority, &workspace, &owner)?;
-        }
+        initialize_authority(&workspace, path)?;
     }
-
-    // The logical exclusion lock stays held from admission through settlement.
-    // Only the journal lock may be dropped while the native request is in flight.
-    let authority = workspace
-        .lock_authority(LockMode::Shared)?
-        .ok_or_else(unsafe_journal)?;
-    let files = authority.child(JOURNAL_DIR, false)?;
-    files.lock(LockMode::Exclusive)?;
-    let journal = Journal { files, authority };
+    let journal =
+        lock_workspace_journal(&workspace, LockMode::Exclusive)?.ok_or_else(unsafe_journal)?;
     let checkpoint = journal.admission_checkpoint()?;
     let binding_dir = journal.authority.child(BINDING_DIR, false)?;
-    let binding = binding_dir
-        .read_json::<Binding>(BINDING)?
-        .ok_or_else(unsafe_journal)?;
-    if binding.version != AUTHORITY_VERSION
-        || binding.hub_id != checkpoint.snapshot.hub_id
-        || binding.digest()? != checkpoint.binding_digest
-    {
-        return Err(unsafe_journal());
-    }
-    let owner = workspace.owner()?;
-    if binding.physical_path != owner.path.as_os_str().as_bytes() {
-        return Err(unsafe_journal());
-    }
-    workspace.require_no_other_authority(&owner, &binding.initial_store_names)?;
-    // If initial publication returned an fsync error after the complete file
-    // appeared, make the binding durable before admitting an intent.
+    journal.verify_binding(&workspace, &binding_dir, &checkpoint)?;
     binding_dir.open_private(BINDING)?.sync_all()?;
     binding_dir.directory.sync_all()?;
     Ok(journal)
@@ -711,7 +808,13 @@ fn verify_private_ancestors(parent: &Path) -> io::Result<()> {
         if (meta.uid() != uid && meta.uid() != 0)
             || (!private && meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0)
         {
-            return Err(unsafe_journal());
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "Codex delivery authority requires a private path (unsafe ancestor: {})",
+                    ancestor.display()
+                ),
+            ));
         }
         // A group-writable subdirectory remains unreachable to other
         // users when a verified owner-private ancestor encloses it.
@@ -765,6 +868,29 @@ impl Journal {
         Ok(checkpoint)
     }
 
+    fn verify_binding(
+        &self,
+        workspace: &Workspace,
+        binding_dir: &PrivateDirectory,
+        checkpoint: &Checkpoint,
+    ) -> io::Result<()> {
+        let binding = binding_dir
+            .read_json::<Binding>(BINDING)?
+            .ok_or_else(unsafe_journal)?;
+        if binding.version != AUTHORITY_VERSION
+            || binding.hub_id != checkpoint.snapshot.hub_id
+            || binding.digest()? != checkpoint.binding_digest
+        {
+            return Err(unsafe_journal());
+        }
+        let owner = workspace.owner()?;
+        if binding.physical_path != owner.path.as_os_str().as_bytes() {
+            return Err(unsafe_journal());
+        }
+        OwnerClaim::verify(&owner.path, &self.authority.path, binding.hub_id)?;
+        workspace.require_no_other_authority(&owner, &binding.initial_store_names)
+    }
+
     fn stage(&self, thread_id: &str, registration_id: String) -> Result<Intent, Refusal> {
         let mut checkpoint = self
             .admission_checkpoint()
@@ -792,13 +918,14 @@ impl Journal {
         if !snapshot.valid() {
             return Err(Refusal::Unavailable);
         }
-        // Native delivery starts only after both copies are durable. If this
-        // stops between copies, the old checkpoint still exposes prior intents.
+        // Native delivery starts only after all copies are durable. Until the
+        // witness commits, the new intent cannot have reached the vendor and
+        // the witness still exposes every previously admitted intent.
         self.files
             .write_json(JOURNAL, snapshot)
             .map_err(|_| Refusal::Unavailable)?;
-        self.authority
-            .write_json(CHECKPOINT, &checkpoint)
+        checkpoint
+            .publish(&self.authority)
             .map_err(|_| Refusal::Unavailable)?;
         Ok(intent)
     }
@@ -819,14 +946,14 @@ impl Journal {
         // An interrupted settlement fences admission, even if the journal has
         // lost the before-image or an older snapshot has been restored.
         checkpoint.phase = CheckpointPhase::Settling;
-        self.authority.write_json(CHECKPOINT, &checkpoint)?;
+        checkpoint.publish(&self.authority)?;
         self.files.write_json(BEFORE_SETTLE, &checkpoint.snapshot)?;
         checkpoint.snapshot.pending.remove(index);
         self.files.write_json(JOURNAL, &checkpoint.snapshot)?;
         self.files.remove_file(BEFORE_SETTLE)?;
         self.files.directory.sync_all()?;
         checkpoint.phase = CheckpointPhase::Ready;
-        self.authority.write_json(CHECKPOINT, &checkpoint)
+        checkpoint.publish(&self.authority)
     }
 }
 
@@ -842,20 +969,44 @@ fn verify_private_file(file: &File) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn observe(state: &HubState) -> io::Result<Option<Snapshot>> {
-    let logical = Workspace::logical_path(&state.config.store_path)?;
-    let path = authority_path(&logical)?;
-    if let Some((authority, _)) = PrivateDirectory::open(path.clone(), false)? {
-        // Evidence availability and admission are independent. The checkpoint
-        // is atomic and remains readable under an exclusive handoff lock or
-        // when the owner record, Store, or primary journal is unavailable.
-        return Ok(Some(Checkpoint::read(&authority)?.snapshot));
+#[derive(Default)]
+pub(crate) struct Observation {
+    pub(crate) available: bool,
+    pub(crate) snapshot: Option<Snapshot>,
+}
+
+pub(crate) fn observe(state: &HubState) -> Observation {
+    let Ok(path) = Workspace::logical_path(&state.config.store_path)
+        .and_then(|logical| authority_path(&logical))
+    else {
+        return Observation::default();
+    };
+    let validate = || -> io::Result<Option<Snapshot>> {
+        let workspace = Workspace::from_hub(state)?;
+        let Some(journal) = lock_workspace_journal(&workspace, LockMode::Shared)? else {
+            unclaimed_owner(&workspace, &path)?;
+            return Ok(None);
+        };
+        let checkpoint = journal.admission_checkpoint()?;
+        let binding_dir = journal.authority.child(BINDING_DIR, false)?;
+        journal.verify_binding(&workspace, &binding_dir, &checkpoint)?;
+        Ok(Some(checkpoint.snapshot))
+    };
+    match validate() {
+        Ok(snapshot) => Observation {
+            available: true,
+            snapshot,
+        },
+        // The witness is atomically replaced and independently validated.
+        // It remains readable even when the in-directory evidence is lost
+        // or the lifecycle lock is held exclusively by an operator.
+        Err(_) => Observation {
+            available: false,
+            snapshot: Checkpoint::read_witness(&path)
+                .ok()
+                .map(|copy| copy.snapshot),
+        },
     }
-    require_absent(&witness_path(&path))?;
-    let workspace = Workspace::from_hub(state)?;
-    let owner = workspace.owner()?;
-    workspace.require_no_other_authority(&owner, &[])?;
-    Ok(None)
 }
 
 fn read_effective(primary: &Path, fallback: Option<&Path>) -> io::Result<Option<RouteTable>> {

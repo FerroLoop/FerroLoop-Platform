@@ -279,14 +279,20 @@ fn unwritten_store_and_default_backend_alias_share_one_journal() {
     assert_eq!(resolve(logical), path);
     assert_eq!(resolve(&physical), path);
     assert_eq!(
-        observe(&hub).unwrap().unwrap().pending[0].attempt_id,
+        observe(&hub).snapshot.unwrap().pending[0].attempt_id,
         intent.attempt_id
     );
     hub.config.store_path = physical;
+    let observation = observe(&hub);
+    assert!(observation.available);
     assert_eq!(
-        observe(&hub).unwrap().unwrap().pending[0].attempt_id,
+        observation.snapshot.unwrap().pending[0].attempt_id,
         intent.attempt_id
     );
+    assert!(matches!(
+        journal(&hub).stage(THREAD, "b".repeat(64)),
+        Err(Refusal::Pending)
+    ));
 }
 
 #[test]
@@ -328,6 +334,15 @@ fn store_identity_refuses_unresolvable_or_unreadable_aliases() {
     assert!(resolve(&logical).is_err(), "a DB must be a regular file");
     fs::remove_dir(&physical).unwrap();
 
+    let linked = tmp.path().join("linked.fls");
+    fs::write(&linked, b"hard-linked store").unwrap();
+    fs::hard_link(&linked, &physical).unwrap();
+    assert!(
+        resolve(&logical).is_err(),
+        "multiply linked Stores are ambiguous"
+    );
+    fs::remove_file(&physical).unwrap();
+
     let unreadable = tmp.path().join("private.fls");
     fs::write(&unreadable, b"private store").unwrap();
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
@@ -368,7 +383,7 @@ fn selected_store_ignores_unused_logical_leaf_but_checks_its_sidecar() {
         "the old alias journal still conflicts"
     );
     assert_eq!(
-        observe(&hub).unwrap().unwrap().pending[0].attempt_id,
+        observe(&hub).snapshot.unwrap().pending[0].attempt_id,
         intent.attempt_id
     );
 }
@@ -399,13 +414,13 @@ fn attached_store_authenticates_for_admission_without_relocating_the_journal() {
     let relocated_sidecar = sidecar_path(&owner_path).unwrap();
     let stale_sidecar = sidecar_path(&physical).unwrap();
     assert_ne!(journal_path(&hub).unwrap(), relocated_sidecar);
-    assert!(observe(&hub).unwrap().is_none());
+    assert!(observe(&hub).snapshot.is_none());
 
     let claimed = journal(&hub);
     let intent = claimed.stage(THREAD, "a".repeat(64)).unwrap();
     drop(claimed);
     assert_eq!(
-        observe(&hub).unwrap().unwrap().pending[0].attempt_id,
+        observe(&hub).snapshot.unwrap().pending[0].attempt_id,
         intent.attempt_id
     );
     assert!(!stale_sidecar.exists());
@@ -456,7 +471,7 @@ fn attached_store_authenticates_for_admission_without_relocating_the_journal() {
     assert!(!stale_sidecar.exists());
     assert!(!relocated_sidecar.exists());
     assert_eq!(
-        observe(&hub).unwrap().unwrap().pending[0].attempt_id,
+        observe(&hub).snapshot.unwrap().pending[0].attempt_id,
         intent.attempt_id
     );
 }
@@ -494,7 +509,9 @@ fn uncertain_attempt_survives_store_owner_rebind_and_hub_restart() {
         "{first_result}"
     );
     server.join().unwrap();
-    let before = observe(&live).unwrap().unwrap();
+    let before = observe(&live);
+    assert!(before.available);
+    let before = before.snapshot.unwrap();
     assert_eq!(before.pending.len(), 1);
     let first_journal = journal_path(&live).unwrap().join(JOURNAL.to_str().unwrap());
     let evidence = fs::read(&first_journal).unwrap();
@@ -508,10 +525,8 @@ fn uncertain_attempt_survives_store_owner_rebind_and_hub_restart() {
     let unverified = post(&live, THREAD, true, false);
     assert_eq!(unverified["delivery_stage"], "refused", "{unverified}");
     assert_eq!(unverified["failure_stage"], "Route", "{unverified}");
-    assert_eq!(
-        listener.accept().unwrap_err().kind(),
-        io::ErrorKind::WouldBlock
-    );
+    assert_eq!(fs::read(&first_journal).unwrap(), evidence);
+    assert_fixture_idle(&listener);
     // Restore lifecycle authority on the replacement Store to exercise the
     // separate journal owner fence with the same route and generation.
     save_record(&live, &hosted_record(THREAD, generation));
@@ -521,6 +536,7 @@ fn uncertain_attempt_survives_store_owner_rebind_and_hub_restart() {
         assert_eq!(result["delivery_stage"], "refused", "{result}");
         assert_eq!(result["refusal_reason"], "codex_journal_unavailable");
         let observed = observe_http(hub, OWNER).json_value().unwrap();
+        assert_eq!(observed["codex_direct_journal_available"], false);
         assert_eq!(
             observed["codex_direct_journal"]["pending"][0]["attempt_id"],
             json!(before.pending[0].attempt_id)
@@ -540,7 +556,9 @@ fn uncertain_attempt_survives_store_owner_rebind_and_hub_restart() {
 
     replacement.shutdown().unwrap();
     let _restored = serve(&first);
-    let after = observe(&restarted).unwrap().unwrap();
+    let after = observe(&restarted);
+    assert!(after.available);
+    let after = after.snapshot.unwrap();
     assert_eq!(after.hub_id, before.hub_id);
     assert_eq!(after.pending.len(), 1);
     assert_eq!(after.pending[0].attempt_id, before.pending[0].attempt_id);
@@ -577,7 +595,7 @@ fn relocated_owner_refuses_both_known_unbound_legacy_sidecars() {
         fixture_journal(&prior);
         let file = prior.join(JOURNAL.to_str().unwrap());
         let evidence = fs::read(&file).unwrap();
-        assert!(observe(&hub).is_err());
+        assert!(!observe(&hub).available);
         assert!(open_workspace_journal(&hub).is_err());
         assert_eq!(fs::read(file).unwrap(), evidence);
         assert!(!sidecar_path(&relocated).unwrap().exists());
@@ -646,10 +664,7 @@ fn workspace_authority_refuses_missing_owner_record_and_missing_binding_director
         assert_eq!(fs::read(&evidence).unwrap(), expected);
         assert!(!owner.exists());
         assert_eq!(binding.exists(), !remove_directory);
-        assert_eq!(
-            observe(&hub).unwrap().unwrap().pending[0].attempt_id,
-            intent.attempt_id
-        );
+        assert_retained_degraded_evidence(&hub, &serde_json::to_value(&intent).unwrap());
     }
 }
 
@@ -675,7 +690,9 @@ fn workspace_authority_refuses_missing_directory_if_the_sibling_witness_survives
     fs::rename(&authority, &parked).unwrap();
 
     assert!(open_workspace_journal(&hub).is_err());
-    assert!(observe(&hub).is_err());
+    let observation = observe(&hub);
+    assert!(!observation.available);
+    assert_eq!(observation.snapshot.unwrap().pending.len(), 1);
     assert!(!authority.exists());
     assert_eq!(fs::read(&witness).unwrap(), established);
     assert_eq!(fs::read(parked.join(evidence)).unwrap(), expected);
@@ -716,7 +733,7 @@ fn workspace_authority_distinguishes_owners_with_the_same_legacy_sidecar() {
     );
     assert_eq!(fs::read(evidence).unwrap(), expected);
     assert_eq!(
-        observe(&hub).unwrap().unwrap().pending[0].attempt_id,
+        observe(&hub).snapshot.unwrap().pending[0].attempt_id,
         intent.attempt_id
     );
 }
@@ -752,7 +769,7 @@ fn authenticated_store_endpoint_accepts_non_utf8_socket_path() {
     );
     drop(claimed);
     assert_eq!(
-        observe(&hub).unwrap().unwrap().pending[0].attempt_id,
+        observe(&hub).snapshot.unwrap().pending[0].attempt_id,
         attempt.attempt_id
     );
 }
@@ -823,7 +840,7 @@ fn known_steer_receipt_settles_the_admitted_journal_after_store_alias_retarget()
     assert_eq!(at_write.pending[0].thread_id, THREAD);
     assert_eq!(fs::read_link(&alias).unwrap(), second);
     assert!(open_workspace_journal(&hub).is_err());
-    let settled = observe(&hub).unwrap().unwrap();
+    let settled = observe(&hub).snapshot.unwrap();
     assert_eq!(settled.hub_id, at_write.hub_id);
     assert!(settled.pending.is_empty());
     Workspace::from_hub(&hub)
@@ -864,7 +881,7 @@ fn settlement_uses_the_locked_directory_if_its_name_changes_after_lock() {
         open_workspace_journal(&hub).is_err(),
         "a replacement journal has a different ID"
     );
-    assert!(observe(&hub).unwrap().unwrap().pending.is_empty());
+    assert!(observe(&hub).snapshot.unwrap().pending.is_empty());
 }
 
 #[test]
@@ -911,7 +928,9 @@ fn hosted_authority_refuses_old_route_after_prepare_and_wrong_native_generation(
         assert_eq!(result["delivery_stage"], "refused", "{result}");
         assert_eq!(result["failure_stage"], "Route", "{result}");
         assert_eq!(fs::read(&calls).ok(), after_prepare);
-        assert!(observe(&hub).unwrap().is_none());
+        let observation = observe(&hub);
+        assert!(observation.available);
+        assert!(observation.snapshot.is_none());
     }
 
     save_record(&hub, &original);
@@ -919,7 +938,9 @@ fn hosted_authority_refuses_old_route_after_prepare_and_wrong_native_generation(
     let mut expected = after_prepare.unwrap_or_default();
     expected.extend_from_slice(format!("{THREAD}\n").as_bytes());
     assert_eq!(fs::read(&calls).unwrap(), expected);
-    assert!(observe(&hub).unwrap().unwrap().pending.is_empty());
+    let observation = observe(&hub);
+    assert!(observation.available);
+    assert!(observation.snapshot.unwrap().pending.is_empty());
 }
 
 #[test]
@@ -945,7 +966,9 @@ fn hosted_registration_supplies_the_exact_thread_for_a_running_record_without_on
     let result = post(&hub, THREAD, false, false);
     assert_eq!(result["delivery_stage"], "refused", "{result}");
     assert!(!calls.exists());
-    assert!(observe(&hub).unwrap().is_none());
+    let observation = observe(&hub);
+    assert!(observation.available);
+    assert!(observation.snapshot.is_none());
 
     save_record(&hub, &record);
     let stored_record = || {
@@ -963,7 +986,9 @@ fn hosted_registration_supplies_the_exact_thread_for_a_running_record_without_on
 
     post_with_queue_ack(&hub, &listener, THREAD, &calls);
     assert_eq!(fs::read_to_string(calls).unwrap(), format!("{THREAD}\n"));
-    assert!(observe(&hub).unwrap().unwrap().pending.is_empty());
+    let observation = observe(&hub);
+    assert!(observation.available);
+    assert!(observation.snapshot.unwrap().pending.is_empty());
     assert_eq!(stored_record(), before);
 }
 
@@ -1015,7 +1040,9 @@ fn pending_hosted_handback_blocks_the_old_route_until_the_successor_is_published
         "{result}"
     );
     assert!(!calls.exists());
-    assert!(observe(&hub).unwrap().is_none());
+    let observation = observe(&hub);
+    assert!(observation.available);
+    assert!(observation.snapshot.is_none());
 
     predecessor.status = lifecycle::STATUS_DECOMMISSIONED.into();
     predecessor.runtime_spawned = false;
@@ -1035,7 +1062,9 @@ fn pending_hosted_handback_blocks_the_old_route_until_the_successor_is_published
 
     post_with_queue_ack(&hub, &listener, OTHER, &calls);
     assert_eq!(fs::read_to_string(calls).unwrap(), format!("{OTHER}\n"));
-    assert!(observe(&hub).unwrap().unwrap().pending.is_empty());
+    let observation = observe(&hub);
+    assert!(observation.available);
+    assert!(observation.snapshot.unwrap().pending.is_empty());
 }
 
 #[test]
@@ -1064,7 +1093,9 @@ fn hosted_authority_preserves_external_registrations_and_rejects_legacy_claims()
     assert_eq!(result["delivery_stage"], "refused", "{result}");
     assert_eq!(result["failure_stage"], "Route", "{result}");
     assert_eq!(fs::read_to_string(&calls).unwrap(), format!("{OTHER}\n"));
-    assert!(observe(&hub).unwrap().unwrap().pending.is_empty());
+    let observation = observe(&hub);
+    assert!(observation.available);
+    assert!(observation.snapshot.unwrap().pending.is_empty());
 
     external.upsert_external_rebind(
         "seat",
@@ -1079,7 +1110,9 @@ fn hosted_authority_preserves_external_registrations_and_rejects_legacy_claims()
         fs::read_to_string(&calls).unwrap(),
         format!("{OTHER}\n{OTHER}\n")
     );
-    assert!(observe(&hub).unwrap().unwrap().pending.is_empty());
+    let observation = observe(&hub);
+    assert!(observation.available);
+    assert!(observation.snapshot.unwrap().pending.is_empty());
 }
 
 #[test]
@@ -1135,7 +1168,9 @@ fn hosted_authority_refuses_a_legacy_route_adopted_by_prepare() {
     assert_eq!(result["delivery_stage"], "refused", "{result}");
     assert_eq!(result["failure_stage"], "Route", "{result}");
     assert_eq!(fs::read(&calls).ok(), after_prepare);
-    assert!(observe(&hub).unwrap().is_none());
+    let observation = observe(&hub);
+    assert!(observation.available);
+    assert!(observation.snapshot.is_none());
 }
 
 #[test]
@@ -1173,14 +1208,22 @@ fn hosted_authority_reports_busy_without_waiting_under_a_held_store() {
     })
     .unwrap();
     assert!(!calls.exists());
-    assert!(observe(&hub).unwrap().is_none());
+    let observation = observe(&hub);
+    assert!(observation.available);
+    assert!(observation.snapshot.is_none());
 
     let held = journal(&hub);
     assert!(matches!(
         attempt(),
         Err(DispatchError::Refused(Refusal::Unavailable))
     ));
-    assert!(held.snapshot().unwrap().unwrap().pending.is_empty());
+    assert!(
+        held.admission_checkpoint()
+            .unwrap()
+            .snapshot
+            .pending
+            .is_empty()
+    );
     assert!(!calls.exists());
 }
 
@@ -1302,7 +1345,7 @@ fn send_now_refuses_same_native_id_when_generation_changes() {
         listener.accept().unwrap_err().kind(),
         io::ErrorKind::WouldBlock
     );
-    assert!(observe(&hub).unwrap().is_none());
+    assert!(observe(&hub).snapshot.is_none());
 }
 
 #[test]
@@ -1329,7 +1372,7 @@ fn queued_send_now_refuses_replacement_of_its_admitted_codex_generation() {
         listener.accept().unwrap_err().kind(),
         io::ErrorKind::WouldBlock
     );
-    assert!(observe(&hub).unwrap().is_none());
+    assert!(observe(&hub).snapshot.is_none());
 }
 
 #[test]
@@ -1368,7 +1411,7 @@ fn drain_does_not_bind_an_old_draft_to_a_new_codex_route_or_mark_it_in_flight() 
             .contains_key(THREAD)
     );
     assert!(!writes.exists());
-    assert!(observe(&hub).unwrap().is_none());
+    assert!(observe(&hub).snapshot.is_none());
 }
 
 #[test]
@@ -1449,11 +1492,10 @@ fn route_lock_contention_holds_send_now_and_allows_automatic_retry() {
                 crate::QueuedDeliveryState::Refused
             );
         }
-        assert!(observe(&hub).unwrap().is_none());
-        assert_eq!(
-            listener.accept().unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
+        let observation = observe(&hub);
+        assert!(observation.available);
+        assert!(observation.snapshot.is_none());
+        assert_fixture_idle(&listener);
 
         drop(lock);
         let server = auto_drain.then(|| {
@@ -1560,10 +1602,7 @@ fn missing_initialized_journal_is_unavailable_and_never_recreated() {
     fs::remove_file(&path).unwrap();
     drop(opened);
 
-    assert_eq!(
-        observe(&hub).unwrap().unwrap().pending[0].attempt_id,
-        intent.attempt_id
-    );
+    assert_retained_degraded_evidence(&hub, &serde_json::to_value(&intent).unwrap());
     assert!(open_workspace_journal(&hub).is_err());
     assert!(!path.exists());
 }
@@ -1598,7 +1637,7 @@ fn journal_unavailability_refuses_before_vendor_and_cleans_unsubmitted_attachmen
     assert_eq!(fs::read(unrelated).unwrap(), b"unrelated");
     assert!(journal_file.symlink_metadata().unwrap().is_symlink());
     let observed = observe_http(&hub, OWNER).json_value().unwrap();
-    assert_eq!(observed["codex_direct_journal_available"], true);
+    assert_eq!(observed["codex_direct_journal_available"], false);
 }
 
 #[test]
@@ -1633,10 +1672,7 @@ fn journal_bounds_and_idempotent_settlement_preserve_a_new_attempt() {
         snapshot.pending.push(intent);
     }
     journal.files.write_json(JOURNAL, snapshot).unwrap();
-    journal
-        .authority
-        .write_json(CHECKPOINT, &checkpoint)
-        .unwrap();
+    checkpoint.publish(&journal.authority).unwrap();
     assert!(matches!(
         journal.stage(OTHER, "c".repeat(64)),
         Err(Refusal::Unavailable)
@@ -1649,7 +1685,7 @@ fn journal_bounds_and_idempotent_settlement_preserve_a_new_attempt() {
 
 #[test]
 fn interrupted_settlement_and_lost_before_image_preserve_the_unresolved_checkpoint() {
-    for interrupted_at in 0..=3 {
+    for interrupted_at in 0..=5 {
         let tmp = private_dir();
         let hub = state(&tmp);
         let opened = journal(&hub);
@@ -1661,25 +1697,41 @@ fn interrupted_settlement_and_lost_before_image_preserve_the_unresolved_checkpoi
             .write_json(CHECKPOINT, &checkpoint)
             .unwrap();
         if interrupted_at >= 1 {
+            checkpoint.publish(&opened.authority).unwrap();
+        }
+        if interrupted_at >= 2 {
             opened
                 .files
                 .write_json(BEFORE_SETTLE, &checkpoint.snapshot)
                 .unwrap();
         }
-        if interrupted_at >= 2 {
+        if interrupted_at >= 3 {
             checkpoint.snapshot.pending.clear();
             opened
                 .files
                 .write_json(JOURNAL, &checkpoint.snapshot)
                 .unwrap();
         }
-        if interrupted_at >= 3 {
+        if interrupted_at >= 4 {
             opened.files.remove_file(BEFORE_SETTLE).unwrap();
+            opened.files.directory.sync_all().unwrap();
+        }
+        if interrupted_at == 5 {
+            // Terminal checkpoint reached disk, but the independent witness
+            // still carries the unsettled attempt.
+            checkpoint.phase = CheckpointPhase::Ready;
+            checkpoint.revision = Uuid::now_v7();
+            opened
+                .authority
+                .write_json(CHECKPOINT, &checkpoint)
+                .unwrap();
         }
         drop(opened);
 
+        let observation = observe(&hub);
+        assert!(!observation.available);
         assert_eq!(
-            observe(&hub).unwrap().unwrap().pending[0].attempt_id,
+            observation.snapshot.unwrap().pending[0].attempt_id,
             first.attempt_id
         );
         assert!(open_workspace_journal(&hub).is_err());
@@ -1701,7 +1753,7 @@ fn workspace_checkpoint_fences_journal_rollback_and_preserves_unknown_versions()
     assert!(open_workspace_journal(&hub).is_err());
     assert_eq!(fs::read(&path).unwrap(), initial);
     assert_eq!(
-        observe(&hub).unwrap().unwrap().pending[0].attempt_id,
+        observe(&hub).snapshot.unwrap().pending[0].attempt_id,
         intent.attempt_id
     );
 
@@ -1733,7 +1785,7 @@ fn restore_guard_on_served_owner_and_exclusive_handoff_both_fence_admission_only
         .unwrap();
     assert!(open_workspace_journal(&hub).is_err());
     assert_eq!(
-        observe(&hub).unwrap().unwrap().pending[0].attempt_id,
+        observe(&hub).snapshot.unwrap().pending[0].attempt_id,
         intent.attempt_id
     );
     drop(fence);
@@ -1742,7 +1794,7 @@ fn restore_guard_on_served_owner_and_exclusive_handoff_both_fence_admission_only
     fs::write(&guard, b"present, even though malformed").unwrap();
     assert!(open_workspace_journal(&hub).is_err());
     assert_eq!(
-        observe(&hub).unwrap().unwrap().pending[0].attempt_id,
+        observe(&hub).snapshot.unwrap().pending[0].attempt_id,
         intent.attempt_id
     );
     fs::remove_file(guard).unwrap();
@@ -1764,15 +1816,367 @@ fn checkpoint_move_phase_fences_even_without_a_standalone_move_record() {
         operation_id: Uuid::now_v7(),
         proof_digest: Sha256::digest(b"move proof fixture").into(),
     };
+    checkpoint.publish(&opened.authority).unwrap();
+    drop(opened);
+
+    assert!(open_workspace_journal(&hub).is_err());
+    assert_eq!(
+        observe(&hub).snapshot.unwrap().pending[0].attempt_id,
+        intent.attempt_id
+    );
+}
+
+fn send_unconfirmed_to_fixture(hub: &HubState, listener: &UnixListener) {
+    let fixture = listener.try_clone().unwrap();
+    let authority =
+        authority_path(&Workspace::logical_path(&hub.config.store_path).unwrap()).unwrap();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = fixture.accept().unwrap();
+        let mut pending_at_write = None;
+        let methods = crate::tests::serve_mock_codex_control(stream, |request| {
+            Some(match request["method"].as_str().unwrap() {
+                "initialize" => json!({}),
+                "thread/read" => json!({"thread":{
+                    "id":THREAD, "status":{"type":"active"}, "canAcceptDirectInput":true
+                }}),
+                "thread/turns/list" => json!({
+                    "data":[{"id":"fixture-turn","status":"inProgress","items":[],"itemsView":"notLoaded"}],
+                    "nextCursor":null,"backwardsCursor":null
+                }),
+                "turn/steer" => {
+                    let checkpoint = Checkpoint::read_witness(&authority).unwrap();
+                    let bytes = fs::read_to_string(witness_path(&authority)).unwrap();
+                    assert!(!bytes.contains(PROMPT));
+                    assert_eq!(checkpoint.snapshot.pending.len(), 1);
+                    pending_at_write = Some(checkpoint.snapshot.pending[0].attempt_id);
+                    return None; // The request arrived; there is no receipt.
+                }
+                method => panic!("unexpected Codex method {method}"),
+            })
+        });
+        (methods, pending_at_write.unwrap())
+    });
+    let result = post(hub, THREAD, true, false);
+    assert_eq!(result["delivery_stage"], "unconfirmed", "{result}");
+    let (methods, attempt) = server.join().unwrap();
+    assert_eq!(
+        methods,
+        [
+            "initialize",
+            "initialized",
+            "thread/read",
+            "thread/turns/list",
+            "turn/steer"
+        ]
+    );
+    let observed = observe_http(hub, OWNER).json_value().unwrap();
+    assert_eq!(
+        observed["codex_direct_journal"]["pending"][0]["attempt_id"],
+        json!(attempt)
+    );
+    listener.set_nonblocking(true).unwrap();
+}
+
+fn assert_fixture_idle(listener: &UnixListener) {
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+fn assert_retained_degraded_evidence(hub: &HubState, pending: &Value) {
+    let observed = observe_http(hub, OWNER).json_value().unwrap();
+    assert_eq!(observed["codex_direct_journal_available"], false);
+    assert_eq!(
+        observed["codex_direct_journal"]["pending"],
+        json!([pending])
+    );
+    assert_eq!(
+        observed["unconfirmed_dispatches"][0]["id"],
+        pending["attempt_id"]
+    );
+    assert_eq!(observe_http(hub, "peer-tok-secret").status, 403);
+}
+
+fn assert_journal_refusal(hub: &HubState) {
+    let response = post(hub, THREAD, true, false);
+    assert_eq!(response["delivery_stage"], "refused", "{response}");
+    assert_eq!(response["refusal_reason"], "codex_journal_unavailable");
+}
+
+#[derive(Clone, Copy)]
+enum RestoredFiles {
+    Checkpoint,
+    JournalAndCheckpoint,
+    Authority,
+}
+
+fn assert_rollback_is_fenced(restored: RestoredFiles) {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let live = state(&tmp);
+    install_route(&live, THREAD, Uuid::now_v7());
+    let opened = journal(&live);
+    let authority = opened.authority.path.clone();
+    let checkpoint = authority.join(CHECKPOINT.to_str().unwrap());
+    let primary = opened.files.path.join(JOURNAL.to_str().unwrap());
+    drop(opened);
+
+    let backup = tmp.path().join("backup");
+    let status = std::process::Command::new("/usr/bin/cp")
+        .arg("-a")
+        .arg(&authority)
+        .arg(&backup)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let socket = tmp.path().join("control.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+    send_unconfirmed_to_fixture(&live, &listener);
+    let healthy = observe_http(&live, OWNER).json_value().unwrap();
+    assert_eq!(healthy["codex_direct_journal_available"], true);
+    let pending = &healthy["codex_direct_journal"]["pending"][0];
+    assert_eq!(pending["thread_id"], THREAD);
+    let config = live.config.clone();
+    drop(live);
+
+    match restored {
+        RestoredFiles::Checkpoint | RestoredFiles::JournalAndCheckpoint => {
+            fs::copy(backup.join(CHECKPOINT.to_str().unwrap()), checkpoint).unwrap();
+            if matches!(restored, RestoredFiles::JournalAndCheckpoint) {
+                fs::copy(
+                    backup.join(primary.strip_prefix(&authority).unwrap()),
+                    primary,
+                )
+                .unwrap();
+            }
+        }
+        RestoredFiles::Authority => {
+            fs::rename(&authority, tmp.path().join("after-native-write")).unwrap();
+            fs::rename(&backup, &authority).unwrap();
+        }
+    }
+
+    let restarted = HubState::new(config);
+    assert_retained_degraded_evidence(&restarted, pending);
+    assert_journal_refusal(&restarted);
+    assert_fixture_idle(&listener);
+}
+
+#[test]
+fn stale_copied_checkpoint_is_degraded_and_retains_the_original_native_attempt() {
+    assert_rollback_is_fenced(RestoredFiles::Checkpoint);
+}
+
+#[test]
+fn stale_copied_primary_and_checkpoint_cannot_hide_the_original_native_attempt() {
+    assert_rollback_is_fenced(RestoredFiles::JournalAndCheckpoint);
+}
+
+#[test]
+fn stale_copied_authority_cannot_hide_the_original_native_attempt() {
+    assert_rollback_is_fenced(RestoredFiles::Authority);
+}
+
+#[test]
+fn second_store_leaf_symlink_cannot_start_an_independent_journal() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let mut live = state(&tmp);
+    let owner = tmp.path().join("owner.fls");
+    drop(fl_store::open_store(&owner).unwrap());
+    let a = tmp.path().join("a.fls");
+    let b = tmp.path().join("b.fls");
+    symlink(&owner, &a).unwrap();
+    symlink(&owner, &b).unwrap();
+    live.config.store_path = a;
+    install_route(&live, THREAD, Uuid::now_v7());
+
+    let socket = tmp.path().join("control.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+    send_unconfirmed_to_fixture(&live, &listener);
+    let before = observe_http(&live, OWNER).json_value().unwrap();
+
+    let mut other = live.config.clone();
+    other.store_path = b;
+    let competing = HubState::new(other);
+    let competing_authority = journal_path(&competing)
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        observe_http(&competing, OWNER).json_value().unwrap()["codex_direct_journal_available"],
+        false
+    );
+    assert_journal_refusal(&competing);
+    assert_fixture_idle(&listener);
+    assert!(!competing_authority.exists());
+    let after = observe_http(&live, OWNER).json_value().unwrap();
+    assert_eq!(after["codex_direct_journal_available"], true);
+    assert_eq!(
+        after["codex_direct_journal"],
+        before["codex_direct_journal"]
+    );
+}
+
+#[test]
+fn owner_claim_serializes_competing_initializers_and_survives_missing_authority() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let store = tmp.path().join("owner.fls");
+    drop(fl_store::open_store(&store).unwrap());
+    let mut first = state(&tmp);
+    let mut second = state(&tmp);
+    for (hub, name) in [(&mut first, "a.fls"), (&mut second, "b.fls")] {
+        let alias = tmp.path().join(name);
+        symlink(&store, &alias).unwrap();
+        hub.config.store_path = alias;
+    }
+
+    // Both initializers have completed their preflight before either reserves.
+    // Stop the winner immediately after the durable reservation.
+    let barrier = std::sync::Barrier::new(2);
+    let initialize = |hub: &HubState| {
+        let workspace = Workspace::from_hub(hub).unwrap();
+        let authority = authority_path(&workspace.logical).unwrap();
+        let owner = unclaimed_owner(&workspace, &authority).unwrap();
+        let hub_id = Uuid::now_v7();
+        barrier.wait();
+        OwnerClaim::reserve(&owner.path, &authority, hub_id)
+    };
+    std::thread::scope(|scope| {
+        let a = scope.spawn(|| initialize(&first));
+        let b = scope.spawn(|| initialize(&second));
+        assert_ne!(a.join().unwrap().is_ok(), b.join().unwrap().is_ok());
+    });
+
+    let evidence = OwnerClaim::path(&store);
+    let reserved = fs::read(&evidence).unwrap();
+    let socket = tmp.path().join("control.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+    install_route(&first, THREAD, Uuid::now_v7());
+    for hub in [&first, &second] {
+        assert_journal_refusal(hub);
+        assert!(!journal_path(hub).unwrap().parent().unwrap().exists());
+        let observation = observe_http(hub, OWNER).json_value().unwrap();
+        assert_eq!(observation["codex_direct_journal_available"], false);
+        assert_eq!(observation["codex_direct_journal"], Value::Null);
+    }
+    assert_eq!(fs::read(evidence).unwrap(), reserved);
+    assert_fixture_idle(&listener);
+}
+
+#[test]
+fn checkpoint_from_before_a_completed_settlement_is_stale_even_when_both_sets_are_empty() {
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let opened = journal(&hub);
+    let saved = tmp.path().join("old-checkpoint");
+    let checkpoint = opened.authority.path.join(CHECKPOINT.to_str().unwrap());
+    fs::copy(&checkpoint, &saved).unwrap();
+    let intent = opened.stage(THREAD, "a".repeat(64)).unwrap();
+    opened.settle(&intent).unwrap();
+    assert!(saved_checkpoint(&opened).snapshot.pending.is_empty());
+    drop(opened);
+
+    fs::copy(saved, checkpoint).unwrap();
+    let observed = observe_http(&hub, OWNER).json_value().unwrap();
+    assert_eq!(observed["codex_direct_journal_available"], false);
+    assert_eq!(observed["codex_direct_journal"]["pending"], json!([]));
+    assert!(open_workspace_journal(&hub).is_err());
+}
+
+#[test]
+fn served_ferro_owner_refuses_a_group_writable_prefix_before_private_store_dirs() {
+    let tmp = private_dir();
+    let mut hub = state(&tmp);
+    let prefix = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o750))
+        .tempdir()
+        .unwrap();
+    fs::set_permissions(prefix.path(), fs::Permissions::from_mode(0o750)).unwrap();
+    let local = prefix.path().join(".local");
+    let share = local.join("share");
+    let directory = share.join("fl");
+    for (path, mode) in [(&local, 0o775), (&share, 0o700), (&directory, 0o700)] {
+        fs::create_dir(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    hub.config.store_path = directory.join("fl.redb");
+    hub.store_backend = Some(fl_store::BackendKind::Ferro);
+    let physical = directory.join("fl.fls");
+    let socket = fl_store::default_socket_path_for_store(&physical);
+    let _server = fl_store::FerroStoreServer::bind_unix(
+        &socket,
+        fl_store::FerroStore::open(&physical).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(hub.open_store().unwrap().registry_path().unwrap(), physical);
+
+    let error = open_workspace_journal(&hub).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(error.to_string().contains("requires a private path"));
+    assert!(error.to_string().contains(local.to_str().unwrap()));
+    assert!(!OwnerClaim::path(&physical).exists());
+    assert!(!journal_path(&hub).unwrap().parent().unwrap().exists());
+    assert!(!observe(&hub).available);
+
+    // Changing only the reported ancestor mode makes this same served
+    // logical/physical pairing admissible. No production path is involved.
+    fs::set_permissions(&local, fs::Permissions::from_mode(0o750)).unwrap();
+    drop(journal(&hub));
+    assert!(observe(&hub).available);
+}
+
+#[test]
+fn interrupted_stage_exposes_only_the_previous_committed_witness() {
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let opened = journal(&hub);
+    let intent = opened.stage(OTHER, "a".repeat(64)).unwrap();
+    let mut checkpoint = saved_checkpoint(&opened);
+    checkpoint.revision = Uuid::now_v7();
+    checkpoint.snapshot.pending.push(Intent {
+        attempt_id: Uuid::now_v7(),
+        thread_id: THREAD.into(),
+        ..intent.clone()
+    });
+    opened
+        .files
+        .write_json(JOURNAL, &checkpoint.snapshot)
+        .unwrap();
     opened
         .authority
         .write_json(CHECKPOINT, &checkpoint)
         .unwrap();
     drop(opened);
 
+    // The staged row cannot have reached Codex without the final publication.
+    assert_retained_degraded_evidence(&hub, &serde_json::to_value(&intent).unwrap());
     assert!(open_workspace_journal(&hub).is_err());
-    assert_eq!(
-        observe(&hub).unwrap().unwrap().pending[0].attempt_id,
-        intent.attempt_id
-    );
+}
+
+#[test]
+fn a_damaged_witness_cannot_supply_degraded_pending_metadata() {
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let opened = journal(&hub);
+    opened.stage(THREAD, "a".repeat(64)).unwrap();
+    let path = witness_path(&opened.authority.path);
+    drop(opened);
+
+    // Retain valid JSON and a well-formed native ID, but break the digest.
+    let witness = fs::read_to_string(&path).unwrap().replace(THREAD, OTHER);
+    fs::write(&path, witness).unwrap();
+    let observation = observe_http(&hub, OWNER).json_value().unwrap();
+    assert_eq!(observation["codex_direct_journal_available"], false);
+    assert_eq!(observation["codex_direct_journal"], Value::Null);
+    assert_eq!(observation["unconfirmed_dispatches"], json!([]));
+    assert!(open_workspace_journal(&hub).is_err());
 }
