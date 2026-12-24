@@ -234,6 +234,38 @@ struct InFlightPrompt {
     direct_unconfirmed: Option<DirectUnconfirmedObservation>,
 }
 
+impl InFlightPrompt {
+    // An unavailable transcript can hold even a confirmed dispatch.
+    fn has_dispatch_uncertainty(&self) -> bool {
+        self.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed
+            || self.direct_unconfirmed.is_some()
+            || self.unwind_queue_keys.is_some()
+    }
+
+    fn record_overlapping_dispatch(
+        &mut self,
+        dispatch: ObservedPromptDispatch,
+        unconfirmed_origin: Option<UnconfirmedOrigin>,
+    ) {
+        // Neither transcript growth nor removal of one queue row can account for both dispatches.
+        self.require_observed_completion = true;
+        if dispatch == ObservedPromptDispatch::ClaudeUnconfirmed
+            && matches!(
+                self.dispatch,
+                ObservedPromptDispatch::Generic | ObservedPromptDispatch::ClaudeAccepted
+            )
+        {
+            self.dispatch = dispatch;
+        }
+        self.unknown_overridden = true;
+        self.unwind_queue_keys = None;
+        if unconfirmed_origin == Some(UnconfirmedOrigin::Direct) {
+            self.direct_unconfirmed
+                .get_or_insert_with(DirectUnconfirmedObservation::new);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct DirectUnconfirmedObservation {
     id: uuid::Uuid,
@@ -258,6 +290,8 @@ pub(crate) enum UnconfirmedOrigin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ObservedPromptDispatch {
     Generic,
+    ClaudeAccepted,
+    ClaudeUnconfirmed,
     CodexAccepted,
     CodexUnconfirmed,
 }
@@ -378,6 +412,7 @@ pub(crate) struct SessionDispatchGuard<'a> {
     prompt_id: Option<String>,
     require_idle: bool,
     direct_admission_seq: Option<u64>,
+    claude_dispatch: bool,
     completed: bool,
 }
 
@@ -475,6 +510,14 @@ impl SessionDispatchGuard<'_> {
         (item, snapshot)
     }
 
+    pub(crate) fn begin_claude_dispatch(&mut self) {
+        self.claude_dispatch = true;
+    }
+
+    pub(crate) fn claude_dispatch_started(&self) -> bool {
+        self.claude_dispatch
+    }
+
     /// The caller has recorded an in-flight observation or proved no delivery occurred.
     pub(crate) fn finish(mut self) {
         self.completed = true;
@@ -504,24 +547,41 @@ impl Drop for SessionDispatchGuard<'_> {
                     }
                 }
             }
-            queues.in_flight.insert(
-                self.canonical.clone(),
-                InFlightPrompt {
-                    baseline_turn_count: None,
-                    baseline_busy: false,
-                    codex_completion: None,
-                    require_observed_completion: true,
-                    dispatch: ObservedPromptDispatch::Generic,
-                    unknown_overridden: false,
-                    unwind_queue_keys: has_queue_evidence
-                        .then(|| (self.canonical.clone(), self.raw.clone())),
-                    dispatched_at_ms: stamp::now().unix_millis() as i64,
-                    direct_unconfirmed: self
-                        .prompt_id
+            if let Some(flight) = queues.in_flight.get_mut(&self.canonical)
+                && (flight.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed
+                    || (self.claude_dispatch
+                        && flight.dispatch == ObservedPromptDispatch::ClaudeAccepted))
+            {
+                flight.record_overlapping_dispatch(
+                    ObservedPromptDispatch::ClaudeUnconfirmed,
+                    self.prompt_id
                         .is_none()
-                        .then(DirectUnconfirmedObservation::new),
-                },
-            );
+                        .then_some(UnconfirmedOrigin::Direct),
+                );
+            } else {
+                queues.in_flight.insert(
+                    self.canonical.clone(),
+                    InFlightPrompt {
+                        baseline_turn_count: None,
+                        baseline_busy: false,
+                        codex_completion: None,
+                        require_observed_completion: true,
+                        dispatch: if self.claude_dispatch {
+                            ObservedPromptDispatch::ClaudeUnconfirmed
+                        } else {
+                            ObservedPromptDispatch::Generic
+                        },
+                        unknown_overridden: false,
+                        unwind_queue_keys: has_queue_evidence
+                            .then(|| (self.canonical.clone(), self.raw.clone())),
+                        dispatched_at_ms: stamp::now().unix_millis() as i64,
+                        direct_unconfirmed: self
+                            .prompt_id
+                            .is_none()
+                            .then(DirectUnconfirmedObservation::new),
+                    },
+                );
+            }
         }
         queues.direct_park_reservations.remove(&self.canonical);
         queues.active_queue_sends.remove(&self.canonical);
@@ -1639,6 +1699,7 @@ impl HubState {
                 prompt_id: Some(prompt_id.to_owned()),
                 require_idle,
                 direct_admission_seq: None,
+                claude_dispatch: false,
                 completed: false,
             },
         ))
@@ -1666,6 +1727,7 @@ impl HubState {
             prompt_id: None,
             require_idle: false,
             direct_admission_seq: None,
+            claude_dispatch: false,
             completed: false,
         })
     }
@@ -1784,6 +1846,7 @@ impl HubState {
             prompt_id: None,
             require_idle: !force,
             direct_admission_seq,
+            claude_dispatch: false,
             completed: false,
         })
     }
@@ -2348,6 +2411,15 @@ impl HubState {
             })
     }
 
+    pub(crate) fn has_unconfirmed_claude_dispatch(&self, session_id: &str) -> bool {
+        self.prompt_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight
+            .get(session_id)
+            .is_some_and(|flight| flight.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed)
+    }
+
     /// Busy check from turns already read. Does not open the store or the transcript file.
     pub fn is_session_busy_from_turns(&self, session_id: &str, turns: &[TranscriptTurn]) -> bool {
         self.is_session_busy_from_observation(session_id, Some(turns))
@@ -2410,8 +2482,11 @@ impl HubState {
             }
             return guard.in_flight.contains_key(session_id);
         }
+        let dispatching = guard.active_queue_sends.contains(session_id);
         let in_flight_active = if let Some(in_flight) = guard.in_flight.get_mut(session_id) {
-            if in_flight.unknown_overridden {
+            if dispatching || in_flight.unknown_overridden {
+                // Transcript changes while another dispatch is underway cannot prove
+                // completion of the earlier prompt.
                 true
             } else if let Some(baseline) = in_flight.baseline_turn_count {
                 let expired = !in_flight.require_observed_completion
@@ -2598,6 +2673,19 @@ impl HubState {
         );
     }
 
+    pub(crate) fn mark_claude_prompt_accepted(
+        &self,
+        session_key: &str,
+        observation: Option<&[TranscriptTurn]>,
+    ) {
+        self.mark_observed_prompt_dispatch(
+            session_key,
+            observation,
+            ObservedPromptDispatch::ClaudeAccepted,
+            None,
+        );
+    }
+
     pub(crate) fn mark_claude_delivery_unconfirmed(
         &self,
         session_key: &str,
@@ -2606,7 +2694,7 @@ impl HubState {
         self.mark_observed_prompt_dispatch(
             session_key,
             None,
-            ObservedPromptDispatch::Generic,
+            ObservedPromptDispatch::ClaudeUnconfirmed,
             Some(origin),
         );
     }
@@ -2656,7 +2744,19 @@ impl HubState {
                     direct_unconfirmed = flight.direct_unconfirmed;
                 }
             } else {
-                if flight.unknown_overridden || flight.codex_completion.is_some() {
+                if flight.codex_completion.is_some() {
+                    return;
+                }
+                if dispatch == ObservedPromptDispatch::ClaudeUnconfirmed
+                    || (dispatch == ObservedPromptDispatch::ClaudeAccepted
+                        && flight.has_dispatch_uncertainty())
+                    || (dispatch == ObservedPromptDispatch::Generic
+                        && flight.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed)
+                {
+                    flight.record_overlapping_dispatch(dispatch, unconfirmed_origin);
+                    return;
+                }
+                if flight.unknown_overridden {
                     return;
                 }
                 if flight.dispatch == ObservedPromptDispatch::CodexUnconfirmed
@@ -2743,8 +2843,7 @@ impl HubState {
             && let Some(flight) = guard.in_flight.get_mut(canonical)
             && flight.require_observed_completion
             && flight.codex_completion.is_none()
-            && !(flight.dispatch == ObservedPromptDispatch::CodexUnconfirmed
-                && flight.unknown_overridden)
+            && !flight.unknown_overridden
         {
             flight.unwind_queue_keys = Some((canonical.to_string(), raw.to_string()));
         }
@@ -2976,7 +3075,15 @@ compile_error!("fl-hub tests require a pre-main host isolation constructor on th
     )
 ))]
 mod isolate_host_before_tests {
+    #[cfg(target_os = "linux")]
+    pub(crate) const CLAUDE_PEER_WIRE_GUARD_CHILD: &str = "FL_TEST_CLAUDE_PEER_WIRE_GUARD";
+
     extern "C" fn enable() {
+        #[cfg(target_os = "linux")]
+        if std::env::var_os(CLAUDE_PEER_WIRE_GUARD_CHILD).is_some() {
+            fl_wire::test_isolation::enable();
+            return;
+        }
         fl_host_proto::enable_hub_test_isolation();
     }
 
@@ -3213,6 +3320,118 @@ mod tests {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, second.id);
         assert!(!state.session_in_flight_unconfirmed("canonical"));
+    }
+
+    #[test]
+    fn queued_unwind_keeps_older_direct_claude_uncertainty_after_discard() {
+        assert_queued_unwind_keeps_claude_uncertainty_after_discard(false);
+    }
+
+    #[test]
+    fn queued_unwind_keeps_claude_uncertainty_aggregated_with_a_known_receipt() {
+        assert_queued_unwind_keeps_claude_uncertainty_after_discard(true);
+    }
+
+    fn assert_queued_unwind_keeps_claude_uncertainty_after_discard(prior_acceptance: bool) {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        if prior_acceptance {
+            state.mark_claude_prompt_accepted("canonical", Some(&[]));
+        }
+        state.mark_claude_delivery_unconfirmed("canonical", UnconfirmedOrigin::Direct);
+        let older = state.prompt_queues.lock().unwrap().in_flight["canonical"]
+            .direct_unconfirmed
+            .unwrap();
+        let (item, _) = state.enqueue_session_prompt(
+            "raw",
+            None,
+            "second prompt".into(),
+            "second prompt".into(),
+            "peer".into(),
+            vec![],
+        );
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (_item, _claim) = state
+                .claim_queued_for_dispatch("canonical", "raw", &item.id, false)
+                .unwrap();
+            panic!("simulated queued dispatch unwind");
+        }));
+        assert!(result.is_err());
+        assert_eq!(
+            state.session_queue("raw")[0].delivery_state,
+            QueuedDeliveryState::Unconfirmed
+        );
+        state.remove_queued_prompt("raw", &item.id).unwrap();
+        assert!(state.session_in_flight_unconfirmed("canonical"));
+        let guard = state.prompt_queues.lock().unwrap();
+        let flight = &guard.in_flight["canonical"];
+        assert!(flight.unknown_overridden);
+        assert_eq!(flight.direct_unconfirmed.unwrap().id, older.id);
+    }
+
+    #[test]
+    fn claude_acceptance_can_replace_a_known_generic_receipt_without_an_observation() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let idle = TranscriptTurn {
+            index: 0,
+            role: "assistant".into(),
+            content: "ready".into(),
+            thinking: None,
+            tool_calls: vec![],
+            created_at: None,
+        };
+        state.mark_session_in_flight_from_observation("canonical", None);
+        assert!(state.is_session_busy_from_turns("canonical", std::slice::from_ref(&idle)));
+
+        state.mark_claude_prompt_accepted("canonical", Some(std::slice::from_ref(&idle)));
+        assert!(state.is_session_busy_from_turns("canonical", std::slice::from_ref(&idle)));
+        let reply = TranscriptTurn {
+            index: 1,
+            content: "done".into(),
+            ..idle.clone()
+        };
+        assert!(!state.is_session_busy_from_turns("canonical", &[idle, reply]));
+    }
+
+    #[test]
+    fn ambiguous_generic_queue_receipt_keeps_older_claude_uncertainty_after_discard() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        state.mark_claude_delivery_unconfirmed("canonical", UnconfirmedOrigin::Direct);
+        let (item, _) = state.enqueue_session_prompt(
+            "raw",
+            None,
+            "second prompt".into(),
+            "second prompt".into(),
+            "peer".into(),
+            vec![],
+        );
+        let (_item, claim) = state
+            .claim_queued_for_dispatch("canonical", "raw", &item.id, false)
+            .unwrap();
+        state.finish_queued_prompt(
+            "raw",
+            &item.id,
+            Err(fl_wire::dispatcher::PushError::Failed("unknown".into())),
+        );
+        state.mark_session_in_flight_from_observation("canonical", None);
+        state.associate_unconfirmed_queue("canonical", "raw", &item.id);
+        claim.finish();
+
+        state.remove_queued_prompt("raw", &item.id).unwrap();
+        assert!(state.session_in_flight_unconfirmed("canonical"));
+        let turns = [TranscriptTurn {
+            index: 0,
+            role: "assistant".into(),
+            content: "a response".into(),
+            thinking: None,
+            tool_calls: vec![],
+            created_at: None,
+        }];
+        assert!(state.is_session_busy_from_observation("canonical", Some(&turns)));
+        assert!(state.prompt_queues.lock().unwrap().in_flight["canonical"].unknown_overridden);
     }
 
     #[test]

@@ -17,13 +17,26 @@ use std::path::{Path, PathBuf};
 #[doc(hidden)]
 pub mod test_isolation;
 
+/// Apply the installed Unix socket fixture guard, when present.
+#[doc(hidden)]
+pub fn validate_unix_socket(path: &Path) -> std::io::Result<()> {
+    #[cfg(feature = "wire-test-isolation")]
+    {
+        test_isolation::validate_unix(path)
+    }
+    #[cfg(not(feature = "wire-test-isolation"))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
 #[cfg(unix)]
 pub(crate) fn guarded_unix_connect(
     path: impl AsRef<Path>,
 ) -> std::io::Result<std::os::unix::net::UnixStream> {
     let path = path.as_ref();
-    #[cfg(feature = "wire-test-isolation")]
-    test_isolation::validate_unix(path)?;
+    validate_unix_socket(path)?;
     std::os::unix::net::UnixStream::connect(path)
 }
 
