@@ -27,10 +27,12 @@ fn state(tmp: &TempDir) -> HubState {
     crate::tests::test_hub_state_at(tmp, tmp.path(), tmp.path())
 }
 
+fn journal_path(state: &HubState) -> io::Result<PathBuf> {
+    Workspace::from_hub(state)?.journal_path()
+}
+
 fn journal(state: &HubState) -> Journal {
-    Journal::open(journal_path(state).unwrap(), true)
-        .unwrap()
-        .unwrap()
+    open_workspace_journal(state, true).unwrap().unwrap()
 }
 
 fn install_route(state: &HubState, thread_id: &str, generation: Uuid) {
@@ -197,13 +199,17 @@ fn unwritten_store_and_default_backend_alias_share_one_journal() {
     let mut hub = state(&tmp);
     let logical = &hub.config.store_path;
     let physical = logical.with_extension("fls");
-    let resolve = |path: &Path| journal_path_for_store(path, None, None).unwrap();
+    let resolve = |path: &Path| {
+        Workspace::new(path, None, None)
+            .and_then(|workspace| workspace.journal_path())
+            .unwrap()
+    };
     let path = resolve(logical);
     assert_eq!(path, resolve(&physical));
     assert!(!logical.exists());
     assert!(!physical.exists());
 
-    let opened = Journal::open(path.clone(), true).unwrap().unwrap();
+    let opened = journal(&hub);
     let intent = opened.stage(THREAD, "a".repeat(64)).unwrap();
     drop(opened);
     assert!(
@@ -232,10 +238,13 @@ fn store_identity_refuses_unresolvable_or_unreadable_aliases() {
     let tmp = private_dir();
     let logical = tmp.path().join("store.redb");
     let physical = logical.with_extension("fls");
-    let resolve = |path: &Path| journal_path_for_store(path, None, None);
+    let resolve = |path: &Path| {
+        Workspace::new(path, None, None).and_then(|workspace| workspace.journal_path())
+    };
     assert_eq!(
-        journal_path_for_store(&logical, None, Some("invalid-backend"))
-            .unwrap_err()
+        Workspace::new(&logical, None, Some("invalid-backend"))
+            .err()
+            .unwrap()
             .kind(),
         io::ErrorKind::InvalidInput
     );
@@ -286,7 +295,8 @@ fn selected_store_ignores_unused_logical_leaf_but_checks_its_sidecar() {
     symlink(&backing, &physical).unwrap();
     symlink(tmp.path().join("missing.redb"), &logical).unwrap();
 
-    let resolve = || journal_path_for_store(&logical, None, None);
+    let resolve =
+        || Workspace::new(&logical, None, None).and_then(|workspace| workspace.journal_path());
     let path = sidecar_path(&backing.canonicalize().unwrap()).unwrap();
     assert_eq!(resolve().unwrap(), path);
     let journal = Journal::open(path, true).unwrap().unwrap();
@@ -382,6 +392,150 @@ fn attached_store_uses_authenticated_relocated_journal_and_refuses_lost_authorit
 }
 
 #[test]
+fn uncertain_attempt_survives_store_owner_rebind_and_hub_restart() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let live = state(&tmp);
+    let config = live.config.clone();
+    let socket = fl_store::default_socket_path_for_store(config.store_path.with_extension("fls"));
+    let first = tmp.path().join("first.fls");
+    let second = tmp.path().join("second.fls");
+    let serve = |path: &Path| {
+        fl_store::FerroStoreServer::bind_unix(&socket, fl_store::FerroStore::open(path).unwrap())
+            .unwrap()
+    };
+    let mut original = serve(&first);
+    install_route(&live, THREAD, Uuid::now_v7());
+    let binary = tmp.path().join("codex");
+    let writes = tmp.path().join("writes");
+    fs::write(
+        &binary,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$3\" >> '{}'\nexit 9\n",
+            writes.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let _bin = RestoreEnv::set("FL_WIRE_CODEX_BIN", &binary);
+
+    let first_result = post(&live, THREAD, false, false);
+    assert_eq!(
+        first_result["delivery_stage"], "unconfirmed",
+        "{first_result}"
+    );
+    let before = observe(&live).unwrap().unwrap();
+    assert_eq!(before.pending.len(), 1);
+    let first_journal = sidecar_path(&first)
+        .unwrap()
+        .join(JOURNAL.to_str().unwrap());
+    let evidence = fs::read(&first_journal).unwrap();
+    original.shutdown().unwrap();
+    let mut replacement = serve(&second);
+    assert_eq!(
+        live.open_store().unwrap().registry_path().unwrap(),
+        second.canonicalize().unwrap()
+    );
+
+    let control_socket = tmp.path().join("control.sock");
+    let listener = UnixListener::bind(&control_socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let _control = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &control_socket);
+    let assert_refused = |hub: &HubState| {
+        let result = post(hub, THREAD, true, false);
+        assert_eq!(result["delivery_stage"], "refused", "{result}");
+        assert_eq!(result["refusal_reason"], "codex_journal_unavailable");
+        assert!(observe(hub).is_err());
+        assert!(!sidecar_path(&second).unwrap().exists());
+        assert_eq!(fs::read(&first_journal).unwrap(), evidence);
+        assert_eq!(fs::read_to_string(&writes).unwrap(), format!("{THREAD}\n"));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    };
+    assert_refused(&live);
+    drop(live);
+    let restarted = HubState::new(config);
+    assert_refused(&restarted);
+
+    replacement.shutdown().unwrap();
+    let _restored = serve(&first);
+    let after = observe(&restarted).unwrap().unwrap();
+    assert_eq!(after.hub_id, before.hub_id);
+    assert_eq!(after.pending.len(), 1);
+    assert_eq!(after.pending[0].attempt_id, before.pending[0].attempt_id);
+    assert_eq!(
+        post(&restarted, THREAD, true, false)["refusal_reason"],
+        "codex_delivery_pending"
+    );
+    assert_eq!(fs::read_to_string(&writes).unwrap(), format!("{THREAD}\n"));
+}
+
+#[test]
+fn relocated_owner_refuses_both_known_unbound_legacy_sidecars() {
+    for use_canonical in [false, true] {
+        let tmp = private_dir();
+        let mut hub = state(&tmp);
+        let physical = hub.config.store_path.with_extension("fls");
+        let configured = tmp.path().join("configured.fls");
+        drop(fl_store::FerroStore::open(&configured).unwrap());
+        symlink(&configured, &physical).unwrap();
+        let relocated = tmp.path().join("relocated.fls");
+        let _server = fl_store::FerroStoreServer::bind_unix(
+            fl_store::default_socket_path_for_store(&physical),
+            fl_store::FerroStore::open(&relocated).unwrap(),
+        )
+        .unwrap();
+        hub.store_backend = Some(fl_store::BackendKind::Ferro);
+
+        let prior = sidecar_path(if use_canonical {
+            &configured
+        } else {
+            &hub.config.store_path
+        })
+        .unwrap();
+        let journal = Journal::open(prior.clone(), true).unwrap().unwrap();
+        journal.stage(THREAD, "a".repeat(64)).unwrap();
+        drop(journal);
+        let file = prior.join(JOURNAL.to_str().unwrap());
+        let evidence = fs::read(&file).unwrap();
+        assert!(observe(&hub).is_err());
+        assert!(open_workspace_journal(&hub, true).is_err());
+        assert_eq!(fs::read(file).unwrap(), evidence);
+        assert!(!sidecar_path(&relocated).unwrap().exists());
+    }
+}
+
+#[test]
+fn authenticated_store_endpoint_accepts_non_utf8_socket_path() {
+    let tmp = private_dir();
+    let mut hub = state(&tmp);
+    hub.config.store_path = tmp.path().join(OsStr::from_bytes(b"store-\xff.fls"));
+    let socket = fl_store::default_socket_path_for_store(&hub.config.store_path);
+    assert!(socket.to_str().is_none());
+    let owner = tmp.path().join("owner.fls");
+    let _server =
+        fl_store::FerroStoreServer::bind_unix(&socket, fl_store::FerroStore::open(&owner).unwrap())
+            .unwrap();
+    assert_eq!(
+        hub.open_store().unwrap().registry_path().unwrap(),
+        owner.canonicalize().unwrap()
+    );
+    let claimed = journal(&hub);
+    let attempt = claimed.stage(THREAD, "a".repeat(64)).unwrap();
+    assert_eq!(
+        claimed.0.path,
+        sidecar_path(&owner.canonicalize().unwrap()).unwrap()
+    );
+    drop(claimed);
+    assert_eq!(
+        observe(&hub).unwrap().unwrap().pending[0].attempt_id,
+        attempt.attempt_id
+    );
+}
+
+#[test]
 fn known_steer_receipt_settles_the_admitted_journal_after_store_alias_retarget() {
     let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = private_dir();
@@ -435,7 +589,7 @@ fn known_steer_receipt_settles_the_admitted_journal_after_store_alias_retarget()
     assert_eq!(at_write.pending.len(), 1);
     assert_eq!(at_write.pending[0].thread_id, THREAD);
     assert_eq!(fs::read_link(&alias).unwrap(), second);
-    assert!(observe(&hub).unwrap().is_none());
+    assert!(observe(&hub).is_err());
     let journal = Journal::open(admitted_path, false).unwrap().unwrap();
     let settled = journal.snapshot().unwrap().unwrap();
     assert_eq!(settled.hub_id, at_write.hub_id);
@@ -451,18 +605,25 @@ fn settlement_uses_the_locked_directory_if_its_name_changes_after_lock() {
 
     // Simulate replacement after the last pathname check on the locked directory.
     let moved = tmp.path().join("moved.codex-direct");
-    fs::rename(&admitted.path, &moved).unwrap();
-    let replacement = journal(&hub);
+    fs::rename(&admitted.0.path, &moved).unwrap();
+    let replacement = Journal::open(admitted.0.path.clone(), true)
+        .unwrap()
+        .unwrap();
     let other = replacement.stage(OTHER, "b".repeat(64)).unwrap();
 
     admitted.settle(&intent).unwrap();
     assert!(admitted.snapshot().unwrap().unwrap().pending.is_empty());
     let replacement_snapshot = replacement.snapshot().unwrap().unwrap();
     assert_eq!(replacement_snapshot.pending[0].attempt_id, other.attempt_id);
-    admitted.directory.unlock().unwrap();
+    admitted.0.directory.unlock().unwrap();
     assert!(
-        admitted.lock().is_err(),
+        admitted.0.lock().is_err(),
         "relocking must reject a replaced name"
+    );
+    drop(replacement);
+    assert!(
+        observe(&hub).is_err(),
+        "a replacement journal has a different ID"
     );
 }
 
@@ -838,6 +999,7 @@ fn queue_add_sees_commit_before_write_and_lost_ack_survives_alias_reopen() {
     assert!(physical.is_file());
     let alias_dir = tmp.path().join("aliases");
     fs::create_dir(&alias_dir).unwrap();
+    fs::set_permissions(&alias_dir, fs::Permissions::from_mode(0o775)).unwrap();
     let alias = alias_dir.join("renamed.fls");
     symlink(&physical, &alias).unwrap();
     config.store_path = alias.clone();
@@ -1154,15 +1316,12 @@ fn missing_initialized_journal_is_unavailable_and_never_recreated() {
     let hub = state(&tmp);
     let opened = journal(&hub);
     opened.stage(THREAD, "a".repeat(64)).unwrap();
-    let path = opened.path.join(JOURNAL.to_str().unwrap());
+    let path = opened.0.path.join(JOURNAL.to_str().unwrap());
     fs::remove_file(&path).unwrap();
     drop(opened);
 
     assert!(observe(&hub).is_err());
-    assert!(matches!(
-        journal(&hub).stage(THREAD, "a".repeat(64)),
-        Err(Refusal::Unavailable)
-    ));
+    assert!(open_workspace_journal(&hub, true).is_err());
     assert!(!path.exists());
 }
 
@@ -1173,7 +1332,7 @@ fn journal_unavailability_refuses_before_vendor_and_cleans_unsubmitted_attachmen
     let hub = state(&tmp);
     install_route(&hub, THREAD, Uuid::now_v7());
     let opened = journal(&hub);
-    let journal_file = opened.path.join(JOURNAL.to_str().unwrap());
+    let journal_file = opened.0.path.join(JOURNAL.to_str().unwrap());
     let unrelated = tmp.path().join("keep");
     fs::write(&unrelated, b"unrelated").unwrap();
     fs::remove_file(&journal_file).unwrap();
@@ -1207,7 +1366,7 @@ fn journal_bounds_and_idempotent_settlement_preserve_a_new_attempt() {
     let registration = "a".repeat(64);
     let first = journal.stage(THREAD, registration.clone()).unwrap();
     let hub_id = journal.snapshot().unwrap().unwrap().hub_id;
-    let mode = |name| fs::metadata(journal.path.join(name)).unwrap().mode() & 0o777;
+    let mode = |name| fs::metadata(journal.0.path.join(name)).unwrap().mode() & 0o777;
     assert_eq!(mode(JOURNAL.to_str().unwrap()), 0o600);
     assert_eq!(mode("journal.lock"), 0o600);
     assert_eq!(mode(""), 0o700);
@@ -1268,7 +1427,7 @@ fn interrupted_settlement_retains_fence_and_unknown_versions_are_not_overwritten
     let mut future = reopened.snapshot().unwrap().unwrap();
     future.version += 1;
     reopened.write(JOURNAL, &future).unwrap();
-    let path = reopened.path.join(JOURNAL.to_str().unwrap());
+    let path = reopened.0.path.join(JOURNAL.to_str().unwrap());
     let before = fs::read(&path).unwrap();
     assert!(reopened.snapshot().is_err());
     assert!(matches!(

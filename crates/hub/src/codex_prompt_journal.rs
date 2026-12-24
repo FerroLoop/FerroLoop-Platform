@@ -1,10 +1,11 @@
 //! The integrated Hub's exact Codex input boundary. The journal is evidence and
 //! an exclusion fence, and contains nothing that could be used to replay input.
 
-use std::ffi::CStr;
+use std::ffi::{CStr, OsStr};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -33,6 +34,7 @@ const JOURNAL: &CStr = c"journal.json";
 const BEFORE_SETTLE: &CStr = c"before-settle.json";
 const STAGING: &CStr = c"write.tmp";
 const MARKER: &CStr = c"journal.lock";
+const BINDING: &CStr = c"owner.json";
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub(crate) enum Refusal {
@@ -132,65 +134,162 @@ fn thread_key(id: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-fn journal_path(state: &HubState) -> io::Result<PathBuf> {
-    journal_path_for_store(
-        &state.config.store_path,
-        state.store_backend,
-        std::env::var(fl_store::BACKEND_ENV).ok().as_deref(),
-    )
+struct Workspace {
+    logical: PathBuf,
+    physical: PathBuf,
+    backend: fl_store::BackendKind,
 }
 
-fn journal_path_for_store(
-    store: &Path,
-    forced_backend: Option<fl_store::BackendKind>,
-    backend_env: Option<&str>,
-) -> io::Result<PathBuf> {
-    let backend = match forced_backend {
-        Some(kind) => kind,
-        None => fl_store::choose_backend(store, backend_env)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
-    };
-    let name = store.file_name().ok_or_else(unsafe_journal)?;
-    let parent = store
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-        .canonicalize()?;
-    let logical = parent.join(name);
-    // Use the same socket name as a normal workspace Store open, before
-    // resolving any file aliases. The configured file may be a stale copy.
-    let physical = fl_store::physical_path(store, backend);
-    let physical_exists = entry_exists(&physical)?;
-    if !physical_exists && store != physical && entry_exists(&logical)? {
-        // A lone legacy DB may still be the backing Store until migration.
-        return Err(unsafe_journal());
+impl Workspace {
+    fn from_hub(state: &HubState) -> io::Result<Self> {
+        let env = std::env::var_os(fl_store::BACKEND_ENV);
+        let env = env.as_deref().map(OsStr::to_string_lossy);
+        Self::new(
+            &state.config.store_path,
+            state.store_backend,
+            env.as_deref(),
+        )
     }
-    let owner = if backend == fl_store::BackendKind::Ferro {
-        attached_store_path(&physical)?
-    } else {
-        None
-    };
-    let resolved = match owner {
-        Some(path) => {
-            // The owner reports its bound canonical namespace. A new alias at
-            // that path would redirect the journal away from the owner.
-            if existing_store_file(&path)?.as_deref() != Some(path.as_path()) {
-                return Err(unsafe_journal());
-            }
-            path
+
+    fn new(
+        store: &Path,
+        forced_backend: Option<fl_store::BackendKind>,
+        backend_env: Option<&str>,
+    ) -> io::Result<Self> {
+        let backend = match forced_backend {
+            Some(kind) => kind,
+            None => fl_store::choose_backend(store, backend_env)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
+        };
+        let name = store.file_name().ok_or_else(unsafe_journal)?;
+        let parent = store
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .canonicalize()?;
+        Ok(Self {
+            logical: parent.join(name),
+            // Keep the configured spelling for the Unix socket address.
+            physical: fl_store::physical_path(store, backend),
+            backend,
+        })
+    }
+
+    fn binding_path(&self) -> io::Result<PathBuf> {
+        let physical = self
+            .logical
+            .with_file_name(self.physical.file_name().ok_or_else(unsafe_journal)?);
+        let sidecar = sidecar_path(&physical)?;
+        let mut name = sidecar.file_name().ok_or_else(unsafe_journal)?.to_owned();
+        name.push(".binding");
+        Ok(sidecar.with_file_name(name))
+    }
+
+    fn journal_path(&self) -> io::Result<PathBuf> {
+        let physical = &self.physical;
+        let logical = &self.logical;
+        let physical_exists = entry_exists(physical)?;
+        if !physical_exists && logical.file_name() != physical.file_name() && entry_exists(logical)?
+        {
+            // A lone legacy DB may still be the backing Store until migration.
+            return Err(unsafe_journal());
         }
-        None if physical_exists => existing_store_file(&physical)?.ok_or_else(unsafe_journal)?,
-        // The Hub may admit exact deliveries before it has written its DB.
-        None => parent.join(physical.file_name().ok_or_else(unsafe_journal)?),
-    };
-    let resolved = sidecar_path(&resolved)?;
-    let legacy = sidecar_path(&logical)?;
-    if legacy != resolved {
-        // A journal under the old alias name carries no binding to its Store.
-        // Keep its evidence intact and refuse rather than open a second fence.
-        require_absent(&legacy)?;
+        let owner = if self.backend == fl_store::BackendKind::Ferro {
+            attached_store_path(physical)?
+        } else {
+            None
+        };
+        let configured = existing_store_file(physical)?;
+        let resolved = match owner {
+            Some(path) => {
+                // The owner reports its bound canonical namespace. A new alias at
+                // that path would redirect the journal away from the owner.
+                if existing_store_file(&path)?.as_deref() != Some(path.as_path()) {
+                    return Err(unsafe_journal());
+                }
+                path
+            }
+            None if physical_exists => configured.clone().ok_or_else(unsafe_journal)?,
+            // The Hub may admit exact deliveries before it has written its DB.
+            None => logical.with_file_name(physical.file_name().ok_or_else(unsafe_journal)?),
+        };
+        let resolved = sidecar_path(&resolved)?;
+        let legacy = sidecar_path(logical)?;
+        if legacy != resolved {
+            // A journal under the old alias name carries no binding to its Store.
+            // Keep its evidence intact and refuse rather than open a second fence.
+            require_absent(&legacy)?;
+        }
+        if let Some(configured) = configured {
+            let legacy = sidecar_path(&configured)?;
+            if legacy != resolved {
+                require_absent(&legacy)?;
+            }
+        }
+        Ok(resolved)
     }
-    Ok(resolved)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    version: u8,
+    journal_path: Vec<u8>,
+    hub_id: Uuid,
+}
+
+fn open_workspace_journal(state: &HubState, create: bool) -> io::Result<Option<Journal>> {
+    let workspace = Workspace::from_hub(state)?;
+    // Admission takes the logical binding lock before the physical journal
+    // lock. Settlement uses only the original physical journal descriptor.
+    let binding_dir = PrivateDirectory::open(workspace.binding_path()?, create)?;
+    let binding = binding_dir
+        .as_ref()
+        .map(|dir| dir.read_json::<Binding>(BINDING))
+        .transpose()?
+        .flatten();
+    let path = workspace.journal_path()?;
+    if let Some(binding) = binding {
+        if binding.version != VERSION || binding.journal_path != path.as_os_str().as_bytes() {
+            return Err(unsafe_journal());
+        }
+        let journal = Journal::open(path, false)?.ok_or_else(unsafe_journal)?;
+        if journal.snapshot()?.ok_or_else(unsafe_journal)?.hub_id != binding.hub_id {
+            return Err(unsafe_journal());
+        }
+        if create {
+            // A previous publisher may have failed after writing the full file
+            // but before syncing it. No intent may rely on an unsynced binding.
+            let dir = binding_dir.ok_or_else(unsafe_journal)?;
+            dir.open_private(BINDING)?.sync_all()?;
+            dir.directory.sync_all()?;
+        }
+        return Ok(Some(journal));
+    }
+
+    let Some(journal) = Journal::open(path, create)? else {
+        return Ok(None);
+    };
+    if create {
+        let binding = Binding {
+            version: VERSION,
+            journal_path: journal.0.path.as_os_str().as_bytes().to_vec(),
+            hub_id: journal.snapshot()?.ok_or_else(unsafe_journal)?.hub_id,
+        };
+        let dir = binding_dir.ok_or_else(unsafe_journal)?;
+        // Publish the one-time binding before the first intent can be staged.
+        // An interrupted write is invalid evidence and is never replaced.
+        let bytes = serde_json::to_vec(&binding)?;
+        if bytes.len() > MAX_BYTES {
+            return Err(unsafe_journal());
+        }
+        let mut file = dir.create_file(BINDING)?;
+        verify_private_file(&file)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        dir.directory.sync_all()?;
+    }
+    Ok(Some(journal))
 }
 
 fn attached_store_path(physical: &Path) -> io::Result<Option<PathBuf>> {
@@ -205,14 +304,8 @@ fn attached_store_path(physical: &Path) -> io::Result<Option<PathBuf>> {
     fl_store::recovery::admission::check_restore_admission(physical).map_err(io::Error::other)?;
     // Connect explicitly: a normal Store open can fall back to embedded mode
     // when the owner is unavailable. An endpoint entry requires owner evidence.
-    let endpoint = socket.to_str().ok_or_else(unsafe_journal)?;
-    let uri = if endpoint.starts_with("localhost/") {
-        format!("unix://./{endpoint}")
-    } else {
-        format!("unix://{endpoint}")
-    };
     let store = fl_store::AnyStore::from(
-        fl_store::FerroStore::connect_uri(&uri).map_err(io::Error::other)?,
+        fl_store::FerroStore::connect_unix_path(&socket).map_err(io::Error::other)?,
     );
     store.registry_path().map(Some).map_err(io::Error::other)
 }
@@ -273,12 +366,12 @@ fn unsafe_journal() -> io::Error {
     io::Error::other("unsafe or invalid Codex delivery journal")
 }
 
-struct Journal {
+struct PrivateDirectory {
     path: PathBuf,
     directory: File,
 }
 
-impl Journal {
+impl PrivateDirectory {
     fn open(path: PathBuf, create: bool) -> io::Result<Option<Self>> {
         let parent = path
             .parent()
@@ -290,13 +383,18 @@ impl Journal {
         if create {
             let parent_dir = open_dir(parent)?;
             let uid = unsafe { libc::geteuid() };
-            for ancestor in parent.ancestors() {
+            let ancestors: Vec<_> = parent.ancestors().collect();
+            let mut private = false;
+            for ancestor in ancestors.into_iter().rev() {
                 let meta = fs::metadata(ancestor)?;
                 if (meta.uid() != uid && meta.uid() != 0)
-                    || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0)
+                    || (!private && meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0)
                 {
                     return Err(unsafe_journal());
                 }
+                // A group-writable subdirectory remains unreachable to other
+                // users when a verified owner-private ancestor encloses it.
+                private |= meta.uid() == uid && meta.mode() & 0o077 == 0;
             }
             match fs::DirBuilder::new().mode(0o700).create(&path) {
                 Ok(()) => {}
@@ -316,30 +414,9 @@ impl Journal {
         if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o7777 != 0o700 {
             return Err(unsafe_journal());
         }
-        let journal = Self { path, directory };
-        journal.lock()?;
-        match journal.open_private(MARKER) {
-            Ok(_) => return Ok(Some(journal)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        // The empty lock marker distinguishes first use from a lost snapshot.
-        // Publish it only after the initial empty snapshot is durable.
-        if journal.read(BEFORE_SETTLE)?.is_some() {
-            return Err(unsafe_journal());
-        }
-        match journal.read(JOURNAL)? {
-            Some(snapshot) if !snapshot.pending.is_empty() => return Err(unsafe_journal()),
-            Some(_) if !create => return Ok(None),
-            Some(_) => {}
-            None if !create => return Ok(None),
-            None => journal.write(JOURNAL, &Snapshot::empty())?,
-        }
-        let marker = journal.create_file(MARKER)?;
-        verify_private_file(&marker)?;
-        marker.sync_all()?;
-        journal.directory.sync_all()?;
-        Ok(Some(journal))
+        let directory = Self { path, directory };
+        directory.lock()?;
+        Ok(Some(directory))
     }
 
     fn lock(&self) -> io::Result<()> {
@@ -403,7 +480,7 @@ impl Journal {
         Ok(())
     }
 
-    fn read(&self, name: &CStr) -> io::Result<Option<Snapshot>> {
+    fn read_json<T: serde::de::DeserializeOwned>(&self, name: &CStr) -> io::Result<Option<T>> {
         let file = match self.open_private(name) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -414,11 +491,48 @@ impl Journal {
         if bytes.len() > MAX_BYTES {
             return Err(unsafe_journal());
         }
-        let snapshot: Snapshot = serde_json::from_slice(&bytes)?;
-        snapshot
-            .valid()
-            .then_some(Some(snapshot))
-            .ok_or_else(unsafe_journal)
+        Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+}
+
+struct Journal(PrivateDirectory);
+
+impl Journal {
+    fn open(path: PathBuf, create: bool) -> io::Result<Option<Self>> {
+        let Some(directory) = PrivateDirectory::open(path, create)? else {
+            return Ok(None);
+        };
+        let journal = Self(directory);
+        match journal.0.open_private(MARKER) {
+            Ok(_) => return Ok(Some(journal)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        // The empty lock marker distinguishes first use from a lost snapshot.
+        // Publish it only after the initial empty snapshot is durable.
+        if journal.read(BEFORE_SETTLE)?.is_some() {
+            return Err(unsafe_journal());
+        }
+        match journal.read(JOURNAL)? {
+            Some(snapshot) if !snapshot.pending.is_empty() => return Err(unsafe_journal()),
+            Some(_) if !create => return Ok(None),
+            Some(_) => {}
+            None if !create => return Ok(None),
+            None => journal.write(JOURNAL, &Snapshot::empty())?,
+        }
+        let marker = journal.0.create_file(MARKER)?;
+        verify_private_file(&marker)?;
+        marker.sync_all()?;
+        journal.0.directory.sync_all()?;
+        Ok(Some(journal))
+    }
+
+    fn read(&self, name: &CStr) -> io::Result<Option<Snapshot>> {
+        let snapshot = self.0.read_json::<Snapshot>(name)?;
+        if snapshot.as_ref().is_some_and(|image| !image.valid()) {
+            return Err(unsafe_journal());
+        }
+        Ok(snapshot)
     }
 
     fn snapshot(&self) -> io::Result<Option<Snapshot>> {
@@ -440,28 +554,28 @@ impl Journal {
         }
         // The lock protects this fixed scratch name. A crash can leave one
         // unpublished image; a later transaction may remove only that image.
-        match self.open_private(STAGING) {
-            Ok(_) => self.remove_file(STAGING)?,
+        match self.0.open_private(STAGING) {
+            Ok(_) => self.0.remove_file(STAGING)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        let mut file = self.create_file(STAGING)?;
+        let mut file = self.0.create_file(STAGING)?;
         let result = verify_private_file(&file)
             .and_then(|()| file.write_all(&bytes))
             .and_then(|()| file.sync_all())
-            .and_then(|()| self.publish(name));
+            .and_then(|()| self.0.publish(name));
         if result.is_err() {
-            let _ = self.remove_file(STAGING);
+            let _ = self.0.remove_file(STAGING);
         }
         result?;
-        self.directory.sync_all()
+        self.0.directory.sync_all()
     }
 
     fn remove_before_image(&self) -> io::Result<()> {
-        self.remove_file(BEFORE_SETTLE)?;
+        self.0.remove_file(BEFORE_SETTLE)?;
         // The canonical image is already durable. If an interrupted cleanup
         // resurrects the before-image on crash, its fence wins conservatively.
-        let _ = self.directory.sync_all();
+        let _ = self.0.directory.sync_all();
         Ok(())
     }
 
@@ -538,7 +652,7 @@ fn verify_private_file(file: &File) -> io::Result<()> {
 }
 
 pub(crate) fn observe(state: &HubState) -> io::Result<Option<Snapshot>> {
-    Journal::open(journal_path(state)?, false)?.map_or(Ok(None), |journal| journal.snapshot())
+    open_workspace_journal(state, false)?.map_or(Ok(None), |journal| journal.snapshot())
 }
 
 fn read_effective(primary: &Path, fallback: Option<&Path>) -> io::Result<Option<RouteTable>> {
@@ -781,18 +895,18 @@ fn dispatch_current(
     .map_err(|_| refuse(Refusal::Route))?;
     let registration_id = format!("{:x}", Sha256::digest(metadata));
     let unavailable = |_| refuse(Refusal::Unavailable);
-    let path = journal_path(state).map_err(unavailable)?;
-    let journal = Journal::open(path, true)
+    let journal = open_workspace_journal(state, true)
         .map_err(unavailable)?
         .ok_or_else(|| refuse(Refusal::Unavailable))?;
     let staged = journal.stage(thread_id, registration_id).map_err(refuse)?;
     // Keep this directory binding but let other threads use it during the RPC.
-    journal.directory.unlock().map_err(unavailable)?;
+    journal.0.directory.unlock().map_err(unavailable)?;
 
     let result = push_exact_codex_operator_prompt(binding, body, intent, Some(staged.attempt_id))
         .map_err(OperatorPromptError::from);
     if can_settle(&result)
         && journal
+            .0
             .lock()
             .and_then(|()| journal.settle(&staged))
             .is_err()
