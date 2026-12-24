@@ -3,6 +3,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream as StdTcpStream, ToSocketAddrs};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use base64::Engine;
@@ -14,6 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, watch};
+use tokio::task::JoinSet;
 
 use crate::api::{
     HttpRequest, HttpResponse, drain_ready_session_queues, handle_http_request, parse_http_request,
@@ -87,11 +89,26 @@ impl HubServer {
     }
 
     /// Run the accept loop until shutdown is signaled or an unrecoverable accept error occurs.
+    /// Wait for any active queue drain before returning.
     pub async fn serve(mut self) -> io::Result<()> {
+        let mut drains = JoinSet::new();
         let mut drain_tick = tokio::time::interval(Duration::from_secs(1));
         drain_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
+        let result = loop {
             tokio::select! {
+                biased;
+                changed = self.shutdown_rx.changed() => {
+                    if changed.is_err() || *self.shutdown_rx.borrow() {
+                        break Ok(());
+                    }
+                }
+                _ = drains.join_next(), if !drains.is_empty() => {}
+                _ = drain_tick.tick() => {
+                    if drains.is_empty() && !self.state.queued_session_keys().is_empty() {
+                        let state = self.state.clone();
+                        drains.spawn_blocking(move || drain_ready_session_queues(&state));
+                    }
+                }
                 accept_res = self.listener.accept() => {
                     match accept_res {
                         Ok((stream, _peer_addr)) => {
@@ -100,24 +117,18 @@ impl HubServer {
                                 let _ = handle_connection(stream, state).await;
                             });
                         }
-                        Err(e) => return Err(e),
-                    }
-                }
-                _ = drain_tick.tick() => {
-                    if !self.state.queued_session_keys().is_empty() {
-                        let state = self.state.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            drain_ready_session_queues(&state);
-                        }).await;
-                    }
-                }
-                changed = self.shutdown_rx.changed() => {
-                    if changed.is_err() || *self.shutdown_rx.borrow() {
-                        return Ok(());
+                        Err(e) => break Err(e),
                     }
                 }
             }
-        }
+        };
+        let drain = &self.state.session_queue_drain;
+        drain.stopped.store(true, Ordering::Release);
+        drop(self.listener);
+        // Let a running pass finish recording its delivery, including one owned by HTTP.
+        let _ = drains.join_next().await;
+        drop(drain.active.lock().await);
+        result
     }
 }
 
