@@ -235,6 +235,13 @@ struct InFlightPrompt {
 }
 
 impl InFlightPrompt {
+    // An unavailable transcript can hold even a confirmed dispatch.
+    fn has_dispatch_uncertainty(&self) -> bool {
+        self.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed
+            || self.direct_unconfirmed.is_some()
+            || self.unwind_queue_keys.is_some()
+    }
+
     fn record_overlapping_dispatch(&mut self) {
         self.unknown_overridden = true;
         self.unwind_queue_keys = None;
@@ -387,6 +394,7 @@ pub(crate) struct SessionDispatchGuard<'a> {
     prompt_id: Option<String>,
     require_idle: bool,
     direct_admission_seq: Option<u64>,
+    claude_dispatch: bool,
     completed: bool,
 }
 
@@ -484,6 +492,10 @@ impl SessionDispatchGuard<'_> {
         (item, snapshot)
     }
 
+    pub(crate) fn begin_claude_dispatch(&mut self) {
+        self.claude_dispatch = true;
+    }
+
     /// The caller has recorded an in-flight observation or proved no delivery occurred.
     pub(crate) fn finish(mut self) {
         self.completed = true;
@@ -531,7 +543,11 @@ impl Drop for SessionDispatchGuard<'_> {
                         baseline_busy: false,
                         codex_completion: None,
                         require_observed_completion: true,
-                        dispatch: ObservedPromptDispatch::Generic,
+                        dispatch: if self.claude_dispatch {
+                            ObservedPromptDispatch::ClaudeUnconfirmed
+                        } else {
+                            ObservedPromptDispatch::Generic
+                        },
                         unknown_overridden: false,
                         unwind_queue_keys: has_queue_evidence
                             .then(|| (self.canonical.clone(), self.raw.clone())),
@@ -1660,6 +1676,7 @@ impl HubState {
                 prompt_id: Some(prompt_id.to_owned()),
                 require_idle,
                 direct_admission_seq: None,
+                claude_dispatch: false,
                 completed: false,
             },
         ))
@@ -1687,6 +1704,7 @@ impl HubState {
             prompt_id: None,
             require_idle: false,
             direct_admission_seq: None,
+            claude_dispatch: false,
             completed: false,
         })
     }
@@ -1805,6 +1823,7 @@ impl HubState {
             prompt_id: None,
             require_idle: !force,
             direct_admission_seq,
+            claude_dispatch: false,
             completed: false,
         })
     }
@@ -2369,6 +2388,15 @@ impl HubState {
             })
     }
 
+    pub(crate) fn has_unconfirmed_claude_dispatch(&self, session_id: &str) -> bool {
+        self.prompt_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight
+            .get(session_id)
+            .is_some_and(|flight| flight.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed)
+    }
+
     /// Busy check from turns already read. Does not open the store or the transcript file.
     pub fn is_session_busy_from_turns(&self, session_id: &str, turns: &[TranscriptTurn]) -> bool {
         self.is_session_busy_from_observation(session_id, Some(turns))
@@ -2698,7 +2726,7 @@ impl HubState {
                 }
                 if dispatch == ObservedPromptDispatch::ClaudeUnconfirmed
                     || (dispatch == ObservedPromptDispatch::ClaudeAccepted
-                        && flight.require_observed_completion)
+                        && flight.has_dispatch_uncertainty())
                     || (dispatch == ObservedPromptDispatch::Generic
                         && flight.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed)
                 {
@@ -3327,6 +3355,31 @@ mod tests {
         let flight = &guard.in_flight["canonical"];
         assert!(flight.unknown_overridden);
         assert_eq!(flight.direct_unconfirmed.unwrap().id, older.id);
+    }
+
+    #[test]
+    fn claude_acceptance_can_replace_a_known_generic_receipt_without_an_observation() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let idle = TranscriptTurn {
+            index: 0,
+            role: "assistant".into(),
+            content: "ready".into(),
+            thinking: None,
+            tool_calls: vec![],
+            created_at: None,
+        };
+        state.mark_session_in_flight_from_observation("canonical", None);
+        assert!(state.is_session_busy_from_turns("canonical", std::slice::from_ref(&idle)));
+
+        state.mark_claude_prompt_accepted("canonical", Some(std::slice::from_ref(&idle)));
+        assert!(state.is_session_busy_from_turns("canonical", std::slice::from_ref(&idle)));
+        let reply = TranscriptTurn {
+            index: 1,
+            content: "done".into(),
+            ..idle.clone()
+        };
+        assert!(!state.is_session_busy_from_turns("canonical", &[idle, reply]));
     }
 
     #[test]
