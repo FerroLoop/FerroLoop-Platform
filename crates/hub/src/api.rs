@@ -6875,8 +6875,7 @@ fn dispatch_claude_peer_operator_prompt(
     let token = peer_token(&key).ok_or_else(|| {
         OperatorPromptError::ClaudePeerRefused("Claude peer token unavailable".into())
     })?;
-    // Wire installs its socket fixture validator here when Wire test isolation is active.
-    fl_store::test_isolation::validate_unix(socket_path)
+    fl_store::validate_unix_socket(socket_path)
         .map_err(|error| OperatorPromptError::ClaudePeerRefused(error.to_string()))?;
     if let Some(claim) = claim {
         claim.begin_claude_dispatch();
@@ -18386,6 +18385,61 @@ mod claude_registration_binding_tests {
             std::time::Instant::now(),
         );
         listener
+    }
+
+    #[test]
+    fn claude_peer_dispatch_requires_wire_registered_socket_under_isolation() {
+        use crate::isolate_host_before_tests::CLAUDE_PEER_WIRE_GUARD_CHILD;
+
+        if std::env::var_os(CLAUDE_PEER_WIRE_GUARD_CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "api::claude_registration_binding_tests::claude_peer_dispatch_requires_wire_registered_socket_under_isolation",
+                ])
+                .env(CLAUDE_PEER_WIRE_GUARD_CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let key = tmp.path().join("fixture.key");
+        fs::write(&key, r#"{"peerToken":"fixture-token"}"#).unwrap();
+        let socket = tmp.path().join("peer.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let dispatch = || {
+            dispatch_claude_peer_operator_prompt(
+                std::process::id(),
+                &socket,
+                Some(&key),
+                "fiona",
+                "hello",
+                None,
+            )
+        };
+        assert!(matches!(
+            dispatch(),
+            Err(OperatorPromptError::ClaudePeerRefused(error))
+                if error.contains("unregistered wire test socket")
+        ));
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+
+        let _fixture = fl_wire::test_isolation::register_unix_socket(&socket).unwrap();
+        assert!(matches!(
+            dispatch(),
+            Ok(OperatorPromptOutcome::TransportAccepted)
+        ));
+        assert!(listener.accept().is_ok());
     }
 
     #[test]

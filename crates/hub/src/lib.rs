@@ -3075,7 +3075,15 @@ compile_error!("fl-hub tests require a pre-main host isolation constructor on th
     )
 ))]
 mod isolate_host_before_tests {
+    #[cfg(target_os = "linux")]
+    pub(crate) const CLAUDE_PEER_WIRE_GUARD_CHILD: &str = "FL_TEST_CLAUDE_PEER_WIRE_GUARD";
+
     extern "C" fn enable() {
+        #[cfg(target_os = "linux")]
+        if std::env::var_os(CLAUDE_PEER_WIRE_GUARD_CHILD).is_some() {
+            fl_wire::test_isolation::enable();
+            return;
+        }
         fl_host_proto::enable_hub_test_isolation();
     }
 
