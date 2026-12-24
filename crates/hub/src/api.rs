@@ -8665,8 +8665,9 @@ fn handle_post_session_prompt(
             .strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)
             .map(str::to_string),
     };
+    let intent = operator_prompt_intent(authority, payload.send_now);
     let intended_vendor = intended_vendor.or_else(|| {
-        (!authority.is_owner()
+        (intent == OperatorPromptIntent::Ordinary
             && observed_target.is_some_and(|session| {
                 session.id == canonical_session_id && session.adapter == codex_route::VENDOR_ID
             }))
@@ -8771,7 +8772,7 @@ fn handle_post_session_prompt(
         &canonical_session_id,
         &sender_name,
         &effective_body,
-        operator_prompt_intent(authority, payload.send_now),
+        intent,
         !authority.is_owner(),
         intended_codex_thread_id.as_deref(),
         claude_binding.is_some(),
@@ -18713,7 +18714,18 @@ mod claude_registration_binding_tests {
     }
 
     #[test]
-    fn owner_ordinary_post_refuses_wrong_vendor_after_exhausted_rescan() {
+    fn owner_ordinary_post_bare_persona_refuses_wrong_vendor_after_exhausted_rescan() {
+        assert_owner_ordinary_post_refuses_wrong_vendor_after_exhausted_rescan(Some("ada"));
+    }
+
+    #[test]
+    fn owner_ordinary_post_native_id_refuses_wrong_vendor_after_exhausted_rescan() {
+        assert_owner_ordinary_post_refuses_wrong_vendor_after_exhausted_rescan(None);
+    }
+
+    fn assert_owner_ordinary_post_refuses_wrong_vendor_after_exhausted_rescan(
+        target: Option<&str>,
+    ) {
         let (tmp, state, listener, native) = legacy_peer_socket_fixture();
         let primary = tmp.path().join(".cache/agent-bus/routes.json");
         let replacement = RouteTable::load(Some(&primary)).get("ada").unwrap().clone();
@@ -18732,7 +18744,8 @@ mod claude_registration_binding_tests {
         let request = HttpRequest::new("POST", "/unused")
             .with_json_body(&json!({"prompt": "ordinary owner prompt"}));
         before_next_prompt_dispatch(move || write(&primary, &replacement));
-        let response = handle_post_session_prompt(&state, &owner, "codex:ada", &request);
+        let target = target.unwrap_or(&native);
+        let response = handle_post_session_prompt(&state, &owner, target, &request);
 
         assert_eq!(response.status, 200, "{:?}", response.json_value());
         let receipt = response.json_value().unwrap();
