@@ -6961,11 +6961,14 @@ fn dispatch_operator_prompt_with_intent_for_session(
     }
     // Preserve typed refusals across rediscovery. The Failed wrapper prevents a retry.
     let mut terminal_error = None;
+    let mut deferred_vendor_mismatch = false;
     let mut rediscovered = None;
     let result = crate::lifecycle::dispatch_with_rediscovery_typed(
         state.route_files(),
         session_route_query(persona, session_id),
         |route| {
+            // A second attempt reports its own route and transport evidence.
+            deferred_vendor_mismatch = false;
             match state.prompt_queue_target(session_id) {
                 Ok(Some(target)) => {
                     if !target.accepts(route) {
@@ -7031,6 +7034,7 @@ fn dispatch_operator_prompt_with_intent_for_session(
                 && intended_codex_thread_id.is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
                 && (!authenticated_peer || vendor_check.is_ok())
             {
+                deferred_vendor_mismatch = vendor_check.is_err();
                 return Err(PushError::NotConnected(
                     "resolved route does not serve the intended Codex thread".into(),
                 ));
@@ -7165,7 +7169,12 @@ fn dispatch_operator_prompt_with_intent_for_session(
     });
     match terminal_error {
         Some(error) => Err(error),
-        None => result.map_err(OperatorPromptError::Push),
+        None => result.map_err(|error| match error {
+            PushError::NotConnected(_) if deferred_vendor_mismatch => {
+                OperatorPromptError::VendorMismatch
+            }
+            error => OperatorPromptError::Push(error),
+        }),
     }
 }
 
@@ -18698,11 +18707,51 @@ mod claude_registration_binding_tests {
                 false,
             )
         });
-        assert!(matches!(
-            result,
-            Err(OperatorPromptError::Push(PushError::NotConnected(_)))
-        ));
+        assert!(matches!(result, Err(OperatorPromptError::VendorMismatch)));
         assert_eq!(costs.route_scans, 1);
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    }
+
+    #[test]
+    fn owner_ordinary_post_refuses_wrong_vendor_after_exhausted_rescan() {
+        let (tmp, state, listener, native) = legacy_peer_socket_fixture();
+        let primary = tmp.path().join(".cache/agent-bus/routes.json");
+        let replacement = RouteTable::load(Some(&primary)).get("ada").unwrap().clone();
+        let mut codex = replacement.clone();
+        codex.route = VendorRoute::Codex {
+            thread_id: native.clone(),
+            cwd: Some(tmp.path().into()),
+        };
+        codex.updated_at = stamp::now();
+        write(&primary, &codex);
+
+        let owner = HubAuthority::Owner {
+            login: "owner".into(),
+        };
+        let mut events = state.subscribe();
+        let request = HttpRequest::new("POST", "/unused")
+            .with_json_body(&json!({"prompt": "ordinary owner prompt"}));
+        before_next_prompt_dispatch(move || write(&primary, &replacement));
+        let response = handle_post_session_prompt(&state, &owner, "codex:ada", &request);
+
+        assert_eq!(response.status, 200, "{:?}", response.json_value());
+        let receipt = response.json_value().unwrap();
+        assert_eq!(receipt["session_id"], native);
+        assert_eq!(receipt["delivered"], false);
+        assert_eq!(receipt["delivery_stage"], "refused", "{receipt}");
+        assert_eq!(receipt["refusal_reason"], "target_unverified");
+        assert_eq!(receipt["status"], "delivery_failed");
+        assert!(
+            !state
+                .prompt_queues
+                .lock()
+                .unwrap()
+                .in_flight
+                .contains_key(&native)
+        );
+        while let Ok(frame) = events.try_recv() {
+            assert_ne!(frame.event, "prompt_sent");
+        }
         assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
     }
 
