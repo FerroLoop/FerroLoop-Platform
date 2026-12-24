@@ -1,6 +1,10 @@
 use super::*;
-use crate::api::HttpRequest;
-use crate::{TMUX_ENV_LOCK, handle_http_request};
+use crate::{
+    TMUX_ENV_LOCK,
+    api::{self, HttpRequest},
+    handle_http_request, lifecycle,
+};
+use fl_core::{AgentRegistry, AgentRole, RegisterAgentArgs};
 use serde_json::{Value, json};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::UnixListener;
@@ -30,6 +34,7 @@ fn journal(state: &HubState) -> Journal {
 }
 
 fn install_route(state: &HubState, thread_id: &str, generation: Uuid) {
+    save_record(state, &hosted_record(thread_id, generation));
     let path = state.route_files().primary();
     let mut table = RouteTable::load(Some(&path));
     table.upsert_explicit_with_meta(
@@ -41,6 +46,31 @@ fn install_route(state: &HubState, thread_id: &str, generation: Uuid) {
         false,
     );
     table.save(Some(&path)).unwrap();
+}
+
+fn hosted_record(thread_id: &str, generation: Uuid) -> lifecycle::HostedSessionRecord {
+    serde_json::from_value(json!({
+        "session_id": "codex:seat",
+        "persona": "seat",
+        "project": "fixture",
+        "role": "assistant",
+        "vendor": "codex",
+        "node_id": "local",
+        "hosted": true,
+        "status": lifecycle::STATUS_RUNNING,
+        "restart_policy": "on-failure",
+        "restart_count": 0,
+        "hydration_dispatched": true,
+        "hydration_generation": generation,
+        "vendor_session_id": thread_id,
+        "created_at_ms": 1,
+        "updated_at_ms": 1,
+    }))
+    .unwrap()
+}
+
+fn save_record(state: &HubState, record: &lifecycle::HostedSessionRecord) {
+    lifecycle::persist_hosted_session(&*state.open_store().unwrap(), record, "fixture").unwrap();
 }
 
 fn post(state: &HubState, thread_id: &str, send_now: bool, attach: bool) -> Value {
@@ -144,6 +174,223 @@ fn serve_queue_add(
         listener.accept().unwrap_err().kind(),
         io::ErrorKind::WouldBlock
     );
+}
+
+fn record_vendor_calls(tmp: &TempDir) -> (RestoreEnv, PathBuf) {
+    let calls = tmp.path().join("calls");
+    let binary = tmp.path().join("codex");
+    fs::write(
+        &binary,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$3\" >> '{}'\n",
+            calls.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    (RestoreEnv::set("FL_WIRE_CODEX_BIN", &binary), calls)
+}
+
+#[test]
+fn hosted_authority_refuses_old_route_after_prepare_and_wrong_native_generation() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let generation = Uuid::now_v7();
+    install_route(&hub, THREAD, generation);
+    let (_binary, calls) = record_vendor_calls(&tmp);
+    let original = hosted_record(THREAD, generation);
+    let registration = capture(hub.route_files(), Some(THREAD)).unwrap().unwrap();
+
+    {
+        let store = hub.open_store().unwrap();
+        let target = lifecycle::SessionTarget::resolve(&*store, "codex:seat", None).unwrap();
+        let result = lifecycle::prepare_decommission(
+            &*store,
+            &api::lifecycle_env(&hub),
+            &target,
+            "fixture",
+            lifecycle::Caller::Owner,
+        )
+        .unwrap();
+        assert_eq!(result.status, lifecycle::STATUS_DECOMMISSIONING);
+    }
+    let after_prepare = fs::read(&calls).ok();
+    for record in [
+        None,
+        Some(hosted_record(THREAD, Uuid::now_v7())),
+        Some(hosted_record(OTHER, generation)),
+        Some(lifecycle::HostedSessionRecord {
+            status: lifecycle::STATUS_STOPPED.into(),
+            ..original.clone()
+        }),
+    ] {
+        if let Some(record) = record {
+            save_record(&hub, &record);
+        }
+        let current = capture(hub.route_files(), Some(THREAD)).unwrap().unwrap();
+        assert!(current.same_registration_identity(&registration));
+        let result = post(&hub, THREAD, false, false);
+        assert_eq!(result["delivery_stage"], "refused", "{result}");
+        assert_eq!(result["failure_stage"], "Route", "{result}");
+        assert_eq!(fs::read(&calls).ok(), after_prepare);
+        assert!(observe(&hub).unwrap().is_none());
+    }
+
+    save_record(&hub, &original);
+    let result = post(&hub, THREAD, false, false);
+    assert_eq!(result["delivery_stage"], "vendor_queued", "{result}");
+    let mut expected = after_prepare.unwrap_or_default();
+    expected.extend_from_slice(format!("{THREAD}\n").as_bytes());
+    assert_eq!(fs::read(&calls).unwrap(), expected);
+    assert!(observe(&hub).unwrap().unwrap().pending.is_empty());
+}
+
+#[test]
+fn hosted_authority_preserves_external_registrations_and_rejects_legacy_claims() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let (_binary, calls) = record_vendor_calls(&tmp);
+    let path = hub.route_files().primary();
+    let mut external = RouteTable::default();
+    external.upsert_explicit(
+        "seat",
+        VendorRoute::codex(OTHER.into(), Some(tmp.path().to_path_buf())),
+        stamp::now(),
+    );
+    external.save(Some(&path)).unwrap();
+    let result = post(&hub, OTHER, false, false);
+    assert_eq!(result["delivery_stage"], "vendor_queued", "{result}");
+    hub.clear_session_in_flight(OTHER);
+
+    let mut incumbent = hosted_record(THREAD, Uuid::now_v7());
+    incumbent.status = lifecycle::STATUS_DECOMMISSIONING.into();
+    incumbent.hydration_generation = None;
+    save_record(&hub, &incumbent);
+    let result = post(&hub, OTHER, false, false);
+    assert_eq!(result["delivery_stage"], "refused", "{result}");
+    assert_eq!(result["failure_stage"], "Route", "{result}");
+    assert_eq!(fs::read_to_string(&calls).unwrap(), format!("{OTHER}\n"));
+    assert!(observe(&hub).unwrap().unwrap().pending.is_empty());
+
+    external.upsert_external_rebind(
+        "seat",
+        THREAD.parse().unwrap(),
+        OTHER.parse().unwrap(),
+        tmp.path().to_path_buf(),
+        stamp::now(),
+    );
+    external.save(Some(&path)).unwrap();
+    let result = post(&hub, OTHER, false, false);
+    assert_eq!(result["delivery_stage"], "vendor_queued", "{result}");
+    assert_eq!(
+        fs::read_to_string(&calls).unwrap(),
+        format!("{OTHER}\n{OTHER}\n")
+    );
+    assert!(observe(&hub).unwrap().unwrap().pending.is_empty());
+}
+
+#[test]
+fn hosted_authority_refuses_a_legacy_route_adopted_by_prepare() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let (_binary, calls) = record_vendor_calls(&tmp);
+    let mut table = RouteTable::default();
+    table.upsert_explicit(
+        "seat",
+        VendorRoute::codex(THREAD.into(), Some(tmp.path().to_path_buf())),
+        stamp::now(),
+    );
+    table.save(Some(&hub.route_files().primary())).unwrap();
+
+    let mut env = api::lifecycle_env(&hub);
+    env.runtime = &lifecycle::TmuxRuntime;
+    {
+        let store = hub.open_store().unwrap();
+        store
+            .register_agent(RegisterAgentArgs {
+                display_name: "Seat".into(),
+                email: None,
+                project: "fixture".into(),
+                role: AgentRole::Assistant,
+                extra_areas: Vec::new(),
+                create_area: true,
+                replace: false,
+                at: stamp::now(),
+                by: "fixture".into(),
+            })
+            .unwrap();
+        let target = lifecycle::SessionTarget::resolve(
+            &*store,
+            THREAD,
+            Some((THREAD.into(), Some("seat".into()))),
+        )
+        .unwrap();
+        let result = lifecycle::prepare_decommission(
+            &*store,
+            &env,
+            &target,
+            "fixture",
+            lifecycle::Caller::Owner,
+        )
+        .unwrap();
+        assert_eq!(result.session_id, THREAD);
+        assert_eq!(result.status, lifecycle::STATUS_DECOMMISSIONING);
+    }
+    let after_prepare = fs::read(&calls).ok();
+    let result = post(&hub, THREAD, false, false);
+    assert_eq!(result["delivery_stage"], "refused", "{result}");
+    assert_eq!(result["failure_stage"], "Route", "{result}");
+    assert_eq!(fs::read(&calls).ok(), after_prepare);
+    assert!(observe(&hub).unwrap().is_none());
+}
+
+#[test]
+fn hosted_authority_reports_busy_without_waiting_under_a_held_store() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    install_route(&hub, THREAD, Uuid::now_v7());
+    let (_binary, calls) = record_vendor_calls(&tmp);
+    let observed = capture(hub.route_files(), Some(THREAD)).unwrap().unwrap();
+    let attempt = || {
+        dispatch(
+            &hub,
+            &observed,
+            &observed.route,
+            PROMPT,
+            OperatorPromptIntent::Ordinary,
+        )
+    };
+
+    let store = hub.open_store().unwrap();
+    assert!(matches!(
+        attempt(),
+        Err(DispatchError::Refused(Refusal::RouteBusy))
+    ));
+    drop(store);
+    let mut env = api::lifecycle_env(&hub);
+    env.runtime = &lifecycle::TmuxRuntime;
+    lifecycle::with_lifecycle_fence(&env, "seat", "prepare", |_| {
+        assert!(matches!(
+            attempt(),
+            Err(DispatchError::Refused(Refusal::RouteBusy))
+        ));
+        Ok(())
+    })
+    .unwrap();
+    assert!(!calls.exists());
+    assert!(observe(&hub).unwrap().is_none());
+
+    let held = journal(&hub);
+    assert!(matches!(
+        attempt(),
+        Err(DispatchError::Refused(Refusal::Unavailable))
+    ));
+    assert!(held.snapshot().unwrap().unwrap().pending.is_empty());
+    assert!(!calls.exists());
 }
 
 #[test]

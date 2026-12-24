@@ -7,16 +7,22 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use fl_core::{StateConcern, StateScope, StateStore, validate_slug};
 use fl_wire::dispatcher::{
     CodexNativeQueueReceipt, CodexSteerError, OperatorPromptError, OperatorPromptIntent,
     OperatorPromptOutcome, push_exact_codex_operator_prompt,
 };
-use fl_wire::identity::{RouteEntry, RouteTable, VendorRoute};
+use fl_wire::identity::{RouteEntry, RouteTable, VendorRoute, normalize_persona};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::{HubState, discovery::RouteFiles, stamp};
+use crate::{
+    HubState, api,
+    discovery::RouteFiles,
+    lifecycle::{self, LifecycleError, STATUS_DECOMMISSIONING, STATUS_RUNNING},
+    stamp,
+};
 
 const VERSION: u8 = 1;
 const MAX_PENDING: usize = 128;
@@ -445,7 +451,121 @@ pub(crate) fn capture(
 
 type Delivery = (OperatorPromptOutcome, Option<CodexNativeQueueReceipt>);
 
+fn lifecycle_authorizes(
+    state: &HubState,
+    entry: &RouteEntry,
+    thread_id: &str,
+) -> Result<bool, LifecycleError> {
+    // A caller already holding the Hub Store must get a pre-write refusal.
+    let store = state.try_open_lifecycle_store()?;
+    let Some(persona) = normalize_persona(&entry.persona) else {
+        return Ok(false);
+    };
+    let vendor = ferrohost_codex_route_evidence::VENDOR_ID;
+    if let Some((hosted_id, generation)) = entry.registered_hosted_launch(&entry.persona) {
+        return Ok(
+            lifecycle::get_hosted_session_record(&*store, hosted_id)?.is_some_and(|record| {
+                record.hosted
+                    && record.session_id == hosted_id
+                    && record.persona == persona
+                    && record.vendor == vendor
+                    && record.status == STATUS_RUNNING
+                    && record.vendor_session_id.as_deref() == Some(thread_id)
+                    && record.hydration_generation.as_deref() == Some(generation)
+            }),
+        );
+    }
+
+    let thread = thread_key(thread_id);
+    let session_id = format!("{vendor}:{persona}");
+    let slug = lifecycle::hosted_session_slug(&session_id);
+    let has_slot = validate_slug(&slug).is_ok();
+    let record = if has_slot {
+        lifecycle::get_hosted_session_record(&*store, &session_id)?
+    } else {
+        None
+    };
+    if let Some(record) = record {
+        if record.persona != persona || record.vendor != vendor {
+            return Ok(false);
+        }
+        let native = record
+            .vendor_session_id
+            .as_deref()
+            .filter(|id| exact_id(id))
+            .map(thread_key);
+        let preparing = record.status == STATUS_DECOMMISSIONING;
+        if record
+            .tombstone_ids
+            .iter()
+            .any(|id| thread_key(id) == thread)
+            || ((record.hosted || preparing) && native.as_ref() == Some(&thread))
+        {
+            return Ok(false);
+        }
+        if (record.hosted && lifecycle::is_live_hosted(&record)) || preparing {
+            // Plain explicit rows can predate hosted provenance. Only a durable
+            // external rebind to a distinct native ID can disambiguate this row.
+            let external_successor = native.is_some()
+                && entry.external_codex_thread_id() == Some(thread_id)
+                && entry.external_rebind_from.is_some_and(|predecessor| {
+                    Uuid::parse_str(thread_id).is_ok_and(|successor| successor != predecessor)
+                });
+            if !external_successor {
+                return Ok(false);
+            }
+        }
+    } else if has_slot
+        && store
+            .get_state_by_key(&StateScope::Workspace, StateConcern::Runtime, &slug)?
+            .is_some()
+    {
+        // The keyed reader skips unusable records. An occupied canonical slot
+        // with unverifiable contents cannot establish an unmanaged route.
+        return Ok(false);
+    }
+
+    // Legacy prepare can adopt an external route under the discovered/native
+    // ID or the bare CLI persona instead of the canonical hosted slot.
+    let legacy_id = format!("{vendor}-{thread_id}");
+    for id in [thread_id, legacy_id.as_str(), persona.as_str()] {
+        // Routes may use opaque IDs longer than a persisted State slug.
+        if validate_slug(&lifecycle::hosted_session_slug(id)).is_ok()
+            && lifecycle::get_hosted_session_record(&*store, id)?.is_some_and(|record| {
+                record.persona == persona
+                    && record.vendor == vendor
+                    && (record.hosted || record.status == STATUS_DECOMMISSIONING)
+                    && lifecycle::is_live_hosted(&record)
+            })
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub(crate) fn dispatch(
+    state: &HubState,
+    observed: &RouteEntry,
+    route: &VendorRoute,
+    body: &str,
+    intent: OperatorPromptIntent,
+) -> Result<Delivery, DispatchError> {
+    let env = api::lifecycle_env(state);
+    lifecycle::with_lifecycle_fence(&env, &observed.persona, "codex-operator-prompt", |_| {
+        Ok(dispatch_current(state, observed, route, body, intent))
+    })
+    .map_err(lifecycle_refusal)?
+}
+
+fn lifecycle_refusal(error: LifecycleError) -> DispatchError {
+    DispatchError::Refused(match error {
+        LifecycleError::Conflict(_) => Refusal::RouteBusy,
+        _ => Refusal::Route,
+    })
+}
+
+fn dispatch_current(
     state: &HubState,
     observed: &RouteEntry,
     route: &VendorRoute,
@@ -457,7 +577,11 @@ pub(crate) fn dispatch(
         .codex_binding()
         .ok_or_else(|| refuse(Refusal::Route))?;
     let thread_id = binding.raw_thread_id();
-    if !exact_id(thread_id) {
+    // Release the Store before taking the writer locks or entering vendor I/O.
+    // The lifecycle fence keeps this read current through the exact reread and send.
+    if !exact_id(thread_id)
+        || !lifecycle_authorizes(state, observed, thread_id).map_err(lifecycle_refusal)?
+    {
         return Err(refuse(Refusal::Route));
     }
     let files = state.route_files();

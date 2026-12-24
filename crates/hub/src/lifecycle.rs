@@ -5824,8 +5824,8 @@ pub fn get_hosted_session_by_id<S: StateStore>(
     Ok(record)
 }
 
-// Background selection must validate persona coverage before any hydration promotion.
-fn get_hosted_session_record<S: StateStore>(
+/// Read the exact workspace record without promoting hydration receipts.
+pub(crate) fn get_hosted_session_record<S: StateStore>(
     store: &S,
     session_id: &str,
 ) -> Result<Option<HostedSessionRecord>, LifecycleError> {
