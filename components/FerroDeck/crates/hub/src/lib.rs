@@ -22,6 +22,7 @@ pub mod ws;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -175,11 +176,18 @@ pub struct HubState {
     /// One lock per per-project store file (see [`HubState::open_project_store_at`]).
     path_locks: Arc<Mutex<HashMap<PathBuf, Arc<PathLock>>>>,
     prompt_queues: Arc<Mutex<PromptQueueState>>,
+    session_queue_drain: Arc<SessionQueueDrain>,
     model_overrides: Arc<Mutex<BTreeMap<String, session_actions::ModelOverride>>>,
     /// Login throttling and passkey challenges, in memory only.
     login_guard: Arc<operators::LoginGuard>,
     /// One runtime probe at a time, and the last result (see [`runtime_matrix::ProbeGate`]).
     probe_gate: Arc<runtime_matrix::ProbeGate>,
+}
+
+#[derive(Debug, Default)]
+struct SessionQueueDrain {
+    active: tokio::sync::Mutex<()>,
+    stopped: AtomicBool,
 }
 
 /// How long a per-project open may take in all: the wait for the file's in-process lock plus
@@ -282,6 +290,7 @@ impl HubState {
             store_lock: Arc::new(Mutex::new(())),
             path_locks: Arc::new(Mutex::new(HashMap::new())),
             prompt_queues: Arc::new(Mutex::new(PromptQueueState::default())),
+            session_queue_drain: Arc::new(SessionQueueDrain::default()),
             model_overrides: Arc::new(Mutex::new(BTreeMap::new())),
             login_guard: Arc::new(operators::LoginGuard::default()),
             probe_gate: Arc::new(runtime_matrix::ProbeGate::default()),
@@ -2192,6 +2201,147 @@ mod tests {
         );
         drop(_guard);
         handle.join().expect("drain thread");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queue_drain_keeps_listener_responsive_and_finishes_on_shutdown() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let agentapi = tmp.path().join("agy");
+        let started = tmp.path().join("started");
+        let release = tmp.path().join("release");
+        fs::write(
+            &agentapi,
+            r#"#!/bin/sh
+set -eu
+fixture=${0%/*}
+printf '%s\n' "$4" >> "$fixture/started"
+waits=0
+while [ -d "$fixture" ] && [ ! -e "$fixture/release" ]; do
+    [ "$waits" -lt 1500 ] || exit 1
+    sleep 0.01
+    waits=$((waits + 1))
+done
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&agentapi, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let session = "conv-queue-drain";
+        install_route(
+            tmp.path(),
+            "worker",
+            fl_wire::identity::VendorRoute::Agy {
+                conversation_id: session.into(),
+                ls_pid: None,
+                ls_address: None,
+                csrf_token: None,
+                agentapi_exe: Some(agentapi),
+            },
+        );
+
+        let config = test_hub_state(&tmp).config;
+        let server = HubServer::bind(config).await.unwrap();
+        let addr = server.local_addr();
+        let shutdown = server.shutdown_handle();
+        let state = server.state().clone();
+        let mut events = state.subscribe();
+        let enqueue = |text: &str| {
+            state
+                .enqueue_session_prompt(
+                    session,
+                    Some("worker".into()),
+                    text.into(),
+                    text.into(),
+                    "operator".into(),
+                    Vec::new(),
+                )
+                .0
+        };
+        let first = enqueue("first");
+        let second = enqueue("second");
+        let server_task = tokio::spawn(server.serve());
+        let timeout = Duration::from_secs(3);
+        tokio::time::timeout(timeout, async {
+            while !started.is_file() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("queued vendor delivery did not start");
+
+        let response = tokio::task::spawn_blocking(move || {
+            send_http_over_tcp(
+                addr,
+                &HttpRequest::new("GET", format!("/api/v1/sessions/{session}/queue"))
+                    .with_header("Authorization", "Bearer owner-tok-secret"),
+            )
+        })
+        .await
+        .expect("new HTTP queue request stalled while vendor delivery was active");
+        assert_eq!(response.status, 200);
+        let queue = response.json_value().unwrap();
+        assert_eq!(queue["queue"].as_array().unwrap().len(), 1);
+        assert_eq!(queue["queue"][0]["id"], second.id);
+
+        let connected = tokio::task::spawn_blocking(move || {
+            let mut client = HubWsClient::connect(
+                &format!("ws://{addr}/ws/v1"),
+                &[("Authorization", "Bearer owner-tok-secret")],
+                timeout,
+            )?;
+            client.recv_frame()
+        })
+        .await
+        .unwrap()
+        .expect("new WebSocket stalled while vendor delivery was active");
+        assert_eq!(connected.channel, "system");
+        assert_eq!(connected.event, "connected");
+
+        // Span two listener ticks with the first vendor call still blocked.
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        assert_eq!(
+            fs::read_to_string(&started).unwrap(),
+            format!("{session}\n")
+        );
+        assert_eq!(state.session_queue(session)[0].id, second.id);
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+
+        shutdown.send(true).unwrap();
+        tokio::time::timeout(timeout, async {
+            loop {
+                match tokio::net::TcpStream::connect(addr).await {
+                    Ok(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                    Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => break,
+                    Err(err) => panic!("unexpected TCP error: {err}"),
+                }
+            }
+        })
+        .await
+        .expect("shutdown did not close the listener during vendor delivery");
+        assert!(
+            !server_task.is_finished(),
+            "shutdown detached the vendor call"
+        );
+
+        fs::write(release, []).unwrap();
+        tokio::time::timeout(timeout, server_task)
+            .await
+            .expect("shutdown did not finish after vendor delivery")
+            .unwrap()
+            .unwrap();
+        let sent = events.try_recv().unwrap();
+        assert_eq!(sent.event, "prompt_sent");
+        assert_eq!(sent.data["prompt_id"], first.id);
+        assert_eq!(sent.data["delivered"], true);
+        assert_eq!(events.try_recv().unwrap().event, "queue_updated");
+        assert_eq!(fs::read_to_string(started).unwrap(), format!("{session}\n"));
+        assert_eq!(state.session_queue(session)[0].id, second.id);
     }
 
     #[cfg(unix)]

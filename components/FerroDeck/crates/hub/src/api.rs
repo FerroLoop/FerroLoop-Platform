@@ -4201,6 +4201,18 @@ fn dispatch_operator_prompt_for_session(
 /// Automatically drain and dispatch the next queued operator prompt for any session whose
 /// transcript/in-flight state has transitioned from busy to idle.
 pub fn drain_ready_session_queues(state: &HubState) {
+    // The listener and HTTP observers share a single pass. HTTP handlers can still read
+    // the queue and transcripts while another pass is waiting on a vendor.
+    let Ok(_guard) = state.session_queue_drain.active.try_lock() else {
+        return;
+    };
+    if state
+        .session_queue_drain
+        .stopped
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return;
+    }
     let keys = state.queued_session_keys();
     if keys.is_empty() {
         return;
