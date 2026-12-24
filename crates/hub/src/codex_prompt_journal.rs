@@ -1,8 +1,10 @@
 //! The integrated Hub's exact Codex input boundary. The journal is evidence and
 //! an exclusion fence, and contains nothing that could be used to replay input.
 
+use std::ffi::{CStr, OsStr};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -27,9 +29,10 @@ use crate::{
 const VERSION: u8 = 1;
 const MAX_PENDING: usize = 128;
 const MAX_BYTES: usize = 64 * 1024;
-const JOURNAL: &str = "journal.json";
-const BEFORE_SETTLE: &str = "before-settle.json";
-const STAGING: &str = "write.tmp";
+const JOURNAL: &CStr = c"journal.json";
+const BEFORE_SETTLE: &CStr = c"before-settle.json";
+const STAGING: &CStr = c"write.tmp";
+const MARKER: &CStr = c"journal.lock";
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub(crate) enum Refusal {
@@ -59,6 +62,7 @@ impl Refusal {
 pub(crate) enum DispatchError {
     Refused(Refusal),
     Delivery(OperatorPromptError),
+    Control(OperatorPromptError),
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -128,17 +132,57 @@ fn thread_key(id: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-fn journal_path(store: &Path) -> io::Result<PathBuf> {
-    let resolved = sidecar_path(&fl_store::store_identity(store))?;
-    let legacy = sidecar_path(store)?;
+fn journal_path(state: &HubState) -> io::Result<PathBuf> {
+    journal_path_for_store(
+        &state.config.store_path,
+        state.store_backend,
+        std::env::var_os(fl_store::BACKEND_ENV).as_deref(),
+    )
+}
+
+fn journal_path_for_store(
+    store: &Path,
+    forced_backend: Option<fl_store::BackendKind>,
+    backend_env: Option<&OsStr>,
+) -> io::Result<PathBuf> {
+    let backend = match forced_backend {
+        Some(kind) => kind,
+        None => {
+            let backend_env = backend_env.map(OsStr::to_string_lossy);
+            fl_store::choose_backend(store, backend_env.as_deref())
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?
+        }
+    };
+    let name = store.file_name().ok_or_else(unsafe_journal)?;
+    let parent = store
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .canonicalize()?;
+    let logical = parent.join(name);
+    let physical = fl_store::physical_path(&logical, backend);
+    let resolved = existing_store_file(&physical)?;
+    let migration_source = logical != physical && existing_store_file(&logical)?.is_some();
+    let resolved = match resolved {
+        Some(path) => path,
+        // The Hub may admit exact deliveries before it has written its DB. Use the
+        // future file's name only when the leaf is genuinely absent. A lone legacy
+        // DB can still be the backing Store until migration, so it is ambiguous.
+        None if !migration_source => {
+            if backend == fl_store::BackendKind::Ferro {
+                // A server endpoint without its file is not an unwritten Store.
+                require_absent(&fl_store::default_socket_path_for_store(&physical))?;
+            }
+            physical
+        }
+        None => return Err(unsafe_journal()),
+    };
+    let resolved = sidecar_path(&resolved)?;
+    let legacy = sidecar_path(&logical)?;
     if legacy != resolved {
         // A journal under the old alias name carries no binding to its Store.
         // Keep its evidence intact and refuse rather than open a second fence.
-        match legacy.symlink_metadata() {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-            Ok(_) => return Err(unsafe_journal()),
-        }
+        require_absent(&legacy)?;
     }
     Ok(resolved)
 }
@@ -156,11 +200,38 @@ fn sidecar_path(store: &Path) -> io::Result<PathBuf> {
         .ok_or_else(unsafe_journal)?
         .to_owned();
     name.push(".codex-direct");
-    let parent = store
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    Ok(parent.canonicalize()?.join(name))
+    Ok(store.with_file_name(name))
+}
+
+fn require_absent(path: &Path) -> io::Result<()> {
+    match path.symlink_metadata() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+        Ok(_) => Err(unsafe_journal()),
+    }
+}
+
+fn existing_store_file(path: &Path) -> io::Result<Option<PathBuf>> {
+    match path.symlink_metadata() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+        Ok(_) => {}
+    }
+    // Once a leaf exists, even a dangling symlink must resolve or fail.
+    let resolved = path.canonicalize()?;
+    let expected = resolved.symlink_metadata()?;
+    if !expected.is_file() || expected.nlink() != 1 {
+        return Err(unsafe_journal());
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&resolved)?;
+    let opened = file.metadata()?;
+    if opened.dev() != expected.dev() || opened.ino() != expected.ino() {
+        return Err(unsafe_journal());
+    }
+    Ok(Some(resolved))
 }
 
 fn unsafe_journal() -> io::Error {
@@ -173,8 +244,7 @@ struct Journal {
 }
 
 impl Journal {
-    fn open(store: &Path, create: bool) -> io::Result<Option<Self>> {
-        let path = journal_path(store)?;
+    fn open(path: PathBuf, create: bool) -> io::Result<Option<Self>> {
         let parent = path
             .parent()
             .filter(|dir| !dir.as_os_str().is_empty())
@@ -211,19 +281,9 @@ impl Journal {
         if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o7777 != 0o700 {
             return Err(unsafe_journal());
         }
-        let deadline = Instant::now() + Duration::from_millis(250);
-        loop {
-            match directory.try_lock() {
-                Ok(()) => break,
-                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
         let journal = Self { path, directory };
-        let marker = journal.path.join("journal.lock");
-        match open_private(&marker) {
+        journal.lock()?;
+        match journal.open_private(MARKER) {
             Ok(_) => return Ok(Some(journal)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
@@ -240,13 +300,76 @@ impl Journal {
             None if !create => return Ok(None),
             None => journal.write(JOURNAL, &Snapshot::empty())?,
         }
-        fl_store::private::open_private_lock(&marker)?.sync_all()?;
+        let marker = journal.create_file(MARKER)?;
+        verify_private_file(&marker)?;
+        marker.sync_all()?;
         journal.directory.sync_all()?;
         Ok(Some(journal))
     }
 
-    fn read(&self, name: &str) -> io::Result<Option<Snapshot>> {
-        let file = match open_private(&self.path.join(name)) {
+    fn lock(&self) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        loop {
+            match self.directory.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let locked = self.directory.metadata()?;
+        let current = self.path.symlink_metadata()?;
+        if current.dev() != locked.dev() || current.ino() != locked.ino() {
+            return Err(unsafe_journal());
+        }
+        Ok(())
+    }
+
+    // Journal entries are fixed leaf names. Use the locked directory even if
+    // its pathname changes after the identity check in lock().
+    fn open_file(&self, name: &CStr, flags: libc::c_int) -> io::Result<File> {
+        let flags = flags | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        // SAFETY: the descriptor is live and name is a NUL-terminated leaf.
+        let fd = unsafe { libc::openat(self.directory.as_raw_fd(), name.as_ptr(), flags, 0o600) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: openat returned a new descriptor owned by this call.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    fn open_private(&self, name: &CStr) -> io::Result<File> {
+        let file = self.open_file(name, libc::O_RDONLY)?;
+        verify_private_file(&file)?;
+        Ok(file)
+    }
+
+    fn create_file(&self, name: &CStr) -> io::Result<File> {
+        self.open_file(name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)
+    }
+
+    fn remove_file(&self, name: &CStr) -> io::Result<()> {
+        // SAFETY: the descriptor is live and name is a NUL-terminated leaf.
+        let result = unsafe { libc::unlinkat(self.directory.as_raw_fd(), name.as_ptr(), 0) };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn publish(&self, name: &CStr) -> io::Result<()> {
+        let fd = self.directory.as_raw_fd();
+        // SAFETY: both names are NUL-terminated leaves in the same live directory.
+        let result = unsafe { libc::renameat(fd, STAGING.as_ptr(), fd, name.as_ptr()) };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn read(&self, name: &CStr) -> io::Result<Option<Snapshot>> {
+        let file = match self.open_private(name) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
@@ -275,37 +398,32 @@ impl Journal {
         Ok(Some(current))
     }
 
-    fn write(&self, name: &str, snapshot: &Snapshot) -> io::Result<()> {
+    fn write(&self, name: &CStr, snapshot: &Snapshot) -> io::Result<()> {
         let bytes = serde_json::to_vec(snapshot)?;
         if bytes.len() > MAX_BYTES {
             return Err(unsafe_journal());
         }
         // The lock protects this fixed scratch name. A crash can leave one
         // unpublished image; a later transaction may remove only that image.
-        let staging = self.path.join(STAGING);
-        match open_private(&staging) {
-            Ok(_) => fs::remove_file(&staging)?,
+        match self.open_private(STAGING) {
+            Ok(_) => self.remove_file(STAGING)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&staging)?;
+        let mut file = self.create_file(STAGING)?;
         let result = verify_private_file(&file)
             .and_then(|()| file.write_all(&bytes))
             .and_then(|()| file.sync_all())
-            .and_then(|()| fs::rename(&staging, self.path.join(name)));
+            .and_then(|()| self.publish(name));
         if result.is_err() {
-            let _ = fs::remove_file(&staging);
+            let _ = self.remove_file(STAGING);
         }
         result?;
         self.directory.sync_all()
     }
 
     fn remove_before_image(&self) -> io::Result<()> {
-        fs::remove_file(self.path.join(BEFORE_SETTLE))?;
+        self.remove_file(BEFORE_SETTLE)?;
         // The canonical image is already durable. If an interrupted cleanup
         // resurrects the before-image on crash, its fence wins conservatively.
         let _ = self.directory.sync_all();
@@ -372,15 +490,6 @@ impl Journal {
     }
 }
 
-fn open_private(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)?;
-    verify_private_file(&file)?;
-    Ok(file)
-}
-
 fn verify_private_file(file: &File) -> io::Result<()> {
     let meta = file.metadata()?;
     if !meta.is_file()
@@ -394,7 +503,7 @@ fn verify_private_file(file: &File) -> io::Result<()> {
 }
 
 pub(crate) fn observe(state: &HubState) -> io::Result<Option<Snapshot>> {
-    Journal::open(&state.config.store_path, false)?.map_or(Ok(None), |journal| journal.snapshot())
+    Journal::open(journal_path(state)?, false)?.map_or(Ok(None), |journal| journal.snapshot())
 }
 
 fn read_effective(primary: &Path, fallback: Option<&Path>) -> io::Result<Option<RouteTable>> {
@@ -624,7 +733,7 @@ fn dispatch_current(
         // Native compaction is a control operation. It neither creates nor
         // settles an unresolved prompt delivery.
         return push_exact_codex_operator_prompt(binding, body, intent, None)
-            .map_err(|error| DispatchError::Delivery(error.into()));
+            .map_err(|error| DispatchError::Control(error.into()));
     }
     // Only opaque registration identity is persisted. Route paths stay in memory.
     let metadata = serde_json::to_vec(&(
@@ -636,29 +745,29 @@ fn dispatch_current(
     ))
     .map_err(|_| refuse(Refusal::Route))?;
     let registration_id = format!("{:x}", Sha256::digest(metadata));
-    let store = &state.config.store_path;
-    let journal = Journal::open(store, true)
-        .map_err(|_| refuse(Refusal::Unavailable))?
+    let unavailable = |_| refuse(Refusal::Unavailable);
+    let path = journal_path(state).map_err(unavailable)?;
+    let journal = Journal::open(path, true)
+        .map_err(unavailable)?
         .ok_or_else(|| refuse(Refusal::Unavailable))?;
     let staged = journal.stage(thread_id, registration_id).map_err(refuse)?;
-    drop(journal);
+    // Keep this directory binding but let other threads use it during the RPC.
+    journal.directory.unlock().map_err(unavailable)?;
 
     let result = push_exact_codex_operator_prompt(binding, body, intent, Some(staged.attempt_id))
         .map_err(OperatorPromptError::from);
-    if can_settle(&result) {
-        let settle = || {
-            Journal::open(store, true)?
-                .ok_or_else(unsafe_journal)?
-                .settle(&staged)
-        };
-        if settle().is_err() {
-            // Preserve the vendor receipt independently of journal cleanup.
-            // Another submission will still see the unresolved durable claim.
-            eprintln!(
-                "hub: unable to settle Codex direct intent {}",
-                staged.attempt_id
-            );
-        }
+    if can_settle(&result)
+        && journal
+            .lock()
+            .and_then(|()| journal.settle(&staged))
+            .is_err()
+    {
+        // Preserve the vendor receipt independently of journal cleanup.
+        // Another submission will still see the unresolved durable claim.
+        eprintln!(
+            "hub: unable to settle Codex direct intent {}",
+            staged.attempt_id
+        );
     }
     result.map_err(|error| {
         DispatchError::Delivery(match error {

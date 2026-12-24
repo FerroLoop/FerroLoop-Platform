@@ -6717,6 +6717,7 @@ struct CodexDispatchEvidence<'a> {
     thread: &'a str,
     registration: Option<std::sync::Arc<fl_wire::identity::RouteEntry>>,
     from_queue: bool,
+    native_control_failed: bool,
     rollout: Option<&'a str>,
     rediscovered_thread: Option<String>,
     submission: Option<crate::prompt_completion::Submission>,
@@ -6729,6 +6730,7 @@ impl<'a> CodexDispatchEvidence<'a> {
             thread,
             registration: None,
             from_queue: false,
+            native_control_failed: false,
             rollout,
             rediscovered_thread: None,
             submission: None,
@@ -6736,7 +6738,8 @@ impl<'a> CodexDispatchEvidence<'a> {
         }
     }
 
-    fn mark_accepted(
+    /// Return true when the caller can skip generic in-flight bookkeeping.
+    fn handle_prompt_flight(
         self,
         state: &HubState,
         session: &str,
@@ -6744,6 +6747,12 @@ impl<'a> CodexDispatchEvidence<'a> {
         result: &Result<OperatorPromptOutcome, OperatorPromptError>,
     ) -> bool {
         use crate::prompt_completion::Completion;
+        // Native compaction is independent of prompt delivery, even if the RPC fails.
+        if self.native_control_failed
+            || matches!(result, Ok(OperatorPromptOutcome::CompactionAccepted))
+        {
+            return true;
+        }
         let session = self.rediscovered_thread.as_deref().unwrap_or(session);
         if self.submission.is_none()
             && matches!(
@@ -7167,6 +7176,10 @@ fn dispatch_operator_prompt_with_intent_for_session(
                 match delivery {
                     Ok(value) => Ok(value),
                     Err(DispatchError::Delivery(error)) => Err(error),
+                    Err(DispatchError::Control(error)) => {
+                        codex_evidence.native_control_failed = true;
+                        Err(error)
+                    }
                     Err(DispatchError::Refused(refusal)) => {
                         let error = match refusal {
                             Refusal::Route => codex_route_refusal(),
@@ -7793,7 +7806,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                 Err(OperatorPromptError::Held { .. }
                     | OperatorPromptError::CodexClaimDeferred { .. })
             ) || state.is_composer_held_prompt(&session_id, &item.id);
-            if !codex_evidence.mark_accepted(
+            if !codex_evidence.handle_prompt_flight(
                 state,
                 &canonical_id,
                 &item.effective_body,
@@ -8071,8 +8084,12 @@ fn handle_post_queued_prompt_send_now(
     if !refused && state.is_composer_held_prompt(&queue_key, prompt_id) {
         state.reset_composer_hold_probe(prompt_id, stamp::now().unix_millis() as i64);
     }
-    if !codex_evidence.mark_accepted(state, &canonical_id, &item.effective_body, &delivery_res)
-        && !refused
+    if !codex_evidence.handle_prompt_flight(
+        state,
+        &canonical_id,
+        &item.effective_body,
+        &delivery_res,
+    ) && !refused
         && !state.is_composer_held_prompt(&queue_key, prompt_id)
         && !matches!(
             delivery_res,
@@ -8916,8 +8933,12 @@ fn handle_post_session_prompt(
         claim.finish();
         return operator_prompt_queued(state, &item, &queue, None);
     }
-    let codex_tracked =
-        codex_evidence.mark_accepted(state, &canonical_session_id, &effective_body, &delivery_res);
+    let codex_tracked = codex_evidence.handle_prompt_flight(
+        state,
+        &canonical_session_id,
+        &effective_body,
+        &delivery_res,
+    );
     match &delivery_res {
         Err(
             OperatorPromptError::Held { .. }

@@ -28,7 +28,7 @@ fn state(tmp: &TempDir) -> HubState {
 }
 
 fn journal(state: &HubState) -> Journal {
-    Journal::open(&state.config.store_path, true)
+    Journal::open(journal_path(state).unwrap(), true)
         .unwrap()
         .unwrap()
 }
@@ -189,6 +189,169 @@ fn record_vendor_calls(tmp: &TempDir) -> (RestoreEnv, PathBuf) {
     .unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
     (RestoreEnv::set("FL_WIRE_CODEX_BIN", &binary), calls)
+}
+
+#[test]
+fn unwritten_store_and_default_backend_alias_share_one_journal() {
+    let tmp = private_dir();
+    let mut hub = state(&tmp);
+    let logical = &hub.config.store_path;
+    let physical = logical.with_extension("fls");
+    let resolve = |path: &Path| journal_path_for_store(path, None, None).unwrap();
+    let path = resolve(logical);
+    assert_eq!(path, resolve(&physical));
+    assert!(!logical.exists());
+    assert!(!physical.exists());
+
+    let opened = Journal::open(path.clone(), true).unwrap().unwrap();
+    let intent = opened.stage(THREAD, "a".repeat(64)).unwrap();
+    drop(opened);
+    assert!(
+        !physical.exists(),
+        "the journal may precede creation of the DB"
+    );
+
+    drop(fl_store::open_store(&physical).unwrap());
+    assert_eq!(resolve(logical), path);
+    assert_eq!(resolve(&physical), path);
+    let through_default = Journal::open(resolve(logical), false).unwrap().unwrap();
+    assert_eq!(
+        through_default.snapshot().unwrap().unwrap().pending[0].attempt_id,
+        intent.attempt_id
+    );
+    drop(through_default);
+    hub.config.store_path = physical;
+    assert_eq!(
+        observe(&hub).unwrap().unwrap().pending[0].attempt_id,
+        intent.attempt_id
+    );
+}
+
+#[test]
+fn store_identity_refuses_unresolvable_or_unreadable_aliases() {
+    let tmp = private_dir();
+    let logical = tmp.path().join("store.redb");
+    let physical = logical.with_extension("fls");
+    let resolve = |path: &Path| journal_path_for_store(path, None, None);
+    assert_eq!(
+        journal_path_for_store(&logical, None, Some(OsStr::new("invalid-backend")))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+
+    let dangling_parent = tmp.path().join("absent-parent");
+    symlink(tmp.path().join("missing"), &dangling_parent).unwrap();
+    assert!(resolve(&dangling_parent.join("store.fls")).is_err());
+    symlink(tmp.path().join("missing.fls"), &physical).unwrap();
+    assert!(
+        resolve(&logical).is_err(),
+        "selected backend leaf is dangling"
+    );
+    fs::remove_file(&physical).unwrap();
+
+    symlink(&logical, &logical).unwrap();
+    assert!(resolve(&logical).is_err(), "configured alias has a loop");
+    fs::remove_file(&logical).unwrap();
+
+    fs::write(&logical, b"legacy store").unwrap();
+    assert!(
+        resolve(&logical).is_err(),
+        "a lone migration source may still be in use"
+    );
+    fs::remove_file(&logical).unwrap();
+    fs::create_dir(&physical).unwrap();
+    assert!(resolve(&logical).is_err(), "a DB must be a regular file");
+    fs::remove_dir(&physical).unwrap();
+
+    let unreadable = tmp.path().join("private.fls");
+    fs::write(&unreadable, b"private store").unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+    symlink(&unreadable, &physical).unwrap();
+    if unsafe { libc::geteuid() } != 0 {
+        assert_eq!(
+            resolve(&logical).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    fs::remove_file(&physical).unwrap();
+    fs::write(&physical, b"store").unwrap();
+    symlink(tmp.path().join("missing.redb"), &logical).unwrap();
+    assert!(
+        resolve(&logical).is_err(),
+        "the configured alias itself is dangling"
+    );
+    assert!(!sidecar_path(&physical).unwrap().exists());
+}
+
+#[test]
+fn known_queue_receipt_settles_the_admitted_journal_after_store_alias_retarget() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let mut hub = state(&tmp);
+    let first = tmp.path().join("first.fls");
+    let second = tmp.path().join("second.fls");
+    let alias = tmp.path().join("alias.fls");
+    let next_alias = tmp.path().join("next-alias");
+    drop(fl_store::open_store(&first).unwrap());
+    drop(fl_store::open_store(&second).unwrap());
+    symlink(&first, &alias).unwrap();
+    symlink(&second, &next_alias).unwrap();
+    hub.config.store_path = alias.clone();
+    install_route(&hub, THREAD, Uuid::now_v7());
+    let admitted_path = journal_path(&hub).unwrap();
+    let staged = tmp.path().join("staged.json");
+    let binary = tmp.path().join("fake-codex");
+    fs::write(
+        &binary,
+        format!(
+            "#!/bin/sh\nset -eu\n/usr/bin/cp '{}' '{}'\n/usr/bin/mv -T '{}' '{}'\n",
+            admitted_path.join(JOURNAL.to_str().unwrap()).display(),
+            staged.display(),
+            next_alias.display(),
+            alias.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let _bin = RestoreEnv::set("FL_WIRE_CODEX_BIN", &binary);
+
+    let result = post(&hub, THREAD, false, false);
+    assert_eq!(result["delivery_stage"], "vendor_queued", "{result}");
+    let at_write: Snapshot = serde_json::from_slice(&fs::read(staged).unwrap()).unwrap();
+    assert_eq!(at_write.pending.len(), 1);
+    assert_eq!(at_write.pending[0].thread_id, THREAD);
+    assert_eq!(fs::read_link(&alias).unwrap(), second);
+    assert!(observe(&hub).unwrap().is_none());
+    let journal = Journal::open(admitted_path, false).unwrap().unwrap();
+    let settled = journal.snapshot().unwrap().unwrap();
+    assert_eq!(settled.hub_id, at_write.hub_id);
+    assert!(settled.pending.is_empty());
+}
+
+#[test]
+fn settlement_uses_the_locked_directory_if_its_name_changes_after_lock() {
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let admitted = journal(&hub);
+    let intent = admitted.stage(THREAD, "a".repeat(64)).unwrap();
+
+    // Simulate replacement after the last pathname check on the locked directory.
+    let moved = tmp.path().join("moved.codex-direct");
+    fs::rename(&admitted.path, &moved).unwrap();
+    let replacement = journal(&hub);
+    let other = replacement.stage(OTHER, "b".repeat(64)).unwrap();
+
+    admitted.settle(&intent).unwrap();
+    assert!(admitted.snapshot().unwrap().unwrap().pending.is_empty());
+    let replacement_snapshot = replacement.snapshot().unwrap().unwrap();
+    assert_eq!(replacement_snapshot.pending[0].attempt_id, other.attempt_id);
+    admitted.directory.unlock().unwrap();
+    assert!(
+        admitted.lock().is_err(),
+        "relocking must reject a replaced name"
+    );
 }
 
 #[test]
@@ -515,7 +678,7 @@ fn queue_add_sees_commit_before_write_and_lost_ack_survives_alias_reopen() {
     let tmp = private_dir();
     let live = state(&tmp);
     install_route(&live, THREAD, Uuid::now_v7());
-    let journal_file = journal_path(&live.config.store_path).unwrap().join(JOURNAL);
+    let journal_file = journal_path(&live).unwrap().join(JOURNAL.to_str().unwrap());
     let socket = tmp.path().join("control.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let next = listener.try_clone().unwrap();
@@ -702,11 +865,11 @@ fn legacy_alias_journal_is_preserved_with_a_visible_refusal() {
     drop(original.open_store().unwrap());
     install_route(&original, THREAD, Uuid::now_v7());
 
-    let resolved_journal = journal_path(&original.config.store_path).unwrap();
+    let resolved_journal = journal_path(&original).unwrap();
     let opened = journal(&original);
     opened.stage(THREAD, "a".repeat(64)).unwrap();
     drop(opened);
-    let old_snapshot = fs::read(resolved_journal.join(JOURNAL)).unwrap();
+    let old_snapshot = fs::read(resolved_journal.join(JOURNAL.to_str().unwrap())).unwrap();
 
     let alias = tmp.path().join("renamed.fls");
     symlink(
@@ -724,7 +887,10 @@ fn legacy_alias_journal_is_preserved_with_a_visible_refusal() {
     assert_eq!(result["refusal_reason"], "codex_journal_unavailable");
     let observation = observe_http(&reopened, OWNER).json_value().unwrap();
     assert_eq!(observation["codex_direct_journal_available"], false);
-    assert_eq!(fs::read(legacy.join(JOURNAL)).unwrap(), old_snapshot);
+    assert_eq!(
+        fs::read(legacy.join(JOURNAL.to_str().unwrap())).unwrap(),
+        old_snapshot
+    );
     assert!(!resolved_journal.exists());
 }
 
@@ -876,7 +1042,7 @@ fn missing_initialized_journal_is_unavailable_and_never_recreated() {
     let hub = state(&tmp);
     let opened = journal(&hub);
     opened.stage(THREAD, "a".repeat(64)).unwrap();
-    let path = opened.path.join(JOURNAL);
+    let path = opened.path.join(JOURNAL.to_str().unwrap());
     fs::remove_file(&path).unwrap();
     drop(opened);
 
@@ -895,7 +1061,7 @@ fn journal_unavailability_refuses_before_vendor_and_cleans_unsubmitted_attachmen
     let hub = state(&tmp);
     install_route(&hub, THREAD, Uuid::now_v7());
     let opened = journal(&hub);
-    let journal_file = opened.path.join(JOURNAL);
+    let journal_file = opened.path.join(JOURNAL.to_str().unwrap());
     let unrelated = tmp.path().join("keep");
     fs::write(&unrelated, b"unrelated").unwrap();
     fs::remove_file(&journal_file).unwrap();
@@ -930,7 +1096,7 @@ fn journal_bounds_and_idempotent_settlement_preserve_a_new_attempt() {
     let first = journal.stage(THREAD, registration.clone()).unwrap();
     let hub_id = journal.snapshot().unwrap().unwrap().hub_id;
     let mode = |name| fs::metadata(journal.path.join(name)).unwrap().mode() & 0o777;
-    assert_eq!(mode(JOURNAL), 0o600);
+    assert_eq!(mode(JOURNAL.to_str().unwrap()), 0o600);
     assert_eq!(mode("journal.lock"), 0o600);
     assert_eq!(mode(""), 0o700);
     assert!(matches!(
@@ -990,7 +1156,7 @@ fn interrupted_settlement_retains_fence_and_unknown_versions_are_not_overwritten
     let mut future = reopened.snapshot().unwrap().unwrap();
     future.version += 1;
     reopened.write(JOURNAL, &future).unwrap();
-    let path = reopened.path.join(JOURNAL);
+    let path = reopened.path.join(JOURNAL.to_str().unwrap());
     let before = fs::read(&path).unwrap();
     assert!(reopened.snapshot().is_err());
     assert!(matches!(

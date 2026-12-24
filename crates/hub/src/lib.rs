@@ -11514,7 +11514,11 @@ mod tests {
         }
         let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _control = RestoreSocket(std::env::var_os(CONTROL_SOCKET));
-        for known_queued in [false, true] {
+        for origin in [
+            None,
+            Some(UnconfirmedOrigin::Direct),
+            Some(UnconfirmedOrigin::Queued),
+        ] {
             let tmp = private_codex_fixture();
             let state = test_hub_state(&tmp);
             let thread = "thread-fixture";
@@ -11526,87 +11530,175 @@ mod tests {
                     cwd: Some(tmp.path().into()),
                 },
             );
-            let prior = if known_queued {
-                let completion = Completion::queued(
-                    Some(Submission::capture(None, thread)),
-                    "previous queue admission",
-                    None,
-                );
-                state.mark_codex_prompt_in_flight(thread, completion);
-                state.prompt_queues.lock().unwrap().in_flight[thread]
-                    .codex_completion
-                    .clone()
-            } else {
+            if let Some(origin) = origin {
                 let socket = tmp.path().join("steer.sock");
                 let server = mock_codex_control(&socket, "unconfirmed");
                 unsafe { std::env::set_var(CONTROL_SOCKET, &socket) };
-                let response = post_prompt(
-                    &state,
-                    thread,
-                    OWNER,
-                    None,
-                    &json!({"prompt":"uncertain steer","send_now":true}),
-                );
+                let response = match origin {
+                    UnconfirmedOrigin::Direct => post_prompt(
+                        &state,
+                        thread,
+                        OWNER,
+                        None,
+                        &json!({"prompt":"uncertain steer","send_now":true}),
+                    ),
+                    UnconfirmedOrigin::Queued => {
+                        let (item, _) = state.enqueue_session_prompt(
+                            thread,
+                            Some("seat".into()),
+                            "uncertain steer".into(),
+                            "uncertain steer".into(),
+                            "owner".into(),
+                            vec![],
+                        );
+                        call(
+                            &state,
+                            "POST",
+                            &format!("/api/v1/sessions/{thread}/queue/{}/send-now", item.id),
+                            OWNER,
+                            &json!({}),
+                        )
+                        .json_value()
+                        .unwrap()
+                    }
+                };
                 assert_eq!(response["delivery_stage"], "unconfirmed", "{response}");
-                assert_eq!(response["in_flight_unconfirmed"], true);
                 assert_eq!(server.join().unwrap().last().unwrap(), "turn/steer");
-                None
-            };
+            } else {
+                state.mark_codex_prompt_in_flight(
+                    thread,
+                    Completion::queued(
+                        Some(Submission::capture(None, thread)),
+                        "previous queue admission",
+                        None,
+                    ),
+                );
+            }
             let old = discovery::parse_jsonl_transcript(
                 "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"old\"}}\n",
             );
             assert!(state.is_session_busy_from_turns(thread, &old));
+            let flight = || state.prompt_queues.lock().unwrap().in_flight[thread].clone();
+            let before_flight = flight();
+            assert!(!before_flight.unknown_overridden);
+            assert_eq!(before_flight.baseline_turn_count, origin.map(|_| old.len()));
+            assert_eq!(
+                before_flight.direct_unconfirmed.is_some(),
+                origin == Some(UnconfirmedOrigin::Direct)
+            );
+            assert_eq!(
+                before_flight.unwind_queue_keys.is_some(),
+                origin == Some(UnconfirmedOrigin::Queued)
+            );
 
-            let socket = tmp.path().join("compact.sock");
-            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-            let server = std::thread::spawn(move || {
-                let (stream, _) = listener.accept().unwrap();
-                serve_mock_codex_control(stream, |request| {
-                    match request["method"].as_str().unwrap() {
-                        "initialize" => Some(json!({})),
-                        "thread/compact/start" => {
-                            assert_eq!(request["params"]["threadId"], thread);
-                            Some(json!({}))
-                        }
-                        other => panic!("unexpected compaction method: {other}"),
-                    }
-                })
-            });
-            unsafe { std::env::set_var(CONTROL_SOCKET, &socket) };
-            let before = handle_http_request(
-                &state,
-                &HttpRequest::new("GET", "/api/v1/doctor/prompt-queue")
-                    .with_header("Authorization", format!("Bearer {OWNER}")),
-            )
-            .json_value()
-            .unwrap();
-            let compact = post_prompt(
-                &state,
-                thread,
-                OWNER,
-                None,
-                &json!({"prompt":"/compact","send_now":true}),
-            );
-            assert_eq!(
-                compact["delivery_stage"], "compaction_accepted",
-                "{compact}"
-            );
-            assert_eq!(compact["in_flight_unconfirmed"], !known_queued, "{compact}");
-            assert_eq!(
-                server.join().unwrap(),
-                ["initialize", "initialized", "thread/compact/start"]
-            );
-            let after = handle_http_request(
-                &state,
-                &HttpRequest::new("GET", "/api/v1/doctor/prompt-queue")
-                    .with_header("Authorization", format!("Bearer {OWNER}")),
-            )
-            .json_value()
-            .unwrap();
-            assert_eq!(
-                after["codex_direct_journal"],
-                before["codex_direct_journal"]
-            );
+            let send_compact = |rpc_error| {
+                let socket = tmp.path().join(if rpc_error {
+                    "rejected.sock"
+                } else {
+                    "compact.sock"
+                });
+                let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+                let server = std::thread::spawn(move || {
+                    let (stream, _) = listener.accept().unwrap();
+                    serve_mock_codex_control_raw(stream, |request| {
+                        let id = &request["id"];
+                        let reply = match request["method"].as_str().unwrap() {
+                            "initialize" => json!({"id":id, "result":{}}),
+                            "thread/compact/start" => {
+                                assert_eq!(request["params"]["threadId"], thread);
+                                if rpc_error {
+                                    json!({"id":id, "error":{"code":-32000, "message":"fixture compact refusal"}})
+                                } else {
+                                    json!({"id":id, "result":{}})
+                                }
+                            }
+                            other => panic!("unexpected compaction method: {other}"),
+                        };
+                        Some(serde_json::to_vec(&reply).unwrap())
+                    })
+                });
+                unsafe { std::env::set_var(CONTROL_SOCKET, &socket) };
+                let compact = post_prompt(
+                    &state,
+                    thread,
+                    OWNER,
+                    None,
+                    &json!({"prompt":"/compact","send_now":true}),
+                );
+                assert_eq!(
+                    server.join().unwrap(),
+                    ["initialize", "initialized", "thread/compact/start"]
+                );
+                compact
+            };
+            let visibility = || {
+                let mut view = handle_http_request(
+                    &state,
+                    &HttpRequest::new("GET", "/api/v1/doctor/prompt-queue")
+                        .with_header("Authorization", format!("Bearer {OWNER}")),
+                )
+                .json_value()
+                .unwrap();
+                for row in view["unconfirmed_dispatches"].as_array_mut().unwrap() {
+                    row.as_object_mut().unwrap().remove("age_ms");
+                }
+                for row in view["queue"].as_array_mut().unwrap() {
+                    row.as_object_mut().unwrap().remove("unconfirmed_age_ms");
+                }
+                view
+            };
+            let before = visibility();
+            let flight_fields = |flight: &InFlightPrompt| {
+                (
+                    flight.baseline_turn_count,
+                    flight.baseline_busy,
+                    flight.require_observed_completion,
+                    flight.dispatch,
+                    flight.unknown_overridden,
+                    flight.unwind_queue_keys.clone(),
+                    flight.dispatched_at_ms,
+                    flight
+                        .direct_unconfirmed
+                        .map(|row| (row.id, row.started_at)),
+                )
+            };
+            for rpc_error in [false, true] {
+                let compact = send_compact(rpc_error);
+                if rpc_error {
+                    assert_eq!(compact["delivery_stage"], "unconfirmed", "{compact}");
+                    assert_eq!(compact["delivered"], false, "{compact}");
+                    assert!(
+                        compact["delivery_error"]
+                            .as_str()
+                            .unwrap()
+                            .contains("fixture compact refusal"),
+                        "{compact}"
+                    );
+                } else {
+                    assert_eq!(
+                        compact["delivery_stage"], "compaction_accepted",
+                        "{compact}"
+                    );
+                    assert_eq!(compact["delivered"], true, "{compact}");
+                }
+                assert_eq!(
+                    compact["in_flight_unconfirmed"],
+                    origin.is_some(),
+                    "{compact}"
+                );
+                assert_eq!(visibility(), before);
+
+                let after_flight = flight();
+                assert_eq!(flight_fields(&after_flight), flight_fields(&before_flight));
+                match (
+                    &before_flight.codex_completion,
+                    &after_flight.codex_completion,
+                ) {
+                    (Some(before), Some(after)) => assert!(Arc::ptr_eq(before, after)),
+                    (None, None) => {}
+                    _ => panic!("compaction changed the prior Codex completion"),
+                }
+            }
 
             let later = discovery::parse_jsonl_transcript(concat!(
                 "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"old\"}}\n",
@@ -11614,14 +11706,10 @@ mod tests {
                 "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"new reply\"}}\n",
             ));
             assert!(!is_transcript_busy(&later));
-            assert!(state.is_session_busy_from_turns(thread, &later));
-            if let Some(prior) = prior {
-                let guard = state.prompt_queues.lock().unwrap();
-                assert!(Arc::ptr_eq(
-                    &prior,
-                    guard.in_flight[thread].codex_completion.as_ref().unwrap()
-                ));
-            }
+            assert_eq!(
+                state.is_session_busy_from_turns(thread, &later),
+                origin.is_none()
+            );
         }
     }
 
