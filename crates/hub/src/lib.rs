@@ -242,9 +242,27 @@ impl InFlightPrompt {
             || self.unwind_queue_keys.is_some()
     }
 
-    fn record_overlapping_dispatch(&mut self) {
+    fn record_overlapping_dispatch(
+        &mut self,
+        dispatch: ObservedPromptDispatch,
+        unconfirmed_origin: Option<UnconfirmedOrigin>,
+    ) {
+        // Neither transcript growth nor removal of one queue row can account for both dispatches.
+        self.require_observed_completion = true;
+        if dispatch == ObservedPromptDispatch::ClaudeUnconfirmed
+            && matches!(
+                self.dispatch,
+                ObservedPromptDispatch::Generic | ObservedPromptDispatch::ClaudeAccepted
+            )
+        {
+            self.dispatch = dispatch;
+        }
         self.unknown_overridden = true;
         self.unwind_queue_keys = None;
+        if unconfirmed_origin == Some(UnconfirmedOrigin::Direct) {
+            self.direct_unconfirmed
+                .get_or_insert_with(DirectUnconfirmedObservation::new);
+        }
     }
 }
 
@@ -526,15 +544,16 @@ impl Drop for SessionDispatchGuard<'_> {
                 }
             }
             if let Some(flight) = queues.in_flight.get_mut(&self.canonical)
-                && flight.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed
+                && (flight.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed
+                    || (self.claude_dispatch
+                        && flight.dispatch == ObservedPromptDispatch::ClaudeAccepted))
             {
-                // Keep the older fence independent of the interrupted queue row.
-                flight.record_overlapping_dispatch();
-                if self.prompt_id.is_none() {
-                    flight
-                        .direct_unconfirmed
-                        .get_or_insert_with(DirectUnconfirmedObservation::new);
-                }
+                flight.record_overlapping_dispatch(
+                    ObservedPromptDispatch::ClaudeUnconfirmed,
+                    self.prompt_id
+                        .is_none()
+                        .then_some(UnconfirmedOrigin::Direct),
+                );
             } else {
                 queues.in_flight.insert(
                     self.canonical.clone(),
@@ -2730,25 +2749,7 @@ impl HubState {
                     || (dispatch == ObservedPromptDispatch::Generic
                         && flight.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed)
                 {
-                    // Neither transcript growth nor removal of one queue row can
-                    // account for both dispatches.
-                    flight.require_observed_completion = true;
-                    if dispatch == ObservedPromptDispatch::ClaudeUnconfirmed
-                        && matches!(
-                            flight.dispatch,
-                            ObservedPromptDispatch::Generic
-                                | ObservedPromptDispatch::ClaudeAccepted
-                        )
-                    {
-                        // Preserve the Claude uncertainty through a later interrupted send.
-                        flight.dispatch = dispatch;
-                    }
-                    flight.record_overlapping_dispatch();
-                    if unconfirmed_origin == Some(UnconfirmedOrigin::Direct) {
-                        flight
-                            .direct_unconfirmed
-                            .get_or_insert_with(DirectUnconfirmedObservation::new);
-                    }
+                    flight.record_overlapping_dispatch(dispatch, unconfirmed_origin);
                     return;
                 }
                 if flight.unknown_overridden {

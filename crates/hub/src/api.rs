@@ -17170,6 +17170,115 @@ mod claude_registration_binding_tests {
     }
 
     #[test]
+    fn claude_interrupted_direct_override_of_accepted_delivery_stays_fenced() {
+        assert_interrupted_claude_override_of_accepted_delivery_stays_fenced(false);
+    }
+
+    #[test]
+    fn claude_interrupted_queued_override_of_accepted_delivery_stays_fenced() {
+        assert_interrupted_claude_override_of_accepted_delivery_stays_fenced(true);
+    }
+
+    fn assert_interrupted_claude_override_of_accepted_delivery_stays_fenced(queued: bool) {
+        let (tmp, state, native, _stream) = parking_fixture();
+        let owner = HubAuthority::Owner {
+            login: "owner".into(),
+        };
+        let project = tmp.path().join(".claude/projects/fixture");
+        fs::create_dir_all(&project).unwrap();
+        let transcript = project.join(format!("{native}.jsonl"));
+        let history =
+            json!({"type":"assistant", "message":{"role":"assistant", "content":"ready"}});
+        fs::write(&transcript, format!("{history}\n")).unwrap();
+
+        let first_dispatch = stub_claude_dispatch(|_, body| {
+            assert_eq!(body, "first");
+            Ok(())
+        });
+        let first = owner_post(&state, "first").json_value().unwrap();
+        assert_eq!(first["delivered"], true, "{first}");
+        assert_eq!(first["in_flight_unconfirmed"], false, "{first}");
+        assert!(state.is_session_busy_released(&native));
+        let accepted = state.prompt_queues.lock().unwrap().in_flight[&native].clone();
+        assert_eq!(
+            accepted.dispatch,
+            crate::ObservedPromptDispatch::ClaudeAccepted
+        );
+        assert_eq!(accepted.baseline_turn_count, Some(1));
+        drop(first_dispatch);
+
+        let second_id = queued.then(|| {
+            let second = owner_post(&state, "second").json_value().unwrap();
+            assert_eq!(second["queued"], true, "{second}");
+            second["queued_prompt"]["id"].as_str().unwrap().to_owned()
+        });
+        let second_dispatch = stub_claude_dispatch(|_, body| {
+            assert_eq!(body, "second");
+            panic!("interrupted Claude override before receipt");
+        });
+        let interruption = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(id) = second_id.as_deref() {
+                handle_post_queued_prompt_send_now(&state, &owner, &native, id);
+            } else {
+                let request = HttpRequest::new("POST", "/unused")
+                    .with_json_body(&json!({"prompt":"second", "send_now":true}));
+                handle_post_session_prompt(&state, &owner, "claude:ada", &request);
+            }
+        }))
+        .expect_err("second dispatch should be interrupted");
+        assert_eq!(
+            interruption.downcast_ref::<&str>(),
+            Some(&"interrupted Claude override before receipt")
+        );
+        drop(second_dispatch);
+        assert!(state.session_in_flight_unconfirmed(&native));
+
+        let user = json!({"type":"user", "message":{"role":"user", "content":"first"}});
+        fs::write(&transcript, format!("{history}\n{user}\n")).unwrap();
+        assert!(state.is_session_busy_released(&native));
+        let reply =
+            json!({"type":"assistant", "message":{"role":"assistant", "content":"first done"}});
+        fs::write(&transcript, format!("{history}\n{user}\n{reply}\n")).unwrap();
+        assert!(
+            state.is_session_busy_released(&native),
+            "completion of the first prompt cannot resolve delivery of the second"
+        );
+        assert!(state.session_in_flight_unconfirmed(&native));
+        assert!(state.has_unconfirmed_claude_dispatch(&native));
+        {
+            let guard = state.prompt_queues.lock().unwrap();
+            let flight = &guard.in_flight[&native];
+            assert_eq!(flight.baseline_turn_count, accepted.baseline_turn_count);
+            assert_eq!(flight.baseline_busy, accepted.baseline_busy);
+            assert_eq!(flight.dispatched_at_ms, accepted.dispatched_at_ms);
+            assert_eq!(flight.direct_unconfirmed.is_some(), !queued);
+        }
+
+        let _no_replay = stub_claude_dispatch(|_, _| panic!("fenced prompt dispatched"));
+        if let Some(id) = second_id {
+            let queue = state.session_queue(&native);
+            assert_eq!(queue.len(), 1);
+            assert_eq!(queue[0].id, id);
+            assert_eq!(
+                queue[0].delivery_state,
+                crate::QueuedDeliveryState::Unconfirmed
+            );
+            assert_eq!(
+                handle_post_queued_prompt_send_now(&state, &owner, &native, &id).status,
+                409
+            );
+            drain_ready_session_queues(&state);
+            assert_eq!(state.session_queue(&native)[0].id, id);
+            state.remove_queued_prompt(&native, &id).unwrap();
+        }
+        let later = owner_post(&state, "later").json_value().unwrap();
+        assert_eq!(later["queued"], true, "{later}");
+        assert_eq!(later["in_flight_unconfirmed"], true, "{later}");
+        drain_ready_session_queues(&state);
+        assert_eq!(state.session_queue(&native)[0].prompt, "later");
+    }
+
+    #[test]
     fn claude_override_can_clear_after_an_unavailable_accepted_transcript() {
         let (tmp, state, native, _stream) = parking_fixture();
         let owner = HubAuthority::Owner {
