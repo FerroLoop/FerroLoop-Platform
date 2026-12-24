@@ -6498,6 +6498,8 @@ fn dispatch_to_session_route<T>(
 thread_local! {
     static BEFORE_PROMPT_CODEX_CAPTURE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
+    static BEFORE_PROMPT_ADMISSION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
     static BEFORE_PROMPT_DISPATCH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
     static AFTER_PROMPT_DISPATCH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -6653,6 +6655,11 @@ fn drain_bound_composer_probe(
 #[cfg(test)]
 pub(crate) fn before_next_prompt_codex_capture(f: impl FnOnce() + 'static) {
     BEFORE_PROMPT_CODEX_CAPTURE.with(|hook| *hook.borrow_mut() = Some(Box::new(f)));
+}
+
+#[cfg(test)]
+pub(crate) fn before_next_prompt_admission(f: impl FnOnce() + 'static) {
+    BEFORE_PROMPT_ADMISSION.with(|hook| *hook.borrow_mut() = Some(Box::new(f)));
 }
 
 #[cfg(test)]
@@ -6934,9 +6941,10 @@ fn capture_codex_prompt_registration(
         {
             Ok(Some(std::sync::Arc::new(selected.clone())))
         }
-        // Passive discovery may precede persistence. Dispatch still has to verify
-        // the same registration before this request can use the saved route.
-        None if !selected.explicit => Ok(None),
+        // An absent exact Codex row can be passive discovery or a different
+        // vendor winning the saved route. Keep the selection pinned and let
+        // dispatch classify the route and check exact rediscovery.
+        None => Ok(None),
         _ => Err(Refusal::Route),
     }
 }
@@ -8418,8 +8426,7 @@ fn handle_delete_queued_prompt(
 fn direct_prompt_queue_refusal(session: &str, error: crate::DirectQueueRefusal) -> HttpResponse {
     match error {
         crate::DirectQueueRefusal::PromptTooLarge => oversized_queued_prompt_refusal(session),
-        crate::DirectQueueRefusal::UnverifiedCodex => {
-            let refusal = crate::codex_prompt_journal::Refusal::Route;
+        crate::DirectQueueRefusal::Codex(refusal) => {
             operator_prompt_refusal(session, 409, refusal.code(), &refusal.to_string())
         }
         crate::DirectQueueRefusal::Full {
@@ -8919,6 +8926,10 @@ fn handle_post_session_prompt(
         by: sender_name.clone(),
         attachments: saved_attachments.clone(),
     };
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_PROMPT_ADMISSION.with(|hook| hook.borrow_mut().take()) {
+        hook();
+    }
     let mut claim = match state.admit_direct_prompt_with_codex_alias(
         &canonical_session_id,
         session_id,

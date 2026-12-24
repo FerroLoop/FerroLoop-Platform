@@ -477,6 +477,18 @@ impl SessionDispatchGuard<'_> {
         mut input: DirectPromptInput,
     ) -> Result<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>), DirectQueueRefusal> {
         input.intended_codex_thread_id = Some(native.to_owned());
+        let observed = input
+            .codex_registration
+            .as_deref()
+            .ok_or(DirectQueueRefusal::Codex(
+                codex_prompt_journal::Refusal::Route,
+            ))?;
+        let _route = codex_prompt_journal::lock_queue_registration(
+            self.state.route_files(),
+            native,
+            observed,
+        )
+        .map_err(DirectQueueRefusal::Codex)?;
         self.state
             .prompt_queues
             .lock()
@@ -636,7 +648,7 @@ pub(crate) enum DirectPromptDecision<'a> {
 pub(crate) enum DirectQueueRefusal {
     Full { refused_drafts_hold_room: bool },
     PromptTooLarge,
-    UnverifiedCodex,
+    Codex(codex_prompt_journal::Refusal),
 }
 
 impl QueuedOperatorPrompt {
@@ -799,7 +811,9 @@ impl PromptQueueState {
     ) -> Result<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>), DirectQueueRefusal> {
         // A queued Codex prompt must carry its admission-time registration.
         if input.intended_codex_thread_id.is_some() && input.codex_registration.is_none() {
-            return Err(DirectQueueRefusal::UnverifiedCodex);
+            return Err(DirectQueueRefusal::Codex(
+                codex_prompt_journal::Refusal::Route,
+            ));
         }
         if !self.has_room(session_key) {
             return Err(DirectQueueRefusal::Full {
@@ -1777,6 +1791,52 @@ impl HubState {
         activity: DirectPromptActivity,
         input: DirectPromptInput,
     ) -> DirectPromptDecision<'a> {
+        if let Some(decision) = self.try_admit_direct_prompt(
+            canonical,
+            raw,
+            codex_legacy,
+            force,
+            activity,
+            &input,
+            false,
+        ) {
+            return decision;
+        }
+
+        // Recheck queue state in route -> queue order. The first attempt released
+        // the queue mutex before waiting for the route writer.
+        let _route = match codex_prompt_journal::lock_queue_registration(
+            self.route_files(),
+            input
+                .intended_codex_thread_id
+                .as_deref()
+                .expect("Codex queue thread"),
+            input
+                .codex_registration
+                .as_deref()
+                .expect("captured Codex registration"),
+        ) {
+            Ok(route) => route,
+            Err(error) => {
+                return DirectPromptDecision::QueueRefused(DirectQueueRefusal::Codex(error));
+            }
+        };
+        self.try_admit_direct_prompt(canonical, raw, codex_legacy, force, activity, &input, true)
+            .expect("route checked for Codex queue admission")
+    }
+
+    /// Return None when queue insertion needs an authoritative route snapshot.
+    #[allow(clippy::too_many_arguments)]
+    fn try_admit_direct_prompt<'a>(
+        &'a self,
+        canonical: &str,
+        raw: &str,
+        codex_legacy: Option<&str>,
+        force: bool,
+        activity: DirectPromptActivity,
+        input: &DirectPromptInput,
+        codex_queue_verified: bool,
+    ) -> Option<DirectPromptDecision<'a>> {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         // Discovery can change while a prompt is being admitted. Check retained ownership
         // under the same lock as enqueue/claim so a persona cannot overtake its old queue.
@@ -1791,7 +1851,7 @@ impl HubState {
                         .is_some_and(|q| !q.is_empty())
             })
         {
-            return DirectPromptDecision::FencedAlias(target.session_id.clone());
+            return Some(DirectPromptDecision::FencedAlias(target.session_id.clone()));
         }
         let keys = [Some(canonical), Some(raw), codex_legacy];
         let active = keys
@@ -1799,7 +1859,7 @@ impl HubState {
             .flatten()
             .any(|key| guard.active_queue_sends.contains(key));
         if (force && active) || guard.active_claude_clears.contains(canonical) {
-            return DirectPromptDecision::DispatchBusy;
+            return Some(DirectPromptDecision::DispatchBusy);
         }
         if !force {
             let prior_queue_or_claim = active
@@ -1820,17 +1880,27 @@ impl HubState {
                     && !prior_queue_or_claim
                     && !uncertain_flight)
                     .then_some(PromptAdmissionWaitReason::AwaitingConfirmedIdle);
-                return match guard.enqueue_direct_prompt(canonical, input, None, wait_reason) {
-                    Ok((item, queue)) => DirectPromptDecision::Queued(Box::new(item), queue),
-                    Err(error) => DirectPromptDecision::QueueRefused(error),
-                };
+                if !codex_queue_verified
+                    && input.intended_codex_thread_id.is_some()
+                    && input.codex_registration.is_some()
+                {
+                    return None;
+                }
+                return Some(
+                    match guard.enqueue_direct_prompt(canonical, input.clone(), None, wait_reason) {
+                        Ok((item, queue)) => DirectPromptDecision::Queued(Box::new(item), queue),
+                        Err(error) => DirectPromptDecision::QueueRefused(error),
+                    },
+                );
             }
         }
         if !force && let Some(binding) = &input.claude_binding {
             if !guard.has_room(canonical) {
-                return DirectPromptDecision::QueueRefused(DirectQueueRefusal::Full {
-                    refused_drafts_hold_room: guard.refused_drafts_hold_room(canonical),
-                });
+                return Some(DirectPromptDecision::QueueRefused(
+                    DirectQueueRefusal::Full {
+                        refused_drafts_hold_room: guard.refused_drafts_hold_room(canonical),
+                    },
+                ));
             }
             let admission_seq = guard.next_admission_seq();
             guard.direct_park_reservations.insert(
@@ -1851,11 +1921,11 @@ impl HubState {
             )
             .is_ok())
         .then(|| guard.next_admission_seq());
-        guard.remember_target(input.queue_target);
+        guard.remember_target(input.queue_target.clone());
         guard
             .active_queue_sends
             .extend(keys.into_iter().flatten().map(str::to_owned));
-        DirectPromptDecision::Dispatch(SessionDispatchGuard {
+        Some(DirectPromptDecision::Dispatch(SessionDispatchGuard {
             state: self,
             canonical: canonical.into(),
             raw: raw.into(),
@@ -1865,7 +1935,7 @@ impl HubState {
             direct_admission_seq,
             claude_dispatch: false,
             completed: false,
-        })
+        }))
     }
 
     #[cfg(test)]

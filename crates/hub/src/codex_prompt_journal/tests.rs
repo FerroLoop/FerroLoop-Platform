@@ -1422,6 +1422,118 @@ fn prompt_selection_refuses_same_thread_replacement_before_busy_queue_admission(
 }
 
 #[test]
+fn prompt_selection_refuses_replacement_after_capture_before_busy_insert() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    install_route(&hub, THREAD, Uuid::now_v7());
+    hub.mark_session_in_flight_from_turns(THREAD, &[]);
+    let replacement = hub.clone();
+    api::before_next_prompt_admission(move || {
+        install_route(&replacement, THREAD, Uuid::now_v7());
+    });
+    let (_env, listener) = queue_listener(&tmp);
+    let response = post(&hub, THREAD, false, false);
+    assert_eq!(
+        response["refusal_reason"], "target_unverified",
+        "{response}"
+    );
+    assert_fixture_idle(&listener);
+    assert!(hub.queued_session_keys().is_empty());
+    assert!(observe(&hub).snapshot.is_none());
+}
+
+#[test]
+fn prompt_selection_refuses_replacement_after_late_deferral() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let legacy = format!("codex-{THREAD}");
+    hub.mark_codex_dispatch_unconfirmed(&legacy, crate::UnconfirmedOrigin::Direct);
+    let original = hub.clone();
+    api::before_next_prompt_dispatch(move || {
+        install_route(&original, THREAD, Uuid::now_v7());
+    });
+    let replacement = hub.clone();
+    let replaced = std::rc::Rc::new(std::cell::Cell::new(false));
+    let ran = replaced.clone();
+    api::after_next_prompt_dispatch(move || {
+        install_route(&replacement, THREAD, Uuid::now_v7());
+        ran.set(true);
+    });
+    let (_env, listener) = queue_listener(&tmp);
+    let response = post(&hub, THREAD, false, false);
+    assert!(replaced.get(), "{response}");
+    assert_eq!(
+        response["refusal_reason"], "target_unverified",
+        "{response}"
+    );
+    assert_fixture_idle(&listener);
+    assert!(hub.queued_session_keys().is_empty());
+    assert!(hub.session_in_flight_unconfirmed(&legacy));
+    assert!(observe(&hub).snapshot.is_none());
+    assert!(
+        hub.prompt_queues
+            .lock()
+            .unwrap()
+            .active_queue_sends
+            .is_empty()
+    );
+}
+
+#[test]
+fn prompt_selection_classifies_same_thread_claude_replacement_before_capture() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for send_now in [false, true] {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        install_route(&hub, THREAD, Uuid::now_v7());
+        let (_env, codex) = queue_listener(&tmp);
+        let socket_path = tmp.path().join("claude.sock");
+        let claude = UnixListener::bind(&socket_path).unwrap();
+        claude.set_nonblocking(true).unwrap();
+        let key_path = tmp.path().join("claude.key");
+        fs::write(&key_path, json!({"peerToken":"fake"}).to_string()).unwrap();
+        let path = hub.route_files().primary();
+        api::before_next_prompt_codex_capture(move || {
+            let mut table = RouteTable::load(Some(&path));
+            table.entries.remove("seat").unwrap();
+            table.upsert_explicit(
+                "seat",
+                VendorRoute::Claude {
+                    pid: 0,
+                    session_id: THREAD.into(),
+                    socket_path,
+                    key_path: Some(key_path),
+                },
+                stamp::now(),
+            );
+            table.save(Some(&path)).unwrap();
+            assert!(matches!(
+                RouteTable::load(Some(&path)).get("seat").unwrap().route,
+                VendorRoute::Claude { .. }
+            ));
+        });
+
+        let response = post(&hub, THREAD, send_now, false);
+        assert_eq!(response["delivery_stage"], "refused", "{response}");
+        assert_eq!(response["status"], "delivery_failed", "{response}");
+        if send_now {
+            assert_eq!(response["failure_stage"], "Route", "{response}");
+        } else {
+            assert_eq!(
+                response["refusal_reason"], "target_unverified",
+                "{response}"
+            );
+        }
+        assert_fixture_idle(&codex);
+        assert_fixture_idle(&claude);
+        assert!(hub.queued_session_keys().is_empty());
+        assert!(observe(&hub).snapshot.is_none());
+    }
+}
+
+#[test]
 fn prompt_selection_admits_the_same_passive_registration_once_saved() {
     let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = private_dir();

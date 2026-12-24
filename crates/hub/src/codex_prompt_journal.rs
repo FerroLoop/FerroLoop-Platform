@@ -15,7 +15,9 @@ use fl_wire::dispatcher::{
     CodexNativeQueueReceipt, CodexSteerError, OperatorPromptError, OperatorPromptIntent,
     OperatorPromptOutcome, push_exact_codex_operator_prompt,
 };
-use fl_wire::identity::{RouteEntry, RouteTable, VendorRoute, normalize_persona};
+use fl_wire::identity::{
+    LockedRouteSnapshot, RouteEntry, RouteTable, VendorRoute, normalize_persona,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -1255,6 +1257,34 @@ pub(crate) fn capture(
         Some(table) => exact_entry(&table, thread_id),
         None => Ok(None),
     }
+}
+
+/// Protect the exact captured registration through an in-memory queue insertion.
+pub(crate) fn lock_queue_registration(
+    files: RouteFiles<'_>,
+    thread_id: &str,
+    observed: &RouteEntry,
+) -> Result<LockedRouteSnapshot, Refusal> {
+    let primary = files.primary();
+    let fallback = files.durable_fallback(&primary);
+    let (locks, table) = RouteTable::lock_authoritative_snapshot(
+        &primary,
+        fallback.as_deref(),
+        Instant::now() + Duration::from_secs(2),
+    )
+    .map_err(|error| {
+        if error.kind() == io::ErrorKind::TimedOut {
+            Refusal::RouteBusy
+        } else {
+            Refusal::Route
+        }
+    })?;
+    if !exact_entry(&table, thread_id)?.is_some_and(|current| {
+        observed.persona == current.persona && observed.same_registration_identity(&current)
+    }) {
+        return Err(Refusal::Route);
+    }
+    Ok(locks)
 }
 
 type Delivery = (OperatorPromptOutcome, Option<CodexNativeQueueReceipt>);
