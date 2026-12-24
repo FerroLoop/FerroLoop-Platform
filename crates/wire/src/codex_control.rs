@@ -412,6 +412,27 @@ pub(crate) fn steer_active_turn(
     client::steer_active_turn(sock, thread_id, text, timeout, check_socket)
 }
 
+pub use client::CodexQueueAddRefusal;
+pub(crate) use client::{CodexExactPromptAck, CodexExactPromptError, CodexExactPromptIntent};
+
+pub(crate) fn submit_exact_prompt(
+    sock: &Path,
+    thread_id: &str,
+    text: &str,
+    message_id: &str,
+    intent: CodexExactPromptIntent,
+) -> Result<CodexExactPromptAck, CodexExactPromptError> {
+    client::submit_exact_prompt(
+        sock,
+        thread_id,
+        text,
+        message_id,
+        intent,
+        STEER_TIMEOUT,
+        check_socket,
+    )
+}
+
 // Preserve Wire's fixture isolation at the transport's existing pre-connect boundary.
 #[cfg(feature = "wire-test-isolation")]
 fn check_socket(sock: &Path) -> io::Result<()> {

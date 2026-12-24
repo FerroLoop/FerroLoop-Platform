@@ -493,8 +493,8 @@ pub(crate) fn dispatch(
     if ferrohost_codex_terminal::delivery::is_compact_command(body) {
         // Native compaction is a control operation. It neither creates nor
         // settles an unresolved prompt delivery.
-        return push_exact_codex_operator_prompt(binding, body, intent)
-            .map_err(DispatchError::Delivery);
+        return push_exact_codex_operator_prompt(binding, body, intent, None)
+            .map_err(|error| DispatchError::Delivery(error.into()));
     }
     // Only opaque registration identity is persisted. Route paths stay in memory.
     let metadata = serde_json::to_vec(&(
@@ -513,7 +513,8 @@ pub(crate) fn dispatch(
     let staged = journal.stage(thread_id, registration_id).map_err(refuse)?;
     drop(journal);
 
-    let result = push_exact_codex_operator_prompt(binding, body, intent);
+    let result = push_exact_codex_operator_prompt(binding, body, intent, Some(staged.attempt_id))
+        .map_err(OperatorPromptError::from);
     if can_settle(&result) {
         let settle = || {
             Journal::open(store, true)?

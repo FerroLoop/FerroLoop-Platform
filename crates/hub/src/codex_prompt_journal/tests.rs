@@ -101,24 +101,78 @@ impl Drop for RestoreEnv {
     }
 }
 
+fn serve_queue_add(
+    listener: UnixListener,
+    thread: &str,
+    mut add: impl FnMut(&Value) -> Option<Value>,
+) {
+    let (stream, _) = listener.accept().unwrap();
+    let methods = crate::tests::serve_mock_codex_control(stream, |request| match request["method"]
+        .as_str()
+        .unwrap()
+    {
+        "initialize" => {
+            assert_eq!(request["params"]["capabilities"]["experimentalApi"], true);
+            Some(json!({"userAgent": "codex-cli/0.177.1"}))
+        }
+        "thread/read" => {
+            assert_eq!(
+                request["params"],
+                json!({"threadId": thread, "includeTurns": false})
+            );
+            Some(
+                json!({"thread": {"id": thread, "status": {"type": "idle"}, "canAcceptDirectInput": true}}),
+            )
+        }
+        "thread/queue/add" => {
+            assert_eq!(request["params"]["threadId"], thread);
+            add(&request["params"])
+        }
+        method => panic!("unexpected native queue method: {method}"),
+    });
+    assert_eq!(
+        methods,
+        [
+            "initialize",
+            "initialized",
+            "thread/read",
+            "thread/queue/add"
+        ]
+    );
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
 #[test]
-fn queue_child_sees_commit_before_write_and_lost_outcome_survives_alias_reopen() {
+fn queue_add_sees_commit_before_write_and_lost_ack_survives_alias_reopen() {
     let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = private_dir();
     let live = state(&tmp);
     install_route(&live, THREAD, Uuid::now_v7());
     let journal_file = journal_path(&live.config.store_path).unwrap().join(JOURNAL);
-    let native = tmp.path().join("native-attempts");
-    let binary = tmp.path().join("codex");
-    fs::write(
-        &binary,
-        format!(
-            "#!/bin/sh\nset -eu\n/usr/bin/cp '{}' '{}/seen'\nprintf '%s\\n' \"$3\" >> '{}'\nexit 9\n",
-            journal_file.display(), tmp.path().display(), native.display()
-        ),
-    ).unwrap();
-    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
-    let _bin = RestoreEnv::set("FL_WIRE_CODEX_BIN", &binary);
+    let socket = tmp.path().join("control.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let next = listener.try_clone().unwrap();
+    let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+    let server = std::thread::spawn(move || {
+        let mut at_write = None;
+        serve_queue_add(listener, THREAD, |params| {
+            let bytes = fs::read_to_string(&journal_file).unwrap();
+            let staged: Value = serde_json::from_str(&bytes).unwrap();
+            assert_eq!(
+                params["clientUserMessageId"],
+                staged["pending"][0]["attempt_id"]
+            );
+            assert!(!bytes.contains(PROMPT));
+            assert!(!bytes.contains("evidence.txt"));
+            at_write = Some(bytes);
+            None
+        });
+        at_write.unwrap()
+    });
 
     let result = post(&live, THREAD, false, true);
     assert_eq!(result["delivery_stage"], "unconfirmed", "{result}");
@@ -126,13 +180,13 @@ fn queue_child_sees_commit_before_write_and_lost_outcome_survives_alias_reopen()
     let row = &before["codex_direct_journal"]["pending"][0];
     assert_eq!(row["status"], "unresolved");
     assert_eq!(row["thread_id"], THREAD);
-    let bytes = fs::read_to_string(tmp.path().join("seen")).unwrap();
+    let bytes = server.join().unwrap();
     let at_write: Value = serde_json::from_str(&bytes).unwrap();
     assert_eq!(at_write["pending"][0], *row);
     assert!(!bytes.contains(PROMPT));
     assert!(!bytes.contains("evidence.txt"));
     assert!(!bytes.contains(tmp.path().to_str().unwrap()));
-    assert_eq!(fs::read_to_string(&native).unwrap(), format!("{THREAD}\n"));
+
     assert_eq!(observe_http(&live, "peer-tok-secret").status, 403);
     let attachment = result["attachments"][0]["path"]
         .as_str()
@@ -160,18 +214,25 @@ fn queue_child_sees_commit_before_write_and_lost_outcome_survives_alias_reopen()
     assert_eq!(after["unconfirmed_dispatches"][0]["session_id"], THREAD);
     assert_eq!(after["queue"], json!([]));
     crate::api::drain_ready_session_queues(&reopened);
-    assert_eq!(fs::read_to_string(&native).unwrap(), format!("{THREAD}\n"));
+
     for now in [false, true] {
         let refused = post(&reopened, THREAD, now, false);
         assert_eq!(refused["delivery_stage"], "refused", "{refused}");
         assert_eq!(refused["refusal_reason"], "codex_delivery_pending");
     }
-    assert_eq!(fs::read_to_string(&native).unwrap(), format!("{THREAD}\n"));
+
     assert!(!sidecar_path(&alias).unwrap().exists());
 
     install_route(&reopened, OTHER, Uuid::now_v7());
-    fs::write(&binary, "#!/bin/sh\nexit 0\n").unwrap();
+    assert_eq!(next.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    next.set_nonblocking(false).unwrap();
+    let server = std::thread::spawn(move || {
+        serve_queue_add(next, OTHER, |params| {
+            Some(crate::tests::codex_queue_add_ack(params))
+        });
+    });
     let accepted = post(&reopened, OTHER, false, false);
+    server.join().unwrap();
     assert_eq!(accepted["delivery_stage"], "vendor_queued", "{accepted}");
     let after_success = observe_http(&state(&tmp), OWNER).json_value().unwrap();
     assert_eq!(
@@ -319,18 +380,6 @@ fn route_lock_contention_holds_send_now_and_allows_automatic_retry() {
             .unwrap_or_else(|| panic!("{admission}"));
         hub.clear_session_in_flight(THREAD);
 
-        let writes = tmp.path().join("native-writes");
-        let binary = tmp.path().join("queue");
-        fs::write(
-            &binary,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$3\" >> '{}'\n",
-                writes.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
-        let _bin = RestoreEnv::set("FL_WIRE_CODEX_BIN", &binary);
         let socket = tmp.path().join("control.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -357,7 +406,6 @@ fn route_lock_contention_holds_send_now_and_allows_automatic_retry() {
                 crate::QueuedDeliveryState::Refused
             );
         }
-        assert!(!writes.exists());
         assert!(observe(&hub).unwrap().is_none());
         assert_eq!(
             listener.accept().unwrap_err().kind(),
@@ -365,17 +413,25 @@ fn route_lock_contention_holds_send_now_and_allows_automatic_retry() {
         );
 
         drop(lock);
+        let server = auto_drain.then(|| {
+            let listener = listener.try_clone().unwrap();
+            listener.set_nonblocking(false).unwrap();
+            std::thread::spawn(move || {
+                serve_queue_add(listener, THREAD, |params| {
+                    Some(crate::tests::codex_queue_add_ack(params))
+                });
+            })
+        });
         crate::api::drain_ready_session_queues(&hub);
         if auto_drain {
             assert!(hub.session_queue(THREAD).is_empty());
-            assert_eq!(fs::read_to_string(writes).unwrap(), format!("{THREAD}\n"));
+            server.unwrap().join().unwrap();
         } else {
             assert_eq!(hub.session_queue(THREAD)[0].id, item);
             assert_eq!(
                 hub.session_queue(THREAD)[0].delivery_state,
                 crate::QueuedDeliveryState::Refused
             );
-            assert!(!writes.exists());
         }
     }
 }
@@ -409,15 +465,10 @@ fn passive_busy_route_admission_requires_an_exact_saved_registration() {
             crate::discovery::scan_and_save_route_table(hub.route_files());
         }
 
-        let writes = tmp.path().join("native-writes");
-        let binary = tmp.path().join("queue");
-        fs::write(
-            &binary,
-            format!("#!/bin/sh\ntouch '{}'\n", writes.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
-        let _bin = RestoreEnv::set("FL_WIRE_CODEX_BIN", &binary);
+        let socket = tmp.path().join("control.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
         let admission = post(&hub, THREAD, false, false);
         if saved {
             assert_eq!(admission["session_id"], THREAD, "{admission}");
@@ -433,13 +484,26 @@ fn passive_busy_route_admission_requires_an_exact_saved_registration() {
             // Later persistence must never dispatch the refused submission.
             crate::discovery::scan_and_save_route_table(hub.route_files());
         }
-        assert!(!writes.exists());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let server = saved.then(|| {
+            listener.set_nonblocking(false).unwrap();
+            std::thread::spawn(move || {
+                serve_queue_add(listener, THREAD, |params| {
+                    Some(crate::tests::codex_queue_add_ack(params))
+                });
+            })
+        });
 
         transcript.push_str(&format!("{}\n", turn[3]));
         fs::write(&rollout, &transcript).unwrap();
         crate::api::drain_ready_session_queues(&hub);
         assert!(hub.session_queue(THREAD).is_empty());
-        assert_eq!(writes.exists(), saved);
+        if let Some(server) = server {
+            server.join().unwrap();
+        }
     }
 }
 

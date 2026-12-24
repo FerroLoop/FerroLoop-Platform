@@ -2296,3 +2296,257 @@ fn malformed_upgrade_preserves_handshake_diagnostics() {
         assert!(server.join().unwrap().is_empty());
     }
 }
+
+const MESSAGE_ID: &str = "00000000-0000-4000-8000-000000000001";
+const EXACT_TEXT: &str = "private fixture \"typed\"\ntext";
+
+fn exact_exchange(
+    intent: CodexExactPromptIntent,
+    version: &'static str,
+    thread: Value,
+    mutation_reply: Option<String>,
+) -> (
+    Result<CodexExactPromptAck, CodexExactPromptError>,
+    Vec<Received>,
+) {
+    let dir = TempDir::new().unwrap();
+    let (sock, server) = spawn(dir.path(), move |c| {
+        c.handshake();
+        let init = c.expect_json();
+        assert_eq!(init["method"], "initialize");
+        assert_eq!(init["params"]["capabilities"]["experimentalApi"], true);
+        c.send_text(
+            &json!({"id": 1, "result": {"userAgent": format!("codex/{version}")}}).to_string(),
+        );
+        assert_eq!(c.expect_json()["method"], "initialized");
+        assert_eq!(
+            c.expect_json(),
+            json!({"id": 2, "method": "thread/read", "params": {"threadId": "thread-9", "includeTurns": false}})
+        );
+        let active_owner =
+            intent == CodexExactPromptIntent::OwnerSendNow && thread["status"]["type"] == "active";
+        c.send_text(&json!({"id": 2, "result": {"thread": thread}}).to_string());
+        if active_owner {
+            assert_eq!(c.expect_json()["method"], "thread/turns/list");
+            c.send_text(&active_turn_reply().to_string());
+        }
+        if let Some(reply) = mutation_reply {
+            let mutation = c.expect_json();
+            assert_eq!(mutation["params"]["threadId"], "thread-9");
+            assert_eq!(
+                mutation["params"]["input"],
+                json!([{"type": "text", "text": EXACT_TEXT}])
+            );
+            if active_owner {
+                assert_eq!(mutation["method"], "turn/steer");
+                assert_eq!(mutation["params"]["expectedTurnId"], "turn-7");
+            } else {
+                assert_eq!(mutation["method"], "thread/queue/add");
+                assert_eq!(mutation["params"]["clientUserMessageId"], MESSAGE_ID);
+            }
+            if reply.is_empty() {
+                return; // Lose the acknowledgment after reading the mutation.
+            }
+            c.send_text(r#"{"method":"thread/status/changed","params":{}}"#);
+            c.send_text(&reply);
+        }
+        c.drain_until_eof();
+    });
+    let result = submit_exact_prompt(
+        &sock,
+        "thread-9",
+        EXACT_TEXT,
+        MESSAGE_ID,
+        intent,
+        SHORT,
+        allow_socket,
+    );
+    (result, server.join().unwrap())
+}
+
+fn exact_thread(status: &str) -> Value {
+    json!({"id": "thread-9", "status": {"type": status}, "canAcceptDirectInput": status != "notLoaded"})
+}
+
+fn exact_queue_ack() -> Value {
+    json!({"id": 3, "result": {"queuedSubmission": {
+        "id": "019bd66b-0c00-7333-8222-000000000001",
+        "clientUserMessageId": MESSAGE_ID,
+        "input": [{"type": "text", "text": EXACT_TEXT}],
+    }}})
+}
+
+#[test]
+fn exact_prompt_queues_on_the_connection_that_proved_the_thread() {
+    use CodexExactPromptIntent::{Ordinary, OwnerSendNow};
+    for (intent, status, version) in [
+        (Ordinary, "active", "0.177.1"),
+        (Ordinary, "notLoaded", "0.175.0"),
+        (Ordinary, "idle", "0.175.0"),
+        (OwnerSendNow, "idle", "0.177.1"),
+    ] {
+        let (result, log) = exact_exchange(
+            intent,
+            version,
+            exact_thread(status),
+            Some(exact_queue_ack().to_string()),
+        );
+        assert_eq!(result, Ok(CodexExactPromptAck::Queued));
+        assert_eq!(
+            methods(&log),
+            [
+                "initialize",
+                "initialized",
+                "thread/read",
+                "thread/queue/add"
+            ]
+        );
+    }
+}
+
+#[test]
+fn exact_owner_active_uses_the_existing_turn_precondition_even_without_queue_support() {
+    let (result, log) = exact_exchange(
+        CodexExactPromptIntent::OwnerSendNow,
+        "0.174.0",
+        exact_thread("active"),
+        Some(json!({"id": 4, "result": {"turnId": "turn-7"}}).to_string()),
+    );
+    assert_eq!(
+        result,
+        Ok(CodexExactPromptAck::Steered(CodexSteerAck {
+            turn_id: "turn-7".into()
+        }))
+    );
+    assert_eq!(
+        methods(&log),
+        [
+            "initialize",
+            "initialized",
+            "thread/read",
+            "thread/turns/list",
+            "turn/steer"
+        ]
+    );
+}
+
+#[test]
+fn exact_prompt_preflight_writes_no_mutation_without_identity_or_eligibility() {
+    use CodexExactPromptIntent::{Ordinary, OwnerSendNow};
+    let mut wrong = exact_thread("idle");
+    wrong["id"] = json!("different-thread");
+    let mut busy = exact_thread("idle");
+    busy["canAcceptDirectInput"] = json!(false);
+    for (intent, version, thread) in [
+        (Ordinary, "0.177.1", wrong),
+        (Ordinary, "0.174.0", exact_thread("active")),
+        (OwnerSendNow, "0.174.0", exact_thread("idle")),
+        (OwnerSendNow, "0.177.1", exact_thread("notLoaded")),
+        (OwnerSendNow, "0.177.1", busy),
+    ] {
+        let (result, log) = exact_exchange(intent, version, thread, None);
+        if version == "0.174.0" {
+            assert_eq!(
+                result,
+                Err(CodexExactPromptError::QueueRefused(
+                    CodexQueueAddRefusal::Unsupported
+                ))
+            );
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(CodexExactPromptError::Steer(
+                        CodexSteerError::Refused { .. }
+                    ))
+                ),
+                "{result:?}"
+            );
+        }
+        assert_eq!(methods(&log), ["initialize", "initialized", "thread/read"]);
+    }
+}
+
+#[test]
+fn exact_queue_uncertain_ack_never_replays() {
+    let mut wrong_id = exact_queue_ack();
+    wrong_id["id"] = json!(4);
+    let mut wrong_echo = exact_queue_ack();
+    wrong_echo["result"]["queuedSubmission"]["clientUserMessageId"] = json!("another-input");
+    let mut wrong_thread = exact_queue_ack();
+    wrong_thread["result"]["threadId"] = json!("another-thread");
+    let mut bad_id = exact_queue_ack();
+    bad_id["result"]["queuedSubmission"]["id"] = json!(" ");
+    let mut bad_input = exact_queue_ack();
+    bad_input["result"]["queuedSubmission"]["input"] = Value::Null;
+    for reply in [
+        String::new(),
+        "{".into(),
+        wrong_id.to_string(),
+        wrong_echo.to_string(),
+        wrong_thread.to_string(),
+        bad_id.to_string(),
+        bad_input.to_string(),
+        exact_queue_ack().to_string().replacen(
+            "\"clientUserMessageId\":",
+            "\"clientUserMessageId\":\"other\",\"clientUserMessageId\":",
+            1,
+        ),
+        json!({"id": 3, "error": {"code": -32600, "message": EXACT_TEXT}}).to_string(),
+        json!({"id": 3, "error": {"code": -32603, "message": EXACT_TEXT}}).to_string(),
+    ] {
+        let (result, log) = exact_exchange(
+            CodexExactPromptIntent::Ordinary,
+            "0.177.1",
+            exact_thread("active"),
+            Some(reply),
+        );
+        assert_eq!(result, Err(CodexExactPromptError::QueueUnconfirmed));
+        assert_eq!(
+            methods(&log),
+            [
+                "initialize",
+                "initialized",
+                "thread/read",
+                "thread/queue/add"
+            ]
+        );
+    }
+}
+
+#[test]
+fn exact_queue_recognizes_unambiguous_protocol_refusals() {
+    use CodexQueueAddRefusal::{Rejected, Unsupported};
+    for (code, message, expected) in [
+        (
+            -32600,
+            "thread/queue/add requires experimentalApi capability",
+            Unsupported,
+        ),
+        (
+            -32600,
+            "Invalid request: unknown variant `thread/queue/add`, expected one of ...",
+            Unsupported,
+        ),
+        (-32601, "Method not found", Unsupported),
+        (-32602, EXACT_TEXT, Rejected { code: -32602 }),
+    ] {
+        let reply = json!({"id": 3, "error": {"code": code, "message": message}});
+        let (result, log) = exact_exchange(
+            CodexExactPromptIntent::OwnerSendNow,
+            "0.177.1",
+            exact_thread("idle"),
+            Some(reply.to_string()),
+        );
+        assert_eq!(result, Err(CodexExactPromptError::QueueRefused(expected)));
+        assert_eq!(
+            methods(&log),
+            [
+                "initialize",
+                "initialized",
+                "thread/read",
+                "thread/queue/add"
+            ]
+        );
+    }
+}

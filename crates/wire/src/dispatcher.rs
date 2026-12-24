@@ -536,7 +536,7 @@ pub enum OperatorPromptError {
         message: String,
         diagnosis: Option<crate::CodexThreadUnavailable>,
     },
-    /// A spawned queue had an unknown outcome and must not be retried automatically.
+    /// A queue submission had an unknown outcome and must not be retried automatically.
     CodexQueueUnconfirmed(String),
 }
 
@@ -585,10 +585,34 @@ fn push_operator_prompt(
     observe_refusals: bool,
 ) -> Result<(OperatorPromptOutcome, Option<CodexNativeQueueReceipt>), OperatorPromptError> {
     if let Some(binding) = route.codex_binding() {
-        return push_codex_operator_prompt(binding, body, intent, observe_refusals, true);
+        return push_codex_operator_prompt(binding, body, intent, observe_refusals);
     }
     push_operator_prompt_to_route(route, sender_name, body).map_err(OperatorPromptError::Push)?;
     Ok((OperatorPromptOutcome::TransportAccepted, None))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExactCodexOperatorPromptError {
+    Delivery(OperatorPromptError),
+    QueueRefused(CodexQueueAddRefusal),
+}
+
+impl From<OperatorPromptError> for ExactCodexOperatorPromptError {
+    fn from(error: OperatorPromptError) -> Self {
+        Self::Delivery(error)
+    }
+}
+
+impl From<ExactCodexOperatorPromptError> for OperatorPromptError {
+    fn from(error: ExactCodexOperatorPromptError) -> Self {
+        match error {
+            ExactCodexOperatorPromptError::Delivery(error) => error,
+            ExactCodexOperatorPromptError::QueueRefused(refusal) => Self::CodexQueueNotSpawned {
+                message: refusal.to_string(),
+                diagnosis: None,
+            },
+        }
+    }
 }
 
 /// Exact native input for the integrated Hub. Prompt delivery requires a
@@ -597,14 +621,101 @@ pub fn push_exact_codex_operator_prompt(
     binding: DirectRouteBinding<'_>,
     body: &str,
     intent: OperatorPromptIntent,
-) -> Result<(OperatorPromptOutcome, Option<CodexNativeQueueReceipt>), OperatorPromptError> {
+    attempt_id: Option<uuid::Uuid>,
+) -> Result<(OperatorPromptOutcome, Option<CodexNativeQueueReceipt>), ExactCodexOperatorPromptError>
+{
+    use crate::codex_control::{
+        CodexExactPromptAck, CodexExactPromptError, CodexExactPromptIntent,
+    };
+
+    let not_submitted = |message| OperatorPromptError::CodexQueueNotSpawned {
+        message,
+        diagnosis: None,
+    };
     if codex_delivery::is_session_reset_command(body) {
-        return Err(OperatorPromptError::CodexQueueNotSpawned {
-            message: SessionResetRefusal::for_vendor("codex").to_string(),
-            diagnosis: None,
-        });
+        return Err(not_submitted(SessionResetRefusal::for_vendor("codex").to_string()).into());
     }
-    push_codex_operator_prompt(binding, body, intent, true, false)
+    if codex_delivery::is_compact_command(body) {
+        return compact_codex_thread(binding.raw_thread_id())
+            .map(|()| (OperatorPromptOutcome::CompactionAccepted, None))
+            .map_err(|error| OperatorPromptError::Push(PushError::Failed(error)).into());
+    }
+    let message_id = attempt_id.filter(|id| !id.is_nil()).ok_or_else(|| {
+        not_submitted("Exact Codex prompt requires a staged delivery attempt.".into())
+    })?;
+    let socket_unavailable = |error| match intent {
+        OperatorPromptIntent::OwnerSendNow => OperatorPromptError::Steer(error),
+        OperatorPromptIntent::Ordinary => {
+            not_submitted("Codex app-server control socket is unavailable.".into())
+        }
+    };
+    let socket = resolve_codex_steer_socket().map_err(socket_unavailable)?;
+    let endpoint = CodexQueueEndpoint::capture_socket(socket).ok_or_else(|| {
+        socket_unavailable(CodexSteerError::Refused {
+            stage: CodexSteerStage::Connect,
+            reason: CodexSteerRefusalReason::Transport,
+            message: "Codex app-server control socket identity is unavailable.".into(),
+        })
+    })?;
+    let thread_id = binding.raw_thread_id();
+    let native_intent = match intent {
+        OperatorPromptIntent::Ordinary => CodexExactPromptIntent::Ordinary,
+        OperatorPromptIntent::OwnerSendNow => CodexExactPromptIntent::OwnerSendNow,
+    };
+    let unconfirmed = || {
+        OperatorPromptError::CodexQueueUnconfirmed(
+            "Codex queue delivery is unconfirmed. Check the session before resending.".into(),
+        )
+    };
+    match crate::codex_control::submit_exact_prompt(
+        &endpoint.socket,
+        thread_id,
+        body,
+        &message_id.to_string(),
+        native_intent,
+    ) {
+        Ok(CodexExactPromptAck::Queued) if endpoint.is_current() => Ok((
+            OperatorPromptOutcome::VendorQueued,
+            Some(CodexNativeQueueReceipt {
+                thread_id: thread_id.to_owned(),
+                endpoint,
+            }),
+        )),
+        Ok(CodexExactPromptAck::Queued) | Err(CodexExactPromptError::QueueUnconfirmed) => {
+            Err(unconfirmed().into())
+        }
+        Ok(CodexExactPromptAck::Steered(ack)) => Ok((
+            OperatorPromptOutcome::AppServerAccepted {
+                turn_id: ack.turn_id,
+            },
+            None,
+        )),
+        Err(CodexExactPromptError::QueueRefused(refusal)) => {
+            Err(ExactCodexOperatorPromptError::QueueRefused(refusal))
+        }
+        Err(CodexExactPromptError::Steer(error @ CodexSteerError::Refused { .. }))
+            if intent == OperatorPromptIntent::Ordinary =>
+        {
+            Err(not_submitted(format!("Codex queue preflight failed. {error}")).into())
+        }
+        Err(CodexExactPromptError::Steer(
+            refusal @ CodexSteerError::Refused {
+                stage: CodexSteerStage::ThreadRead,
+                reason: CodexSteerRefusalReason::NotLoaded,
+                ..
+            },
+        )) => {
+            let diagnosis = endpoint
+                .is_current()
+                .then(|| {
+                    crate::codex_control::diagnose_unloaded_codex_thread(&endpoint.socket, binding)
+                })
+                .flatten()
+                .filter(|_| endpoint.is_current());
+            Err(OperatorPromptError::CodexSteerNotLoaded { refusal, diagnosis }.into())
+        }
+        Err(CodexExactPromptError::Steer(error)) => Err(OperatorPromptError::Steer(error).into()),
+    }
 }
 
 fn push_codex_operator_prompt(
@@ -612,7 +723,6 @@ fn push_codex_operator_prompt(
     body: &str,
     intent: OperatorPromptIntent,
     observe_refusals: bool,
-    allow_terminal_fallback: bool,
 ) -> Result<(OperatorPromptOutcome, Option<CodexNativeQueueReceipt>), OperatorPromptError> {
     if codex_delivery::is_compact_command(body) {
         return compact_codex_thread(binding.raw_thread_id())
@@ -621,15 +731,6 @@ fn push_codex_operator_prompt(
     }
     if intent == OperatorPromptIntent::OwnerSendNow {
         let socket = resolve_codex_steer_socket().map_err(OperatorPromptError::Steer)?;
-        let idle_endpoint = if allow_terminal_fallback {
-            None
-        } else {
-            CodexQueueEndpoint::capture(&vendor_child_env(AdapterKind::Codex, &[])).filter(
-                |endpoint| {
-                    CodexQueueEndpoint::socket_identity(&socket) == Some(endpoint.socket_identity)
-                },
-            )
-        };
         match steer_codex_binding(&socket, binding, body) {
             Ok(ack) => {
                 return Ok((
@@ -643,21 +744,7 @@ fn push_codex_operator_prompt(
                 stage: CodexSteerStage::ThreadRead,
                 reason: CodexSteerRefusalReason::Idle,
                 ..
-            }) => {
-                if !allow_terminal_fallback
-                    && !idle_endpoint.is_some_and(|endpoint| {
-                        endpoint.is_current()
-                            && CodexQueueEndpoint::socket_identity(&socket)
-                                == Some(endpoint.socket_identity)
-                    })
-                {
-                    return Err(OperatorPromptError::Steer(CodexSteerError::Refused {
-                        stage: CodexSteerStage::ThreadRead,
-                        reason: CodexSteerRefusalReason::Unsupported,
-                        message: "Codex queue does not share the verified control endpoint.".into(),
-                    }));
-                }
-            }
+            }) => {}
             Err(
                 refusal @ CodexSteerError::Refused {
                     stage: CodexSteerStage::ThreadRead,
@@ -675,7 +762,7 @@ fn push_codex_operator_prompt(
             Err(e) => return Err(OperatorPromptError::Steer(e)),
         }
     }
-    let receipt = deliver_to_codex_route(binding, body, observe_refusals, allow_terminal_fallback)?;
+    let receipt = deliver_to_codex_route(binding, body, observe_refusals, true)?;
     Ok((OperatorPromptOutcome::VendorQueued, receipt))
 }
 
@@ -1413,10 +1500,11 @@ fn failure_with_output(what: &str, run: &CapturedRun) -> String {
 }
 
 pub use crate::codex_control::{
-    CodexExactQueueIdle, CodexSteerAck, CodexSteerError, CodexSteerRefusalReason, CodexSteerStage,
+    CodexExactQueueIdle, CodexQueueAddRefusal, CodexSteerAck, CodexSteerError,
+    CodexSteerRefusalReason, CodexSteerStage,
 };
 
-/// A successful `codex queue` subprocess on an existing default native endpoint.
+/// An accepted queue submission on an identified native endpoint.
 /// This is private observation evidence, separate from the public delivery stage.
 #[derive(Debug)]
 pub struct CodexNativeQueueReceipt {
@@ -1444,6 +1532,10 @@ impl CodexQueueEndpoint {
             get("HOME"),
         )
         .ok()?;
+        Self::capture_socket(socket)
+    }
+
+    fn capture_socket(socket: PathBuf) -> Option<Self> {
         if !socket.is_absolute() {
             return None;
         }

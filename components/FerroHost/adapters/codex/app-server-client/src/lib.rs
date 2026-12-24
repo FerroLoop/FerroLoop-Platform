@@ -29,6 +29,13 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+mod exact_prompt;
+mod unique_json;
+pub use exact_prompt::{
+    CodexExactPromptAck, CodexExactPromptError, CodexExactPromptIntent, CodexQueueAddRefusal,
+    submit_exact_prompt,
+};
+
 /// Earliest Codex app-server release eligible for a read-only `thread/queue/list` probe.
 pub const MIN_CODEX_QUEUE_RPC_VERSION: &str = "0.167.0";
 /// Bound version metadata shown in queue diagnostics after validating the original version.
@@ -752,11 +759,22 @@ pub fn steer_active_turn(
             "thread/read did not prove an active thread accepting direct input",
         ));
     }
+    steer_proven_active_thread(&mut conn, thread_id, text, Conn::await_steering_response)
+}
+
+fn steer_proven_active_thread(
+    conn: &mut Conn,
+    thread_id: &str,
+    text: &str,
+    await_response: fn(&mut Conn, i64, &str, CodexSteerStage) -> Result<Value, CodexSteerError>,
+) -> Result<CodexSteerAck, CodexSteerError> {
+    use CodexSteerRefusalReason as Reason;
+    use CodexSteerStage as Stage;
     conn.send_json(&json!({
         "id": 3, "method": "thread/turns/list",
         "params": {"threadId": thread_id, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"},
     })).map_err(|message| CodexSteerError::refused(Stage::TurnsList, Reason::Transport, message))?;
-    let turns = conn.await_steering_response(3, "thread/turns/list", Stage::TurnsList)?;
+    let turns = await_response(conn, 3, "thread/turns/list", Stage::TurnsList)?;
     let latest = turns["data"]
         .as_array()
         .filter(|turns| turns.len() == 1)
@@ -779,24 +797,22 @@ pub fn steer_active_turn(
     // From the first write attempt onward, a transport failure cannot prove non-delivery.
     conn.send(OP_TEXT, &request)
         .map_err(|message| CodexSteerError::failure(Stage::Steer, Reason::Transport, message))?;
-    let outcome = conn
-        .await_steering_response(4, "turn/steer", Stage::Steer)
-        .and_then(|ack| {
-            if ack["turnId"].as_str() != Some(turn_id)
-                || ack
-                    .get("threadId")
-                    .is_some_and(|id| id.as_str() != Some(thread_id))
-            {
-                return Err(CodexSteerError::failure(
-                    Stage::Steer,
-                    Reason::InvalidResponse,
-                    "turn/steer acknowledgment did not match the requested thread and active turn",
-                ));
-            }
-            Ok(CodexSteerAck {
-                turn_id: turn_id.to_owned(),
-            })
-        });
+    let outcome = await_response(conn, 4, "turn/steer", Stage::Steer).and_then(|ack| {
+        if ack["turnId"].as_str() != Some(turn_id)
+            || ack
+                .get("threadId")
+                .is_some_and(|id| id.as_str() != Some(thread_id))
+        {
+            return Err(CodexSteerError::failure(
+                Stage::Steer,
+                Reason::InvalidResponse,
+                "turn/steer acknowledgment did not match the requested thread and active turn",
+            ));
+        }
+        Ok(CodexSteerAck {
+            turn_id: turn_id.to_owned(),
+        })
+    });
     // A close failure cannot change the acknowledgment's meaning.
     let _ = conn.send(OP_CLOSE, &1000u16.to_be_bytes());
     outcome
@@ -810,6 +826,24 @@ fn oversized_steering_request() -> CodexSteerError {
     )
 }
 
+struct BoundedWriter<W> {
+    inner: W,
+    left: usize,
+}
+impl<W: Write> Write for BoundedWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > self.left {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let written = self.inner.write(buf)?;
+        self.left -= written;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
 /// Borrow the potentially large strings and stop serialization at the cap, rather than
 /// allocating a JSON value and an arbitrarily expanded encoded copy. A sink checks the known
 /// fields before transport; a Vec stores the final request only after proving the active turn.
@@ -836,24 +870,6 @@ fn encode_steering_request(
     struct Input<'a> {
         r#type: &'static str,
         text: &'a str,
-    }
-    struct BoundedWriter<W> {
-        inner: W,
-        left: usize,
-    }
-    impl<W: Write> Write for BoundedWriter<W> {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            if buf.len() > self.left {
-                return Err(io::ErrorKind::InvalidInput.into());
-            }
-            let written = self.inner.write(buf)?;
-            self.left -= written;
-            Ok(written)
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            self.inner.flush()
-        }
     }
     serde_json::to_writer(
         BoundedWriter {
@@ -1274,10 +1290,32 @@ impl Conn {
         id: i64,
         method: &str,
     ) -> Result<Result<Value, Value>, String> {
+        self.await_rpc_reply(id, method, false)
+    }
+
+    fn await_exact_rpc_reply(
+        &mut self,
+        id: i64,
+        method: &str,
+    ) -> Result<Result<Value, Value>, String> {
+        self.await_rpc_reply(id, method, true)
+    }
+
+    fn await_rpc_reply(
+        &mut self,
+        id: i64,
+        method: &str,
+        exact: bool,
+    ) -> Result<Result<Value, Value>, String> {
         loop {
             let text = self.recv_text()?;
             let malformed = || format!("Codex app-server sent a malformed response to `{method}`");
-            let message: Value = serde_json::from_str(&text).map_err(|_| malformed())?;
+            let message: Value = if exact {
+                unique_json::from_str(&text)
+            } else {
+                serde_json::from_str(&text)
+            }
+            .map_err(|_| malformed())?;
             if !message.is_object() {
                 return Err(malformed());
             }
@@ -1296,7 +1334,9 @@ impl Conn {
                 ));
             }
             return match (
-                message.get("error").filter(|error| !error.is_null()),
+                message
+                    .get("error")
+                    .filter(|error| exact || !error.is_null()),
                 message.get("result"),
             ) {
                 (Some(error), None) => Ok(Err(error.clone())),
