@@ -906,7 +906,8 @@ impl ExternalRebindPublication<'_> {
     }
 }
 
-pub(crate) struct LockedRouteSnapshot {
+/// Holds the route writer locks needed to keep an authoritative snapshot current.
+pub struct LockedRouteSnapshot {
     _primary: fs::File,
     _legacy: Option<fs::File>,
 }
@@ -1321,6 +1322,22 @@ fn read_decommissioned_sessions_value(home_override: Option<&Path>) -> Option<se
 /// Empty strings are ignored.
 pub fn load_decommissioned_session_ids(home_override: Option<&Path>) -> BTreeSet<String> {
     decommissioned_session_ids_from(read_decommissioned_sessions_value(home_override))
+}
+
+/// Read exact dispatch tombstones without treating corrupt or inaccessible files as empty.
+pub fn checked_decommissioned_session_ids(
+    home_override: Option<&Path>,
+) -> io::Result<BTreeSet<String>> {
+    let (primary, fallback) = decommissioned_sessions_paths(home_override);
+    let payload = match read_decommissioned_tombstones_strict(&primary)? {
+        Some(payload) => Some(payload),
+        None => fallback
+            .as_deref()
+            .map(read_decommissioned_tombstones_strict)
+            .transpose()?
+            .flatten(),
+    };
+    Ok(decommissioned_session_ids_from(payload.map(Value::Object)))
 }
 
 fn decommissioned_session_ids_from(value: Option<Value>) -> BTreeSet<String> {
@@ -2736,7 +2753,16 @@ impl RouteTable {
         let legacy = Self::durable_fallback_path(&primary);
         #[cfg(test)]
         let legacy = legacy_override.map(Path::to_path_buf).or(legacy);
-        Self::lock_deferred_route_files(&primary, legacy.as_deref(), |path| {
+        Self::lock_authoritative_snapshot(&primary, legacy.as_deref(), deadline)
+    }
+
+    /// Hold the route writer locks that protect the selected snapshot.
+    pub fn lock_authoritative_snapshot(
+        primary: &Path,
+        legacy: Option<&Path>,
+        deadline: Instant,
+    ) -> io::Result<(LockedRouteSnapshot, Self)> {
+        Self::lock_deferred_route_files(primary, legacy, |path| {
             Self::lock_registration_file_until(path, deadline)
         })
     }

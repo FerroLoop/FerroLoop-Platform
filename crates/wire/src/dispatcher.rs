@@ -324,7 +324,7 @@ fn dispatch_codex_wire_message(
             }
         }
     }
-    deliver_to_codex_route_classified(binding, formatted, queue_guard)
+    deliver_to_codex_route_classified(binding, formatted, queue_guard, true)
         .map(|_| DeliveryStatus::Delivered)
 }
 
@@ -585,55 +585,111 @@ fn push_operator_prompt(
     observe_refusals: bool,
 ) -> Result<(OperatorPromptOutcome, Option<CodexNativeQueueReceipt>), OperatorPromptError> {
     if let Some(binding) = route.codex_binding() {
-        if codex_delivery::is_compact_command(body) {
-            let socket = crate::codex_control::resolve_control_socket_for_home(None)
-                .map_err(|err| OperatorPromptError::Push(PushError::Failed(err.to_string())))?;
-            let _ = deliver_to_codex_route(binding, body, observe_refusals)?;
-            let outcome = if socket.is_some() {
-                OperatorPromptOutcome::CompactionAccepted
-            } else {
-                OperatorPromptOutcome::VendorQueued
-            };
-            return Ok((outcome, None));
-        }
-        if intent == OperatorPromptIntent::OwnerSendNow {
-            let socket = resolve_codex_steer_socket().map_err(OperatorPromptError::Steer)?;
-            match steer_codex_binding(&socket, binding, body) {
-                Ok(ack) => {
-                    return Ok((
-                        OperatorPromptOutcome::AppServerAccepted {
-                            turn_id: ack.turn_id,
-                        },
-                        None,
-                    ));
-                }
-                Err(CodexSteerError::Refused {
-                    stage: CodexSteerStage::ThreadRead,
-                    reason: CodexSteerRefusalReason::Idle,
-                    ..
-                }) => {}
-                Err(
-                    refusal @ CodexSteerError::Refused {
-                        stage: CodexSteerStage::ThreadRead,
-                        reason: CodexSteerRefusalReason::NotLoaded,
-                        ..
-                    },
-                ) if observe_refusals => {
-                    return Err(OperatorPromptError::CodexSteerNotLoaded {
-                        refusal,
-                        diagnosis: crate::codex_control::diagnose_unloaded_codex_thread(
-                            &socket, binding,
-                        ),
-                    });
-                }
-                Err(e) => return Err(OperatorPromptError::Steer(e)),
-            }
-        }
-        let receipt = deliver_to_codex_route(binding, body, observe_refusals)?;
-        return Ok((OperatorPromptOutcome::VendorQueued, receipt));
+        return push_codex_operator_prompt(binding, body, intent, observe_refusals, true);
     }
     push_operator_prompt_to_route(route, sender_name, body).map_err(OperatorPromptError::Push)?;
     Ok((OperatorPromptOutcome::TransportAccepted, None))
+}
+
+/// Exact native input for the integrated Hub after it has staged a durable intent.
+/// A missing queue command cannot fall back to terminal paste on this path.
+pub fn push_exact_codex_operator_prompt(
+    binding: DirectRouteBinding<'_>,
+    body: &str,
+    intent: OperatorPromptIntent,
+) -> Result<(OperatorPromptOutcome, Option<CodexNativeQueueReceipt>), OperatorPromptError> {
+    if codex_delivery::is_session_reset_command(body) {
+        return Err(OperatorPromptError::CodexQueueNotSpawned {
+            message: SessionResetRefusal::for_vendor("codex").to_string(),
+            diagnosis: None,
+        });
+    }
+    if codex_delivery::is_compact_command(body) {
+        return Err(OperatorPromptError::Steer(CodexSteerError::Refused {
+            stage: CodexSteerStage::Route,
+            reason: CodexSteerRefusalReason::Unsupported,
+            message: "Use the session Compact action for Codex compaction.".into(),
+        }));
+    }
+    push_codex_operator_prompt(binding, body, intent, true, false)
+}
+
+fn push_codex_operator_prompt(
+    binding: DirectRouteBinding<'_>,
+    body: &str,
+    intent: OperatorPromptIntent,
+    observe_refusals: bool,
+    allow_terminal_fallback: bool,
+) -> Result<(OperatorPromptOutcome, Option<CodexNativeQueueReceipt>), OperatorPromptError> {
+    if codex_delivery::is_compact_command(body) {
+        let socket = crate::codex_control::resolve_control_socket_for_home(None)
+            .map_err(|err| OperatorPromptError::Push(PushError::Failed(err.to_string())))?;
+        let _ = deliver_to_codex_route(binding, body, observe_refusals, allow_terminal_fallback)?;
+        let outcome = if socket.is_some() {
+            OperatorPromptOutcome::CompactionAccepted
+        } else {
+            OperatorPromptOutcome::VendorQueued
+        };
+        return Ok((outcome, None));
+    }
+    if intent == OperatorPromptIntent::OwnerSendNow {
+        let socket = resolve_codex_steer_socket().map_err(OperatorPromptError::Steer)?;
+        let idle_endpoint = if allow_terminal_fallback {
+            None
+        } else {
+            CodexQueueEndpoint::capture(&vendor_child_env(AdapterKind::Codex, &[])).filter(
+                |endpoint| {
+                    CodexQueueEndpoint::socket_identity(&socket) == Some(endpoint.socket_identity)
+                },
+            )
+        };
+        match steer_codex_binding(&socket, binding, body) {
+            Ok(ack) => {
+                return Ok((
+                    OperatorPromptOutcome::AppServerAccepted {
+                        turn_id: ack.turn_id,
+                    },
+                    None,
+                ));
+            }
+            Err(CodexSteerError::Refused {
+                stage: CodexSteerStage::ThreadRead,
+                reason: CodexSteerRefusalReason::Idle,
+                ..
+            }) => {
+                if !allow_terminal_fallback
+                    && !idle_endpoint.is_some_and(|endpoint| {
+                        endpoint.is_current()
+                            && CodexQueueEndpoint::socket_identity(&socket)
+                                == Some(endpoint.socket_identity)
+                    })
+                {
+                    return Err(OperatorPromptError::Steer(CodexSteerError::Refused {
+                        stage: CodexSteerStage::ThreadRead,
+                        reason: CodexSteerRefusalReason::Unsupported,
+                        message: "Codex queue does not share the verified control endpoint.".into(),
+                    }));
+                }
+            }
+            Err(
+                refusal @ CodexSteerError::Refused {
+                    stage: CodexSteerStage::ThreadRead,
+                    reason: CodexSteerRefusalReason::NotLoaded,
+                    ..
+                },
+            ) if observe_refusals => {
+                return Err(OperatorPromptError::CodexSteerNotLoaded {
+                    refusal,
+                    diagnosis: crate::codex_control::diagnose_unloaded_codex_thread(
+                        &socket, binding,
+                    ),
+                });
+            }
+            Err(e) => return Err(OperatorPromptError::Steer(e)),
+        }
+    }
+    let receipt = deliver_to_codex_route(binding, body, observe_refusals, allow_terminal_fallback)?;
+    Ok((OperatorPromptOutcome::VendorQueued, receipt))
 }
 
 fn push_webhook_message(socket_path: &Path, msg: &WireMessage) -> Result<(), PushError> {
@@ -1504,30 +1560,36 @@ fn deliver_to_codex_route(
     binding: DirectRouteBinding<'_>,
     text: &str,
     observe_refusals: bool,
+    allow_terminal_fallback: bool,
 ) -> Result<Option<CodexNativeQueueReceipt>, OperatorPromptError> {
-    deliver_to_codex_route_classified(binding, text, None).map_err(|error| match error {
-        WirePushError::Push(error) => OperatorPromptError::Push(error),
-        WirePushError::CodexQueueNotSpawned { message, endpoint } => {
-            let can_observe = |endpoint: &CodexQueueEndpoint| {
-                observe_refusals && binding.cwd().is_some_and(Path::is_dir) && endpoint.is_current()
-            };
-            let diagnosis = endpoint.filter(can_observe).and_then(|endpoint| {
-                crate::codex_control::diagnose_unloaded_codex_thread(&endpoint.socket, binding)
-                    .filter(|_| can_observe(&endpoint))
-            });
-            OperatorPromptError::CodexQueueNotSpawned { message, diagnosis }
-        }
-        WirePushError::CodexQueueUnconfirmed(detail) => {
-            OperatorPromptError::CodexQueueUnconfirmed(detail)
-        }
-        error => OperatorPromptError::Push(PushError::Failed(error.into())),
-    })
+    deliver_to_codex_route_classified(binding, text, None, allow_terminal_fallback).map_err(
+        |error| match error {
+            WirePushError::Push(error) => OperatorPromptError::Push(error),
+            WirePushError::CodexQueueNotSpawned { message, endpoint } => {
+                let can_observe = |endpoint: &CodexQueueEndpoint| {
+                    observe_refusals
+                        && binding.cwd().is_some_and(Path::is_dir)
+                        && endpoint.is_current()
+                };
+                let diagnosis = endpoint.filter(can_observe).and_then(|endpoint| {
+                    crate::codex_control::diagnose_unloaded_codex_thread(&endpoint.socket, binding)
+                        .filter(|_| can_observe(&endpoint))
+                });
+                OperatorPromptError::CodexQueueNotSpawned { message, diagnosis }
+            }
+            WirePushError::CodexQueueUnconfirmed(detail) => {
+                OperatorPromptError::CodexQueueUnconfirmed(detail)
+            }
+            error => OperatorPromptError::Push(PushError::Failed(error.into())),
+        },
+    )
 }
 
 fn deliver_to_codex_route_classified(
     binding: DirectRouteBinding<'_>,
     text: &str,
     queue_guard: Option<&ReceiptQueueGuard<'_>>,
+    allow_terminal_fallback: bool,
 ) -> Result<Option<CodexNativeQueueReceipt>, WirePushError> {
     let push_failed = WirePushError::failed;
     let thread_id = binding.raw_thread_id();
@@ -1590,7 +1652,8 @@ fn deliver_to_codex_route_classified(
     {
         guard.clear_after_no_spawn()?;
     }
-    if std::env::var_os("FL_WIRE_TMUX_BIN").is_none()
+    if allow_terminal_fallback
+        && std::env::var_os("FL_WIRE_TMUX_BIN").is_none()
         && resolve_live_host_session(thread_id).is_some()
     {
         return deliver_via_tmux_paste_opts(thread_id, &sanitize_for_paste(text), true)
@@ -7729,7 +7792,7 @@ pub fn dispatch_operator_prompt_to_route(
         }
         VendorRoute::Codex { .. } => {
             let binding = route.codex_binding().expect("matched the Codex variant");
-            deliver_to_codex_route(binding, body, false)
+            deliver_to_codex_route(binding, body, false, true)
                 .map(|_| ())
                 .map_err(|error| error.to_string())
         }

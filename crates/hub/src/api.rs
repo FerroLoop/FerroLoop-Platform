@@ -6696,6 +6696,8 @@ enum OperatorPromptError {
     },
     #[error("{0}")]
     CodexQueueUnconfirmed(String),
+    #[error("{0}")]
+    CodexJournal(crate::codex_prompt_journal::Refusal),
     #[error("Claude terminal delivery refused: {}; re-register and resubmit", .0.trim_end_matches("; re-register and resubmit"))]
     ClaudeRefused(String),
     #[error("{0}")]
@@ -6713,6 +6715,8 @@ enum OperatorPromptError {
 
 struct CodexDispatchEvidence<'a> {
     thread: &'a str,
+    registration: Option<std::sync::Arc<fl_wire::identity::RouteEntry>>,
+    from_queue: bool,
     rollout: Option<&'a str>,
     rediscovered_thread: Option<String>,
     submission: Option<crate::prompt_completion::Submission>,
@@ -6723,6 +6727,8 @@ impl<'a> CodexDispatchEvidence<'a> {
     fn new(thread: &'a str, rollout: Option<&'a str>) -> Self {
         Self {
             thread,
+            registration: None,
+            from_queue: false,
             rollout,
             rediscovered_thread: None,
             submission: None,
@@ -6908,6 +6914,21 @@ fn dispatch_operator_prompt_with_intent_for_session(
     mut claim: Option<&mut crate::SessionDispatchGuard<'_>>,
     #[cfg(test)] queued: bool,
 ) -> Result<OperatorPromptOutcome, OperatorPromptError> {
+    use crate::codex_prompt_journal::{self, DispatchError, Refusal};
+    let mut observed_codex =
+        if claude_terminal || codex_evidence.from_queue || codex_evidence.registration.is_some() {
+            Ok(codex_evidence.registration.clone())
+        } else {
+            codex_prompt_journal::capture(state.route_files(), intended_codex_thread_id)
+                .map(|route| route.map(std::sync::Arc::new))
+        };
+    let codex_route_refusal = || {
+        OperatorPromptError::Steer(CodexSteerError::Refused {
+            stage: fl_wire::dispatcher::CodexSteerStage::Route,
+            reason: fl_wire::dispatcher::CodexSteerRefusalReason::InvalidResponse,
+            message: Refusal::Route.to_string(),
+        })
+    };
     #[cfg(test)]
     BEFORE_PROMPT_DISPATCH.with(|hook| {
         if let Some(f) = hook.borrow_mut().take() {
@@ -6962,9 +6983,13 @@ fn dispatch_operator_prompt_with_intent_for_session(
     let mut terminal_error = None;
     let mut deferred_vendor_mismatch = false;
     let mut rediscovered = None;
+    let route_query = intended_codex_thread_id.map_or_else(
+        || session_route_query(persona, session_id),
+        |thread| session_route_query(None, thread),
+    );
     let result = crate::lifecycle::dispatch_with_rediscovery_typed(
         state.route_files(),
-        session_route_query(persona, session_id),
+        route_query,
         |route| {
             // A second attempt reports its own route and transport evidence.
             deferred_vendor_mismatch = false;
@@ -7008,21 +7033,15 @@ fn dispatch_operator_prompt_with_intent_for_session(
             }) {
                 return Err(PushError::NotConnected("synthetic connect refusal".into()));
             }
-            // A pinned Codex Send Now remains a typed route refusal even if
-            // rediscovery finds a different vendor before reaching its branch.
             let actual_thread = route.codex_binding().map(|binding| binding.raw_thread_id());
             let codex_mismatch = match intended_codex_thread_id {
                 Some(intended) => actual_thread != Some(intended),
                 None => actual_thread.is_some() && !route.matches_session_id(session_id),
             };
             if intent == OperatorPromptIntent::OwnerSendNow && codex_mismatch {
-                let error = CodexSteerError::Refused {
-                    stage: fl_wire::dispatcher::CodexSteerStage::Route,
-                    reason: fl_wire::dispatcher::CodexSteerRefusalReason::InvalidResponse,
-                    message: "resolved route does not serve the intended Codex thread".into(),
-                };
+                let error = codex_route_refusal();
                 let message = error.to_string();
-                terminal_error = Some(OperatorPromptError::Steer(error));
+                terminal_error = Some(error);
                 return Err(PushError::Failed(message));
             }
             let vendor_check = require_intended_vendor(route, intended_vendor);
@@ -7042,6 +7061,24 @@ fn dispatch_operator_prompt_with_intent_for_session(
                 let message = error.to_string();
                 terminal_error = Some(error);
                 return Err(PushError::Failed(message));
+            }
+            if codex_mismatch {
+                let error = codex_route_refusal();
+                let message = error.to_string();
+                terminal_error = Some(error);
+                return Err(PushError::Failed(message));
+            }
+            if let Some(thread) = actual_thread
+                && !codex_evidence.from_queue
+                && matches!(observed_codex, Ok(None))
+            {
+                // A direct request can establish a newly found exact route. If it
+                // parks later in this request, carry that generation with the row.
+                observed_codex = codex_prompt_journal::capture(state.route_files(), Some(thread))
+                    .map(|route| route.map(std::sync::Arc::new));
+                if let Ok(Some(registration)) = &observed_codex {
+                    codex_evidence.registration = Some(registration.clone());
+                }
             }
             if let (Some(thread), Some(claim)) = (actual_thread, claim.as_deref_mut()) {
                 let blocked = match claim_rediscovered_codex_peer(state, claim, session_id, thread)
@@ -7119,7 +7156,30 @@ fn dispatch_operator_prompt_with_intent_for_session(
                     .filter(|thread| *thread == codex_evidence.thread)
                     .map(|thread| Submission::capture(codex_evidence.rollout, thread)),
             };
-            let delivery = push_operator_prompt_with_receipt(route, sender_name, body, intent);
+            let delivery = if actual_thread.is_some() {
+                let delivery = match &observed_codex {
+                    Ok(None) => Err(DispatchError::Refused(Refusal::Route)),
+                    Ok(Some(observed)) => {
+                        codex_prompt_journal::dispatch(state, observed, route, body, intent)
+                    }
+                    Err(refusal) => Err(DispatchError::Refused(refusal.clone())),
+                };
+                match delivery {
+                    Ok(value) => Ok(value),
+                    Err(DispatchError::Delivery(error)) => Err(error),
+                    Err(DispatchError::Refused(refusal)) => {
+                        let error = match refusal {
+                            Refusal::Route => codex_route_refusal(),
+                            _ => OperatorPromptError::CodexJournal(refusal),
+                        };
+                        let message = error.to_string();
+                        terminal_error = Some(error);
+                        return Err(PushError::Failed(message));
+                    }
+                }
+            } else {
+                push_operator_prompt_with_receipt(route, sender_name, body, intent)
+            };
             delivery
                 .map(|(outcome, receipt)| {
                     codex_evidence.receipt =
@@ -7147,17 +7207,10 @@ fn dispatch_operator_prompt_with_intent_for_session(
         },
     )
     .ok_or_else(|| {
-        let message = no_route_error(persona, session_id);
-        if intent == OperatorPromptIntent::OwnerSendNow && intended_codex_thread_id.is_some() {
-            // Route loss cannot prove the pinned thread idle. Preserve explicit intent so
-            // a queued Send now stays held instead of later falling back to ordinary input.
-            OperatorPromptError::Steer(CodexSteerError::Refused {
-                stage: fl_wire::dispatcher::CodexSteerStage::Route,
-                reason: fl_wire::dispatcher::CodexSteerRefusalReason::InvalidResponse,
-                message,
-            })
+        if intended_codex_thread_id.is_some() {
+            codex_route_refusal()
         } else {
-            OperatorPromptError::Push(PushError::NotConnected(message))
+            OperatorPromptError::Push(PushError::NotConnected(no_route_error(persona, session_id)))
         }
     })?;
     #[cfg(test)]
@@ -7215,6 +7268,7 @@ fn dispatch_queued_operator_prompt_with_intent_for_session(
         });
         return Ok(OperatorPromptOutcome::TransportAccepted);
     }
+    codex_evidence.from_queue = true;
     dispatch_operator_prompt_with_intent_for_session(
         state,
         persona,
@@ -7255,7 +7309,8 @@ fn with_operator_delivery(
                 | OperatorPromptError::CodexQueueNotSpawned { .. }
                 | OperatorPromptError::ClaudeRefused(_)
                 | OperatorPromptError::ClaudePeerRefused(_)
-                | OperatorPromptError::VendorMismatch => "refused",
+                | OperatorPromptError::VendorMismatch
+                | OperatorPromptError::CodexJournal(_) => "refused",
                 OperatorPromptError::Push(PushError::NotConnected(message))
                     if message.contains("re-register and resubmit") =>
                 {
@@ -7304,6 +7359,9 @@ fn with_operator_delivery(
                     {
                         fields["codex_thread_unavailable"] = json!(diagnosis);
                     }
+                }
+                OperatorPromptError::CodexJournal(refusal) => {
+                    fields["refusal_reason"] = json!(refusal.code());
                 }
                 OperatorPromptError::CodexQueueNotSpawned { diagnosis, .. } => {
                     fields["failure_stage"] = json!(QueuedPromptFailureStage::QueueSpawn);
@@ -7393,6 +7451,19 @@ fn complete_operator_queue_item(
             id,
             message.clone(),
             Some("target_unverified"),
+            None,
+            None,
+        ),
+        Err(OperatorPromptError::CodexJournal(
+            refusal @ crate::codex_prompt_journal::Refusal::RouteBusy,
+        )) => {
+            state.finish_queued_prompt(key, id, Err(PushError::NotConnected(refusal.to_string())))
+        }
+        Err(OperatorPromptError::CodexJournal(refusal)) => state.hold_refused_queued_prompt(
+            key,
+            id,
+            refusal.to_string(),
+            Some(refusal.code()),
             None,
             None,
         ),
@@ -7692,6 +7763,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
         {
             let accepted_at = stamp::now().to_string();
             let mut codex_evidence = CodexDispatchEvidence::new(&canonical_id, codex_rollout);
+            codex_evidence.registration = item.codex_registration.clone();
             let delivery_res = dispatch_queued_operator_prompt_with_intent_for_session(
                 state,
                 item.persona.as_deref(),
@@ -7731,6 +7803,8 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                     Err(OperatorPromptError::ClaudeRefused(_)
                         | OperatorPromptError::ClaudePeerRefused(_)
                         | OperatorPromptError::VendorMismatch
+                        | OperatorPromptError::CodexJournal(_)
+                        | OperatorPromptError::Steer(CodexSteerError::Refused { .. })
                         | OperatorPromptError::CodexSteerNotLoaded { .. }
                         | OperatorPromptError::CodexQueueNotSpawned { .. }
                         | OperatorPromptError::Push(PushError::NotConnected(_)))
@@ -7958,6 +8032,7 @@ fn handle_post_queued_prompt_send_now(
         &canonical_id,
         crate::discovery::codex_rollout_path(&canonical_id, codex_session.as_slice()),
     );
+    codex_evidence.registration = item.codex_registration.clone();
     let delivery_res = if legacy_owner_unclassified(&item) {
         Err(OperatorPromptError::Push(PushError::NotConnected(
             "Queue destination is unverified; re-register and resubmit".into(),
@@ -7985,6 +8060,7 @@ fn handle_post_queued_prompt_send_now(
         Err(OperatorPromptError::ClaudeRefused(_)
             | OperatorPromptError::ClaudePeerRefused(_)
             | OperatorPromptError::VendorMismatch
+            | OperatorPromptError::CodexJournal(_)
             | OperatorPromptError::CodexSteerNotLoaded { .. }
             | OperatorPromptError::CodexQueueNotSpawned { .. }
             | OperatorPromptError::Steer(CodexSteerError::Refused { .. }))
@@ -8672,6 +8748,16 @@ fn handle_post_session_prompt(
             }))
         .then(|| codex_route::VENDOR_ID.to_owned())
     });
+    let codex_registration = match crate::codex_prompt_journal::capture(
+        state.route_files(),
+        intended_codex_thread_id.as_deref(),
+    ) {
+        Ok(route) => route.map(std::sync::Arc::new),
+        Err(error) => {
+            cleanup_undelivered_attachments();
+            return refuse(&error);
+        }
+    };
     let mut files = TranscriptReads::default();
     let codex_rollout = crate::discovery::codex_rollout_path(&canonical_session_id, &sessions);
     let codex_legacy_key = exact_codex_legacy_queue_key(state, &sessions, &canonical_session_id)
@@ -8718,6 +8804,7 @@ fn handle_post_session_prompt(
         queue_target: observed_target
             .and_then(|session| crate::PromptQueueTarget::observed(session, session_id)),
         intended_codex_thread_id: intended_codex_thread_id.clone(),
+        codex_registration: codex_registration.clone(),
         persona: target_persona.clone(),
         prompt: prompt_text.clone(),
         effective_body: effective_body.clone(),
@@ -8765,6 +8852,7 @@ fn handle_post_session_prompt(
 
     let accepted_at = stamp::now().to_string();
     let mut codex_evidence = CodexDispatchEvidence::new(&canonical_session_id, codex_rollout);
+    codex_evidence.registration = codex_registration;
     let delivery_res = dispatch_operator_prompt_with_intent_for_session(
         state,
         target_persona.as_deref(),
@@ -8794,6 +8882,10 @@ fn handle_post_session_prompt(
                 "Another prompt is being dispatched to this session. Wait and try again.",
             );
         }
+        let input = crate::DirectPromptInput {
+            codex_registration: codex_evidence.registration,
+            ..input
+        };
         let deferred = claim.defer_codex_prompt(thread, input);
         claim.finish();
         return match deferred {
@@ -8827,6 +8919,7 @@ fn handle_post_session_prompt(
             | OperatorPromptError::ClaudeRefused(_)
             | OperatorPromptError::ClaudePeerRefused(_)
             | OperatorPromptError::VendorMismatch
+            | OperatorPromptError::CodexJournal(_)
             | OperatorPromptError::CodexSteerNotLoaded { .. }
             | OperatorPromptError::CodexQueueNotSpawned { .. }
             | OperatorPromptError::Steer(CodexSteerError::Refused { .. }),
@@ -14782,6 +14875,7 @@ mod council_guidance_tests {
                     intended_vendor: None,
                     queue_target: None,
                     intended_codex_thread_id: None,
+                    codex_registration: None,
                     persona: Some("ada".into()),
                     prompt: format!("prompt-{key}"),
                     effective_body: format!("body-{key}"),
@@ -14862,6 +14956,7 @@ mod council_guidance_tests {
                     intended_vendor: None,
                     queue_target: None,
                     intended_codex_thread_id: None,
+                    codex_registration: None,
                     persona: Some("ada".into()),
                     prompt: format!("prompt-{key}"),
                     effective_body: format!("body-{key}"),
@@ -15519,6 +15614,7 @@ mod council_guidance_tests {
                         intended_vendor: None,
                         queue_target: None,
                         intended_codex_thread_id: None,
+                        codex_registration: None,
                         persona: Some("ada".into()),
                         prompt: format!("prompt-{key}"),
                         effective_body: format!("body-{key}"),
@@ -19299,6 +19395,7 @@ mod claude_registration_binding_tests {
         let input = crate::DirectPromptInput {
             queue_target: None,
             intended_codex_thread_id: None,
+            codex_registration: None,
             claude_terminal: true,
             claude_binding: Some(binding),
             intended_vendor: None,
@@ -19476,6 +19573,7 @@ mod claude_registration_binding_tests {
         let input = crate::DirectPromptInput {
             queue_target: None,
             intended_codex_thread_id: None,
+            codex_registration: None,
             claude_terminal: true,
             claude_binding: Some(binding),
             intended_vendor: None,

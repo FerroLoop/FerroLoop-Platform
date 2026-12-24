@@ -12,6 +12,7 @@ pub mod auth;
 mod balance_api;
 mod boot_reconcile;
 pub mod cloud_adapters;
+mod codex_prompt_journal;
 pub mod commands;
 mod context_window;
 mod direct_quota;
@@ -147,6 +148,8 @@ pub struct QueuedOperatorPrompt {
     /// Captured at admission; persona rediscovery must never retarget an explicit Codex send.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intended_codex_thread_id: Option<String>,
+    #[serde(skip)]
+    pub(crate) codex_registration: Option<Arc<fl_wire::identity::RouteEntry>>,
     /// Persisted intent only; it never authorizes delivery after deserialization.
     #[serde(default)]
     pub(crate) claude_terminal: bool,
@@ -600,6 +603,7 @@ pub(crate) struct DirectPromptInput {
     pub claude_binding: Option<fl_wire::vendor_adapter::ClaudeRegistrationBinding>,
     pub intended_vendor: Option<String>,
     pub intended_codex_thread_id: Option<String>,
+    pub codex_registration: Option<Arc<fl_wire::identity::RouteEntry>>,
     pub persona: Option<String>,
     pub prompt: String,
     pub effective_body: String,
@@ -831,6 +835,7 @@ impl PromptQueueState {
             admission_seq,
             session_id: session_key.to_string(),
             intended_codex_thread_id: input.intended_codex_thread_id,
+            codex_registration: input.codex_registration,
             claude_terminal: input.claude_terminal,
             claude_binding: input.claude_binding,
             claude_stream: None,
@@ -1546,6 +1551,11 @@ impl HubState {
                 .strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)
                 .map(str::to_string),
         };
+        let codex_registration =
+            codex_prompt_journal::capture(self.route_files(), intended_codex_thread_id.as_deref())
+                .ok()
+                .flatten()
+                .map(Arc::new);
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.has_room(session_key) || effective_body.len() > MAX_QUEUED_PROMPT_BYTES {
             return None;
@@ -1558,6 +1568,7 @@ impl HubState {
                         .as_ref()
                         .and_then(|session| PromptQueueTarget::observed(session, session_key)),
                     intended_codex_thread_id,
+                    codex_registration,
                     claude_terminal: observed.as_ref().is_some_and(|s| s.adapter == "claude")
                         && fl_wire::dispatcher::is_owner_sender(&by),
                     claude_binding: None,
@@ -3245,6 +3256,7 @@ mod tests {
                     intended_vendor: None,
                     queue_target: None,
                     intended_codex_thread_id: None,
+                    codex_registration: None,
                     persona: None,
                     prompt: "one".into(),
                     effective_body: "one".into(),
@@ -3270,6 +3282,7 @@ mod tests {
                 intended_vendor: None,
                 queue_target: None,
                 intended_codex_thread_id: None,
+                codex_registration: None,
                 persona: None,
                 prompt: "two".into(),
                 effective_body: "two".into(),
@@ -3922,6 +3935,7 @@ mod tests {
                 claude_terminal: false,
                 claude_binding: None,
                 intended_codex_thread_id: None,
+                codex_registration: None,
                 intended_vendor: None,
                 persona: Some("ada".into()),
                 prompt: "message".into(),
@@ -11496,7 +11510,7 @@ mod tests {
         let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _control = RestoreSocket(std::env::var_os(CONTROL_SOCKET));
         for known_queued in [false, true] {
-            let tmp = TempDir::new().unwrap();
+            let tmp = private_codex_fixture();
             let state = test_hub_state(&tmp);
             let thread = "thread-fixture";
             install_route(
@@ -11540,20 +11554,8 @@ mod tests {
 
             let socket = tmp.path().join("compact.sock");
             let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-            let server = std::thread::spawn(move || {
-                let (stream, _) = listener.accept().unwrap();
-                serve_mock_codex_control(stream, |request| {
-                    match request["method"].as_str().unwrap() {
-                        "initialize" => Some(json!({})),
-                        "thread/compact/start" => {
-                            assert_eq!(request["params"]["threadId"], thread);
-                            Some(json!({}))
-                        }
-                        other => panic!("unexpected compaction method: {other}"),
-                    }
-                })
-            });
             unsafe { std::env::set_var(CONTROL_SOCKET, &socket) };
+            listener.set_nonblocking(true).unwrap();
             let compact = post_prompt(
                 &state,
                 thread,
@@ -11561,15 +11563,18 @@ mod tests {
                 None,
                 &json!({"prompt":"/compact","send_now":true}),
             );
-            assert_eq!(
-                compact["delivery_stage"], "compaction_accepted",
-                "{compact}"
-            );
-            assert_eq!(compact["in_flight_unconfirmed"], !known_queued, "{compact}");
-            assert_eq!(
-                server.join().unwrap(),
-                ["initialize", "initialized", "thread/compact/start"]
-            );
+            assert_eq!(compact["delivery_stage"], "refused", "{compact}");
+            assert!(listener.accept().is_err());
+            if !known_queued {
+                assert_eq!(
+                    compact["refusal_reason"], "codex_delivery_pending",
+                    "{compact}"
+                );
+                assert!(state.session_in_flight_unconfirmed(thread));
+                continue;
+            }
+            assert_eq!(compact["refusal_reason"], "Unsupported", "{compact}");
+            assert_eq!(compact["in_flight_unconfirmed"], false, "{compact}");
 
             let later = discovery::parse_jsonl_transcript(concat!(
                 "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"old\"}}\n",
@@ -12209,7 +12214,6 @@ mod tests {
     fn codex_prompt_completion_late_active_route_defers_until_native_terminal() {
         codex_completion_drains_fifo(CodexFirstDispatch::LateActiveNative);
         codex_completion_drains_fifo(CodexFirstDispatch::LateActivePrefixed);
-        codex_completion_drains_fifo(CodexFirstDispatch::LateActiveFifo);
     }
 
     #[test]
@@ -12230,8 +12234,15 @@ mod tests {
         LatePrefixed,
         LateActiveNative,
         LateActivePrefixed,
-        LateActiveFifo,
         LateFirstRollout,
+    }
+
+    fn private_codex_fixture() -> TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
     }
 
     fn codex_completion_drains_fifo(first_dispatch: CodexFirstDispatch) {
@@ -12248,13 +12259,11 @@ mod tests {
         );
         let late_active = matches!(
             first_dispatch,
-            CodexFirstDispatch::LateActiveNative
-                | CodexFirstDispatch::LateActivePrefixed
-                | CodexFirstDispatch::LateActiveFifo
+            CodexFirstDispatch::LateActiveNative | CodexFirstDispatch::LateActivePrefixed
         );
         let late_first_rollout = matches!(first_dispatch, CodexFirstDispatch::LateFirstRollout);
         let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp = TempDir::new().unwrap();
+        let tmp = private_codex_fixture();
         let state = test_hub_state(&tmp);
         let binary = tmp.path().join("fake-codex");
         let calls = tmp.path().join("calls");
@@ -12440,33 +12449,16 @@ mod tests {
             });
         }
         if late_active {
-            let (key, queued_id) = if matches!(first_dispatch, CodexFirstDispatch::LateActiveFifo) {
-                let (initial, _) = state.enqueue_session_prompt(
-                    target,
-                    None,
-                    "first".into(),
-                    "first".into(),
-                    "ferris".into(),
-                    vec![],
-                );
-                drain_ready_session_queues(&state);
-                (target, Some(initial.id))
-            } else {
-                let held = post_prompt(&state, target, OWNER, None, &json!({"prompt":"first"}));
-                assert_eq!(held["queued"], true, "{held}");
-                assert_eq!(held["session_id"], thread, "{held}");
-                (thread, None)
-            };
-            let held = state.session_queue(key);
+            let held = post_prompt(&state, target, OWNER, None, &json!({"prompt":"first"}));
+            assert_eq!(held["queued"], true, "{held}");
+            assert_eq!(held["session_id"], thread, "{held}");
+            let held = state.session_queue(thread);
             assert_eq!(held.len(), 1);
             assert_eq!(held[0].prompt, "first");
             assert_eq!(held[0].delivery_state, QueuedDeliveryState::Pending);
-            if let Some(id) = queued_id {
-                assert_eq!(held[0].id, id);
-            }
             assert!(state.prompt_queues.lock().unwrap().in_flight.is_empty());
             drain_ready_session_queues(&state);
-            assert_eq!(state.session_queue(key), held);
+            assert_eq!(state.session_queue(thread), held);
             assert!(!calls.exists());
 
             let mut file = fs::OpenOptions::new().append(true).open(&rollout).unwrap();
@@ -12971,7 +12963,7 @@ mod tests {
         for original in ["thread-original", "codex-thread-fixture"] {
             for mode in ["direct", "queued-thread", "queued-persona"] {
                 for replacement in ["webhook", "claude", "codex"] {
-                    let tmp = TempDir::new().unwrap();
+                    let tmp = private_codex_fixture();
                     let state = test_hub_state(&tmp);
                     let tmux = FakeTmux::install(tmp.path());
                     install_route(
@@ -13129,7 +13121,7 @@ mod tests {
             .map(|key| (key, std::env::var_os(key)))
             .collect());
         for target in ["thread-fixture", "freya"] {
-            let tmp = TempDir::new().unwrap();
+            let tmp = private_codex_fixture();
             let state = test_hub_state(&tmp);
             let bin = tmp.path().join("fake-codex");
             let log = tmp.path().join("codex.log");
@@ -13239,13 +13231,17 @@ mod tests {
                 }
             }
         }
-        let _env = Env(["FL_WIRE_CODEX_BIN", "FL_WIRE_CODEX_CONTROL_SOCK"]
-            .into_iter()
-            .map(|k| (k, std::env::var_os(k)))
-            .collect());
+        let _env = Env([
+            "FL_WIRE_CODEX_BIN",
+            "FL_WIRE_CODEX_CONTROL_SOCK",
+            "CODEX_HOME",
+        ]
+        .into_iter()
+        .map(|k| (k, std::env::var_os(k)))
+        .collect());
         for queued in [false, true] {
             for outcome in ["accepted", "idle", "unconfirmed", "queue_unconfirmed"] {
-                let tmp = TempDir::new().unwrap();
+                let tmp = private_codex_fixture();
                 let state = test_hub_state(&tmp);
                 let bin = tmp.path().join("fake-codex");
                 let log = tmp.path().join("queue.log");
@@ -13260,10 +13256,14 @@ mod tests {
                 )
                 .unwrap();
                 fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
-                let socket = tmp.path().join("control.sock");
+                let codex_home = tmp.path().join("codex");
+                let control_dir = codex_home.join("app-server-control");
+                fs::create_dir_all(&control_dir).unwrap();
+                let socket = control_dir.join("app-server-control.sock");
                 let queues = outcome == "idle" || queue_unconfirmed;
                 let server = mock_codex_control(&socket, if queues { "idle" } else { outcome });
                 unsafe {
+                    std::env::set_var("CODEX_HOME", &codex_home);
                     std::env::set_var("FL_WIRE_CODEX_BIN", &bin);
                     std::env::set_var("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
                 }
@@ -13387,8 +13387,6 @@ mod tests {
 
     #[test]
     fn codex_send_now_keeps_direct_doctor_evidence_after_queued_discards() {
-        use std::time::Duration;
-
         let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         struct RestoreEnv(&'static str, Option<std::ffi::OsString>);
         impl Drop for RestoreEnv {
@@ -13403,7 +13401,7 @@ mod tests {
         }
         let _restore = ["FL_WIRE_CODEX_BIN", "FL_WIRE_CODEX_CONTROL_SOCK"]
             .map(|key| RestoreEnv(key, std::env::var_os(key)));
-        let tmp = TempDir::new().unwrap();
+        let tmp = private_codex_fixture();
         let state = test_hub_state(&tmp);
         let target = "codex-thread-fixture";
         install_route(
@@ -13446,97 +13444,49 @@ mod tests {
         };
 
         send_direct("direct.sock");
-        let started_at = Instant::now() - Duration::from_secs(300);
-        let original_id = {
-            let mut queues = state.prompt_queues.lock().unwrap();
-            let observation = queues
-                .in_flight
-                .get_mut(target)
-                .unwrap()
-                .direct_unconfirmed
-                .as_mut()
-                .unwrap();
-            observation.started_at = started_at;
-            json!(observation.id)
-        };
-        let assert_evidence = |queued_id: Option<&str>| {
-            let min_age = started_at.elapsed().as_millis();
+        let observed = doctor();
+        let original_id = &observed["codex_direct_journal"]["pending"][0]["attempt_id"];
+        assert_eq!(observed["unconfirmed_dispatches"][0]["id"], *original_id);
+        let assert_evidence = || {
             let snapshot = doctor();
-            let max_age = started_at.elapsed().as_millis();
             let dispatches = snapshot["unconfirmed_dispatches"].as_array().unwrap();
             assert_eq!(dispatches.len(), 1, "{snapshot}");
-            assert_eq!(dispatches[0]["session_id"], target);
-            assert_eq!(dispatches[0]["id"], original_id);
-            let age = u128::from(dispatches[0]["age_ms"].as_u64().unwrap());
-            assert!((min_age..=max_age).contains(&age), "{snapshot}");
-
-            let queue = snapshot["queue"].as_array().unwrap();
-            assert_eq!(queue.len(), usize::from(queued_id.is_some()), "{snapshot}");
-            if let Some(id) = queued_id {
-                assert_eq!(queue[0]["id"], id);
-                assert_eq!(queue[0]["state"], "unconfirmed");
-                assert_ne!(queue[0]["id"], original_id);
-            }
+            assert_eq!(dispatches[0]["session_id"], "thread-fixture");
+            assert_eq!(dispatches[0]["id"], *original_id);
         };
-        assert_evidence(None);
 
-        for socket_name in ["queued-first.sock", "queued-second.sock"] {
-            let (item, _) = state.enqueue_session_prompt(
-                target,
-                Some("freya".into()),
-                "queued fixture".into(),
-                "queued fixture".into(),
-                "ferris".into(),
-                vec![],
-            );
-            let row = format!("/api/v1/sessions/{target}/queue/{}", item.id);
-            let server = mock_unconfirmed(socket_name);
-            let response = call(
-                &state,
-                "POST",
-                &format!("{row}/send-now"),
-                OWNER,
-                &Value::Null,
-            );
-            assert_eq!(response.status, 200);
-            let receipt = response.json_value().unwrap();
-            assert_eq!(receipt["prompt_id"], item.id);
-            assert_eq!(receipt["delivery_stage"], "unconfirmed", "{receipt}");
-            assert_eq!(server.join().unwrap().last().unwrap(), "turn/steer");
-            assert_evidence(Some(&item.id));
-
-            let response = call(&state, "DELETE", &row, OWNER, &Value::Null);
-            assert_eq!(response.status, 200);
-            let cancelled = response.json_value().unwrap();
-            assert_eq!(cancelled["prompt_id"], item.id);
-            assert_eq!(cancelled["is_busy"], true);
-            assert!(state.session_in_flight_unconfirmed(target));
-            assert_evidence(None);
-        }
-
-        let old = discovery::parse_jsonl_transcript(
-            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"old\"}}\n",
+        let socket = tmp.path().join("must-not-connect.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        unsafe { std::env::set_var("FL_WIRE_CODEX_CONTROL_SOCK", &socket) };
+        let (item, _) = state.enqueue_session_prompt(
+            target,
+            Some("freya".into()),
+            "queued fixture".into(),
+            "queued fixture".into(),
+            "ferris".into(),
+            vec![],
         );
-        let later = discovery::parse_jsonl_transcript(concat!(
-            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"old\"}}\n",
-            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"later\"}}\n",
-            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"reply\"}}\n",
-        ));
-        assert!(state.is_session_busy_from_turns(target, &old));
-        assert!(state.is_session_busy_from_turns(target, &later));
-        assert_evidence(None);
+        let row = format!("/api/v1/sessions/{target}/queue/{}", item.id);
+        let response = call(
+            &state,
+            "POST",
+            &format!("{row}/send-now"),
+            OWNER,
+            &Value::Null,
+        );
+        assert_eq!(response.status, 200);
+        let receipt = response.json_value().unwrap();
+        assert_eq!(receipt["delivery_stage"], "refused", "{receipt}");
+        assert_eq!(receipt["refusal_reason"], "codex_delivery_pending");
+        assert!(listener.accept().is_err());
 
+        let cancelled = call(&state, "DELETE", &row, OWNER, &Value::Null);
+        assert_eq!(cancelled.status, 200);
+        assert!(state.session_in_flight_unconfirmed(target));
+        assert_evidence();
         state.clear_session_in_flight(target);
-        assert_eq!(doctor()["unconfirmed_dispatches"], json!([]));
-
-        send_direct("direct-completes.sock");
-        assert!(state.is_session_busy_from_turns(target, &old));
-        assert_eq!(
-            doctor()["unconfirmed_dispatches"].as_array().unwrap().len(),
-            1
-        );
-        assert!(!state.is_session_busy_from_turns(target, &later));
-        assert_eq!(doctor()["unconfirmed_dispatches"], json!([]));
+        assert_evidence();
     }
 
     #[test]
@@ -13607,7 +13557,7 @@ mod tests {
         ] {
             let send_now = steer_status.is_some();
             let steer_refused = steer_status == not_loaded;
-            let tmp = TempDir::new().unwrap();
+            let tmp = private_codex_fixture();
             let state = test_hub_state(&tmp);
             let cwd = tmp.path().join("private-project");
             if proof != "missing_route_cwd" {
@@ -13633,9 +13583,6 @@ mod tests {
                 .unwrap();
                 fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
             }
-            let socket = tmp.path().join("control.sock");
-            let listener = UnixListener::bind(&socket).unwrap();
-            listener.set_nonblocking(true).unwrap();
             let child_home = tmp.path().join("cli-codex-home");
             let child_endpoint = child_home.join("app-server-control/app-server-control.sock");
             let child_listener =
@@ -13645,6 +13592,16 @@ mod tests {
                     listener.set_nonblocking(true).unwrap();
                     listener
                 });
+            let (socket, listener) = match (steer_status, &child_listener) {
+                (Some("idle"), Some(listener)) => (child_endpoint, listener.try_clone().unwrap()),
+                _ => {
+                    let socket = tmp.path().join("control.sock");
+                    let listener = UnixListener::bind(&socket).unwrap();
+                    listener.set_nonblocking(true).unwrap();
+                    (socket, listener)
+                }
+            };
+            let idle_endpoint_refused = steer_status == idle && child_listener.is_none();
             unsafe {
                 if proof == "relative_child_home" {
                     std::env::set_var("CODEX_HOME", "cli-codex-home");
@@ -13868,6 +13825,11 @@ mod tests {
                                 "Codex steering refused at ThreadRead: thread/read did not prove an active thread accepting direct input",
                         }
                     );
+                } else if idle_endpoint_refused {
+                    assert!(
+                        error.contains("does not share the verified control endpoint"),
+                        "{error}"
+                    );
                 } else {
                     assert!(
                         error.starts_with("failed to spawn codex queue: "),
@@ -13882,6 +13844,9 @@ mod tests {
                     if steer_refused {
                         assert_eq!(response["failure_stage"], "ThreadRead");
                         assert_eq!(response["refusal_reason"], "NotLoaded");
+                    } else if idle_endpoint_refused {
+                        assert_eq!(response["failure_stage"], "ThreadRead");
+                        assert_eq!(response["refusal_reason"], "Unsupported");
                     } else {
                         assert_eq!(response["failure_stage"], "QueueSpawn");
                         assert!(response.get("refusal_reason").is_none(), "{response}");
@@ -13928,7 +13893,7 @@ mod tests {
                     assert_eq!(held.delivery_state, QueuedDeliveryState::Refused);
                     assert_eq!(
                         rows[0].get("failure_stage").and_then(Value::as_str),
-                        (!steer_refused).then_some("QueueSpawn")
+                        (!steer_refused && !idle_endpoint_refused).then_some("QueueSpawn")
                     );
                     assert_eq!(
                         rows[0]
@@ -13993,7 +13958,7 @@ mod tests {
     fn codex_send_now_requires_owner_authority_and_holds_failed_queued_intent() {
         use std::os::unix::fs::PermissionsExt;
         let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp = TempDir::new().unwrap();
+        let tmp = private_codex_fixture();
         let state = test_hub_state(&tmp);
         let bin = tmp.path().join("fake-codex");
         let log = tmp.path().join("codex.log");

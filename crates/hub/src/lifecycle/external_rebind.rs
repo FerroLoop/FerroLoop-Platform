@@ -1356,6 +1356,7 @@ mod tests {
                         claude_binding: None,
                         intended_vendor: Some(codex_route::VENDOR_ID.into()),
                         intended_codex_thread_id: Some(if key == NEW { NEW } else { OLD }.into()),
+                        codex_registration: None,
                         persona: Some(PERSONA.into()),
                         prompt: format!("draft {key}"),
                         effective_body: format!("draft {key}"),
