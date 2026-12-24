@@ -6843,6 +6843,14 @@ fn dispatch_codex_queue_pair(
         .map(|(native, legacy)| (native.to_owned(), legacy.to_owned()))
 }
 
+fn claude_transport_accepted(
+    claim: &crate::SessionDispatchGuard<'_>,
+    delivery: &Result<OperatorPromptOutcome, OperatorPromptError>,
+) -> bool {
+    claim.claude_dispatch_started()
+        && matches!(delivery, Ok(OperatorPromptOutcome::TransportAccepted))
+}
+
 fn record_paired_queue_uncertainty(data: &mut Value, paired: Option<&crate::CodexQueueView>) {
     if let Some(view) = paired {
         data["in_flight_unconfirmed"] = json!(view.in_flight_unconfirmed);
@@ -7741,10 +7749,14 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                             home,
                             &mut files,
                         );
-                        state.mark_session_in_flight_from_observation(
-                            &canonical_id,
-                            after.as_deref(),
-                        );
+                        if claude_transport_accepted(&claim, &delivery_res) {
+                            state.mark_claude_prompt_accepted(&canonical_id, after.as_deref());
+                        } else {
+                            state.mark_session_in_flight_from_observation(
+                                &canonical_id,
+                                after.as_deref(),
+                            );
+                        }
                     }
                 }
                 if matches!(
@@ -8000,7 +8012,7 @@ fn handle_post_queued_prompt_send_now(
                     crate::UnconfirmedOrigin::Queued,
                 );
             }
-            Ok(_) if item.claude_terminal => {
+            _ if claude_transport_accepted(&claim, &delivery_res) => {
                 let snap = load_discovery_snapshot(state);
                 let turns = crate::discovery::read_session_transcript_observation_from_snapshot(
                     &canonical_id,
@@ -8848,7 +8860,7 @@ fn handle_post_session_prompt(
                 home,
                 &mut files,
             );
-            if delivery_res.is_ok() && claude_binding.is_some() {
+            if claude_transport_accepted(&claim, &delivery_res) {
                 state.mark_claude_prompt_accepted(&canonical_session_id, after.as_deref());
             } else {
                 state.mark_session_in_flight_from_observation(
@@ -18881,6 +18893,116 @@ mod claude_registration_binding_tests {
             assert_eq!(queue.len(), 1);
             assert_eq!(queue[0].delivery_state, crate::QueuedDeliveryState::Refused);
         }
+    }
+
+    enum PeerAcceptancePath {
+        Direct,
+        SendNow,
+        Observer,
+    }
+
+    #[test]
+    fn direct_peer_claude_acceptance_stays_fenced_after_owner_interruption() {
+        assert_peer_claude_acceptance_stays_fenced(PeerAcceptancePath::Direct);
+    }
+
+    #[test]
+    fn queued_peer_claude_acceptance_stays_fenced_after_owner_interruption() {
+        assert_peer_claude_acceptance_stays_fenced(PeerAcceptancePath::SendNow);
+    }
+
+    #[test]
+    fn observer_peer_claude_acceptance_stays_fenced_after_owner_interruption() {
+        assert_peer_claude_acceptance_stays_fenced(PeerAcceptancePath::Observer);
+    }
+
+    fn assert_peer_claude_acceptance_stays_fenced(path: PeerAcceptancePath) {
+        use std::io::Read;
+
+        let (tmp, state, native, _stream) = parking_fixture();
+        let listener = listen_for_claude_peer(tmp.path());
+        let owner = HubAuthority::Owner {
+            login: "owner".into(),
+        };
+        let peer = HubAuthority::Peer {
+            agent: Some("fiona".into()),
+        };
+        let project = tmp.path().join(".claude/projects/fixture");
+        fs::create_dir_all(&project).unwrap();
+        let transcript = project.join(format!("{native}.jsonl"));
+        let history =
+            json!({"type":"assistant", "message":{"role":"assistant", "content":"ready"}});
+        fs::write(&transcript, format!("{history}\n")).unwrap();
+
+        let direct = matches!(path, PeerAcceptancePath::Direct);
+        if !direct {
+            state.mark_session_in_flight_released(&native);
+        }
+        let request = HttpRequest::new("POST", "/unused")
+            .with_json_body(&json!({"prompt":"first peer prompt", "send_now":direct}));
+        let response = handle_post_session_prompt(&state, &peer, &native, &request);
+        assert_eq!(response.status, 200);
+        let receipt = response.json_value().unwrap();
+        if direct {
+            assert_eq!(receipt["delivered"], true, "{receipt}");
+        } else {
+            assert_eq!(receipt["queued"], true, "{receipt}");
+            let id = receipt["prompt_id"].as_str().unwrap();
+            state.clear_session_in_flight(&native);
+            if matches!(path, PeerAcceptancePath::SendNow) {
+                let response = handle_post_queued_prompt_send_now(&state, &peer, &native, id);
+                assert_eq!(response.status, 200);
+                let receipt = response.json_value().unwrap();
+                assert_eq!(receipt["delivered"], true, "{receipt}");
+            } else {
+                drain_ready_session_queues(&state);
+            }
+            assert!(state.session_queue(&native).is_empty());
+        }
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut frames = String::new();
+        socket.read_to_string(&mut frames).unwrap();
+        assert!(frames.contains("fixture-token"), "{frames}");
+        assert!(frames.contains("first peer prompt"), "{frames}");
+        assert!(state.is_session_busy_released(&native));
+
+        let dispatch = stub_claude_dispatch(|_, body| {
+            assert_eq!(body, "second owner prompt");
+            panic!("interrupted Claude override before receipt");
+        });
+        let interruption = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let request = HttpRequest::new("POST", "/unused")
+                .with_json_body(&json!({"prompt":"second owner prompt", "send_now":true}));
+            handle_post_session_prompt(&state, &owner, "claude:ada", &request);
+        }))
+        .expect_err("second dispatch should be interrupted");
+        assert_eq!(
+            interruption.downcast_ref::<&str>(),
+            Some(&"interrupted Claude override before receipt")
+        );
+        drop(dispatch);
+        assert!(state.session_in_flight_unconfirmed(&native));
+
+        let user = json!({"type":"user", "message":{"role":"user", "content":"first peer prompt"}});
+        fs::write(&transcript, format!("{history}\n{user}\n")).unwrap();
+        assert!(state.is_session_busy_released(&native));
+        let reply =
+            json!({"type":"assistant", "message":{"role":"assistant", "content":"first done"}});
+        fs::write(&transcript, format!("{history}\n{user}\n{reply}\n")).unwrap();
+        assert!(
+            state.is_session_busy_released(&native),
+            "completion of the peer prompt cannot resolve delivery of the interrupted owner prompt"
+        );
+        assert!(state.session_in_flight_unconfirmed(&native));
+
+        let _no_replay = stub_claude_dispatch(|_, _| panic!("fenced prompt dispatched"));
+        let later = owner_post(&state, "later").json_value().unwrap();
+        assert_eq!(later["queued"], true, "{later}");
+        drain_ready_session_queues(&state);
+        let queue = state.session_queue(&native);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].prompt, "later");
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
     }
 
     #[test]

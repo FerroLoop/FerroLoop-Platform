@@ -514,6 +514,10 @@ impl SessionDispatchGuard<'_> {
         self.claude_dispatch = true;
     }
 
+    pub(crate) fn claude_dispatch_started(&self) -> bool {
+        self.claude_dispatch
+    }
+
     /// The caller has recorded an in-flight observation or proved no delivery occurred.
     pub(crate) fn finish(mut self) {
         self.completed = true;
