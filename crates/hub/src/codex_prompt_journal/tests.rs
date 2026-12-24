@@ -444,7 +444,8 @@ fn uncertain_attempt_survives_store_owner_rebind_and_hub_restart() {
             .unwrap()
     };
     let mut original = serve(&first);
-    install_route(&live, THREAD, Uuid::now_v7());
+    let generation = Uuid::now_v7();
+    install_route(&live, THREAD, generation);
     let writes = tmp.path().join("writes");
     let (_control, listener) = queue_listener(&tmp);
     let peer = listener.try_clone().unwrap();
@@ -474,6 +475,17 @@ fn uncertain_attempt_survives_store_owner_rebind_and_hub_restart() {
         live.open_store().unwrap().registry_path().unwrap(),
         second.canonicalize().unwrap()
     );
+
+    let unverified = post(&live, THREAD, true, false);
+    assert_eq!(unverified["delivery_stage"], "refused", "{unverified}");
+    assert_eq!(unverified["failure_stage"], "Route", "{unverified}");
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    // Restore lifecycle authority on the replacement Store to exercise the
+    // separate journal owner fence with the same route and generation.
+    save_record(&live, &hosted_record(THREAD, generation));
 
     let assert_refused = |hub: &HubState| {
         let result = post(hub, THREAD, true, false);
