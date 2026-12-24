@@ -72,7 +72,8 @@ use fl_wire::dispatcher::{
     push_to_route_for_receipt,
 };
 use fl_wire::identity::{
-    RouteTable, hosted_codex_assistant_binding, hosted_codex_delivery_binding, normalize_persona,
+    RouteEntry, RouteTable, hosted_codex_assistant_binding, hosted_codex_delivery_binding,
+    normalize_persona,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -88,7 +89,8 @@ use crate::cloud_adapters;
 use crate::discovery::{
     DiscoveredSessionSummary, DiscoveryStoreSnapshot, RouteFiles, TranscriptObservation,
     TranscriptReads, context_usage_from_sessions, discover_sessions_impl, list_git_worktrees,
-    lookup_one_route_session, lookup_sessions, observe_transcript_from_sessions,
+    lookup_one_route_session, lookup_one_route_session_with_routes, lookup_sessions,
+    lookup_sessions_with_routes, observe_transcript_from_sessions,
     read_session_quota_usage_with_reads, read_transcript_from_route_files, read_worktree_diff,
     scan_cargo_architecture_conformance, snapshot_discovery_names, snapshot_discovery_store,
     transcript_observation_from_sessions,
@@ -6494,6 +6496,8 @@ fn dispatch_to_session_route<T>(
 
 #[cfg(test)]
 thread_local! {
+    static BEFORE_PROMPT_CODEX_CAPTURE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
     static BEFORE_PROMPT_DISPATCH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
     static AFTER_PROMPT_DISPATCH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -6647,6 +6651,11 @@ fn drain_bound_composer_probe(
 }
 
 #[cfg(test)]
+pub(crate) fn before_next_prompt_codex_capture(f: impl FnOnce() + 'static) {
+    BEFORE_PROMPT_CODEX_CAPTURE.with(|hook| *hook.borrow_mut() = Some(Box::new(f)));
+}
+
+#[cfg(test)]
 pub(crate) fn before_next_prompt_dispatch(f: impl FnOnce() + 'static) {
     BEFORE_PROMPT_DISPATCH.with(|hook| *hook.borrow_mut() = Some(Box::new(f)));
 }
@@ -6715,7 +6724,8 @@ enum OperatorPromptError {
 
 struct CodexDispatchEvidence<'a> {
     thread: &'a str,
-    registration: Option<std::sync::Arc<fl_wire::identity::RouteEntry>>,
+    selected_registration: Option<&'a RouteEntry>,
+    registration: Option<std::sync::Arc<RouteEntry>>,
     from_queue: bool,
     native_control_failed: bool,
     rollout: Option<&'a str>,
@@ -6728,6 +6738,7 @@ impl<'a> CodexDispatchEvidence<'a> {
     fn new(thread: &'a str, rollout: Option<&'a str>) -> Self {
         Self {
             thread,
+            selected_registration: None,
             registration: None,
             from_queue: false,
             native_control_failed: false,
@@ -6905,6 +6916,31 @@ fn dispatch_claude_peer_operator_prompt(
         })
 }
 
+fn capture_codex_prompt_registration(
+    files: RouteFiles<'_>,
+    thread: Option<&str>,
+    selected: Option<&RouteEntry>,
+) -> Result<Option<std::sync::Arc<RouteEntry>>, crate::codex_prompt_journal::Refusal> {
+    use crate::codex_prompt_journal::{Refusal, capture};
+
+    let current = capture(files, thread)?;
+    let Some(selected) = selected else {
+        return Ok(current.map(std::sync::Arc::new));
+    };
+    match current {
+        Some(current)
+            if selected.persona == current.persona
+                && selected.same_registration_identity(&current) =>
+        {
+            Ok(Some(std::sync::Arc::new(selected.clone())))
+        }
+        // Passive discovery may precede persistence. Dispatch still has to verify
+        // the same registration before this request can use the saved route.
+        None if !selected.explicit => Ok(None),
+        _ => Err(Refusal::Route),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_operator_prompt_with_intent_for_session(
     state: &HubState,
@@ -6924,13 +6960,15 @@ fn dispatch_operator_prompt_with_intent_for_session(
     #[cfg(test)] queued: bool,
 ) -> Result<OperatorPromptOutcome, OperatorPromptError> {
     use crate::codex_prompt_journal::{self, DispatchError, Refusal};
-    let mut observed_codex =
-        if claude_terminal || codex_evidence.from_queue || codex_evidence.registration.is_some() {
-            Ok(codex_evidence.registration.clone())
-        } else {
-            codex_prompt_journal::capture(state.route_files(), intended_codex_thread_id)
-                .map(|route| route.map(std::sync::Arc::new))
-        };
+    let mut observed_codex = if claude_terminal
+        || codex_evidence.from_queue
+        || codex_evidence.registration.is_some()
+        || codex_evidence.selected_registration.is_some()
+    {
+        Ok(codex_evidence.registration.clone())
+    } else {
+        capture_codex_prompt_registration(state.route_files(), intended_codex_thread_id, None)
+    };
     let codex_route_refusal = || {
         OperatorPromptError::Steer(CodexSteerError::Refused {
             stage: fl_wire::dispatcher::CodexSteerStage::Route,
@@ -7104,10 +7142,13 @@ fn dispatch_operator_prompt_with_intent_for_session(
                 && !codex_evidence.from_queue
                 && matches!(observed_codex, Ok(None))
             {
-                // A direct request can establish a newly found exact route. If it
-                // parks later in this request, carry that generation with the row.
-                observed_codex = codex_prompt_journal::capture(state.route_files(), Some(thread))
-                    .map(|route| route.map(std::sync::Arc::new));
+                // A newly found route may now be saved. Keep any registration
+                // already selected, including if this request parks later.
+                observed_codex = capture_codex_prompt_registration(
+                    state.route_files(),
+                    Some(thread),
+                    codex_evidence.selected_registration,
+                );
                 if let Ok(Some(registration)) = &observed_codex {
                     codex_evidence.registration = Some(registration.clone());
                 }
@@ -8711,20 +8752,25 @@ fn handle_post_session_prompt(
         .flatten()
         .map(|(_, persona)| persona);
     let lookup_target = peer_persona.as_deref().unwrap_or(session_id);
-    let (snap, sessions, one_route) = if claude_binding.is_some() {
+    let (snap, sessions, one_route, routes) = if claude_binding.is_some() {
         // Transcript lookup can use the pinned native UUID directly. Do not merge
         // passive/legacy route discoveries into this authority path.
-        (names, Vec::new(), false)
-    } else if let Some(session) =
-        lookup_one_route_session(&names, state.route_files(), lookup_target)
+        (names, Vec::new(), false, None)
+    } else if let Some((session, routes)) =
+        lookup_one_route_session_with_routes(&names, files, lookup_target)
     {
-        (names, vec![session], true)
+        (names, vec![session], true, Some(routes))
     } else {
         let snap = load_discovery_snapshot(state);
-        let sessions = lookup_sessions(&snap, state.route_files());
-        (snap, sessions, false)
+        let (sessions, routes) = lookup_sessions_with_routes(&snap, files);
+        (snap, sessions, false, Some(routes))
     };
     let observed_target = discovered_session_target(&sessions, lookup_target.trim());
+    // Match the selected summary to its row in the same discovery snapshot.
+    let selected_codex_registration = observed_target
+        .filter(|session| session.source == "route")
+        .and_then(|session| routes?.entries.remove(session.persona.as_deref()?))
+        .filter(|entry| entry.route.codex_binding().is_some());
     if let Some(persona) = legacy_codex_persona.as_deref()
         && !observed_target.is_some_and(|session| {
             session.id == request_target
@@ -8805,11 +8851,16 @@ fn handle_post_session_prompt(
             }))
         .then(|| codex_route::VENDOR_ID.to_owned())
     });
-    let codex_registration = match crate::codex_prompt_journal::capture(
-        state.route_files(),
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_PROMPT_CODEX_CAPTURE.with(|hook| hook.borrow_mut().take()) {
+        hook();
+    }
+    let codex_registration = match capture_codex_prompt_registration(
+        files,
         intended_codex_thread_id.as_deref(),
+        selected_codex_registration.as_ref(),
     ) {
-        Ok(route) => route.map(std::sync::Arc::new),
+        Ok(route) => route,
         Err(error) => {
             cleanup_undelivered_attachments();
             return refuse(&error);
@@ -8909,6 +8960,7 @@ fn handle_post_session_prompt(
 
     let accepted_at = stamp::now().to_string();
     let mut codex_evidence = CodexDispatchEvidence::new(&canonical_session_id, codex_rollout);
+    codex_evidence.selected_registration = selected_codex_registration.as_ref();
     codex_evidence.registration = codex_registration;
     let delivery_res = dispatch_operator_prompt_with_intent_for_session(
         state,

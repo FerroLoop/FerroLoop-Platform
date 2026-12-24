@@ -1060,6 +1060,15 @@ pub(crate) fn lookup_one_route_session(
     files: RouteFiles<'_>,
     requested: &str,
 ) -> Option<DiscoveredSessionSummary> {
+    lookup_one_route_session_with_routes(snap, files, requested).map(|(session, _)| session)
+}
+
+/// Keep the route snapshot for callers that need the selected registration's provenance.
+pub(crate) fn lookup_one_route_session_with_routes(
+    snap: &DiscoveryStoreSnapshot,
+    files: RouteFiles<'_>,
+    requested: &str,
+) -> Option<(DiscoveredSessionSummary, RouteTable)> {
     let routes = discovered_route_table(files);
     let mut ordered: Vec<_> = routes.entries.iter().collect();
     ordered.sort_by_key(|(persona, entry)| {
@@ -1081,9 +1090,11 @@ pub(crate) fn lookup_one_route_session(
         (seen.insert(id.clone()) && (id == requested || persona == requested))
             .then(|| persona.clone())
     })?;
-    discover_sessions_from_routes(snap, files.home_override, false, &routes, Some(&persona))
-        .into_iter()
-        .next()
+    let session =
+        discover_sessions_from_routes(snap, files.home_override, false, &routes, Some(&persona))
+            .into_iter()
+            .next()?;
+    Some((session, routes))
 }
 
 fn discover_sessions_from_routes(
@@ -3002,6 +3013,16 @@ pub(crate) fn lookup_sessions(
     files: RouteFiles<'_>,
 ) -> Vec<DiscoveredSessionSummary> {
     discover_sessions_impl(snap, files, false)
+}
+
+/// Full lookup with the same route snapshot that produced the route summaries.
+pub(crate) fn lookup_sessions_with_routes(
+    snap: &DiscoveryStoreSnapshot,
+    files: RouteFiles<'_>,
+) -> (Vec<DiscoveredSessionSummary>, RouteTable) {
+    let routes = discovered_route_table(files);
+    let sessions = discover_sessions_from_routes(snap, files.home_override, false, &routes, None);
+    (sessions, routes)
 }
 
 /// Completion evidence is scoped to the discovered native Codex thread, never its persona.

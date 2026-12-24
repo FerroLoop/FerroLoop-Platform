@@ -1350,6 +1350,97 @@ fn send_now_refuses_same_native_id_when_generation_changes() {
 }
 
 #[test]
+fn prompt_selection_refuses_same_thread_replacement_before_immediate_admission() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    install_route(&hub, THREAD, Uuid::now_v7());
+    let replacement = hub.clone();
+    api::before_next_prompt_codex_capture(move || {
+        install_route(&replacement, THREAD, Uuid::now_v7());
+    });
+    let (_env, listener) = queue_listener(&tmp);
+    let fixture = listener.try_clone().unwrap();
+    let (finished, response_sent) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        loop {
+            match fixture.accept() {
+                Ok((stream, _)) => {
+                    serve_queue_add_stream(stream, THREAD, |params| {
+                        Some(crate::tests::codex_queue_add_ack(params))
+                    });
+                    return true;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if !matches!(
+                        response_sent.recv_timeout(Duration::from_millis(5)),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        return false;
+                    }
+                }
+                Err(error) => panic!("test socket accept failed: {error}"),
+            }
+        }
+    });
+    let response = post(&hub, THREAD, false, false);
+    drop(finished);
+    let native_accepted = server.join().unwrap();
+    assert_eq!(
+        response["refusal_reason"], "registration_unverified",
+        "{response}"
+    );
+    assert!(!native_accepted);
+    assert_fixture_idle(&listener);
+    assert!(hub.session_queue(THREAD).is_empty());
+    assert!(observe(&hub).snapshot.is_none());
+}
+
+#[test]
+fn prompt_selection_refuses_same_thread_replacement_before_busy_queue_admission() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    install_route(&hub, THREAD, Uuid::now_v7());
+    hub.mark_session_in_flight_from_turns(THREAD, &[]);
+    let replacement = hub.clone();
+    api::before_next_prompt_codex_capture(move || {
+        install_route(&replacement, THREAD, Uuid::now_v7());
+    });
+    let (_env, listener) = queue_listener(&tmp);
+    // The legacy native alias goes through the full discovery lookup.
+    let legacy = format!("codex-{THREAD}");
+    let response = post(&hub, &legacy, false, false);
+    assert_eq!(
+        response["refusal_reason"], "registration_unverified",
+        "{response}"
+    );
+    assert_fixture_idle(&listener);
+    assert!(hub.session_queue(THREAD).is_empty());
+    assert!(hub.session_queue(&legacy).is_empty());
+    assert!(observe(&hub).snapshot.is_none());
+}
+
+#[test]
+fn prompt_selection_admits_the_same_passive_registration_once_saved() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let codex_home = tmp.path().join(".codex");
+    fs::create_dir_all(&codex_home).unwrap();
+    let _home = RestoreEnv::set("CODEX_HOME", &codex_home);
+    let index = json!({"id":THREAD,"agentName":"seat","cwd":tmp.path()});
+    fs::write(codex_home.join("session_index.jsonl"), format!("{index}\n")).unwrap();
+    assert!(capture(hub.route_files(), Some(THREAD)).unwrap().is_none());
+
+    let (_env, listener) = queue_listener(&tmp);
+    let calls = tmp.path().join("calls");
+    post_with_queue_ack(&hub, &listener, THREAD, &calls);
+    assert_eq!(fs::read_to_string(calls).unwrap().trim(), THREAD);
+    assert!(capture(hub.route_files(), Some(THREAD)).unwrap().is_some());
+}
+
+#[test]
 fn queued_send_now_refuses_replacement_of_its_admitted_codex_generation() {
     let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = private_dir();
