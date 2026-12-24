@@ -178,6 +178,45 @@ fn serve_queue_add(
     );
 }
 
+fn queue_listener(tmp: &TempDir) -> (RestoreEnv, UnixListener) {
+    let socket = tmp.path().join("control.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let env = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+    (env, listener)
+}
+
+fn post_with_queue_ack(
+    hub: &HubState,
+    listener: &UnixListener,
+    thread: &'static str,
+    calls: &Path,
+) {
+    use std::io::Write;
+
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let peer = listener.try_clone().unwrap();
+    peer.set_nonblocking(false).unwrap();
+    let calls = calls.to_owned();
+    let server = std::thread::spawn(move || {
+        serve_queue_add(peer, thread, |params| {
+            let mut calls = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&calls)
+                .unwrap();
+            writeln!(calls, "{thread}").unwrap();
+            Some(crate::tests::codex_queue_add_ack(params))
+        });
+    });
+    let result = post(hub, thread, false, false);
+    assert_eq!(result["delivery_stage"], "vendor_queued", "{result}");
+    server.join().unwrap();
+}
+
 fn record_vendor_calls(tmp: &TempDir) -> (RestoreEnv, PathBuf) {
     let calls = tmp.path().join("calls");
     let binary = tmp.path().join("codex");
@@ -406,24 +445,23 @@ fn uncertain_attempt_survives_store_owner_rebind_and_hub_restart() {
     };
     let mut original = serve(&first);
     install_route(&live, THREAD, Uuid::now_v7());
-    let binary = tmp.path().join("codex");
     let writes = tmp.path().join("writes");
-    fs::write(
-        &binary,
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$3\" >> '{}'\nexit 9\n",
-            writes.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
-    let _bin = RestoreEnv::set("FL_WIRE_CODEX_BIN", &binary);
-
+    let (_control, listener) = queue_listener(&tmp);
+    let peer = listener.try_clone().unwrap();
+    peer.set_nonblocking(false).unwrap();
+    let queue_writes = writes.clone();
+    let server = std::thread::spawn(move || {
+        serve_queue_add(peer, THREAD, |_| {
+            fs::write(&queue_writes, format!("{THREAD}\n")).unwrap();
+            None
+        });
+    });
     let first_result = post(&live, THREAD, false, false);
     assert_eq!(
         first_result["delivery_stage"], "unconfirmed",
         "{first_result}"
     );
+    server.join().unwrap();
     let before = observe(&live).unwrap().unwrap();
     assert_eq!(before.pending.len(), 1);
     let first_journal = sidecar_path(&first)
@@ -437,10 +475,6 @@ fn uncertain_attempt_survives_store_owner_rebind_and_hub_restart() {
         second.canonicalize().unwrap()
     );
 
-    let control_socket = tmp.path().join("control.sock");
-    let listener = UnixListener::bind(&control_socket).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let _control = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &control_socket);
     let assert_refused = |hub: &HubState| {
         let result = post(hub, THREAD, true, false);
         assert_eq!(result["delivery_stage"], "refused", "{result}");
@@ -635,6 +669,7 @@ fn hosted_authority_refuses_old_route_after_prepare_and_wrong_native_generation(
     let generation = Uuid::now_v7();
     install_route(&hub, THREAD, generation);
     let (_binary, calls) = record_vendor_calls(&tmp);
+    let (_control, listener) = queue_listener(&tmp);
     let original = hosted_record(THREAD, generation);
     let registration = capture(hub.route_files(), Some(THREAD)).unwrap().unwrap();
 
@@ -674,8 +709,7 @@ fn hosted_authority_refuses_old_route_after_prepare_and_wrong_native_generation(
     }
 
     save_record(&hub, &original);
-    let result = post(&hub, THREAD, false, false);
-    assert_eq!(result["delivery_stage"], "vendor_queued", "{result}");
+    post_with_queue_ack(&hub, &listener, THREAD, &calls);
     let mut expected = after_prepare.unwrap_or_default();
     expected.extend_from_slice(format!("{THREAD}\n").as_bytes());
     assert_eq!(fs::read(&calls).unwrap(), expected);
@@ -690,6 +724,7 @@ fn hosted_registration_supplies_the_exact_thread_for_a_running_record_without_on
     let generation = Uuid::now_v7();
     install_route(&hub, THREAD, generation);
     let (_binary, calls) = record_vendor_calls(&tmp);
+    let (_control, listener) = queue_listener(&tmp);
     let record = lifecycle::HostedSessionRecord {
         vendor_session_id: None,
         ..hosted_record(THREAD, generation)
@@ -720,8 +755,7 @@ fn hosted_registration_supplies_the_exact_thread_for_a_running_record_without_on
     };
     let before = stored_record();
 
-    let result = post(&hub, THREAD, false, false);
-    assert_eq!(result["delivery_stage"], "vendor_queued", "{result}");
+    post_with_queue_ack(&hub, &listener, THREAD, &calls);
     assert_eq!(fs::read_to_string(calls).unwrap(), format!("{THREAD}\n"));
     assert!(observe(&hub).unwrap().unwrap().pending.is_empty());
     assert_eq!(stored_record(), before);
@@ -735,6 +769,7 @@ fn pending_hosted_handback_blocks_the_old_route_until_the_successor_is_published
     let generation = Uuid::now_v7();
     install_route(&hub, THREAD, generation);
     let (_binary, calls) = record_vendor_calls(&tmp);
+    let (_control, listener) = queue_listener(&tmp);
     let mut predecessor = hosted_record(THREAD, generation);
     predecessor.supervisor_transfer = true;
     predecessor.runtime_spawned = true;
@@ -792,8 +827,7 @@ fn pending_hosted_handback_blocks_the_old_route_until_the_successor_is_published
     external.save(Some(&primary)).unwrap();
     save_handback(true);
 
-    let result = post(&hub, OTHER, false, false);
-    assert_eq!(result["delivery_stage"], "vendor_queued", "{result}");
+    post_with_queue_ack(&hub, &listener, OTHER, &calls);
     assert_eq!(fs::read_to_string(calls).unwrap(), format!("{OTHER}\n"));
     assert!(observe(&hub).unwrap().unwrap().pending.is_empty());
 }
@@ -804,6 +838,7 @@ fn hosted_authority_preserves_external_registrations_and_rejects_legacy_claims()
     let tmp = private_dir();
     let hub = state(&tmp);
     let (_binary, calls) = record_vendor_calls(&tmp);
+    let (_control, listener) = queue_listener(&tmp);
     let path = hub.route_files().primary();
     let mut external = RouteTable::default();
     external.upsert_explicit(
@@ -812,8 +847,7 @@ fn hosted_authority_preserves_external_registrations_and_rejects_legacy_claims()
         stamp::now(),
     );
     external.save(Some(&path)).unwrap();
-    let result = post(&hub, OTHER, false, false);
-    assert_eq!(result["delivery_stage"], "vendor_queued", "{result}");
+    post_with_queue_ack(&hub, &listener, OTHER, &calls);
     hub.clear_session_in_flight(OTHER);
 
     let mut incumbent = hosted_record(THREAD, Uuid::now_v7());
@@ -834,8 +868,7 @@ fn hosted_authority_preserves_external_registrations_and_rejects_legacy_claims()
         stamp::now(),
     );
     external.save(Some(&path)).unwrap();
-    let result = post(&hub, OTHER, false, false);
-    assert_eq!(result["delivery_stage"], "vendor_queued", "{result}");
+    post_with_queue_ack(&hub, &listener, OTHER, &calls);
     assert_eq!(
         fs::read_to_string(&calls).unwrap(),
         format!("{OTHER}\n{OTHER}\n")
