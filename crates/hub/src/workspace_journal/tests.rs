@@ -3014,6 +3014,114 @@ fn bulk_compact_accepts_codex_discovered_from_an_empty_saved_table() {
 }
 
 #[test]
+fn bulk_compact_does_not_restore_a_route_unregistered_during_discovery() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let path = hub.route_files().primary();
+    let original = VendorRoute::codex(THREAD.into(), None);
+    let refreshed = VendorRoute::codex(THREAD.into(), Some(tmp.path().into()));
+    let mut table = RouteTable::default();
+    table.upsert("seat", original.clone(), fl_core::At::from_unix_millis(1));
+    assert!(!table.get("seat").unwrap().explicit);
+    table.save(Some(&path)).unwrap();
+
+    let codex_home = tmp.path().join(".codex");
+    fs::create_dir(&codex_home).unwrap();
+    let _home = RestoreEnv::set("CODEX_HOME", &codex_home);
+    let index = json!({"id":THREAD,"agentName":"seat","cwd":tmp.path()});
+    fs::write(codex_home.join("session_index.jsonl"), format!("{index}\n")).unwrap();
+
+    let route_path = path.clone();
+    crate::discovery::before_next_bulk_compact_save(move |scanned| {
+        assert_eq!(scanned.get("seat").unwrap().route, refreshed);
+        // Same locked route mutation as Wire unregister, with no session tombstone.
+        let _writer = RouteTable::lock_registration_file(&route_path).unwrap();
+        let mut live = RouteTable::load_for_write(Some(&route_path)).unwrap();
+        assert_eq!(live.entries.remove("seat").unwrap().route, original);
+        live.save(Some(&route_path)).unwrap();
+    });
+
+    drop(journal(&hub));
+    let socket = tmp.path().join("no-native-control.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+
+    let response = CompactEntry::Bulk.call(&hub);
+    let native_connection = listener.accept().map(|_| ());
+    let saved = RouteTable::load_for_write(Some(&path)).unwrap();
+    assert!(
+        matches!(native_connection, Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+            && saved.entries.is_empty(),
+        "stale Compact reached native control or restored a route: {response}, saved: {:?}",
+        saved.entries,
+    );
+    assert_eq!(
+        response["results"],
+        json!([{"session_id": THREAD, "ok": false, "error": Refusal::Route.to_string()}])
+    );
+}
+
+#[test]
+fn bulk_compact_scan_keeps_a_concurrent_replacement_and_saves_unaffected_discovery() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let path = hub.route_files().primary();
+    let mut base = RouteTable::default();
+    base.upsert(
+        "seat",
+        VendorRoute::codex(THREAD.into(), None),
+        fl_core::At::from_unix_millis(1),
+    );
+    base.save(Some(&path)).unwrap();
+
+    let codex_home = tmp.path().join(".codex");
+    fs::create_dir(&codex_home).unwrap();
+    let _home = RestoreEnv::set("CODEX_HOME", &codex_home);
+    let old_alias = Uuid::parse_str(THREAD).unwrap().simple().to_string();
+    let independent = Uuid::now_v7().to_string();
+    let index: String = [
+        (THREAD, "seat"),
+        (&old_alias, "old-alias"),
+        (OTHER, "new-alias"),
+        (&independent, "independent"),
+    ]
+    .into_iter()
+    .map(|(id, name)| format!("{}\n", json!({"id":id,"agentName":name,"cwd":tmp.path()})))
+    .collect();
+    fs::write(codex_home.join("session_index.jsonl"), index).unwrap();
+
+    let route_path = path.clone();
+    let replacement = VendorRoute::codex(OTHER.into(), None);
+    let concurrent = replacement.clone();
+    crate::discovery::before_next_bulk_compact_save(move |scanned| {
+        assert_eq!(scanned.entries.len(), 4);
+        let _writer = RouteTable::lock_registration_file(&route_path).unwrap();
+        let mut live = RouteTable::load_for_write(Some(&route_path)).unwrap();
+        live.upsert("seat", concurrent, fl_core::At::from_unix_millis(2));
+        live.save(Some(&route_path)).unwrap();
+    });
+
+    let targets = crate::discovery::bulk_compact_targets(&Default::default(), hub.route_files());
+    let saved = RouteTable::load_for_write(Some(&path)).unwrap();
+    assert_eq!(saved.entries.len(), 2);
+    assert_eq!(saved.get("seat").unwrap().route, replacement);
+    let unaffected = saved.get("independent").unwrap();
+    assert_eq!(
+        unaffected.route,
+        VendorRoute::codex(independent.clone(), Some(tmp.path().into()))
+    );
+    assert!(targets.iter().any(|(id, _, entry)| {
+        id == &independent
+            && entry
+                .as_ref()
+                .is_some_and(|entry| entry.same_registration_identity(unaffected))
+    }));
+}
+
+#[test]
 fn bulk_compact_refuses_replaced_registration_before_workspace_admission() {
     let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for (replacement, unavailable) in [

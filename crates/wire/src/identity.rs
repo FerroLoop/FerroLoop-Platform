@@ -3254,7 +3254,36 @@ impl RouteTable {
 
     /// Merge a daemon dispatch snapshot without restoring a route concurrently unregistered
     /// from the daemon. Hub scan reconciliation retains its existing merge semantics above.
-    pub fn merge_daemon_dispatch_result(&mut self, base: &Self, mut working: Self) {
+    pub fn merge_daemon_dispatch_result(&mut self, base: &Self, working: Self) {
+        self.merge_scan_preserving_concurrent_edits(base, working, |route| {
+            route
+                .session_identity()
+                .map(|(kind, id)| (kind, id.to_owned()))
+        });
+    }
+
+    /// Reconcile discovery before exact dispatch, treating different UUID spellings of a
+    /// Codex thread as the same native session for concurrent edit protection.
+    pub fn merge_exact_dispatch_scan(&mut self, base: &Self, scanned: Self) {
+        self.merge_scan_preserving_concurrent_edits(base, scanned, |route| {
+            let (kind, id) = route.session_identity()?;
+            let id = if let VendorRoute::Codex { .. } = route
+                && let Ok(thread) = uuid::Uuid::parse_str(id)
+            {
+                thread.to_string()
+            } else {
+                id.to_owned()
+            };
+            Some((kind, id))
+        });
+    }
+
+    fn merge_scan_preserving_concurrent_edits(
+        &mut self,
+        base: &Self,
+        mut working: Self,
+        session_key: impl Fn(&VendorRoute) -> Option<(&'static str, String)>,
+    ) {
         // A scan made on the working copy counts for the live table too.
         self.last_discovery = self.last_discovery.max(working.last_discovery);
         // A concurrently changed persona can own either its old or new session. Protect both
@@ -3264,12 +3293,7 @@ impl RouteTable {
             .iter()
             .chain(self.entries.iter())
             .filter(|(key, _)| base.entries.get(*key) != self.entries.get(*key))
-            .filter_map(|(_, entry)| {
-                entry
-                    .route
-                    .session_identity()
-                    .map(|(kind, id)| (kind, id.to_owned()))
-            })
+            .filter_map(|(_, entry)| session_key(&entry.route))
             .collect();
         for (key, base_entry) in &base.entries {
             if !working.entries.contains_key(key) && self.entries.get(key) == Some(base_entry) {
@@ -3278,10 +3302,8 @@ impl RouteTable {
         }
         working.entries.retain(|key, entry| {
             self.entries.get(key) == base.entries.get(key)
-                && !entry
-                    .route
-                    .session_identity()
-                    .is_some_and(|(kind, id)| changed_sessions.contains(&(kind, id.to_owned())))
+                && !session_key(&entry.route)
+                    .is_some_and(|identity| changed_sessions.contains(&identity))
         });
         self.merge_external_codex_registration_revocations(base, &working);
         self.merge_newer(working);
