@@ -6891,6 +6891,7 @@ fn dispatch_operator_prompt_with_intent_for_session(
     sender_name: &str,
     body: &str,
     intent: OperatorPromptIntent,
+    authenticated_peer: bool,
     intended_codex_thread_id: Option<&str>,
     claude_terminal: bool,
     claude_binding: Option<&fl_wire::vendor_adapter::ClaudeRegistrationBinding>,
@@ -7014,17 +7015,22 @@ fn dispatch_operator_prompt_with_intent_for_session(
                 terminal_error = Some(OperatorPromptError::Steer(error));
                 return Err(PushError::Failed(message));
             }
-            if let Err(error) = require_intended_vendor(route, intended_vendor) {
-                let message = error.to_string();
-                terminal_error = Some(error);
-                return Err(PushError::Failed(message));
-            }
+            let vendor_check = require_intended_vendor(route, intended_vendor);
+            // Owners and the observer can rescan for the exact thread before
+            // applying the vendor fence. An authenticated peer request must
+            // refuse a different vendor immediately.
             if codex_mismatch
                 && intended_codex_thread_id.is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+                && (!authenticated_peer || vendor_check.is_ok())
             {
                 return Err(PushError::NotConnected(
                     "resolved route does not serve the intended Codex thread".into(),
                 ));
+            }
+            if let Err(error) = vendor_check {
+                let message = error.to_string();
+                terminal_error = Some(error);
+                return Err(PushError::Failed(message));
             }
             if let (Some(thread), Some(claim)) = (actual_thread, claim.as_deref_mut()) {
                 let blocked = match claim_rediscovered_codex_peer(state, claim, session_id, thread)
@@ -7163,6 +7169,7 @@ fn dispatch_queued_operator_prompt_with_intent_for_session(
     sender_name: &str,
     body: &str,
     intent: OperatorPromptIntent,
+    authenticated_peer: bool,
     intended_codex_thread_id: Option<&str>,
     claude_terminal: bool,
     claude_binding: Option<&fl_wire::vendor_adapter::ClaudeRegistrationBinding>,
@@ -7199,6 +7206,7 @@ fn dispatch_queued_operator_prompt_with_intent_for_session(
         sender_name,
         body,
         intent,
+        authenticated_peer,
         intended_codex_thread_id,
         claude_terminal,
         claude_binding,
@@ -7675,6 +7683,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                 &item.by,
                 &item.effective_body,
                 OperatorPromptIntent::Ordinary,
+                false,
                 item.intended_codex_thread_id.as_deref(),
                 item.claude_terminal,
                 item.claude_binding.as_ref(),
@@ -7941,6 +7950,7 @@ fn handle_post_queued_prompt_send_now(
             &item.by,
             &item.effective_body,
             operator_prompt_intent(authority, true),
+            !authority.is_owner(),
             intended_codex_thread_id,
             item.claude_terminal,
             item.claude_binding.as_ref(),
@@ -8634,6 +8644,13 @@ fn handle_post_session_prompt(
             .strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)
             .map(str::to_string),
     };
+    let intended_vendor = intended_vendor.or_else(|| {
+        (!authority.is_owner()
+            && observed_target.is_some_and(|session| {
+                session.id == canonical_session_id && session.adapter == codex_route::VENDOR_ID
+            }))
+        .then(|| codex_route::VENDOR_ID.to_owned())
+    });
     let mut files = TranscriptReads::default();
     let codex_rollout = crate::discovery::codex_rollout_path(&canonical_session_id, &sessions);
     let codex_legacy_key = exact_codex_legacy_queue_key(state, &sessions, &canonical_session_id)
@@ -8734,6 +8751,7 @@ fn handle_post_session_prompt(
         &sender_name,
         &effective_body,
         operator_prompt_intent(authority, payload.send_now),
+        !authority.is_owner(),
         intended_codex_thread_id.as_deref(),
         claude_binding.is_some(),
         claude_binding.as_ref(),
@@ -18069,11 +18087,12 @@ mod claude_registration_binding_tests {
             "owner",
             "hello",
             OperatorPromptIntent::OwnerSendNow,
+            false,
             Some("original-codex-thread"),
             false,
             None,
             None,
-            None,
+            Some("codex"),
             &mut CodexDispatchEvidence::new("test", None),
             None,
         );
@@ -18093,6 +18112,7 @@ mod claude_registration_binding_tests {
             "owner",
             "hello",
             OperatorPromptIntent::Ordinary,
+            false,
             None,
             false,
             None,
@@ -18132,6 +18152,7 @@ mod claude_registration_binding_tests {
             "owner",
             "hello",
             OperatorPromptIntent::OwnerSendNow,
+            false,
             None,
             false,
             None,
@@ -18171,6 +18192,7 @@ mod claude_registration_binding_tests {
                 "owner",
                 "hello",
                 OperatorPromptIntent::Ordinary,
+                false,
                 None,
                 true,
                 Some(&binding),
@@ -18190,6 +18212,7 @@ mod claude_registration_binding_tests {
                 "owner",
                 "hello",
                 OperatorPromptIntent::OwnerSendNow,
+                false,
                 None,
                 true,
                 Some(&binding),
@@ -18427,15 +18450,30 @@ mod claude_registration_binding_tests {
 
     #[test]
     fn peer_direct_vendor_refusal_precedes_pinned_codex_fallback() {
-        assert_peer_vendor_refusal_precedes_pinned_codex_fallback(false);
+        assert_peer_vendor_refusal_precedes_pinned_codex_fallback(false, Some("codex:ada"));
     }
 
     #[test]
     fn peer_queued_vendor_refusal_precedes_pinned_codex_fallback() {
-        assert_peer_vendor_refusal_precedes_pinned_codex_fallback(true);
+        assert_peer_vendor_refusal_precedes_pinned_codex_fallback(true, Some("codex:ada"));
     }
 
-    fn assert_peer_vendor_refusal_precedes_pinned_codex_fallback(queued: bool) {
+    #[test]
+    fn peer_bare_direct_vendor_refusal_leaves_no_delivery_evidence() {
+        for target in [Some("ada"), None] {
+            assert_peer_vendor_refusal_precedes_pinned_codex_fallback(false, target);
+        }
+    }
+
+    #[test]
+    fn peer_bare_queued_vendor_refusal_uses_admitted_codex_evidence() {
+        assert_peer_vendor_refusal_precedes_pinned_codex_fallback(true, Some("ada"));
+    }
+
+    fn assert_peer_vendor_refusal_precedes_pinned_codex_fallback(
+        queued: bool,
+        target: Option<&str>,
+    ) {
         let (tmp, state, listener, native) = legacy_peer_socket_fixture();
         let primary = tmp.path().join(".cache/agent-bus/routes.json");
         let replacement = serde_json::from_slice::<RouteTable>(&fs::read(&primary).unwrap())
@@ -18453,11 +18491,13 @@ mod claude_registration_binding_tests {
         let peer = HubAuthority::Peer {
             agent: Some("fiona".into()),
         };
+        let target = target.unwrap_or(&native);
+        let mut events = state.subscribe();
         let request = HttpRequest::new("POST", "/unused")
             .with_json_body(&json!({"prompt": "pinned prompt", "send_now": !queued}));
         let response = if queued {
             state.mark_session_in_flight_from_turns(&native, &[]);
-            let submitted = handle_post_session_prompt(&state, &peer, "codex:ada", &request);
+            let submitted = handle_post_session_prompt(&state, &peer, target, &request);
             assert_eq!(submitted.status, 200);
             let receipt = submitted.json_value().unwrap();
             assert_eq!(receipt["queued"], true, "{receipt}");
@@ -18468,11 +18508,12 @@ mod claude_registration_binding_tests {
                 Some(native.as_str())
             );
             assert_eq!(row.intended_vendor.as_deref(), Some("codex"));
+            state.clear_session_in_flight(&native);
             before_next_prompt_dispatch(move || write(&primary, &replacement));
             handle_post_queued_prompt_send_now(&state, &peer, &native, id)
         } else {
             before_next_prompt_dispatch(move || write(&primary, &replacement));
-            handle_post_session_prompt(&state, &peer, "codex:ada", &request)
+            handle_post_session_prompt(&state, &peer, target, &request)
         };
         assert_eq!(response.status, 200, "{:?}", response.json_value());
         let receipt = response.json_value().unwrap();
@@ -18480,12 +18521,132 @@ mod claude_registration_binding_tests {
         assert_eq!(receipt["delivered"], false);
         assert_eq!(receipt["delivery_stage"], "refused", "{receipt}");
         assert_eq!(receipt["refusal_reason"], "target_unverified");
+        assert_eq!(receipt["status"], "delivery_failed");
+        assert!(
+            !state
+                .prompt_queues
+                .lock()
+                .unwrap()
+                .in_flight
+                .contains_key(&native)
+        );
+        while let Ok(frame) = events.try_recv() {
+            assert_ne!(frame.event, "prompt_sent");
+        }
         if queued {
             assert_eq!(
                 state.session_queue(&native)[0].delivery_state,
                 crate::QueuedDeliveryState::Refused
             );
         }
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    }
+
+    #[test]
+    fn owner_ordinary_codex_mismatch_can_rescan() {
+        let (tmp, state, _path, mut entry, binding) = fixture();
+        let primary = tmp.path().join(".cache/agent-bus/routes.json");
+        fs::create_dir_all(primary.parent().unwrap()).unwrap();
+        let socket = tmp.path().join("stale.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        entry.route = VendorRoute::Webhook {
+            socket_path: socket,
+        };
+        entry.hosted_id = None;
+        write(&primary, &entry);
+        crate::discovery::note_route_file_scan(state.route_files(), std::time::Instant::now());
+
+        let native = binding.native_session();
+        let (result, costs) = crate::discovery::cost_counters::measure(|| {
+            dispatch_operator_prompt_with_intent_for_session(
+                &state,
+                Some("ada"),
+                native,
+                "fiona",
+                "ordinary owner prompt",
+                OperatorPromptIntent::Ordinary,
+                false,
+                Some(native),
+                false,
+                None,
+                None,
+                Some("codex"),
+                &mut CodexDispatchEvidence::new(native, None),
+                None,
+                false,
+            )
+        });
+        assert!(matches!(
+            result,
+            Err(OperatorPromptError::Push(PushError::NotConnected(_)))
+        ));
+        assert_eq!(costs.route_scans, 1);
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    }
+
+    #[test]
+    fn observer_rescans_to_exact_codex_route_for_historical_item() {
+        let (tmp, mut state, _path, mut codex, binding) = fixture();
+        state.store_backend = Some(fl_store::BackendKind::Redb);
+        let primary = tmp.path().join(".cache/agent-bus/routes.json");
+        fs::create_dir_all(primary.parent().unwrap()).unwrap();
+        let native = binding.native_session();
+        codex.route = VendorRoute::Codex {
+            thread_id: native.to_owned(),
+            cwd: Some(tmp.path().into()),
+        };
+        codex.hosted_id = None;
+        write(&primary, &codex);
+        let (item, _) = state.enqueue_session_prompt(
+            native,
+            Some("ada".into()),
+            "queued".into(),
+            "queued".into(),
+            "fiona".into(),
+            vec![],
+        );
+        let historical: crate::QueuedOperatorPrompt =
+            serde_json::from_value(serde_json::to_value(&item).unwrap()).unwrap();
+        assert!(!historical.admitted_current);
+        assert_eq!(historical.intended_codex_thread_id.as_deref(), Some(native));
+        assert!(historical.intended_vendor.is_none());
+        state
+            .prompt_queues
+            .lock()
+            .unwrap()
+            .queues
+            .insert(native.to_owned(), vec![historical]);
+
+        let socket = tmp.path().join("stale.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut stale = codex;
+        stale.explicit = false;
+        stale.route = VendorRoute::Webhook {
+            socket_path: socket,
+        };
+        let index = tmp.path().join(".codex/session_index.jsonl");
+        fs::create_dir_all(index.parent().unwrap()).unwrap();
+        let index_row = json!({"id":native, "agentName":"Ada", "cwd":tmp.path()});
+        let published = primary.clone();
+        before_next_prompt_dispatch(move || {
+            write(&primary, &stale);
+            fs::write(&index, format!("{index_row}\n")).unwrap();
+            let home = index.parent().unwrap().parent().unwrap();
+            crate::discovery::note_route_file_scan(
+                RouteFiles::for_home(Some(home)),
+                std::time::Instant::now(),
+            );
+        });
+
+        reset_queued_delivery_calls();
+        let _delivery = stub_queued_delivery_success();
+        drain_ready_session_queues(&state);
+        assert_eq!(queued_delivery_calls(), 1);
+        assert!(state.session_queue(native).is_empty());
+        let scanned = RouteTable::load(Some(&published));
+        assert!(scanned.get("ada").unwrap().route.matches_session_id(native));
         assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
     }
 
@@ -18744,6 +18905,7 @@ mod claude_registration_binding_tests {
             "owner",
             "hello",
             OperatorPromptIntent::Ordinary,
+            false,
             None,
             true,
             Some(&binding),
@@ -18770,6 +18932,7 @@ mod claude_registration_binding_tests {
                 "owner",
                 "hello",
                 intent,
+                false,
                 None,
                 true,
                 Some(&binding),
@@ -18991,6 +19154,7 @@ mod claude_registration_binding_tests {
             &restored.by,
             &restored.effective_body,
             OperatorPromptIntent::OwnerSendNow,
+            false,
             None,
             restored.claude_terminal,
             restored.claude_binding.as_ref(),
