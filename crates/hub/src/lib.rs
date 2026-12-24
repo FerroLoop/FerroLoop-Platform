@@ -12,7 +12,6 @@ pub mod auth;
 mod balance_api;
 mod boot_reconcile;
 pub mod cloud_adapters;
-mod codex_prompt_journal;
 pub mod commands;
 mod context_window;
 mod direct_quota;
@@ -61,9 +60,11 @@ mod vendors_api;
 mod version_api;
 mod warrants;
 mod watch_api;
+mod workspace_journal;
 pub mod ws;
 mod ws_accept;
 
+use api::prompt_delivery;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -93,7 +94,6 @@ pub use auth::{
     mint_pairing_code_in_store, pairing_state_slug, resolve_owner_token, resolve_peer_token,
     session_state_slug, sha256_hex, try_generate_hex_token,
 };
-pub use codex_prompt_journal::{CodexJournalAction, CodexJournalStatus, codex_journal};
 pub use discovery::{
     ContextWindowSource, DiscoveredHostedLaunch, DiscoveredSessionSummary, QuotaWindowUsage,
     SessionContextUsage, SessionQuotaUsage, TranscriptToolCall, TranscriptTurn, WorkspaceArchScan,
@@ -118,6 +118,7 @@ pub use nodes::{
 pub use terminal::{TerminalManager, TerminalSession};
 pub use vault_consumers_api::{GithubAppKeys, VaultConsumerConfig};
 pub use vendors_api::set_global_catalog_adapters;
+pub use workspace_journal::{CodexJournalAction, CodexJournalStatus, codex_journal};
 pub use ws::{ConnectionLimits, HubServer, HubWsClient, compute_accept_key, try_parse_ws_frame};
 
 /// Default listen address for `fl hub serve` (`127.0.0.1:8420`, spec §2.1).
@@ -480,15 +481,10 @@ impl SessionDispatchGuard<'_> {
         let observed = input
             .codex_registration
             .as_deref()
-            .ok_or(DirectQueueRefusal::Codex(
-                codex_prompt_journal::Refusal::Route,
-            ))?;
-        let _route = codex_prompt_journal::lock_queue_registration(
-            self.state.route_files(),
-            native,
-            observed,
-        )
-        .map_err(DirectQueueRefusal::Codex)?;
+            .ok_or(DirectQueueRefusal::Codex(prompt_delivery::Refusal::Route))?;
+        let _route =
+            prompt_delivery::lock_queue_registration(self.state.route_files(), native, observed)
+                .map_err(DirectQueueRefusal::Codex)?;
         self.state
             .prompt_queues
             .lock()
@@ -648,7 +644,7 @@ pub(crate) enum DirectPromptDecision<'a> {
 pub(crate) enum DirectQueueRefusal {
     Full { refused_drafts_hold_room: bool },
     PromptTooLarge,
-    Codex(codex_prompt_journal::Refusal),
+    Codex(prompt_delivery::Refusal),
 }
 
 impl QueuedOperatorPrompt {
@@ -811,9 +807,7 @@ impl PromptQueueState {
     ) -> Result<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>), DirectQueueRefusal> {
         // A queued Codex prompt must carry its admission-time registration.
         if input.intended_codex_thread_id.is_some() && input.codex_registration.is_none() {
-            return Err(DirectQueueRefusal::Codex(
-                codex_prompt_journal::Refusal::Route,
-            ));
+            return Err(DirectQueueRefusal::Codex(prompt_delivery::Refusal::Route));
         }
         if !self.has_room(session_key) {
             return Err(DirectQueueRefusal::Full {
@@ -1572,7 +1566,7 @@ impl HubState {
                 .map(str::to_string),
         };
         let codex_registration =
-            codex_prompt_journal::capture(self.route_files(), intended_codex_thread_id.as_deref())
+            prompt_delivery::capture(self.route_files(), intended_codex_thread_id.as_deref())
                 .ok()
                 .flatten()
                 .map(Arc::new);
@@ -1805,7 +1799,7 @@ impl HubState {
 
         // Recheck queue state in route -> queue order. The first attempt released
         // the queue mutex before waiting for the route writer.
-        let _route = match codex_prompt_journal::lock_queue_registration(
+        let _route = match prompt_delivery::lock_queue_registration(
             self.route_files(),
             input
                 .intended_codex_thread_id

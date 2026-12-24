@@ -862,7 +862,7 @@ fn a_completed_move_keeps_the_full_pending_budget() {
 
 #[test]
 fn stage_refuses_an_oversized_witness_before_replacing_the_primary() {
-    use super::super::{Intent, IntentStatus, MAX_THREAD_ID, Refusal, bounded_json};
+    use super::super::{Intent, IntentStatus, MAX_THREAD_ID, StageError, bounded_json};
 
     let fixture = Fixture::new();
     let operation = fixture.prepare();
@@ -904,7 +904,7 @@ fn stage_refuses_an_oversized_witness_before_replacing_the_primary() {
     );
     assert!(matches!(
         opened.stage(&thread_id, "a".repeat(64)),
-        Err(Refusal::Unavailable)
+        Err(StageError::Unavailable)
     ));
     assert_eq!(fixture.evidence(), earlier);
     assert_eq!(

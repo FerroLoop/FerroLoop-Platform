@@ -216,7 +216,7 @@ pub(crate) fn handle_prompt_queue(state: &HubState, authority: &HubAuthority) ->
         native_claim_refusals,
         legacy_registration_refusals,
     } = observe_recorded_refusals(&primary, fallback.as_deref());
-    let codex_journal = crate::codex_prompt_journal::observe(state);
+    let codex_journal = crate::workspace_journal::observe(state);
     let Ok(guard) = state.prompt_queues.lock() else {
         return HttpResponse::json(503, json!({ "error": "prompt queue evidence unavailable" }));
     };

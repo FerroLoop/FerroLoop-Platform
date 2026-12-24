@@ -1,5 +1,7 @@
 //! Versioned `/api/v1/*` JSON REST API and static `FerroDeck` asset / SPA serving (spec §2.3, §3).
 
+pub(crate) mod prompt_delivery;
+
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -6713,7 +6715,7 @@ enum OperatorPromptError {
     #[error("{0}")]
     CodexQueueUnconfirmed(String),
     #[error("{0}")]
-    CodexJournal(crate::codex_prompt_journal::Refusal),
+    CodexJournal(prompt_delivery::Refusal),
     #[error("Claude terminal delivery refused: {}; re-register and resubmit", .0.trim_end_matches("; re-register and resubmit"))]
     ClaudeRefused(String),
     #[error("{0}")]
@@ -6927,8 +6929,8 @@ fn capture_codex_prompt_registration(
     files: RouteFiles<'_>,
     thread: Option<&str>,
     selected: Option<&RouteEntry>,
-) -> Result<Option<std::sync::Arc<RouteEntry>>, crate::codex_prompt_journal::Refusal> {
-    use crate::codex_prompt_journal::{Refusal, capture};
+) -> Result<Option<std::sync::Arc<RouteEntry>>, prompt_delivery::Refusal> {
+    use prompt_delivery::{Refusal, capture};
 
     let current = capture(files, thread)?;
     let Some(selected) = selected else {
@@ -6967,7 +6969,7 @@ fn dispatch_operator_prompt_with_intent_for_session(
     mut claim: Option<&mut crate::SessionDispatchGuard<'_>>,
     #[cfg(test)] queued: bool,
 ) -> Result<OperatorPromptOutcome, OperatorPromptError> {
-    use crate::codex_prompt_journal::{self, DispatchError, Refusal};
+    use prompt_delivery::{DispatchError, Refusal};
     let mut observed_codex = if claude_terminal
         || codex_evidence.from_queue
         || codex_evidence.registration.is_some()
@@ -7241,7 +7243,7 @@ fn dispatch_operator_prompt_with_intent_for_session(
                 let delivery = match &observed_codex {
                     Ok(None) => Err(DispatchError::Refused(Refusal::Route)),
                     Ok(Some(observed)) => {
-                        codex_prompt_journal::dispatch(state, observed, route, body, intent)
+                        prompt_delivery::dispatch(state, observed, route, body, intent)
                     }
                     Err(refusal) => Err(DispatchError::Refused(refusal.clone())),
                 };
@@ -7543,8 +7545,8 @@ fn complete_operator_queue_item(
             None,
         ),
         Err(OperatorPromptError::CodexJournal(
-            refusal @ (crate::codex_prompt_journal::Refusal::RouteBusy
-            | crate::codex_prompt_journal::Refusal::WorkspaceBusy),
+            refusal @ (prompt_delivery::Refusal::RouteBusy
+            | prompt_delivery::Refusal::WorkspaceBusy),
         )) if auto_drain => {
             state.finish_queued_prompt(key, id, Err(PushError::NotConnected(refusal.to_string())))
         }
@@ -7596,7 +7598,7 @@ fn dispatch_operator_prompt_for_session(
         if route.codex_binding().is_some()
             && ferrohost_codex_terminal::delivery::is_compact_command(effective_body)
         {
-            let _workspace = crate::codex_prompt_journal::admit_control(state)
+            let _workspace = prompt_delivery::admit_control(state)
                 .map_err(|refusal| PushError::Failed(refusal.to_string()))?;
             push_operator_prompt_to_route(route, sender_name, effective_body)?;
             return Ok(OperatorPromptOutcome::CompactionAccepted);
@@ -10329,10 +10331,10 @@ fn compact_session(
     codex_registration: Option<&fl_wire::identity::RouteEntry>,
 ) -> Result<(), String> {
     if let Some(observed) = codex_registration {
-        use crate::codex_prompt_journal::{self, DispatchError};
+        use prompt_delivery::DispatchError;
         // Direct Compact validates the registration and holds its writer guard
         // through workspace admission and the native RPC.
-        return codex_prompt_journal::dispatch(
+        return prompt_delivery::dispatch(
             state,
             observed,
             &observed.route,
@@ -10350,7 +10352,7 @@ fn compact_session(
         if route.codex_binding().is_some() {
             // A newly discovered Codex route has no registration pinned by bulk selection.
             return Err(PushError::Failed(
-                crate::codex_prompt_journal::Refusal::Route.to_string(),
+                prompt_delivery::Refusal::Route.to_string(),
             ));
         }
         push_operator_prompt_to_route(route, actor, "/compact")

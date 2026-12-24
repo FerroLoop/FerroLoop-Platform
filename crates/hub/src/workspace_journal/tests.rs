@@ -1,10 +1,21 @@
 use super::*;
+use crate::lifecycle::LifecycleError;
 use crate::{
     TMUX_ENV_LOCK,
-    api::{self, HttpRequest},
+    api::{
+        self, HttpRequest,
+        prompt_delivery::{
+            AFTER_DISPATCH_LIFECYCLE, DispatchError, Refusal, admit_control, capture, dispatch,
+            lifecycle_authorizes,
+        },
+    },
     handle_http_request, lifecycle,
 };
-use fl_core::{AgentRegistry, AgentRole, RegisterAgentArgs};
+use fl_core::{AgentRegistry, AgentRole, RegisterAgentArgs, StateConcern, StateScope, StateStore};
+use fl_wire::{
+    dispatcher::OperatorPromptIntent,
+    identity::{RouteTable, VendorRoute},
+};
 use serde_json::{Value, json};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -341,7 +352,7 @@ fn unwritten_store_and_default_backend_alias_share_one_journal() {
     );
     assert!(matches!(
         journal(&hub).stage(THREAD, "b".repeat(64)),
-        Err(Refusal::Pending)
+        Err(StageError::Pending)
     ));
 }
 
@@ -2010,7 +2021,7 @@ fn journal_bounds_and_idempotent_settlement_preserve_a_new_attempt() {
     assert_eq!(mode(""), 0o700);
     assert!(matches!(
         journal.stage(THREAD, "b".repeat(64)),
-        Err(Refusal::Pending)
+        Err(StageError::Pending)
     ));
 
     journal.settle(&first).unwrap();
@@ -2031,7 +2042,7 @@ fn journal_bounds_and_idempotent_settlement_preserve_a_new_attempt() {
     checkpoint.publish(&journal.authority).unwrap();
     assert!(matches!(
         journal.stage(OTHER, "c".repeat(64)),
-        Err(Refusal::Unavailable)
+        Err(StageError::Unavailable)
     ));
     assert_eq!(
         saved_checkpoint(&journal).snapshot.pending.len(),
@@ -2157,7 +2168,7 @@ fn restore_guard_on_served_owner_and_exclusive_handoff_both_fence_admission_only
     let reopened = journal(&hub);
     assert!(matches!(
         reopened.stage(THREAD, "b".repeat(64)),
-        Err(Refusal::Pending)
+        Err(StageError::Pending)
     ));
 }
 
