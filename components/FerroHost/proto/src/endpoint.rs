@@ -273,6 +273,16 @@ impl HostEndpoint {
         }
     }
 
+    /// Prepare the private Unix socket parent using the Host's endpoint checks.
+    #[cfg(unix)]
+    pub fn prepare_unix_socket_parent(&self) -> Result<(), HostError> {
+        let Self::Unix(path) = self else {
+            return Err(HostError::ParentDenied);
+        };
+        Self::unix(path)?;
+        crate::transport::unix::canonical_socket(path).map(|_| ())
+    }
+
     pub fn socket_path(&self) -> &Path {
         match self {
             Self::Unix(path) => path,

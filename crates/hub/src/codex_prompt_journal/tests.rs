@@ -247,6 +247,122 @@ fn hosted_authority_refuses_old_route_after_prepare_and_wrong_native_generation(
 }
 
 #[test]
+fn hosted_registration_supplies_the_exact_thread_for_a_running_record_without_one() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let generation = Uuid::now_v7();
+    install_route(&hub, THREAD, generation);
+    let (_binary, calls) = record_vendor_calls(&tmp);
+    let record = lifecycle::HostedSessionRecord {
+        vendor_session_id: None,
+        ..hosted_record(THREAD, generation)
+    };
+    save_record(
+        &hub,
+        &lifecycle::HostedSessionRecord {
+            hydration_generation: Some(Uuid::now_v7().to_string()),
+            ..record.clone()
+        },
+    );
+    let result = post(&hub, THREAD, false, false);
+    assert_eq!(result["delivery_stage"], "refused", "{result}");
+    assert!(!calls.exists());
+    assert!(observe(&hub).unwrap().is_none());
+
+    save_record(&hub, &record);
+    let stored_record = || {
+        hub.open_store()
+            .unwrap()
+            .get_state_by_key(
+                &StateScope::Workspace,
+                StateConcern::Runtime,
+                &lifecycle::hosted_session_slug(&record.session_id),
+            )
+            .unwrap()
+            .unwrap()
+    };
+    let before = stored_record();
+
+    let result = post(&hub, THREAD, false, false);
+    assert_eq!(result["delivery_stage"], "vendor_queued", "{result}");
+    assert_eq!(fs::read_to_string(calls).unwrap(), format!("{THREAD}\n"));
+    assert!(observe(&hub).unwrap().unwrap().pending.is_empty());
+    assert_eq!(stored_record(), before);
+}
+
+#[test]
+fn pending_hosted_handback_blocks_the_old_route_until_the_successor_is_published() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let generation = Uuid::now_v7();
+    install_route(&hub, THREAD, generation);
+    let (_binary, calls) = record_vendor_calls(&tmp);
+    let mut predecessor = hosted_record(THREAD, generation);
+    predecessor.supervisor_transfer = true;
+    predecessor.runtime_spawned = true;
+    save_record(&hub, &predecessor);
+    let primary = hub.route_files().primary();
+    let route = |thread_id: &str| VendorRoute::codex(thread_id.into(), Some(tmp.path().into()));
+    let assignment = format!("urn:uuid:{}", Uuid::now_v7());
+    let save_handback = |published| {
+        let recovery = serde_json::from_value::<lifecycle::HostedRespawnState>(json!({
+            "handback": {
+                "generation": generation,
+                "predecessor": THREAD,
+                "successor": OTHER,
+                "successor_route": route(OTHER),
+                "assignment": assignment,
+                "predecessor_route": route(THREAD),
+                "primary": primary,
+                "runtime_released": published,
+                "published": published,
+            }
+        }))
+        .unwrap();
+        lifecycle::save_hosted_respawn_state(
+            &*hub.open_store().unwrap(),
+            "codex:seat",
+            &recovery,
+            "fixture",
+        )
+        .unwrap();
+    };
+
+    save_handback(false);
+    let result = post(&hub, THREAD, false, false);
+    assert_eq!(result["delivery_stage"], "refused", "{result}");
+    assert_eq!(
+        result["refusal_reason"], "route_registration_busy",
+        "{result}"
+    );
+    assert!(!calls.exists());
+    assert!(observe(&hub).unwrap().is_none());
+
+    predecessor.status = lifecycle::STATUS_DECOMMISSIONED.into();
+    predecessor.runtime_spawned = false;
+    predecessor.hydration_generation = None;
+    predecessor.tombstone_ids.push(THREAD.into());
+    save_record(&hub, &predecessor);
+    let mut external = RouteTable::default();
+    external.upsert_external_rebind(
+        "seat",
+        THREAD.parse().unwrap(),
+        OTHER.parse().unwrap(),
+        tmp.path().to_path_buf(),
+        stamp::now(),
+    );
+    external.save(Some(&primary)).unwrap();
+    save_handback(true);
+
+    let result = post(&hub, OTHER, false, false);
+    assert_eq!(result["delivery_stage"], "vendor_queued", "{result}");
+    assert_eq!(fs::read_to_string(calls).unwrap(), format!("{OTHER}\n"));
+    assert!(observe(&hub).unwrap().unwrap().pending.is_empty());
+}
+
+#[test]
 fn hosted_authority_preserves_external_registrations_and_rejects_legacy_claims() {
     let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = private_dir();

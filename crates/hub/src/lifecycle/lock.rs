@@ -103,9 +103,20 @@ impl LifecycleFence {
             fl_core::state::validate_slug(persona)
                 .map_err(|e| LifecycleError::Invalid(format!("lifecycle persona: {e}")))?;
         }
-        let endpoint = match endpoint {
+        let endpoint = match &endpoint {
             HostEndpoint::Unix(path) => {
-                HostEndpoint::unix(canonical_socket(&path)?).map_err(|e| failure("endpoint", e))?
+                #[cfg(unix)]
+                if path.parent().is_some_and(|parent| {
+                    parent
+                        .symlink_metadata()
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                }) {
+                    // External-only operations can reach a fresh runtime before Host.
+                    endpoint
+                        .prepare_unix_socket_parent()
+                        .map_err(|e| failure("endpoint parent", e))?;
+                }
+                HostEndpoint::unix(canonical_socket(path)?).map_err(|e| failure("endpoint", e))?
             }
             HostEndpoint::Windows { .. } => {
                 return Err(failure(
@@ -449,6 +460,40 @@ fn unsupported_platform_fails_closed_before_runtime_effects() {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_xdg_runtime_shares_the_host_fence_without_a_host_socket() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let runtime = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let path = HostEndpoint::discover_unix_path_with(
+            None,
+            Some(runtime.path().as_os_str()),
+            None,
+            None,
+            unsafe { libc::geteuid() },
+        );
+        let parent = path.parent().unwrap();
+        assert_eq!(parent, runtime.path().join("ferroloop"));
+        assert!(!parent.exists());
+
+        let endpoint = HostEndpoint::unix(&path).unwrap();
+        let prompt =
+            LifecycleFence::acquire_endpoint(endpoint.clone(), None, "seat", "prompt").unwrap();
+        let metadata = parent.metadata().unwrap();
+        assert!(metadata.is_dir());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+        assert!(!path.exists());
+        assert!(matches!(
+            LifecycleFence::acquire_endpoint(endpoint.clone(), None, "seat", "prepare"),
+            Err(LifecycleError::Conflict(_))
+        ));
+        drop(prompt);
+        LifecycleFence::acquire_endpoint(endpoint, None, "seat", "prepare").unwrap();
+    }
 
     #[test]
     fn partial_acquisition_unlocks_with_shared_file_description() {

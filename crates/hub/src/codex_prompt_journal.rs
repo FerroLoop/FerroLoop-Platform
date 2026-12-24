@@ -461,8 +461,11 @@ fn lifecycle_authorizes(
     let Some(persona) = normalize_persona(&entry.persona) else {
         return Ok(false);
     };
+    lifecycle::reject_pending_handback(&*store, &persona)?;
     let vendor = ferrohost_codex_route_evidence::VENDOR_ID;
     if let Some((hosted_id, generation)) = entry.registered_hosted_launch(&entry.persona) {
+        // Generation-bound registration supplies the native proof when spin-up
+        // could not record a Codex thread ID.
         return Ok(
             lifecycle::get_hosted_session_record(&*store, hosted_id)?.is_some_and(|record| {
                 record.hosted
@@ -470,7 +473,10 @@ fn lifecycle_authorizes(
                     && record.persona == persona
                     && record.vendor == vendor
                     && record.status == STATUS_RUNNING
-                    && record.vendor_session_id.as_deref() == Some(thread_id)
+                    && record
+                        .vendor_session_id
+                        .as_deref()
+                        .is_none_or(|id| id == thread_id)
                     && record.hydration_generation.as_deref() == Some(generation)
             }),
         );
