@@ -3443,7 +3443,7 @@ impl Drop for RemoteClient {
 /// checks the peer's uid.
 #[cfg(test)]
 pub(super) fn connect_unix(path: &str) -> Result<RemoteClient, StoreError> {
-    connect_unix_with(path, &auth::ClientCred::None)
+    connect_unix_with(Path::new(path), &auth::ClientCred::None)
 }
 
 // Recovery uses one short-lived nonblocking connection, one absolute deadline,
@@ -3648,7 +3648,7 @@ pub(super) fn recovery_owner_call(
 
 /// A client of the Unix socket at `path`, authenticating with `cred`.
 pub(super) fn connect_unix_with(
-    path: &str,
+    path: &Path,
     cred: &auth::ClientCred,
 ) -> Result<RemoteClient, StoreError> {
     if cred.bearer().is_some() {
@@ -3657,7 +3657,7 @@ pub(super) fn connect_unix_with(
         ));
     }
     let stream = crate::guarded_unix_connect(path)
-        .map_err(|err| backend(format!("connect {path}: {err}")))?;
+        .map_err(|err| backend(format!("connect {}: {err}", path.display())))?;
     client_from_unix(stream, cred)
 }
 
