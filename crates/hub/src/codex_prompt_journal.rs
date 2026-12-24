@@ -354,6 +354,12 @@ impl OwnerClaim {
         append_suffix(owner_path, ".codex-direct.owner-claim")
     }
 
+    fn paths(owner_path: &Path) -> [PathBuf; 2] {
+        let claim = Self::path(owner_path);
+        let witness = append_suffix(&claim, ".witness");
+        [claim, witness]
+    }
+
     fn new(owner_path: &Path, authority_path: &Path, hub_id: Uuid) -> Self {
         Self {
             version: AUTHORITY_VERSION,
@@ -368,35 +374,54 @@ impl OwnerClaim {
     // A torn reservation stays occupied. Only the same authority and Hub ID
     // can reuse a verified reservation, including for an interrupted move.
     fn reserve(owner_path: &Path, authority_path: &Path, hub_id: Uuid) -> io::Result<()> {
-        let path = Self::path(owner_path);
-        let parent = open_sidecar_parent(&path)?;
+        let paths = Self::paths(owner_path);
+        let [first, witness] = &paths;
+        let parent = open_sidecar_parent(first)?;
         let claim = Self::new(owner_path, authority_path, hub_id);
-        let bytes = bounded_json(&claim)?;
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&path)
-        {
-            Ok(file) => write_private_file(file, &bytes)?,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                Self::verify(owner_path, authority_path, hub_id)?;
-                open_private_sidecar(&path)?.sync_all()?;
+        let create = |path: &Path| {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(path)
+        };
+        // A surviving witness also occupies the namespace. Only the caller
+        // that creates the first record may write either member of the pair.
+        if !entry_exists(witness)? {
+            let bytes = bounded_json(&claim)?;
+            match create(first) {
+                Ok(file) => {
+                    write_private_file(file, &bytes)?;
+                    write_private_file(create(witness)?, &bytes)?;
+                    return parent.sync_all();
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
             }
-            Err(error) => return Err(error),
+        }
+        for file in claim.open_verified(&paths)? {
+            file.sync_all()?;
         }
         parent.sync_all()
     }
 
     fn verify(owner_path: &Path, authority_path: &Path, hub_id: Uuid) -> io::Result<()> {
-        let path = Self::path(owner_path);
-        verify_private_ancestors(path.parent().ok_or_else(unsafe_journal)?)?;
-        let actual: Self = read_bounded_json(open_private_sidecar(&path)?)?;
-        if actual != Self::new(owner_path, authority_path, hub_id) {
-            return Err(unsafe_journal());
-        }
+        let paths = Self::paths(owner_path);
+        verify_private_ancestors(owner_path.parent().ok_or_else(unsafe_journal)?)?;
+        Self::new(owner_path, authority_path, hub_id).open_verified(&paths)?;
         Ok(())
+    }
+
+    fn open_verified(&self, [first, witness]: &[PathBuf; 2]) -> io::Result<[File; 2]> {
+        let files = [open_private_sidecar(first)?, open_private_sidecar(witness)?];
+        for file in &files {
+            let actual: Self = read_bounded_json(file)?;
+            if actual != *self {
+                return Err(unsafe_journal());
+            }
+        }
+        Ok(files)
     }
 }
 
@@ -544,7 +569,9 @@ fn unclaimed_owner(workspace: &Workspace, path: &Path) -> io::Result<StoreOwner>
     let owner = workspace.owner()?;
     verify_private_ancestors(owner.path.parent().ok_or_else(unsafe_journal)?)?;
     workspace.require_no_other_authority(&owner, &[])?;
-    require_absent(&OwnerClaim::path(&owner.path))?;
+    for record in OwnerClaim::paths(&owner.path) {
+        require_absent(&record)?;
+    }
     Ok(owner)
 }
 
@@ -866,7 +893,7 @@ fn verify_private_ancestors(parent: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn read_bounded_json<T: serde::de::DeserializeOwned>(file: File) -> io::Result<T> {
+fn read_bounded_json<T: serde::de::DeserializeOwned>(file: impl Read) -> io::Result<T> {
     let mut bytes = Vec::new();
     file.take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes)?;
     if bytes.len() > MAX_BYTES {

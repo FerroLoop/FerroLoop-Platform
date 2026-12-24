@@ -2023,6 +2023,89 @@ fn second_store_leaf_symlink_cannot_start_an_independent_journal() {
     );
 }
 
+fn owner_claim_fixture(tmp: &TempDir) -> (PathBuf, PathBuf, Uuid) {
+    let owner = tmp.path().canonicalize().unwrap().join("owner.fls");
+    File::create(&owner).unwrap();
+    let authority = authority_path(&owner).unwrap();
+    (owner, authority, Uuid::now_v7())
+}
+
+#[test]
+fn owner_claim_files_reserve_an_empty_namespace_and_verify_both_records() {
+    let tmp = private_dir();
+    let (owner, authority, hub_id) = owner_claim_fixture(&tmp);
+    let workspace = Workspace::new(&owner, Some(fl_store::BackendKind::Ferro), None).unwrap();
+    let records = OwnerClaim::paths(&owner);
+
+    assert!(OwnerClaim::verify(&owner, &authority, hub_id).is_err());
+    assert!(records.iter().all(|path| !path.exists()));
+    assert_eq!(unclaimed_owner(&workspace, &authority).unwrap().path, owner);
+
+    OwnerClaim::reserve(&owner, &authority, hub_id).unwrap();
+    OwnerClaim::verify(&owner, &authority, hub_id).unwrap();
+    let original = records.each_ref().map(|path| fs::read(path).unwrap());
+    assert_eq!(original[0], original[1]);
+    assert!(unclaimed_owner(&workspace, &authority).is_err());
+
+    OwnerClaim::reserve(&owner, &authority, hub_id).unwrap();
+    assert!(OwnerClaim::reserve(&owner, &authority, Uuid::now_v7()).is_err());
+    assert_eq!(records.map(|path| fs::read(path).unwrap()), original);
+}
+
+#[test]
+fn owner_claim_files_refuse_to_repair_either_missing_record() {
+    for missing in 0..2 {
+        let tmp = private_dir();
+        let (owner, authority, hub_id) = owner_claim_fixture(&tmp);
+        let workspace = Workspace::new(&owner, Some(fl_store::BackendKind::Ferro), None).unwrap();
+        let records = OwnerClaim::paths(&owner);
+        OwnerClaim::reserve(&owner, &authority, hub_id).unwrap();
+        fs::remove_file(&records[missing]).unwrap();
+        let surviving = &records[1 - missing];
+        let original = fs::read(surviving).unwrap();
+
+        assert!(unclaimed_owner(&workspace, &authority).is_err());
+        assert!(OwnerClaim::verify(&owner, &authority, hub_id).is_err());
+        assert!(OwnerClaim::reserve(&owner, &authority, hub_id).is_err());
+        assert!(!records[missing].exists());
+        assert_eq!(fs::read(surviving).unwrap(), original);
+    }
+}
+
+#[test]
+fn owner_claim_files_refuse_to_repair_either_malformed_record() {
+    for malformed in 0..2 {
+        let tmp = private_dir();
+        let (owner, authority, hub_id) = owner_claim_fixture(&tmp);
+        let records = OwnerClaim::paths(&owner);
+        OwnerClaim::reserve(&owner, &authority, hub_id).unwrap();
+        fs::write(&records[malformed], b"{").unwrap();
+        let original = records.each_ref().map(|path| fs::read(path).unwrap());
+
+        assert!(OwnerClaim::verify(&owner, &authority, hub_id).is_err());
+        assert!(OwnerClaim::reserve(&owner, &authority, hub_id).is_err());
+        assert_eq!(records.map(|path| fs::read(path).unwrap()), original);
+    }
+}
+
+#[test]
+fn owner_claim_files_refuse_mixed_reservations() {
+    let first = private_dir();
+    let second = private_dir();
+    let (owner, authority, hub_id) = owner_claim_fixture(&first);
+    let (other_owner, other_authority, other_hub) = owner_claim_fixture(&second);
+    let records = OwnerClaim::paths(&owner);
+    let [_, other_witness] = OwnerClaim::paths(&other_owner);
+    OwnerClaim::reserve(&owner, &authority, hub_id).unwrap();
+    OwnerClaim::reserve(&other_owner, &other_authority, other_hub).unwrap();
+    fs::copy(other_witness, &records[1]).unwrap();
+    let original = records.each_ref().map(|path| fs::read(path).unwrap());
+
+    assert!(OwnerClaim::verify(&owner, &authority, hub_id).is_err());
+    assert!(OwnerClaim::reserve(&owner, &authority, hub_id).is_err());
+    assert_eq!(records.map(|path| fs::read(path).unwrap()), original);
+}
+
 #[test]
 fn owner_claim_serializes_competing_initializers_and_survives_missing_authority() {
     let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
