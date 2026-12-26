@@ -35,11 +35,13 @@ fn private_dir() -> TempDir {
 }
 
 #[test]
-fn observer_looks_up_served_owner_before_taking_journal_locks() {
+fn observer_releases_journal_locks_for_lookup_and_skips_it_when_degraded() {
     let tmp = private_dir();
-    let physical = tmp.path().join("observer.fls");
+    let mut hub = state(&tmp);
+    hub.store_backend = Some(fl_store::BackendKind::Ferro);
+    let workspace = Workspace::from_hub(&hub).unwrap();
+    let physical = workspace.physical.clone();
     File::create(&physical).unwrap();
-    let workspace = Workspace::new(&physical, Some(fl_store::BackendKind::Ferro), None).unwrap();
     let socket = workspace.served_socket().unwrap();
     let _listener = UnixListener::bind(&socket).unwrap();
     let endpoint = StoreEndpoint::read(&socket).unwrap().unwrap();
@@ -49,15 +51,23 @@ fn observer_looks_up_served_owner_before_taking_journal_locks() {
     })
     .unwrap();
 
-    let snapshot = observe_snapshot(&workspace, &path, |_, _| {
+    let available = observe_with(&hub, |_, _| {
         let (authority, _) = PrivateDirectory::open(path.clone(), false)?.unwrap();
         let files = authority.child(JOURNAL_DIR, false)?;
         authority.directory.try_lock()?;
         files.directory.try_lock()?;
         Ok(physical.clone())
-    })
-    .unwrap();
-    assert!(snapshot.unwrap().pending.is_empty());
+    });
+    assert!(available.available);
+    let snapshot = available.snapshot.unwrap();
+    assert!(snapshot.pending.is_empty());
+
+    fs::remove_file(journal_path(&hub).unwrap().join(JOURNAL.to_str().unwrap())).unwrap();
+    let degraded = observe_with(&hub, |_, _| {
+        panic!("missing primary must skip Store lookup")
+    });
+    assert!(!degraded.available);
+    assert!(degraded.snapshot.unwrap() == snapshot);
 }
 
 #[test]

@@ -640,8 +640,7 @@ fn unclaimed_owner(
     path: &Path,
     owner: impl FnOnce() -> io::Result<StoreOwner>,
 ) -> io::Result<StoreOwner> {
-    verify_private_ancestors(path.parent().ok_or_else(unsafe_journal)?)?;
-    require_absent(&witness_path(path))?;
+    check_unestablished_journal(path)?;
     let owner = owner()?;
     verify_private_ancestors(owner.path.parent().ok_or_else(unsafe_journal)?)?;
     workspace.require_no_other_authority(&owner, &[])?;
@@ -649,6 +648,11 @@ fn unclaimed_owner(
         require_absent(&record)?;
     }
     Ok(owner)
+}
+
+fn check_unestablished_journal(path: &Path) -> io::Result<()> {
+    verify_private_ancestors(path.parent().ok_or_else(unsafe_journal)?)?;
+    require_absent(&witness_path(path))
 }
 
 #[cfg(test)]
@@ -1236,17 +1240,23 @@ pub(crate) struct Observation {
 }
 
 pub(crate) fn observe(state: &HubState) -> Observation {
+    observe_with(state, |socket, endpoint| {
+        let store = endpoint.connect()?;
+        endpoint.registry_path(socket, &store)
+    })
+}
+
+fn observe_with(
+    state: &HubState,
+    lookup: impl FnOnce(&Path, &StoreEndpoint) -> io::Result<PathBuf>,
+) -> Observation {
     let Ok(path) = Workspace::logical_path(&state.config.store_path)
         .and_then(|logical| authority_path(&logical))
     else {
         return Observation::default();
     };
-    let result = Workspace::from_hub(state).and_then(|workspace| {
-        observe_snapshot(&workspace, &path, |socket, endpoint| {
-            let store = endpoint.connect()?;
-            endpoint.registry_path(socket, &store)
-        })
-    });
+    let result = Workspace::from_hub(state)
+        .and_then(|workspace| observe_snapshot(&workspace, &path, lookup));
     match result {
         Ok(snapshot) => Observation {
             available: true,
@@ -1269,6 +1279,14 @@ fn observe_snapshot(
     path: &Path,
     lookup: impl FnOnce(&Path, &StoreEndpoint) -> io::Result<PathBuf>,
 ) -> io::Result<Option<Snapshot>> {
+    // Known local degradation can use the witness immediately. This scope
+    // drops both locks before any Store I/O, and the final pass reads afresh.
+    if let Some(journal) = lock_workspace_journal(workspace, LockMode::Shared)? {
+        journal.admission_checkpoint()?;
+    } else {
+        check_unestablished_journal(path)?;
+    }
+
     let socket = workspace.served_socket();
     let mut endpoint = None;
     let before = workspace.owner_evidence(|| {
