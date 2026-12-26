@@ -34,16 +34,14 @@ fn private_dir() -> TempDir {
         .unwrap()
 }
 
-#[test]
-fn observer_releases_journal_locks_for_lookup_and_skips_it_when_degraded() {
-    let tmp = private_dir();
-    let mut hub = state(&tmp);
+fn served_observer_fixture(tmp: &TempDir) -> (HubState, PathBuf, PathBuf, UnixListener) {
+    let mut hub = state(tmp);
     hub.store_backend = Some(fl_store::BackendKind::Ferro);
     let workspace = Workspace::from_hub(&hub).unwrap();
     let physical = workspace.physical.clone();
     File::create(&physical).unwrap();
     let socket = workspace.served_socket().unwrap();
-    let _listener = UnixListener::bind(&socket).unwrap();
+    let listener = UnixListener::bind(&socket).unwrap();
     let endpoint = StoreEndpoint::read(&socket).unwrap().unwrap();
     let path = authority_path(&workspace.logical).unwrap();
     initialize_authority(&workspace, path.clone(), &|| {
@@ -51,6 +49,13 @@ fn observer_releases_journal_locks_for_lookup_and_skips_it_when_degraded() {
     })
     .unwrap();
 
+    (hub, physical, path, listener)
+}
+
+#[test]
+fn observer_releases_journal_locks_for_lookup_and_skips_it_when_degraded() {
+    let tmp = private_dir();
+    let (hub, physical, path, _listener) = served_observer_fixture(&tmp);
     let available = observe_with(&hub, |_, _| {
         let (authority, _) = PrivateDirectory::open(path.clone(), false)?.unwrap();
         let files = authority.child(JOURNAL_DIR, false)?;
@@ -68,6 +73,34 @@ fn observer_releases_journal_locks_for_lookup_and_skips_it_when_degraded() {
     });
     assert!(!degraded.available);
     assert!(degraded.snapshot.unwrap() == snapshot);
+}
+
+#[test]
+fn observer_returns_saved_intent_without_lookup_when_binding_is_missing() {
+    let tmp = private_dir();
+    let (hub, physical, path, _listener) = served_observer_fixture(&tmp);
+    let journal = lock_workspace_journal(&Workspace::from_hub(&hub).unwrap(), LockMode::Exclusive)
+        .unwrap()
+        .unwrap();
+    let intent = journal.stage(THREAD, "a".repeat(64)).unwrap();
+    drop(journal);
+    fs::remove_file(
+        path.join(BINDING_DIR.to_str().unwrap())
+            .join(BINDING.to_str().unwrap()),
+    )
+    .unwrap();
+
+    let mut lookups = 0;
+    let observed = observe_with(&hub, |_, _| {
+        lookups += 1;
+        Ok(physical)
+    });
+    assert!(!observed.available);
+    assert_eq!(
+        observed.snapshot.unwrap().pending[0].attempt_id,
+        intent.attempt_id
+    );
+    assert_eq!(lookups, 0);
 }
 
 #[test]

@@ -716,7 +716,7 @@ fn open_journal(
         lock_workspace_journal(workspace, LockMode::Exclusive)?.ok_or_else(unsafe_journal)?;
     let checkpoint = journal.admission_checkpoint()?;
     let binding_dir = journal.authority.child(BINDING_DIR, false)?;
-    journal.verify_binding(workspace, &binding_dir, &checkpoint, resolve_owner)?;
+    journal.verify_binding(workspace, &binding_dir, &checkpoint, |_| resolve_owner())?;
     if checkpoint.move_record.is_some() {
         // Agreement is visible before the terminal witness rename is durable.
         handoff::sync_checkpoint(&journal.authority)?;
@@ -1122,7 +1122,7 @@ impl Journal {
         workspace: &Workspace,
         binding_dir: &PrivateDirectory,
         checkpoint: &Checkpoint,
-        resolve_owner: impl FnOnce() -> io::Result<StoreOwner>,
+        resolve_owner: impl FnOnce(&Path) -> io::Result<StoreOwner>,
     ) -> io::Result<()> {
         let binding = self.checked_binding(binding_dir, checkpoint)?;
         handoff::admit(workspace, self, checkpoint, &binding, resolve_owner)
@@ -1279,24 +1279,31 @@ fn observe_snapshot(
     path: &Path,
     lookup: impl FnOnce(&Path, &StoreEndpoint) -> io::Result<PathBuf>,
 ) -> io::Result<Option<Snapshot>> {
-    // Known local degradation can use the witness immediately. This scope
-    // drops both locks before any Store I/O, and the final pass reads afresh.
+    let socket = workspace.served_socket();
+    let endpoint = socket
+        .as_deref()
+        .map(StoreEndpoint::read)
+        .transpose()?
+        .flatten();
+
+    // The binding and handoff identify the only acceptable registry path.
+    // Check its local evidence before lookup, then drop both journal locks.
     if let Some(journal) = lock_workspace_journal(workspace, LockMode::Shared)? {
-        journal.admission_checkpoint()?;
+        checked_observer_snapshot(workspace, &journal, |path| {
+            workspace.resolve_owner_with(|| {
+                Ok(endpoint
+                    .as_ref()
+                    .map(|endpoint| (path.to_owned(), endpoint.path.clone())))
+            })
+        })?;
     } else {
         check_unestablished_journal(path)?;
     }
 
-    let socket = workspace.served_socket();
-    let mut endpoint = None;
     let before = workspace.owner_evidence(|| {
-        if let Some(socket) = &socket
-            && let Some(named) = StoreEndpoint::read(socket)?
-        {
-            let registry = lookup(socket, &named)?;
-            let attached = (registry, named.path.clone());
-            endpoint = Some(named);
-            return Ok(Some(attached));
+        if let (Some(socket), Some(endpoint)) = (&socket, &endpoint) {
+            let registry = lookup(socket, endpoint)?;
+            return Ok(Some((registry, endpoint.path.clone())));
         }
         Ok(None)
     })?;
@@ -1328,10 +1335,18 @@ fn observe_snapshot(
         unclaimed_owner(workspace, path, recheck)?;
         return Ok(None);
     };
+    checked_observer_snapshot(workspace, &journal, |_| recheck()).map(Some)
+}
+
+fn checked_observer_snapshot(
+    workspace: &Workspace,
+    journal: &Journal,
+    resolve_owner: impl FnOnce(&Path) -> io::Result<StoreOwner>,
+) -> io::Result<Snapshot> {
     let checkpoint = journal.admission_checkpoint()?;
     let binding_dir = journal.authority.child(BINDING_DIR, false)?;
-    journal.verify_binding(workspace, &binding_dir, &checkpoint, recheck)?;
-    Ok(Some(checkpoint.snapshot))
+    journal.verify_binding(workspace, &binding_dir, &checkpoint, resolve_owner)?;
+    Ok(checkpoint.snapshot)
 }
 
 pub(crate) struct AuthorizedOwner {

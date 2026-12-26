@@ -491,7 +491,7 @@ pub(super) fn admit(
     journal: &Journal,
     checkpoint: &Checkpoint,
     binding: &Binding,
-    resolve_owner: impl FnOnce() -> io::Result<StoreOwner>,
+    resolve_owner: impl FnOnce(&Path) -> io::Result<StoreOwner>,
 ) -> io::Result<()> {
     check_unpublished(&journal.authority)?;
     let record = checked_record(journal, checkpoint)?;
@@ -502,7 +502,7 @@ pub(super) fn admit(
         || byte_path(&binding.physical_path),
         MoveRecord::effective_path,
     );
-    let owner = resolve_owner()?;
+    let owner = resolve_owner(path)?;
     if owner.path != path {
         return Err(unsafe_journal());
     }
