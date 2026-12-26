@@ -298,6 +298,40 @@ fn served_move_allows_offline_prepare_but_never_embedded_completion() {
 }
 
 #[test]
+fn served_move_retains_the_destination_socket() {
+    let fixture = Fixture::unbound();
+    let logical_socket = fl_store::default_socket_path_for_store(&fixture.logical);
+    let retained_socket = fl_store::default_socket_path_for_store(&fixture.destination);
+    let serve = |physical| {
+        fl_store::FerroStoreServer::bind_unix(
+            &retained_socket,
+            fl_store::FerroStore::open(physical).unwrap(),
+        )
+        .unwrap()
+    };
+
+    let mut original = serve(&fixture.logical);
+    symlink(&retained_socket, &logical_socket).unwrap();
+    fixture.stage();
+    original.shutdown().unwrap();
+    fs::remove_file(&logical_socket).unwrap();
+
+    let operation = fixture.prepare();
+    fixture.rename();
+
+    let mut moved = serve(&fixture.destination);
+    symlink(&retained_socket, &logical_socket).unwrap();
+    let status = fixture
+        .operation(CodexJournalAction::CompleteMove(operation))
+        .unwrap();
+    assert_eq!(status.phase, "completed");
+    assert_eq!(status.operation_id, Some(operation));
+    assert_eq!(status.pending_count, Some(1));
+    assert!(super::super::open_workspace_journal(&fixture.hub()).is_ok());
+    moved.shutdown().unwrap();
+}
+
+#[test]
 fn prepare_rejects_candidate_claim_at_served_endpoint() {
     assert_prepare_rejects_claim_at_served_endpoint(0);
 }
