@@ -135,6 +135,7 @@ struct Workspace {
     backend: fl_store::BackendKind,
 }
 
+#[derive(PartialEq, Eq)]
 struct StoreOwner {
     path: PathBuf,
     file_identity: Option<(u64, u64)>,
@@ -142,6 +143,12 @@ struct StoreOwner {
     ferro_spelling: PathBuf,
     configured: Option<PathBuf>,
     endpoint: Option<PathBuf>,
+}
+
+struct OwnerEvidence {
+    owner: StoreOwner,
+    configured: Option<StoreFile>,
+    _attached: Option<StoreFile>,
 }
 
 impl Workspace {
@@ -225,6 +232,13 @@ impl Workspace {
         &self,
         attached: impl FnOnce() -> io::Result<Option<(PathBuf, PathBuf)>>,
     ) -> io::Result<StoreOwner> {
+        Ok(self.owner_evidence(attached)?.owner)
+    }
+
+    fn owner_evidence(
+        &self,
+        attached: impl FnOnce() -> io::Result<Option<(PathBuf, PathBuf)>>,
+    ) -> io::Result<OwnerEvidence> {
         let physical = &self.physical;
         let logical = &self.logical;
         let literal = logical.with_file_name(physical.file_name().ok_or_else(unsafe_journal)?);
@@ -235,7 +249,7 @@ impl Workspace {
             return Err(unsafe_journal());
         }
         check_restore_guard(physical)?;
-        let (file, endpoint) = match attached()? {
+        let (attached_file, endpoint) = match attached()? {
             Some((path, endpoint)) => {
                 // The authenticated owner must still name its bound namespace.
                 let file = existing_store_file(&path)?
@@ -243,21 +257,25 @@ impl Workspace {
                     .ok_or_else(unsafe_journal)?;
                 (Some(file), Some(endpoint))
             }
-            None => (configured, None),
+            None => (None, None),
         };
-        let (path, file_identity) = file.map_or_else(
+        let (path, file_identity) = attached_file.as_ref().or(configured.as_ref()).map_or_else(
             || (literal.clone(), None),
-            |file| (file.path, Some(file.identity)),
+            |file| (file.path.clone(), Some(file.identity)),
         );
         // The socket may refer to another physical owner with its own guard.
         check_restore_guard(&path)?;
-        Ok(StoreOwner {
-            path,
-            file_identity,
-            literal,
-            ferro_spelling: fl_store::physical_path(logical, fl_store::BackendKind::Ferro),
-            configured: configured_path,
-            endpoint,
+        Ok(OwnerEvidence {
+            owner: StoreOwner {
+                path,
+                file_identity,
+                literal,
+                ferro_spelling: fl_store::physical_path(logical, fl_store::BackendKind::Ferro),
+                configured: configured_path,
+                endpoint,
+            },
+            configured,
+            _attached: attached_file,
         })
     }
 
@@ -1223,18 +1241,13 @@ pub(crate) fn observe(state: &HubState) -> Observation {
     else {
         return Observation::default();
     };
-    let validate = || -> io::Result<Option<Snapshot>> {
-        let workspace = Workspace::from_hub(state)?;
-        let Some(journal) = lock_workspace_journal(&workspace, LockMode::Shared)? else {
-            unclaimed_owner(&workspace, &path, || workspace.owner())?;
-            return Ok(None);
-        };
-        let checkpoint = journal.admission_checkpoint()?;
-        let binding_dir = journal.authority.child(BINDING_DIR, false)?;
-        journal.verify_binding(&workspace, &binding_dir, &checkpoint, || workspace.owner())?;
-        Ok(Some(checkpoint.snapshot))
-    };
-    match validate() {
+    let result = Workspace::from_hub(state).and_then(|workspace| {
+        observe_snapshot(&workspace, &path, |socket, endpoint| {
+            let store = endpoint.connect()?;
+            endpoint.registry_path(socket, &store)
+        })
+    });
+    match result {
         Ok(snapshot) => Observation {
             available: true,
             snapshot,
@@ -1249,6 +1262,58 @@ pub(crate) fn observe(state: &HubState) -> Observation {
                 .map(|copy| copy.snapshot),
         },
     }
+}
+
+fn observe_snapshot(
+    workspace: &Workspace,
+    path: &Path,
+    lookup: impl FnOnce(&Path, &StoreEndpoint) -> io::Result<PathBuf>,
+) -> io::Result<Option<Snapshot>> {
+    let socket = workspace.served_socket();
+    let mut endpoint = None;
+    let before = workspace.owner_evidence(|| {
+        if let Some(socket) = &socket
+            && let Some(named) = StoreEndpoint::read(socket)?
+        {
+            let registry = lookup(socket, &named)?;
+            let attached = (registry, named.path.clone());
+            endpoint = Some(named);
+            return Ok(Some(attached));
+        }
+        Ok(None)
+    })?;
+
+    // Store authentication and registry I/O are complete. Under the journal
+    // locks, validate only local evidence, including absence for embedded owners.
+    let journal = lock_workspace_journal(workspace, LockMode::Shared)?;
+    let recheck = || {
+        let current = workspace.owner_evidence(|| {
+            if let Some(socket) = &socket
+                && StoreEndpoint::read(socket)? != endpoint
+            {
+                return Err(unsafe_journal());
+            }
+            Ok(endpoint
+                .as_ref()
+                .map(|endpoint| (before.owner.path.clone(), endpoint.path.clone())))
+        })?;
+        if current.owner != before.owner
+            || current.configured.as_ref().map(|file| file.identity)
+                != before.configured.as_ref().map(|file| file.identity)
+        {
+            return Err(unsafe_journal());
+        }
+        Ok(current.owner)
+    };
+
+    let Some(journal) = journal else {
+        unclaimed_owner(workspace, path, recheck)?;
+        return Ok(None);
+    };
+    let checkpoint = journal.admission_checkpoint()?;
+    let binding_dir = journal.authority.child(BINDING_DIR, false)?;
+    journal.verify_binding(workspace, &binding_dir, &checkpoint, recheck)?;
+    Ok(Some(checkpoint.snapshot))
 }
 
 pub(crate) struct AuthorizedOwner {

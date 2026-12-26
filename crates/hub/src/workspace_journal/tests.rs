@@ -35,6 +35,32 @@ fn private_dir() -> TempDir {
 }
 
 #[test]
+fn observer_looks_up_served_owner_before_taking_journal_locks() {
+    let tmp = private_dir();
+    let physical = tmp.path().join("observer.fls");
+    File::create(&physical).unwrap();
+    let workspace = Workspace::new(&physical, Some(fl_store::BackendKind::Ferro), None).unwrap();
+    let socket = workspace.served_socket().unwrap();
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let endpoint = StoreEndpoint::read(&socket).unwrap().unwrap();
+    let path = authority_path(&workspace.logical).unwrap();
+    initialize_authority(&workspace, path.clone(), &|| {
+        workspace.resolve_owner_with(|| Ok(Some((physical.clone(), endpoint.path.clone()))))
+    })
+    .unwrap();
+
+    let snapshot = observe_snapshot(&workspace, &path, |_, _| {
+        let (authority, _) = PrivateDirectory::open(path.clone(), false)?.unwrap();
+        let files = authority.child(JOURNAL_DIR, false)?;
+        authority.directory.try_lock()?;
+        files.directory.try_lock()?;
+        Ok(physical.clone())
+    })
+    .unwrap();
+    assert!(snapshot.unwrap().pending.is_empty());
+}
+
+#[test]
 fn dispatch_owner_consistency_checks_typed_owner_results() {
     let tmp = private_dir();
     let path = tmp.path().join("owner.fls");
