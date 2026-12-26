@@ -633,7 +633,9 @@ pub fn push_exact_codex_operator_prompt(
         diagnosis: None,
     };
     if codex_delivery::is_session_reset_command(body) {
-        return Err(not_submitted(SessionResetRefusal::for_vendor("codex").to_string()).into());
+        return Err(
+            not_submitted(SessionResetRefusal::for_vendor(CODEX_VENDOR_ID).to_string()).into(),
+        );
     }
     if codex_delivery::is_compact_command(body) {
         return compact_codex_thread(binding.raw_thread_id())
