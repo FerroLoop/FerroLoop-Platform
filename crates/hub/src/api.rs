@@ -8847,10 +8847,11 @@ fn handle_post_session_prompt(
     {
         Some(session) if session.adapter == codex_route::VENDOR_ID => Some(session.id.clone()),
         Some(_) => None,
-        None => session_id
+        None if claude_binding.is_none() => session_id
             .trim()
             .strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)
             .map(str::to_string),
+        None => None,
     };
     let intent = operator_prompt_intent(authority, payload.send_now);
     let intended_vendor = intended_vendor.or_else(|| {
@@ -17217,7 +17218,7 @@ mod claude_registration_binding_tests {
     }
     fn write(path: &std::path::Path, entry: &RouteEntry) {
         let mut table = RouteTable::default();
-        table.entries.insert("ada".into(), entry.clone());
+        table.entries.insert(entry.persona.clone(), entry.clone());
         std::fs::write(path, serde_json::to_vec(&table).unwrap()).unwrap();
     }
     fn changed(mut entry: RouteEntry) -> RouteEntry {
@@ -17823,6 +17824,46 @@ mod claude_registration_binding_tests {
                 b"hello"
             );
         }
+    }
+
+    #[test]
+    fn ordinary_busy_bound_claude_post_queues_for_codex_prefixed_persona() {
+        let (tmp, mut state, _, mut entry, binding) = fixture();
+        state.store_backend = Some(fl_store::BackendKind::Redb);
+        let native = binding.native_session();
+        let persona = "codex-ada";
+        entry.persona = persona.into();
+        entry.hosted_id = Some(format!("claude:{persona}"));
+        let primary = state.route_files().primary();
+        fs::create_dir_all(primary.parent().unwrap()).unwrap();
+        write(&primary, &entry);
+
+        let project = tmp.path().join(".claude/projects/fixture");
+        fs::create_dir_all(&project).unwrap();
+        let transcript = project.join(format!("{native}.jsonl"));
+        let user = json!({"type":"user", "message":{"role":"user", "content":"first"}});
+        fs::write(transcript, format!("{user}\n")).unwrap();
+        assert!(state.is_session_busy_released(native));
+        let _dispatch = stub_claude_dispatch(|_, _| panic!("busy prompt should queue"));
+
+        let owner = HubAuthority::Owner {
+            login: "owner".into(),
+        };
+        let request =
+            HttpRequest::new("POST", "/unused").with_json_body(&json!({"prompt": "follow up"}));
+        let response = handle_post_session_prompt(&state, &owner, persona, &request);
+        let receipt = response.json_value().unwrap();
+        assert_eq!(response.status, 200, "{receipt}");
+        assert_eq!(receipt["queued"], true);
+        assert_eq!(receipt["session_id"], native);
+        let queue = state.session_queue(native);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].prompt, "follow up");
+        assert!(queue[0].intended_codex_thread_id.is_none());
+        assert_eq!(
+            queue[0].claude_binding.as_ref().unwrap().persona_name(),
+            persona
+        );
     }
 
     #[test]
