@@ -7177,7 +7177,7 @@ pub(crate) fn rescan_route(files: RouteFiles<'_>, query: RouteQuery<'_>) -> Opti
 }
 
 #[derive(Clone, Copy)]
-enum RouteScan {
+pub(crate) enum RouteScan {
     Persist,
     ReadOnly,
 }
@@ -7292,7 +7292,7 @@ pub(crate) fn dispatch_with_rediscovery_typed<T>(
     dispatch_with_route_scan(files, query, RouteScan::Persist, send)
 }
 
-fn dispatch_with_route_scan<T>(
+pub(crate) fn dispatch_with_route_scan<T>(
     files: RouteFiles<'_>,
     query: RouteQuery<'_>,
     scan: RouteScan,

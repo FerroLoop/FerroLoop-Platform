@@ -10348,15 +10348,24 @@ fn compact_session(
         });
     }
 
-    dispatch_to_session_route(state, persona, session_id, |route| {
-        if route.codex_binding().is_some() {
-            // A newly discovered Codex route has no registration pinned by bulk selection.
-            return Err(PushError::Failed(
-                prompt_delivery::Refusal::Route.to_string(),
-            ));
-        }
-        push_operator_prompt_to_route(route, actor, "/compact")
-    })??;
+    // Bulk selection already saved discovery. Generic fallback must leave the
+    // registrations selected for other targets alone.
+    crate::lifecycle::dispatch_with_route_scan(
+        state.route_files(),
+        session_route_query(persona, session_id),
+        crate::lifecycle::RouteScan::ReadOnly,
+        |route| {
+            if route.codex_binding().is_some() {
+                // A newly discovered Codex route has no registration pinned by bulk selection.
+                return Err(PushError::Failed(
+                    prompt_delivery::Refusal::Route.to_string(),
+                ));
+            }
+            push_operator_prompt_to_route(route, actor, "/compact")
+        },
+    )
+    .ok_or_else(|| no_route_error(persona, session_id))?
+    .map_err(String::from)?;
     state.mark_session_in_flight_released(session_id);
     Ok(())
 }

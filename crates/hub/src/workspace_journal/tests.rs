@@ -2958,23 +2958,27 @@ fn compact_requires_durable_terminal_store_move_with_visible_checkpoint() {
     );
 }
 
+fn write_codex_discovery_fixture(home: &Path, thread: &str, persona: &str) {
+    let codex_home = home.join(".codex");
+    let sessions = codex_home.join("sessions/2026/12/07");
+    fs::create_dir_all(&sessions).unwrap();
+    let index = json!({"id":thread,"agentName":persona,"cwd":home});
+    fs::write(codex_home.join("session_index.jsonl"), format!("{index}\n")).unwrap();
+    let meta = json!({"type":"session_meta","payload":{"id":thread,"cwd":home}});
+    fs::write(
+        sessions.join(format!("rollout-2026-12-07T01-00-00-{thread}.jsonl")),
+        format!("{meta}\n"),
+    )
+    .unwrap();
+}
+
 #[test]
 fn bulk_compact_accepts_codex_discovered_from_an_empty_saved_table() {
     let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = private_dir();
     let hub = state(&tmp);
-    let codex_home = tmp.path().join(".codex");
-    let sessions = codex_home.join("sessions/2026/12/07");
-    fs::create_dir_all(&sessions).unwrap();
-    let _home = RestoreEnv::set("CODEX_HOME", &codex_home);
-    let index = json!({"id":THREAD,"agentName":"seat","cwd":tmp.path()});
-    fs::write(codex_home.join("session_index.jsonl"), format!("{index}\n")).unwrap();
-    let meta = json!({"type":"session_meta","payload":{"id":THREAD,"cwd":tmp.path()}});
-    fs::write(
-        sessions.join(format!("rollout-2026-12-07T01-00-00-{THREAD}.jsonl")),
-        format!("{meta}\n"),
-    )
-    .unwrap();
+    let _home = RestoreEnv::set("CODEX_HOME", &tmp.path().join(".codex"));
+    write_codex_discovery_fixture(tmp.path(), THREAD, "seat");
 
     let opened = journal(&hub);
     opened.stage(THREAD, "a".repeat(64)).unwrap();
@@ -3252,6 +3256,77 @@ fn bulk_compact_keeps_generic_delivery_and_refuses_cross_vendor_fallback() {
         fallback_listener.accept().unwrap_err().kind(),
         io::ErrorKind::WouldBlock
     );
+    let observation = observe(&hub);
+    assert!(observation.available);
+    assert!(observation.snapshot.is_none());
+}
+
+#[test]
+fn bulk_compact_generic_fallback_keeps_discovery_read_only() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    install_route(&hub, THREAD, Uuid::now_v7());
+    let socket = tmp.path().join("no-native-control.sock");
+    let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+
+    let webhook = tmp.path().join("generic.sock");
+    let listener = UnixListener::bind(&webhook).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let path = hub.route_files().primary();
+    let mut routes = RouteTable::load(Some(&path));
+    routes.upsert(
+        "generic",
+        VendorRoute::Webhook {
+            socket_path: webhook,
+        },
+        stamp::now(),
+    );
+    let replaced = tmp.path().join("replaced.sock");
+    let _replaced_listener = UnixListener::bind(&replaced).unwrap();
+    routes.upsert(
+        "replaced",
+        VendorRoute::Webhook {
+            socket_path: replaced,
+        },
+        stamp::now(),
+    );
+    routes.save(Some(&path)).unwrap();
+    let after_selection = std::rc::Rc::new(std::cell::OnceCell::new());
+    let saved_bytes = after_selection.clone();
+    let hook_path = path.clone();
+    let discovery_path = tmp.path().to_owned();
+    crate::api::after_next_bulk_compact_selection(move || {
+        routes.entries.remove("seat");
+        routes.entries.remove("replaced");
+        routes.upsert(
+            "replaced",
+            VendorRoute::codex(OTHER.into(), None),
+            stamp::now(),
+        );
+        routes.save(Some(&hook_path)).unwrap();
+        saved_bytes.set(fs::read(&hook_path).unwrap()).unwrap();
+        // The generic fallback can discover this unrelated session, but must
+        // not publish it as a side effect of looking up its own route.
+        write_codex_discovery_fixture(&discovery_path, &Uuid::now_v7().to_string(), "unrelated");
+    });
+
+    let response = CompactEntry::Bulk.call(&hub);
+    assert_eq!(response["total"], 3, "{response}");
+    assert_eq!(response["succeeded"], 1, "{response}");
+    let results = response["results"].as_array().unwrap();
+    assert!(results.contains(&json!({"session_id": "webhook-generic", "ok": true})));
+    assert!(results.contains(
+        &json!({"session_id": THREAD, "ok": false, "error": Refusal::Route.to_string()})
+    ));
+    assert!(results.contains(
+        &json!({"session_id": "webhook-replaced", "ok": false, "error": Refusal::Route.to_string()})
+    ));
+    let (stream, _) = listener.accept().unwrap();
+    let event: Value = serde_json::from_reader(stream).unwrap();
+    assert_eq!(event["kind"], "operator_prompt");
+    assert_eq!(event["body"], "/compact");
+    assert_eq!(&fs::read(&path).unwrap(), after_selection.get().unwrap());
     let observation = observe(&hub);
     assert!(observation.available);
     assert!(observation.snapshot.is_none());
