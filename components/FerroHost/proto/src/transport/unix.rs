@@ -15,7 +15,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdUnix;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -224,6 +224,11 @@ fn resolve_parent(parent: &Path, euid: u32, hops: &mut u32) -> Result<PathBuf, H
                 let created =
                     std::fs::symlink_metadata(&next).map_err(|_| HostError::ParentDenied)?;
                 check_leaf(&created, euid)?;
+                if created.mode() & 0o700 != 0o700 {
+                    return Err(HostError::Protocol(
+                        "new socket parent requires owner read, write, and search permissions; check the directory mode and umask".into(),
+                    ));
+                }
                 return Ok(next);
             }
             Err(_) => return Err(HostError::ParentDenied),
@@ -281,18 +286,12 @@ fn check_leaf(meta: &std::fs::Metadata, euid: u32) -> Result<(), HostError> {
 }
 
 fn mkdir_private(path: &Path) -> Result<(), HostError> {
-    let _guard = umask_lock().lock().unwrap_or_else(|err| err.into_inner());
-    let _umask = UmaskGuard::clear();
-    let c = cstring(path)?;
-    // SAFETY: `c` is a NUL-terminated path. Mode 0700 is applied with umask 0.
-    if unsafe { libc::mkdir(c.as_ptr(), 0o700) } != 0 {
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::AlreadyExists {
-            return Ok(());
-        }
-        return Err(HostError::ParentDenied);
+    // Request owner-only access at creation and let the caller's umask narrow it.
+    match std::fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(_) => Err(HostError::ParentDenied),
     }
-    Ok(())
 }
 
 fn open_private_dir(path: &Path, euid: u32) -> Result<OwnedFd, HostError> {

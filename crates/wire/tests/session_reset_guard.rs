@@ -45,7 +45,7 @@ fn codex_reset_slashes_never_reach_queue() {
 }
 
 #[test]
-fn codex_normal_and_compact_keep_queue_fixture_path() {
+fn codex_prompts_reach_queue_but_unavailable_compact_does_not() {
     run_fixture("ordinary");
 }
 
@@ -136,19 +136,21 @@ fn fixture_child() {
         assert!(!log.exists(), "reset must never spawn queue");
     } else {
         // Custom binary disables automatic control-socket discovery. No live endpoints exist.
-        for text in [
-            "ordinary prompt",
-            " /Compact\n",
-            "/new with arguments",
-            "explain /clear",
-        ] {
+        for text in ["ordinary prompt", "/new with arguments", "explain /clear"] {
             dispatch_operator_prompt_to_route(&route, "owner", text).unwrap();
         }
-        let args = fs::read_to_string(log).unwrap();
-        assert_eq!(args.lines().filter(|line| *line == "queue").count(), 4);
+        let args = fs::read_to_string(&log).unwrap();
+        assert_eq!(args.lines().filter(|line| *line == "queue").count(), 3);
         assert!(args.contains("ordinary prompt"));
-        assert!(args.contains("/Compact"));
         assert!(args.contains("/new with arguments"));
         assert!(args.contains("explain /clear"));
+
+        let error = dispatch_operator_prompt_to_route(&route, "owner", " /Compact\n").unwrap_err();
+        assert_eq!(error, "Codex app-server control socket is unavailable");
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            args,
+            "unavailable Compact must not append a queue command"
+        );
     }
 }

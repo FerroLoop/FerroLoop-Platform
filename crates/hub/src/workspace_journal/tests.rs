@@ -1,0 +1,3726 @@
+use super::*;
+use crate::lifecycle::LifecycleError;
+use crate::{
+    TMUX_ENV_LOCK,
+    api::{
+        self, HttpRequest,
+        prompt_delivery::{
+            AFTER_DISPATCH_LIFECYCLE, DispatchError, Refusal, admit_control, capture, dispatch,
+            lifecycle_authorizes,
+        },
+    },
+    handle_http_request, lifecycle,
+};
+use fl_core::{AgentRegistry, AgentRole, RegisterAgentArgs, StateConcern, StateScope, StateStore};
+use fl_wire::{
+    dispatcher::OperatorPromptIntent,
+    identity::{RouteTable, VendorRoute},
+};
+use serde_json::{Value, json};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::net::{UnixListener, UnixStream};
+use tempfile::TempDir;
+
+const THREAD: &str = "73000000-0000-4000-8000-000000000007";
+const OTHER: &str = "73000000-0000-4000-8000-000000000008";
+const OWNER: &str = "owner-tok-secret";
+const PROMPT: &str = "sensitive journal fixture input";
+const OBSERVER: &str = "/api/v1/doctor/prompt-queue";
+
+fn private_dir() -> TempDir {
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
+fn served_observer_fixture(tmp: &TempDir) -> (HubState, PathBuf, PathBuf, UnixListener) {
+    let mut hub = state(tmp);
+    hub.store_backend = Some(fl_store::BackendKind::Ferro);
+    let workspace = Workspace::from_hub(&hub).unwrap();
+    let physical = workspace.physical.clone();
+    File::create(&physical).unwrap();
+    let physical = physical.canonicalize().unwrap();
+    let socket = workspace.served_socket().unwrap();
+    let listener = UnixListener::bind(&socket).unwrap();
+    let endpoint = StoreEndpoint::read(&socket).unwrap().unwrap();
+    let path = authority_path(&workspace.logical).unwrap();
+    initialize_authority(&workspace, path.clone(), &|| {
+        workspace.resolve_owner_with(|| Ok(Some((physical.clone(), endpoint.path.clone()))))
+    })
+    .unwrap();
+
+    (hub, physical, path, listener)
+}
+
+#[test]
+fn observer_releases_journal_locks_for_lookup_and_skips_it_when_degraded() {
+    let tmp = private_dir();
+    let (hub, physical, path, _listener) = served_observer_fixture(&tmp);
+    let available = observe_with(&hub, |_, _| {
+        let (authority, _) = PrivateDirectory::open(path.clone(), false)?.unwrap();
+        let files = authority.child(JOURNAL_DIR, false)?;
+        authority.directory.try_lock()?;
+        files.directory.try_lock()?;
+        Ok(physical.clone())
+    });
+    assert!(available.available);
+    let snapshot = available.snapshot.unwrap();
+    assert!(snapshot.pending.is_empty());
+
+    fs::remove_file(journal_path(&hub).unwrap().join(JOURNAL.to_str().unwrap())).unwrap();
+    let degraded = observe_with(&hub, |_, _| {
+        panic!("missing primary must skip Store lookup")
+    });
+    assert!(!degraded.available);
+    assert!(degraded.snapshot.unwrap() == snapshot);
+}
+
+#[test]
+fn observer_returns_saved_intent_without_lookup_when_binding_is_missing() {
+    let tmp = private_dir();
+    let (hub, physical, path, _listener) = served_observer_fixture(&tmp);
+    let journal = lock_workspace_journal(&Workspace::from_hub(&hub).unwrap(), LockMode::Exclusive)
+        .unwrap()
+        .unwrap();
+    let intent = journal.stage(THREAD, "a".repeat(64)).unwrap();
+    drop(journal);
+    fs::remove_file(
+        path.join(BINDING_DIR.to_str().unwrap())
+            .join(BINDING.to_str().unwrap()),
+    )
+    .unwrap();
+
+    let mut lookups = 0;
+    let observed = observe_with(&hub, |_, _| {
+        lookups += 1;
+        Ok(physical)
+    });
+    assert!(!observed.available);
+    assert_eq!(
+        observed.snapshot.unwrap().pending[0].attempt_id,
+        intent.attempt_id
+    );
+    assert_eq!(lookups, 0);
+}
+
+#[test]
+fn dispatch_owner_consistency_checks_typed_owner_results() {
+    let tmp = private_dir();
+    let path = tmp.path().join("owner.fls");
+    File::create(&path).unwrap();
+    let file = existing_store_file(&path).unwrap().unwrap();
+    let owner = || StoreOwner {
+        path: file.path.clone(),
+        file_identity: Some(file.identity),
+        literal: path.clone(),
+        ferro_spelling: path.clone(),
+        configured: Some(file.path.clone()),
+        endpoint: None,
+    };
+
+    assert!(require_same_owner(&file, Ok(owner())).is_ok());
+    assert!(require_same_owner(&file, Err(io::Error::other("owner unavailable"))).is_err());
+    assert!(
+        require_same_owner(
+            &file,
+            Ok(StoreOwner {
+                file_identity: None,
+                ..owner()
+            })
+        )
+        .is_err()
+    );
+    assert!(
+        require_same_owner(
+            &file,
+            Ok(StoreOwner {
+                file_identity: Some((file.identity.0, file.identity.1.wrapping_add(1))),
+                ..owner()
+            })
+        )
+        .is_err()
+    );
+    assert!(
+        require_same_owner(
+            &file,
+            Ok(StoreOwner {
+                path: tmp.path().join("other.fls"),
+                ..owner()
+            })
+        )
+        .is_err()
+    );
+}
+
+fn state(tmp: &TempDir) -> HubState {
+    crate::tests::test_hub_state_at(tmp, tmp.path(), tmp.path())
+}
+
+fn journal_path(state: &HubState) -> io::Result<PathBuf> {
+    let logical = Workspace::logical_path(&state.config.store_path)?;
+    Ok(authority_path(&logical)?.join(JOURNAL_DIR.to_str().unwrap()))
+}
+
+fn journal(state: &HubState) -> Journal {
+    open_workspace_journal(state).unwrap()
+}
+
+fn fixture_journal(path: &Path) -> (PrivateDirectory, Intent) {
+    let (dir, created) = PrivateDirectory::open(path.into(), true).unwrap().unwrap();
+    assert!(created);
+    let mut snapshot = Snapshot::empty();
+    let intent = Intent {
+        attempt_id: Uuid::now_v7(),
+        thread_id: THREAD.into(),
+        registration_id: "a".repeat(64),
+        staged_at_ms: stamp::now().unix_millis(),
+        status: IntentStatus::Unresolved,
+    };
+    snapshot.pending.push(intent.clone());
+    dir.write_json(JOURNAL, &snapshot).unwrap();
+    dir.create_file(MARKER).unwrap().sync_all().unwrap();
+    dir.directory.sync_all().unwrap();
+    (dir, intent)
+}
+
+fn saved_checkpoint(journal: &Journal) -> Checkpoint {
+    Checkpoint::read(&journal.authority).unwrap()
+}
+
+fn install_route(state: &HubState, thread_id: &str, generation: Uuid) {
+    save_record(state, &hosted_record(thread_id, generation));
+    let path = state.route_files().primary();
+    let mut table = RouteTable::load(Some(&path));
+    table.upsert_explicit_with_meta(
+        "seat",
+        VendorRoute::codex(thread_id.into(), state.config.home_override.clone()),
+        stamp::now(),
+        Some("codex:seat".into()),
+        Some(generation.to_string()),
+        false,
+    );
+    table.save(Some(&path)).unwrap();
+}
+
+fn hosted_record(thread_id: &str, generation: Uuid) -> lifecycle::HostedSessionRecord {
+    serde_json::from_value(json!({
+        "session_id": "codex:seat",
+        "persona": "seat",
+        "project": "fixture",
+        "role": "assistant",
+        "vendor": "codex",
+        "node_id": "local",
+        "hosted": true,
+        "status": lifecycle::STATUS_RUNNING,
+        "restart_policy": "on-failure",
+        "restart_count": 0,
+        "hydration_dispatched": true,
+        "hydration_generation": generation,
+        "vendor_session_id": thread_id,
+        "created_at_ms": 1,
+        "updated_at_ms": 1,
+    }))
+    .unwrap()
+}
+
+fn save_record(state: &HubState, record: &lifecycle::HostedSessionRecord) {
+    lifecycle::persist_hosted_session(&*state.open_store().unwrap(), record, "fixture").unwrap();
+}
+
+fn post(state: &HubState, thread_id: &str, send_now: bool, attach: bool) -> Value {
+    let mut payload = json!({"prompt": PROMPT, "send_now": send_now});
+    if attach {
+        payload["attachments"] = json!([{"name":"evidence.txt", "data_base64":"aGVsbG8="}]);
+    }
+    handle_http_request(
+        state,
+        &HttpRequest::new("POST", format!("/api/v1/sessions/{thread_id}/prompt"))
+            .with_header("Authorization", format!("Bearer {OWNER}"))
+            .with_json_body(&payload),
+    )
+    .json_value()
+    .unwrap()
+}
+
+fn observe_http(state: &HubState, token: &str) -> crate::api::HttpResponse {
+    handle_http_request(
+        state,
+        &HttpRequest::new("GET", OBSERVER).with_header("Authorization", format!("Bearer {token}")),
+    )
+}
+
+fn send_queued_now(state: &HubState, item: &str) -> Value {
+    handle_http_request(
+        state,
+        &HttpRequest::new(
+            "POST",
+            format!("/api/v1/sessions/{THREAD}/queue/{item}/send-now"),
+        )
+        .with_header("Authorization", format!("Bearer {OWNER}"))
+        .with_json_body(&json!({})),
+    )
+    .json_value()
+    .unwrap()
+}
+
+struct RestoreEnv(&'static str, Option<std::ffi::OsString>);
+
+impl RestoreEnv {
+    // The caller holds TMUX_ENV_LOCK for the lifetime of this override.
+    fn set(key: &'static str, value: &Path) -> Self {
+        let previous = std::env::var_os(key);
+        unsafe { std::env::set_var(key, value) };
+        Self(key, previous)
+    }
+}
+
+impl Drop for RestoreEnv {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.1 {
+                Some(value) => std::env::set_var(self.0, value),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+}
+
+fn serve_queue_add(listener: UnixListener, thread: &str, add: impl FnMut(&Value) -> Option<Value>) {
+    let (stream, _) = listener.accept().unwrap();
+    serve_queue_add_stream(stream, thread, add);
+    listener.set_nonblocking(true).unwrap();
+    assert_fixture_idle(&listener);
+}
+
+fn serve_queue_add_stream(
+    stream: UnixStream,
+    thread: &str,
+    mut add: impl FnMut(&Value) -> Option<Value>,
+) {
+    let methods = crate::tests::serve_mock_codex_control(stream, |request| match request["method"]
+        .as_str()
+        .unwrap()
+    {
+        "initialize" => {
+            assert_eq!(request["params"]["capabilities"]["experimentalApi"], true);
+            Some(json!({"userAgent": "codex-cli/0.177.1"}))
+        }
+        "thread/read" => {
+            assert_eq!(
+                request["params"],
+                json!({"threadId": thread, "includeTurns": false})
+            );
+            Some(
+                json!({"thread": {"id": thread, "status": {"type": "idle"}, "canAcceptDirectInput": true}}),
+            )
+        }
+        "thread/queue/add" => {
+            assert_eq!(request["params"]["threadId"], thread);
+            add(&request["params"])
+        }
+        method => panic!("unexpected native queue method: {method}"),
+    });
+    assert_eq!(
+        methods,
+        [
+            "initialize",
+            "initialized",
+            "thread/read",
+            "thread/queue/add"
+        ]
+    );
+}
+
+fn queue_listener(tmp: &TempDir) -> (RestoreEnv, UnixListener) {
+    let socket = tmp.path().join("control.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let env = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+    (env, listener)
+}
+
+fn post_with_queue_ack(
+    hub: &HubState,
+    listener: &UnixListener,
+    thread: &'static str,
+    calls: &Path,
+) {
+    use std::io::Write;
+
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let peer = listener.try_clone().unwrap();
+    peer.set_nonblocking(false).unwrap();
+    let calls = calls.to_owned();
+    let server = std::thread::spawn(move || {
+        serve_queue_add(peer, thread, |params| {
+            let mut calls = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&calls)
+                .unwrap();
+            writeln!(calls, "{thread}").unwrap();
+            Some(crate::tests::codex_queue_add_ack(params))
+        });
+    });
+    let result = post(hub, thread, false, false);
+    assert_eq!(result["delivery_stage"], "vendor_queued", "{result}");
+    server.join().unwrap();
+}
+
+fn record_vendor_calls(tmp: &TempDir) -> (RestoreEnv, PathBuf) {
+    let calls = tmp.path().join("calls");
+    let binary = tmp.path().join("codex");
+    fs::write(
+        &binary,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$3\" >> '{}'\n",
+            calls.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    (RestoreEnv::set("FL_WIRE_CODEX_BIN", &binary), calls)
+}
+
+#[test]
+fn unwritten_store_and_default_backend_alias_share_one_journal() {
+    let tmp = private_dir();
+    let mut hub = state(&tmp);
+    let logical = &hub.config.store_path;
+    let physical = logical.with_extension("fls");
+    let resolve = |path: &Path| authority_path(&Workspace::logical_path(path).unwrap()).unwrap();
+    let path = resolve(logical);
+    assert_eq!(path, resolve(&physical));
+    assert!(!logical.exists());
+    assert!(!physical.exists());
+
+    let opened = journal(&hub);
+    let intent = opened.stage(THREAD, "a".repeat(64)).unwrap();
+    drop(opened);
+    assert!(
+        !physical.exists(),
+        "the journal may precede creation of the DB"
+    );
+
+    drop(fl_store::open_store(&physical).unwrap());
+    assert_eq!(resolve(logical), path);
+    assert_eq!(resolve(&physical), path);
+    assert_eq!(
+        observe(&hub).snapshot.unwrap().pending[0].attempt_id,
+        intent.attempt_id
+    );
+    hub.config.store_path = physical;
+    let observation = observe(&hub);
+    assert!(observation.available);
+    assert_eq!(
+        observation.snapshot.unwrap().pending[0].attempt_id,
+        intent.attempt_id
+    );
+    assert!(matches!(
+        journal(&hub).stage(THREAD, "b".repeat(64)),
+        Err(StageError::Pending)
+    ));
+}
+
+#[test]
+fn store_identity_refuses_unresolvable_or_unreadable_aliases() {
+    let tmp = private_dir();
+    let logical = tmp.path().join("store.redb");
+    let physical = logical.with_extension("fls");
+    let resolve =
+        |path: &Path| Workspace::new(path, None, None).and_then(|workspace| workspace.owner());
+    assert_eq!(
+        Workspace::new(&logical, None, Some("invalid-backend"))
+            .err()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+
+    let dangling_parent = tmp.path().join("absent-parent");
+    symlink(tmp.path().join("missing"), &dangling_parent).unwrap();
+    assert!(resolve(&dangling_parent.join("store.fls")).is_err());
+    symlink(tmp.path().join("missing.fls"), &physical).unwrap();
+    assert!(
+        resolve(&logical).is_err(),
+        "selected backend leaf is dangling"
+    );
+    fs::remove_file(&physical).unwrap();
+
+    symlink(&logical, &logical).unwrap();
+    assert!(resolve(&logical).is_err(), "configured alias has a loop");
+    fs::remove_file(&logical).unwrap();
+
+    fs::write(&logical, b"legacy store").unwrap();
+    assert!(
+        resolve(&logical).is_err(),
+        "a lone migration source may still be in use"
+    );
+    fs::remove_file(&logical).unwrap();
+    fs::create_dir(&physical).unwrap();
+    assert!(resolve(&logical).is_err(), "a DB must be a regular file");
+    fs::remove_dir(&physical).unwrap();
+
+    let linked = tmp.path().join("linked.fls");
+    fs::write(&linked, b"hard-linked store").unwrap();
+    fs::hard_link(&linked, &physical).unwrap();
+    assert!(
+        resolve(&logical).is_err(),
+        "multiply linked Stores are ambiguous"
+    );
+    fs::remove_file(&physical).unwrap();
+
+    let unreadable = tmp.path().join("private.fls");
+    fs::write(&unreadable, b"private store").unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+    symlink(&unreadable, &physical).unwrap();
+    if unsafe { libc::geteuid() } != 0 {
+        assert_eq!(
+            resolve(&logical).err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+}
+
+#[test]
+fn selected_store_ignores_unused_logical_leaf_but_checks_its_sidecar() {
+    let tmp = private_dir();
+    let logical = tmp.path().join("alias.redb");
+    let physical = logical.with_extension("fls");
+    let backing = tmp.path().join("backing.fls");
+    drop(fl_store::FerroStore::open(&backing).unwrap());
+    symlink(&backing, &physical).unwrap();
+    symlink(tmp.path().join("missing.redb"), &logical).unwrap();
+
+    let mut hub = state(&tmp);
+    hub.config.store_path = logical.clone();
+    hub.store_backend = Some(fl_store::BackendKind::Ferro);
+    let workspace = Workspace::from_hub(&hub).unwrap();
+    assert_eq!(
+        workspace.owner().unwrap().path,
+        backing.canonicalize().unwrap()
+    );
+    let journal = journal(&hub);
+    let intent = journal.stage(THREAD, "a".repeat(64)).unwrap();
+    drop(journal);
+
+    fs::create_dir(sidecar_path(&logical).unwrap()).unwrap();
+    assert!(
+        open_workspace_journal(&hub).is_err(),
+        "the old alias journal still conflicts"
+    );
+    assert_eq!(
+        observe(&hub).snapshot.unwrap().pending[0].attempt_id,
+        intent.attempt_id
+    );
+}
+
+#[test]
+fn attached_store_authenticates_for_admission_without_relocating_the_journal() {
+    let tmp = private_dir();
+    let mut hub = state(&tmp);
+    hub.store_backend = Some(fl_store::BackendKind::Ferro);
+    let physical = hub.config.store_path.with_extension("fls");
+    drop(fl_store::FerroStore::open(&physical).unwrap());
+    let relocated = tmp.path().join("relocated.fls");
+    let custom = tmp.path().join("owner.sock");
+    let socket = fl_store::default_socket_path_for_store(&physical);
+    let mut server = fl_store::FerroStoreServer::bind_unix(
+        &custom,
+        fl_store::FerroStore::open(&relocated).unwrap(),
+    )
+    .unwrap();
+    symlink(&custom, &socket).unwrap();
+
+    let owner_path = relocated.canonicalize().unwrap();
+    {
+        let workspace = hub.open_store().unwrap();
+        assert!(workspace.is_remote());
+        assert_eq!(workspace.registry_path().unwrap(), owner_path);
+    }
+    let relocated_sidecar = sidecar_path(&owner_path).unwrap();
+    let stale_sidecar = sidecar_path(&physical).unwrap();
+    assert_ne!(journal_path(&hub).unwrap(), relocated_sidecar);
+    assert!(observe(&hub).snapshot.is_none());
+
+    let claimed = journal(&hub);
+    let intent = claimed.stage(THREAD, "a".repeat(64)).unwrap();
+    drop(claimed);
+    assert_eq!(
+        observe(&hub).snapshot.unwrap().pending[0].attempt_id,
+        intent.attempt_id
+    );
+    assert!(!stale_sidecar.exists());
+
+    fs::create_dir(&stale_sidecar).unwrap();
+    assert!(
+        open_workspace_journal(&hub).is_err(),
+        "the old sidecar still conflicts"
+    );
+    fs::remove_dir(&stale_sidecar).unwrap();
+
+    let moved = tmp.path().join("detached.fls");
+    fs::rename(&relocated, &moved).unwrap();
+    assert!(
+        open_workspace_journal(&hub).is_err(),
+        "the owner's file must still exist"
+    );
+    symlink(&moved, &relocated).unwrap();
+    assert!(
+        open_workspace_journal(&hub).is_err(),
+        "the owner's path must not redirect"
+    );
+    fs::remove_file(&relocated).unwrap();
+    fs::rename(&moved, &relocated).unwrap();
+    server.shutdown().unwrap();
+    assert!(
+        open_workspace_journal(&hub).is_err(),
+        "the configured endpoint is disconnected"
+    );
+    assert!(!stale_sidecar.exists());
+
+    drop(UnixListener::bind(&custom).unwrap());
+    assert!(!hub.open_store().unwrap().is_remote());
+    assert!(
+        open_workspace_journal(&hub).is_err(),
+        "an endpoint refusing connections is stale"
+    );
+    assert!(!stale_sidecar.exists());
+    fs::remove_file(&custom).unwrap();
+
+    let _unbound =
+        fl_store::FerroStoreServer::bind_unix(&custom, fl_store::FerroStore::in_memory()).unwrap();
+    assert!(hub.open_store().unwrap().is_remote());
+    assert!(
+        open_workspace_journal(&hub).is_err(),
+        "the owner must identify a workspace file"
+    );
+    assert!(!stale_sidecar.exists());
+    assert!(!relocated_sidecar.exists());
+    assert_eq!(
+        observe(&hub).snapshot.unwrap().pending[0].attempt_id,
+        intent.attempt_id
+    );
+}
+
+#[test]
+fn uncertain_attempt_survives_store_owner_rebind_and_hub_restart() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let live = state(&tmp);
+    let config = live.config.clone();
+    let socket = fl_store::default_socket_path_for_store(config.store_path.with_extension("fls"));
+    let first = tmp.path().join("first.fls");
+    let second = tmp.path().join("second.fls");
+    let serve = |path: &Path| {
+        fl_store::FerroStoreServer::bind_unix(&socket, fl_store::FerroStore::open(path).unwrap())
+            .unwrap()
+    };
+    let mut original = serve(&first);
+    let generation = Uuid::now_v7();
+    install_route(&live, THREAD, generation);
+    let writes = tmp.path().join("writes");
+    let (_control, listener) = queue_listener(&tmp);
+    let peer = listener.try_clone().unwrap();
+    peer.set_nonblocking(false).unwrap();
+    let queue_writes = writes.clone();
+    let server = std::thread::spawn(move || {
+        serve_queue_add(peer, THREAD, |_| {
+            fs::write(&queue_writes, format!("{THREAD}\n")).unwrap();
+            None
+        });
+    });
+    let first_result = post(&live, THREAD, false, false);
+    assert_eq!(
+        first_result["delivery_stage"], "unconfirmed",
+        "{first_result}"
+    );
+    server.join().unwrap();
+    let before = observe(&live);
+    assert!(before.available);
+    let before = before.snapshot.unwrap();
+    assert_eq!(before.pending.len(), 1);
+    let first_journal = journal_path(&live).unwrap().join(JOURNAL.to_str().unwrap());
+    let evidence = fs::read(&first_journal).unwrap();
+    original.shutdown().unwrap();
+    let mut replacement = serve(&second);
+    assert_eq!(
+        live.open_store().unwrap().registry_path().unwrap(),
+        second.canonicalize().unwrap()
+    );
+
+    let unverified = post(&live, THREAD, true, false);
+    assert_eq!(unverified["delivery_stage"], "refused", "{unverified}");
+    assert_eq!(unverified["failure_stage"], "Route", "{unverified}");
+    assert_eq!(fs::read(&first_journal).unwrap(), evidence);
+    assert_fixture_idle(&listener);
+    // Restore lifecycle authority on the replacement Store to exercise the
+    // separate journal owner fence with the same route and generation.
+    save_record(&live, &hosted_record(THREAD, generation));
+
+    let assert_refused = |hub: &HubState| {
+        let result = post(hub, THREAD, true, false);
+        assert_eq!(result["delivery_stage"], "refused", "{result}");
+        assert_eq!(result["refusal_reason"], "codex_journal_unavailable");
+        let observed = observe_http(hub, OWNER).json_value().unwrap();
+        assert_eq!(observed["codex_direct_journal_available"], false);
+        assert_eq!(
+            observed["codex_direct_journal"]["pending"][0]["attempt_id"],
+            json!(before.pending[0].attempt_id)
+        );
+        assert!(!sidecar_path(&second).unwrap().exists());
+        assert_eq!(fs::read(&first_journal).unwrap(), evidence);
+        assert_eq!(fs::read_to_string(&writes).unwrap(), format!("{THREAD}\n"));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    };
+    assert_refused(&live);
+    drop(live);
+    let restarted = HubState::new(config);
+    assert_refused(&restarted);
+
+    replacement.shutdown().unwrap();
+    let _restored = serve(&first);
+    let after = observe(&restarted);
+    assert!(after.available);
+    let after = after.snapshot.unwrap();
+    assert_eq!(after.hub_id, before.hub_id);
+    assert_eq!(after.pending.len(), 1);
+    assert_eq!(after.pending[0].attempt_id, before.pending[0].attempt_id);
+    assert_eq!(
+        post(&restarted, THREAD, true, false)["refusal_reason"],
+        "codex_delivery_pending"
+    );
+    assert_eq!(fs::read_to_string(&writes).unwrap(), format!("{THREAD}\n"));
+}
+
+#[test]
+fn reappearing_served_owner_cannot_admit_prompt_or_compact_checked_against_embedded_store() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let mut hub = state(&tmp);
+    hub.store_backend = Some(fl_store::BackendKind::Ferro);
+    let workspace = Workspace::from_hub(&hub).unwrap();
+    let socket = workspace.served_socket().unwrap();
+    let served_socket = tmp.path().join("owner.sock");
+    let served_file = tmp.path().join("served.fls");
+    let generation = Uuid::now_v7();
+    install_route(&hub, THREAD, generation);
+
+    let _server = fl_store::FerroStoreServer::bind_unix(
+        &served_socket,
+        fl_store::FerroStore::open(&served_file).unwrap(),
+    )
+    .unwrap();
+    symlink(&served_socket, &socket).unwrap();
+    save_record(&hub, &hosted_record(THREAD, generation));
+    assert_eq!(
+        hub.open_store().unwrap().registry_path().unwrap(),
+        served_file
+    );
+
+    // With one authenticated owner, both native entry points can admit work.
+    let calls = tmp.path().join("calls");
+    {
+        let (_control, listener) = queue_listener(&tmp);
+        post_with_queue_ack(&hub, &listener, THREAD, &calls);
+        assert_fixture_idle(&listener);
+    }
+    hub.clear_session_in_flight(THREAD);
+    let control = tmp.path().join("compact.sock");
+    let _control = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &control);
+    assert_compact_under_shared_authority(CompactEntry::Direct, &hub, &control);
+    assert_compact_under_shared_authority(CompactEntry::Bulk, &hub, &control);
+
+    let recovery: lifecycle::HostedRespawnState = serde_json::from_value(json!({
+        "handback": {
+            "generation": generation,
+            "predecessor": THREAD,
+            "successor": OTHER,
+            "successor_route": VendorRoute::codex(OTHER.into(), Some(tmp.path().into())),
+            "assignment": format!("urn:uuid:{}", Uuid::now_v7()),
+            "predecessor_route": VendorRoute::codex(THREAD.into(), Some(tmp.path().into())),
+            "primary": hub.route_files().primary(),
+        }
+    }))
+    .unwrap();
+    lifecycle::save_hosted_respawn_state(
+        &*hub.open_store().unwrap(),
+        "codex:seat",
+        &recovery,
+        "fixture",
+    )
+    .unwrap();
+    let authority = authority_path(&workspace.logical).unwrap();
+    let witness = witness_path(&authority);
+    let checkpoint = fs::read(&witness).unwrap();
+    let listener = UnixListener::bind(&control).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let response = post(&hub, THREAD, false, false);
+    assert_eq!(
+        response["refusal_reason"], "route_registration_busy",
+        "{response}"
+    );
+    assert_fixture_idle(&listener);
+
+    for compact in [None, Some(CompactEntry::Direct), Some(CompactEntry::Bulk)] {
+        fs::remove_file(&socket).unwrap();
+        assert!(!hub.open_store().unwrap().is_remote());
+        // Keep the original server and socket inode alive. Return its alias
+        // immediately after the lifecycle read of the embedded running record.
+        let (alias, endpoint) = (socket.clone(), served_socket.clone());
+        AFTER_DISPATCH_LIFECYCLE.set(Some(Box::new(move || symlink(endpoint, alias).unwrap())));
+        if let Some(entry) = compact {
+            entry.assert_refused(entry.call(&hub));
+        } else {
+            let response = post(&hub, THREAD, false, false);
+            assert_eq!(response["delivery_stage"], "refused", "{response}");
+            assert_eq!(
+                response["refusal_reason"], "codex_journal_unavailable",
+                "{response}"
+            );
+        }
+        assert_fixture_idle(&listener);
+        assert!(AFTER_DISPATCH_LIFECYCLE.take().is_none());
+        let store = hub.open_store().unwrap();
+        assert_eq!(store.registry_path().unwrap(), served_file);
+        assert_eq!(
+            lifecycle::load_hosted_respawn_state(&*store, "codex:seat").unwrap(),
+            recovery
+        );
+        assert!(matches!(
+            lifecycle::reject_pending_handback(&*store, "seat"),
+            Err(LifecycleError::Conflict(_))
+        ));
+        assert_eq!(fs::read(&witness).unwrap(), checkpoint);
+    }
+}
+
+#[test]
+fn relocated_owner_refuses_both_known_unbound_legacy_sidecars() {
+    for use_canonical in [false, true] {
+        let tmp = private_dir();
+        let mut hub = state(&tmp);
+        let physical = hub.config.store_path.with_extension("fls");
+        let configured = tmp.path().join("configured.fls");
+        drop(fl_store::FerroStore::open(&configured).unwrap());
+        symlink(&configured, &physical).unwrap();
+        let relocated = tmp.path().join("relocated.fls");
+        let _server = fl_store::FerroStoreServer::bind_unix(
+            fl_store::default_socket_path_for_store(&physical),
+            fl_store::FerroStore::open(&relocated).unwrap(),
+        )
+        .unwrap();
+        hub.store_backend = Some(fl_store::BackendKind::Ferro);
+
+        let prior = sidecar_path(if use_canonical {
+            &configured
+        } else {
+            &hub.config.store_path
+        })
+        .unwrap();
+        fixture_journal(&prior);
+        let file = prior.join(JOURNAL.to_str().unwrap());
+        let evidence = fs::read(&file).unwrap();
+        assert!(!observe(&hub).available);
+        assert!(open_workspace_journal(&hub).is_err());
+        assert_eq!(fs::read(file).unwrap(), evidence);
+        assert!(!sidecar_path(&relocated).unwrap().exists());
+    }
+}
+
+#[test]
+fn workspace_authority_refuses_literal_physical_sidecar_after_owner_moves() {
+    let tmp = private_dir();
+    let mut hub = state(&tmp);
+    hub.config.store_path = tmp.path().join("workspace.db");
+    hub.store_backend = Some(fl_store::BackendKind::Ferro);
+    let physical = hub.config.store_path.with_extension("fls");
+    let recovered = tmp.path().join("recovered.fls");
+    let socket = fl_store::default_socket_path_for_store(&physical);
+    let serve = |path: &Path| {
+        fl_store::FerroStoreServer::bind_unix(&socket, fl_store::FerroStore::open(path).unwrap())
+            .unwrap()
+    };
+
+    // A preview could leave the journal at the literal physical name while
+    // the owner was there. The .db spelling derives a different sidecar.
+    let prior = sidecar_path(&physical).unwrap();
+    assert_ne!(prior, sidecar_path(&hub.config.store_path).unwrap());
+    fixture_journal(&prior);
+    let evidence = prior.join(JOURNAL.to_str().unwrap());
+    let expected = fs::read(&evidence).unwrap();
+
+    let mut original = serve(&physical);
+    original.shutdown().unwrap();
+    fs::rename(&physical, &recovered).unwrap();
+    let _replacement = serve(&recovered);
+    assert!(
+        open_workspace_journal(&hub).is_err(),
+        "ignored literal .fls evidence"
+    );
+    assert_eq!(fs::read(evidence).unwrap(), expected);
+    assert!(!sidecar_path(&recovered).unwrap().exists());
+}
+
+#[test]
+fn workspace_authority_refuses_missing_owner_record_and_missing_binding_directory() {
+    for remove_directory in [false, true] {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        let opened = journal(&hub);
+        let intent = opened.stage(THREAD, "a".repeat(64)).unwrap();
+        let evidence = opened.files.path.join(JOURNAL.to_str().unwrap());
+        let expected = fs::read(&evidence).unwrap();
+        let witness = witness_path(&opened.authority.path);
+        let established = fs::read(&witness).unwrap();
+        let binding = opened.authority.path.join(BINDING_DIR.to_str().unwrap());
+        drop(opened);
+
+        let owner = binding.join(BINDING.to_str().unwrap());
+        fs::remove_file(&owner).unwrap();
+        if remove_directory {
+            fs::remove_dir(&binding).unwrap();
+        }
+
+        assert!(
+            open_workspace_journal(&hub).is_err(),
+            "recreated missing owner authority"
+        );
+        assert_eq!(fs::read(&witness).unwrap(), established);
+        assert_eq!(fs::read(&evidence).unwrap(), expected);
+        assert!(!owner.exists());
+        assert_eq!(binding.exists(), !remove_directory);
+        assert_retained_degraded_evidence(&hub, &serde_json::to_value(&intent).unwrap());
+    }
+}
+
+#[test]
+fn workspace_authority_refuses_missing_directory_if_the_sibling_witness_survives() {
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let opened = journal(&hub);
+    opened.stage(THREAD, "a".repeat(64)).unwrap();
+    let authority = opened.authority.path.clone();
+    let relative_journal = opened
+        .files
+        .path
+        .strip_prefix(&authority)
+        .unwrap()
+        .to_owned();
+    let witness = witness_path(&authority);
+    let established = fs::read(&witness).unwrap();
+    let parked = tmp.path().join("parked-authority");
+    let evidence = relative_journal.join(JOURNAL.to_str().unwrap());
+    let expected = fs::read(authority.join(&evidence)).unwrap();
+    drop(opened);
+    fs::rename(&authority, &parked).unwrap();
+
+    assert!(open_workspace_journal(&hub).is_err());
+    let observation = observe(&hub);
+    assert!(!observation.available);
+    assert_eq!(observation.snapshot.unwrap().pending.len(), 1);
+    assert!(!authority.exists());
+    assert_eq!(fs::read(&witness).unwrap(), established);
+    assert_eq!(fs::read(parked.join(evidence)).unwrap(), expected);
+}
+
+#[test]
+fn workspace_authority_distinguishes_owners_with_the_same_legacy_sidecar() {
+    let tmp = private_dir();
+    let mut hub = state(&tmp);
+    hub.config.store_path = tmp.path().join("workspace.db");
+    hub.store_backend = Some(fl_store::BackendKind::Ferro);
+    let socket =
+        fl_store::default_socket_path_for_store(hub.config.store_path.with_extension("fls"));
+    let first = tmp.path().join("store.fls");
+    let second = tmp.path().join("store.redb");
+    assert_eq!(
+        sidecar_path(&first).unwrap(),
+        sidecar_path(&second).unwrap()
+    );
+    let serve = |path: &Path| {
+        fl_store::FerroStoreServer::bind_unix(&socket, fl_store::FerroStore::open(path).unwrap())
+            .unwrap()
+    };
+    let mut original = serve(&first);
+    assert_eq!(hub.open_store().unwrap().registry_path().unwrap(), first);
+    let opened = journal(&hub);
+    let intent = opened.stage(THREAD, "a".repeat(64)).unwrap();
+    let evidence = opened.files.path.join(JOURNAL.to_str().unwrap());
+    let expected = fs::read(&evidence).unwrap();
+    drop(opened);
+    original.shutdown().unwrap();
+    let _replacement = serve(&second);
+    assert_eq!(hub.open_store().unwrap().registry_path().unwrap(), second);
+
+    assert!(
+        open_workspace_journal(&hub).is_err(),
+        "sidecar collision admitted replacement owner"
+    );
+    assert_eq!(fs::read(evidence).unwrap(), expected);
+    assert_eq!(
+        observe(&hub).snapshot.unwrap().pending[0].attempt_id,
+        intent.attempt_id
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn authenticated_store_endpoint_accepts_registered_long_canonical_path() {
+    use crate::isolate_host_before_tests::CLAUDE_PEER_WIRE_GUARD_CHILD;
+    use std::os::unix::net::SocketAddr;
+
+    // Install the real fixture validator before the child starts any threads.
+    if !fl_wire::test_isolation::is_enabled() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "workspace_journal::tests::authenticated_store_endpoint_accepts_registered_long_canonical_path",
+            ])
+            .env(CLAUDE_PEER_WIRE_GUARD_CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+
+    let tmp = private_dir();
+    let mut hub = state(&tmp);
+    hub.store_backend = Some(fl_store::BackendKind::Ferro);
+    let workspace = Workspace::from_hub(&hub).unwrap();
+    let configured = workspace.served_socket().unwrap();
+    let deep = tmp.path().join("directory-".repeat(15));
+    fs::create_dir(&deep).unwrap();
+    let short_dir = tmp.path().join("short");
+    symlink(&deep, &short_dir).unwrap();
+    let bind_path = short_dir.join("owner.sock");
+    let owner = tmp.path().join("owner.fls");
+    let server = fl_store::FerroStoreServer::bind_unix(
+        &bind_path,
+        fl_store::FerroStore::open(&owner).unwrap(),
+    )
+    .unwrap();
+    let canonical = bind_path.canonicalize().unwrap();
+    let _fixture = fl_wire::test_isolation::register_unix_socket(&canonical).unwrap();
+    symlink(&canonical, &configured).unwrap();
+    assert!(SocketAddr::from_pathname(&configured).is_ok());
+    assert!(SocketAddr::from_pathname(&canonical).is_err());
+
+    let expected = owner.canonicalize().unwrap();
+    let observed = workspace.owner().unwrap();
+    assert_eq!(observed.endpoint.as_deref(), Some(canonical.as_path()));
+    assert_eq!(observed.path, expected);
+    let authorized = AuthorizedOwner::authorize(
+        &hub,
+        |store| {
+            assert_eq!(store.registry_path().unwrap(), expected);
+            Ok(())
+        },
+        io::Error::other,
+        |error| error,
+    )
+    .unwrap();
+    let resolved = authorized.resolve().unwrap();
+    assert_eq!(resolved.endpoint, observed.endpoint);
+    assert_eq!(resolved.path, expected);
+    assert_eq!(resolved.file_identity, observed.file_identity);
+    authorized.recheck().unwrap();
+
+    drop(server);
+    let listener = UnixListener::bind(&bind_path).unwrap();
+    let _stale_fixture = fl_wire::test_isolation::register_unix_socket(&canonical).unwrap();
+    drop(listener);
+    let error = workspace.owner().err().unwrap();
+    assert!(error.to_string().contains("Connection refused"), "{error}");
+}
+
+#[test]
+fn authenticated_store_endpoint_accepts_non_utf8_socket_path() {
+    let tmp = private_dir();
+    let mut hub = state(&tmp);
+    hub.config.store_path = tmp.path().join(OsStr::from_bytes(b"store-\xff.fls"));
+    let socket = fl_store::default_socket_path_for_store(&hub.config.store_path);
+    assert!(socket.to_str().is_none());
+    let owner = tmp.path().join(OsStr::from_bytes(b"owner-\xfe.fls"));
+    let _server =
+        fl_store::FerroStoreServer::bind_unix(&socket, fl_store::FerroStore::open(&owner).unwrap())
+            .unwrap();
+    assert_eq!(
+        hub.open_store().unwrap().registry_path().unwrap(),
+        owner.canonicalize().unwrap()
+    );
+    let claimed = journal(&hub);
+    let attempt = claimed.stage(THREAD, "a".repeat(64)).unwrap();
+    assert_eq!(claimed.files.path, journal_path(&hub).unwrap());
+    let binding = claimed
+        .authority
+        .child(BINDING_DIR, false)
+        .unwrap()
+        .read_json::<Binding>(BINDING)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        binding.physical_path,
+        owner.canonicalize().unwrap().as_os_str().as_bytes()
+    );
+    drop(claimed);
+    assert_eq!(
+        observe(&hub).snapshot.unwrap().pending[0].attempt_id,
+        attempt.attempt_id
+    );
+}
+
+#[test]
+fn known_steer_receipt_settles_the_admitted_journal_after_store_alias_retarget() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let mut hub = state(&tmp);
+    let first = tmp.path().join("first.fls");
+    let second = tmp.path().join("second.fls");
+    let alias = tmp.path().join("alias.fls");
+    let next_alias = tmp.path().join("next-alias");
+    drop(fl_store::open_store(&first).unwrap());
+    drop(fl_store::open_store(&second).unwrap());
+    symlink(&first, &alias).unwrap();
+    symlink(&second, &next_alias).unwrap();
+    hub.config.store_path = alias.clone();
+    install_route(&hub, THREAD, Uuid::now_v7());
+    let admitted_path = journal_path(&hub).unwrap();
+    let socket = tmp.path().join("control.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+    let listener_dir = admitted_path.clone();
+    let listener_alias = alias.clone();
+    let lock_probe = hub.clone();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut staged = None;
+        crate::tests::serve_mock_codex_control(stream, |request| {
+            Some(match request["method"].as_str().unwrap() {
+                "initialize" => json!({}),
+                "thread/read" => json!({"thread":{
+                    "id":THREAD, "status":{"type":"active"}, "canAcceptDirectInput":true
+                }}),
+                "thread/turns/list" => json!({
+                    "data":[{"id":"fixture-turn","status":"inProgress","items":[],"itemsView":"notLoaded"}],
+                    "nextCursor":null,"backwardsCursor":null
+                }),
+                "turn/steer" => {
+                    assert!(lock_probe.store_lock.try_lock().is_ok());
+                    let workspace = Workspace::from_hub(&lock_probe).unwrap();
+                    let held = journal(&lock_probe);
+                    let (probe, _) =
+                        PrivateDirectory::open(authority_path(&workspace.logical).unwrap(), false)
+                            .unwrap()
+                            .unwrap();
+                    assert!(matches!(
+                        probe.directory.try_lock(),
+                        Err(TryLockError::WouldBlock)
+                    ));
+                    drop(held);
+                    let data = fs::read(listener_dir.join(JOURNAL.to_str().unwrap())).unwrap();
+                    staged = Some(serde_json::from_slice::<Snapshot>(&data).unwrap());
+                    fs::rename(&next_alias, &listener_alias).unwrap();
+                    json!({"turnId":"fixture-turn"})
+                }
+                method => panic!("unexpected Codex method {method}"),
+            })
+        });
+        staged.unwrap()
+    });
+
+    let result = post(&hub, THREAD, true, false);
+    assert_eq!(result["delivery_stage"], "app_server_accepted", "{result}");
+    let at_write = server.join().unwrap();
+    assert_eq!(at_write.pending.len(), 1);
+    assert_eq!(at_write.pending[0].thread_id, THREAD);
+    assert_eq!(fs::read_link(&alias).unwrap(), second);
+    assert!(open_workspace_journal(&hub).is_err());
+    let settled = observe(&hub).snapshot.unwrap();
+    assert_eq!(settled.hub_id, at_write.hub_id);
+    assert!(settled.pending.is_empty());
+    Workspace::from_hub(&hub)
+        .unwrap()
+        .lock_authority(LockMode::Exclusive)
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn settlement_uses_the_locked_directory_if_its_name_changes_after_lock() {
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let admitted = journal(&hub);
+    let intent = admitted.stage(THREAD, "a".repeat(64)).unwrap();
+
+    // Simulate replacement after the last pathname check on the locked directory.
+    let moved = tmp.path().join("moved.codex-direct");
+    fs::rename(&admitted.files.path, &moved).unwrap();
+    let (replacement, other) = fixture_journal(&admitted.files.path);
+
+    admitted.settle(&intent).unwrap();
+    let original = admitted
+        .files
+        .read_json::<Snapshot>(JOURNAL)
+        .unwrap()
+        .unwrap();
+    assert!(original.pending.is_empty());
+    let replacement_snapshot = replacement.read_json::<Snapshot>(JOURNAL).unwrap().unwrap();
+    assert_eq!(replacement_snapshot.pending[0].attempt_id, other.attempt_id);
+    admitted.files.directory.unlock().unwrap();
+    assert!(
+        admitted.files.lock(LockMode::Exclusive).is_err(),
+        "relocking must reject a replaced name"
+    );
+    drop(admitted);
+    assert!(
+        open_workspace_journal(&hub).is_err(),
+        "a replacement journal has a different ID"
+    );
+    assert!(observe(&hub).snapshot.unwrap().pending.is_empty());
+}
+
+#[test]
+fn hosted_authority_refuses_old_route_after_prepare_and_wrong_native_generation() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let generation = Uuid::now_v7();
+    install_route(&hub, THREAD, generation);
+    let (_binary, calls) = record_vendor_calls(&tmp);
+    let (_control, listener) = queue_listener(&tmp);
+    let original = hosted_record(THREAD, generation);
+    let registration = capture(hub.route_files(), Some(THREAD)).unwrap().unwrap();
+
+    {
+        let store = hub.open_store().unwrap();
+        let target = lifecycle::SessionTarget::resolve(&*store, "codex:seat", None).unwrap();
+        let result = lifecycle::prepare_decommission(
+            &*store,
+            &api::lifecycle_env(&hub),
+            &target,
+            "fixture",
+            lifecycle::Caller::Owner,
+        )
+        .unwrap();
+        assert_eq!(result.status, lifecycle::STATUS_DECOMMISSIONING);
+    }
+    let after_prepare = fs::read(&calls).ok();
+    for record in [
+        None,
+        Some(hosted_record(THREAD, Uuid::now_v7())),
+        Some(hosted_record(OTHER, generation)),
+        Some(lifecycle::HostedSessionRecord {
+            status: lifecycle::STATUS_STOPPED.into(),
+            ..original.clone()
+        }),
+    ] {
+        if let Some(record) = record {
+            save_record(&hub, &record);
+        }
+        let current = capture(hub.route_files(), Some(THREAD)).unwrap().unwrap();
+        assert!(current.same_registration_identity(&registration));
+        let result = post(&hub, THREAD, false, false);
+        assert_eq!(result["delivery_stage"], "refused", "{result}");
+        assert_eq!(result["failure_stage"], "Route", "{result}");
+        assert_eq!(fs::read(&calls).ok(), after_prepare);
+        let observation = observe(&hub);
+        assert!(observation.available);
+        assert!(observation.snapshot.is_none());
+    }
+
+    save_record(&hub, &original);
+    post_with_queue_ack(&hub, &listener, THREAD, &calls);
+    let mut expected = after_prepare.unwrap_or_default();
+    expected.extend_from_slice(format!("{THREAD}\n").as_bytes());
+    assert_eq!(fs::read(&calls).unwrap(), expected);
+    let observation = observe(&hub);
+    assert!(observation.available);
+    assert!(observation.snapshot.unwrap().pending.is_empty());
+}
+
+#[test]
+fn hosted_registration_supplies_the_exact_thread_for_a_running_record_without_one() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let generation = Uuid::now_v7();
+    install_route(&hub, THREAD, generation);
+    let (_binary, calls) = record_vendor_calls(&tmp);
+    let (_control, listener) = queue_listener(&tmp);
+    let record = lifecycle::HostedSessionRecord {
+        vendor_session_id: None,
+        ..hosted_record(THREAD, generation)
+    };
+    save_record(
+        &hub,
+        &lifecycle::HostedSessionRecord {
+            hydration_generation: Some(Uuid::now_v7().to_string()),
+            ..record.clone()
+        },
+    );
+    let result = post(&hub, THREAD, false, false);
+    assert_eq!(result["delivery_stage"], "refused", "{result}");
+    assert!(!calls.exists());
+    let observation = observe(&hub);
+    assert!(observation.available);
+    assert!(observation.snapshot.is_none());
+
+    save_record(&hub, &record);
+    let stored_record = || {
+        hub.open_store()
+            .unwrap()
+            .get_state_by_key(
+                &StateScope::Workspace,
+                StateConcern::Runtime,
+                &lifecycle::hosted_session_slug(&record.session_id),
+            )
+            .unwrap()
+            .unwrap()
+    };
+    let before = stored_record();
+
+    post_with_queue_ack(&hub, &listener, THREAD, &calls);
+    assert_eq!(fs::read_to_string(calls).unwrap(), format!("{THREAD}\n"));
+    let observation = observe(&hub);
+    assert!(observation.available);
+    assert!(observation.snapshot.unwrap().pending.is_empty());
+    assert_eq!(stored_record(), before);
+}
+
+#[test]
+fn pending_hosted_handback_blocks_the_old_route_until_the_successor_is_published() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let generation = Uuid::now_v7();
+    install_route(&hub, THREAD, generation);
+    let (_binary, calls) = record_vendor_calls(&tmp);
+    let (_control, listener) = queue_listener(&tmp);
+    let mut predecessor = hosted_record(THREAD, generation);
+    predecessor.supervisor_transfer = true;
+    predecessor.runtime_spawned = true;
+    save_record(&hub, &predecessor);
+    let primary = hub.route_files().primary();
+    let route = |thread_id: &str| VendorRoute::codex(thread_id.into(), Some(tmp.path().into()));
+    let assignment = format!("urn:uuid:{}", Uuid::now_v7());
+    let save_handback = |published| {
+        let recovery = serde_json::from_value::<lifecycle::HostedRespawnState>(json!({
+            "handback": {
+                "generation": generation,
+                "predecessor": THREAD,
+                "successor": OTHER,
+                "successor_route": route(OTHER),
+                "assignment": assignment,
+                "predecessor_route": route(THREAD),
+                "primary": primary,
+                "runtime_released": published,
+                "published": published,
+            }
+        }))
+        .unwrap();
+        lifecycle::save_hosted_respawn_state(
+            &*hub.open_store().unwrap(),
+            "codex:seat",
+            &recovery,
+            "fixture",
+        )
+        .unwrap();
+    };
+
+    save_handback(false);
+    let result = post(&hub, THREAD, false, false);
+    assert_eq!(result["delivery_stage"], "refused", "{result}");
+    assert_eq!(
+        result["refusal_reason"], "route_registration_busy",
+        "{result}"
+    );
+    assert!(!calls.exists());
+    let observation = observe(&hub);
+    assert!(observation.available);
+    assert!(observation.snapshot.is_none());
+
+    predecessor.status = lifecycle::STATUS_DECOMMISSIONED.into();
+    predecessor.runtime_spawned = false;
+    predecessor.hydration_generation = None;
+    predecessor.tombstone_ids.push(THREAD.into());
+    save_record(&hub, &predecessor);
+    let mut external = RouteTable::default();
+    external.upsert_external_rebind(
+        "seat",
+        THREAD.parse().unwrap(),
+        OTHER.parse().unwrap(),
+        tmp.path().to_path_buf(),
+        stamp::now(),
+    );
+    external.save(Some(&primary)).unwrap();
+    save_handback(true);
+
+    post_with_queue_ack(&hub, &listener, OTHER, &calls);
+    assert_eq!(fs::read_to_string(calls).unwrap(), format!("{OTHER}\n"));
+    let observation = observe(&hub);
+    assert!(observation.available);
+    assert!(observation.snapshot.unwrap().pending.is_empty());
+}
+
+#[test]
+fn hosted_authority_preserves_external_registrations_and_rejects_legacy_claims() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let (_binary, calls) = record_vendor_calls(&tmp);
+    let (_control, listener) = queue_listener(&tmp);
+    let path = hub.route_files().primary();
+    let mut external = RouteTable::default();
+    external.upsert_explicit(
+        "seat",
+        VendorRoute::codex(OTHER.into(), Some(tmp.path().to_path_buf())),
+        stamp::now(),
+    );
+    external.save(Some(&path)).unwrap();
+    post_with_queue_ack(&hub, &listener, OTHER, &calls);
+    hub.clear_session_in_flight(OTHER);
+
+    let mut incumbent = hosted_record(THREAD, Uuid::now_v7());
+    incumbent.status = lifecycle::STATUS_DECOMMISSIONING.into();
+    incumbent.hydration_generation = None;
+    save_record(&hub, &incumbent);
+    let result = post(&hub, OTHER, false, false);
+    assert_eq!(result["delivery_stage"], "refused", "{result}");
+    assert_eq!(result["failure_stage"], "Route", "{result}");
+    assert_eq!(fs::read_to_string(&calls).unwrap(), format!("{OTHER}\n"));
+    let observation = observe(&hub);
+    assert!(observation.available);
+    assert!(observation.snapshot.unwrap().pending.is_empty());
+
+    external.upsert_external_rebind(
+        "seat",
+        THREAD.parse().unwrap(),
+        OTHER.parse().unwrap(),
+        tmp.path().to_path_buf(),
+        stamp::now(),
+    );
+    external.save(Some(&path)).unwrap();
+    post_with_queue_ack(&hub, &listener, OTHER, &calls);
+    assert_eq!(
+        fs::read_to_string(&calls).unwrap(),
+        format!("{OTHER}\n{OTHER}\n")
+    );
+    let observation = observe(&hub);
+    assert!(observation.available);
+    assert!(observation.snapshot.unwrap().pending.is_empty());
+}
+
+#[test]
+fn hosted_authority_refuses_a_legacy_route_adopted_by_prepare() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let (_binary, calls) = record_vendor_calls(&tmp);
+    let mut table = RouteTable::default();
+    table.upsert_explicit(
+        "seat",
+        VendorRoute::codex(THREAD.into(), Some(tmp.path().to_path_buf())),
+        stamp::now(),
+    );
+    table.save(Some(&hub.route_files().primary())).unwrap();
+
+    let mut env = api::lifecycle_env(&hub);
+    env.runtime = &lifecycle::TmuxRuntime;
+    {
+        let store = hub.open_store().unwrap();
+        store
+            .register_agent(RegisterAgentArgs {
+                display_name: "Seat".into(),
+                email: None,
+                project: "fixture".into(),
+                role: AgentRole::Assistant,
+                extra_areas: Vec::new(),
+                create_area: true,
+                replace: false,
+                at: stamp::now(),
+                by: "fixture".into(),
+            })
+            .unwrap();
+        let target = lifecycle::SessionTarget::resolve(
+            &*store,
+            THREAD,
+            Some((THREAD.into(), Some("seat".into()))),
+        )
+        .unwrap();
+        let result = lifecycle::prepare_decommission(
+            &*store,
+            &env,
+            &target,
+            "fixture",
+            lifecycle::Caller::Owner,
+        )
+        .unwrap();
+        assert_eq!(result.session_id, THREAD);
+        assert_eq!(result.status, lifecycle::STATUS_DECOMMISSIONING);
+    }
+    let after_prepare = fs::read(&calls).ok();
+    let result = post(&hub, THREAD, false, false);
+    assert_eq!(result["delivery_stage"], "refused", "{result}");
+    assert_eq!(result["failure_stage"], "Route", "{result}");
+    assert_eq!(fs::read(&calls).ok(), after_prepare);
+    let observation = observe(&hub);
+    assert!(observation.available);
+    assert!(observation.snapshot.is_none());
+}
+
+#[test]
+fn hosted_authority_reports_busy_without_waiting_under_a_held_store() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    install_route(&hub, THREAD, Uuid::now_v7());
+    let (_binary, calls) = record_vendor_calls(&tmp);
+    let observed = capture(hub.route_files(), Some(THREAD)).unwrap().unwrap();
+    let attempt = || {
+        dispatch(
+            &hub,
+            &observed,
+            &observed.route,
+            PROMPT,
+            OperatorPromptIntent::Ordinary,
+        )
+    };
+
+    let store = hub.open_store().unwrap();
+    assert!(matches!(
+        attempt(),
+        Err(DispatchError::Refused(Refusal::RouteBusy))
+    ));
+    drop(store);
+    let mut env = api::lifecycle_env(&hub);
+    env.runtime = &lifecycle::TmuxRuntime;
+    lifecycle::with_lifecycle_fence(&env, "seat", "prepare", |_| {
+        assert!(matches!(
+            attempt(),
+            Err(DispatchError::Refused(Refusal::RouteBusy))
+        ));
+        Ok(())
+    })
+    .unwrap();
+    assert!(!calls.exists());
+    let observation = observe(&hub);
+    assert!(observation.available);
+    assert!(observation.snapshot.is_none());
+
+    let held = journal(&hub);
+    assert!(matches!(
+        attempt(),
+        Err(DispatchError::Refused(Refusal::Unavailable))
+    ));
+    assert!(
+        held.admission_checkpoint()
+            .unwrap()
+            .snapshot
+            .pending
+            .is_empty()
+    );
+    assert!(!calls.exists());
+}
+
+#[test]
+fn queue_add_sees_commit_before_write_and_lost_ack_survives_alias_reopen() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let live = state(&tmp);
+    install_route(&live, THREAD, Uuid::now_v7());
+    let journal_file = journal_path(&live).unwrap().join(JOURNAL.to_str().unwrap());
+    let socket = tmp.path().join("control.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let next = listener.try_clone().unwrap();
+    let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+    let server = std::thread::spawn(move || {
+        let mut at_write = None;
+        serve_queue_add(listener, THREAD, |params| {
+            let bytes = fs::read_to_string(&journal_file).unwrap();
+            let staged: Value = serde_json::from_str(&bytes).unwrap();
+            assert_eq!(
+                params["clientUserMessageId"],
+                staged["pending"][0]["attempt_id"]
+            );
+            assert!(!bytes.contains(PROMPT));
+            assert!(!bytes.contains("evidence.txt"));
+            at_write = Some(bytes);
+            None
+        });
+        at_write.unwrap()
+    });
+
+    let result = post(&live, THREAD, false, true);
+    assert_eq!(result["delivery_stage"], "unconfirmed", "{result}");
+    let before = observe_http(&live, OWNER).json_value().unwrap();
+    let row = &before["codex_direct_journal"]["pending"][0];
+    assert_eq!(row["status"], "unresolved");
+    assert_eq!(row["thread_id"], THREAD);
+    let bytes = server.join().unwrap();
+    let at_write: Value = serde_json::from_str(&bytes).unwrap();
+    assert_eq!(at_write["pending"][0], *row);
+    assert!(!bytes.contains(PROMPT));
+    assert!(!bytes.contains("evidence.txt"));
+    assert!(!bytes.contains(tmp.path().to_str().unwrap()));
+
+    assert_eq!(observe_http(&live, "peer-tok-secret").status, 403);
+    let attachment = result["attachments"][0]["path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(fs::read(attachment).unwrap(), b"hello");
+
+    drop(live);
+    let mut config = state(&tmp).config;
+    let physical = fl_store::store_identity(&config.store_path);
+    assert!(physical.is_file());
+    let alias_dir = tmp.path().join("aliases");
+    fs::create_dir(&alias_dir).unwrap();
+    fs::set_permissions(&alias_dir, fs::Permissions::from_mode(0o775)).unwrap();
+    let parent_alias = alias_dir.join("workspace");
+    symlink(tmp.path(), &parent_alias).unwrap();
+    let alias = parent_alias.join(physical.file_name().unwrap());
+    config.store_path = alias.clone();
+    let reopened = HubState::new(config);
+    let after = observe_http(&reopened, OWNER).json_value().unwrap();
+    assert_ne!(after["queue_epoch"], before["queue_epoch"]);
+    assert_eq!(
+        after["codex_direct_journal"],
+        before["codex_direct_journal"]
+    );
+    assert_eq!(after["unconfirmed_dispatches"][0]["id"], row["attempt_id"]);
+    assert_eq!(after["unconfirmed_dispatches"][0]["session_id"], THREAD);
+    assert_eq!(after["queue"], json!([]));
+    crate::api::drain_ready_session_queues(&reopened);
+
+    for now in [false, true] {
+        let refused = post(&reopened, THREAD, now, false);
+        assert_eq!(refused["delivery_stage"], "refused", "{refused}");
+        assert_eq!(refused["refusal_reason"], "codex_delivery_pending");
+    }
+
+    assert!(!sidecar_path(&alias).unwrap().exists());
+
+    install_route(&reopened, OTHER, Uuid::now_v7());
+    assert_eq!(next.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    next.set_nonblocking(false).unwrap();
+    let server = std::thread::spawn(move || {
+        serve_queue_add(next, OTHER, |params| {
+            Some(crate::tests::codex_queue_add_ack(params))
+        });
+    });
+    let accepted = post(&reopened, OTHER, false, false);
+    server.join().unwrap();
+    assert_eq!(accepted["delivery_stage"], "vendor_queued", "{accepted}");
+    let after_success = observe_http(&state(&tmp), OWNER).json_value().unwrap();
+    assert_eq!(
+        after_success["codex_direct_journal"],
+        after["codex_direct_journal"]
+    );
+}
+
+#[test]
+fn send_now_refuses_same_native_id_when_generation_changes() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    install_route(&hub, THREAD, Uuid::now_v7());
+    let replacement = hub.clone();
+    crate::api::before_next_prompt_dispatch(move || {
+        install_route(&replacement, THREAD, Uuid::now_v7())
+    });
+    let socket = tmp.path().join("control.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+    let response = post(&hub, THREAD, true, false);
+    assert_eq!(response["delivery_stage"], "refused", "{response}");
+    assert_eq!(response["failure_stage"], "Route");
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(observe(&hub).snapshot.is_none());
+}
+
+#[test]
+fn prompt_selection_refuses_same_thread_replacement_before_immediate_admission() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    install_route(&hub, THREAD, Uuid::now_v7());
+    let replacement = hub.clone();
+    api::before_next_prompt_codex_capture(move || {
+        install_route(&replacement, THREAD, Uuid::now_v7());
+    });
+    let (_env, listener) = queue_listener(&tmp);
+    let fixture = listener.try_clone().unwrap();
+    let (finished, response_sent) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        loop {
+            match fixture.accept() {
+                Ok((stream, _)) => {
+                    serve_queue_add_stream(stream, THREAD, |params| {
+                        Some(crate::tests::codex_queue_add_ack(params))
+                    });
+                    return true;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if !matches!(
+                        response_sent.recv_timeout(Duration::from_millis(5)),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        return false;
+                    }
+                }
+                Err(error) => panic!("test socket accept failed: {error}"),
+            }
+        }
+    });
+    let response = post(&hub, THREAD, false, false);
+    drop(finished);
+    let native_accepted = server.join().unwrap();
+    assert_eq!(
+        response["refusal_reason"], "registration_unverified",
+        "{response}"
+    );
+    assert!(!native_accepted);
+    assert_fixture_idle(&listener);
+    assert!(hub.session_queue(THREAD).is_empty());
+    assert!(observe(&hub).snapshot.is_none());
+}
+
+#[test]
+fn prompt_selection_refuses_same_thread_replacement_before_busy_queue_admission() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    install_route(&hub, THREAD, Uuid::now_v7());
+    hub.mark_session_in_flight_from_turns(THREAD, &[]);
+    let replacement = hub.clone();
+    api::before_next_prompt_codex_capture(move || {
+        install_route(&replacement, THREAD, Uuid::now_v7());
+    });
+    let (_env, listener) = queue_listener(&tmp);
+    // The legacy native alias goes through the full discovery lookup.
+    let legacy = format!("codex-{THREAD}");
+    let response = post(&hub, &legacy, false, false);
+    assert_eq!(
+        response["refusal_reason"], "registration_unverified",
+        "{response}"
+    );
+    assert_fixture_idle(&listener);
+    assert!(hub.session_queue(THREAD).is_empty());
+    assert!(hub.session_queue(&legacy).is_empty());
+    assert!(observe(&hub).snapshot.is_none());
+}
+
+#[test]
+fn prompt_selection_refuses_replacement_after_capture_before_busy_insert() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    install_route(&hub, THREAD, Uuid::now_v7());
+    hub.mark_session_in_flight_from_turns(THREAD, &[]);
+    let replacement = hub.clone();
+    api::before_next_prompt_admission(move || {
+        install_route(&replacement, THREAD, Uuid::now_v7());
+    });
+    let (_env, listener) = queue_listener(&tmp);
+    let response = post(&hub, THREAD, false, false);
+    assert_eq!(
+        response["refusal_reason"], "target_unverified",
+        "{response}"
+    );
+    assert_fixture_idle(&listener);
+    assert!(hub.queued_session_keys().is_empty());
+    assert!(observe(&hub).snapshot.is_none());
+}
+
+#[test]
+fn prompt_selection_refuses_replacement_after_late_deferral() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let legacy = format!("codex-{THREAD}");
+    hub.mark_codex_dispatch_unconfirmed(&legacy, crate::UnconfirmedOrigin::Direct);
+    let original = hub.clone();
+    api::before_next_prompt_dispatch(move || {
+        install_route(&original, THREAD, Uuid::now_v7());
+    });
+    let replacement = hub.clone();
+    let replaced = std::rc::Rc::new(std::cell::Cell::new(false));
+    let ran = replaced.clone();
+    api::after_next_prompt_dispatch(move || {
+        install_route(&replacement, THREAD, Uuid::now_v7());
+        ran.set(true);
+    });
+    let (_env, listener) = queue_listener(&tmp);
+    let response = post(&hub, THREAD, false, false);
+    assert!(replaced.get(), "{response}");
+    assert_eq!(
+        response["refusal_reason"], "target_unverified",
+        "{response}"
+    );
+    assert_fixture_idle(&listener);
+    assert!(hub.queued_session_keys().is_empty());
+    assert!(hub.session_in_flight_unconfirmed(&legacy));
+    assert!(observe(&hub).snapshot.is_none());
+    assert!(
+        hub.prompt_queues
+            .lock()
+            .unwrap()
+            .active_queue_sends
+            .is_empty()
+    );
+}
+
+#[test]
+fn prompt_selection_classifies_same_thread_claude_replacement_before_capture() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for send_now in [false, true] {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        install_route(&hub, THREAD, Uuid::now_v7());
+        let (_env, codex) = queue_listener(&tmp);
+        let socket_path = tmp.path().join("claude.sock");
+        let claude = UnixListener::bind(&socket_path).unwrap();
+        claude.set_nonblocking(true).unwrap();
+        let key_path = tmp.path().join("claude.key");
+        fs::write(&key_path, json!({"peerToken":"fake"}).to_string()).unwrap();
+        let path = hub.route_files().primary();
+        api::before_next_prompt_codex_capture(move || {
+            let mut table = RouteTable::load(Some(&path));
+            table.entries.remove("seat").unwrap();
+            table.upsert_explicit(
+                "seat",
+                VendorRoute::Claude {
+                    pid: 0,
+                    session_id: THREAD.into(),
+                    socket_path,
+                    key_path: Some(key_path),
+                },
+                stamp::now(),
+            );
+            table.save(Some(&path)).unwrap();
+            assert!(matches!(
+                RouteTable::load(Some(&path)).get("seat").unwrap().route,
+                VendorRoute::Claude { .. }
+            ));
+        });
+
+        let response = post(&hub, THREAD, send_now, false);
+        assert_eq!(response["delivery_stage"], "refused", "{response}");
+        assert_eq!(response["status"], "delivery_failed", "{response}");
+        if send_now {
+            assert_eq!(response["failure_stage"], "Route", "{response}");
+        } else {
+            assert_eq!(
+                response["refusal_reason"], "target_unverified",
+                "{response}"
+            );
+        }
+        assert_fixture_idle(&codex);
+        assert_fixture_idle(&claude);
+        assert!(hub.queued_session_keys().is_empty());
+        assert!(observe(&hub).snapshot.is_none());
+    }
+}
+
+#[test]
+fn prompt_selection_admits_the_same_passive_registration_once_saved() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let codex_home = tmp.path().join(".codex");
+    fs::create_dir_all(&codex_home).unwrap();
+    let _home = RestoreEnv::set("CODEX_HOME", &codex_home);
+    let index = json!({"id":THREAD,"agentName":"seat","cwd":tmp.path()});
+    fs::write(codex_home.join("session_index.jsonl"), format!("{index}\n")).unwrap();
+    assert!(capture(hub.route_files(), Some(THREAD)).unwrap().is_none());
+
+    let (_env, listener) = queue_listener(&tmp);
+    let calls = tmp.path().join("calls");
+    post_with_queue_ack(&hub, &listener, THREAD, &calls);
+    assert_eq!(fs::read_to_string(calls).unwrap().trim(), THREAD);
+    assert!(capture(hub.route_files(), Some(THREAD)).unwrap().is_some());
+}
+
+#[test]
+fn queued_send_now_refuses_replacement_of_its_admitted_codex_generation() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    install_route(&hub, THREAD, Uuid::now_v7());
+    hub.mark_session_in_flight_from_turns(THREAD, &[]);
+    let admission = post(&hub, THREAD, false, false);
+    let item = admission["queue"][0]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{admission}"));
+    install_route(&hub, THREAD, Uuid::now_v7());
+    let socket = tmp.path().join("control.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+
+    let response = send_queued_now(&hub, item);
+    assert_eq!(response["delivery_stage"], "refused", "{response}");
+    assert_eq!(response["refusal_reason"], "InvalidResponse", "{response}");
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(observe(&hub).snapshot.is_none());
+}
+
+#[test]
+fn drain_does_not_bind_an_old_draft_to_a_new_codex_route_or_mark_it_in_flight() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let (item, _) = hub.enqueue_session_prompt(
+        THREAD,
+        Some("seat".into()),
+        PROMPT.into(),
+        PROMPT.into(),
+        "ferris".into(),
+        Vec::new(),
+    );
+    install_route(&hub, THREAD, Uuid::now_v7());
+    let binary = tmp.path().join("queue");
+    let writes = tmp.path().join("native-writes");
+    fs::write(
+        &binary,
+        format!("#!/bin/sh\ntouch '{}'\n", writes.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let _bin = RestoreEnv::set("FL_WIRE_CODEX_BIN", &binary);
+
+    crate::api::drain_ready_session_queues(&hub);
+    let rows = hub.session_queue(THREAD);
+    assert_eq!(rows[0].id, item.id);
+    assert_eq!(rows[0].delivery_state, crate::QueuedDeliveryState::Refused);
+    assert!(
+        !hub.prompt_queues
+            .lock()
+            .unwrap()
+            .in_flight
+            .contains_key(THREAD)
+    );
+    assert!(!writes.exists());
+    assert!(observe(&hub).snapshot.is_none());
+}
+
+#[test]
+fn legacy_alias_journal_is_preserved_with_a_visible_refusal() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let original = state(&tmp);
+    drop(original.open_store().unwrap());
+    install_route(&original, THREAD, Uuid::now_v7());
+
+    let resolved_journal = journal_path(&original).unwrap();
+    let opened = journal(&original);
+    opened.stage(THREAD, "a".repeat(64)).unwrap();
+    drop(opened);
+    let old_snapshot = fs::read(resolved_journal.join(JOURNAL.to_str().unwrap())).unwrap();
+
+    let alias = tmp.path().join("renamed.fls");
+    symlink(
+        fl_store::store_identity(&original.config.store_path),
+        &alias,
+    )
+    .unwrap();
+    let legacy = sidecar_path(&alias).unwrap();
+    fs::rename(&resolved_journal, &legacy).unwrap();
+    let mut config = original.config;
+    config.store_path = alias;
+    let reopened = HubState::new(config);
+    let result = post(&reopened, THREAD, false, false);
+    assert_eq!(result["delivery_stage"], "refused", "{result}");
+    assert_eq!(result["refusal_reason"], "codex_journal_unavailable");
+    let observation = observe_http(&reopened, OWNER).json_value().unwrap();
+    assert_eq!(observation["codex_direct_journal_available"], false);
+    assert_eq!(
+        fs::read(legacy.join(JOURNAL.to_str().unwrap())).unwrap(),
+        old_snapshot
+    );
+    assert!(!resolved_journal.exists());
+}
+
+#[test]
+fn route_lock_contention_holds_send_now_and_allows_automatic_retry() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for auto_drain in [false, true] {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        install_route(&hub, THREAD, Uuid::now_v7());
+        crate::discovery::note_route_file_scan(hub.route_files(), Instant::now());
+        hub.mark_session_in_flight_from_turns(THREAD, &[]);
+        let admission = post(&hub, THREAD, false, false);
+        let item = admission["queue"][0]["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{admission}"));
+        hub.clear_session_in_flight(THREAD);
+
+        let socket = tmp.path().join("control.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+        let lock = RouteTable::lock_registration_file(&hub.route_files().primary()).unwrap();
+        if auto_drain {
+            crate::api::drain_ready_session_queues(&hub);
+            let queue = hub.session_queue(THREAD);
+            assert_eq!(queue[0].delivery_state, crate::QueuedDeliveryState::Pending);
+            assert_eq!(
+                queue[0].delivery_error.as_deref(),
+                Some(Refusal::RouteBusy.to_string().as_str())
+            );
+        } else {
+            let response = send_queued_now(&hub, item);
+            assert_eq!(response["delivery_stage"], "refused", "{response}");
+            assert_eq!(response["refusal_reason"], "route_registration_busy");
+            assert_eq!(
+                response["queue"][0]["refusal_reason"],
+                "route_registration_busy"
+            );
+            assert_eq!(
+                hub.session_queue(THREAD)[0].delivery_state,
+                crate::QueuedDeliveryState::Refused
+            );
+        }
+        let observation = observe(&hub);
+        assert!(observation.available);
+        assert!(observation.snapshot.is_none());
+        assert_fixture_idle(&listener);
+
+        drop(lock);
+        let server = auto_drain.then(|| {
+            let listener = listener.try_clone().unwrap();
+            listener.set_nonblocking(false).unwrap();
+            std::thread::spawn(move || {
+                serve_queue_add(listener, THREAD, |params| {
+                    Some(crate::tests::codex_queue_add_ack(params))
+                });
+            })
+        });
+        crate::api::drain_ready_session_queues(&hub);
+        if auto_drain {
+            assert!(hub.session_queue(THREAD).is_empty());
+            server.unwrap().join().unwrap();
+        } else {
+            assert_eq!(hub.session_queue(THREAD)[0].id, item);
+            assert_eq!(
+                hub.session_queue(THREAD)[0].delivery_state,
+                crate::QueuedDeliveryState::Refused
+            );
+        }
+    }
+}
+
+#[test]
+fn passive_busy_route_admission_requires_an_exact_saved_registration() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for saved in [false, true] {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        let codex_home = tmp.path().join(".codex");
+        let sessions = codex_home.join("sessions/2026/12/07");
+        fs::create_dir_all(&sessions).unwrap();
+        let _home = RestoreEnv::set("CODEX_HOME", &codex_home);
+        let rollout = sessions.join(format!("rollout-2026-12-07T01-00-00-{THREAD}.jsonl"));
+        let index = json!({"id":THREAD,"agentName":"seat","cwd":tmp.path()});
+        fs::write(codex_home.join("session_index.jsonl"), format!("{index}\n")).unwrap();
+        let meta = json!({"type":"session_meta","payload":{"id":THREAD,"cwd":tmp.path()}});
+        let mut turn = crate::prompt_completion::test_turn(
+            &stamp::now().to_string(),
+            "active",
+            "earlier input",
+        );
+        turn[2]["payload"]["phase"] = json!("commentary");
+        let mut transcript = std::iter::once(&meta)
+            .chain(turn[..3].iter())
+            .map(|row| format!("{row}\n"))
+            .collect::<String>();
+        fs::write(&rollout, &transcript).unwrap();
+        if saved {
+            crate::discovery::scan_and_save_route_table(hub.route_files());
+        }
+
+        let socket = tmp.path().join("control.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+        let admission = post(&hub, THREAD, false, false);
+        if saved {
+            assert_eq!(admission["session_id"], THREAD, "{admission}");
+            assert_eq!(admission["queued"], true, "{admission}");
+            assert_eq!(
+                hub.session_queue(THREAD)[0].delivery_state,
+                crate::QueuedDeliveryState::Pending
+            );
+        } else {
+            assert_eq!(admission["delivery_stage"], "refused", "{admission}");
+            assert_eq!(admission["refusal_reason"], "target_unverified");
+            assert!(hub.session_queue(THREAD).is_empty());
+            // Later persistence must never dispatch the refused submission.
+            crate::discovery::scan_and_save_route_table(hub.route_files());
+        }
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let server = saved.then(|| {
+            listener.set_nonblocking(false).unwrap();
+            std::thread::spawn(move || {
+                serve_queue_add(listener, THREAD, |params| {
+                    Some(crate::tests::codex_queue_add_ack(params))
+                });
+            })
+        });
+
+        transcript.push_str(&format!("{}\n", turn[3]));
+        fs::write(&rollout, &transcript).unwrap();
+        crate::api::drain_ready_session_queues(&hub);
+        assert!(hub.session_queue(THREAD).is_empty());
+        if let Some(server) = server {
+            server.join().unwrap();
+        }
+    }
+}
+
+#[test]
+fn missing_initialized_journal_is_unavailable_and_never_recreated() {
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let opened = journal(&hub);
+    let intent = opened.stage(THREAD, "a".repeat(64)).unwrap();
+    let path = opened.files.path.join(JOURNAL.to_str().unwrap());
+    fs::remove_file(&path).unwrap();
+    drop(opened);
+
+    assert_retained_degraded_evidence(&hub, &serde_json::to_value(&intent).unwrap());
+    assert!(open_workspace_journal(&hub).is_err());
+    assert!(!path.exists());
+}
+
+#[test]
+fn journal_unavailability_refuses_before_vendor_and_cleans_unsubmitted_attachments() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    install_route(&hub, THREAD, Uuid::now_v7());
+    let opened = journal(&hub);
+    let journal_file = opened.files.path.join(JOURNAL.to_str().unwrap());
+    let unrelated = tmp.path().join("keep");
+    fs::write(&unrelated, b"unrelated").unwrap();
+    fs::remove_file(&journal_file).unwrap();
+    symlink(&unrelated, &journal_file).unwrap();
+    drop(opened);
+    let socket = tmp.path().join("control.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+
+    let response = post(&hub, THREAD, true, true);
+    assert_eq!(response["delivery_stage"], "refused", "{response}");
+    assert_eq!(response["refusal_reason"], "codex_journal_unavailable");
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let path = response["attachments"][0]["path"].as_str().unwrap();
+    assert!(!Path::new(path).exists());
+    assert_eq!(fs::read(unrelated).unwrap(), b"unrelated");
+    assert!(journal_file.symlink_metadata().unwrap().is_symlink());
+    let observed = observe_http(&hub, OWNER).json_value().unwrap();
+    assert_eq!(observed["codex_direct_journal_available"], false);
+}
+
+#[test]
+fn journal_bounds_and_idempotent_settlement_preserve_a_new_attempt() {
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let journal = journal(&hub);
+    let registration = "a".repeat(64);
+    let first = journal.stage(THREAD, registration.clone()).unwrap();
+    let hub_id = saved_checkpoint(&journal).snapshot.hub_id;
+    let mode = |name| fs::metadata(journal.files.path.join(name)).unwrap().mode() & 0o777;
+    assert_eq!(mode(JOURNAL.to_str().unwrap()), 0o600);
+    assert_eq!(mode("journal.lock"), 0o600);
+    assert_eq!(mode(""), 0o700);
+    assert!(matches!(
+        journal.stage(THREAD, "b".repeat(64)),
+        Err(StageError::Pending)
+    ));
+
+    journal.settle(&first).unwrap();
+    let second = journal.stage(THREAD, registration).unwrap();
+    assert_ne!(first.attempt_id, second.attempt_id);
+    journal.settle(&first).unwrap();
+    let mut checkpoint = saved_checkpoint(&journal);
+    let snapshot = &mut checkpoint.snapshot;
+    assert_eq!(snapshot.hub_id, hub_id);
+    assert_eq!(snapshot.pending[0].attempt_id, second.attempt_id);
+    for index in 1..MAX_PENDING {
+        let mut intent = second.clone();
+        intent.attempt_id = Uuid::now_v7();
+        intent.thread_id = format!("native-{index}");
+        snapshot.pending.push(intent);
+    }
+    journal.files.write_json(JOURNAL, snapshot).unwrap();
+    checkpoint.publish(&journal.authority).unwrap();
+    assert!(matches!(
+        journal.stage(OTHER, "c".repeat(64)),
+        Err(StageError::Unavailable)
+    ));
+    assert_eq!(
+        saved_checkpoint(&journal).snapshot.pending.len(),
+        MAX_PENDING
+    );
+}
+
+#[test]
+fn interrupted_settlement_and_lost_before_image_preserve_the_unresolved_checkpoint() {
+    for interrupted_at in 0..=5 {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        let opened = journal(&hub);
+        let first = opened.stage(THREAD, "a".repeat(64)).unwrap();
+        let mut checkpoint = saved_checkpoint(&opened);
+        checkpoint.phase = CheckpointPhase::Settling;
+        opened
+            .authority
+            .write_json(CHECKPOINT, &checkpoint)
+            .unwrap();
+        if interrupted_at >= 1 {
+            checkpoint.publish(&opened.authority).unwrap();
+        }
+        if interrupted_at >= 2 {
+            opened
+                .files
+                .write_json(BEFORE_SETTLE, &checkpoint.snapshot)
+                .unwrap();
+        }
+        if interrupted_at >= 3 {
+            checkpoint.snapshot.pending.clear();
+            opened
+                .files
+                .write_json(JOURNAL, &checkpoint.snapshot)
+                .unwrap();
+        }
+        if interrupted_at >= 4 {
+            opened.files.remove_file(BEFORE_SETTLE).unwrap();
+            opened.files.directory.sync_all().unwrap();
+        }
+        if interrupted_at == 5 {
+            // Terminal checkpoint reached disk, but the independent witness
+            // still carries the unsettled attempt.
+            checkpoint.phase = CheckpointPhase::Ready;
+            checkpoint.revision = Uuid::now_v7();
+            opened
+                .authority
+                .write_json(CHECKPOINT, &checkpoint)
+                .unwrap();
+        }
+        drop(opened);
+
+        let observation = observe(&hub);
+        assert!(!observation.available);
+        assert_eq!(
+            observation.snapshot.unwrap().pending[0].attempt_id,
+            first.attempt_id
+        );
+        assert!(open_workspace_journal(&hub).is_err());
+    }
+}
+
+#[test]
+fn workspace_checkpoint_fences_journal_rollback_and_preserves_unknown_versions() {
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let opened = journal(&hub);
+    let path = opened.files.path.join(JOURNAL.to_str().unwrap());
+    let initial = fs::read(&path).unwrap();
+    let intent = opened.stage(THREAD, "a".repeat(64)).unwrap();
+    let mut future = saved_checkpoint(&opened).snapshot;
+    drop(opened);
+
+    fs::write(&path, &initial).unwrap();
+    assert!(open_workspace_journal(&hub).is_err());
+    assert_eq!(fs::read(&path).unwrap(), initial);
+    assert_eq!(
+        observe(&hub).snapshot.unwrap().pending[0].attempt_id,
+        intent.attempt_id
+    );
+
+    future.version += 1;
+    let unknown = serde_json::to_vec(&future).unwrap();
+    fs::write(&path, &unknown).unwrap();
+    assert!(open_workspace_journal(&hub).is_err());
+    assert_eq!(fs::read(&path).unwrap(), unknown);
+}
+
+#[test]
+fn restore_guard_on_served_owner_and_exclusive_handoff_both_fence_admission_only() {
+    let tmp = private_dir();
+    let mut hub = state(&tmp);
+    hub.store_backend = Some(fl_store::BackendKind::Ferro);
+    let workspace = Workspace::from_hub(&hub).unwrap();
+    let owner = tmp.path().join("served.fls");
+    let socket = fl_store::default_socket_path_for_store(&workspace.physical);
+    let _server =
+        fl_store::FerroStoreServer::bind_unix(&socket, fl_store::FerroStore::open(&owner).unwrap())
+            .unwrap();
+    let opened = journal(&hub);
+    let intent = opened.stage(THREAD, "a".repeat(64)).unwrap();
+    drop(opened);
+
+    let fence = workspace
+        .lock_authority(LockMode::Exclusive)
+        .unwrap()
+        .unwrap();
+    assert!(open_workspace_journal(&hub).is_err());
+    assert_eq!(
+        observe(&hub).snapshot.unwrap().pending[0].attempt_id,
+        intent.attempt_id
+    );
+    drop(fence);
+
+    let guard = append_suffix(&owner, ".restore-guard");
+    fs::write(&guard, b"present, even though malformed").unwrap();
+    assert!(open_workspace_journal(&hub).is_err());
+    assert_eq!(
+        observe(&hub).snapshot.unwrap().pending[0].attempt_id,
+        intent.attempt_id
+    );
+    fs::remove_file(guard).unwrap();
+    let reopened = journal(&hub);
+    assert!(matches!(
+        reopened.stage(THREAD, "b".repeat(64)),
+        Err(StageError::Pending)
+    ));
+}
+
+#[test]
+fn checkpoint_move_phase_fences_even_without_a_standalone_move_record() {
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let opened = journal(&hub);
+    let intent = opened.stage(THREAD, "a".repeat(64)).unwrap();
+    let mut checkpoint = saved_checkpoint(&opened);
+    checkpoint.phase = CheckpointPhase::MovePrepared {
+        operation_id: Uuid::now_v7(),
+        proof_digest: Sha256::digest(b"move proof fixture").into(),
+    };
+    checkpoint.publish(&opened.authority).unwrap();
+    drop(opened);
+
+    assert!(open_workspace_journal(&hub).is_err());
+    assert_eq!(
+        observe(&hub).snapshot.unwrap().pending[0].attempt_id,
+        intent.attempt_id
+    );
+}
+
+fn send_unconfirmed_to_fixture(hub: &HubState, listener: &UnixListener) {
+    let fixture = listener.try_clone().unwrap();
+    let authority =
+        authority_path(&Workspace::logical_path(&hub.config.store_path).unwrap()).unwrap();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = fixture.accept().unwrap();
+        let mut pending_at_write = None;
+        let methods = crate::tests::serve_mock_codex_control(stream, |request| {
+            Some(match request["method"].as_str().unwrap() {
+                "initialize" => json!({}),
+                "thread/read" => json!({"thread":{
+                    "id":THREAD, "status":{"type":"active"}, "canAcceptDirectInput":true
+                }}),
+                "thread/turns/list" => json!({
+                    "data":[{"id":"fixture-turn","status":"inProgress","items":[],"itemsView":"notLoaded"}],
+                    "nextCursor":null,"backwardsCursor":null
+                }),
+                "turn/steer" => {
+                    let checkpoint = Checkpoint::read_witness(&authority).unwrap();
+                    let bytes = fs::read_to_string(witness_path(&authority)).unwrap();
+                    assert!(!bytes.contains(PROMPT));
+                    assert_eq!(checkpoint.snapshot.pending.len(), 1);
+                    pending_at_write = Some(checkpoint.snapshot.pending[0].attempt_id);
+                    return None; // The request arrived; there is no receipt.
+                }
+                method => panic!("unexpected Codex method {method}"),
+            })
+        });
+        (methods, pending_at_write.unwrap())
+    });
+    let result = post(hub, THREAD, true, false);
+    assert_eq!(result["delivery_stage"], "unconfirmed", "{result}");
+    let (methods, attempt) = server.join().unwrap();
+    assert_eq!(
+        methods,
+        [
+            "initialize",
+            "initialized",
+            "thread/read",
+            "thread/turns/list",
+            "turn/steer"
+        ]
+    );
+    let observed = observe_http(hub, OWNER).json_value().unwrap();
+    assert_eq!(
+        observed["codex_direct_journal"]["pending"][0]["attempt_id"],
+        json!(attempt)
+    );
+    listener.set_nonblocking(true).unwrap();
+}
+
+fn assert_fixture_idle(listener: &UnixListener) {
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+fn assert_retained_degraded_evidence(hub: &HubState, pending: &Value) {
+    let observed = observe_http(hub, OWNER).json_value().unwrap();
+    assert_eq!(observed["codex_direct_journal_available"], false);
+    assert_eq!(
+        observed["codex_direct_journal"]["pending"],
+        json!([pending])
+    );
+    assert_eq!(
+        observed["unconfirmed_dispatches"][0]["id"],
+        pending["attempt_id"]
+    );
+    assert_eq!(observe_http(hub, "peer-tok-secret").status, 403);
+}
+
+fn assert_journal_refusal(hub: &HubState) {
+    let response = post(hub, THREAD, true, false);
+    assert_eq!(response["delivery_stage"], "refused", "{response}");
+    assert_eq!(response["refusal_reason"], "codex_journal_unavailable");
+}
+
+#[derive(Clone, Copy)]
+enum RestoredFiles {
+    Checkpoint,
+    JournalAndCheckpoint,
+    Authority,
+}
+
+fn assert_rollback_is_fenced(restored: RestoredFiles) {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let live = state(&tmp);
+    install_route(&live, THREAD, Uuid::now_v7());
+    let opened = journal(&live);
+    let authority = opened.authority.path.clone();
+    let checkpoint = authority.join(CHECKPOINT.to_str().unwrap());
+    let primary = opened.files.path.join(JOURNAL.to_str().unwrap());
+    drop(opened);
+
+    let backup = tmp.path().join("backup");
+    let status = std::process::Command::new("/usr/bin/cp")
+        .arg("-a")
+        .arg(&authority)
+        .arg(&backup)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let socket = tmp.path().join("control.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+    send_unconfirmed_to_fixture(&live, &listener);
+    let healthy = observe_http(&live, OWNER).json_value().unwrap();
+    assert_eq!(healthy["codex_direct_journal_available"], true);
+    let pending = &healthy["codex_direct_journal"]["pending"][0];
+    assert_eq!(pending["thread_id"], THREAD);
+    let config = live.config.clone();
+    drop(live);
+
+    match restored {
+        RestoredFiles::Checkpoint | RestoredFiles::JournalAndCheckpoint => {
+            fs::copy(backup.join(CHECKPOINT.to_str().unwrap()), checkpoint).unwrap();
+            if matches!(restored, RestoredFiles::JournalAndCheckpoint) {
+                fs::copy(
+                    backup.join(primary.strip_prefix(&authority).unwrap()),
+                    primary,
+                )
+                .unwrap();
+            }
+        }
+        RestoredFiles::Authority => {
+            fs::rename(&authority, tmp.path().join("after-native-write")).unwrap();
+            fs::rename(&backup, &authority).unwrap();
+        }
+    }
+
+    let restarted = HubState::new(config);
+    assert_retained_degraded_evidence(&restarted, pending);
+    assert_journal_refusal(&restarted);
+    assert_fixture_idle(&listener);
+}
+
+#[test]
+fn stale_copied_checkpoint_is_degraded_and_retains_the_original_native_attempt() {
+    assert_rollback_is_fenced(RestoredFiles::Checkpoint);
+}
+
+#[test]
+fn stale_copied_primary_and_checkpoint_cannot_hide_the_original_native_attempt() {
+    assert_rollback_is_fenced(RestoredFiles::JournalAndCheckpoint);
+}
+
+#[test]
+fn stale_copied_authority_cannot_hide_the_original_native_attempt() {
+    assert_rollback_is_fenced(RestoredFiles::Authority);
+}
+
+#[test]
+fn second_store_leaf_symlink_cannot_start_an_independent_journal() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let mut live = state(&tmp);
+    let owner = tmp.path().join("owner.fls");
+    drop(fl_store::open_store(&owner).unwrap());
+    let a = tmp.path().join("a.fls");
+    let b = tmp.path().join("b.fls");
+    symlink(&owner, &a).unwrap();
+    symlink(&owner, &b).unwrap();
+    live.config.store_path = a;
+    install_route(&live, THREAD, Uuid::now_v7());
+
+    let socket = tmp.path().join("control.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+    send_unconfirmed_to_fixture(&live, &listener);
+    let before = observe_http(&live, OWNER).json_value().unwrap();
+
+    let mut other = live.config.clone();
+    other.store_path = b;
+    let competing = HubState::new(other);
+    let competing_authority = journal_path(&competing)
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        observe_http(&competing, OWNER).json_value().unwrap()["codex_direct_journal_available"],
+        false
+    );
+    assert_journal_refusal(&competing);
+    assert_fixture_idle(&listener);
+    assert!(!competing_authority.exists());
+    let after = observe_http(&live, OWNER).json_value().unwrap();
+    assert_eq!(after["codex_direct_journal_available"], true);
+    assert_eq!(
+        after["codex_direct_journal"],
+        before["codex_direct_journal"]
+    );
+}
+
+fn owner_claim_fixture(tmp: &TempDir) -> (PathBuf, PathBuf, Uuid) {
+    let owner = tmp.path().canonicalize().unwrap().join("owner.fls");
+    File::create(&owner).unwrap();
+    let authority = authority_path(&owner).unwrap();
+    (owner, authority, Uuid::now_v7())
+}
+
+#[test]
+fn owner_claim_files_reserve_an_empty_namespace_and_verify_both_records() {
+    let tmp = private_dir();
+    let (owner, authority, hub_id) = owner_claim_fixture(&tmp);
+    let workspace = Workspace::new(&owner, Some(fl_store::BackendKind::Ferro), None).unwrap();
+    let records = OwnerClaim::paths(&owner);
+
+    assert!(OwnerClaim::verify(&owner, &authority, hub_id).is_err());
+    assert!(records.iter().all(|path| !path.exists()));
+    let unclaimed = || unclaimed_owner(&workspace, &authority, || workspace.owner());
+    assert_eq!(unclaimed().unwrap().path, owner);
+
+    OwnerClaim::reserve(&owner, &authority, hub_id).unwrap();
+    OwnerClaim::verify(&owner, &authority, hub_id).unwrap();
+    let original = records.each_ref().map(|path| fs::read(path).unwrap());
+    assert_eq!(original[0], original[1]);
+    assert!(unclaimed().is_err());
+
+    OwnerClaim::reserve(&owner, &authority, hub_id).unwrap();
+    assert!(OwnerClaim::reserve(&owner, &authority, Uuid::now_v7()).is_err());
+    assert_eq!(records.map(|path| fs::read(path).unwrap()), original);
+}
+
+#[test]
+fn owner_claim_files_refuse_to_repair_either_missing_record() {
+    for missing in 0..2 {
+        let tmp = private_dir();
+        let (owner, authority, hub_id) = owner_claim_fixture(&tmp);
+        let workspace = Workspace::new(&owner, Some(fl_store::BackendKind::Ferro), None).unwrap();
+        let records = OwnerClaim::paths(&owner);
+        OwnerClaim::reserve(&owner, &authority, hub_id).unwrap();
+        fs::remove_file(&records[missing]).unwrap();
+        let surviving = &records[1 - missing];
+        let original = fs::read(surviving).unwrap();
+
+        assert!(unclaimed_owner(&workspace, &authority, || workspace.owner()).is_err());
+        assert!(OwnerClaim::verify(&owner, &authority, hub_id).is_err());
+        assert!(OwnerClaim::reserve(&owner, &authority, hub_id).is_err());
+        assert!(!records[missing].exists());
+        assert_eq!(fs::read(surviving).unwrap(), original);
+    }
+}
+
+#[test]
+fn owner_claim_files_refuse_to_repair_either_malformed_record() {
+    for malformed in 0..2 {
+        let tmp = private_dir();
+        let (owner, authority, hub_id) = owner_claim_fixture(&tmp);
+        let records = OwnerClaim::paths(&owner);
+        OwnerClaim::reserve(&owner, &authority, hub_id).unwrap();
+        fs::write(&records[malformed], b"{").unwrap();
+        let original = records.each_ref().map(|path| fs::read(path).unwrap());
+
+        assert!(OwnerClaim::verify(&owner, &authority, hub_id).is_err());
+        assert!(OwnerClaim::reserve(&owner, &authority, hub_id).is_err());
+        assert_eq!(records.map(|path| fs::read(path).unwrap()), original);
+    }
+}
+
+#[test]
+fn owner_claim_files_refuse_mixed_reservations() {
+    let first = private_dir();
+    let second = private_dir();
+    let (owner, authority, hub_id) = owner_claim_fixture(&first);
+    let (other_owner, other_authority, other_hub) = owner_claim_fixture(&second);
+    let records = OwnerClaim::paths(&owner);
+    let [_, other_witness] = OwnerClaim::paths(&other_owner);
+    OwnerClaim::reserve(&owner, &authority, hub_id).unwrap();
+    OwnerClaim::reserve(&other_owner, &other_authority, other_hub).unwrap();
+    fs::copy(other_witness, &records[1]).unwrap();
+    let original = records.each_ref().map(|path| fs::read(path).unwrap());
+
+    assert!(OwnerClaim::verify(&owner, &authority, hub_id).is_err());
+    assert!(OwnerClaim::reserve(&owner, &authority, hub_id).is_err());
+    assert_eq!(records.map(|path| fs::read(path).unwrap()), original);
+}
+
+#[test]
+fn owner_claim_serializes_competing_initializers_and_survives_missing_authority() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let store = tmp.path().join("owner.fls");
+    drop(fl_store::open_store(&store).unwrap());
+    let mut first = state(&tmp);
+    let mut second = state(&tmp);
+    for (hub, name) in [(&mut first, "a.fls"), (&mut second, "b.fls")] {
+        let alias = tmp.path().join(name);
+        symlink(&store, &alias).unwrap();
+        hub.config.store_path = alias;
+    }
+
+    // Both initializers have completed their preflight before either reserves.
+    // Stop the winner immediately after the durable reservation.
+    let barrier = std::sync::Barrier::new(2);
+    let initialize = |hub: &HubState| {
+        let workspace = Workspace::from_hub(hub).unwrap();
+        let authority = authority_path(&workspace.logical).unwrap();
+        let owner = unclaimed_owner(&workspace, &authority, || workspace.owner()).unwrap();
+        let hub_id = Uuid::now_v7();
+        barrier.wait();
+        OwnerClaim::reserve(&owner.path, &authority, hub_id)
+    };
+    std::thread::scope(|scope| {
+        let a = scope.spawn(|| initialize(&first));
+        let b = scope.spawn(|| initialize(&second));
+        assert_ne!(a.join().unwrap().is_ok(), b.join().unwrap().is_ok());
+    });
+
+    let evidence = OwnerClaim::path(&store);
+    let reserved = fs::read(&evidence).unwrap();
+    let socket = tmp.path().join("control.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+    install_route(&first, THREAD, Uuid::now_v7());
+    for hub in [&first, &second] {
+        assert_journal_refusal(hub);
+        assert!(!journal_path(hub).unwrap().parent().unwrap().exists());
+        let observation = observe_http(hub, OWNER).json_value().unwrap();
+        assert_eq!(observation["codex_direct_journal_available"], false);
+        assert_eq!(observation["codex_direct_journal"], Value::Null);
+    }
+    assert_eq!(fs::read(evidence).unwrap(), reserved);
+    assert_fixture_idle(&listener);
+}
+
+#[test]
+fn checkpoint_from_before_a_completed_settlement_is_stale_even_when_both_sets_are_empty() {
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let opened = journal(&hub);
+    let saved = tmp.path().join("old-checkpoint");
+    let checkpoint = opened.authority.path.join(CHECKPOINT.to_str().unwrap());
+    fs::copy(&checkpoint, &saved).unwrap();
+    let intent = opened.stage(THREAD, "a".repeat(64)).unwrap();
+    opened.settle(&intent).unwrap();
+    assert!(saved_checkpoint(&opened).snapshot.pending.is_empty());
+    drop(opened);
+
+    fs::copy(saved, checkpoint).unwrap();
+    let observed = observe_http(&hub, OWNER).json_value().unwrap();
+    assert_eq!(observed["codex_direct_journal_available"], false);
+    assert_eq!(observed["codex_direct_journal"]["pending"], json!([]));
+    assert!(open_workspace_journal(&hub).is_err());
+}
+
+#[test]
+fn served_ferro_owner_refuses_a_group_writable_prefix_before_private_store_dirs() {
+    let tmp = private_dir();
+    let mut hub = state(&tmp);
+    let prefix = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o750))
+        .tempdir()
+        .unwrap();
+    fs::set_permissions(prefix.path(), fs::Permissions::from_mode(0o750)).unwrap();
+    let local = prefix.path().join(".local");
+    let share = local.join("share");
+    let directory = share.join("fl");
+    for (path, mode) in [(&local, 0o775), (&share, 0o700), (&directory, 0o700)] {
+        fs::create_dir(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    hub.config.store_path = directory.join("fl.redb");
+    hub.store_backend = Some(fl_store::BackendKind::Ferro);
+    let physical = directory.join("fl.fls");
+    let socket = fl_store::default_socket_path_for_store(&physical);
+    let _server = fl_store::FerroStoreServer::bind_unix(
+        &socket,
+        fl_store::FerroStore::open(&physical).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(hub.open_store().unwrap().registry_path().unwrap(), physical);
+
+    let error = open_workspace_journal(&hub).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(error.to_string().contains("requires a private path"));
+    assert!(error.to_string().contains(local.to_str().unwrap()));
+    assert!(!OwnerClaim::path(&physical).exists());
+    assert!(!journal_path(&hub).unwrap().parent().unwrap().exists());
+    assert!(!observe(&hub).available);
+
+    // Changing only the reported ancestor mode makes this same served
+    // logical/physical pairing admissible. No production path is involved.
+    fs::set_permissions(&local, fs::Permissions::from_mode(0o750)).unwrap();
+    drop(journal(&hub));
+    assert!(observe(&hub).available);
+}
+
+#[test]
+fn interrupted_stage_exposes_only_the_previous_committed_witness() {
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let opened = journal(&hub);
+    let intent = opened.stage(OTHER, "a".repeat(64)).unwrap();
+    let mut checkpoint = saved_checkpoint(&opened);
+    checkpoint.revision = Uuid::now_v7();
+    checkpoint.snapshot.pending.push(Intent {
+        attempt_id: Uuid::now_v7(),
+        thread_id: THREAD.into(),
+        ..intent.clone()
+    });
+    opened
+        .files
+        .write_json(JOURNAL, &checkpoint.snapshot)
+        .unwrap();
+    opened
+        .authority
+        .write_json(CHECKPOINT, &checkpoint)
+        .unwrap();
+    drop(opened);
+
+    // The staged row cannot have reached Codex without the final publication.
+    assert_retained_degraded_evidence(&hub, &serde_json::to_value(&intent).unwrap());
+    assert!(open_workspace_journal(&hub).is_err());
+}
+
+#[test]
+fn a_damaged_witness_cannot_supply_degraded_pending_metadata() {
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let opened = journal(&hub);
+    opened.stage(THREAD, "a".repeat(64)).unwrap();
+    let path = witness_path(&opened.authority.path);
+    drop(opened);
+
+    // Retain valid JSON and a well-formed native ID, but break the digest.
+    let witness = fs::read_to_string(&path).unwrap().replace(THREAD, OTHER);
+    fs::write(&path, witness).unwrap();
+    let observation = observe_http(&hub, OWNER).json_value().unwrap();
+    assert_eq!(observation["codex_direct_journal_available"], false);
+    assert_eq!(observation["codex_direct_journal"], Value::Null);
+    assert_eq!(observation["unconfirmed_dispatches"], json!([]));
+    assert!(open_workspace_journal(&hub).is_err());
+}
+
+#[derive(Clone, Copy)]
+enum CompactEntry {
+    Direct,
+    Bulk,
+}
+
+impl CompactEntry {
+    fn call(self, hub: &HubState) -> Value {
+        let (path, body) = match self {
+            Self::Direct => (
+                format!("/api/v1/sessions/{THREAD}/prompt"),
+                json!({"prompt":"/compact","send_now":true}),
+            ),
+            Self::Bulk => (
+                "/api/v1/sessions/bulk-action".into(),
+                json!({"action":"compact"}),
+            ),
+        };
+        let response = handle_http_request(
+            hub,
+            &HttpRequest::new("POST", path)
+                .with_header("Authorization", format!("Bearer {OWNER}"))
+                .with_json_body(&body),
+        );
+        assert_eq!(response.status, 200);
+        response.json_value().unwrap()
+    }
+
+    fn assert_refused(self, response: Value) {
+        match self {
+            Self::Direct => {
+                assert_eq!(response["delivery_stage"], "refused", "{response}");
+                assert_eq!(response["refusal_reason"], "codex_journal_unavailable");
+            }
+            Self::Bulk => {
+                assert_eq!(response["succeeded"], 0, "{response}");
+                assert_eq!(
+                    response["results"],
+                    json!([{"session_id":THREAD,"ok":false,"error":Refusal::Unavailable.to_string()}])
+                );
+            }
+        }
+    }
+
+    fn assert_accepted(self, response: Value) {
+        match self {
+            Self::Direct => {
+                assert_eq!(
+                    response["delivery_stage"], "compaction_accepted",
+                    "{response}"
+                );
+            }
+            Self::Bulk => {
+                assert_eq!(response["succeeded"], 1, "{response}");
+                assert_eq!(
+                    response["results"],
+                    json!([{"session_id":THREAD,"ok":true}])
+                );
+            }
+        }
+    }
+}
+
+fn assert_compact_under_shared_authority(entry: CompactEntry, hub: &HubState, socket: &Path) {
+    let listener = UnixListener::bind(socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let journal_path = journal_path(hub).unwrap();
+    let mut route_lock_path = hub.route_files().primary().into_os_string();
+    route_lock_path.push(".registration.lock");
+    let server_listener = listener.try_clone().unwrap();
+    let (finished, response_sent) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stream = loop {
+            match server_listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    if !matches!(
+                        response_sent.recv_timeout(Duration::from_millis(5)),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        return false;
+                    }
+                }
+                Err(error) => panic!("Compact did not reach the test socket: {error}"),
+            }
+        };
+        let methods = crate::tests::serve_mock_codex_control(stream, |request| {
+            match request["method"].as_str().unwrap() {
+                "initialize" => {}
+                "thread/compact/start" => {
+                    assert_eq!(request["params"]["threadId"], THREAD);
+                    let workspace = File::open(journal_path.parent().unwrap()).unwrap();
+                    assert!(matches!(
+                        workspace.try_lock(),
+                        Err(TryLockError::WouldBlock)
+                    ));
+                    workspace.try_lock_shared().unwrap();
+                    File::open(&journal_path).unwrap().try_lock().unwrap();
+                    assert!(matches!(
+                        File::open(&route_lock_path).unwrap().try_lock(),
+                        Err(TryLockError::WouldBlock)
+                    ));
+                }
+                method => panic!("unexpected Codex method {method}"),
+            }
+            Some(json!({}))
+        });
+        assert_eq!(
+            methods,
+            ["initialize", "initialized", "thread/compact/start"]
+        );
+        true
+    });
+    let response = entry.call(hub);
+    let _ = finished.send(());
+    let called = server.join();
+    entry.assert_accepted(response);
+    assert!(called.unwrap(), "Compact did not reach the test socket");
+    assert_fixture_idle(&listener);
+    drop(listener);
+    fs::remove_file(socket).unwrap();
+}
+
+fn check_compact_workspace_move_gate(entry: CompactEntry) {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    install_route(&hub, THREAD, Uuid::now_v7());
+    let opened = journal(&hub);
+    let intent = opened.stage(THREAD, "a".repeat(64)).unwrap();
+    let authority_path = opened.authority.path.clone();
+    let checkpoint_path = authority_path.join(CHECKPOINT.to_str().unwrap());
+    let witness = witness_path(&authority_path);
+    let journal_file = opened.files.path.join(JOURNAL.to_str().unwrap());
+    let ready = fs::read(&checkpoint_path).unwrap();
+    let pending = fs::read(&journal_file).unwrap();
+    let mut prepared = saved_checkpoint(&opened);
+    drop(opened);
+
+    let socket = tmp.path().join("compact.sock");
+    let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let assert_denied = |hub: &HubState| {
+        let response = entry.call(hub);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        entry.assert_refused(response);
+    };
+
+    let (authority, _) = PrivateDirectory::open(authority_path.clone(), false)
+        .unwrap()
+        .unwrap();
+    authority.lock(LockMode::Exclusive).unwrap();
+    assert_denied(&hub);
+    assert_eq!(fs::read(&checkpoint_path).unwrap(), ready);
+
+    prepared.phase = CheckpointPhase::MovePrepared {
+        operation_id: Uuid::now_v7(),
+        proof_digest: Sha256::digest(b"move proof fixture").into(),
+    };
+    prepared.publish(&authority).unwrap();
+    assert!(Checkpoint::read_witness(&authority_path).is_ok_and(|witness| witness == prepared));
+    let prepared_witness = fs::read(&witness).unwrap();
+    drop(authority);
+    let config = hub.config.clone();
+    drop(hub);
+    let restarted = HubState::new(config);
+    restarted.mark_codex_dispatch_unconfirmed(THREAD, crate::UnconfirmedOrigin::Direct);
+    assert_denied(&restarted);
+    assert_eq!(
+        fs::read(&checkpoint_path).unwrap(),
+        bounded_json(&prepared).unwrap()
+    );
+    assert_eq!(fs::read(&witness).unwrap(), prepared_witness);
+    assert_eq!(fs::read(&journal_file).unwrap(), pending);
+    let observation = observe(&restarted);
+    assert!(!observation.available);
+    assert_eq!(
+        observation.snapshot.unwrap().pending[0].attempt_id,
+        intent.attempt_id
+    );
+    drop(listener);
+    fs::remove_file(&socket).unwrap();
+
+    // Simulate a verified abort restoring admission without changing its pending evidence.
+    let (authority, _) = PrivateDirectory::open(authority_path, false)
+        .unwrap()
+        .unwrap();
+    authority.lock(LockMode::Exclusive).unwrap();
+    prepared.phase = CheckpointPhase::Ready;
+    prepared.publish(&authority).unwrap();
+    let ready = fs::read(&checkpoint_path).unwrap();
+    let ready_witness = fs::read(&witness).unwrap();
+    drop(authority);
+    assert_compact_under_shared_authority(entry, &restarted, &socket);
+    assert_eq!(fs::read(&checkpoint_path).unwrap(), ready);
+    assert_eq!(fs::read(&witness).unwrap(), ready_witness);
+    assert_eq!(fs::read(&journal_file).unwrap(), pending);
+    let queues = restarted.prompt_queues.lock().unwrap();
+    assert!(queues.in_flight[THREAD].direct_unconfirmed.is_some());
+    assert!(!queues.in_flight[THREAD].unknown_overridden);
+}
+
+#[test]
+fn direct_compact_obeys_workspace_move_gate() {
+    check_compact_workspace_move_gate(CompactEntry::Direct);
+}
+
+#[test]
+fn bulk_compact_obeys_workspace_move_gate() {
+    check_compact_workspace_move_gate(CompactEntry::Bulk);
+}
+
+thread_local! {
+    pub(super) static FAIL_WITNESS_PARENT_SYNC: std::cell::Cell<bool> = const {
+        std::cell::Cell::new(false)
+    };
+}
+
+#[test]
+fn compact_requires_durable_terminal_store_move_with_visible_checkpoint() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    install_route(&hub, THREAD, Uuid::now_v7());
+    let opened = journal(&hub);
+    let intent = opened.stage(THREAD, "a".repeat(64)).unwrap();
+    let authority = opened.authority.path.clone();
+    let journal_file = opened.files.path.join("journal.json");
+    drop(opened);
+    let logical = &hub.config.store_path;
+    let operation = handoff::codex_journal(
+        logical,
+        handoff::CodexJournalAction::PrepareMove(tmp.path().join("moved.fls")),
+    )
+    .unwrap()
+    .operation_id
+    .unwrap();
+    let abort =
+        || handoff::codex_journal(logical, handoff::CodexJournalAction::AbortMove(operation));
+    FAIL_WITNESS_PARENT_SYNC.set(true);
+    let error = abort().unwrap_err();
+    assert_eq!(error.to_string(), "injected witness parent sync failure");
+
+    let checkpoint_bytes = || fs::read(authority.join("checkpoint.json")).unwrap();
+    let witness_bytes = || fs::read(witness_path(&authority)).unwrap();
+    let terminal = (
+        checkpoint_bytes(),
+        witness_bytes(),
+        fs::read(&journal_file).unwrap(),
+    );
+    let (dir, _) = PrivateDirectory::open(authority.clone(), false)
+        .unwrap()
+        .unwrap();
+    // Reading the checkpoint proves agreement with the sibling witness.
+    assert!(Checkpoint::read(&dir).is_ok_and(|copy| copy.phase == CheckpointPhase::Ready));
+    drop(dir);
+    let recorded = handoff::codex_journal(logical, handoff::CodexJournalAction::Status).unwrap();
+    assert_eq!(recorded.phase, "aborted");
+    assert_eq!(recorded.operation_id, Some(operation));
+    assert_eq!(recorded.pending_count, Some(1));
+    assert!(recorded.recorded_result);
+    assert_eq!(
+        abort().unwrap_err().to_string(),
+        "injected witness parent sync failure"
+    );
+
+    let next = tmp.path().join("next.fls");
+    let error = handoff::codex_journal(
+        logical,
+        handoff::CodexJournalAction::PrepareMove(next.clone()),
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "injected witness parent sync failure");
+    for path in OwnerClaim::paths(&next) {
+        assert!(!entry_exists(&path).unwrap());
+    }
+
+    let restarted = HubState::new(hub.config.clone());
+    let socket = tmp.path().join("compact.sock");
+    let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let entry = CompactEntry::Direct;
+    entry.assert_refused(entry.call(&restarted));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let notice = observe_http(&restarted, OWNER).json_value().unwrap();
+    assert_eq!(notice["codex_direct_journal_available"], true);
+    assert_eq!(notice["codex_direct_journal"]["pending"], json!([intent]));
+    assert_eq!(
+        notice["unconfirmed_dispatches"][0]["id"],
+        json!(intent.attempt_id)
+    );
+    assert_eq!(
+        (
+            checkpoint_bytes(),
+            witness_bytes(),
+            fs::read(&journal_file).unwrap()
+        ),
+        terminal
+    );
+
+    FAIL_WITNESS_PARENT_SYNC.set(false);
+    assert!(abort().unwrap().recorded_result);
+    drop(listener);
+    fs::remove_file(&socket).unwrap();
+    assert_compact_under_shared_authority(entry, &restarted, &socket);
+    assert_eq!(
+        (
+            checkpoint_bytes(),
+            witness_bytes(),
+            fs::read(&journal_file).unwrap()
+        ),
+        terminal
+    );
+}
+
+fn write_codex_discovery_fixture(home: &Path, thread: &str, persona: &str) {
+    let codex_home = home.join(".codex");
+    let sessions = codex_home.join("sessions/2026/12/07");
+    fs::create_dir_all(&sessions).unwrap();
+    let index = json!({"id":thread,"agentName":persona,"cwd":home});
+    fs::write(codex_home.join("session_index.jsonl"), format!("{index}\n")).unwrap();
+    let meta = json!({"type":"session_meta","payload":{"id":thread,"cwd":home}});
+    fs::write(
+        sessions.join(format!("rollout-2026-12-07T01-00-00-{thread}.jsonl")),
+        format!("{meta}\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn bulk_compact_accepts_codex_discovered_from_an_empty_saved_table() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let _home = RestoreEnv::set("CODEX_HOME", &tmp.path().join(".codex"));
+    write_codex_discovery_fixture(tmp.path(), THREAD, "seat");
+
+    let opened = journal(&hub);
+    opened.stage(THREAD, "a".repeat(64)).unwrap();
+    let evidence = [
+        opened.files.path.join(JOURNAL.to_str().unwrap()),
+        opened.authority.path.join(CHECKPOINT.to_str().unwrap()),
+        witness_path(&opened.authority.path),
+    ]
+    .map(|path| (fs::read(&path).unwrap(), path));
+    drop(opened);
+    hub.mark_codex_dispatch_unconfirmed(THREAD, crate::UnconfirmedOrigin::Direct);
+
+    let path = hub.route_files().primary();
+    assert!(
+        RouteTable::load_for_write(Some(&path))
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    let socket = tmp.path().join("compact.sock");
+    let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+    assert_compact_under_shared_authority(CompactEntry::Bulk, &hub, &socket);
+
+    let saved = RouteTable::load_for_write(Some(&path)).unwrap();
+    let entry = saved.get("seat").unwrap();
+    assert!(!entry.explicit && entry.hosted_id.is_none());
+    assert_eq!(
+        entry.route,
+        VendorRoute::codex(THREAD.into(), Some(tmp.path().into()))
+    );
+    for (before, path) in evidence {
+        assert_eq!(fs::read(path).unwrap(), before);
+    }
+    let queues = hub.prompt_queues.lock().unwrap();
+    assert!(queues.in_flight[THREAD].direct_unconfirmed.is_some());
+    assert!(!queues.in_flight[THREAD].unknown_overridden);
+}
+
+#[test]
+fn bulk_compact_does_not_restore_a_route_unregistered_during_discovery() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let path = hub.route_files().primary();
+    let original = VendorRoute::codex(THREAD.into(), None);
+    let refreshed = VendorRoute::codex(THREAD.into(), Some(tmp.path().into()));
+    let mut table = RouteTable::default();
+    table.upsert("seat", original.clone(), fl_core::At::from_unix_millis(1));
+    assert!(!table.get("seat").unwrap().explicit);
+    table.save(Some(&path)).unwrap();
+
+    let codex_home = tmp.path().join(".codex");
+    fs::create_dir(&codex_home).unwrap();
+    let _home = RestoreEnv::set("CODEX_HOME", &codex_home);
+    let index = json!({"id":THREAD,"agentName":"seat","cwd":tmp.path()});
+    fs::write(codex_home.join("session_index.jsonl"), format!("{index}\n")).unwrap();
+
+    let route_path = path.clone();
+    crate::discovery::before_next_bulk_compact_save(move |scanned| {
+        assert_eq!(scanned.get("seat").unwrap().route, refreshed);
+        // Same locked route mutation as Wire unregister, with no session tombstone.
+        let _writer = RouteTable::lock_registration_file(&route_path).unwrap();
+        let mut live = RouteTable::load_for_write(Some(&route_path)).unwrap();
+        assert_eq!(live.entries.remove("seat").unwrap().route, original);
+        live.save(Some(&route_path)).unwrap();
+    });
+
+    drop(journal(&hub));
+    let socket = tmp.path().join("no-native-control.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+
+    let response = CompactEntry::Bulk.call(&hub);
+    let native_connection = listener.accept().map(|_| ());
+    let saved = RouteTable::load_for_write(Some(&path)).unwrap();
+    assert!(
+        matches!(native_connection, Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+            && saved.entries.is_empty(),
+        "stale Compact reached native control or restored a route: {response}, saved: {:?}",
+        saved.entries,
+    );
+    assert_eq!(
+        response["results"],
+        json!([{"session_id": THREAD, "ok": false, "error": Refusal::Route.to_string()}])
+    );
+}
+
+#[test]
+fn bulk_compact_scan_keeps_a_concurrent_replacement_and_saves_unaffected_discovery() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let path = hub.route_files().primary();
+    let mut base = RouteTable::default();
+    base.upsert(
+        "seat",
+        VendorRoute::codex(THREAD.into(), None),
+        fl_core::At::from_unix_millis(1),
+    );
+    base.save(Some(&path)).unwrap();
+
+    let codex_home = tmp.path().join(".codex");
+    fs::create_dir(&codex_home).unwrap();
+    let _home = RestoreEnv::set("CODEX_HOME", &codex_home);
+    let old_alias = Uuid::parse_str(THREAD).unwrap().simple().to_string();
+    let independent = Uuid::now_v7().to_string();
+    let index: String = [
+        (THREAD, "seat"),
+        (&old_alias, "old-alias"),
+        (OTHER, "new-alias"),
+        (&independent, "independent"),
+    ]
+    .into_iter()
+    .map(|(id, name)| format!("{}\n", json!({"id":id,"agentName":name,"cwd":tmp.path()})))
+    .collect();
+    fs::write(codex_home.join("session_index.jsonl"), index).unwrap();
+
+    let route_path = path.clone();
+    let replacement = VendorRoute::codex(OTHER.into(), None);
+    let concurrent = replacement.clone();
+    crate::discovery::before_next_bulk_compact_save(move |scanned| {
+        assert_eq!(scanned.entries.len(), 4);
+        let _writer = RouteTable::lock_registration_file(&route_path).unwrap();
+        let mut live = RouteTable::load_for_write(Some(&route_path)).unwrap();
+        live.upsert("seat", concurrent, fl_core::At::from_unix_millis(2));
+        live.save(Some(&route_path)).unwrap();
+    });
+
+    let targets = crate::discovery::bulk_compact_targets(&Default::default(), hub.route_files());
+    let saved = RouteTable::load_for_write(Some(&path)).unwrap();
+    assert_eq!(saved.entries.len(), 2);
+    assert_eq!(saved.get("seat").unwrap().route, replacement);
+    let unaffected = saved.get("independent").unwrap();
+    assert_eq!(
+        unaffected.route,
+        VendorRoute::codex(independent.clone(), Some(tmp.path().into()))
+    );
+    assert!(targets.iter().any(|(id, _, entry)| {
+        id == &independent
+            && entry
+                .as_ref()
+                .is_some_and(|entry| entry.same_registration_identity(unaffected))
+    }));
+}
+
+#[test]
+fn bulk_compact_refuses_replaced_registration_before_workspace_admission() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (replacement, unavailable) in [
+        (THREAD, false),
+        (OTHER, false),
+        (THREAD, true),
+        (OTHER, true),
+    ] {
+        let tmp = private_dir();
+        let mut hub = state(&tmp);
+        hub.store_backend = Some(fl_store::BackendKind::Ferro);
+        install_route(&hub, THREAD, Uuid::now_v7());
+        let path = hub.route_files().primary();
+        let observed = RouteTable::load_for_write(Some(&path))
+            .unwrap()
+            .get("seat")
+            .unwrap()
+            .clone();
+        let socket = tmp.path().join("no-native-control.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+
+        let cwd = hub.config.home_override.clone();
+        let store_socket = Workspace::from_hub(&hub).unwrap().served_socket().unwrap();
+        crate::api::after_next_bulk_compact_selection(move || {
+            let _writer = RouteTable::lock_registration_file(&path).unwrap();
+            let mut table = RouteTable::load_for_write(Some(&path)).unwrap();
+            let entry = table.entries.get_mut("seat").unwrap();
+            if replacement == THREAD {
+                entry.hydration_generation = Some(Uuid::now_v7().to_string());
+            } else {
+                entry.route = VendorRoute::codex(replacement.into(), cwd);
+            }
+            table.save(Some(&path)).unwrap();
+            if unavailable {
+                // Leave a stale endpoint entry with an otherwise usable
+                // embedded Store. The exact route evidence still takes priority.
+                drop(UnixListener::bind(store_socket).unwrap());
+            }
+        });
+
+        let response = CompactEntry::Bulk.call(&hub);
+        assert!(lifecycle_authorizes(&hub.open_store().unwrap(), &observed, THREAD).unwrap());
+        assert_fixture_idle(&listener);
+        let observation = observe(&hub);
+        assert!(
+            observation.available != unavailable && observation.snapshot.is_none(),
+            "stale bulk selection reached workspace admission: {response}"
+        );
+        assert_eq!(response["total"], 1);
+        assert_eq!(response["succeeded"], 0);
+        assert_eq!(
+            response["results"],
+            json!([{"session_id": THREAD, "ok": false, "error": Refusal::Route.to_string()}])
+        );
+    }
+}
+
+#[test]
+fn bulk_compact_keeps_generic_delivery_and_refuses_cross_vendor_fallback() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    install_route(&hub, THREAD, Uuid::now_v7());
+    let socket = tmp.path().join("no-native-control.sock");
+    let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+
+    let webhook = tmp.path().join("generic.sock");
+    let listener = UnixListener::bind(&webhook).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let fallback = tmp.path().join("fallback.sock");
+    let fallback_listener = UnixListener::bind(&fallback).unwrap();
+    fallback_listener.set_nonblocking(true).unwrap();
+    let path = hub.route_files().primary();
+    let mut routes = RouteTable::load(Some(&path));
+    routes.upsert(
+        "generic",
+        VendorRoute::Webhook {
+            socket_path: webhook,
+        },
+        stamp::now(),
+    );
+    let replaced = tmp.path().join("replaced.sock");
+    let _replaced_listener = UnixListener::bind(&replaced).unwrap();
+    routes.upsert(
+        "replaced",
+        VendorRoute::Webhook {
+            socket_path: replaced,
+        },
+        stamp::now(),
+    );
+    routes.save(Some(&path)).unwrap();
+    crate::api::after_next_bulk_compact_selection(move || {
+        routes.entries.remove("seat");
+        routes.upsert(
+            "seat",
+            VendorRoute::Webhook {
+                socket_path: fallback,
+            },
+            stamp::now(),
+        );
+        routes.entries.remove("replaced");
+        routes.upsert(
+            "replaced",
+            VendorRoute::codex(OTHER.into(), None),
+            stamp::now(),
+        );
+        routes.save(Some(&path)).unwrap();
+    });
+
+    let response = CompactEntry::Bulk.call(&hub);
+    assert_eq!(response["total"], 3, "{response}");
+    assert_eq!(response["succeeded"], 1, "{response}");
+    let results = response["results"].as_array().unwrap();
+    assert!(results.contains(&json!({"session_id": "webhook-generic", "ok": true})));
+    assert!(results.contains(
+        &json!({"session_id": THREAD, "ok": false, "error": Refusal::Route.to_string()})
+    ));
+    assert!(results.contains(
+        &json!({"session_id": "webhook-replaced", "ok": false, "error": Refusal::Route.to_string()})
+    ));
+    let (stream, _) = listener.accept().unwrap();
+    let event: Value = serde_json::from_reader(stream).unwrap();
+    assert_eq!(event["kind"], "operator_prompt");
+    assert_eq!(event["body"], "/compact");
+    assert_eq!(
+        fallback_listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let observation = observe(&hub);
+    assert!(observation.available);
+    assert!(observation.snapshot.is_none());
+}
+
+#[test]
+fn bulk_compact_generic_fallback_keeps_discovery_read_only() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    install_route(&hub, THREAD, Uuid::now_v7());
+    let socket = tmp.path().join("no-native-control.sock");
+    let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+
+    let webhook = tmp.path().join("generic.sock");
+    let listener = UnixListener::bind(&webhook).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let path = hub.route_files().primary();
+    let mut routes = RouteTable::load(Some(&path));
+    routes.upsert(
+        "generic",
+        VendorRoute::Webhook {
+            socket_path: webhook,
+        },
+        stamp::now(),
+    );
+    let replaced = tmp.path().join("replaced.sock");
+    let _replaced_listener = UnixListener::bind(&replaced).unwrap();
+    routes.upsert(
+        "replaced",
+        VendorRoute::Webhook {
+            socket_path: replaced,
+        },
+        stamp::now(),
+    );
+    routes.save(Some(&path)).unwrap();
+    let after_selection = std::rc::Rc::new(std::cell::OnceCell::new());
+    let saved_bytes = after_selection.clone();
+    let hook_path = path.clone();
+    let discovery_path = tmp.path().to_owned();
+    crate::api::after_next_bulk_compact_selection(move || {
+        routes.entries.remove("seat");
+        routes.entries.remove("replaced");
+        routes.upsert(
+            "replaced",
+            VendorRoute::codex(OTHER.into(), None),
+            stamp::now(),
+        );
+        routes.save(Some(&hook_path)).unwrap();
+        saved_bytes.set(fs::read(&hook_path).unwrap()).unwrap();
+        // The generic fallback can discover this unrelated session, but must
+        // not publish it as a side effect of looking up its own route.
+        write_codex_discovery_fixture(&discovery_path, &Uuid::now_v7().to_string(), "unrelated");
+    });
+
+    let response = CompactEntry::Bulk.call(&hub);
+    assert_eq!(response["total"], 3, "{response}");
+    assert_eq!(response["succeeded"], 1, "{response}");
+    let results = response["results"].as_array().unwrap();
+    assert!(results.contains(&json!({"session_id": "webhook-generic", "ok": true})));
+    assert!(results.contains(
+        &json!({"session_id": THREAD, "ok": false, "error": Refusal::Route.to_string()})
+    ));
+    assert!(results.contains(
+        &json!({"session_id": "webhook-replaced", "ok": false, "error": Refusal::Route.to_string()})
+    ));
+    let (stream, _) = listener.accept().unwrap();
+    let event: Value = serde_json::from_reader(stream).unwrap();
+    assert_eq!(event["kind"], "operator_prompt");
+    assert_eq!(event["body"], "/compact");
+    assert_eq!(&fs::read(&path).unwrap(), after_selection.get().unwrap());
+    let observation = observe(&hub);
+    assert!(observation.available);
+    assert!(observation.snapshot.is_none());
+}
+
+#[test]
+fn pristine_authority_contender_cannot_lock_before_creator_publishes() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let workspace = Workspace::from_hub(&hub).unwrap();
+    let path = authority_path(&workspace.logical).unwrap();
+    let (created, wait_for_mkdir) = std::sync::mpsc::channel();
+    let (resume, wait_for_contender) = std::sync::mpsc::channel();
+
+    let (contender, creation) = std::thread::scope(|scope| {
+        let creator = scope.spawn(|| {
+            AFTER_AUTHORITY_MKDIR.with_borrow_mut(|hook| {
+                *hook = Some(Box::new(move || {
+                    created.send(()).unwrap();
+                    wait_for_contender
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                }));
+            });
+            admit_control(&hub)
+        });
+        wait_for_mkdir.recv_timeout(Duration::from_secs(5)).unwrap();
+        let waiting_for_witness = path.is_dir() && !witness_path(&path).exists();
+        let contender = workspace.lock_authority(LockMode::Shared);
+        resume.send(()).unwrap();
+        let creation = creator.join().unwrap();
+        assert!(waiting_for_witness);
+        (contender, creation)
+    });
+    let refusal =
+        Refusal::from_admission_error(contender.err().expect("contender took the creator's lock"));
+    assert!(matches!(refusal, Refusal::Unavailable));
+    drop(creation.expect("creator could not establish authority"));
+
+    install_route(&hub, THREAD, Uuid::now_v7());
+    let socket = tmp.path().join("first-control.sock");
+    let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+    assert_compact_under_shared_authority(CompactEntry::Bulk, &hub, &socket);
+    let observation = observe(&hub);
+    assert!(observation.available);
+    assert!(observation.snapshot.unwrap().pending.is_empty());
+}
+
+#[test]
+fn missing_authority_witness_fences_control_without_reinitializing() {
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let opened = journal(&hub);
+    let pending = opened.stage(THREAD, "a".repeat(64)).unwrap();
+    let checkpoint = opened.authority.path.join(CHECKPOINT.to_str().unwrap());
+    let saved = fs::read(&checkpoint).unwrap();
+    let witness = witness_path(&opened.authority.path);
+    let saved_witness = fs::read(&witness).unwrap();
+    fs::remove_file(&witness).unwrap();
+    drop(opened);
+
+    for _ in 0..2 {
+        assert!(matches!(admit_control(&hub), Err(Refusal::Unavailable)));
+        let observation = observe(&hub);
+        assert!(!observation.available);
+        assert!(observation.snapshot.is_none());
+        assert!(!witness.exists());
+        assert_eq!(fs::read(&checkpoint).unwrap(), saved);
+    }
+
+    fs::write(&witness, saved_witness).unwrap();
+    fs::set_permissions(&witness, fs::Permissions::from_mode(0o600)).unwrap();
+    let observation = observe(&hub);
+    assert!(observation.available);
+    let pending_after_restore = observation.snapshot.unwrap().pending;
+    assert_eq!(pending_after_restore.len(), 1);
+    assert_eq!(pending_after_restore[0].attempt_id, pending.attempt_id);
+}
+
+#[test]
+fn first_use_compact_bootstraps_authority_before_vendor_io() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (entry, backend) in [
+        (CompactEntry::Direct, fl_store::BackendKind::Ferro),
+        (CompactEntry::Bulk, fl_store::BackendKind::Ferro),
+        (CompactEntry::Direct, fl_store::BackendKind::Redb),
+        (CompactEntry::Bulk, fl_store::BackendKind::Redb),
+    ] {
+        let tmp = private_dir();
+        let mut hub = state(&tmp);
+        hub.store_backend = Some(backend);
+        install_route(&hub, THREAD, Uuid::now_v7());
+        let socket = tmp.path().join("compact.sock");
+        let _socket = RestoreEnv::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+
+        let before = observe(&hub);
+        assert!(before.available);
+        assert!(before.snapshot.is_none());
+        assert_compact_under_shared_authority(entry, &hub, &socket);
+        let after = observe(&hub);
+        assert!(after.available);
+        assert!(after.snapshot.unwrap().pending.is_empty());
+        let authority = Workspace::from_hub(&hub)
+            .unwrap()
+            .lock_authority(LockMode::Exclusive)
+            .unwrap();
+        assert!(authority.is_some());
+    }
+}
+
+#[test]
+fn workspace_admission_retries_only_automatic_drain_on_lock_contention() {
+    enum Fence {
+        Locked,
+        CorruptJournal,
+        PreparedMove,
+    }
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (fence, send_now) in [
+        (Fence::Locked, false),
+        (Fence::Locked, true),
+        (Fence::CorruptJournal, false),
+        (Fence::PreparedMove, false),
+        (Fence::PreparedMove, true),
+    ] {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        install_route(&hub, THREAD, Uuid::now_v7());
+        crate::discovery::note_route_file_scan(hub.route_files(), Instant::now());
+        hub.mark_session_in_flight_from_turns(THREAD, &[]);
+        let admission = post(&hub, THREAD, false, false);
+        let item = admission["queue"][0]["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{admission}"));
+        hub.clear_session_in_flight(THREAD);
+
+        let opened = journal(&hub);
+        let primary = opened.files.path.join(JOURNAL.to_str().unwrap());
+        let checkpoint_path = opened.authority.path.join(CHECKPOINT.to_str().unwrap());
+        let snapshot = fs::read(&primary).unwrap();
+        let mut checkpoint = saved_checkpoint(&opened);
+        drop(opened);
+        let workspace = Workspace::from_hub(&hub).unwrap();
+        let exclusive = match fence {
+            Fence::Locked => workspace.lock_authority(LockMode::Exclusive).unwrap(),
+            Fence::CorruptJournal => {
+                fs::write(&primary, b"corrupt evidence").unwrap();
+                None
+            }
+            Fence::PreparedMove => {
+                let authority = workspace
+                    .lock_authority(LockMode::Exclusive)
+                    .unwrap()
+                    .unwrap();
+                checkpoint.phase = CheckpointPhase::MovePrepared {
+                    operation_id: Uuid::now_v7(),
+                    proof_digest: Sha256::digest(b"move proof fixture").into(),
+                };
+                checkpoint.publish(&authority).unwrap();
+                assert!(
+                    Checkpoint::read(&authority).is_ok_and(|published| published == checkpoint)
+                );
+                None
+            }
+        };
+
+        let (_socket, listener) = queue_listener(&tmp);
+
+        if send_now {
+            let response = send_queued_now(&hub, item);
+            assert_eq!(response["delivery_stage"], "refused", "{response}");
+            assert_eq!(response["refusal_reason"], "codex_journal_unavailable");
+        } else {
+            crate::api::drain_ready_session_queues(&hub);
+        }
+        assert_fixture_idle(&listener);
+        let blocked = observe(&hub);
+        assert!(!blocked.available);
+        assert!(blocked.snapshot.unwrap().pending.is_empty());
+        let rows = hub.session_queue(THREAD);
+        assert_eq!(rows[0].id, item);
+        let retries = matches!(fence, Fence::Locked) && !send_now;
+        assert_eq!(
+            rows[0].delivery_state,
+            if retries {
+                crate::QueuedDeliveryState::Pending
+            } else {
+                crate::QueuedDeliveryState::Refused
+            }
+        );
+        match fence {
+            Fence::Locked => drop(exclusive),
+            Fence::CorruptJournal => {
+                assert_eq!(fs::read(&primary).unwrap(), b"corrupt evidence");
+                fs::write(&primary, snapshot).unwrap();
+            }
+            Fence::PreparedMove => {
+                assert_eq!(
+                    fs::read(&checkpoint_path).unwrap(),
+                    bounded_json(&checkpoint).unwrap()
+                );
+                assert_eq!(fs::read(&primary).unwrap(), snapshot);
+                let authority = workspace
+                    .lock_authority(LockMode::Exclusive)
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    Checkpoint::read(&authority).is_ok_and(|published| published == checkpoint)
+                );
+                checkpoint.phase = CheckpointPhase::Ready;
+                checkpoint.publish(&authority).unwrap();
+            }
+        }
+
+        let server = retries.then(|| {
+            let listener = listener.try_clone().unwrap();
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error)
+                            if error.kind() == io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("Queue retry did not reach the test socket: {error}"),
+                    }
+                };
+                serve_queue_add_stream(stream, THREAD, |params| {
+                    Some(crate::tests::codex_queue_add_ack(params))
+                });
+                assert_fixture_idle(&listener);
+            })
+        });
+        crate::api::drain_ready_session_queues(&hub);
+        if retries {
+            assert!(hub.session_queue(THREAD).is_empty());
+            server.unwrap().join().unwrap();
+            let after = observe(&hub);
+            assert!(after.available);
+            assert!(after.snapshot.unwrap().pending.is_empty());
+        } else {
+            assert_eq!(hub.session_queue(THREAD)[0].id, item);
+        }
+        crate::api::drain_ready_session_queues(&hub);
+        assert_fixture_idle(&listener);
+    }
+}

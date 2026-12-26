@@ -50,9 +50,8 @@ impl std::fmt::Display for CodexThreadUnavailable {
     }
 }
 
-/// Where `/compact` goes. `Ok(None)` means "use `codex queue`" (the `FL_WIRE_CODEX_BIN` test
-/// override is set and there is no control-socket override). Empty values count as unset,
-/// except `codex_bin`, which is "set" whenever present (as the queue path treats it).
+/// `Ok(None)` means the `FL_WIRE_CODEX_BIN` test override suppresses implicit
+/// socket lookup. An explicit control socket still takes precedence.
 fn resolve_control_socket(
     sock_override: Option<&OsStr>,
     codex_bin: Option<&OsStr>,
@@ -76,6 +75,15 @@ pub(crate) fn resolve_control_socket_for_home(
     resolve_control_socket(
         env::var_os("FL_WIRE_CODEX_CONTROL_SOCK").as_deref(),
         env::var_os(CODEX_BINARY_ENV_VAR).as_deref(),
+        env::var_os(CODEX_HOME_ENV).as_deref(),
+        env::var_os("HOME").as_deref(),
+    )
+}
+
+/// Journal delivery speaks directly to the control socket and uses no queue binary.
+pub(crate) fn resolve_journal_control_socket() -> Result<PathBuf, CodexControlSocketError> {
+    resolve_codex_control_socket_path(
+        env::var_os("FL_WIRE_CODEX_CONTROL_SOCK").as_deref(),
         env::var_os(CODEX_HOME_ENV).as_deref(),
         env::var_os("HOME").as_deref(),
     )
@@ -411,6 +419,31 @@ pub(crate) fn steer_active_turn(
     timeout: Duration,
 ) -> Result<CodexSteerAck, CodexSteerError> {
     client::steer_active_turn(sock, thread_id, text, timeout, check_socket)
+}
+
+pub use client::CodexQueueAddRefusal;
+pub(crate) use client::{CodexExactPromptAck, CodexExactPromptError, CodexExactPromptIntent};
+
+pub(crate) fn submit_exact_prompt(
+    sock: &Path,
+    thread_id: &str,
+    text: &str,
+    message_id: &str,
+    intent: CodexExactPromptIntent,
+    check_identity: impl Fn() -> io::Result<()>,
+) -> Result<CodexExactPromptAck, CodexExactPromptError> {
+    client::submit_exact_prompt(
+        sock,
+        thread_id,
+        text,
+        message_id,
+        intent,
+        STEER_TIMEOUT,
+        |path| {
+            check_socket(path)?;
+            check_identity()
+        },
+    )
 }
 
 // Preserve Wire's fixture isolation at the transport's existing pre-connect boundary.

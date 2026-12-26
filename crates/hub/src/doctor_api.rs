@@ -216,6 +216,7 @@ pub(crate) fn handle_prompt_queue(state: &HubState, authority: &HubAuthority) ->
         native_claim_refusals,
         legacy_registration_refusals,
     } = observe_recorded_refusals(&primary, fallback.as_deref());
+    let codex_journal = crate::workspace_journal::observe(state);
     let Ok(guard) = state.prompt_queues.lock() else {
         return HttpResponse::json(503, json!({ "error": "prompt queue evidence unavailable" }));
     };
@@ -241,7 +242,7 @@ pub(crate) fn handle_prompt_queue(state: &HubState, authority: &HubAuthority) ->
                 .and_then(age_ms),
         })
         .collect();
-    let unconfirmed_dispatches: Vec<_> = guard
+    let mut unconfirmed_dispatches: Vec<_> = guard
         .in_flight
         .iter()
         .filter_map(|(session_id, flight)| {
@@ -253,10 +254,34 @@ pub(crate) fn handle_prompt_queue(state: &HubState, authority: &HubAuthority) ->
             })
         })
         .collect();
+    if let Some(journal) = &codex_journal.snapshot {
+        for intent in &journal.pending {
+            let legacy = format!("codex-{}", intent.thread_id);
+            unconfirmed_dispatches
+                .retain(|row| row.session_id != intent.thread_id && row.session_id != legacy);
+            let existing = queue.iter().any(|row| {
+                row.state == QueuedDeliveryState::Unconfirmed
+                    && (row.session_id == intent.thread_id
+                        || row.session_id == legacy
+                        || row.intended_codex_thread_id == Some(intent.thread_id.as_str()))
+            });
+            if !existing {
+                unconfirmed_dispatches.push(UnconfirmedDispatch {
+                    session_id: &intent.thread_id,
+                    id: intent.attempt_id,
+                    age_ms: crate::stamp::now()
+                        .unix_millis()
+                        .checked_sub(intent.staged_at_ms),
+                });
+            }
+        }
+    }
     let snapshot = json!({
         "queue_epoch": state.queue_epoch,
         "queue": queue,
         "unconfirmed_dispatches": unconfirmed_dispatches,
+        "codex_direct_journal_available": codex_journal.available,
+        "codex_direct_journal": codex_journal.snapshot,
         "refusal_history": refusal_history,
         "native_claim_refusals": native_claim_refusals,
         "legacy_registration_refusals": legacy_registration_refusals,

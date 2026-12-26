@@ -82,7 +82,7 @@ use fl_core::telemetry::AdapterKind;
 use fl_core::vendor_adapter::ModelContextLookup;
 use fl_exec::stamp;
 use fl_store::AnyStore;
-use fl_wire::identity::{RouteTable, VendorRoute, is_native_session_id};
+use fl_wire::identity::{RouteEntry, RouteTable, VendorRoute, is_native_session_id};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use walkdir::WalkDir;
@@ -631,17 +631,11 @@ pub(crate) fn save_route_scan(
     scanned: &RouteTable,
     started: Instant,
 ) {
-    if scanned.same_routes(base) {
-        // The file already held what the scan found.
-        note_route_file_scan(files, started);
-        return;
-    }
-    let path = files.primary();
-    let saved = with_route_file_lock(|| {
-        let Ok(_lock) = RouteTable::lock_registration_file(&path) else {
+    save_changed_route_scan(files, base, scanned, started, |path| {
+        let Ok(_lock) = RouteTable::lock_registration_file(path) else {
             return false;
         };
-        let mut live = match RouteTable::load_for_write(Some(&path)) {
+        let mut live = match RouteTable::load_for_write(Some(path)) {
             Ok(table) => table,
             Err(error) => {
                 eprintln!("hub: cannot update route discovery: {error}");
@@ -649,8 +643,24 @@ pub(crate) fn save_route_scan(
             }
         };
         merge_route_scan(&mut live, base, scanned);
-        live.save(Some(&path)).is_ok()
+        live.save(Some(path)).is_ok()
     });
+}
+
+fn save_changed_route_scan(
+    files: RouteFiles<'_>,
+    base: &RouteTable,
+    scanned: &RouteTable,
+    started: Instant,
+    save: impl FnOnce(&Path) -> bool,
+) {
+    if scanned.same_routes(base) {
+        // The file already held what the scan found.
+        note_route_file_scan(files, started);
+        return;
+    }
+    let path = files.primary();
+    let saved = with_route_file_lock(|| save(&path));
     if saved {
         note_route_file_scan(files, started);
     }
@@ -982,9 +992,70 @@ pub(crate) fn discover_sessions_impl(
         snap,
         files.home_override,
         with_model_info,
-        discovered_route_table(files),
+        &discovered_route_table(files),
         None,
     )
+}
+
+#[cfg(test)]
+type BulkCompactScanHook = Box<dyn FnOnce(&RouteTable)>;
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_BULK_COMPACT_SAVE: std::cell::RefCell<Option<BulkCompactScanHook>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(crate) fn before_next_bulk_compact_save(f: impl FnOnce(&RouteTable) + 'static) {
+    BEFORE_BULK_COMPACT_SAVE.with_borrow_mut(|hook| *hook = Some(Box::new(f)));
+}
+
+/// Select the same live targets as session discovery, keeping each Codex
+/// registration from the snapshot that supplied its native thread.
+pub(crate) fn bulk_compact_targets(
+    snap: &DiscoveryStoreSnapshot,
+    files: RouteFiles<'_>,
+) -> Vec<(String, Option<String>, Option<RouteEntry>)> {
+    // Save the same scan that selects the targets so exact dispatch can re-read
+    // newly discovered Codex registrations under the route writer lock.
+    let started = Instant::now();
+    let saved = files.load();
+    let mut routes = saved.clone();
+    discover_routes_into(&mut routes, files.home_override);
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_BULK_COMPACT_SAVE.with_borrow_mut(Option::take) {
+        hook(&routes);
+    }
+    save_changed_route_scan(files, &saved, &routes, started, |path| {
+        let fallback = files.durable_fallback(path);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let (_guards, mut live) =
+            match RouteTable::lock_authoritative_snapshot(path, fallback.as_deref(), deadline) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    eprintln!("hub: cannot update Bulk Compact routes: {error}");
+                    return false;
+                }
+            };
+        // Exact dispatch trusts the saved registration. A stale scan must not
+        // republish a route unregistered or replaced while discovery ran.
+        live.merge_exact_dispatch_scan(&saved, routes.clone());
+        live.save(Some(path)).is_ok()
+    });
+    discover_sessions_from_routes(snap, files.home_override, false, &routes, None)
+        .into_iter()
+        .filter(|session| session.source == "route")
+        .map(|session| {
+            let codex_registration = session
+                .persona
+                .as_deref()
+                .and_then(|persona| routes.entries.get(persona))
+                .filter(|entry| entry.route.codex_binding().is_some())
+                .cloned();
+            (session.id, session.persona, codex_registration)
+        })
+        .collect()
 }
 
 /// `true` when `route`'s native session id is in `banned`.
@@ -1036,6 +1107,15 @@ pub(crate) fn lookup_one_route_session(
     files: RouteFiles<'_>,
     requested: &str,
 ) -> Option<DiscoveredSessionSummary> {
+    lookup_one_route_session_with_routes(snap, files, requested).map(|(session, _)| session)
+}
+
+/// Keep the route snapshot for callers that need the selected registration's provenance.
+pub(crate) fn lookup_one_route_session_with_routes(
+    snap: &DiscoveryStoreSnapshot,
+    files: RouteFiles<'_>,
+    requested: &str,
+) -> Option<(DiscoveredSessionSummary, RouteTable)> {
     let routes = discovered_route_table(files);
     let mut ordered: Vec<_> = routes.entries.iter().collect();
     ordered.sort_by_key(|(persona, entry)| {
@@ -1057,16 +1137,18 @@ pub(crate) fn lookup_one_route_session(
         (seen.insert(id.clone()) && (id == requested || persona == requested))
             .then(|| persona.clone())
     })?;
-    discover_sessions_from_routes(snap, files.home_override, false, routes, Some(&persona))
-        .into_iter()
-        .next()
+    let session =
+        discover_sessions_from_routes(snap, files.home_override, false, &routes, Some(&persona))
+            .into_iter()
+            .next()?;
+    Some((session, routes))
 }
 
 fn discover_sessions_from_routes(
     snap: &DiscoveryStoreSnapshot,
     home_override: Option<&Path>,
     with_model_info: bool,
-    routes: RouteTable,
+    routes: &RouteTable,
     only_persona: Option<&str>,
 ) -> Vec<DiscoveredSessionSummary> {
     let mut out = Vec::new();
@@ -2978,6 +3060,16 @@ pub(crate) fn lookup_sessions(
     files: RouteFiles<'_>,
 ) -> Vec<DiscoveredSessionSummary> {
     discover_sessions_impl(snap, files, false)
+}
+
+/// Full lookup with the same route snapshot that produced the route summaries.
+pub(crate) fn lookup_sessions_with_routes(
+    snap: &DiscoveryStoreSnapshot,
+    files: RouteFiles<'_>,
+) -> (Vec<DiscoveredSessionSummary>, RouteTable) {
+    let routes = discovered_route_table(files);
+    let sessions = discover_sessions_from_routes(snap, files.home_override, false, &routes, None);
+    (sessions, routes)
 }
 
 /// Completion evidence is scoped to the discovered native Codex thread, never its persona.
@@ -12864,7 +12956,7 @@ not json
             &DiscoveryStoreSnapshot::default(),
             Some(home.path()),
             true,
-            routes,
+            &routes,
             None,
         );
         let find = |id: &str| sessions.iter().find(|s| s.id == id).unwrap();
@@ -12974,7 +13066,7 @@ not json
             &DiscoveryStoreSnapshot::default(),
             Some(home),
             true,
-            routes,
+            &routes,
             None,
         );
         let grok = sessions
@@ -13078,7 +13170,7 @@ not json
             &DiscoveryStoreSnapshot::default(),
             Some(home.path()),
             true,
-            routes,
+            &routes,
             None,
         );
         let find = |id: &str| {
@@ -13156,7 +13248,7 @@ not json
             &DiscoveryStoreSnapshot::default(),
             Some(home.path()),
             true,
-            untimestamped_only_routes,
+            &untimestamped_only_routes,
             None,
         );
         let idle = untimestamped_sessions

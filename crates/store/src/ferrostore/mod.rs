@@ -2462,6 +2462,30 @@ impl FerroStore {
         Self::connect_with(uri, &ConnectOptions::new())
     }
 
+    /// Connect to a local Unix socket using its exact pathname and peer-uid
+    /// authentication. This never falls back to an embedded Store.
+    pub fn connect_unix_path(path: &Path) -> Result<Self, StoreError> {
+        let remote = server::connect_unix_with(path, &auth::ClientCred::None)?;
+        Ok(Self::assemble(
+            Inner::Remote(remote),
+            path.display().to_string(),
+        ))
+    }
+
+    /// Authenticate to an observed local Store endpoint without embedded fallback.
+    ///
+    /// Supply its canonical pathname and filesystem identity (device, inode).
+    /// Linux can dial an overlong canonical pathname through a pinned socket
+    /// file when procfs is available. Other Unix platforms use the canonical
+    /// pathname and return the native error if it does not fit.
+    pub fn connect_unix_endpoint(path: &Path, identity: (u64, u64)) -> Result<Self, StoreError> {
+        let remote = server::connect_unix_endpoint(path, identity)?;
+        Ok(Self::assemble(
+            Inner::Remote(remote),
+            path.display().to_string(),
+        ))
+    }
+
     /// [`Self::connect_uri`], authenticating with `options` (spec §6.2).
     /// `options` apply to `unix://` and `ws://` (and `wss://`) alone, and a
     /// `ws://` or `wss://` URI that also names a credential in its query is
@@ -2499,7 +2523,7 @@ impl FerroStore {
         }
         if let Some(rest) = uri.strip_prefix("unix://") {
             let path = file_uri_path(rest);
-            let remote = server::connect_unix_with(&path, &options.resolve()?)?;
+            let remote = server::connect_unix_with(Path::new(&path), &options.resolve()?)?;
             return Ok(Self::assemble(Inner::Remote(remote), path));
         }
         let tcp = match (uri.strip_prefix("wss://"), uri.strip_prefix("ws://")) {

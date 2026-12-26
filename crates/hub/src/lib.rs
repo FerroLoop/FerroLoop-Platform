@@ -60,9 +60,11 @@ mod vendors_api;
 mod version_api;
 mod warrants;
 mod watch_api;
+mod workspace_journal;
 pub mod ws;
 mod ws_accept;
 
+use api::prompt_delivery;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -116,6 +118,7 @@ pub use nodes::{
 pub use terminal::{TerminalManager, TerminalSession};
 pub use vault_consumers_api::{GithubAppKeys, VaultConsumerConfig};
 pub use vendors_api::set_global_catalog_adapters;
+pub use workspace_journal::{CodexJournalAction, CodexJournalStatus, codex_journal};
 pub use ws::{ConnectionLimits, HubServer, HubWsClient, compute_accept_key, try_parse_ws_frame};
 
 /// Default listen address for `fl hub serve` (`127.0.0.1:8420`, spec §2.1).
@@ -147,6 +150,8 @@ pub struct QueuedOperatorPrompt {
     /// Captured at admission; persona rediscovery must never retarget an explicit Codex send.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intended_codex_thread_id: Option<String>,
+    #[serde(skip)]
+    pub(crate) codex_registration: Option<Arc<fl_wire::identity::RouteEntry>>,
     /// Persisted intent only; it never authorizes delivery after deserialization.
     #[serde(default)]
     pub(crate) claude_terminal: bool,
@@ -473,6 +478,13 @@ impl SessionDispatchGuard<'_> {
         mut input: DirectPromptInput,
     ) -> Result<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>), DirectQueueRefusal> {
         input.intended_codex_thread_id = Some(native.to_owned());
+        let observed = input
+            .codex_registration
+            .as_deref()
+            .ok_or(DirectQueueRefusal::Codex(prompt_delivery::Refusal::Route))?;
+        let _route =
+            prompt_delivery::lock_queue_registration(self.state.route_files(), native, observed)
+                .map_err(DirectQueueRefusal::Codex)?;
         self.state
             .prompt_queues
             .lock()
@@ -600,6 +612,7 @@ pub(crate) struct DirectPromptInput {
     pub claude_binding: Option<fl_wire::vendor_adapter::ClaudeRegistrationBinding>,
     pub intended_vendor: Option<String>,
     pub intended_codex_thread_id: Option<String>,
+    pub codex_registration: Option<Arc<fl_wire::identity::RouteEntry>>,
     pub persona: Option<String>,
     pub prompt: String,
     pub effective_body: String,
@@ -631,6 +644,7 @@ pub(crate) enum DirectPromptDecision<'a> {
 pub(crate) enum DirectQueueRefusal {
     Full { refused_drafts_hold_room: bool },
     PromptTooLarge,
+    Codex(prompt_delivery::Refusal),
 }
 
 impl QueuedOperatorPrompt {
@@ -791,6 +805,10 @@ impl PromptQueueState {
         admission_seq: Option<u64>,
         wait_reason: Option<PromptAdmissionWaitReason>,
     ) -> Result<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>), DirectQueueRefusal> {
+        // A queued Codex prompt must carry its admission-time registration.
+        if input.intended_codex_thread_id.is_some() && input.codex_registration.is_none() {
+            return Err(DirectQueueRefusal::Codex(prompt_delivery::Refusal::Route));
+        }
         if !self.has_room(session_key) {
             return Err(DirectQueueRefusal::Full {
                 refused_drafts_hold_room: self.refused_drafts_hold_room(session_key),
@@ -831,6 +849,7 @@ impl PromptQueueState {
             admission_seq,
             session_id: session_key.to_string(),
             intended_codex_thread_id: input.intended_codex_thread_id,
+            codex_registration: input.codex_registration,
             claude_terminal: input.claude_terminal,
             claude_binding: input.claude_binding,
             claude_stream: None,
@@ -1546,6 +1565,11 @@ impl HubState {
                 .strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)
                 .map(str::to_string),
         };
+        let codex_registration =
+            prompt_delivery::capture(self.route_files(), intended_codex_thread_id.as_deref())
+                .ok()
+                .flatten()
+                .map(Arc::new);
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.has_room(session_key) || effective_body.len() > MAX_QUEUED_PROMPT_BYTES {
             return None;
@@ -1558,6 +1582,7 @@ impl HubState {
                         .as_ref()
                         .and_then(|session| PromptQueueTarget::observed(session, session_key)),
                     intended_codex_thread_id,
+                    codex_registration,
                     claude_terminal: observed.as_ref().is_some_and(|s| s.adapter == "claude")
                         && fl_wire::dispatcher::is_owner_sender(&by),
                     claude_binding: None,
@@ -1760,6 +1785,52 @@ impl HubState {
         activity: DirectPromptActivity,
         input: DirectPromptInput,
     ) -> DirectPromptDecision<'a> {
+        if let Some(decision) = self.try_admit_direct_prompt(
+            canonical,
+            raw,
+            codex_legacy,
+            force,
+            activity,
+            &input,
+            false,
+        ) {
+            return decision;
+        }
+
+        // Recheck queue state in route -> queue order. The first attempt released
+        // the queue mutex before waiting for the route writer.
+        let _route = match prompt_delivery::lock_queue_registration(
+            self.route_files(),
+            input
+                .intended_codex_thread_id
+                .as_deref()
+                .expect("Codex queue thread"),
+            input
+                .codex_registration
+                .as_deref()
+                .expect("captured Codex registration"),
+        ) {
+            Ok(route) => route,
+            Err(error) => {
+                return DirectPromptDecision::QueueRefused(DirectQueueRefusal::Codex(error));
+            }
+        };
+        self.try_admit_direct_prompt(canonical, raw, codex_legacy, force, activity, &input, true)
+            .expect("route checked for Codex queue admission")
+    }
+
+    /// Return None when queue insertion needs an authoritative route snapshot.
+    #[allow(clippy::too_many_arguments)]
+    fn try_admit_direct_prompt<'a>(
+        &'a self,
+        canonical: &str,
+        raw: &str,
+        codex_legacy: Option<&str>,
+        force: bool,
+        activity: DirectPromptActivity,
+        input: &DirectPromptInput,
+        codex_queue_verified: bool,
+    ) -> Option<DirectPromptDecision<'a>> {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         // Discovery can change while a prompt is being admitted. Check retained ownership
         // under the same lock as enqueue/claim so a persona cannot overtake its old queue.
@@ -1774,7 +1845,7 @@ impl HubState {
                         .is_some_and(|q| !q.is_empty())
             })
         {
-            return DirectPromptDecision::FencedAlias(target.session_id.clone());
+            return Some(DirectPromptDecision::FencedAlias(target.session_id.clone()));
         }
         let keys = [Some(canonical), Some(raw), codex_legacy];
         let active = keys
@@ -1782,7 +1853,7 @@ impl HubState {
             .flatten()
             .any(|key| guard.active_queue_sends.contains(key));
         if (force && active) || guard.active_claude_clears.contains(canonical) {
-            return DirectPromptDecision::DispatchBusy;
+            return Some(DirectPromptDecision::DispatchBusy);
         }
         if !force {
             let prior_queue_or_claim = active
@@ -1803,17 +1874,27 @@ impl HubState {
                     && !prior_queue_or_claim
                     && !uncertain_flight)
                     .then_some(PromptAdmissionWaitReason::AwaitingConfirmedIdle);
-                return match guard.enqueue_direct_prompt(canonical, input, None, wait_reason) {
-                    Ok((item, queue)) => DirectPromptDecision::Queued(Box::new(item), queue),
-                    Err(error) => DirectPromptDecision::QueueRefused(error),
-                };
+                if !codex_queue_verified
+                    && input.intended_codex_thread_id.is_some()
+                    && input.codex_registration.is_some()
+                {
+                    return None;
+                }
+                return Some(
+                    match guard.enqueue_direct_prompt(canonical, input.clone(), None, wait_reason) {
+                        Ok((item, queue)) => DirectPromptDecision::Queued(Box::new(item), queue),
+                        Err(error) => DirectPromptDecision::QueueRefused(error),
+                    },
+                );
             }
         }
         if !force && let Some(binding) = &input.claude_binding {
             if !guard.has_room(canonical) {
-                return DirectPromptDecision::QueueRefused(DirectQueueRefusal::Full {
-                    refused_drafts_hold_room: guard.refused_drafts_hold_room(canonical),
-                });
+                return Some(DirectPromptDecision::QueueRefused(
+                    DirectQueueRefusal::Full {
+                        refused_drafts_hold_room: guard.refused_drafts_hold_room(canonical),
+                    },
+                ));
             }
             let admission_seq = guard.next_admission_seq();
             guard.direct_park_reservations.insert(
@@ -1834,11 +1915,11 @@ impl HubState {
             )
             .is_ok())
         .then(|| guard.next_admission_seq());
-        guard.remember_target(input.queue_target);
+        guard.remember_target(input.queue_target.clone());
         guard
             .active_queue_sends
             .extend(keys.into_iter().flatten().map(str::to_owned));
-        DirectPromptDecision::Dispatch(SessionDispatchGuard {
+        Some(DirectPromptDecision::Dispatch(SessionDispatchGuard {
             state: self,
             canonical: canonical.into(),
             raw: raw.into(),
@@ -1848,7 +1929,7 @@ impl HubState {
             direct_admission_seq,
             claude_dispatch: false,
             completed: false,
-        })
+        }))
     }
 
     #[cfg(test)]
@@ -2905,18 +2986,22 @@ impl HubState {
         &self,
     ) -> Result<HubStoreGuard<'_>, lifecycle::LifecycleError> {
         open_with_hub_store_lock(
-            || match self.store_lock.try_lock() {
-                Ok(guard) => Ok(guard),
-                Err(std::sync::TryLockError::Poisoned(error)) => Ok(error.into_inner()),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    Err(lifecycle::LifecycleError::Conflict(
-                        "workspace store is busy with another operation; retry".into(),
-                    ))
-                }
-            },
+            || self.try_lock_lifecycle_store(),
             || self.open_store_once(&self.config.store_path),
             fl_store::is_redb_busy,
         )
+    }
+
+    fn try_lock_lifecycle_store(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, ()>, lifecycle::LifecycleError> {
+        match self.store_lock.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(error)) => Ok(error.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => Err(lifecycle::LifecycleError::Conflict(
+                "workspace store is busy with another operation; retry".into(),
+            )),
+        }
     }
 
     fn open_store_once(&self, path: &Path) -> Result<AnyStore, StoreError> {
@@ -3245,6 +3330,7 @@ mod tests {
                     intended_vendor: None,
                     queue_target: None,
                     intended_codex_thread_id: None,
+                    codex_registration: None,
                     persona: None,
                     prompt: "one".into(),
                     effective_body: "one".into(),
@@ -3270,6 +3356,7 @@ mod tests {
                 intended_vendor: None,
                 queue_target: None,
                 intended_codex_thread_id: None,
+                codex_registration: None,
                 persona: None,
                 prompt: "two".into(),
                 effective_body: "two".into(),
@@ -3922,6 +4009,7 @@ mod tests {
                 claude_terminal: false,
                 claude_binding: None,
                 intended_codex_thread_id: None,
+                codex_registration: None,
                 intended_vendor: None,
                 persona: Some("ada".into()),
                 prompt: "message".into(),
@@ -11495,8 +11583,12 @@ mod tests {
         }
         let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _control = RestoreSocket(std::env::var_os(CONTROL_SOCKET));
-        for known_queued in [false, true] {
-            let tmp = TempDir::new().unwrap();
+        for origin in [
+            None,
+            Some(UnconfirmedOrigin::Direct),
+            Some(UnconfirmedOrigin::Queued),
+        ] {
+            let tmp = private_codex_fixture();
             let state = test_hub_state(&tmp);
             let thread = "thread-fixture";
             install_route(
@@ -11507,69 +11599,181 @@ mod tests {
                     cwd: Some(tmp.path().into()),
                 },
             );
-            let prior = if known_queued {
-                let completion = Completion::queued(
-                    Some(Submission::capture(None, thread)),
-                    "previous queue admission",
-                    None,
-                );
-                state.mark_codex_prompt_in_flight(thread, completion);
-                state.prompt_queues.lock().unwrap().in_flight[thread]
-                    .codex_completion
-                    .clone()
-            } else {
+            if let Some(origin) = origin {
                 let socket = tmp.path().join("steer.sock");
                 let server = mock_codex_control(&socket, "unconfirmed");
                 unsafe { std::env::set_var(CONTROL_SOCKET, &socket) };
-                let response = post_prompt(
-                    &state,
-                    thread,
-                    OWNER,
-                    None,
-                    &json!({"prompt":"uncertain steer","send_now":true}),
-                );
+                let response = match origin {
+                    UnconfirmedOrigin::Direct => post_prompt(
+                        &state,
+                        thread,
+                        OWNER,
+                        None,
+                        &json!({"prompt":"uncertain steer","send_now":true}),
+                    ),
+                    UnconfirmedOrigin::Queued => {
+                        let (item, _) = state.enqueue_session_prompt(
+                            thread,
+                            Some("seat".into()),
+                            "uncertain steer".into(),
+                            "uncertain steer".into(),
+                            "owner".into(),
+                            vec![],
+                        );
+                        call(
+                            &state,
+                            "POST",
+                            &format!("/api/v1/sessions/{thread}/queue/{}/send-now", item.id),
+                            OWNER,
+                            &json!({}),
+                        )
+                        .json_value()
+                        .unwrap()
+                    }
+                };
                 assert_eq!(response["delivery_stage"], "unconfirmed", "{response}");
-                assert_eq!(response["in_flight_unconfirmed"], true);
                 assert_eq!(server.join().unwrap().last().unwrap(), "turn/steer");
-                None
-            };
+            } else {
+                state.mark_codex_prompt_in_flight(
+                    thread,
+                    Completion::queued(
+                        Some(Submission::capture(None, thread)),
+                        "previous queue admission",
+                        None,
+                    ),
+                );
+            }
             let old = discovery::parse_jsonl_transcript(
                 "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"old\"}}\n",
             );
             assert!(state.is_session_busy_from_turns(thread, &old));
+            let flight = || state.prompt_queues.lock().unwrap().in_flight[thread].clone();
+            let before_flight = flight();
+            assert!(!before_flight.unknown_overridden);
+            assert_eq!(before_flight.baseline_turn_count, origin.map(|_| old.len()));
+            assert_eq!(
+                before_flight.direct_unconfirmed.is_some(),
+                origin == Some(UnconfirmedOrigin::Direct)
+            );
+            assert_eq!(
+                before_flight.unwind_queue_keys.is_some(),
+                origin == Some(UnconfirmedOrigin::Queued)
+            );
 
-            let socket = tmp.path().join("compact.sock");
-            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-            let server = std::thread::spawn(move || {
-                let (stream, _) = listener.accept().unwrap();
-                serve_mock_codex_control(stream, |request| {
-                    match request["method"].as_str().unwrap() {
-                        "initialize" => Some(json!({})),
-                        "thread/compact/start" => {
-                            assert_eq!(request["params"]["threadId"], thread);
-                            Some(json!({}))
-                        }
-                        other => panic!("unexpected compaction method: {other}"),
-                    }
-                })
-            });
-            unsafe { std::env::set_var(CONTROL_SOCKET, &socket) };
-            let compact = post_prompt(
-                &state,
-                thread,
-                OWNER,
-                None,
-                &json!({"prompt":"/compact","send_now":true}),
-            );
-            assert_eq!(
-                compact["delivery_stage"], "compaction_accepted",
-                "{compact}"
-            );
-            assert_eq!(compact["in_flight_unconfirmed"], !known_queued, "{compact}");
-            assert_eq!(
-                server.join().unwrap(),
-                ["initialize", "initialized", "thread/compact/start"]
-            );
+            let send_compact = |rpc_error| {
+                let socket = tmp.path().join(if rpc_error {
+                    "rejected.sock"
+                } else {
+                    "compact.sock"
+                });
+                let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+                let server = std::thread::spawn(move || {
+                    let (stream, _) = listener.accept().unwrap();
+                    serve_mock_codex_control_raw(stream, |request| {
+                        let id = &request["id"];
+                        let reply = match request["method"].as_str().unwrap() {
+                            "initialize" => json!({"id":id, "result":{}}),
+                            "thread/compact/start" => {
+                                assert_eq!(request["params"]["threadId"], thread);
+                                if rpc_error {
+                                    json!({"id":id, "error":{"code":-32000, "message":"fixture compact refusal"}})
+                                } else {
+                                    json!({"id":id, "result":{}})
+                                }
+                            }
+                            other => panic!("unexpected compaction method: {other}"),
+                        };
+                        Some(serde_json::to_vec(&reply).unwrap())
+                    })
+                });
+                unsafe { std::env::set_var(CONTROL_SOCKET, &socket) };
+                let compact = post_prompt(
+                    &state,
+                    thread,
+                    OWNER,
+                    None,
+                    &json!({"prompt":"/compact","send_now":true}),
+                );
+                assert_eq!(
+                    server.join().unwrap(),
+                    ["initialize", "initialized", "thread/compact/start"]
+                );
+                compact
+            };
+            let visibility = || {
+                let mut view = handle_http_request(
+                    &state,
+                    &HttpRequest::new("GET", "/api/v1/doctor/prompt-queue")
+                        .with_header("Authorization", format!("Bearer {OWNER}")),
+                )
+                .json_value()
+                .unwrap();
+                for row in view["unconfirmed_dispatches"].as_array_mut().unwrap() {
+                    row.as_object_mut().unwrap().remove("age_ms");
+                }
+                for row in view["queue"].as_array_mut().unwrap() {
+                    row.as_object_mut().unwrap().remove("unconfirmed_age_ms");
+                }
+                view
+            };
+            let before = visibility();
+            let flight_fields = |flight: &InFlightPrompt| {
+                (
+                    flight.baseline_turn_count,
+                    flight.baseline_busy,
+                    flight.require_observed_completion,
+                    flight.dispatch,
+                    flight.unknown_overridden,
+                    flight.unwind_queue_keys.clone(),
+                    flight.dispatched_at_ms,
+                    flight
+                        .direct_unconfirmed
+                        .map(|row| (row.id, row.started_at)),
+                )
+            };
+            for rpc_error in [false, true] {
+                let compact = send_compact(rpc_error);
+                if rpc_error {
+                    assert_eq!(compact["delivery_stage"], "unconfirmed", "{compact}");
+                    assert_eq!(compact["delivered"], false, "{compact}");
+                    assert!(
+                        compact["delivery_error"]
+                            .as_str()
+                            .unwrap()
+                            .contains("fixture compact refusal"),
+                        "{compact}"
+                    );
+                } else {
+                    assert_eq!(
+                        compact["delivery_stage"], "compaction_accepted",
+                        "{compact}"
+                    );
+                    assert_eq!(compact["delivered"], true, "{compact}");
+                }
+                assert_eq!(
+                    compact["in_flight_unconfirmed"],
+                    origin.is_some(),
+                    "{compact}"
+                );
+                let mut after = visibility();
+                if before["codex_direct_journal"].is_null() {
+                    // First-use Compact may establish authority with an empty journal.
+                    assert_eq!(after["codex_direct_journal"]["pending"], json!([]));
+                    after["codex_direct_journal"] = Value::Null;
+                }
+                assert_eq!(after, before);
+
+                let after_flight = flight();
+                assert_eq!(flight_fields(&after_flight), flight_fields(&before_flight));
+                match (
+                    &before_flight.codex_completion,
+                    &after_flight.codex_completion,
+                ) {
+                    (Some(before), Some(after)) => assert!(Arc::ptr_eq(before, after)),
+                    (None, None) => {}
+                    _ => panic!("compaction changed the prior Codex completion"),
+                }
+            }
 
             let later = discovery::parse_jsonl_transcript(concat!(
                 "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"old\"}}\n",
@@ -11577,14 +11781,10 @@ mod tests {
                 "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"new reply\"}}\n",
             ));
             assert!(!is_transcript_busy(&later));
-            assert!(state.is_session_busy_from_turns(thread, &later));
-            if let Some(prior) = prior {
-                let guard = state.prompt_queues.lock().unwrap();
-                assert!(Arc::ptr_eq(
-                    &prior,
-                    guard.in_flight[thread].codex_completion.as_ref().unwrap()
-                ));
-            }
+            assert_eq!(
+                state.is_session_busy_from_turns(thread, &later),
+                origin.is_none()
+            );
         }
     }
 
@@ -12209,7 +12409,6 @@ mod tests {
     fn codex_prompt_completion_late_active_route_defers_until_native_terminal() {
         codex_completion_drains_fifo(CodexFirstDispatch::LateActiveNative);
         codex_completion_drains_fifo(CodexFirstDispatch::LateActivePrefixed);
-        codex_completion_drains_fifo(CodexFirstDispatch::LateActiveFifo);
     }
 
     #[test]
@@ -12230,13 +12429,19 @@ mod tests {
         LatePrefixed,
         LateActiveNative,
         LateActivePrefixed,
-        LateActiveFifo,
         LateFirstRollout,
+    }
+
+    fn private_codex_fixture() -> TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
     }
 
     fn codex_completion_drains_fifo(first_dispatch: CodexFirstDispatch) {
         use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
 
         let queued_send_now = matches!(first_dispatch, CodexFirstDispatch::QueuedSendNow);
         let long_native = matches!(first_dispatch, CodexFirstDispatch::LongNative);
@@ -12248,25 +12453,13 @@ mod tests {
         );
         let late_active = matches!(
             first_dispatch,
-            CodexFirstDispatch::LateActiveNative
-                | CodexFirstDispatch::LateActivePrefixed
-                | CodexFirstDispatch::LateActiveFifo
+            CodexFirstDispatch::LateActiveNative | CodexFirstDispatch::LateActivePrefixed
         );
         let late_first_rollout = matches!(first_dispatch, CodexFirstDispatch::LateFirstRollout);
         let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp = TempDir::new().unwrap();
+        let tmp = private_codex_fixture();
         let state = test_hub_state(&tmp);
-        let binary = tmp.path().join("fake-codex");
-        let calls = tmp.path().join("calls");
-        fs::write(
-            &binary,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\n",
-                calls.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         struct RestoreEnv(&'static str, Option<std::ffi::OsString>);
         impl Drop for RestoreEnv {
             fn drop(&mut self) {
@@ -12278,15 +12471,10 @@ mod tests {
                 }
             }
         }
-        let _restore = [
-            "FL_WIRE_CODEX_BIN",
-            "CODEX_HOME",
-            "FL_WIRE_CODEX_CONTROL_SOCK",
-        ]
-        .map(|key| RestoreEnv(key, std::env::var_os(key)));
+        let _restore = ["CODEX_HOME", "FL_WIRE_CODEX_CONTROL_SOCK"]
+            .map(|key| RestoreEnv(key, std::env::var_os(key)));
         let codex_home = tmp.path().join(".codex");
         unsafe {
-            std::env::set_var("FL_WIRE_CODEX_BIN", &binary);
             std::env::set_var("CODEX_HOME", &codex_home);
         };
 
@@ -12336,35 +12524,40 @@ mod tests {
             std::env::set_var("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
         }
         let expected_rollout = rollout.clone();
+        let recorded = calls.clone();
         let inspection = std::thread::spawn(move || {
-            if queued_send_now {
-                let (stream, _) = listener.accept().unwrap();
-                let methods = serve_mock_codex_control(stream, |request| {
-                    match request["method"].as_str().unwrap() {
-                        "initialize" => Some(json!({})),
-                        "thread/read" => {
-                            assert_eq!(request["params"]["threadId"], thread);
-                            Some(
-                                json!({"thread":{"id":thread,"status":{"type":"idle"},"canAcceptDirectInput":true}}),
-                            )
+            listener.set_nonblocking(true).unwrap();
+            let mut inspections =
+                [(true, false), (false, true), (false, false), (false, false)].into_iter();
+            for _ in 0..7 {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                                && std::time::Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
                         }
-                        other => panic!("unexpected Send Now readiness method: {other}"),
+                        Err(error) => panic!("expected a native Codex connection: {error}"),
                     }
-                });
-                assert_eq!(methods, ["initialize", "initialized", "thread/read"]);
-            }
-            for (occupied, wrong_rollout) in
-                [(true, false), (false, true), (false, false), (false, false)]
-            {
-                let (stream, _) = listener.accept().unwrap();
+                };
+                let mut probe = None;
                 let methods = serve_mock_codex_control(stream, |request| {
                     match request["method"].as_str().unwrap() {
-                        "initialize" => Some(json!({"userAgent":"codex-cli/0.167.0"})),
+                        "initialize" => {
+                            assert_eq!(request["params"]["capabilities"]["experimentalApi"], true);
+                            Some(json!({"userAgent":"codex-cli/0.177.1"}))
+                        }
                         "thread/read" => {
                             assert_eq!(
                                 request["params"],
                                 json!({"threadId":thread,"includeTurns":false})
                             );
+                            // The Hub runs three adds and four read-only occupancy probes.
+                            let adds = recorded.lock().unwrap().len();
+                            let wrong_rollout = adds == 1 && inspections.len() == 3;
                             let path = if wrong_rollout {
                                 "/wrong.jsonl"
                             } else {
@@ -12376,21 +12569,40 @@ mod tests {
                         }
                         "thread/queue/list" => {
                             assert_eq!(request["params"], json!({"threadId":thread,"limit":1}));
+                            let (occupied, wrong_rollout) = inspections.next().unwrap();
+                            assert!(!wrong_rollout);
+                            probe = Some(occupied);
                             Some(if occupied {
                                 json!({"data":[{"id":"still-pending","text":"first"}],"nextCursor":null})
                             } else {
                                 json!({"data":[],"nextCursor":null})
                             })
                         }
-                        other => panic!("unexpected native inspection method: {other}"),
+                        "thread/queue/add" => {
+                            let params = &request["params"];
+                            assert_eq!(params["threadId"], thread);
+                            recorded
+                                .lock()
+                                .unwrap()
+                                .push(params["input"][0]["text"].as_str().unwrap().into());
+                            Some(codex_queue_add_ack(params))
+                        }
+                        other => panic!("unexpected native control method: {other}"),
                     }
                 });
                 let mut expected = vec!["initialize", "initialized", "thread/read"];
-                if !wrong_rollout {
+                if methods
+                    .last()
+                    .is_some_and(|method| method == "thread/queue/add")
+                {
+                    expected.push("thread/queue/add");
+                } else if let Some(occupied) = probe {
                     expected.push("thread/queue/list");
                     if !occupied {
                         expected.push("thread/read");
                     }
+                } else {
+                    assert_eq!(inspections.next(), Some((false, true)));
                 }
                 assert_eq!(methods, expected);
             }
@@ -12440,34 +12652,17 @@ mod tests {
             });
         }
         if late_active {
-            let (key, queued_id) = if matches!(first_dispatch, CodexFirstDispatch::LateActiveFifo) {
-                let (initial, _) = state.enqueue_session_prompt(
-                    target,
-                    None,
-                    "first".into(),
-                    "first".into(),
-                    "ferris".into(),
-                    vec![],
-                );
-                drain_ready_session_queues(&state);
-                (target, Some(initial.id))
-            } else {
-                let held = post_prompt(&state, target, OWNER, None, &json!({"prompt":"first"}));
-                assert_eq!(held["queued"], true, "{held}");
-                assert_eq!(held["session_id"], thread, "{held}");
-                (thread, None)
-            };
-            let held = state.session_queue(key);
+            let held = post_prompt(&state, target, OWNER, None, &json!({"prompt":"first"}));
+            assert_eq!(held["queued"], true, "{held}");
+            assert_eq!(held["session_id"], thread, "{held}");
+            let held = state.session_queue(thread);
             assert_eq!(held.len(), 1);
             assert_eq!(held[0].prompt, "first");
             assert_eq!(held[0].delivery_state, QueuedDeliveryState::Pending);
-            if let Some(id) = queued_id {
-                assert_eq!(held[0].id, id);
-            }
             assert!(state.prompt_queues.lock().unwrap().in_flight.is_empty());
             drain_ready_session_queues(&state);
-            assert_eq!(state.session_queue(key), held);
-            assert!(!calls.exists());
+            assert_eq!(state.session_queue(thread), held);
+            assert!(calls.lock().unwrap().is_empty());
 
             let mut file = fs::OpenOptions::new().append(true).open(&rollout).unwrap();
             writeln!(file, "{}", prior_turn[3]).unwrap();
@@ -12600,12 +12795,7 @@ mod tests {
                 .is_none()
         );
         assert_eq!(state.session_queue(thread).len(), 2);
-        assert!(
-            !fs::read_to_string(&calls)
-                .unwrap()
-                .lines()
-                .any(|line| line == "second")
-        );
+        assert!(!calls.lock().unwrap().iter().any(|line| line == "second"));
         // The first exact-looking completion could belong to an independent
         // same-text native input. The receipt's pending item vetoed release.
         drain_ready_session_queues(&state);
@@ -12653,14 +12843,7 @@ mod tests {
         assert_eq!(state.session_queue(thread)[0].prompt, "third");
         drain_ready_session_queues(&state);
         assert!(state.session_queue(thread).is_empty());
-        let calls = fs::read_to_string(calls).unwrap();
-        assert_eq!(
-            calls
-                .lines()
-                .filter(|line| matches!(*line, "first" | "second" | "third"))
-                .collect::<Vec<_>>(),
-            ["first", "second", "third"],
-        );
+        assert_eq!(*calls.lock().unwrap(), ["first", "second", "third"]);
         inspection.join().unwrap();
 
         // A previously proven endpoint that disappears is unavailable, even
@@ -12724,23 +12907,24 @@ mod tests {
             .save(Some(&routes))
             .unwrap();
 
-        for (raw, path_segment, expected_queue, expected_http) in [
-            (
-                "codex-Native",
-                "codex-Native",
-                Some("Native"),
-                Some("Native"),
-            ),
-            ("codex-", "codex-", Some(""), Some("")),
-            (" codex-Native ", "%20codex-Native%20", None, Some("Native")),
-            (
-                "codex-Native ",
-                "codex-Native%20",
-                Some("Native "),
-                Some("Native"),
-            ),
-            ("Codex-Native", "Codex-Native", None, None),
-            ("codex:Native", "codex%3ANative", None, None),
+        let total_queued = || {
+            state
+                .prompt_queues
+                .lock()
+                .unwrap()
+                .queues
+                .values()
+                .map(Vec::len)
+                .sum::<usize>()
+        };
+
+        for (raw, path_segment, expected_queue, expects_codex_pin) in [
+            ("codex-Native", "codex-Native", Some("Native"), true),
+            ("codex-", "codex-", Some(""), true),
+            (" codex-Native ", "%20codex-Native%20", None, true),
+            ("codex-Native ", "codex-Native%20", Some("Native "), true),
+            ("Codex-Native", "Codex-Native", None, false),
+            ("codex:Native", "codex%3ANative", None, false),
         ] {
             let (queued, _) = state.enqueue_session_prompt(
                 raw,
@@ -12756,20 +12940,66 @@ mod tests {
                 "{raw:?}"
             );
 
-            state.mark_session_in_flight_from_turns(raw.trim(), &[]);
-            let response = post_prompt(
-                &state,
-                path_segment,
+            let session = raw.trim();
+            state.mark_session_in_flight_from_turns(session, &[]);
+            let queue_len = total_queued();
+            let req = authed(
+                "POST",
+                &format!("/api/v1/sessions/{path_segment}/prompt"),
                 OWNER,
-                None,
                 &json!({"prompt": "fixture"}),
             );
-            assert_eq!(
-                response["queued_prompt"]["intended_codex_thread_id"].as_str(),
-                expected_http,
-                "{path_segment:?}: {response}",
-            );
+            let response = handle_http_request(&state, &req);
+            let body = response.json_value().unwrap();
+            if expects_codex_pin {
+                assert_eq!(response.status, 409, "{path_segment:?}: {body}");
+                assert_eq!(body["delivery_stage"], "refused", "{path_segment:?}");
+                assert_eq!(
+                    body["refusal_reason"], "target_unverified",
+                    "{path_segment:?}"
+                );
+                assert_eq!(total_queued(), queue_len, "{path_segment:?}");
+            } else {
+                assert_eq!(response.status, 200, "{path_segment:?}: {body}");
+                assert_eq!(body["queued"], true, "{path_segment:?}: {body}");
+                assert!(
+                    body["queued_prompt"]["intended_codex_thread_id"].is_null(),
+                    "{path_segment:?}: {body}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn hosted_session_id_codex_http_fallback_pins_trimmed_thread() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        // A non-UUID thread and a different persona keep the legacy URL out of
+        // discovered-session matching while allowing exact registration capture.
+        install_route(
+            tmp.path(),
+            "trim-fixture",
+            fl_wire::identity::VendorRoute::Codex {
+                thread_id: "Native".into(),
+                cwd: Some(tmp.path().into()),
+            },
+        );
+        state.mark_session_in_flight_from_turns("codex-Native", &[]);
+
+        let response = call(
+            &state,
+            "POST",
+            "/api/v1/sessions/codex-Native%20/prompt",
+            OWNER,
+            &json!({"prompt": "fixture"}),
+        );
+        let body = response.json_value().unwrap();
+        assert_eq!(response.status, 200, "{body}");
+        assert_eq!(body["queued"], true, "{body}");
+        assert_eq!(
+            body["queued_prompt"]["intended_codex_thread_id"], "Native",
+            "{body}"
+        );
     }
 
     /// Scripted Codex control transport on a temporary Unix socket, with no vendor process.
@@ -12783,16 +13013,23 @@ mod tests {
             serve_mock_codex_control(stream, |request| {
                 let params = &request["params"];
                 let result = match request["method"].as_str().unwrap() {
-                    "initialize" => json!({}),
+                    "initialize" => json!({"userAgent":"codex-cli/0.177.1"}),
                     "thread/read" => {
                         assert_eq!(params["threadId"], "thread-fixture");
                         json!({"thread":{"id":"thread-fixture", "sessionId":"session-fixture", "cliVersion":"0.166.0",
                             "createdAt":1,"updatedAt":2,"cwd":"/tmp/mock-project","ephemeral":false,"modelProvider":"openai",
-                            "preview":"fixture","projectId":null,"source":"cli", "status":{"type":if outcome=="idle" {"idle"} else {"active"},"activeFlags":[]},
+                            "preview":"fixture","projectId":null,"source":"cli", "status":{"type":if matches!(outcome, "idle" | "queue_unconfirmed") {"idle"} else {"active"},"activeFlags":[]},
                             "canAcceptDirectInput":true,"turns":[]}})
                     }
                     "thread/turns/list" => {
                         json!({"data":[{"id":"turn-fixture","status":"inProgress","items":[],"itemsView":"notLoaded"}],"nextCursor":null,"backwardsCursor":null})
+                    }
+                    "thread/queue/add" => {
+                        assert_eq!(params["threadId"], "thread-fixture");
+                        if outcome == "queue_unconfirmed" {
+                            return None;
+                        }
+                        codex_queue_add_ack(params)
                     }
                     "turn/steer" => {
                         assert_eq!(params["threadId"], "thread-fixture");
@@ -12807,6 +13044,16 @@ mod tests {
                 Some(result)
             })
         })
+    }
+
+    pub(crate) fn codex_queue_add_ack(params: &Value) -> Value {
+        let message_id = params["clientUserMessageId"].as_str().unwrap();
+        assert!(uuid::Uuid::parse_str(message_id).is_ok());
+        json!({"queuedSubmission": {
+            "id": uuid::Uuid::now_v7().to_string(),
+            "clientUserMessageId": message_id,
+            "input": params["input"],
+        }})
     }
 
     pub(crate) fn serve_mock_codex_control(
@@ -12971,7 +13218,7 @@ mod tests {
         for original in ["thread-original", "codex-thread-fixture"] {
             for mode in ["direct", "queued-thread", "queued-persona"] {
                 for replacement in ["webhook", "claude", "codex"] {
-                    let tmp = TempDir::new().unwrap();
+                    let tmp = private_codex_fixture();
                     let state = test_hub_state(&tmp);
                     let tmux = FakeTmux::install(tmp.path());
                     install_route(
@@ -13129,7 +13376,7 @@ mod tests {
             .map(|key| (key, std::env::var_os(key)))
             .collect());
         for target in ["thread-fixture", "freya"] {
-            let tmp = TempDir::new().unwrap();
+            let tmp = private_codex_fixture();
             let state = test_hub_state(&tmp);
             let bin = tmp.path().join("fake-codex");
             let log = tmp.path().join("codex.log");
@@ -13239,13 +13486,17 @@ mod tests {
                 }
             }
         }
-        let _env = Env(["FL_WIRE_CODEX_BIN", "FL_WIRE_CODEX_CONTROL_SOCK"]
-            .into_iter()
-            .map(|k| (k, std::env::var_os(k)))
-            .collect());
+        let _env = Env([
+            "FL_WIRE_CODEX_BIN",
+            "FL_WIRE_CODEX_CONTROL_SOCK",
+            "CODEX_HOME",
+        ]
+        .into_iter()
+        .map(|k| (k, std::env::var_os(k)))
+        .collect());
         for queued in [false, true] {
             for outcome in ["accepted", "idle", "unconfirmed", "queue_unconfirmed"] {
-                let tmp = TempDir::new().unwrap();
+                let tmp = private_codex_fixture();
                 let state = test_hub_state(&tmp);
                 let bin = tmp.path().join("fake-codex");
                 let log = tmp.path().join("queue.log");
@@ -13260,10 +13511,14 @@ mod tests {
                 )
                 .unwrap();
                 fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
-                let socket = tmp.path().join("control.sock");
+                let codex_home = tmp.path().join("codex");
+                let control_dir = codex_home.join("app-server-control");
+                fs::create_dir_all(&control_dir).unwrap();
+                let socket = control_dir.join("app-server-control.sock");
                 let queues = outcome == "idle" || queue_unconfirmed;
-                let server = mock_codex_control(&socket, if queues { "idle" } else { outcome });
+                let server = mock_codex_control(&socket, outcome);
                 unsafe {
+                    std::env::set_var("CODEX_HOME", &codex_home);
                     std::env::set_var("FL_WIRE_CODEX_BIN", &bin);
                     std::env::set_var("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
                 }
@@ -13332,7 +13587,7 @@ mod tests {
                 );
                 let delivery_unconfirmed = outcome == "unconfirmed" || queue_unconfirmed;
                 assert_eq!(body["delivered"], !delivery_unconfirmed);
-                assert_eq!(log.exists(), queues);
+                assert!(!log.exists());
                 if delivery_unconfirmed {
                     assert!(state.session_in_flight_unconfirmed("codex-thread-fixture"));
                 }
@@ -13377,6 +13632,17 @@ mod tests {
                     }
                 }
                 let methods = server.join().unwrap();
+                if queues {
+                    assert_eq!(
+                        methods,
+                        [
+                            "initialize",
+                            "initialized",
+                            "thread/read",
+                            "thread/queue/add"
+                        ]
+                    );
+                }
                 assert_eq!(
                     methods.iter().filter(|m| *m == "turn/steer").count(),
                     usize::from(!queues)
@@ -13387,8 +13653,6 @@ mod tests {
 
     #[test]
     fn codex_send_now_keeps_direct_doctor_evidence_after_queued_discards() {
-        use std::time::Duration;
-
         let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         struct RestoreEnv(&'static str, Option<std::ffi::OsString>);
         impl Drop for RestoreEnv {
@@ -13403,7 +13667,7 @@ mod tests {
         }
         let _restore = ["FL_WIRE_CODEX_BIN", "FL_WIRE_CODEX_CONTROL_SOCK"]
             .map(|key| RestoreEnv(key, std::env::var_os(key)));
-        let tmp = TempDir::new().unwrap();
+        let tmp = private_codex_fixture();
         let state = test_hub_state(&tmp);
         let target = "codex-thread-fixture";
         install_route(
@@ -13446,102 +13710,54 @@ mod tests {
         };
 
         send_direct("direct.sock");
-        let started_at = Instant::now() - Duration::from_secs(300);
-        let original_id = {
-            let mut queues = state.prompt_queues.lock().unwrap();
-            let observation = queues
-                .in_flight
-                .get_mut(target)
-                .unwrap()
-                .direct_unconfirmed
-                .as_mut()
-                .unwrap();
-            observation.started_at = started_at;
-            json!(observation.id)
-        };
-        let assert_evidence = |queued_id: Option<&str>| {
-            let min_age = started_at.elapsed().as_millis();
+        let observed = doctor();
+        let original_id = &observed["codex_direct_journal"]["pending"][0]["attempt_id"];
+        assert_eq!(observed["unconfirmed_dispatches"][0]["id"], *original_id);
+        let assert_evidence = || {
             let snapshot = doctor();
-            let max_age = started_at.elapsed().as_millis();
             let dispatches = snapshot["unconfirmed_dispatches"].as_array().unwrap();
             assert_eq!(dispatches.len(), 1, "{snapshot}");
-            assert_eq!(dispatches[0]["session_id"], target);
-            assert_eq!(dispatches[0]["id"], original_id);
-            let age = u128::from(dispatches[0]["age_ms"].as_u64().unwrap());
-            assert!((min_age..=max_age).contains(&age), "{snapshot}");
-
-            let queue = snapshot["queue"].as_array().unwrap();
-            assert_eq!(queue.len(), usize::from(queued_id.is_some()), "{snapshot}");
-            if let Some(id) = queued_id {
-                assert_eq!(queue[0]["id"], id);
-                assert_eq!(queue[0]["state"], "unconfirmed");
-                assert_ne!(queue[0]["id"], original_id);
-            }
+            assert_eq!(dispatches[0]["session_id"], "thread-fixture");
+            assert_eq!(dispatches[0]["id"], *original_id);
         };
-        assert_evidence(None);
 
-        for socket_name in ["queued-first.sock", "queued-second.sock"] {
-            let (item, _) = state.enqueue_session_prompt(
-                target,
-                Some("freya".into()),
-                "queued fixture".into(),
-                "queued fixture".into(),
-                "ferris".into(),
-                vec![],
-            );
-            let row = format!("/api/v1/sessions/{target}/queue/{}", item.id);
-            let server = mock_unconfirmed(socket_name);
-            let response = call(
-                &state,
-                "POST",
-                &format!("{row}/send-now"),
-                OWNER,
-                &Value::Null,
-            );
-            assert_eq!(response.status, 200);
-            let receipt = response.json_value().unwrap();
-            assert_eq!(receipt["prompt_id"], item.id);
-            assert_eq!(receipt["delivery_stage"], "unconfirmed", "{receipt}");
-            assert_eq!(server.join().unwrap().last().unwrap(), "turn/steer");
-            assert_evidence(Some(&item.id));
-
-            let response = call(&state, "DELETE", &row, OWNER, &Value::Null);
-            assert_eq!(response.status, 200);
-            let cancelled = response.json_value().unwrap();
-            assert_eq!(cancelled["prompt_id"], item.id);
-            assert_eq!(cancelled["is_busy"], true);
-            assert!(state.session_in_flight_unconfirmed(target));
-            assert_evidence(None);
-        }
-
-        let old = discovery::parse_jsonl_transcript(
-            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"old\"}}\n",
+        let socket = tmp.path().join("must-not-connect.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        unsafe { std::env::set_var("FL_WIRE_CODEX_CONTROL_SOCK", &socket) };
+        let (item, _) = state.enqueue_session_prompt(
+            target,
+            Some("freya".into()),
+            "queued fixture".into(),
+            "queued fixture".into(),
+            "ferris".into(),
+            vec![],
         );
-        let later = discovery::parse_jsonl_transcript(concat!(
-            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"old\"}}\n",
-            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"later\"}}\n",
-            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"reply\"}}\n",
-        ));
-        assert!(state.is_session_busy_from_turns(target, &old));
-        assert!(state.is_session_busy_from_turns(target, &later));
-        assert_evidence(None);
+        let row = format!("/api/v1/sessions/{target}/queue/{}", item.id);
+        let response = call(
+            &state,
+            "POST",
+            &format!("{row}/send-now"),
+            OWNER,
+            &Value::Null,
+        );
+        assert_eq!(response.status, 200);
+        let receipt = response.json_value().unwrap();
+        assert_eq!(receipt["delivery_stage"], "refused", "{receipt}");
+        assert_eq!(receipt["refusal_reason"], "codex_delivery_pending");
+        assert!(listener.accept().is_err());
 
+        let cancelled = call(&state, "DELETE", &row, OWNER, &Value::Null);
+        assert_eq!(cancelled.status, 200);
+        assert!(state.session_in_flight_unconfirmed(target));
+        assert_evidence();
         state.clear_session_in_flight(target);
-        assert_eq!(doctor()["unconfirmed_dispatches"], json!([]));
-
-        send_direct("direct-completes.sock");
-        assert!(state.is_session_busy_from_turns(target, &old));
-        assert_eq!(
-            doctor()["unconfirmed_dispatches"].as_array().unwrap().len(),
-            1
-        );
-        assert!(!state.is_session_busy_from_turns(target, &later));
-        assert_eq!(doctor()["unconfirmed_dispatches"], json!([]));
+        assert_evidence();
     }
 
     #[test]
     fn codex_prompt_refusals_report_only_exact_native_archive_evidence() {
-        use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+        use std::os::unix::net::UnixListener;
         use std::time::{Duration, Instant};
 
         let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -13556,13 +13772,10 @@ mod tests {
                 }
             }
         }
-        let _restore = [
-            "FL_WIRE_CODEX_BIN",
+        let _restore = RestoreEnv(
             "FL_WIRE_CODEX_CONTROL_SOCK",
-            "FL_WIRE_TMUX_BIN",
-            "CODEX_HOME",
-        ]
-        .map(|key| RestoreEnv(key, std::env::var_os(key)));
+            std::env::var_os("FL_WIRE_CODEX_CONTROL_SOCK"),
+        );
         let thread = "73000000-0000-4000-8000-000000000001";
         let other_thread = "73000000-0000-4000-8000-000000000002";
         let target = format!("codex-{thread}");
@@ -13570,187 +13783,95 @@ mod tests {
         let archived_error = "The target Codex chat is archived.";
         let unloaded_error = "The target Codex chat is currently unloaded or unavailable.";
 
-        let not_loaded = Some("notLoaded");
-        let idle = Some("idle");
-        for (queued, steer_status, proof, expected) in [
-            (false, not_loaded, "archived", Some("archived")),
-            (true, not_loaded, "archived", Some("archived")),
-            (true, not_loaded, "unloaded", Some("unloaded")),
-            (false, not_loaded, "unknown", Some("unloaded")),
-            (false, not_loaded, "cursor_cycle", Some("unloaded")),
-            (false, not_loaded, "duplicate_list_cwd", Some("unloaded")),
-            (false, not_loaded, "duplicate_list_id", Some("unloaded")),
-            (false, not_loaded, "duplicate_result", Some("unloaded")),
-            (false, not_loaded, "duplicate_rpc_id", Some("unloaded")),
-            (false, not_loaded, "archive_timeout", Some("unloaded")),
-            (false, not_loaded, "missing_cursor", Some("unloaded")),
-            (false, not_loaded, "wrong_thread", None),
-            (true, not_loaded, "duplicate_read_cwd", None),
-            (false, idle, "archived", Some("archived")),
-            (true, idle, "unloaded", Some("unloaded")),
-            (true, idle, "wrong_thread", None),
-            (true, idle, "missing_child_endpoint", None),
-            (false, None, "archived", Some("archived")),
-            (false, None, "wrong_thread", None),
-            (false, None, "duplicate_read_cwd", None),
-            (false, None, "text_only", None),
-            (false, None, "missing_child_endpoint", None),
-            (false, None, "missing_route_cwd", None),
-            (true, None, "relative_child_home", None),
-            (true, None, "archived", Some("archived")),
-            (true, None, "unloaded", Some("unloaded")),
-            (true, None, "wrong_thread", None),
-            (false, None, "accepted", None),
-            (true, None, "accepted", None),
-            (false, None, "post_spawn_failure", None),
-            (true, None, "post_spawn_failure", None),
+        for (queued, proof, expected) in [
+            (false, "archived", Some("archived")),
+            (true, "archived", Some("archived")),
+            (true, "unloaded", Some("unloaded")),
+            (false, "unknown", Some("unloaded")),
+            (false, "cursor_cycle", Some("unloaded")),
+            (false, "duplicate_list_cwd", Some("unloaded")),
+            (false, "duplicate_list_id", Some("unloaded")),
+            (false, "duplicate_result", Some("unloaded")),
+            (false, "duplicate_rpc_id", Some("unloaded")),
+            (false, "archive_timeout", Some("unloaded")),
+            (false, "missing_cursor", Some("unloaded")),
+            (false, "wrong_thread", None),
+            (true, "duplicate_read_cwd", None),
         ] {
-            let send_now = steer_status.is_some();
-            let steer_refused = steer_status == not_loaded;
-            let tmp = TempDir::new().unwrap();
+            let tmp = private_codex_fixture();
             let state = test_hub_state(&tmp);
             let cwd = tmp.path().join("private-project");
-            if proof != "missing_route_cwd" {
-                fs::create_dir(&cwd).unwrap();
-            }
+            fs::create_dir(&cwd).unwrap();
             install_route(
                 tmp.path(),
                 "freya",
                 fl_wire::identity::VendorRoute::codex(thread.into(), Some(cwd.clone())),
             );
-            let binary = tmp.path().join("fake-codex");
-            let calls = tmp.path().join("queue-calls");
-            let spawned = matches!(proof, "accepted" | "post_spawn_failure");
-            if spawned {
-                let exit = if proof == "accepted" { 0 } else { 9 };
-                fs::write(
-                    &binary,
-                    format!(
-                        "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\nprintf 'thread/read NotLoaded private fixture\\n' >&2\nexit {exit}\n",
-                        calls.display()
-                    ),
-                )
-                .unwrap();
-                fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
-            }
             let socket = tmp.path().join("control.sock");
             let listener = UnixListener::bind(&socket).unwrap();
             listener.set_nonblocking(true).unwrap();
-            let child_home = tmp.path().join("cli-codex-home");
-            let child_endpoint = child_home.join("app-server-control/app-server-control.sock");
-            let child_listener =
-                (!matches!(proof, "missing_child_endpoint" | "relative_child_home")).then(|| {
-                    fs::create_dir_all(child_endpoint.parent().unwrap()).unwrap();
-                    let listener = UnixListener::bind(&child_endpoint).unwrap();
-                    listener.set_nonblocking(true).unwrap();
-                    listener
-                });
-            unsafe {
-                if proof == "relative_child_home" {
-                    std::env::set_var("CODEX_HOME", "cli-codex-home");
-                } else {
-                    std::env::set_var("CODEX_HOME", &child_home);
-                }
-                std::env::set_var("FL_WIRE_CODEX_BIN", &binary);
-                std::env::set_var("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
-                std::env::set_var("FL_WIRE_TMUX_BIN", tmp.path().join("no-tmux-process"));
-            }
-            if !send_now {
-                let sessions = tmp.path().join(".codex/sessions/2026/12/07");
-                fs::create_dir_all(&sessions).unwrap();
-                let rollout = sessions.join(format!("rollout-2026-12-07T01-00-00-{thread}.jsonl"));
-                let rows = std::iter::once(
-                    json!({"type":"session_meta","payload":{"id":thread,"cwd":cwd}}),
-                )
-                .chain(crate::prompt_completion::test_turn(
-                    &stamp::now().to_string(),
-                    "old-turn",
-                    "Completed.",
-                ))
-                .map(|row| format!("{row}\n"))
-                .collect::<String>();
-                fs::write(rollout, rows).unwrap();
-            }
+            unsafe { std::env::set_var("FL_WIRE_CODEX_CONTROL_SOCK", &socket) };
             let (probe_finished, wait_for_probe) = std::sync::mpsc::channel();
-            let server = (!spawned
-                && proof != "missing_route_cwd"
-                && (send_now || child_listener.is_some()))
-            .then(|| {
-                let steer_listener = listener.try_clone().unwrap();
-                let queue_listener = child_listener.as_ref().map(|listener| listener.try_clone().unwrap());
-                std::thread::spawn(move || {
-                    let accept = |listener: &UnixListener| {
-                        let deadline = Instant::now() + Duration::from_secs(5);
-                        loop {
-                            match listener.accept() {
-                                Ok((stream, _)) => break stream,
-                                Err(error)
-                                    if error.kind() == std::io::ErrorKind::WouldBlock
-                                        && Instant::now() < deadline =>
-                                {
-                                    std::thread::sleep(Duration::from_millis(5));
-                                }
-                                Err(error) => panic!("expected a fixture connection ({proof}): {error}"),
+            let steer_listener = listener.try_clone().unwrap();
+            let server = std::thread::spawn(move || {
+                let accept = |listener: &UnixListener| {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(error)
+                                if error.kind() == std::io::ErrorKind::WouldBlock
+                                    && Instant::now() < deadline =>
+                            {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(error) => {
+                                panic!("expected a fixture connection ({proof}): {error}")
                             }
                         }
-                    };
-                    let read_params = json!({"threadId":thread,"includeTurns":false});
-                    let unloaded = json!({"thread":{
-                        "id":thread,"cwd":cwd,"status":{"type":"notLoaded"}
-                    }});
-                    if let Some(status) = steer_status {
-                        let methods = serve_mock_codex_control(accept(&steer_listener), |request| {
-                            Some(match request["method"].as_str().unwrap() {
-                                "initialize" => json!({}),
-                                "thread/read" => {
-                                    assert_eq!(request["params"], read_params);
-                                    json!({"thread":{
-                                        "id":thread,"cwd":cwd,"status":{"type":status},
-                                        "canAcceptDirectInput":status == "idle"
-                                    }})
-                                }
-                                other => panic!("unexpected Codex method {other}"),
-                            })
-                        });
-                        assert_eq!(methods, ["initialize", "initialized", "thread/read"]);
                     }
-                    let probe_listener = if steer_refused {
-                        &steer_listener
-                    } else if let Some(listener) = &queue_listener {
-                        listener
-                    } else {
-                        return;
-                    };
-                    let methods = serve_mock_codex_control_raw(accept(probe_listener), |request| {
-                        let id = &request["id"];
-                        let matching_list = json!({"data":[{"id":thread,"cwd":cwd}],"nextCursor":null});
-                        let result = match request["method"].as_str().unwrap() {
-                            "initialize" => json!({}),
-                            "thread/read" => {
-                                assert_eq!(request["params"], read_params);
-                                match proof {
-                                    "wrong_thread" => json!({"thread":{
-                                        "id":other_thread,"cwd":cwd,"status":{"type":"notLoaded"}
-                                    }}),
-                                    "duplicate_read_cwd" => {
-                                        let cwd = json!(cwd);
-                                        return Some(format!(
+                };
+                let read_params = json!({"threadId":thread,"includeTurns":false});
+                let unloaded = json!({"thread":{
+                    "id":thread,"cwd":cwd,"status":{"type":"notLoaded"}
+                }});
+                let methods = serve_mock_codex_control(accept(&steer_listener), |request| {
+                    Some(match request["method"].as_str().unwrap() {
+                        "initialize" => json!({}),
+                        "thread/read" => {
+                            assert_eq!(request["params"], read_params);
+                            unloaded.clone()
+                        }
+                        other => panic!("unexpected Codex method {other}"),
+                    })
+                });
+                assert_eq!(methods, ["initialize", "initialized", "thread/read"]);
+                let methods = serve_mock_codex_control_raw(accept(&steer_listener), |request| {
+                    let id = &request["id"];
+                    let matching_list = json!({"data":[{"id":thread,"cwd":cwd}],"nextCursor":null});
+                    let result = match request["method"].as_str().unwrap() {
+                        "initialize" => json!({}),
+                        "thread/read" => {
+                            assert_eq!(request["params"], read_params);
+                            match proof {
+                                "wrong_thread" => json!({"thread":{
+                                    "id":other_thread,"cwd":cwd,"status":{"type":"notLoaded"}
+                                }}),
+                                "duplicate_read_cwd" => {
+                                    let cwd = json!(cwd);
+                                    return Some(format!(
                                             r#"{{"id":{id},"result":{{"thread":{{"id":"{thread}","cwd":"/private/conflict","cwd":{cwd},"status":{{"type":"notLoaded"}}}}}}}}"#
                                         ).into_bytes());
-                                    }
-                                    "text_only" => {
-                                        let error = json!({"code":-32602,"message":"thread/read NotLoaded private fixture"});
-                                        return Some(format!(r#"{{"id":{id},"error":{error}}}"#).into_bytes());
-                                    }
-                                    _ => unloaded.clone(),
                                 }
+                                _ => unloaded.clone(),
                             }
-                            "thread/list" => {
-                                let params = &request["params"];
-                                assert_eq!(params["archived"], true);
-                                assert_eq!(params["limit"], 100);
-                                assert_eq!(params["cwd"], json!(cwd));
-                                match (proof, params["cursor"].as_str()) {
+                        }
+                        "thread/list" => {
+                            let params = &request["params"];
+                            assert_eq!(params["archived"], true);
+                            assert_eq!(params["limit"], 100);
+                            assert_eq!(params["cwd"], json!(cwd));
+                            match (proof, params["cursor"].as_str()) {
                                     ("archived", None) => json!({"data":[],"nextCursor":"page-two"}),
                                     ("archived", Some("page-two")) => matching_list,
                                     ("cursor_cycle", None) => json!({"data":[],"nextCursor":"A"}),
@@ -13795,26 +13916,24 @@ mod tests {
                                     ).into_bytes()),
                                     _ => panic!("unexpected archive lookup for {proof}"),
                                 }
-                            }
-                            other => panic!("unexpected Codex method {other}"),
-                        };
-                        Some(serde_json::to_vec(&json!({"id":id,"result":result})).unwrap())
-                    });
-                    let mut expected_methods = vec!["initialize", "initialized", "thread/read"];
-                    if expected.is_some() {
-                        expected_methods.push("thread/list");
-                    }
-                    if matches!(proof, "archived" | "unknown") {
-                        expected_methods.push("thread/list");
-                    }
-                    if proof == "cursor_cycle" {
-                        expected_methods.extend(["thread/list", "thread/list"]);
-                    }
-                    assert_eq!(methods, expected_methods, "{proof}");
-                })
+                        }
+                        other => panic!("unexpected Codex method {other}"),
+                    };
+                    Some(serde_json::to_vec(&json!({"id":id,"result":result})).unwrap())
+                });
+                let mut expected_methods = vec!["initialize", "initialized", "thread/read"];
+                if expected.is_some() {
+                    expected_methods.push("thread/list");
+                }
+                if matches!(proof, "archived" | "unknown") {
+                    expected_methods.push("thread/list");
+                }
+                if proof == "cursor_cycle" {
+                    expected_methods.extend(["thread/list", "thread/list"]);
+                }
+                assert_eq!(methods, expected_methods, "{proof}");
             });
 
-            let mut drain_events = (queued && !send_now && !spawned).then(|| state.subscribe());
             let response = if queued {
                 let (item, _) = state.enqueue_session_prompt(
                     &target,
@@ -13825,92 +13944,49 @@ mod tests {
                     vec![],
                 );
                 assert_eq!(item.intended_codex_thread_id.as_deref(), Some(thread));
-                if send_now {
-                    Some(
-                        call(
-                            &state,
-                            "POST",
-                            &format!("/api/v1/sessions/{target}/queue/{}/send-now", item.id),
-                            OWNER,
-                            &json!({}),
-                        )
-                        .json_value()
-                        .unwrap(),
-                    )
-                } else {
-                    crate::api::drain_ready_session_queues(&state);
-                    None
-                }
+                call(
+                    &state,
+                    "POST",
+                    &format!("/api/v1/sessions/{target}/queue/{}/send-now", item.id),
+                    OWNER,
+                    &json!({}),
+                )
+                .json_value()
+                .unwrap()
             } else {
-                Some(post_prompt(
+                post_prompt(
                     &state,
                     &target,
                     OWNER,
                     None,
-                    &json!({"prompt":prompt,"send_now":send_now}),
-                ))
+                    &json!({"prompt":prompt,"send_now":true}),
+                )
             };
             if proof == "archive_timeout" {
                 probe_finished.send(()).unwrap();
             }
-            if let Some(server) = server {
-                server.join().unwrap();
-            }
-            let assert_refusal_error = |error: Option<&str>| {
-                let error = error.unwrap();
-                if steer_refused {
-                    assert_eq!(
-                        error,
-                        match expected {
-                            Some("archived") => archived_error,
-                            Some("unloaded") => unloaded_error,
-                            _ =>
-                                "Codex steering refused at ThreadRead: thread/read did not prove an active thread accepting direct input",
-                        }
-                    );
-                } else {
-                    assert!(
-                        error.starts_with("failed to spawn codex queue: "),
-                        "{error}"
-                    );
+            server.join().unwrap();
+            let refusal = match expected {
+                Some("archived") => archived_error,
+                Some("unloaded") => unloaded_error,
+                _ => {
+                    "Codex steering refused at ThreadRead: thread/read did not prove an eligible Codex thread"
                 }
             };
-            if let Some(response) = response {
-                if !spawned {
-                    assert_eq!(response["status"], "delivery_failed", "{proof}: {response}");
-                    assert_eq!(response["delivery_stage"], "refused", "{response}");
-                    if steer_refused {
-                        assert_eq!(response["failure_stage"], "ThreadRead");
-                        assert_eq!(response["refusal_reason"], "NotLoaded");
-                    } else {
-                        assert_eq!(response["failure_stage"], "QueueSpawn");
-                        assert!(response.get("refusal_reason").is_none(), "{response}");
-                    }
-                    assert_eq!(
-                        response
-                            .get("codex_thread_unavailable")
-                            .and_then(Value::as_str),
-                        expected
-                    );
-                    assert_eq!(response["delivered"], false);
-                    assert!(!state.session_in_flight_unconfirmed(&target));
-                    assert_refusal_error(response["delivery_error"].as_str());
-                } else {
-                    let stage = if proof == "accepted" {
-                        "vendor_queued"
-                    } else {
-                        "unconfirmed"
-                    };
-                    assert_eq!(response["delivery_stage"], stage, "{proof}: {response}");
-                    assert!(
-                        response.get("codex_thread_unavailable").is_none(),
-                        "{response}"
-                    );
-                    assert!(!response.to_string().contains("private fixture"));
-                }
-            }
-            if queued && proof != "accepted" {
-                // The next Deck reload sees the same typed result without the dispatch receipt.
+            assert_eq!(response["status"], "delivery_failed", "{proof}: {response}");
+            assert_eq!(response["delivery_stage"], "refused", "{response}");
+            assert_eq!(response["failure_stage"], "ThreadRead");
+            assert_eq!(response["refusal_reason"], "NotLoaded");
+            assert_eq!(
+                response
+                    .get("codex_thread_unavailable")
+                    .and_then(Value::as_str),
+                expected
+            );
+            assert_eq!(response["delivered"], false);
+            assert_eq!(response["delivery_error"], refusal);
+            assert!(!state.session_in_flight_unconfirmed(&target));
+            if queued {
                 let snapshot = call(
                     &state,
                     "GET",
@@ -13924,68 +14000,23 @@ mod tests {
                 assert_eq!(rows.len(), 1, "{proof}: {snapshot}");
                 let held: QueuedOperatorPrompt = serde_json::from_value(rows[0].clone()).unwrap();
                 assert_eq!(held.prompt, prompt);
-                if !spawned {
-                    assert_eq!(held.delivery_state, QueuedDeliveryState::Refused);
-                    assert_eq!(
-                        rows[0].get("failure_stage").and_then(Value::as_str),
-                        (!steer_refused).then_some("QueueSpawn")
-                    );
-                    assert_eq!(
-                        rows[0]
-                            .get("codex_thread_unavailable")
-                            .and_then(Value::as_str),
-                        expected
-                    );
-                    assert_refusal_error(held.delivery_error.as_deref());
-                    assert!(!state.session_in_flight_unconfirmed(&target));
-                } else {
-                    assert_eq!(held.delivery_state, QueuedDeliveryState::Unconfirmed);
-                    assert_eq!(held.codex_thread_unavailable, None);
-                    assert!(!rows[0].to_string().contains("private fixture"));
-                }
-                if let Some(events) = &mut drain_events {
-                    let frame = events.try_recv().unwrap();
-                    assert_eq!(frame.event, "queue_updated");
-                    assert_eq!(frame.data["queue"], snapshot["queue"]);
-
-                    let mut old_row = rows[0].clone();
-                    old_row.as_object_mut().unwrap().remove("failure_stage");
-                    let old_held: QueuedOperatorPrompt = serde_json::from_value(old_row).unwrap();
-                    assert_eq!(old_held.failure_stage, None);
-                    assert_eq!(old_held.delivery_state, held.delivery_state);
-                    assert_eq!(
-                        old_held.codex_thread_unavailable,
-                        held.codex_thread_unavailable
-                    );
-                    assert_eq!(old_held.delivery_error, held.delivery_error);
-                }
+                assert_eq!(held.delivery_state, QueuedDeliveryState::Refused);
+                assert_eq!(
+                    rows[0]
+                        .get("codex_thread_unavailable")
+                        .and_then(Value::as_str),
+                    expected
+                );
+                assert_eq!(held.delivery_error.as_deref(), Some(refusal));
                 crate::api::drain_ready_session_queues(&state);
-                if let Some(events) = &mut drain_events {
-                    assert!(matches!(
-                        events.try_recv(),
-                        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-                    ));
-                }
             } else {
                 assert!(state.session_queue(&target).is_empty());
             }
-            if spawned {
-                assert_eq!(
-                    fs::read_to_string(calls)
-                        .unwrap()
-                        .lines()
-                        .filter(|line| *line == prompt)
-                        .count(),
-                    1,
-                );
-            }
-            for listener in std::iter::once(&listener).chain(child_listener.iter()) {
-                assert_eq!(
-                    listener.accept().unwrap_err().kind(),
-                    std::io::ErrorKind::WouldBlock,
-                    "{proof}"
-                );
-            }
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock,
+                "{proof}"
+            );
         }
     }
 
@@ -13993,7 +14024,7 @@ mod tests {
     fn codex_send_now_requires_owner_authority_and_holds_failed_queued_intent() {
         use std::os::unix::fs::PermissionsExt;
         let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp = TempDir::new().unwrap();
+        let tmp = private_codex_fixture();
         let state = test_hub_state(&tmp);
         let bin = tmp.path().join("fake-codex");
         let log = tmp.path().join("codex.log");
@@ -14049,7 +14080,39 @@ mod tests {
             !log.exists(),
             "failed steering must never fall back to queue"
         );
+        let allow_peer_queue = |name: &str, text: &'static str| {
+            let socket = tmp.path().join(name);
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            unsafe { std::env::set_var("FL_WIRE_CODEX_CONTROL_SOCK", &socket) };
+            std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let methods = serve_mock_codex_control(stream, |request| {
+                    Some(match request["method"].as_str().unwrap() {
+                        "initialize" => json!({"userAgent": "codex-cli/0.177.1"}),
+                        "thread/read" => json!({"thread": {
+                            "id": "thread-fixture", "status": {"type": "active"}, "canAcceptDirectInput": true,
+                        }}),
+                        "thread/queue/add" => {
+                            let params = &request["params"];
+                            assert_eq!(params["input"][0]["text"], text);
+                            codex_queue_add_ack(params)
+                        }
+                        method => panic!("unexpected ordinary Codex method: {method}"),
+                    })
+                });
+                assert_eq!(
+                    methods,
+                    [
+                        "initialize",
+                        "initialized",
+                        "thread/read",
+                        "thread/queue/add"
+                    ]
+                );
+            })
+        };
         // A peer claiming Owner only gets ordinary vendor queue behavior.
+        let server = allow_peer_queue("peer-direct.sock", "peer");
         let peer = post_prompt(
             &state,
             "codex-thread-fixture",
@@ -14059,8 +14122,14 @@ mod tests {
         );
         assert_eq!(peer["delivery_stage"], "vendor_queued", "{peer}");
         assert_eq!(peer["delivered"], true);
-        assert!(fs::read_to_string(&log).unwrap().contains("peer"));
-        fs::remove_file(&log).unwrap();
+        server.join().unwrap();
+        assert!(!log.exists());
+        unsafe {
+            std::env::set_var(
+                "FL_WIRE_CODEX_CONTROL_SOCK",
+                tmp.path().join("missing.sock"),
+            );
+        }
         let (item, _) = state.enqueue_session_prompt(
             "codex-thread-fixture",
             Some("freya".into()),
@@ -14101,6 +14170,7 @@ mod tests {
             "peer".into(),
             vec![],
         );
+        let server = allow_peer_queue("peer-queued.sock", "peer queued");
         let peer_queued = call(
             &state,
             "POST",
@@ -14117,7 +14187,8 @@ mod tests {
             peer_queued["delivery_stage"], "vendor_queued",
             "{peer_queued}"
         );
-        assert!(fs::read_to_string(&log).unwrap().contains("peer queued"));
+        server.join().unwrap();
+        assert!(!log.exists());
     }
 
     #[test]

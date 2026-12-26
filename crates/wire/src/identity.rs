@@ -906,7 +906,8 @@ impl ExternalRebindPublication<'_> {
     }
 }
 
-pub(crate) struct LockedRouteSnapshot {
+/// Holds the route writer locks needed to keep an authoritative snapshot current.
+pub struct LockedRouteSnapshot {
     _primary: fs::File,
     _legacy: Option<fs::File>,
 }
@@ -1321,6 +1322,22 @@ fn read_decommissioned_sessions_value(home_override: Option<&Path>) -> Option<se
 /// Empty strings are ignored.
 pub fn load_decommissioned_session_ids(home_override: Option<&Path>) -> BTreeSet<String> {
     decommissioned_session_ids_from(read_decommissioned_sessions_value(home_override))
+}
+
+/// Read exact dispatch tombstones without treating corrupt or inaccessible files as empty.
+pub fn checked_decommissioned_session_ids(
+    home_override: Option<&Path>,
+) -> io::Result<BTreeSet<String>> {
+    let (primary, fallback) = decommissioned_sessions_paths(home_override);
+    let payload = match read_decommissioned_tombstones_strict(&primary)? {
+        Some(payload) => Some(payload),
+        None => fallback
+            .as_deref()
+            .map(read_decommissioned_tombstones_strict)
+            .transpose()?
+            .flatten(),
+    };
+    Ok(decommissioned_session_ids_from(payload.map(Value::Object)))
 }
 
 fn decommissioned_session_ids_from(value: Option<Value>) -> BTreeSet<String> {
@@ -2736,7 +2753,16 @@ impl RouteTable {
         let legacy = Self::durable_fallback_path(&primary);
         #[cfg(test)]
         let legacy = legacy_override.map(Path::to_path_buf).or(legacy);
-        Self::lock_deferred_route_files(&primary, legacy.as_deref(), |path| {
+        Self::lock_authoritative_snapshot(&primary, legacy.as_deref(), deadline)
+    }
+
+    /// Hold the route writer locks that protect the selected snapshot.
+    pub fn lock_authoritative_snapshot(
+        primary: &Path,
+        legacy: Option<&Path>,
+        deadline: Instant,
+    ) -> io::Result<(LockedRouteSnapshot, Self)> {
+        Self::lock_deferred_route_files(primary, legacy, |path| {
             Self::lock_registration_file_until(path, deadline)
         })
     }
@@ -3228,7 +3254,36 @@ impl RouteTable {
 
     /// Merge a daemon dispatch snapshot without restoring a route concurrently unregistered
     /// from the daemon. Hub scan reconciliation retains its existing merge semantics above.
-    pub fn merge_daemon_dispatch_result(&mut self, base: &Self, mut working: Self) {
+    pub fn merge_daemon_dispatch_result(&mut self, base: &Self, working: Self) {
+        self.merge_scan_preserving_concurrent_edits(base, working, |route| {
+            route
+                .session_identity()
+                .map(|(kind, id)| (kind, id.to_owned()))
+        });
+    }
+
+    /// Reconcile discovery before exact dispatch, treating different UUID spellings of a
+    /// Codex thread as the same native session for concurrent edit protection.
+    pub fn merge_exact_dispatch_scan(&mut self, base: &Self, scanned: Self) {
+        self.merge_scan_preserving_concurrent_edits(base, scanned, |route| {
+            let (kind, id) = route.session_identity()?;
+            let id = if let VendorRoute::Codex { .. } = route
+                && let Ok(thread) = uuid::Uuid::parse_str(id)
+            {
+                thread.to_string()
+            } else {
+                id.to_owned()
+            };
+            Some((kind, id))
+        });
+    }
+
+    fn merge_scan_preserving_concurrent_edits(
+        &mut self,
+        base: &Self,
+        mut working: Self,
+        session_key: impl Fn(&VendorRoute) -> Option<(&'static str, String)>,
+    ) {
         // A scan made on the working copy counts for the live table too.
         self.last_discovery = self.last_discovery.max(working.last_discovery);
         // A concurrently changed persona can own either its old or new session. Protect both
@@ -3238,12 +3293,7 @@ impl RouteTable {
             .iter()
             .chain(self.entries.iter())
             .filter(|(key, _)| base.entries.get(*key) != self.entries.get(*key))
-            .filter_map(|(_, entry)| {
-                entry
-                    .route
-                    .session_identity()
-                    .map(|(kind, id)| (kind, id.to_owned()))
-            })
+            .filter_map(|(_, entry)| session_key(&entry.route))
             .collect();
         for (key, base_entry) in &base.entries {
             if !working.entries.contains_key(key) && self.entries.get(key) == Some(base_entry) {
@@ -3252,10 +3302,8 @@ impl RouteTable {
         }
         working.entries.retain(|key, entry| {
             self.entries.get(key) == base.entries.get(key)
-                && !entry
-                    .route
-                    .session_identity()
-                    .is_some_and(|(kind, id)| changed_sessions.contains(&(kind, id.to_owned())))
+                && !session_key(&entry.route)
+                    .is_some_and(|identity| changed_sessions.contains(&identity))
         });
         self.merge_external_codex_registration_revocations(base, &working);
         self.merge_newer(working);

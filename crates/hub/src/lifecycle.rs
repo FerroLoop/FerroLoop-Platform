@@ -5824,8 +5824,8 @@ pub fn get_hosted_session_by_id<S: StateStore>(
     Ok(record)
 }
 
-// Background selection must validate persona coverage before any hydration promotion.
-fn get_hosted_session_record<S: StateStore>(
+/// Read the exact workspace record without promoting hydration receipts.
+pub(crate) fn get_hosted_session_record<S: StateStore>(
     store: &S,
     session_id: &str,
 ) -> Result<Option<HostedSessionRecord>, LifecycleError> {
@@ -7119,20 +7119,27 @@ fn lookup_route_with_scan(
     query: RouteQuery<'_>,
     scan: RouteScan,
 ) -> Option<RouteLookup> {
-    if crate::discovery::saved_routes_fresh(files, Instant::now()) {
-        let saved = files.load();
-        if let Some(route) = route_in(&saved, query.persona, query.fallback_session_id)
-            .filter(|route| {
-                query
-                    .session_id
-                    .is_none_or(|id| route_serves_session(route, id))
-            })
-            .filter(|route| route_looks_live(route, files.home_override))
-        {
-            return Some(RouteLookup::Saved(route));
-        }
+    if let Some(route) = lookup_saved_route(files, query) {
+        return Some(RouteLookup::Saved(route));
     }
     scan.rescan(files, query).map(RouteLookup::Scanned)
+}
+
+/// Observe a route eligible for saved-route dispatch without starting a host scan.
+pub(crate) fn lookup_saved_route(
+    files: RouteFiles<'_>,
+    query: RouteQuery<'_>,
+) -> Option<VendorRoute> {
+    if !crate::discovery::saved_routes_fresh(files, Instant::now()) {
+        return None;
+    }
+    route_in(&files.load(), query.persona, query.fallback_session_id)
+        .filter(|route| {
+            query
+                .session_id
+                .is_none_or(|id| route_serves_session(route, id))
+        })
+        .filter(|route| route_looks_live(route, files.home_override))
 }
 
 /// Select a reset route without saving discovery or invalidating its cache. Unsupported saved
@@ -7170,7 +7177,7 @@ pub(crate) fn rescan_route(files: RouteFiles<'_>, query: RouteQuery<'_>) -> Opti
 }
 
 #[derive(Clone, Copy)]
-enum RouteScan {
+pub(crate) enum RouteScan {
     Persist,
     ReadOnly,
 }
@@ -7285,7 +7292,7 @@ pub(crate) fn dispatch_with_rediscovery_typed<T>(
     dispatch_with_route_scan(files, query, RouteScan::Persist, send)
 }
 
-fn dispatch_with_route_scan<T>(
+pub(crate) fn dispatch_with_route_scan<T>(
     files: RouteFiles<'_>,
     query: RouteQuery<'_>,
     scan: RouteScan,
