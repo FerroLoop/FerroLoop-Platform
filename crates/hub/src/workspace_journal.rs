@@ -728,7 +728,7 @@ impl StoreEndpoint {
 
     fn connect(&self) -> io::Result<AnyStore> {
         // An ordinary open may fall back to an unrelated embedded Store.
-        fl_store::FerroStore::connect_unix_path(&self.path)
+        fl_store::FerroStore::connect_unix_endpoint(&self.path, self.identity)
             .map(AnyStore::from)
             .map_err(io::Error::other)
     }

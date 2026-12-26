@@ -3661,6 +3661,52 @@ pub(super) fn connect_unix_with(
     client_from_unix(stream, cred)
 }
 
+pub(super) fn connect_unix_endpoint(
+    path: &Path,
+    identity: (u64, u64),
+) -> Result<RemoteClient, StoreError> {
+    let connect_error = |err| backend(format!("connect {}: {err}", path.display()));
+    check_unix_endpoint(
+        &fs::symlink_metadata(path).map_err(connect_error)?,
+        identity,
+    )
+    .map_err(connect_error)?;
+
+    #[cfg(target_os = "linux")]
+    if !super::socket_path_fits(path) {
+        let stream = connect_pinned_unix_endpoint(path, identity).map_err(connect_error)?;
+        return client_from_unix(stream, &auth::ClientCred::None);
+    }
+
+    connect_unix_with(path, &auth::ClientCred::None)
+}
+
+fn check_unix_endpoint(metadata: &fs::Metadata, identity: (u64, u64)) -> io::Result<()> {
+    if !metadata.file_type().is_socket() || (metadata.dev(), metadata.ino()) != identity {
+        return Err(io::Error::other("Unix socket endpoint identity changed"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn connect_pinned_unix_endpoint(path: &Path, identity: (u64, u64)) -> io::Result<UnixStream> {
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+
+    let endpoint = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(path)?;
+    check_unix_endpoint(&endpoint.metadata()?, identity)?;
+
+    // The fixture registry is keyed by the intended pathname and inode.
+    // Keep the socket pinned while validating and dialing it.
+    crate::validate_unix_socket(path)?;
+    check_unix_endpoint(&fs::symlink_metadata(path)?, identity)?;
+    let address = format!("/proc/self/fd/{}", endpoint.as_raw_fd());
+    check_unix_endpoint(&fs::metadata(&address)?, identity)?;
+    UnixStream::connect(address)
+}
+
 pub(super) fn client_from_unix(
     stream: UnixStream,
     cred: &auth::ClientCred,

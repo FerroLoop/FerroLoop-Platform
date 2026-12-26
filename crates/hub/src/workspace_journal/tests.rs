@@ -902,6 +902,82 @@ fn workspace_authority_distinguishes_owners_with_the_same_legacy_sidecar() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn authenticated_store_endpoint_accepts_registered_long_canonical_path() {
+    use crate::isolate_host_before_tests::CLAUDE_PEER_WIRE_GUARD_CHILD;
+    use std::os::unix::net::SocketAddr;
+
+    // Install the real fixture validator before the child starts any threads.
+    if !fl_wire::test_isolation::is_enabled() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "workspace_journal::tests::authenticated_store_endpoint_accepts_registered_long_canonical_path",
+            ])
+            .env(CLAUDE_PEER_WIRE_GUARD_CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+
+    let tmp = private_dir();
+    let mut hub = state(&tmp);
+    hub.store_backend = Some(fl_store::BackendKind::Ferro);
+    let workspace = Workspace::from_hub(&hub).unwrap();
+    let configured = workspace.served_socket().unwrap();
+    let deep = tmp.path().join("directory-".repeat(15));
+    fs::create_dir(&deep).unwrap();
+    let short_dir = tmp.path().join("short");
+    symlink(&deep, &short_dir).unwrap();
+    let bind_path = short_dir.join("owner.sock");
+    let owner = tmp.path().join("owner.fls");
+    let server = fl_store::FerroStoreServer::bind_unix(
+        &bind_path,
+        fl_store::FerroStore::open(&owner).unwrap(),
+    )
+    .unwrap();
+    let canonical = bind_path.canonicalize().unwrap();
+    let _fixture = fl_wire::test_isolation::register_unix_socket(&canonical).unwrap();
+    symlink(&canonical, &configured).unwrap();
+    assert!(SocketAddr::from_pathname(&configured).is_ok());
+    assert!(SocketAddr::from_pathname(&canonical).is_err());
+
+    let expected = owner.canonicalize().unwrap();
+    let observed = workspace.owner().unwrap();
+    assert_eq!(observed.endpoint.as_deref(), Some(canonical.as_path()));
+    assert_eq!(observed.path, expected);
+    let authorized = AuthorizedOwner::authorize(
+        &hub,
+        |store| {
+            assert_eq!(store.registry_path().unwrap(), expected);
+            Ok(())
+        },
+        io::Error::other,
+        |error| error,
+    )
+    .unwrap();
+    let resolved = authorized.resolve().unwrap();
+    assert_eq!(resolved.endpoint, observed.endpoint);
+    assert_eq!(resolved.path, expected);
+    assert_eq!(resolved.file_identity, observed.file_identity);
+    authorized.recheck().unwrap();
+
+    drop(server);
+    let listener = UnixListener::bind(&bind_path).unwrap();
+    let _stale_fixture = fl_wire::test_isolation::register_unix_socket(&canonical).unwrap();
+    drop(listener);
+    let error = workspace.owner().err().unwrap();
+    assert!(error.to_string().contains("Connection refused"), "{error}");
+}
+
 #[test]
 fn authenticated_store_endpoint_accepts_non_utf8_socket_path() {
     let tmp = private_dir();

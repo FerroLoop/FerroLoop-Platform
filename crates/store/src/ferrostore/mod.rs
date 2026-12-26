@@ -2472,6 +2472,20 @@ impl FerroStore {
         ))
     }
 
+    /// Authenticate to an observed local Store endpoint without embedded fallback.
+    ///
+    /// Supply its canonical pathname and filesystem identity (device, inode).
+    /// Linux can dial an overlong canonical pathname through a pinned socket
+    /// file when procfs is available. Other Unix platforms use the canonical
+    /// pathname and return the native error if it does not fit.
+    pub fn connect_unix_endpoint(path: &Path, identity: (u64, u64)) -> Result<Self, StoreError> {
+        let remote = server::connect_unix_endpoint(path, identity)?;
+        Ok(Self::assemble(
+            Inner::Remote(remote),
+            path.display().to_string(),
+        ))
+    }
+
     /// [`Self::connect_uri`], authenticating with `options` (spec §6.2).
     /// `options` apply to `unix://` and `ws://` (and `wss://`) alone, and a
     /// `ws://` or `wss://` URI that also names a credential in its query is
