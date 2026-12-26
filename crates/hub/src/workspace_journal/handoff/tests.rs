@@ -202,6 +202,39 @@ impl Fixture {
 }
 
 #[test]
+fn offline_prepare_can_keep_the_destination_socket_as_the_bound_endpoint() {
+    let fixture = Fixture::new();
+    let workspace = Workspace::new(&fixture.logical, None, None).unwrap();
+    let authority = workspace
+        .lock_authority(LockMode::Exclusive)
+        .unwrap()
+        .unwrap();
+    let files = authority.child(JOURNAL_DIR, false).unwrap();
+    files.lock(LockMode::Exclusive).unwrap();
+    let journal = Journal { files, authority };
+    let mut checkpoint = journal.move_checkpoint().unwrap();
+    let binding_dir = journal.authority.child(BINDING_DIR, false).unwrap();
+    let mut binding = journal.checked_binding(&binding_dir, &checkpoint).unwrap();
+    // Model the recorded canonical endpoint of a served owner that is offline.
+    let endpoint = fl_store::default_socket_path_for_store(&fixture.destination);
+    binding.endpoint = Some(path_bytes(&endpoint));
+
+    prepare(
+        &workspace,
+        &journal,
+        &binding,
+        &mut checkpoint,
+        &fixture.destination,
+    )
+    .unwrap();
+
+    let record = journal.move_checkpoint().unwrap().move_record.unwrap();
+    assert_eq!(record.state.phase, Phase::Prepared);
+    assert_eq!(byte_path(&record.state.destination), fixture.destination);
+    assert!(!entry_exists(&endpoint).unwrap());
+}
+
+#[test]
 fn served_move_allows_offline_prepare_but_never_embedded_completion() {
     let fixture = Fixture::unbound();
     let endpoint = fl_store::default_socket_path_for_store(&fixture.logical);
@@ -484,6 +517,18 @@ fn terminal_results_are_historical_even_after_a_store_file_is_replaced() {
         let replacement = fixture.root.path().join("different-store");
         fs::rename(store, &replacement).unwrap();
         fs::copy(&replacement, store).unwrap();
+        let sync_failure = super::super::tests::FAIL_WITNESS_PARENT_SYNC.with(|fail| {
+            fail.set(true);
+            let status = fixture.operation(CodexJournalAction::Status);
+            let retry = fixture.operation(action(operation));
+            fail.set(false);
+            assert!(status.unwrap().recorded_result);
+            retry.unwrap_err()
+        });
+        assert_eq!(
+            sync_failure.to_string(),
+            "injected witness parent sync failure"
+        );
         let status = fixture.operation(action(operation)).unwrap();
         assert_eq!(status.phase, phase.as_str());
         assert_eq!(status.pending_count, Some(2));
@@ -711,7 +756,8 @@ fn prepare_rejects_destinations_that_occupy_metadata_names() {
     let authority = fixture.authority_path();
     let evidence = fixture.evidence();
     let nested = authority.join("unused.fls");
-    let mut destinations = store_artifacts(&fixture.logical).unwrap().to_vec();
+    let mut destinations = store_metadata(&fixture.logical).unwrap().to_vec();
+    destinations.push(fl_store::default_socket_path_for_store(&fixture.logical));
     destinations.extend([nested, fixture.journal_file()]);
     for destination in destinations {
         let error = fixture

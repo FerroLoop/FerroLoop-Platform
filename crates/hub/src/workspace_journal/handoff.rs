@@ -650,7 +650,7 @@ fn check_offline(
     Ok(())
 }
 
-fn store_artifacts(store: &Path) -> io::Result<[PathBuf; 9]> {
+fn store_metadata(store: &Path) -> io::Result<[PathBuf; 8]> {
     let legacy = sidecar_path(store)?;
     let authority = authority_path(store)?;
     let [claim, claim_witness] = OwnerClaim::paths(store);
@@ -663,7 +663,6 @@ fn store_artifacts(store: &Path) -> io::Result<[PathBuf; 9]> {
         claim_witness,
         append_suffix(store, ".restore-guard"),
         fl_store::MigrationLock::path_for(store),
-        fl_store::default_socket_path_for_store(store),
     ])
 }
 
@@ -688,21 +687,25 @@ fn check_destination(
     {
         return Err(conflict());
     }
-    let destination_artifacts = store_artifacts(destination)?;
+    let destination_metadata = store_metadata(destination)?;
+    let destination_socket = fl_store::default_socket_path_for_store(destination);
     if endpoint.is_some_and(|endpoint| {
-        destination_artifacts
+        destination_metadata
             .iter()
             .any(|path| endpoint.starts_with(path))
+            || (endpoint != destination_socket && endpoint.starts_with(&destination_socket))
     }) {
         return Err(conflict());
     }
     for name in names.iter().map(|name| byte_path(name)) {
-        if store_artifacts(name)?
+        if store_metadata(name)?
             .iter()
             .any(|path| destination.starts_with(path))
-            || destination_artifacts
+            || destination.starts_with(fl_store::default_socket_path_for_store(name))
+            || destination_metadata
                 .iter()
                 .any(|path| name.starts_with(path))
+            || name.starts_with(&destination_socket)
         {
             return Err(conflict());
         }
@@ -925,7 +928,7 @@ fn finish(
         return Err(refused("logical Store configuration changed after prepare"));
     }
     if state.phase == phase {
-        // Report the recorded result without probing or syncing the Store.
+        sync_checkpoint(&journal.authority)?;
         return Ok(true);
     }
     if state.phase != Phase::Prepared {

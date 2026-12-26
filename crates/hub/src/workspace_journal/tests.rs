@@ -2900,7 +2900,10 @@ fn compact_requires_durable_terminal_store_move_with_visible_checkpoint() {
     assert_eq!(recorded.operation_id, Some(operation));
     assert_eq!(recorded.pending_count, Some(1));
     assert!(recorded.recorded_result);
-    assert!(abort().unwrap().recorded_result);
+    assert_eq!(
+        abort().unwrap_err().to_string(),
+        "injected witness parent sync failure"
+    );
 
     let next = tmp.path().join("next.fls");
     let error = handoff::codex_journal(
@@ -2941,6 +2944,7 @@ fn compact_requires_durable_terminal_store_move_with_visible_checkpoint() {
     );
 
     FAIL_WITNESS_PARENT_SYNC.set(false);
+    assert!(abort().unwrap().recorded_result);
     drop(listener);
     fs::remove_file(&socket).unwrap();
     assert_compact_under_shared_authority(entry, &restarted, &socket);
