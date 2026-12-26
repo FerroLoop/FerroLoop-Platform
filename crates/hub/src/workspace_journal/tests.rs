@@ -40,6 +40,7 @@ fn served_observer_fixture(tmp: &TempDir) -> (HubState, PathBuf, PathBuf, UnixLi
     let workspace = Workspace::from_hub(&hub).unwrap();
     let physical = workspace.physical.clone();
     File::create(&physical).unwrap();
+    let physical = physical.canonicalize().unwrap();
     let socket = workspace.served_socket().unwrap();
     let listener = UnixListener::bind(&socket).unwrap();
     let endpoint = StoreEndpoint::read(&socket).unwrap().unwrap();
