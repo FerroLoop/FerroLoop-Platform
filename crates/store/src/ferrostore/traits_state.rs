@@ -54,8 +54,18 @@ fn area_events_in(
     effective_area_events(areas, events.into_iter().rev().map(|(_, event)| Ok(event)))
 }
 
-fn append_state_revision(txn: &mut super::Txn, rev: &StateRevision) -> Result<u64, StoreError> {
+fn append_state_revision(
+    txn: &mut super::Txn,
+    rev: &StateRevision,
+    importing: bool,
+) -> Result<u64, StoreError> {
     let seq = doc::bump_meta(txn, NEXT_STATE_REV)?;
+    // An unrelated revision can occupy this numeric slot under a legacy key.
+    if importing && doc::import_slot_occupied(txn, seq, None)? {
+        return Err(StoreError::InvalidState(format!(
+            "State revision sequence `{seq}` is already occupied"
+        )));
+    }
     doc::put_json(txn, STATE_REVISIONS, &doc::key_u64(seq), rev)?;
     doc::put_json(txn, STATE_REVISION_IDS, rev.revision_id.as_str(), &seq)?;
     Ok(seq)
@@ -84,19 +94,6 @@ pub(super) fn state_by_key(
         return Ok(None);
     }
     doc::get_json(txn, STATE_ENTRIES, target.as_str())
-}
-
-fn load_revisions(
-    txn: &super::Txn,
-    entry_id: &StateId,
-) -> Result<BTreeMap<RevisionId, StateRevision>, StoreError> {
-    let mut dag = BTreeMap::new();
-    for (_seq, rev) in doc::scan_u64::<StateRevision>(txn, STATE_REVISIONS)? {
-        if &rev.entry_id == entry_id {
-            dag.insert(rev.revision_id.clone(), rev);
-        }
-    }
-    Ok(dag)
 }
 
 fn revision_at(txn: &super::Txn, rev_id: &RevisionId) -> Result<StateRevision, StoreError> {
@@ -181,22 +178,35 @@ fn apply_imported_state_revision(
                 conflict.entry_id = rev.entry_id.clone();
                 doc::put_json(txn, STATE_CONFLICTS, rev.entry_id.as_str(), &conflict)?;
             }
-            let mut updates = Vec::new();
-            for (seq, mut stored) in doc::scan_u64::<StateRevision>(txn, STATE_REVISIONS)? {
-                if stored.entry_id == existing_id {
-                    stored.entry_id = rev.entry_id.clone();
-                    updates.push((seq, stored));
+            let ids = [existing_id.as_str().to_owned()].into();
+            for (seq, source, mut stored) in doc::import_state_history(txn, ids, u64::MAX)? {
+                let destination = doc::key_u64(seq);
+                if source != destination {
+                    let competing_legacy = doc::import_slot_occupied(txn, seq, Some(&source))?;
+                    let different_canonical =
+                        txn.get(STATE_REVISIONS, &destination).is_some_and(|row| {
+                            !serde_json::from_value::<StateRevision>(row).is_ok_and(|mut row| {
+                                if row.entry_id == rev.entry_id {
+                                    row.entry_id = stored.entry_id.clone();
+                                }
+                                row == stored
+                            })
+                        });
+                    if competing_legacy || different_canonical {
+                        return Err(StoreError::InvalidState(format!(
+                            "State revision sequence `{seq}` is already occupied"
+                        )));
+                    }
                 }
-            }
-            for (seq, stored) in updates {
-                doc::put_json(txn, STATE_REVISIONS, &doc::key_u64(seq), &stored)?;
+                stored.entry_id = rev.entry_id.clone();
+                doc::put_json(txn, STATE_REVISIONS, &destination, &stored)?;
             }
             doc::put_json(txn, STATE_KEYS, &key, &rev.entry_id.as_str())?;
         }
     }
 
     doc::index_imported(txn, Kind::State, rev.entry_id.iri())?;
-    append_state_revision(txn, &rev)?;
+    append_state_revision(txn, &rev, true)?;
 
     let Some(existing) = existing_entry else {
         let entry = StateEntry {
@@ -216,7 +226,11 @@ fn apply_imported_state_revision(
         return Ok(());
     };
 
-    let dag = load_revisions(txn, &resolved_entry_id)?;
+    let ids = [resolved_entry_id.as_str().to_owned()].into();
+    let dag: BTreeMap<_, _> = doc::import_state_history(txn, ids, u64::MAX)?
+        .into_iter()
+        .map(|(_, _, rev)| (rev.revision_id.clone(), rev))
+        .collect();
     let local_head = existing.head_revision.clone();
     let remote_head = rev.revision_id.clone();
 
@@ -307,7 +321,7 @@ fn apply_imported_state_revision(
             at: merge_at.clone(),
             by: "fl".to_string(),
         };
-        append_state_revision(txn, &merge_rev)?;
+        append_state_revision(txn, &merge_rev, true)?;
         let updated = StateEntry {
             id: resolved_entry_id.clone(),
             scope: existing.scope,
@@ -1287,7 +1301,7 @@ impl FerroStore {
             updated_at: args.at.clone(),
             by: args.by.trim().to_string(),
         };
-        append_state_revision(txn, &rev)?;
+        append_state_revision(txn, &rev, false)?;
         doc::put_json(txn, STATE_ENTRIES, entry_id.as_str(), &entry)?;
         doc::put_json(txn, STATE_KEYS, &key, &entry_id.as_str())?;
         Ok(Some(entry))
@@ -1466,7 +1480,7 @@ impl StateStore for FerroStore {
                 at: at.clone(),
                 by: by.trim().to_string(),
             };
-            append_state_revision(txn, &merge_rev)?;
+            append_state_revision(txn, &merge_rev, false)?;
             let updated = StateEntry {
                 id: resolved.clone(),
                 scope: existing.scope,

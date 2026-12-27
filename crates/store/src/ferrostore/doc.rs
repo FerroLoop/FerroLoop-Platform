@@ -213,7 +213,7 @@ pub(super) fn revision_sequence(key: &str) -> Result<u64, StoreError> {
 }
 
 /// Read matching revisions from a read-only transaction's pinned snapshot.
-/// Write transactions use the ordinary scan, which records a read set.
+/// Import transactions use `import_state_history` to validate their reads.
 pub(super) fn read_state_revisions(
     txn: &Txn,
     filter: RevisionFilter,
@@ -223,6 +223,126 @@ pub(super) fn read_state_revisions(
     }
     let mut rows = scan_u64::<StateRevision>(txn, STATE_REVISIONS)?;
     rows.retain(|(seq, revision)| filter.includes(*seq, Some(revision.entry_id.iri())));
+    Ok(rows)
+}
+
+/// The numeric sequence when the row belongs to one of the requested lineages.
+pub(super) fn import_revision_sequence(
+    ids: &BTreeSet<String>,
+    through: u64,
+    key: &str,
+    revision: &Value,
+) -> Result<Option<u64>, StoreError> {
+    let seq = key
+        .parse::<u64>()
+        .map_err(|_| decode(format!("sequence key `{key}` is not a u64")))?;
+    if seq > through {
+        return Ok(None);
+    }
+    let id = import_revision_entry_id(key, revision)?;
+    Ok(ids.contains(id.as_str()).then_some(seq))
+}
+
+pub(super) fn import_revision_entry_id(key: &str, revision: &Value) -> Result<Iri, StoreError> {
+    let raw = revision
+        .get("entry_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| decode(format!("State revision `{key}` has no entry_id")))?;
+    Iri::parse(raw).map_err(decode)
+}
+
+/// Test the next append's slot, or a relocation slot for competing legacy keys.
+pub(super) fn import_slot_occupied(
+    txn: &Txn,
+    seq: u64,
+    legacy_source: Option<&str>,
+) -> Result<bool, StoreError> {
+    // Import only stages canonical revision keys and never deletes revisions.
+    if legacy_source.is_none()
+        && txn
+            .overlay
+            .staged_doc(STATE_REVISIONS, &key_u64(seq))
+            .is_some_and(|doc| doc.is_some())
+    {
+        return Ok(true);
+    }
+    if let Some(remote) = txn.remote_base() {
+        return Ok(remote.import_slot_occupied(seq, legacy_source));
+    }
+    Ok(import_slot_occupied_in(
+        txn.local_base()?,
+        seq,
+        legacy_source,
+    ))
+}
+
+pub(super) fn import_slot_occupied_in(
+    state: &DocState,
+    seq: u64,
+    legacy_source: Option<&str>,
+) -> bool {
+    if legacy_source.is_none() && state.docs.get(STATE_REVISIONS, &key_u64(seq)).is_some() {
+        return true;
+    }
+    // With the canonical spelling checked separately, every remaining u64
+    // spelling starts with a plus sign or a zero. Seek straight to those ranges.
+    ["+", "0"].into_iter().any(|prefix| {
+        state
+            .docs
+            .in_collection_after(STATE_REVISIONS, Some(prefix))
+            .take_while(|(key, _)| key.starts_with(prefix))
+            .any(|(key, _)| import_slot_key_matches(seq, legacy_source, key))
+    })
+}
+
+pub(super) fn import_slot_key_matches(seq: u64, legacy_source: Option<&str>, key: &str) -> bool {
+    // Relocation checks the canonical row's contents separately and permits its
+    // one known legacy source.
+    legacy_source != Some(key)
+        && (legacy_source.is_none()
+            || key.starts_with('+')
+            || (key.starts_with('0') && key.len() > 1))
+        && key.parse::<u64>() == Ok(seq)
+}
+
+/// Read the selected lineages through the transaction overlay. For remote
+/// transactions, the matching base rows belong to the validated read set.
+pub(super) fn import_state_history(
+    txn: &Txn,
+    ids: BTreeSet<String>,
+    through: u64,
+) -> Result<Vec<(u64, String, StateRevision)>, StoreError> {
+    let mut rows = Vec::new();
+    let mut status: Result<(), StoreError> = Ok(());
+    let visit = |key: &str, revision: &Value| {
+        if status.is_ok() {
+            status = (|| {
+                if let Some(seq) = import_revision_sequence(&ids, through, key, revision)? {
+                    rows.push((
+                        seq,
+                        key.to_owned(),
+                        StateRevision::deserialize(revision).map_err(decode)?,
+                    ));
+                }
+                Ok(())
+            })();
+        }
+    };
+    if let Some(remote) = txn.remote_base() {
+        let Some(base) = remote.import_state_history(&ids, through) else {
+            // The transaction will propagate the recorded read error.
+            return Ok(Vec::new());
+        };
+        txn.overlay.visit_over(
+            STATE_REVISIONS,
+            base.iter().map(|(key, row)| (key.as_str(), row)),
+            visit,
+        );
+    } else {
+        txn.visit(STATE_REVISIONS, visit);
+    }
+    status?;
+    rows.sort_by_key(|(seq, _, _)| *seq);
     Ok(rows)
 }
 

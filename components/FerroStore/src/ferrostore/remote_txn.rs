@@ -27,6 +27,21 @@ use std::sync::Arc;
 
 const REVISION_PAGE_METHOD: &str = "state_revisions_page";
 const REVISION_PAGE_UNSUPPORTED: &str = "no such method `state_revisions_page`";
+const LEGACY_READ_PRIMITIVES: &str = "`, expected one of `get`, `scan`, `query`, `columns`, `vector_params`, `get_vector`, `inventory`";
+
+#[derive(Clone, Copy)]
+enum ImportReads {
+    Unknown,
+    Supported,
+    Legacy,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportRevisionPage {
+    rows: Vec<(String, Value)>,
+    complete: bool,
+}
 
 #[derive(Deserialize)]
 struct RevisionPage {
@@ -63,6 +78,7 @@ pub(super) struct RemoteBase {
     /// Each distinct read and its answer's hash, in the order first read.
     reads: RefCell<ReadSet>,
     error: RefCell<Option<StoreError>>,
+    import_reads: Cell<ImportReads>,
     /// Vector collections this transaction creates: their parameters.
     pub(super) created_vectors: BTreeMap<String, VectorParams>,
     /// Vector collections this transaction creates or changes. A read of
@@ -78,6 +94,7 @@ impl RemoteBase {
             cache: RefCell::new(HashMap::new()),
             reads: RefCell::new(Vec::new()),
             error: RefCell::new(None),
+            import_reads: Cell::new(ImportReads::Unknown),
             created_vectors: BTreeMap::new(),
             written_vectors: BTreeSet::new(),
         }
@@ -88,23 +105,26 @@ impl RemoteBase {
         if self.error.borrow().is_some() {
             return None;
         }
-        if let Some(hit) = self.cache.borrow().get(&key) {
-            return Some(Arc::clone(hit));
-        }
-        match self.fetch(&key) {
-            Ok((result, hash)) => {
-                let result = Arc::new(result);
-                self.cache
-                    .borrow_mut()
-                    .insert(key.clone(), Arc::clone(&result));
-                self.reads.borrow_mut().push((key, hash));
-                Some(result)
-            }
+        match self.read_cached(key) {
+            Ok(result) => Some(result),
             Err(err) => {
                 self.fail(err);
                 None
             }
         }
+    }
+
+    fn read_cached(&self, key: ReadKey) -> Result<Arc<Value>, StoreError> {
+        if let Some(hit) = self.cache.borrow().get(&key) {
+            return Ok(Arc::clone(hit));
+        }
+        let (result, hash) = self.fetch(&key)?;
+        let result = Arc::new(result);
+        self.cache
+            .borrow_mut()
+            .insert(key.clone(), Arc::clone(&result));
+        self.reads.borrow_mut().push((key, hash));
+        Ok(result)
     }
 
     fn fetch(&self, key: &ReadKey) -> Result<(Value, String), StoreError> {
@@ -136,6 +156,132 @@ impl RemoteBase {
             .ok_or_else(|| backend("txn_read reply has no result"))?;
         check_shape(key, &result)?;
         Ok((result, hash))
+    }
+
+    /// An old owner can validate its ordinary scan on the original pin.
+    /// Once any import primitive succeeds, every subsequent one must succeed.
+    fn read_import(&self, key: ReadKey) -> Result<Option<Arc<Value>>, StoreError> {
+        let support = self.import_reads.get();
+        if matches!(support, ImportReads::Legacy) {
+            return Ok(None);
+        }
+        let primitive = key.primitive();
+        match self.read_cached(key) {
+            Ok(result) => {
+                self.import_reads.set(ImportReads::Supported);
+                Ok(Some(result))
+            }
+            Err(error)
+                if matches!(support, ImportReads::Unknown)
+                    && self.session.get().is_some()
+                    && backend_detail(&error)
+                        .and_then(|detail| detail.strip_prefix("read primitive: unknown variant `"))
+                        .and_then(|detail| detail.strip_prefix(primitive))
+                        == Some(LEGACY_READ_PRIMITIVES) =>
+            {
+                self.import_reads.set(ImportReads::Legacy);
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn legacy_import_scan(&self) -> Result<Arc<Value>, StoreError> {
+        self.read_cached(ReadKey::Scan { collection: STATE_REVISIONS.into() })
+            .map_err(|error| {
+                if legacy_revision_scan_overflow(&error) {
+                    backend("State import history exceeds the legacy server's 16 MiB frame limit; upgrade the FerroStore server to a version that supports validated State import reads")
+                } else {
+                    error
+                }
+            })
+    }
+
+    pub(super) fn import_slot_occupied(&self, seq: u64, legacy_source: Option<&str>) -> bool {
+        if self.error.borrow().is_some() {
+            return false;
+        }
+        match self.fetch_import_slot(seq, legacy_source) {
+            Ok(occupied) => occupied,
+            Err(error) => {
+                self.fail(error);
+                false
+            }
+        }
+    }
+
+    fn fetch_import_slot(&self, seq: u64, legacy_source: Option<&str>) -> Result<bool, StoreError> {
+        let key = ReadKey::StateImportSlot {
+            seq,
+            legacy_source: legacy_source.map(str::to_owned),
+        };
+        if let Some(held) = self.read_import(key)? {
+            return Ok(*held == Value::Bool(true));
+        }
+        let scan = self.legacy_import_scan()?;
+        Ok(scan.as_array().into_iter().flatten().any(|pair| {
+            pair[0]
+                .as_str()
+                .is_some_and(|key| doc::import_slot_key_matches(seq, legacy_source, key))
+        }))
+    }
+
+    /// Read the base of an import's history. Every page, including an empty
+    /// result, contributes its key and hash to the transaction's read set.
+    pub(super) fn import_state_history(
+        &self,
+        ids: &BTreeSet<String>,
+        through: u64,
+    ) -> Option<Vec<(String, Value)>> {
+        if self.error.borrow().is_some() {
+            return None;
+        }
+        match self.fetch_import_history(ids, through) {
+            Ok(rows) => Some(rows),
+            Err(error) => {
+                self.fail(error);
+                None
+            }
+        }
+    }
+
+    fn fetch_import_history(
+        &self,
+        ids: &BTreeSet<String>,
+        through: u64,
+    ) -> Result<Vec<(String, Value)>, StoreError> {
+        let mut rows: Vec<(String, Value)> = Vec::new();
+        loop {
+            let key = ReadKey::StateImportPage {
+                ids: ids.clone(),
+                through,
+                after: rows.last().map(|(key, _)| key.clone()),
+            };
+            let Some(held) = self.read_import(key)? else {
+                let scan = self.legacy_import_scan()?;
+                return Deserialize::deserialize(&*scan).map_err(backend);
+            };
+            let page: ImportRevisionPage = Deserialize::deserialize(&*held)
+                .map_err(|err| backend(format!("state_import_page reply: {err}")))?;
+            if page.rows.len() > STATE_REVISIONS_PAGE_KEYS
+                || (!page.complete && page.rows.is_empty())
+            {
+                return Err(backend("state_import_page reply has invalid row count"));
+            }
+            for (key, revision) in page.rows {
+                if rows.last().is_some_and(|(previous, _)| previous >= &key)
+                    || doc::import_revision_sequence(ids, through, &key, &revision)?.is_none()
+                {
+                    return Err(backend(
+                        "state_import_page reply has a row out of order or outside the requested filter",
+                    ));
+                }
+                rows.push((key, revision));
+            }
+            if page.complete {
+                return Ok(rows);
+            }
+        }
     }
 
     /// Scan revision history for a read-only API call. Use the same pin as
@@ -312,6 +458,8 @@ fn check_shape(key: &ReadKey, result: &Value) -> Result<(), StoreError> {
         ReadKey::Query { .. } => result
             .as_array()
             .is_some_and(|ids| ids.iter().all(Value::is_string)),
+        ReadKey::StateImportPage { .. } => result.is_object(),
+        ReadKey::StateImportSlot { .. } => result.is_boolean(),
         ReadKey::Columns { .. } => result.is_null() || result.is_array(),
         ReadKey::VectorParams { .. } => result.is_null() || result.is_object(),
         ReadKey::GetVector { .. } => result.is_null() || result.is_object(),

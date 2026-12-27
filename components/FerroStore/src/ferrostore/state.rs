@@ -3,12 +3,13 @@
 
 use super::Txn;
 use super::columnar::{ColumnDef, ColumnTable, check_new_table, validate_row_group};
+use super::doc;
 use super::layout::{Op, backend, corrupt};
 use super::vector::{self, Fusion, KnowledgeHit, VectorCollection};
 use fl_core::StoreError;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 const BM25_K1: f64 = 1.2;
 const BM25_B: f64 = 0.75;
@@ -28,10 +29,129 @@ pub(super) type Vectors = BTreeMap<String, Arc<VectorCollection>>;
 /// copies only the collections it touches. A collection with no document is
 /// not kept, so two states with the same documents compare equal. Iteration is
 /// in `(collection, id)` order, the order the snapshot writes.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct Docs(BTreeMap<String, Arc<Collection>>);
+#[derive(Clone, Debug, Default)]
+pub(super) struct Docs(
+    BTreeMap<String, Arc<Collection>>,
+    // Share even an uninitialized cache until this revision collection changes.
+    Arc<OnceLock<StateImportHistory>>,
+    #[cfg(test)] Arc<StateImportVisits>,
+);
+
+impl PartialEq for Docs {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+/// Import-only physical keys, indexed by normalized State entry ID. Keep
+/// malformed keys in the merge so paging decides when an error is reachable.
+#[derive(Debug, Default)]
+pub(super) struct StateImportHistory {
+    by_entry: BTreeMap<String, BTreeSet<String>>,
+    malformed: BTreeSet<String>,
+}
+
+impl StateImportHistory {
+    fn insert(&mut self, key: &str, revision: &Value) {
+        let entry_id = key
+            .parse::<u64>()
+            .ok()
+            .and_then(|_| doc::import_revision_entry_id(key, revision).ok());
+        let keys = match entry_id {
+            Some(id) => self.by_entry.entry(id.as_str().to_owned()).or_default(),
+            None => &mut self.malformed,
+        };
+        keys.insert(key.to_owned());
+    }
+
+    pub(super) fn keys_after<'a>(
+        &'a self,
+        ids: &'a BTreeSet<String>,
+        after: Option<&'a str>,
+    ) -> impl Iterator<Item = &'a str> + 'a {
+        use std::ops::Bound::{Excluded, Unbounded};
+
+        let lower = after.map_or(Unbounded, Excluded);
+        let mut next = BTreeMap::new();
+        for keys in ids
+            .iter()
+            .filter_map(|id| self.by_entry.get(id))
+            .chain(std::iter::once(&self.malformed))
+        {
+            let mut tail = keys.range::<str, _>((lower, Unbounded));
+            if let Some(key) = tail.next() {
+                next.insert(key.as_str(), tail);
+            }
+        }
+        std::iter::from_fn(move || {
+            let (key, mut tail) = next.pop_first()?;
+            if let Some(following) = tail.next() {
+                next.insert(following.as_str(), tail);
+            }
+            Some(key)
+        })
+    }
+}
+
+fn invalidate_state_import_history(cache: &mut Arc<OnceLock<StateImportHistory>>) {
+    if let Some(held) = Arc::get_mut(cache) {
+        *held = OnceLock::new();
+    } else {
+        *cache = Arc::default();
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(super) struct StateImportVisits {
+    pub(super) served: std::sync::atomic::AtomicUsize,
+    pub(super) validation: std::sync::atomic::AtomicUsize,
+}
 
 impl Docs {
+    #[cfg(test)]
+    pub(super) fn state_import_visits(&self) -> &Arc<StateImportVisits> {
+        &self.2
+    }
+
+    /// A short physical tail can be read without indexing the whole collection.
+    /// The extra row distinguishes a complete tail from a bounded probe.
+    pub(super) fn cold_state_import_tail<'a>(
+        &'a self,
+        after: &'a str,
+        max_rows: usize,
+        #[cfg(test)] visits: &std::sync::atomic::AtomicUsize,
+    ) -> Option<Vec<(&'a str, &'a Value)>> {
+        if self.1.get().is_some() {
+            return None;
+        }
+        let mut tail = Vec::new();
+        for (key, revision) in self.in_collection_after(doc::STATE_REVISIONS, Some(after)) {
+            #[cfg(test)]
+            visits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if tail.len() == max_rows {
+                return None;
+            }
+            tail.push((key.as_str(), revision));
+        }
+        Some(tail)
+    }
+
+    pub(super) fn state_import_history(
+        &self,
+        #[cfg(test)] visits: &std::sync::atomic::AtomicUsize,
+    ) -> &StateImportHistory {
+        self.1.get_or_init(|| {
+            let mut index = StateImportHistory::default();
+            for (key, revision) in self.in_collection(doc::STATE_REVISIONS) {
+                #[cfg(test)]
+                visits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                index.insert(key, revision);
+            }
+            index
+        })
+    }
+
     pub(super) fn get(&self, collection: &str, id: &str) -> Option<&Value> {
         self.0.get(collection)?.get(id).map(|doc| &**doc)
     }
@@ -89,6 +209,9 @@ impl Docs {
 
     /// Insert or replace one document. Copies the collection only when it is shared.
     pub(super) fn insert(&mut self, collection: String, id: String, doc: Arc<Value>) {
+        if collection == doc::STATE_REVISIONS {
+            invalidate_state_import_history(&mut self.1);
+        }
         Arc::make_mut(self.0.entry(collection).or_default()).insert(id, doc);
     }
 
@@ -99,6 +222,9 @@ impl Docs {
         };
         if !docs.contains_key(id) {
             return;
+        }
+        if collection == doc::STATE_REVISIONS {
+            invalidate_state_import_history(&mut self.1);
         }
         let docs = Arc::make_mut(docs);
         docs.remove(id);
@@ -117,6 +243,9 @@ impl Docs {
             .any(|(id, doc)| doc.is_some() || held.is_some_and(|docs| docs.contains_key(id)));
         if !changes_something {
             return;
+        }
+        if collection == doc::STATE_REVISIONS {
+            invalidate_state_import_history(&mut self.1);
         }
         let docs = Arc::make_mut(self.0.entry(collection.clone()).or_default());
         for (id, doc) in changes {
@@ -150,6 +279,9 @@ impl Docs {
                 .filter(|(_, docs)| !docs.is_empty())
                 .map(|(collection, docs)| (collection, Arc::new(docs)))
                 .collect(),
+            Arc::default(),
+            #[cfg(test)]
+            Arc::default(),
         )
     }
 }

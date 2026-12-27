@@ -74,9 +74,81 @@ pub(super) const DEDUP_QUOTA: &str = "dedup quota for this credential reached, r
 pub(super) const DEDUP_OTHER_METHOD: &str = "request id already used for another method";
 /// Room a read's reply keeps in its frame for the envelope around the result.
 const ENVELOPE_BYTES: usize = 4096;
+const READ_RESULT_BYTES: usize = super::server::MAX_FRAME_BYTES as usize - ENVELOPE_BYTES;
+const MAX_REPLY_HEADER_BYTES: usize = 10;
+
+// Keep the same room for the rows array as Scan. The paging wrapper fits
+// in the reserved envelope space, even when a reply opens a new session.
+const IMPORT_PAGE_WRAPPER_BYTES: usize = br#"{"complete":false,"rows":[]}"#.len() - b"[]".len();
+const IMPORT_PAGE_RESULT_BYTES: usize = READ_RESULT_BYTES + IMPORT_PAGE_WRAPPER_BYTES;
+const MAX_TXN_READ_ENVELOPE_BYTES: usize =
+    br#"{"id":0,"ok":true,"result":{"base_seq":0,"hash":"","result":null,"session":0}}"#.len()
+        + 3 * u64::MAX.ilog10() as usize
+        + 64
+        - b"null".len();
+const _: () = assert!(
+    IMPORT_PAGE_RESULT_BYTES + MAX_TXN_READ_ENVELOPE_BYTES + MAX_REPLY_HEADER_BYTES
+        < super::server::MAX_FRAME_BYTES as usize
+);
 
 /// A transaction's reads, each with its answer's hash, in the order read.
 pub(super) type ReadSet = Vec<(ReadKey, String)>;
+
+// A commit-only read tag. Older peers reject it instead of skipping checks.
+const IMPORT_PAGES: &str = "state_import_pages";
+
+pub(super) fn encode_commit_reads(reads: &[(ReadKey, String)]) -> Result<Value, StoreError> {
+    let mut encoded = Vec::with_capacity(reads.len());
+    let mut reads = reads.iter().peekable();
+    while let Some((key, hash)) = reads.next() {
+        if let ReadKey::StateImportPage {
+            ids,
+            through,
+            after,
+        } = key
+        {
+            // A history traversal records consecutive checks for one filter,
+            // only after the peer has served the page reads.
+            let mut pages = vec![(after, hash)];
+            while let Some((
+                ReadKey::StateImportPage {
+                    ids: next_ids,
+                    through: next_through,
+                    after,
+                },
+                hash,
+            )) = reads.peek().copied()
+                && ids == next_ids
+                && through == next_through
+            {
+                pages.push((after, hash));
+                reads.next();
+            }
+            if pages.len() > 1 {
+                encoded.push(json!({
+                    "read": { "p": IMPORT_PAGES, "ids": ids, "through": through, "pages": pages }
+                }));
+                continue;
+            }
+        }
+        let key =
+            serde_json::to_value(key).map_err(|err| backend(format!("encode read: {err}")))?;
+        encoded.push(json!({ "read": key, "hash": hash }));
+    }
+    Ok(Value::Array(encoded))
+}
+
+enum CommitRead {
+    Single(ReadKey, String),
+    ImportPages(ImportPages),
+}
+
+#[derive(Deserialize)]
+struct ImportPages {
+    ids: BTreeSet<String>,
+    through: u64,
+    pages: Vec<(Option<String>, String)>,
+}
 
 /// An open read session: its id and the `last_seq` of the state it pinned.
 pub(super) type Pinned = (u64, u64);
@@ -90,6 +162,18 @@ pub(super) enum ReadKey {
     Get { collection: String, id: String },
     /// `[[id, doc], ...]` in id order.
     Scan { collection: String },
+    /// A page of revision rows for the requested lineages, in physical key order.
+    StateImportPage {
+        ids: BTreeSet<String>,
+        through: u64,
+        after: Option<String>,
+    },
+    /// Whether the next append or a legacy relocation has an occupied slot.
+    StateImportSlot {
+        seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        legacy_source: Option<String>,
+    },
     /// The ids whose top-level `field` matches `value`, ascending.
     Query {
         collection: String,
@@ -112,6 +196,8 @@ impl ReadKey {
         match self {
             Self::Get { .. } => "get",
             Self::Scan { .. } => "scan",
+            Self::StateImportPage { .. } => "state_import_page",
+            Self::StateImportSlot { .. } => "state_import_slot",
             Self::Query { .. } => "query",
             Self::Columns { .. } => "table_columns",
             Self::VectorParams { .. } => "vector",
@@ -127,6 +213,7 @@ impl ReadKey {
             | Self::Scan { collection }
             | Self::Query { collection, .. }
             | Self::GetVector { collection, .. } => collection,
+            Self::StateImportPage { .. } | Self::StateImportSlot { .. } => doc::STATE_REVISIONS,
             Self::Columns { name } | Self::VectorParams { name } => name,
             Self::Inventory => "*",
         }
@@ -136,8 +223,12 @@ impl ReadKey {
 /// The canonical answer to `key` at `state`. An error that depends on the
 /// state (a missing vector collection) is part of the answer, so a commit
 /// validates it as it validates a value.
-pub(super) fn eval(state: &DocState, key: &ReadKey) -> Value {
-    match key {
+fn eval(
+    state: &DocState,
+    key: &ReadKey,
+    #[cfg(test)] validating: bool,
+) -> Result<Value, StoreError> {
+    Ok(match key {
         ReadKey::Get { collection, id } => match state.docs.get(collection, id) {
             Some(doc) => json!({ "doc": doc }),
             None => Value::Null,
@@ -148,6 +239,23 @@ pub(super) fn eval(state: &DocState, key: &ReadKey) -> Value {
                 .in_collection(collection)
                 .map(|(id, doc)| json!([id, doc]))
                 .collect(),
+        ),
+        ReadKey::StateImportPage {
+            ids,
+            through,
+            after,
+        } => {
+            return state_import_page(
+                state,
+                ids,
+                *through,
+                after.as_deref(),
+                #[cfg(test)]
+                validating,
+            );
+        }
+        ReadKey::StateImportSlot { seq, legacy_source } => Value::Bool(
+            doc::import_slot_occupied_in(state, *seq, legacy_source.as_deref()),
         ),
         ReadKey::Query {
             collection,
@@ -182,7 +290,7 @@ pub(super) fn eval(state: &DocState, key: &ReadKey) -> Value {
             "tables": state.tables.keys().collect::<Vec<_>>(),
             "vectors": state.vectors.keys().collect::<Vec<_>>(),
         }),
-    }
+    })
 }
 
 fn stored_vector(state: &DocState, collection: &str, id: &str) -> Result<Value, StoreError> {
@@ -215,10 +323,18 @@ fn encode(result: &Value) -> Result<Vec<u8>, StoreError> {
 /// larger than a frame holds is an error that names the primitive and the
 /// collection (spec §6.1).
 pub(super) fn answer(state: &DocState, key: &ReadKey) -> Result<(Value, String), StoreError> {
-    let result = eval(state, key);
+    let result = eval(
+        state,
+        key,
+        #[cfg(test)]
+        false,
+    )?;
     let bytes = encode(&result)?;
-    let cap = super::server::MAX_FRAME_BYTES as usize - ENVELOPE_BYTES;
-    if bytes.len() > cap {
+    let budget = match key {
+        ReadKey::StateImportPage { .. } => IMPORT_PAGE_RESULT_BYTES,
+        _ => READ_RESULT_BYTES,
+    };
+    if bytes.len() > budget {
         return Err(backend(format!(
             "{} of `{}`: the result is {} bytes, more than one 16 MiB frame holds \
              (a paginated read is a known limit)",
@@ -230,7 +346,7 @@ pub(super) fn answer(state: &DocState, key: &ReadKey) -> Result<(Value, String),
     Ok((result, hex_digest(&bytes)))
 }
 
-/// The maximum physical keys evaluated per page, including nonmatches.
+/// Maximum keys per page, including nonmatches on read-only pages.
 pub(super) const STATE_REVISIONS_PAGE_KEYS: usize = 256;
 
 /// Apply the filter on the pinned snapshot in physical key order. A continuation
@@ -251,7 +367,6 @@ pub(super) fn state_revisions_page(
     let envelope = json!({"id": frame_id, "ok": true, "result": {"rows": [], "next_after": ""}});
     // Keep the full frame below 16 MiB on both transports. Unix uses a
     // four-byte prefix, and an unmasked server WebSocket frame uses up to ten.
-    const MAX_REPLY_HEADER_BYTES: usize = 10;
     let mut budget =
         PageBudget(super::server::MAX_FRAME_BYTES as usize - 1 - MAX_REPLY_HEADER_BYTES);
     serde_json::to_writer(&mut budget, &envelope).map_err(backend)?;
@@ -308,6 +423,92 @@ pub(super) fn state_revisions_page(
     Ok(page)
 }
 
+/// A page boundary depends only on matching rows. Commit validation can
+/// therefore detect inserts into an empty page and changes across a boundary
+/// without treating mutations to unrelated rows as changes to this read.
+fn state_import_page(
+    state: &DocState,
+    ids: &BTreeSet<String>,
+    through: u64,
+    after: Option<&str>,
+    #[cfg(test)] validating: bool,
+) -> Result<Value, StoreError> {
+    #[cfg(test)]
+    let visits = if validating {
+        &state.docs.state_import_visits().validation
+    } else {
+        &state.docs.state_import_visits().served
+    };
+    if let Some(after) = after
+        && let Some(tail) = state.docs.cold_state_import_tail(
+            after,
+            STATE_REVISIONS_PAGE_KEYS,
+            #[cfg(test)]
+            visits,
+        )
+    {
+        return render_state_import_page(tail, ids, through);
+    }
+    let history = state.docs.state_import_history(
+        #[cfg(test)]
+        visits,
+    );
+    let revisions = history.keys_after(ids, after).map(|key| {
+        #[cfg(test)]
+        visits.fetch_add(1, Ordering::Relaxed);
+        let revision = state
+            .docs
+            .get(doc::STATE_REVISIONS, key)
+            .expect("State import index key belongs to the snapshot");
+        (key, revision)
+    });
+    render_state_import_page(revisions, ids, through)
+}
+
+fn render_state_import_page<'a>(
+    revisions: impl IntoIterator<Item = (&'a str, &'a Value)>,
+    ids: &BTreeSet<String>,
+    through: u64,
+) -> Result<Value, StoreError> {
+    let mut rows = Vec::new();
+    let mut complete = true;
+    let mut budget = PageBudget(READ_RESULT_BYTES - b"[]".len());
+    for (key, revision) in revisions {
+        if doc::import_revision_sequence(ids, through, key, revision)?.is_none() {
+            continue;
+        }
+        if rows.len() == STATE_REVISIONS_PAGE_KEYS {
+            complete = false;
+            break;
+        }
+        let mut candidate = PageBudget(budget.0);
+        let sized = candidate
+            .charge(usize::from(!rows.is_empty()))
+            .and_then(|()| {
+                serde_json::to_writer(&mut candidate, &(key, revision)).map_err(io::Error::other)
+            });
+        match sized {
+            Ok(()) => {
+                budget = candidate;
+                rows.push(Value::Array(vec![json!(key), revision.clone()]));
+            }
+            Err(_) if !rows.is_empty() => {
+                complete = false;
+                break;
+            }
+            Err(error) => {
+                return Err(backend(format!(
+                    "state_import_page could not encode revision `{key}`: {error}"
+                )));
+            }
+        }
+    }
+    Ok(Value::Object(serde_json::Map::from_iter([
+        ("complete".into(), Value::Bool(complete)),
+        ("rows".into(), Value::Array(rows)),
+    ])))
+}
+
 /// Count JSON bytes without allocating an encoded copy of the row, and
 /// stop serializing as soon as it cannot fit.
 struct PageBudget(usize);
@@ -335,7 +536,13 @@ impl Write for PageBudget {
 
 /// The hash of `key`'s answer at `state`, as a commit recomputes it.
 fn fingerprint(state: &DocState, key: &ReadKey) -> Result<String, StoreError> {
-    Ok(hex_digest(&encode(&eval(state, key))?))
+    let result = eval(
+        state,
+        key,
+        #[cfg(test)]
+        true,
+    )?;
+    Ok(hex_digest(&encode(&result)?))
 }
 
 /// What a remote commit's op does to the schema version.
@@ -456,9 +663,32 @@ pub(super) fn commit_txn(
     }
     let (committed, seq) = store.write_local(silent, |txn| {
         let current = txn.local_arc()?;
-        for (key, hash) in &reads {
-            if fingerprint(&current, key)? != *hash {
-                return Ok(false);
+        for read in &reads {
+            match read {
+                CommitRead::Single(key, hash) => match fingerprint(&current, key) {
+                    Ok(actual) if actual == *hash => {}
+                    Ok(_) => return Ok(false),
+                    // A previously readable page may no longer fit in a frame.
+                    Err(_) if matches!(key, ReadKey::StateImportPage { .. }) => return Ok(false),
+                    Err(error) => return Err(error),
+                },
+                CommitRead::ImportPages(group) => {
+                    for (after, hash) in &group.pages {
+                        let matches = state_import_page(
+                            &current,
+                            &group.ids,
+                            group.through,
+                            after.as_deref(),
+                            #[cfg(test)]
+                            true,
+                        )
+                        .and_then(|page| encode(&page))
+                        .is_ok_and(|bytes| hex_digest(&bytes) == *hash);
+                        if !matches {
+                            return Ok(false);
+                        }
+                    }
+                }
             }
         }
         // Checked against the committed state before any op of this commit.
@@ -474,7 +704,7 @@ pub(super) fn commit_txn(
     Ok(json!({ "committed": committed, "seq": seq }))
 }
 
-fn parse_reads(value: Option<&Value>) -> Result<Vec<(ReadKey, String)>, StoreError> {
+fn parse_reads(value: Option<&Value>) -> Result<Vec<CommitRead>, StoreError> {
     let Some(value) = value else {
         return Ok(Vec::new());
     };
@@ -483,19 +713,58 @@ fn parse_reads(value: Option<&Value>) -> Result<Vec<(ReadKey, String)>, StoreErr
         .ok_or_else(|| backend("param `reads` is not an array"))?;
     let mut reads = Vec::with_capacity(items.len());
     for item in items {
-        let key = parse_key(item.get("read"))?;
+        let read = item.get("read");
+        if let Some(group) = read.filter(|read| read["p"] == IMPORT_PAGES) {
+            let group = ImportPages::deserialize(group)
+                .map_err(|error| backend(format!("{IMPORT_PAGES}: {error}")))?;
+            if group.pages.is_empty() {
+                return Err(backend(format!("{IMPORT_PAGES}: missing page checks")));
+            }
+            for (after, _) in &group.pages {
+                validate_import_page_cursor(after.as_deref())?;
+            }
+            reads.push(CommitRead::ImportPages(group));
+            continue;
+        }
+        let key = parse_key(read)?;
         let hash = item
             .get("hash")
             .and_then(Value::as_str)
             .ok_or_else(|| backend("a read is missing its hash"))?;
-        reads.push((key, hash.to_string()));
+        reads.push(CommitRead::Single(key, hash.to_string()));
     }
     Ok(reads)
 }
 
 pub(super) fn parse_key(value: Option<&Value>) -> Result<ReadKey, StoreError> {
     let value = value.ok_or_else(|| backend("missing param `read`"))?;
-    ReadKey::deserialize(value).map_err(|err| backend(format!("read primitive: {err}")))
+    let key =
+        ReadKey::deserialize(value).map_err(|err| backend(format!("read primitive: {err}")))?;
+    if let ReadKey::StateImportPage { after, .. } = &key {
+        validate_import_page_cursor(after.as_deref())?;
+    }
+    if let ReadKey::StateImportSlot {
+        seq,
+        legacy_source: Some(source),
+    } = &key
+        && (source.parse::<u64>() != Ok(*seq) || source == &doc::key_u64(*seq))
+    {
+        return Err(backend(
+            "state_import_slot source does not spell the requested sequence as a legacy key",
+        ));
+    }
+    Ok(key)
+}
+
+fn validate_import_page_cursor(after: Option<&str>) -> Result<(), StoreError> {
+    if let Some(after) = after
+        && after.parse::<u64>().is_err()
+    {
+        return Err(backend(format!(
+            "state_import_page cursor: sequence key `{after}` is not a u64"
+        )));
+    }
+    Ok(())
 }
 
 pub(super) fn optional_u64(params: &Value, key: &str) -> Result<Option<u64>, StoreError> {

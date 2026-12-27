@@ -4,6 +4,106 @@ use fl_store::FerroStore;
 use recovery_task6_support::test_support;
 use std::fs;
 
+#[path = "../../../components/FerroStore/tests/state_restore_support/mod.rs"]
+mod state_restore_support;
+
+#[test]
+fn state_restore_integrated_ferro_offline() {
+    use fl_store::recovery::{
+        CancelToken, ProfileKind,
+        backup::{PublicationOutcome, backup_offline},
+    };
+    use state_restore_support::{image_sha256, populate_ferro, verify_restored};
+
+    let fixture = Fixture::unseeded();
+    let expected = populate_ferro(&fixture.source);
+    let source_sha256 = image_sha256(&fixture.source);
+
+    let mut backup_request = fixture.backup_request();
+    backup_request.profile.kind = ProfileKind::Workspace;
+    let profile_sha256 = {
+        let owner = FerroStore::open(&fixture.source).unwrap();
+        let pin = owner
+            .capture_recovery(&backup_request.capture, &CancelToken::new())
+            .unwrap();
+        let expected = pin
+            .expectations(&backup_request.profile, &backup_request.limits)
+            .unwrap();
+        serde_json::to_value(expected).unwrap()["profile_sha256"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let lease_request = fixture.lease_request(
+        OfflineAction::Backup,
+        backup_request.operation_id,
+        profile_sha256,
+        &fixture.source,
+    );
+    let fs = fixture.filesystem();
+    let backup_lease = create_offline_lease(&lease_request, &fs, &backup_request.limits).unwrap();
+    let PublicationOutcome::Durable(bundle) =
+        backup_offline(&backup_request, &backup_lease, &fs, &CancelToken::new()).unwrap()
+    else {
+        panic!("fixture backup did not publish durably")
+    };
+    let input_sha256 = image_sha256(&bundle.path().join("image.fls"));
+    let destination = fixture.root.path().join("restored.fls");
+    assert!(!destination.exists());
+    let (request, lease) = prepare_restore_bundle(&fixture, &destination, bundle);
+    let RestoreOutcome::Installed { journal } = restore_offline(&request, &lease, &fs).unwrap()
+    else {
+        panic!("fixture image was not installed")
+    };
+    assert!(
+        FerroStore::open(&destination).is_err(),
+        "ordinary admission opened before finalize"
+    );
+    assert!(matches!(
+        fl_store::recovery::readiness::finalize_restore(
+            &journal,
+            &lease,
+            &reconciliation(&journal),
+            &fs
+        )
+        .unwrap(),
+        RestoreOutcome::Finalized { .. }
+    ));
+
+    let case = "integrated Ferro Unix import, offline backup/restore/finalize";
+    let output_sha256 = image_sha256(&destination);
+    assert_eq!(input_sha256, journal.candidate_sha256);
+    assert_eq!(
+        input_sha256, output_sha256,
+        "{case} restore changed image bytes"
+    );
+    let bytes = std::fs::metadata(&destination).unwrap().len();
+    eprintln!(
+        "{case} bytes={bytes} source_sha256={source_sha256} image_sha256={input_sha256} restored_sha256={output_sha256}"
+    );
+    verify_restored(case, &expected, &fixture.source, &destination, |path| {
+        FerroStore::open(path).unwrap()
+    });
+}
+
+#[test]
+fn state_restore_integrated_redb() {
+    use fl_store::RedbStore;
+    use state_restore_support::{copy_native_image, populate_redb, private_root, verify_restored};
+
+    let root = private_root();
+    let source = root.path().join("source.redb");
+    let image = root.path().join("image.redb");
+    let destination = root.path().join("restored.redb");
+    let case = "integrated redb embedded import, native image restore";
+
+    let expected = populate_redb(&source);
+    copy_native_image(case, &source, &image, &destination);
+    verify_restored(case, &expected, &source, &destination, |path| {
+        RedbStore::open(path).unwrap()
+    });
+}
+
 #[test]
 fn restore_completed_not_ready_stays_fenced() {
     let root = test_support::fixture_root();
