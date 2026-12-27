@@ -109,6 +109,7 @@ export function PromptRecovery({ apiClient }: { apiClient: HubApiClient }) {
           <ul className="fd-prompt-recovery-list">
             {drafts.map((draft) => {
               const { persona, session_id: sessionId, registered_at: registeredAt } = draft.registration;
+              const attempted = draft.attempted_route;
               return (
                 <li key={draft.id}>
                   <details>
@@ -117,6 +118,18 @@ export function PromptRecovery({ apiClient }: { apiClient: HubApiClient }) {
                     </summary>
                     <p>Original session <code>{sessionId}</code></p>
                     {registeredAt && <p>Route recorded <time dateTime={registeredAt}>{registeredAt}</time></p>}
+                    {attempted && (
+                      <>
+                        {attempted.session_id ? (
+                          <p>Attempted session <code>{attempted.session_id}</code>{attempted.persona && <> · {attempted.persona}</>}</p>
+                        ) : (
+                          <p>Attempted route {attempted.persona}</p>
+                        )}
+                        {attempted.registered_at && (
+                          <p>Attempted route recorded <time dateTime={attempted.registered_at}>{attempted.registered_at}</time></p>
+                        )}
+                      </>
+                    )}
                     <p>From {draft.by} · <time dateTime={draft.created_at}>{draft.created_at}</time></p>
                     <p>{draft.detail}</p>
                     <p className="fd-prompt-recovery-text">{draft.prompt}</p>
