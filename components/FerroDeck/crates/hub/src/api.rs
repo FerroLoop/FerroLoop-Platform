@@ -4137,8 +4137,15 @@ fn resolve_session_target_from_snapshot(
     // Only `id` and `persona` are read, so skip model discovery.
     let sessions =
         discover_route_sessions_without_model_info(snap, state.config.home_override.as_deref());
+    resolved_session_target(&sessions, raw_session_id)
+}
+
+fn resolved_session_target(
+    sessions: &[DiscoveredSessionSummary],
+    raw_session_id: &str,
+) -> (String, Option<String>) {
     let trimmed = raw_session_id.trim();
-    if let Some(matched) = find_session_target(&sessions, trimmed) {
+    if let Some(matched) = find_session_target(sessions, trimmed) {
         return (matched.id.clone(), matched.persona.clone());
     }
     (trimmed.to_owned(), Some(trimmed.to_ascii_lowercase()))
@@ -5265,7 +5272,16 @@ fn handle_post_session_decommission(
     };
 
     // Resolve before taking the store guard: discovery opens the store itself.
-    let discovered = resolve_session_target(state, session_id);
+    let (discovered, original_routes) = match mode {
+        DecommissionMode::Prepare => {
+            let snap = load_discovery_snapshot(state);
+            let home = state.config.home_override.as_deref();
+            let routes = lifecycle::observe_routes(home);
+            let sessions = discover_route_sessions_in(&snap, home, &routes);
+            (resolved_session_target(&sessions, session_id), Some(routes))
+        }
+        DecommissionMode::Teardown => (resolve_session_target(state, session_id), None),
+    };
     let discovered_id = discovered.0.clone();
     // Read-only discovery of what the session's transcript and brain reference; it opens the
     // store itself, so it runs before the guard below. Nothing is archived until the teardown
@@ -5285,11 +5301,11 @@ fn handle_post_session_decommission(
         Err(e) => return lifecycle_error_response(&e),
     };
     let caller = caller_of(authority);
-    let result = match mode {
-        DecommissionMode::Prepare => {
-            lifecycle::prepare_decommission(&*store, &env, &target, by, caller)
+    let result = match &original_routes {
+        Some(routes) => {
+            lifecycle::prepare_decommission_with_routes(&*store, &env, &target, by, caller, routes)
         }
-        DecommissionMode::Teardown => {
+        None => {
             // Keep the session's artifacts before the teardown lets its worktree go. Asking the
             // teardown's own gate first means a refused caller archives nothing. Best effort:
             // archive_session_artifacts logs and swallows its failures, so the teardown and its

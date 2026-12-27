@@ -916,6 +916,18 @@ pub fn prepare_decommission<S: AgentRegistry + StateStore>(
     by: &str,
     caller: Caller,
 ) -> Result<DecommissionResponse, LifecycleError> {
+    let original_routes = observe_routes(env.home_override);
+    prepare_decommission_with_routes(store, env, target, by, caller, &original_routes)
+}
+
+pub(crate) fn prepare_decommission_with_routes<S: AgentRegistry + StateStore>(
+    store: &S,
+    env: &LifecycleEnv<'_>,
+    target: &SessionTarget,
+    by: &str,
+    caller: Caller,
+    original_routes: &RouteTable,
+) -> Result<DecommissionResponse, LifecycleError> {
     // Prepare adopts an unmanaged session into a hosted record, which teardown then accepts from
     // any caller, so the adoption gate applies here too, before any side effect. Order: this
     // gate runs before the decommissioned 409 below. A Peer is refused with 403 when the agent
@@ -945,25 +957,27 @@ pub fn prepare_decommission<S: AgentRegistry + StateStore>(
     );
     let routes = observe_routes(env.home_override);
     let delivery_route = select_route_entry(&routes, Some(&target.persona), &target.session_id);
-    // An explicit native ID can identify the outgoing route even when the hosted
+    // An explicit discovered ID can identify the outgoing route even when the hosted
     // record uses a synthetic session ID. A persona-only match is delivery routing,
     // and may already point to a successor.
-    let explicit_native_id = target.raw_id == target.discovered_id
+    let explicit_discovered_id = target.raw_id == target.discovered_id
         && !target.raw_id.eq_ignore_ascii_case(&target.persona)
         && split_vendor_id(&target.raw_id).is_none();
-    let outgoing_id = if explicit_native_id {
-        &target.raw_id
+    let outgoing_id = if explicit_discovered_id {
+        target.raw_id.as_str()
     } else {
-        &target.session_id
+        target.session_id.as_str()
     };
     let matches_outgoing = |entry: &fl_wire::identity::RouteEntry| {
-        route_matches_session_id(&entry.route, outgoing_id)
-            && (!explicit_native_id || entry.persona.eq_ignore_ascii_case(&target.persona))
+        (!explicit_discovered_id || entry.persona.eq_ignore_ascii_case(&target.persona))
+            && (crate::discovery::route_session_id(&entry.persona, &entry.route) == outgoing_id
+                || route_matches_session_id(&entry.route, outgoing_id))
     };
-    let original_route = delivery_route
+    let original_route = original_routes
+        .get(&target.persona)
         .filter(|entry| matches_outgoing(entry))
         .or_else(|| {
-            routes
+            original_routes
                 .entries
                 .values()
                 .find(|entry| matches_outgoing(entry))
@@ -1525,6 +1539,51 @@ mod tests {
             AgentStatus::Active
         );
         assert!(RouteTable::load(Some(&routes)).get("felicity").is_some());
+    }
+
+    #[test]
+    fn deferred_prepare_retains_the_outgoing_snapshot_after_a_same_id_rebind() {
+        let store = MemStore::default();
+        let home = TempDir::new().unwrap();
+        let env = env(&home);
+        spin_up(
+            &store,
+            &env,
+            &req("felicity", "assistant", "claude"),
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap();
+        let route_file = webhook_route_file(home.path(), "felicity");
+        let original_routes = observe_routes(env.home_override);
+        let id = "webhook-felicity";
+        let target =
+            SessionTarget::resolve(&store, id, Some((id.into(), Some("felicity".into())))).unwrap();
+
+        let mut rebound_routes = original_routes.clone();
+        rebound_routes.upsert(
+            "felicity",
+            VendorRoute::Webhook {
+                socket_path: home.path().join("replacement.sock"),
+            },
+            At::from_unix_millis(2),
+        );
+        rebound_routes.save(Some(&route_file)).unwrap();
+        let out = prepare_decommission_with_routes(
+            &store,
+            &env,
+            &target,
+            "owner",
+            Caller::Owner,
+            &original_routes,
+        )
+        .unwrap();
+        let registration = serde_json::to_value(out.deferred_registration.unwrap()).unwrap();
+        assert_eq!(registration["session_id"], id);
+        assert_eq!(
+            registration["registered_at"],
+            At::from_unix_millis(1).to_string()
+        );
     }
 
     #[test]

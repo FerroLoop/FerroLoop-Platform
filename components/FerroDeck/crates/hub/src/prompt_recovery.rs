@@ -6,7 +6,7 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use fl_wire::identity::{RouteEntry, VendorRoute};
+use fl_wire::identity::RouteEntry;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
@@ -52,37 +52,25 @@ pub(crate) struct RouteEvidence {
 
 impl RouteEvidence {
     pub(crate) fn attempted(entry: &RouteEntry) -> Self {
-        let native_id = match &entry.route {
-            VendorRoute::Agy {
-                conversation_id, ..
-            } => Some(conversation_id),
-            VendorRoute::Codex { thread_id, .. } => Some(thread_id),
-            VendorRoute::Claude { session_id, .. }
-            | VendorRoute::Muse { session_id, .. }
-            | VendorRoute::Grok { session_id, .. } => Some(session_id),
-            VendorRoute::Webhook { .. } => None,
-        };
         Self {
             persona: Some(entry.persona.clone()),
-            session_id: native_id.cloned(),
+            session_id: Some(
+                crate::discovery::route_session_id(&entry.persona, &entry.route).into_owned(),
+            ),
             registered_at: (entry.updated_at.unix_millis() != 0)
                 .then(|| entry.updated_at.to_string()),
         }
     }
 
     fn capture(session_id: &str, persona: Option<&str>, entry: Option<&RouteEntry>) -> Self {
-        let mut evidence = match entry {
+        match entry {
             Some(entry) => Self::attempted(entry),
             None => Self {
                 persona: persona.map(str::to_owned),
-                session_id: None,
+                session_id: Some(session_id.to_owned()),
                 registered_at: None,
             },
-        };
-        if evidence.session_id.is_none() {
-            evidence.session_id = Some(session_id.to_owned());
         }
-        evidence
     }
 }
 
@@ -131,6 +119,19 @@ impl Draft {
     }
 }
 
+fn canonical_if_present(path: &Path) -> io::Result<Option<PathBuf>> {
+    match fs::canonicalize(path) {
+        Ok(path) => Ok(Some(path)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => match fs::symlink_metadata(path) {
+            Err(missing) if missing.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(other) => Err(other),
+            // A dangling link or a concurrent change requires another canonical lookup.
+            Ok(_) => fs::canonicalize(path).map(Some),
+        },
+        Err(err) => Err(err),
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Recovery {
     store_path: PathBuf,
@@ -138,27 +139,42 @@ pub(crate) struct Recovery {
 }
 
 impl Recovery {
-    pub(crate) fn new(store: &Path) -> io::Result<Self> {
-        let store_path = match fs::canonicalize(store) {
-            Ok(path) => path,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                // An absent database can be created under an existing physical parent.
-                // A dangling link or inaccessible parent cannot establish that identity.
-                match fs::symlink_metadata(store) {
-                    Err(missing) if missing.kind() == io::ErrorKind::NotFound => {}
-                    Err(other) => return Err(other),
-                    Ok(_) => return fs::canonicalize(store).map(Self::for_store_path),
-                }
-                let name = store.file_name().ok_or(err)?;
-                let parent = store
-                    .parent()
-                    .filter(|path| !path.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."));
-                fs::canonicalize(parent)?.join(name)
-            }
-            Err(err) => return Err(err),
+    /// An absent parent cannot name a physical recovery directory yet.
+    pub(crate) fn resolve(store: &Path) -> io::Result<Option<Self>> {
+        let store = if store.is_absolute() {
+            store.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(store)
         };
-        Ok(Self::for_store_path(store_path))
+        if let Some(path) = canonical_if_present(&store)? {
+            if !fs::metadata(&path)?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Store is not a regular file",
+                ));
+            }
+            return Ok(Some(Self::for_store_path(path)));
+        }
+        let (Some(parent), Some(name)) = (store.parent(), store.file_name()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Store path",
+            ));
+        };
+        if let Some(path) = canonical_if_present(parent)? {
+            return Ok(Some(Self::for_store_path(path.join(name))));
+        }
+        // ENOENT can also mean a dangling ancestor link. Check each ancestor up
+        // to an existing one before treating the destination as simply absent.
+        for ancestor in parent.ancestors().skip(1) {
+            if canonical_if_present(ancestor)?.is_some() {
+                return Ok(None);
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "Store parent identity unavailable",
+        ))
     }
 
     fn for_store_path(store_path: PathBuf) -> Self {
@@ -358,7 +374,10 @@ pub(crate) fn handle(
         return HttpResponse::json(403, json!({ "error": "owner access required" }));
     }
     match (req.method.as_str(), segments) {
-        ("GET", []) => match state.prompt_recovery().and_then(Recovery::list) {
+        ("GET", []) => match state
+            .resolve_prompt_recovery()
+            .and_then(|recovery| recovery.map_or_else(|| Ok(Vec::new()), Recovery::list))
+        {
             Ok(drafts) => HttpResponse::json(200, json!({ "drafts": drafts }))
                 .with_header("Cache-Control", "no-store"),
             Err(err) => storage_error(err),
@@ -374,10 +393,9 @@ pub(crate) fn handle(
                 );
             };
             let id = id.to_string();
-            match state
-                .prompt_recovery()
-                .and_then(|recovery| recovery.dismiss(&id, review))
-            {
+            match state.resolve_prompt_recovery().and_then(|recovery| {
+                recovery.map_or_else(|| Ok(false), |recovery| recovery.dismiss(&id, review))
+            }) {
                 Ok(true) => HttpResponse::json(200, json!({ "id": id })),
                 Ok(false) => HttpResponse::json(
                     409,
