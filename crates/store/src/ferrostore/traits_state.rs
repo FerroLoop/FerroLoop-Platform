@@ -60,15 +60,13 @@ fn append_state_revision(
     importing: bool,
 ) -> Result<u64, StoreError> {
     let seq = doc::bump_meta(txn, NEXT_STATE_REV)?;
-    let key = doc::key_u64(seq);
-    // The import's history filter can omit an unrelated row at this slot.
-    // Reading the slot also detects a concurrent raw put at commit.
-    if importing && txn.get(STATE_REVISIONS, &key).is_some() {
+    // An unrelated revision can occupy this numeric slot under a legacy key.
+    if importing && doc::import_slot_occupied(txn, seq, None)? {
         return Err(StoreError::InvalidState(format!(
             "State revision sequence `{seq}` is already occupied"
         )));
     }
-    doc::put_json(txn, STATE_REVISIONS, &key, rev)?;
+    doc::put_json(txn, STATE_REVISIONS, &doc::key_u64(seq), rev)?;
     doc::put_json(txn, STATE_REVISION_IDS, rev.revision_id.as_str(), &seq)?;
     Ok(seq)
 }
@@ -183,20 +181,22 @@ fn apply_imported_state_revision(
             let ids = [existing_id.as_str().to_owned()].into();
             for (seq, source, mut stored) in doc::import_state_history(txn, ids, u64::MAX)? {
                 let destination = doc::key_u64(seq);
-                // A legacy physical key may differ from the canonical slot.
-                // Pin the destination even when its row is outside the history filter.
-                if source != destination
-                    && let Some(row) = txn.get(STATE_REVISIONS, &destination)
-                    && !serde_json::from_value::<StateRevision>(row).is_ok_and(|mut row| {
-                        if row.entry_id == rev.entry_id {
-                            row.entry_id = stored.entry_id.clone();
-                        }
-                        row == stored
-                    })
-                {
-                    return Err(StoreError::InvalidState(format!(
-                        "State revision sequence `{seq}` is already occupied"
-                    )));
+                if source != destination {
+                    let competing_legacy = doc::import_slot_occupied(txn, seq, Some(&source))?;
+                    let different_canonical =
+                        txn.get(STATE_REVISIONS, &destination).is_some_and(|row| {
+                            !serde_json::from_value::<StateRevision>(row).is_ok_and(|mut row| {
+                                if row.entry_id == rev.entry_id {
+                                    row.entry_id = stored.entry_id.clone();
+                                }
+                                row == stored
+                            })
+                        });
+                    if competing_legacy || different_canonical {
+                        return Err(StoreError::InvalidState(format!(
+                            "State revision sequence `{seq}` is already occupied"
+                        )));
+                    }
                 }
                 stored.entry_id = rev.entry_id.clone();
                 doc::put_json(txn, STATE_REVISIONS, &destination, &stored)?;

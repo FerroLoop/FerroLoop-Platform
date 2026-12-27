@@ -168,6 +168,12 @@ pub(super) enum ReadKey {
         through: u64,
         after: Option<String>,
     },
+    /// Whether the next append or a legacy relocation has an occupied slot.
+    StateImportSlot {
+        seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        legacy_source: Option<String>,
+    },
     /// The ids whose top-level `field` matches `value`, ascending.
     Query {
         collection: String,
@@ -191,6 +197,7 @@ impl ReadKey {
             Self::Get { .. } => "get",
             Self::Scan { .. } => "scan",
             Self::StateImportPage { .. } => "state_import_page",
+            Self::StateImportSlot { .. } => "state_import_slot",
             Self::Query { .. } => "query",
             Self::Columns { .. } => "table_columns",
             Self::VectorParams { .. } => "vector",
@@ -206,7 +213,7 @@ impl ReadKey {
             | Self::Scan { collection }
             | Self::Query { collection, .. }
             | Self::GetVector { collection, .. } => collection,
-            Self::StateImportPage { .. } => doc::STATE_REVISIONS,
+            Self::StateImportPage { .. } | Self::StateImportSlot { .. } => doc::STATE_REVISIONS,
             Self::Columns { name } | Self::VectorParams { name } => name,
             Self::Inventory => "*",
         }
@@ -234,6 +241,9 @@ fn eval(state: &DocState, key: &ReadKey) -> Result<Value, StoreError> {
             through,
             after,
         } => return state_import_page(state, ids, *through, after.as_deref()),
+        ReadKey::StateImportSlot { seq, legacy_source } => Value::Bool(
+            doc::import_slot_occupied_in(state, *seq, legacy_source.as_deref()),
+        ),
         ReadKey::Query {
             collection,
             field,
@@ -668,6 +678,16 @@ pub(super) fn parse_key(value: Option<&Value>) -> Result<ReadKey, StoreError> {
         ReadKey::deserialize(value).map_err(|err| backend(format!("read primitive: {err}")))?;
     if let ReadKey::StateImportPage { after, .. } = &key {
         validate_import_page_cursor(after.as_deref())?;
+    }
+    if let ReadKey::StateImportSlot {
+        seq,
+        legacy_source: Some(source),
+    } = &key
+        && (source.parse::<u64>() != Ok(*seq) || source == &doc::key_u64(*seq))
+    {
+        return Err(backend(
+            "state_import_slot source does not spell the requested sequence as a legacy key",
+        ));
     }
     Ok(key)
 }

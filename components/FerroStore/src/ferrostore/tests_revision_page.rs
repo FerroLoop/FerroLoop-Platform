@@ -690,8 +690,13 @@ fn state_import_relocates_a_lineage_above_the_scan_limit() {
     assert!(history[4].parent_revisions.contains(&next.revision_id));
 }
 
+const IMPORT_SLOT: &str = "state_import_slot";
 const IMPORT_PAGE: &str = "state_import_page";
 const IMPORT_PAGES: &str = "state_import_pages";
+const LEGACY_IMPORT_SLOT_ERROR: &str = concat!(
+    "read primitive: unknown variant `state_import_slot`, expected one of ",
+    "`get`, `scan`, `query`, `columns`, `vector_params`, `get_vector`, `inventory`",
+);
 const LEGACY_IMPORT_PAGE_ERROR: &str = concat!(
     "read primitive: unknown variant `state_import_page`, expected one of ",
     "`get`, `scan`, `query`, `columns`, `vector_params`, `get_vector`, `inventory`",
@@ -847,7 +852,13 @@ fn state_import_page_validates_changes_inside_its_lineage() {
 
 #[test]
 fn state_import_refuses_an_occupied_sequence_without_partial_writes() {
-    for synthetic_merge in [false, true] {
+    for (synthetic_merge, prefix) in [
+        (false, ""),
+        (true, ""),
+        (false, "+"),
+        (true, "00"),
+        (false, "+00"),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("import.sock");
         let store = FerroStore::in_memory();
@@ -870,6 +881,7 @@ fn state_import_refuses_an_occupied_sequence_without_partial_writes() {
             .as_u64()
             .unwrap();
         let occupied_seq = counter + 2;
+        let occupied_key = format!("{prefix}{occupied_seq}");
         let occupied = json!(later_revision(&unrelated));
         let server = FerroStoreServer::bind_unix(&socket, store).unwrap();
         let live = server.store();
@@ -894,7 +906,8 @@ fn state_import_refuses_an_occupied_sequence_without_partial_writes() {
                             if commits.is_empty() {
                                 first_pin = params["session"].clone();
                                 assert!(first_pin.is_u64());
-                                put_row(live, occupied_seq, &occupied);
+                                live.put_doc(doc::STATE_REVISIONS, &occupied_key, &occupied)
+                                    .unwrap();
                             }
                             let result = upstream.call(method, params.clone()).unwrap();
                             commits.push(result["committed"].as_bool().unwrap());
@@ -923,7 +936,11 @@ fn state_import_refuses_an_occupied_sequence_without_partial_writes() {
             |client| client.import_state_revisions(&incoming, At::from_unix_millis(5)),
         );
 
-        assert_eq!(commits, [false], "synthetic merge: {synthetic_merge}");
+        assert_eq!(
+            commits,
+            [false],
+            "occupied key: {occupied_key}, synthetic merge: {synthetic_merge}"
+        );
         assert!(retry_closed);
         assert!(
             matches!(error, Err(StoreError::InvalidState(ref message))
@@ -931,8 +948,7 @@ fn state_import_refuses_an_occupied_sequence_without_partial_writes() {
             "{error:?}"
         );
         assert_eq!(
-            live.get_doc(doc::STATE_REVISIONS, &occupied_seq.to_string())
-                .unwrap(),
+            live.get_doc(doc::STATE_REVISIONS, &occupied_key).unwrap(),
             Some(occupied)
         );
         assert!(
@@ -940,6 +956,13 @@ fn state_import_refuses_an_occupied_sequence_without_partial_writes() {
                 .unwrap()
                 .is_none()
         );
+        if !prefix.is_empty() {
+            assert!(
+                live.get_doc(doc::STATE_REVISIONS, &occupied_seq.to_string())
+                    .unwrap()
+                    .is_none()
+            );
+        }
         for row in incoming {
             assert!(
                 live.get_doc(doc::STATE_REVISION_IDS, row.revision_id.as_str())
@@ -959,6 +982,42 @@ fn state_import_refuses_an_occupied_sequence_without_partial_writes() {
             live.state_revisions(&target.entry_id).unwrap(),
             original_history
         );
+    }
+}
+
+#[test]
+fn state_import_refuses_a_preexisting_noncanonical_sequence_without_partial_writes() {
+    for key in ["+3", "003", "+003"] {
+        let store = FerroStore::in_memory();
+        let target = seed(&store, "target");
+        let unrelated = seed(&store, "unrelated");
+        let incoming = later_revision(&target);
+        let occupied = json!(later_revision(&unrelated));
+        store.put_doc(doc::STATE_REVISIONS, key, &occupied).unwrap();
+        let before = store.last_seq().unwrap();
+
+        let error = store
+            .import_state_revisions(std::slice::from_ref(&incoming), At::from_unix_millis(4))
+            .unwrap_err();
+
+        assert!(
+            matches!(error, StoreError::InvalidState(ref message)
+                if message.contains("sequence `3` is already occupied")),
+            "{error:?}"
+        );
+        assert_eq!(store.last_seq().unwrap(), before);
+        assert_eq!(
+            store.get_doc(doc::STATE_REVISIONS, key).unwrap(),
+            Some(occupied)
+        );
+        assert!(store.get_doc(doc::STATE_REVISIONS, "3").unwrap().is_none());
+        assert!(
+            store
+                .get_doc(doc::STATE_REVISION_IDS, incoming.revision_id.as_str())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(store.state_revisions(&target.entry_id).unwrap(), [target]);
     }
 }
 
@@ -1053,12 +1112,14 @@ fn state_import_legacy_server_validates_the_scan_on_the_original_pin() {
                 if !pin.is_null() {
                     assert_eq!(params["session"], pin);
                 }
-                if params["read"]["p"] == IMPORT_PAGE {
+                if params["read"]["p"] == IMPORT_SLOT {
+                    assert!(pin.is_u64());
                     assert!(!attempted);
                     attempted = true;
-                    reject(wire, &request, LEGACY_IMPORT_PAGE_ERROR);
+                    reject(wire, &request, LEGACY_IMPORT_SLOT_ERROR);
                     continue;
                 }
+                assert_ne!(params["read"]["p"], IMPORT_PAGE);
                 if method == "commit_txn" {
                     let reads = params["reads"].as_array().unwrap();
                     assert!(reads.iter().any(|read| {
@@ -1067,7 +1128,7 @@ fn state_import_legacy_server_validates_the_scan_on_the_original_pin() {
                     }));
                     assert!(!reads.iter().any(|read| {
                         let tag = &read["read"]["p"];
-                        tag == IMPORT_PAGE || tag == IMPORT_PAGES
+                        tag == IMPORT_SLOT || tag == IMPORT_PAGE || tag == IMPORT_PAGES
                     }));
                 }
                 let result = upstream.call(method, params.clone()).unwrap();
@@ -1205,46 +1266,66 @@ fn state_import_page_loses_read_set_when_a_row_grows_past_the_frame_limit() {
 }
 
 #[test]
-fn state_import_near_legacy_error_is_propagated_without_scanning() {
+fn state_import_refuses_near_legacy_errors_and_exact_errors_after_a_slot_read() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("import.sock");
     let store = FerroStore::in_memory();
     let target = seed(&store, "target");
     let incoming = later_revision(&target);
     let _server = FerroStoreServer::bind_unix(&socket, store).unwrap();
-    let near_match = format!("{LEGACY_IMPORT_PAGE_ERROR}; unexpected suffix");
-    let error = with_peer(
-        dir.path(),
-        |wire| {
-            let upstream = connect_unix(socket.to_str().unwrap()).unwrap();
-            loop {
-                let Incoming::Value(request) = wire.read_value(MAX_FRAME_BYTES as usize).unwrap()
-                else {
-                    panic!("expected an import request");
-                };
-                let method = request["method"].as_str().unwrap();
-                let params = &request["params"];
-                if method == "close_session" {
-                    break;
-                }
-                assert_eq!(method, "txn_read");
-                match params["read"]["p"].as_str().unwrap() {
-                    IMPORT_PAGE => reject(wire, &request, &near_match),
-                    "scan" if params["read"]["collection"] == doc::STATE_REVISIONS => {
-                        reject(wire, &request, "unexpected fallback to scan");
+    for (tag, failure) in [
+        (
+            IMPORT_SLOT,
+            format!("{LEGACY_IMPORT_SLOT_ERROR}; unexpected suffix"),
+        ),
+        (IMPORT_PAGE, LEGACY_IMPORT_PAGE_ERROR.to_owned()),
+    ] {
+        let error = with_peer(
+            dir.path(),
+            |wire| {
+                let upstream = connect_unix(socket.to_str().unwrap()).unwrap();
+                let mut slot_read = false;
+                loop {
+                    let Incoming::Value(request) =
+                        wire.read_value(MAX_FRAME_BYTES as usize).unwrap()
+                    else {
+                        panic!("expected an import request");
+                    };
+                    let method = request["method"].as_str().unwrap();
+                    let params = &request["params"];
+                    if method == "close_session" {
+                        break;
                     }
-                    _ => reply(
-                        wire,
-                        &request,
-                        upstream.call(method, params.clone()).unwrap(),
-                    ),
+                    assert_eq!(method, "txn_read");
+                    let primitive = params["read"]["p"].as_str().unwrap();
+                    if primitive == tag {
+                        assert_eq!(slot_read, tag == IMPORT_PAGE);
+                        reject(wire, &request, &failure);
+                    } else {
+                        assert!(
+                            primitive != "scan"
+                                || params["read"]["collection"] != doc::STATE_REVISIONS,
+                            "unexpected fallback to scan"
+                        );
+                        reply(
+                            wire,
+                            &request,
+                            upstream.call(method, params.clone()).unwrap(),
+                        );
+                        slot_read |= primitive == IMPORT_SLOT;
+                    }
                 }
-            }
-        },
-        |client| client.import_state_revisions(&[incoming], At::from_unix_millis(4)),
-    )
-    .unwrap_err();
-    assert!(error.to_string().contains(&near_match), "{error}");
+            },
+            |client| {
+                client.import_state_revisions(
+                    std::slice::from_ref(&incoming),
+                    At::from_unix_millis(4),
+                )
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(&failure), "{error}");
+    }
 }
 
 #[test]
@@ -1945,10 +2026,10 @@ fn state_import_legacy_overflow_refuses_on_the_original_pin() {
                     break;
                 }
                 assert_eq!(method, "txn_read");
-                if params["read"]["p"] == IMPORT_PAGE {
+                if params["read"]["p"] == IMPORT_SLOT {
                     assert!(pin.is_u64());
                     assert_eq!(params["session"], pin);
-                    reject(wire, &request, LEGACY_IMPORT_PAGE_ERROR);
+                    reject(wire, &request, LEGACY_IMPORT_SLOT_ERROR);
                     continue;
                 }
                 if params["read"]["p"] == "scan" {

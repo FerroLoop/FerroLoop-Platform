@@ -46,15 +46,13 @@ fn append_state_revision(
     importing: bool,
 ) -> Result<u64, StoreError> {
     let seq = doc::bump_meta(txn, NEXT_STATE_REV)?;
-    let key = doc::key_u64(seq);
-    // The import's history filter can omit an unrelated row at this slot.
-    // Reading the slot also detects a concurrent raw put at commit.
-    if importing && txn.get(STATE_REVISIONS, &key).is_some() {
+    // An unrelated revision can occupy this numeric slot under a legacy key.
+    if importing && doc::import_slot_occupied(txn, seq, None)? {
         return Err(StoreError::InvalidState(format!(
             "State revision sequence `{seq}` is already occupied"
         )));
     }
-    doc::put_json(txn, STATE_REVISIONS, &key, rev)?;
+    doc::put_json(txn, STATE_REVISIONS, &doc::key_u64(seq), rev)?;
     doc::put_json(txn, STATE_REVISION_IDS, rev.revision_id.as_str(), &seq)?;
     Ok(seq)
 }
