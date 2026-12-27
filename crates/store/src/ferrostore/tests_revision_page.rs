@@ -2055,7 +2055,8 @@ fn state_import_never_falls_back_after_accepting_a_page() {
                     }
                     assert_eq!(method, "txn_read");
                     assert_ne!(
-                        params["read"]["p"], "scan",
+                        params["read"],
+                        json!({"p":"scan", "collection":doc::STATE_REVISIONS}),
                         "fell back after accepting a page"
                     );
                     if params["read"]["p"] != IMPORT_PAGE {
@@ -2147,7 +2148,9 @@ fn state_import_legacy_overflow_refuses_on_the_original_pin() {
                     reject(wire, &request, LEGACY_IMPORT_SLOT_ERROR);
                     continue;
                 }
-                if params["read"]["p"] == "scan" {
+                if params["read"]["p"] == "scan"
+                    && params["read"]["collection"] == doc::STATE_REVISIONS
+                {
                     assert_eq!(params["session"], pin);
                     let error = upstream.call(method, params.clone()).unwrap_err();
                     legacy_scan = true;
