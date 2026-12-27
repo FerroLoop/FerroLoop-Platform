@@ -32,16 +32,8 @@ pub struct Fixture {
 }
 impl Fixture {
     pub fn new() -> Self {
-        let root = test_support::fixture_root();
-        let source = root.path().join("source.fls");
-        let backups = root.path().join("backups");
-        fs::create_dir(&backups).unwrap();
-        fs::set_permissions(
-            &backups,
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        )
-        .unwrap();
-        let owner = FerroStore::open(&source).unwrap();
+        let fixture = Self::unseeded();
+        let owner = FerroStore::open(&fixture.source).unwrap();
         // Real append history, never padding or a metadata accounting exemption.
         for n in 0..160 {
             owner
@@ -52,7 +44,18 @@ impl Fixture {
                 )
                 .unwrap();
         }
-        drop(owner);
+        fixture
+    }
+    pub fn unseeded() -> Self {
+        let root = test_support::fixture_root();
+        let source = root.path().join("source.fls");
+        let backups = root.path().join("backups");
+        fs::create_dir(&backups).unwrap();
+        fs::set_permissions(
+            &backups,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
         Self {
             root,
             source,
