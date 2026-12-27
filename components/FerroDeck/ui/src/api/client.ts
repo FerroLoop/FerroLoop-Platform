@@ -29,6 +29,7 @@ import {
   type PrMergeResponse,
   type PromptAttachment,
   type PromptRequest,
+  type PromptRecoveryDraft,
   type PromptResponse,
   type PrReviewRequest,
   type PrReviewResponse,
@@ -877,6 +878,21 @@ export class HubApiClient {
     return this.request<SessionQueueResponse>(
       `/api/v1/sessions/${encodeURIComponent(sessionId)}/queue`,
     );
+  }
+
+  public async getPromptRecovery(signal?: AbortSignal): Promise<{ drafts: PromptRecoveryDraft[] }> {
+    return this.request("/api/v1/prompt-recovery", { signal });
+  }
+
+  public async dismissPromptRecovery(
+    draft: PromptRecoveryDraft,
+    signal?: AbortSignal,
+  ): Promise<{ id: string }> {
+    return this.request(`/api/v1/prompt-recovery/${encodeURIComponent(draft.id)}/dismiss`, {
+      method: "POST",
+      body: JSON.stringify({ registration: draft.registration.id, version: draft.version }),
+      signal,
+    });
   }
 
   public async clearSession(

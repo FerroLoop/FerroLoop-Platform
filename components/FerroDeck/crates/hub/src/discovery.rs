@@ -1,6 +1,7 @@
 //! Host session & transcript discovery, git worktree & diff inspection, and Cargo
 //! workspace architecture conformance scanning (spec §1.3, §3.2, §3.3).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -241,7 +242,7 @@ pub fn discover_sessions_from_snapshot(
     snap: &DiscoveryStoreSnapshot,
     home_override: Option<&Path>,
 ) -> Vec<DiscoveredSessionSummary> {
-    discover_sessions_impl(snap, home_override, true)
+    discover_sessions_impl(snap, home_override, true, None)
 }
 
 /// Discover sessions like [`discover_sessions_from_snapshot`], but leave `model`,
@@ -252,7 +253,33 @@ pub fn discover_route_sessions_without_model_info(
     snap: &DiscoveryStoreSnapshot,
     home_override: Option<&Path>,
 ) -> Vec<DiscoveredSessionSummary> {
-    discover_sessions_impl(snap, home_override, false)
+    discover_sessions_impl(snap, home_override, false, None)
+}
+
+/// Resolve prompt aliases against the same route observation used for registration capture.
+pub(crate) fn discover_route_sessions_in(
+    snap: &DiscoveryStoreSnapshot,
+    home_override: Option<&Path>,
+    routes: &RouteTable,
+) -> Vec<DiscoveredSessionSummary> {
+    discover_sessions_impl(snap, home_override, false, Some(routes))
+}
+
+/// The ID exposed by session discovery for a route, including routes without a native ID.
+pub(crate) fn route_session_id<'a>(persona: &str, route: &'a VendorRoute) -> Cow<'a, str> {
+    match route {
+        VendorRoute::Claude {
+            pid, session_id, ..
+        } if session_id.trim().is_empty() => Cow::Owned(format!("claude-{persona}-{pid}")),
+        VendorRoute::Claude { session_id, .. }
+        | VendorRoute::Muse { session_id, .. }
+        | VendorRoute::Grok { session_id, .. } => Cow::Borrowed(session_id),
+        VendorRoute::Agy {
+            conversation_id, ..
+        } => Cow::Borrowed(conversation_id),
+        VendorRoute::Codex { thread_id, .. } => Cow::Borrowed(thread_id),
+        VendorRoute::Webhook { .. } => Cow::Owned(format!("webhook-{persona}")),
+    }
 }
 
 /// Shared body of [`discover_sessions_from_snapshot`]. `with_model_info` is false for
@@ -262,15 +289,24 @@ fn discover_sessions_impl(
     snap: &DiscoveryStoreSnapshot,
     home_override: Option<&Path>,
     with_model_info: bool,
+    routes: Option<&RouteTable>,
 ) -> Vec<DiscoveredSessionSummary> {
     let mut out = Vec::new();
     let mut agy_endpoints: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
     let mut seen_ids = BTreeSet::new();
 
-    let route_override =
-        home_override.map(|h| h.join(".cache").join("agent-bus").join("routes.json"));
-    let mut routes = RouteTable::load(route_override.as_deref());
-    routes.discover_routes(home_override, stamp::now());
+    let discovered;
+    let routes = match routes {
+        Some(routes) => routes,
+        None => {
+            let route_override =
+                home_override.map(|h| h.join(".cache").join("agent-bus").join("routes.json"));
+            let mut table = RouteTable::load(route_override.as_deref());
+            table.discover_routes(home_override, stamp::now());
+            discovered = table;
+            &discovered
+        }
+    };
 
     let home = home_override
         .map(Path::to_path_buf)
@@ -285,19 +321,13 @@ fn discover_sessions_impl(
     });
 
     for (persona, entry) in ordered_routes {
-        let (adapter, raw_id, cwd, transcript_path) = match &entry.route {
-            VendorRoute::Claude {
-                pid, session_id, ..
-            } => {
-                let id = if session_id.trim().is_empty() {
-                    format!("claude-{persona}-{pid}")
-                } else {
-                    session_id.clone()
-                };
+        let raw_id = route_session_id(persona, &entry.route).into_owned();
+        let (adapter, cwd, transcript_path) = match &entry.route {
+            VendorRoute::Claude { .. } => {
                 let tpath = home
                     .as_deref()
-                    .and_then(|h| find_transcript_file_in_home(h, &id));
-                ("claude", id, None, tpath)
+                    .and_then(|h| find_transcript_file_in_home(h, &raw_id));
+                ("claude", None, tpath)
             }
             VendorRoute::Agy {
                 conversation_id,
@@ -323,7 +353,7 @@ fn discover_sessions_impl(
                             .join("transcript.jsonl");
                         p.is_file().then(|| p.display().to_string())
                     });
-                ("antigravity", conversation_id.clone(), None, tpath)
+                ("antigravity", None, tpath)
             }
             VendorRoute::Codex { thread_id, cwd } => {
                 let tpath = home
@@ -331,7 +361,6 @@ fn discover_sessions_impl(
                     .and_then(|h| find_transcript_file_in_home(h, thread_id));
                 (
                     "codex",
-                    thread_id.clone(),
                     cwd.as_ref().map(|p| p.display().to_string()),
                     tpath,
                 )
@@ -342,12 +371,7 @@ fn discover_sessions_impl(
                 let tpath = home
                     .as_deref()
                     .and_then(|h| find_transcript_file_in_home(h, session_id));
-                (
-                    "muse",
-                    session_id.clone(),
-                    cwd.as_ref().map(|p| p.display().to_string()),
-                    tpath,
-                )
+                ("muse", cwd.as_ref().map(|p| p.display().to_string()), tpath)
             }
             VendorRoute::Grok {
                 session_id, cwd, ..
@@ -355,19 +379,11 @@ fn discover_sessions_impl(
                 let tpath = home
                     .as_deref()
                     .and_then(|h| find_transcript_file_in_home(h, session_id));
-                (
-                    "grok",
-                    session_id.clone(),
-                    cwd.as_ref().map(|p| p.display().to_string()),
-                    tpath,
-                )
+                ("grok", cwd.as_ref().map(|p| p.display().to_string()), tpath)
             }
-            VendorRoute::Webhook { socket_path } => (
-                "webhook",
-                format!("webhook-{persona}"),
-                Some(socket_path.display().to_string()),
-                None,
-            ),
+            VendorRoute::Webhook { socket_path } => {
+                ("webhook", Some(socket_path.display().to_string()), None)
+            }
         };
 
         if seen_ids.insert(raw_id.clone()) {
@@ -1743,7 +1759,7 @@ pub fn read_session_context_usage_from_snapshot(
         return None;
     }
 
-    let sessions = discover_sessions_impl(snap, home_override, false);
+    let sessions = discover_route_sessions_without_model_info(snap, home_override);
     let mut tpath_opt = sessions
         .iter()
         .find(|s| s.id == trimmed || s.persona.as_deref() == Some(trimmed))
@@ -1973,7 +1989,7 @@ pub fn read_session_transcript_from_snapshot(
         return Vec::new();
     }
 
-    let sessions = discover_sessions_impl(snap, home_override, false);
+    let sessions = discover_route_sessions_without_model_info(snap, home_override);
     for s in &sessions {
         if (s.id == trimmed || s.persona.as_deref() == Some(trimmed))
             && let Some(ref tpath) = s.transcript_path

@@ -2,7 +2,7 @@
 #![cfg(unix)]
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -2040,6 +2040,13 @@ fn hydration_status_delayed_start_remains_unconfirmed_after_initialization() {
     hydration_waiting_child_stays_unconfirmed(false);
 }
 
+fn publish_fixture_file(root: &Path, name: &str, contents: impl AsRef<[u8]>) {
+    // Readers treat the final path's existence as a signal that its contents are ready.
+    let mut temporary = tempfile::NamedTempFile::new_in(root).unwrap();
+    temporary.write_all(contents.as_ref()).unwrap();
+    temporary.persist(root.join(name)).unwrap();
+}
+
 #[test]
 fn hosted_claude_resume_hook_child() {
     let Some(root) = std::env::var_os("FL_TEST_CLAUDE_RESUME_ROOT").map(std::path::PathBuf::from)
@@ -2059,11 +2066,11 @@ fn hosted_claude_resume_hook_child() {
         .unwrap();
     std::fs::write(root.join("hook_stdout"), output.stdout).unwrap();
     std::fs::write(root.join("hook_stderr"), output.stderr).unwrap();
-    std::fs::write(
-        root.join("hook_status"),
+    publish_fixture_file(
+        &root,
+        "hook_status",
         output.status.code().unwrap().to_string(),
-    )
-    .unwrap();
+    );
     let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
 }
 
@@ -2083,9 +2090,11 @@ fn claude_resume_and_child_env_isolation_prevent_session_start_hook_from_hijacki
         "#!/bin/sh\n\
              root=$(dirname \"$0\")\n\
              printf '%s\\n' \"$@\" > \"$root/arguments\"\n\
+             env_tmp=$(mktemp \"$root/.child_env.XXXXXX\") || exit 1\n\
              printf 'AGENT_PERSONA=%s\\nAGENT_NAME=%s\\nFL_HOSTED_ID=%s\\nAGENT_HYDRATION_GENERATION=%s\\nDISABLE_AUTOUPDATER=%s\\n' \\\n\
                \"${AGENT_PERSONA:-<unset>}\" \"${AGENT_NAME:-<unset>}\" \"${FL_HOSTED_ID:-<unset>}\" \"${AGENT_HYDRATION_GENERATION:-<unset>}\" \"${DISABLE_AUTOUPDATER:-<unset>}\" \\\n\
-               > \"$root/child_env\"\n\
+               > \"$env_tmp\" || exit 1\n\
+             mv -f \"$env_tmp\" \"$root/child_env\" || exit 1\n\
              case \" $* \" in\n\
                *\" --resume \"*)\n\
                  if [ -f \"$root/hook_payload.json\" ]; then\n\
@@ -2205,6 +2214,30 @@ fn claude_resume_and_child_env_isolation_prevent_session_start_hook_from_hijacki
         ),
     )
     .unwrap();
+
+    use fl_core::MessageStore;
+    use fl_core::ferrowire::{
+        DeliveryStatus, MessageKind, MessageUrgency, SendWireArgs, WireAddress,
+    };
+    let (message, _) = fl_store::open_store(&db_path)
+        .unwrap()
+        .send_wire(SendWireArgs {
+            id: None,
+            sender_id: None,
+            sender_name: "owner".into(),
+            sender_host: None,
+            to: WireAddress::AgentName("ada".into()),
+            kind: MessageKind::Mail,
+            urgency: MessageUrgency::Normal,
+            durable: true,
+            subject: "Awaiting Ada's resumed launch".into(),
+            body: "Only Ada should receive this.".into(),
+            reply_to: None,
+            thread_id: None,
+            deadline_at: None,
+            at: fl_exec::stamp::now(),
+        })
+        .unwrap();
 
     // Seed `feira`'s route in routes.json and write hook_payload.json before restarting `ada`.
     let feira_route = fl_wire::identity::VendorRoute::Agy {
@@ -2331,14 +2364,126 @@ fn claude_resume_and_child_env_isolation_prevent_session_start_hook_from_hijacki
         "feira's route must never be hijacked by ada's resumed session hook"
     );
     match after_routes.get("ada").map(|e| &e.route) {
-        Some(fl_wire::identity::VendorRoute::Claude { session_id, .. }) => {
+        Some(fl_wire::identity::VendorRoute::Claude {
+            session_id,
+            pid,
+            socket_path,
+            ..
+        }) => {
             assert_eq!(session_id, &ada_sid);
+            let store = fl_store::open_store(&db_path).unwrap();
+            let record = fl_hub::lifecycle::find_hosted_session(&store, &["claude:ada"])
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.pid, Some(*pid));
+            assert_eq!(
+                record.pid_start_time,
+                fl_wire::identity::proc_start_time_ticks(*pid)
+            );
+            assert_eq!(socket_path, &f.root.path().join(format!("{pid}.sock")));
+            assert_eq!(
+                after_routes
+                    .get("ada")
+                    .unwrap()
+                    .registered_hosted_launch("ada"),
+                Some(("claude:ada", ada_gen.as_str()))
+            );
+            let output: Value =
+                serde_json::from_slice(&std::fs::read(f.root.path().join("hook_stdout")).unwrap())
+                    .unwrap();
+            assert!(
+                output["hookSpecificOutput"]["additionalContext"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&message.subject)
+            );
+            assert_eq!(
+                store.list_wire_receipts(&message.id).unwrap()[0].status,
+                DeliveryStatus::Acked
+            );
         }
         other => panic!(
             "expected Claude route for ada with {ada_sid}, got {other:?}\nstdout: {}\nstderr: {}",
             std::fs::read_to_string(f.root.path().join("hook_stdout")).unwrap_or_default(),
             std::fs::read_to_string(f.root.path().join("hook_stderr")).unwrap_or_default()
         ),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[path = "common/claude_publication.rs"]
+mod claude_publication;
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct EarlyClaudeHook<'a> {
+    host: &'a dyn fl_hub::lifecycle::SessionRuntime,
+    registry: &'a Path,
+}
+
+#[cfg(target_os = "linux")]
+impl fl_hub::lifecycle::SessionRuntime for EarlyClaudeHook<'_> {
+    fn separate_vendor_units(&self) -> bool {
+        self.host.separate_vendor_units()
+    }
+
+    fn unit<'a>(&self, target: &'a str) -> &'a str {
+        self.host.unit(target)
+    }
+
+    fn spawn(
+        &self,
+        session: &str,
+        window: &str,
+        cwd: Option<&str>,
+        launch: Option<&fl_hub::lifecycle::LaunchSpec>,
+        hosted_id: &str,
+    ) -> bool {
+        self.host.spawn(session, window, cwd, launch, hosted_id)
+    }
+
+    fn spawn_with_admission(
+        &self,
+        session: &str,
+        window: &str,
+        cwd: Option<&str>,
+        launch: Option<&fl_hub::lifecycle::LaunchSpec>,
+        hosted_id: &str,
+        admission: fl_hub::lifecycle::NativeSpawnAdmission,
+    ) -> (bool, Option<fl_host_proto::StreamId>, Option<u32>) {
+        // Hub has committed the resume but cannot publish the process until
+        // spawn returns. Only the new hook opens the assignment guard here.
+        let checked = claude_publication::watch_hook_check(self.registry);
+        let spawned = self
+            .host
+            .spawn_with_admission(session, window, cwd, launch, hosted_id, admission);
+        assert!(spawned.0);
+        checked();
+        spawned
+    }
+
+    fn kill(&self, unit: &str, id: &str) -> bool {
+        self.host.kill(unit, id)
+    }
+
+    fn exists(&self, unit: &str) -> bool {
+        self.host.exists(unit)
+    }
+
+    fn presence(&self, unit: &str) -> fl_hub::lifecycle::RuntimePresence {
+        self.host.presence(unit)
+    }
+
+    fn owns(&self, unit: &str, id: &str) -> bool {
+        self.host.owns(unit, id)
+    }
+
+    fn recorded_pid(&self, unit: &str, id: &str) -> Option<u32> {
+        self.host.recorded_pid(unit, id)
+    }
+
+    fn settle_delay(&self) -> Duration {
+        self.host.settle_delay()
     }
 }
 
@@ -2354,6 +2499,15 @@ fn hub_restart_claude_resume_child() {
     let store = fl_store::open_store(&root.join("fl.fls")).unwrap();
     let mut env = lifecycle::LifecycleEnv::new(Some(&root));
     env.spawn_runtime = true;
+    #[cfg(target_os = "linux")]
+    let early_hook = EarlyClaudeHook {
+        host: env.runtime,
+        registry: &store.registry_path().unwrap(),
+    };
+    #[cfg(target_os = "linux")]
+    {
+        env.runtime = &early_hook;
+    }
     let restarted = lifecycle::restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap();
     assert!(restarted.record.runtime_spawned);
     assert_eq!(
@@ -2395,31 +2549,35 @@ fn real_host_live_vendor_hydration_register_confirms_and_routes() {
         let script = format!(
             r##"#!/bin/sh
 root='{root}'
-if [ '{vendor}' = codex ] && [ "$1" != --fixture-app-server ]; then
-  [ -t 0 ] && [ -t 1 ] || exit 1
-fi
-case '{vendor}' in
-  claude) printf '%s\n' "${{DISABLE_AUTOUPDATER:-missing}}" "$1" "$2" ;;
-  antigravity) printf '%s\n' "${{AGY_CLI_DISABLE_AUTO_UPDATE:-missing}}" ;;
-  grok) printf '%s\n' "${{GROK_DISABLE_AUTOUPDATER:-missing}}" ;;
-  muse) printf '%s\n' "${{MUSE_NO_AUTO_UPDATE:-missing}}" ;;
-  codex)
-    if [ "$1" != --fixture-app-server ]; then
-      printf '%s\000' "$@" > codex.argv
-      printf '%s\n' "$CODEX_HOME" "$PATH" "$FL_HOSTED_ID" "${{AGENT_PERSONA-<unset>}}" "${{AGENT_HYDRATION_GENERATION-<unset>}}" > codex.env
+if [ '{vendor}' != codex ] || [ "$1" != --fixture-app-server ]; then
+  if [ '{vendor}' = codex ]; then [ -t 0 ] && [ -t 1 ] || exit 1; fi
+  policy_tmp=$(mktemp "$root/.startup-policy.XXXXXX") || exit 1
+  case '{vendor}' in
+    claude) printf '%s\n' "${{DISABLE_AUTOUPDATER:-missing}}" "$1" "$2" ;;
+    antigravity) printf '%s\n' "${{AGY_CLI_DISABLE_AUTO_UPDATE:-missing}}" ;;
+    grok) printf '%s\n' "${{GROK_DISABLE_AUTOUPDATER:-missing}}" ;;
+    muse) printf '%s\n' "${{MUSE_NO_AUTO_UPDATE:-missing}}" ;;
+    codex)
+      printf '%s\000' "$@" > codex.argv || exit 1
+      printf '%s\n' "$CODEX_HOME" "$PATH" "$FL_HOSTED_ID" "${{AGENT_PERSONA-<unset>}}" "${{AGENT_HYDRATION_GENERATION-<unset>}}" > codex.env || exit 1
       printf '%s\n' "$1" "$2"
-    fi
-    ;;
-esac >> "$root/startup-policy"
-if [ '{vendor}' = codex ] && [ "$1" != --fixture-app-server ]; then /bin/cat; exit; fi
-while [ ! -f "$root/go" ]; do sleep 0.05; done
+      ;;
+  esac > "$policy_tmp" || exit 1
+  mv -f "$policy_tmp" "$root/startup-policy" || exit 1
+  if [ '{vendor}' = codex ]; then /bin/cat; exit; fi
+fi
+# The Codex app server must wait for the separate host process to write its launch files.
+while [ ! -f "$root/go" ] || [ ! -f "$root/startup-policy" ]; do sleep 0.05; done
 export HOME="$root" XDG_RUNTIME_DIR="$root" XDG_CONFIG_HOME="$root/config" XDG_DATA_HOME="$root/data"
 export FL_HOST_SOCK="$root/h.sock" FL_WIRE_ROUTES="$root/routes.json" FL_WIRE_DISABLE_HOST_DISCOVERY=1
 export AGENT_PERSONA=ada AGENT_HYDRATION_GENERATION="$(cat "$root/go")"
 unset FL_HOSTED_ID CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_SESSION_ID CODEX_THREAD_ID MUSE_SESSION_ID GROK_SESSION_ID ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_AGENT
 if [ '{vendor}' = claude ]; then export CLAUDE_CODE_MESSAGING_SOCKET="$root/$$.sock"; else export {session_env}=live-session-id; fi
 '{fl}' --db "$root/fl.fls" wire register Ada --project FerroLoop --role assistant --replace >"$root/register.out" 2>"$root/register.err"
-echo "$?" >"$root/register.status"
+status=$?
+status_tmp=$(mktemp "$root/.register.status.XXXXXX") || exit 1
+printf '%s\n' "$status" > "$status_tmp" || exit 1
+mv -f "$status_tmp" "$root/register.status" || exit 1
 exec /bin/cat
 "##,
             root = root.display(),
@@ -2513,7 +2671,7 @@ exec /bin/cat
                 .spawn()
                 .unwrap()
         });
-        std::fs::write(root.join("go"), generation).unwrap();
+        publish_fixture_file(root, "go", generation);
         let deadline = Instant::now() + Duration::from_secs(15);
         while !root.join("register.status").exists() {
             assert!(

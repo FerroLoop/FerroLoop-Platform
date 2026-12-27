@@ -698,6 +698,8 @@ fn legacy_queued_idle(
                     return None;
                 }
                 match message {
+                    // Only the exact turn matcher can distinguish context from input.
+                    Some(TaskMessage::EnvironmentContext { .. }) => return None,
                     Some(TaskMessage::User { text, .. }) => {
                         if user || !matches_prompt(text, prompt) {
                             return None;
@@ -889,6 +891,12 @@ fn completed_turn(text: &str, submitted_at: u64, prompt: &[u8; 32]) -> Option<Co
                     return None;
                 }
                 match message {
+                    TaskMessage::EnvironmentContext { id } => {
+                        id?;
+                        if input.is_some() {
+                            return None;
+                        }
+                    }
                     TaskMessage::Assistant { phase, text } => {
                         if input.is_none() || final_seen {
                             return None;
@@ -1035,6 +1043,51 @@ mod tests {
                 completed_turn(&jsonl(rows), submitted_at, &expected).is_none(),
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn codex_prompt_completion_matches_the_input_after_native_environment_context() {
+        let submitted_at = parse_iso8601_unix_millis(TIME).unwrap();
+        let [start, user, mut answer, terminal] = test_turn(TIME, "turn", "prompt");
+        answer["payload"].as_object_mut().unwrap().remove("phase");
+        let environment = "<environment_context>\n  <cwd>/repo</cwd>\n</environment_context>";
+        let context = json!({"timestamp": TIME, "type": "response_item", "payload": {
+            "type": "message", "role": "user", "id": "context",
+            "content": [{"type": "input_text", "text": environment}],
+            "internal_chat_message_metadata_passthrough": {
+                "turn_id": "turn", "content_item_kinds": ["environments.environment_context"],
+                "content_item_metadata": [{"provenance": {"type": "harness", "hook": false}}]
+            }
+        }});
+        let rows = [start, context, user, answer, terminal];
+        let matches = |rows: &[Value], prompt: &str| {
+            completed_queued_input(&jsonl(rows), None, submitted_at, &hash(prompt))
+        };
+        assert!(matches(&rows, "prompt"));
+        assert!(!matches(&rows, environment));
+        assert!(!matches(&rows, "different"));
+        assert!(!matches(&rows[..4], "prompt"));
+        assert!(legacy_queued_idle(&jsonl(&rows), submitted_at, &hash("prompt"), true).is_none());
+        let mut no_prompt = rows.to_vec();
+        no_prompt.remove(2);
+        assert!(!matches(&no_prompt, "prompt"));
+        let mut wrong_reply = rows.clone();
+        wrong_reply[4]["payload"]["last_agent_message"] = json!("different");
+        assert!(!matches(&wrong_reply, "prompt"));
+
+        // A real user can type the exact same text. It must still count as the first input.
+        assert!(matches(&test_turn(TIME, "turn", environment), environment));
+        for (path, value) in [
+            ("/turn_id", json!("other")),
+            ("/content_item_kinds/0", json!("user.text")),
+            ("/content_item_metadata/0/provenance/type", json!("user")),
+            ("/content_item_metadata/0/provenance/hook", json!(true)),
+        ] {
+            let mut changed = rows.clone();
+            let metadata = &mut changed[1]["payload"]["internal_chat_message_metadata_passthrough"];
+            *metadata.pointer_mut(path).unwrap() = value;
+            assert!(!matches(&changed, "prompt"), "{path}");
         }
     }
 

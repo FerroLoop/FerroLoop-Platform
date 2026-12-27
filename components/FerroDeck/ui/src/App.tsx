@@ -2152,6 +2152,7 @@ export const App: React.FC<AppProps> = ({
       default:
         return (
           <ChatPane
+            recoveryOwner={authority?.tier === "owner" ? authority.login : undefined}
             agentName={selectedAgent?.name_key ?? null}
             agentDisplayName={selectedAgent?.display_name ?? null}
             agentRole={selectedAgent?.role ?? null}
@@ -2488,6 +2489,7 @@ export const App: React.FC<AppProps> = ({
             data-testid="cockpit-workspace"
           >
           <ChatPane
+            recoveryOwner={authority?.tier === "owner" ? authority.login : undefined}
             agentName={selectedAgent?.name_key ?? null}
             agentDisplayName={selectedAgent?.display_name ?? null}
             agentRole={selectedAgent?.role ?? null}

@@ -790,6 +790,19 @@ fn start_claude_hook_for(
     socket: Option<&std::path::Path>,
     database: Option<&std::path::Path>,
 ) -> std::process::Child {
+    start_claude_hook_with_source(env, persona, generation, native_id, socket, database, None)
+}
+
+#[cfg(target_os = "linux")]
+fn start_claude_hook_with_source(
+    env: &TestEnv,
+    persona: &str,
+    generation: Option<&str>,
+    native_id: &str,
+    socket: Option<&std::path::Path>,
+    database: Option<&std::path::Path>,
+    source: Option<&str>,
+) -> std::process::Child {
     let mut cmd = env.fl();
     if let Some(db) = database {
         cmd.arg("--db").arg(db);
@@ -813,6 +826,7 @@ fn start_claude_hook_for(
     serde_json::to_writer(
         child.stdin.take().unwrap(),
         &json!({
+            "source": source,
             "hook_event_name": "SessionStart",
             "session_id": native_id,
             "cwd": env.work_dir,
@@ -989,11 +1003,152 @@ fn hosted_claude_hook_waits_for_exact_owner_launch_and_acks_once() {
             "{repeat:?}"
         );
         assert_eq!(store.list_wire_receipts(&message).unwrap()[0], receipt);
+        if !supervisor {
+            // A member's /clear keeps the verified process but changes its native ID.
+            let reset_id = "01a1eb3a-351b-7000-8000-8225f982f972";
+            let reset = start_claude_hook_with_source(
+                &env,
+                "feira",
+                Some(generation),
+                reset_id,
+                Some(&current_socket),
+                None,
+                Some("clear"),
+            )
+            .wait_with_output()
+            .unwrap();
+            let table = RouteTable::load(Some(&env.routes_file));
+            assert_eq!(
+                table.get("feira").unwrap().route.session_identity(),
+                Some(("claude", reset_id)),
+                "{reset:?}"
+            );
+            assert_eq!(store.list_wire_receipts(&message).unwrap()[0], receipt);
+        }
         let roster: Value = serde_json::from_slice(&std::fs::read(roster).unwrap()).unwrap();
         assert_eq!(roster, json!({"other": {}}));
         if let Some(daemon) = daemon.as_mut() {
             daemon.stop();
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[path = "common/claude_publication.rs"]
+mod claude_publication;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hosted_claude_resume_refuses_missing_replaced_or_invalid_publication() {
+    use fl_core::MessageStore;
+    use fl_core::ferrowire::DeliveryStatus;
+    use fl_hub::lifecycle::{HydrationStatus, next_hydration_generation, persist_hosted_session};
+    use fl_store::registry_authority::{RegistryAuthorityError, RegistryAuthorityGuard};
+    use std::os::unix::net::UnixListener;
+    use std::time::{Duration, Instant};
+
+    for case in [
+        "generation",
+        "native",
+        "restaged",
+        "terminal",
+        "process",
+        "partial",
+        "stale",
+        "clear",
+        "timeout",
+    ] {
+        let env = TestEnv::new();
+        let store = fl_store::open_store(&env.data_dir.join("fl/fl.redb")).unwrap();
+        let (mut record, message) = claude_hosted_fixture(&store, false);
+        let socket = env.root.join(format!("{}.sock", std::process::id()));
+        let _listener = UnixListener::bind(&socket).unwrap();
+        record.hydration_status = HydrationStatus::Confirmed;
+        record.updated_at_ms = fl_exec::stamp::now().unix_millis();
+        let mut staged = record.clone();
+        staged.pid = None;
+        staged.pid_start_time = None;
+        staged.runtime_leader_pid = None;
+        match case {
+            "partial" => staged.pid_start_time = record.pid_start_time,
+            "stale" => staged.updated_at_ms = 3,
+            _ => {}
+        }
+        persist_hosted_session(&store, &staged, "owner").unwrap();
+        drop(RegistryAuthorityGuard::acquire(&store, true).unwrap());
+        let registry = store.registry_path().unwrap();
+        let checked = claude_publication::watch_hook_check(&registry);
+        let started = Instant::now();
+        let mut child = start_claude_hook_with_source(
+            &env,
+            "feira",
+            record.hydration_generation.as_deref(),
+            record.vendor_session_id.as_deref().unwrap(),
+            Some(&socket),
+            None,
+            Some(if case == "clear" { "clear" } else { "resume" }),
+        );
+        checked();
+        let untouched = || {
+            assert!(!env.routes_file.exists(), "{case}");
+            assert_eq!(
+                store.list_wire_receipts(&message).unwrap()[0].status,
+                DeliveryStatus::Pending,
+                "{case}"
+            );
+        };
+        untouched();
+        if !matches!(case, "timeout" | "partial" | "stale" | "clear") {
+            // After the first guard closes, a later hook poll can take it again.
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let _guard = loop {
+                match RegistryAuthorityGuard::acquire(&store, true) {
+                    Ok(guard) => break guard,
+                    Err(RegistryAuthorityError::Busy) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => {
+                        panic!("{case}: could not acquire fixture mutation guard: {error}")
+                    }
+                }
+            };
+            match case {
+                "generation" => record.hydration_generation = Some(next_hydration_generation()),
+                "native" => record.vendor_session_id = Some("different-native-session".into()),
+                "terminal" => record.status = fl_hub::lifecycle::STATUS_DECOMMISSIONING.into(),
+                "restaged" => {
+                    record = staged;
+                    record.updated_at_ms += 1;
+                }
+                "process" => record.pid_start_time = Some(record.pid_start_time.unwrap() + 1),
+                _ => unreachable!(),
+            }
+            persist_hosted_session(&store, &record, "owner").unwrap();
+        }
+        while child.try_wait().unwrap().is_none() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "{case} exceeded the startup deadline"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{case}: {output:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            json!({}),
+            "{case}"
+        );
+        let error = String::from_utf8_lossy(&output.stderr);
+        if case == "timeout" {
+            assert!(error.contains("timed out"), "{case}: {error}");
+        } else {
+            assert!(
+                error.contains("does not match the active hosted launch"),
+                "{case}: {error}"
+            );
+        }
+        untouched();
     }
 }
 

@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -64,7 +64,7 @@ use fl_wire::dispatcher::{
     MAX_DELIVER, SessionResetMode, clear_or_reforge_session, dispatch_operator_prompt_to_route,
     dispatch_to_route,
 };
-use fl_wire::identity::RouteTable;
+use fl_wire::identity::{RouteEntry, RouteTable, VendorRoute};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -76,8 +76,9 @@ use crate::auth::{
 };
 use crate::cloud_adapters;
 use crate::discovery::{
-    DiscoveryStoreSnapshot, discover_route_sessions_without_model_info,
-    discover_sessions_from_snapshot, list_git_worktrees, read_session_context_usage_from_snapshot,
+    DiscoveredSessionSummary, DiscoveryStoreSnapshot, discover_route_sessions_in,
+    discover_route_sessions_without_model_info, discover_sessions_from_snapshot,
+    list_git_worktrees, read_session_context_usage_from_snapshot,
     read_session_quota_usage_with_home, read_session_transcript_from_snapshot, read_worktree_diff,
     scan_cargo_architecture_conformance, snapshot_discovery_store,
 };
@@ -92,6 +93,7 @@ use crate::nodes::{
     record_task_result, revoke_node, touch_node,
 };
 use crate::operators;
+use crate::prompt_recovery::{self, Attempt, Registration, RouteEvidence};
 use crate::records;
 use crate::session_actions::{
     self, METHOD_OPERATOR_PROMPT, METHOD_OVERRIDE_ONLY, ModelOverride, route_vendor,
@@ -3821,6 +3823,10 @@ fn handle_dynamic_api_routes(
         .filter(|s| !s.is_empty())
         .collect();
 
+    if let ["api", "v1", "prompt-recovery", rest @ ..] = segments.as_slice() {
+        return crate::prompt_recovery::handle(state, authority, req, rest);
+    }
+
     // /api/v1/attachments/:filename
     if segments.len() == 4
         && segments[0] == "api"
@@ -4128,17 +4134,54 @@ fn resolve_session_target_from_snapshot(
     snap: &DiscoveryStoreSnapshot,
     raw_session_id: &str,
 ) -> (String, Option<String>) {
-    let trimmed = raw_session_id.trim();
     // Only `id` and `persona` are read, so skip model discovery.
     let sessions =
         discover_route_sessions_without_model_info(snap, state.config.home_override.as_deref());
-    if let Some(matched) = sessions
-        .iter()
-        .find(|s| s.id == trimmed || s.persona.as_deref() == Some(trimmed))
-    {
+    resolved_session_target(&sessions, raw_session_id)
+}
+
+fn resolved_session_target(
+    sessions: &[DiscoveredSessionSummary],
+    raw_session_id: &str,
+) -> (String, Option<String>) {
+    let trimmed = raw_session_id.trim();
+    if let Some(matched) = find_session_target(sessions, trimmed) {
         return (matched.id.clone(), matched.persona.clone());
     }
-    (trimmed.to_string(), Some(trimmed.to_ascii_lowercase()))
+    (trimmed.to_owned(), Some(trimmed.to_ascii_lowercase()))
+}
+
+fn find_session_target<'a>(
+    sessions: &'a [DiscoveredSessionSummary],
+    trimmed: &str,
+) -> Option<&'a DiscoveredSessionSummary> {
+    sessions
+        .iter()
+        .find(|session| session.id == trimmed || session.persona.as_deref() == Some(trimmed))
+}
+
+fn resolve_operator_prompt_target(
+    snap: &DiscoveryStoreSnapshot,
+    home: Option<&Path>,
+    routes: &RouteTable,
+    raw_session_id: &str,
+) -> (String, Option<String>, Option<RouteEntry>) {
+    let trimmed = raw_session_id.trim();
+    let sessions = discover_route_sessions_in(snap, home, routes);
+    if let Some(matched) = find_session_target(&sessions, trimmed) {
+        let entry = match matched.persona.as_deref() {
+            Some(persona) => routes.get(persona),
+            None => routes
+                .entries
+                .values()
+                .find(|entry| route_matches_session_id(&entry.route, &matched.id)),
+        };
+        return (matched.id.clone(), matched.persona.clone(), entry.cloned());
+    }
+
+    let persona = trimmed.to_ascii_lowercase();
+    let entry = lifecycle::select_route_entry(routes, Some(&persona), trimmed).cloned();
+    (trimmed.to_owned(), Some(persona), entry)
 }
 
 pub(crate) fn route_matches_session_id(
@@ -4198,6 +4241,80 @@ fn dispatch_operator_prompt_for_session(
     dispatch_operator_prompt_to_route(&route, sender_name, effective_body)
 }
 
+fn prompt_route(
+    state: &HubState,
+    item: &QueuedOperatorPrompt,
+) -> Option<fl_wire::identity::RouteEntry> {
+    crate::lifecycle::find_route_entry(
+        state.config.home_override.as_deref(),
+        item.persona.as_deref(),
+        &item.session_id,
+    )
+}
+
+struct StagedOperatorDraft<'a> {
+    attempt: Attempt<'a>,
+    route: Result<VendorRoute, String>,
+}
+
+impl StagedOperatorDraft<'_> {
+    fn deliver(self, item: &QueuedOperatorPrompt) -> Result<(), String> {
+        let route = self.route.as_ref().map_err(Clone::clone)?;
+        let delivered = dispatch_operator_prompt_to_route(route, &item.by, &item.effective_body);
+        if delivered.is_ok() {
+            self.discard();
+        }
+        delivered
+    }
+
+    fn discard(self) {
+        if let Err(err) = self.attempt.discard() {
+            eprintln!("hub prompt recovery could not remove staged draft: {err}");
+        }
+    }
+}
+
+fn stage_operator_draft<'a>(
+    state: &'a HubState,
+    item: &QueuedOperatorPrompt,
+    route: Option<RouteEntry>,
+) -> io::Result<StagedOperatorDraft<'a>> {
+    let observed = Registration::capture(&item.session_id, item.persona.as_deref(), route.as_ref());
+    let admitted = item
+        .deferred_handshake
+        .as_ref()
+        .or(item.registration.as_ref())
+        .unwrap_or(&observed);
+    let attempted_route = if item.deferred_handshake.is_some() {
+        route.as_ref().map(RouteEvidence::attempted)
+    } else {
+        None
+    };
+    let route = match route {
+        None => Err(format!(
+            "no active vendor route for `{}`",
+            item.persona.as_deref().unwrap_or(&item.session_id)
+        )),
+        Some(_)
+            if item
+                .registration
+                .as_ref()
+                .is_some_and(|registration| !registration.matches(&observed)) =>
+        {
+            Err("The registered target changed while the prompt was queued.".into())
+        }
+        Some(entry) => Ok(entry.route),
+    };
+
+    let attempt = state.prompt_recovery()?.stage(
+        item,
+        admitted.clone(),
+        attempted_route,
+        route.as_ref().err().map(String::as_str),
+    )?;
+    Ok(StagedOperatorDraft { attempt, route })
+}
+
 /// Automatically drain and dispatch the next queued operator prompt for any session whose
 /// transcript/in-flight state has transitioned from busy to idle.
 pub fn drain_ready_session_queues(state: &HubState) {
@@ -4226,14 +4343,20 @@ pub fn drain_ready_session_queues(state: &HubState) {
     let home = state.config.home_override.as_deref();
     for session_id in keys {
         let turns = read_session_transcript_from_snapshot(&session_id, &snap, home);
-        if let Some((item, _reservation)) = state.claim_ready_queued_prompt(&session_id, &turns) {
-            let delivery_res = dispatch_operator_prompt_for_session(
-                state,
-                item.persona.as_deref(),
-                &item.session_id,
-                &item.by,
-                &item.effective_body,
-            );
+        if let Some(claim) = state.claim_ready_queued_prompt(&session_id, &turns) {
+            let item = &claim.item;
+            let staged = match stage_operator_draft(state, item, prompt_route(state, item)) {
+                Ok(staged) => staged,
+                Err(err) => {
+                    eprintln!("hub could not stage queued prompt for recovery: {err}");
+                    continue;
+                }
+            };
+            if claim.commit().is_none() {
+                staged.discard();
+                continue;
+            }
+            let delivery_res = staged.deliver(item);
             let after = read_session_transcript_from_snapshot(&session_id, &snap, home);
             state.mark_session_in_flight_from_turns(&session_id, &after);
             // Observe the current queue and send both events before any subsequent queue mutation.
@@ -4278,25 +4401,41 @@ fn handle_post_queued_prompt_send_now(
     prompt_id: &str,
 ) -> HttpResponse {
     let (canonical_id, target_persona) = resolve_session_target(state, raw_session_id);
-    let removed = state
-        .remove_queued_prompt(&canonical_id, prompt_id)
-        .or_else(|| state.remove_queued_prompt(raw_session_id, prompt_id));
-    let Some((item, queue)) = removed else {
-        return HttpResponse::json(404, json!({ "error": "queued prompt not found" }));
+    let claim = match state.claim_queued_prompt(&canonical_id, raw_session_id, prompt_id) {
+        Ok(Some(claim)) => claim,
+        Ok(None) => return HttpResponse::json(404, json!({ "error": "queued prompt not found" })),
+        Err(()) => {
+            return HttpResponse::json(409, json!({ "error": "queued prompt is being sent" }));
+        }
     };
-
-    let delivery_res = dispatch_operator_prompt_for_session(
-        state,
+    let item = &claim.item;
+    let route = crate::lifecycle::find_route_entry(
+        state.config.home_override.as_deref(),
         item.persona.as_deref().or(target_persona.as_deref()),
         &canonical_id,
-        &item.by,
-        &item.effective_body,
     );
-    state.mark_session_in_flight_released(&canonical_id);
+    let staged = match stage_operator_draft(state, item, route) {
+        Ok(staged) => staged,
+        Err(err) => return prompt_recovery::storage_error(err),
+    };
+    if claim.commit().is_none() {
+        staged.discard();
+        return HttpResponse::json(
+            409,
+            json!({ "error": "queued prompt changed before sending" }),
+        );
+    }
+    let delivery_res = staged.deliver(item);
+    state.mark_session_in_flight_released(&item.session_id);
 
+    let guard = state
+        .prompt_queues
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let queue = guard.queue(&item.session_id);
     let data = json!({
-        "session_id": canonical_id,
-        "persona": item.persona.clone().or(target_persona.clone()),
+        "session_id": item.session_id,
+        "persona": item.persona.as_ref().or(target_persona.as_ref()),
         "status": "sent",
         "queued": false,
         "is_busy": true,
@@ -4314,8 +4453,8 @@ fn handle_post_queued_prompt_send_now(
         "session",
         "queue_updated",
         json!({
-            "session_id": canonical_id,
-            "persona": item.persona.or(target_persona),
+            "session_id": item.session_id,
+            "persona": item.persona.as_ref().or(target_persona.as_ref()),
             "is_busy": true,
             "queue": queue,
         }),
@@ -4529,17 +4668,27 @@ fn handle_post_session_prompt(
     let sender_name = resolve_prompt_sender(authority, payload.by.as_deref());
 
     drain_ready_session_queues(state);
-    let (canonical_session_id, target_persona) = resolve_session_target(state, session_id);
+    let snap = load_discovery_snapshot(state);
+    let home = state.config.home_override.as_deref();
+    let routes = lifecycle::observe_routes(home);
+    let (canonical_session_id, target_persona, route) =
+        resolve_operator_prompt_target(&snap, home, &routes, session_id);
     let busy_or_queued = state.is_session_busy_or_queued_released(&canonical_session_id);
+    let mut item = QueuedOperatorPrompt::new(
+        &canonical_session_id,
+        target_persona.clone(),
+        prompt_text,
+        effective_body,
+        sender_name,
+        saved_attachments,
+    );
     if !payload.send_now && busy_or_queued {
-        let (item, queue) = state.enqueue_session_prompt(
-            &canonical_session_id,
-            target_persona.clone(),
-            prompt_text,
-            effective_body,
-            sender_name,
-            saved_attachments.clone(),
-        );
+        item.registration = Some(crate::prompt_recovery::Registration::capture(
+            &item.session_id,
+            item.persona.as_deref(),
+            route.as_ref(),
+        ));
+        let (item, queue) = state.enqueue_prompt(item);
         state.broadcast(
             "session",
             "queue_updated",
@@ -4560,18 +4709,16 @@ fn handle_post_session_prompt(
                 "is_busy": true,
                 "queued_prompt": item,
                 "queue": queue,
-                "attachments": saved_attachments,
+                "attachments": item.attachments,
             }),
         );
     }
 
-    let delivery_res = dispatch_operator_prompt_for_session(
-        state,
-        target_persona.as_deref(),
-        &canonical_session_id,
-        &sender_name,
-        &effective_body,
-    );
+    let staged = match stage_operator_draft(state, &item, route) {
+        Ok(staged) => staged,
+        Err(err) => return prompt_recovery::storage_error(err),
+    };
+    let delivery_res = staged.deliver(&item);
     state.mark_session_in_flight_released(&canonical_session_id);
     let queue = state.session_queue(&canonical_session_id);
 
@@ -4583,11 +4730,12 @@ fn handle_post_session_prompt(
         "is_busy": true,
         "delivered": delivery_res.is_ok(),
         "delivery_error": delivery_res.as_ref().err(),
-        "prompt": prompt_text,
-        "effective_body": effective_body,
-        "by": sender_name,
+        "prompt_id": item.id,
+        "prompt": item.prompt,
+        "effective_body": item.effective_body,
+        "by": item.by,
         "queue": queue,
-        "attachments": saved_attachments,
+        "attachments": item.attachments,
     });
     state.broadcast("session", "prompt_sent", data.clone());
     HttpResponse::json(200, data)
@@ -5124,7 +5272,16 @@ fn handle_post_session_decommission(
     };
 
     // Resolve before taking the store guard: discovery opens the store itself.
-    let discovered = resolve_session_target(state, session_id);
+    let (discovered, original_routes) = match mode {
+        DecommissionMode::Prepare => {
+            let snap = load_discovery_snapshot(state);
+            let home = state.config.home_override.as_deref();
+            let routes = lifecycle::observe_routes(home);
+            let sessions = discover_route_sessions_in(&snap, home, &routes);
+            (resolved_session_target(&sessions, session_id), Some(routes))
+        }
+        DecommissionMode::Teardown => (resolve_session_target(state, session_id), None),
+    };
     let discovered_id = discovered.0.clone();
     // Read-only discovery of what the session's transcript and brain reference; it opens the
     // store itself, so it runs before the guard below. Nothing is archived until the teardown
@@ -5144,11 +5301,11 @@ fn handle_post_session_decommission(
         Err(e) => return lifecycle_error_response(&e),
     };
     let caller = caller_of(authority);
-    let result = match mode {
-        DecommissionMode::Prepare => {
-            lifecycle::prepare_decommission(&*store, &env, &target, by, caller)
+    let result = match &original_routes {
+        Some(routes) => {
+            lifecycle::prepare_decommission_with_routes(&*store, &env, &target, by, caller, routes)
         }
-        DecommissionMode::Teardown => {
+        None => {
             // Keep the session's artifacts before the teardown lets its worktree go. Asking the
             // teardown's own gate first means a refused caller archives nothing. Best effort:
             // archive_session_artifacts logs and swallows its failures, so the teardown and its
@@ -5166,11 +5323,11 @@ fn handle_post_session_decommission(
         Ok(out) => out,
         Err(e) => return lifecycle_error_response(&e),
     };
-    if let (DecommissionMode::Prepare, false, Some(prompt)) =
-        (mode, out.handshake_dispatched, out.prompt.as_ref())
+    if let (Some(registration), Some(prompt)) =
+        (out.deferred_registration.as_ref(), out.prompt.as_ref())
     {
         // No live route took the handshake: leave it on the session queue for the next idle turn.
-        let (_, queue) = state.enqueue_session_prompt(
+        let mut item = QueuedOperatorPrompt::new(
             &target.session_id,
             Some(target.persona.clone()),
             prompt.clone(),
@@ -5178,6 +5335,8 @@ fn handle_post_session_decommission(
             by.to_string(),
             Vec::new(),
         );
+        item.deferred_handshake = Some(registration.clone());
+        let (_, queue) = state.enqueue_prompt(item);
         state.broadcast(
             "session",
             "queue_updated",
@@ -6243,6 +6402,49 @@ mod tests {
     use super::*;
     use fl_core::at::At;
     use fl_core::ids::{RevisionId, StateId, seq_iri};
+
+    #[test]
+    fn operator_prompt_uses_one_route_observation_when_alias_is_reused() {
+        let home = tempfile::TempDir::new().unwrap();
+        let route_path = home.path().join(".cache/agent-bus/routes.json");
+        let route = |conversation_id: &str| VendorRoute::Agy {
+            conversation_id: conversation_id.into(),
+            ls_pid: None,
+            ls_address: None,
+            csrf_token: None,
+            agentapi_exe: Some(PathBuf::from("agy")),
+        };
+        let mut table = RouteTable::default();
+        table.upsert("worker", route("original"), At::from_unix_millis(1));
+        table.save(Some(&route_path)).unwrap();
+        let observed = lifecycle::observe_routes(Some(home.path()));
+
+        table.upsert("worker", route("replacement"), At::from_unix_millis(2));
+        table.save(Some(&route_path)).unwrap();
+
+        let snap = DiscoveryStoreSnapshot::default();
+        let resolve =
+            |routes| resolve_operator_prompt_target(&snap, Some(home.path()), routes, "worker");
+        let (session, persona, entry) = resolve(&observed);
+        let entry = entry.unwrap();
+        assert_eq!(session, "original");
+        assert_eq!(persona.as_deref(), Some("worker"));
+        assert_eq!(entry.route, route("original"));
+        assert_eq!(entry.updated_at, At::from_unix_millis(1));
+        let captured = Registration::capture(&session, persona.as_deref(), Some(&entry));
+
+        let refreshed = lifecycle::observe_routes(Some(home.path()));
+        let (session, persona, entry) = resolve(&refreshed);
+        let entry = entry.unwrap();
+        assert_eq!(session, "replacement");
+        assert_eq!(entry.route, route("replacement"));
+        assert_eq!(entry.updated_at, At::from_unix_millis(2));
+        assert!(!captured.matches(&Registration::capture(
+            &session,
+            persona.as_deref(),
+            Some(&entry)
+        )));
+    }
 
     fn memory_entry(n: u64, slug: &str, body: &str, sensitive: bool) -> StateEntry {
         StateEntry {

@@ -12042,6 +12042,22 @@ fn notify_crash_loop_recipients<S: AgentRegistry + MessageStore + StateStore>(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoRespawn {
+    Enabled,
+    Paused,
+}
+
+impl AutoRespawn {
+    fn from_env_value(value: Option<&str>) -> Self {
+        if value == Some("0") {
+            Self::Paused
+        } else {
+            Self::Enabled
+        }
+    }
+}
+
 /// Reconcile dead hosted sessions and automatically respawn eligible `on-failure` sessions that
 /// stopped due to [`STOP_REASON_RUNTIME_GONE`], enforcing exponential backoff (`30s`, `60s`, `120s`)
 /// and a fast crash-loop guard (`3` automatic respawns in `10` minutes), followed by at most
@@ -12069,7 +12085,15 @@ where
     G: std::ops::Deref<Target = S>,
     F: FnMut() -> Result<G, LifecycleError>,
 {
-    reconcile_and_respawn_with_launch_guard(store_guard, reopen_store, env, on_event, None, None)
+    reconcile_and_respawn_with_launch_guard(
+        store_guard,
+        reopen_store,
+        env,
+        AutoRespawn::Enabled,
+        on_event,
+        None,
+        None,
+    )
 }
 
 fn codex_startup_candidate<S: StateStore + AgentRegistry>(
@@ -12179,6 +12203,7 @@ fn reconcile_and_respawn_with_launch_guard<S, G, F>(
     store_guard: G,
     mut reopen_store: F,
     env: &LifecycleEnv<'_>,
+    auto_respawn: AutoRespawn,
     mut on_event: impl FnMut(&str, serde_json::Value),
     launch_guard: LaunchAuthority<S>,
     bound_reopen: Option<LaunchStoreReopen<'_, G>>,
@@ -12205,6 +12230,10 @@ where
     let mut respawned = Vec::new();
     for record in candidates {
         confirm_codex_startup(&mut reopen_store, env, &record, launch_guard);
+        // Startup confirmation only observes an existing runtime. Recovery below can launch one.
+        if auto_respawn == AutoRespawn::Paused {
+            continue;
+        }
         with_background_lifecycle_fence(env, &record, "auto-respawn", |env| {
             let guard = reopen_store()?;
             let launch = launch_guard.map(|protect| protect(&*guard)).transpose()?;
@@ -12412,6 +12441,8 @@ pub fn reconcile_and_respawn_hosted_sessions_in_hub(
 ) -> Result<Vec<RestartResponse>, LifecycleError> {
     let store_guard = state.try_open_lifecycle_store()?;
     let env = crate::api::lifecycle_env(state);
+    let auto_respawn =
+        AutoRespawn::from_env_value(std::env::var("FL_HUB_AUTO_RESPAWN").ok().as_deref());
     reconcile_and_respawn_with_launch_guard(
         store_guard,
         || {
@@ -12420,6 +12451,7 @@ pub fn reconcile_and_respawn_hosted_sessions_in_hub(
                 .map_err(|e| LifecycleError::Store(e.to_string()))
         },
         &env,
+        auto_respawn,
         |event, payload| {
             state.broadcast("sessions", event, payload);
         },
@@ -16133,6 +16165,7 @@ mod tests {
             hub.open_store().unwrap(),
             || hub.open_store().map_err(LifecycleError::from),
             &env,
+            AutoRespawn::Enabled,
             |name, _| {
                 if name == "session.restarted" {
                     restarted = true;
@@ -26798,6 +26831,70 @@ mod tests {
             }
             assert_eq!(*fake.hosted_exit_lookups.borrow(), expected_lookups);
         }
+    }
+
+    #[test]
+    fn paused_auto_respawn_observes_running_sessions_and_allows_manual_restart() {
+        let home = TempDir::new().unwrap();
+        let store = MemStore::default();
+        let fake = FakeRuntime::with_muse_windows(&["autopause-live"]);
+        let env = fake.env(home.path());
+
+        let mut stopped = hosted_record("muse", "autopause-stopped", STATUS_STOPPED, false);
+        stopped.tmux_target = Some(hosted_tmux_target(&stopped.vendor, &stopped.persona));
+        stopped.cwd = Some(home.path().display().to_string());
+        stopped.stop_reason = Some(STOP_REASON_RUNTIME_GONE.into());
+        register(&store, &stopped.persona, "ferroloop", AgentRole::Assistant);
+        persist_hosted_session(&store, &stopped, "test").unwrap();
+
+        let mut live = hosted_record("muse", "autopause-live", STATUS_RUNNING, true);
+        live.tmux_target = Some(hosted_tmux_target(&live.vendor, &live.persona));
+        persist_hosted_session(&store, &live, "test").unwrap();
+        let incident = HostedRespawnState {
+            recovery_started_at_ms: Some(1),
+            ..Default::default()
+        };
+        save_hosted_respawn_state(&store, &live.session_id, &incident, "test").unwrap();
+
+        assert_eq!(AutoRespawn::from_env_value(None), AutoRespawn::Enabled);
+        assert_eq!(AutoRespawn::from_env_value(Some("1")), AutoRespawn::Enabled);
+        let restarted = reconcile_and_respawn_with_launch_guard(
+            &store,
+            || Ok(&store),
+            &env,
+            AutoRespawn::from_env_value(Some("0")),
+            |event, _| panic!("unexpected event during pause: {event}"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(restarted.is_empty());
+        assert!(fake.spawn_cwds.borrow().is_empty());
+        let saved = get_hosted_session_record(&store, &stopped.session_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.status, STATUS_STOPPED);
+        assert_eq!(saved.stop_reason, stopped.stop_reason);
+        assert_eq!(
+            load_hosted_respawn_state(&store, &stopped.session_id).unwrap(),
+            HostedRespawnState::default()
+        );
+        assert_eq!(
+            fake.presence_calls.borrow().as_slice(),
+            &[hosted_tmux_target(&live.vendor, &live.persona)]
+        );
+        assert!(
+            load_hosted_respawn_state(&store, &live.session_id)
+                .unwrap()
+                .recovery_healthy_since_ms
+                .is_some()
+        );
+
+        let manual =
+            restart_agent_session(&store, &env, &stopped.session_id, "owner", Caller::Owner)
+                .unwrap();
+        assert!(manual.runtime_live);
+        assert_eq!(fake.spawn_cwds.borrow().len(), 1);
     }
 
     #[test]
