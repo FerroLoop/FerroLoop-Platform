@@ -270,7 +270,7 @@ impl Recovery {
         Ok(Attempt {
             recovery: self,
             id: draft.id,
-            _lock: file,
+            lock: file,
         })
     }
 
@@ -361,13 +361,23 @@ impl Recovery {
 pub(crate) struct Attempt<'a> {
     recovery: &'a Recovery,
     id: String,
-    _lock: File,
+    lock: File,
 }
 
 impl Attempt<'_> {
     // Drop the lock on unconfirmed delivery to expose the same durable evidence.
     pub(crate) fn discard(self) -> io::Result<()> {
         self.recovery.remove(&self.id)
+    }
+}
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        // A concurrently forked child may retain the descriptor until exec.
+        // Release the lock even if closing our descriptor is not the last close.
+        if let Err(err) = self.lock.unlock() {
+            eprintln!("hub prompt recovery: failed to unlock draft: {err}");
+        }
     }
 }
 
@@ -427,4 +437,36 @@ pub(crate) fn storage_error(err: io::Error) -> HttpResponse {
         500,
         json!({ "error": "Prompt recovery storage is unavailable." }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_attempt_releases_lock_with_retained_file_descriptor() {
+        let temp = tempfile::tempdir().unwrap();
+        let recovery = Recovery::resolve(&temp.path().join("store.fls"))
+            .unwrap()
+            .unwrap();
+        let item = QueuedOperatorPrompt::new(
+            "session",
+            None,
+            "prompt".into(),
+            "prompt".into(),
+            "operator".into(),
+            Vec::new(),
+        );
+        let registration = Registration::capture(&item.session_id, None, None);
+        let attempt = recovery.stage(&item, registration, None, None).unwrap();
+        let retained = attempt.lock.try_clone().unwrap();
+
+        assert!(recovery.list().unwrap().is_empty());
+        drop(attempt);
+
+        let drafts = recovery.list().unwrap();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].id, item.id);
+        drop(retained);
+    }
 }
