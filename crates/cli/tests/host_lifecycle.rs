@@ -2206,6 +2206,30 @@ fn claude_resume_and_child_env_isolation_prevent_session_start_hook_from_hijacki
     )
     .unwrap();
 
+    use fl_core::MessageStore;
+    use fl_core::ferrowire::{
+        DeliveryStatus, MessageKind, MessageUrgency, SendWireArgs, WireAddress,
+    };
+    let (message, _) = fl_store::open_store(&db_path)
+        .unwrap()
+        .send_wire(SendWireArgs {
+            id: None,
+            sender_id: None,
+            sender_name: "owner".into(),
+            sender_host: None,
+            to: WireAddress::AgentName("ada".into()),
+            kind: MessageKind::Mail,
+            urgency: MessageUrgency::Normal,
+            durable: true,
+            subject: "Awaiting Ada's resumed launch".into(),
+            body: "Only Ada should receive this.".into(),
+            reply_to: None,
+            thread_id: None,
+            deadline_at: None,
+            at: fl_exec::stamp::now(),
+        })
+        .unwrap();
+
     // Seed `feira`'s route in routes.json and write hook_payload.json before restarting `ada`.
     let feira_route = fl_wire::identity::VendorRoute::Agy {
         conversation_id: "019a0000-0000-7000-8000-000000000111".into(),
@@ -2331,14 +2355,126 @@ fn claude_resume_and_child_env_isolation_prevent_session_start_hook_from_hijacki
         "feira's route must never be hijacked by ada's resumed session hook"
     );
     match after_routes.get("ada").map(|e| &e.route) {
-        Some(fl_wire::identity::VendorRoute::Claude { session_id, .. }) => {
+        Some(fl_wire::identity::VendorRoute::Claude {
+            session_id,
+            pid,
+            socket_path,
+            ..
+        }) => {
             assert_eq!(session_id, &ada_sid);
+            let store = fl_store::open_store(&db_path).unwrap();
+            let record = fl_hub::lifecycle::find_hosted_session(&store, &["claude:ada"])
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.pid, Some(*pid));
+            assert_eq!(
+                record.pid_start_time,
+                fl_wire::identity::proc_start_time_ticks(*pid)
+            );
+            assert_eq!(socket_path, &f.root.path().join(format!("{pid}.sock")));
+            assert_eq!(
+                after_routes
+                    .get("ada")
+                    .unwrap()
+                    .registered_hosted_launch("ada"),
+                Some(("claude:ada", ada_gen.as_str()))
+            );
+            let output: Value =
+                serde_json::from_slice(&std::fs::read(f.root.path().join("hook_stdout")).unwrap())
+                    .unwrap();
+            assert!(
+                output["hookSpecificOutput"]["additionalContext"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&message.subject)
+            );
+            assert_eq!(
+                store.list_wire_receipts(&message.id).unwrap()[0].status,
+                DeliveryStatus::Acked
+            );
         }
         other => panic!(
             "expected Claude route for ada with {ada_sid}, got {other:?}\nstdout: {}\nstderr: {}",
             std::fs::read_to_string(f.root.path().join("hook_stdout")).unwrap_or_default(),
             std::fs::read_to_string(f.root.path().join("hook_stderr")).unwrap_or_default()
         ),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[path = "common/claude_publication.rs"]
+mod claude_publication;
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct EarlyClaudeHook<'a> {
+    host: &'a dyn fl_hub::lifecycle::SessionRuntime,
+    registry: &'a Path,
+}
+
+#[cfg(target_os = "linux")]
+impl fl_hub::lifecycle::SessionRuntime for EarlyClaudeHook<'_> {
+    fn separate_vendor_units(&self) -> bool {
+        self.host.separate_vendor_units()
+    }
+
+    fn unit<'a>(&self, target: &'a str) -> &'a str {
+        self.host.unit(target)
+    }
+
+    fn spawn(
+        &self,
+        session: &str,
+        window: &str,
+        cwd: Option<&str>,
+        launch: Option<&fl_hub::lifecycle::LaunchSpec>,
+        hosted_id: &str,
+    ) -> bool {
+        self.host.spawn(session, window, cwd, launch, hosted_id)
+    }
+
+    fn spawn_with_admission(
+        &self,
+        session: &str,
+        window: &str,
+        cwd: Option<&str>,
+        launch: Option<&fl_hub::lifecycle::LaunchSpec>,
+        hosted_id: &str,
+        admission: fl_hub::lifecycle::NativeSpawnAdmission,
+    ) -> (bool, Option<fl_host_proto::StreamId>, Option<u32>) {
+        // Hub has committed the resume but cannot publish the process until
+        // spawn returns. Only the new hook opens the assignment guard here.
+        let checked = claude_publication::watch_hook_check(self.registry);
+        let spawned = self
+            .host
+            .spawn_with_admission(session, window, cwd, launch, hosted_id, admission);
+        assert!(spawned.0);
+        checked();
+        spawned
+    }
+
+    fn kill(&self, unit: &str, id: &str) -> bool {
+        self.host.kill(unit, id)
+    }
+
+    fn exists(&self, unit: &str) -> bool {
+        self.host.exists(unit)
+    }
+
+    fn presence(&self, unit: &str) -> fl_hub::lifecycle::RuntimePresence {
+        self.host.presence(unit)
+    }
+
+    fn owns(&self, unit: &str, id: &str) -> bool {
+        self.host.owns(unit, id)
+    }
+
+    fn recorded_pid(&self, unit: &str, id: &str) -> Option<u32> {
+        self.host.recorded_pid(unit, id)
+    }
+
+    fn settle_delay(&self) -> Duration {
+        self.host.settle_delay()
     }
 }
 
@@ -2354,6 +2490,15 @@ fn hub_restart_claude_resume_child() {
     let store = fl_store::open_store(&root.join("fl.fls")).unwrap();
     let mut env = lifecycle::LifecycleEnv::new(Some(&root));
     env.spawn_runtime = true;
+    #[cfg(target_os = "linux")]
+    let early_hook = EarlyClaudeHook {
+        host: env.runtime,
+        registry: &store.registry_path().unwrap(),
+    };
+    #[cfg(target_os = "linux")]
+    {
+        env.runtime = &early_hook;
+    }
     let restarted = lifecycle::restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap();
     assert!(restarted.record.runtime_spawned);
     assert_eq!(

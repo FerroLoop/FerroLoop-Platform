@@ -39,7 +39,7 @@ use fl_wire::dispatch_diagnostics::{
     RouteRegistrationDiagnostic, sanitize_generation_token,
 };
 use fl_wire::dispatcher::dispatch_message_for_workspace_store;
-use fl_wire::hosted_socket_hook::HostedClaudeHook;
+use fl_wire::hosted_socket_hook::{ClaudeResumeWait, HostedClaudeHook};
 use fl_wire::identity::{
     PersonaSource, RegisterRouteCheckArgs, RouteEntry, RouteTable, VendorRoute,
     canonical_vendor_id, capture_current_env_route, grok_session_is_headless, host_probes_allowed,
@@ -2449,6 +2449,7 @@ fn vendor_hook_response(
                 claim,
                 route,
                 event == HookEvent::SessionStart,
+                payload["source"] == "resume",
             ) {
                 Ok(items) => vendor_hook_output(event, &persona, &items),
                 Err(error) => {
@@ -2583,12 +2584,28 @@ fn execute_hosted_claude_hook(
     claim: HostedClaudeHook,
     route: Option<VendorRoute>,
     wait_for_startup: bool,
+    resumed: bool,
 ) -> Result<Vec<WireInboxItem>, String> {
-    let (store, assignments) =
-        open_registration_registry(env, wait_for_startup.then_some(claim.generation.as_str()))
-            .map_err(|(_, error)| error)?;
     let home = std::env::var_os("HOME").ok_or("could not resolve the hosted Claude home")?;
-    claim.verify(&store, std::process::id(), None, Path::new(&home))?;
+    let mut resume = (wait_for_startup && resumed).then(|| {
+        ClaudeResumeWait::new(now_millis().saturating_sub(STARTUP_WAIT.as_millis() as u64))
+    });
+    let (store, assignments) = open_registration_registry(
+        env,
+        wait_for_startup.then_some(claim.generation.as_str()),
+        |store| {
+            claim
+                .verify_or_wait(
+                    store,
+                    std::process::id(),
+                    None,
+                    Path::new(&home),
+                    resume.as_mut(),
+                )
+                .map(|verified| verified.is_ready())
+        },
+    )
+    .map_err(|(_, error)| error)?;
     if let Some(route) = route {
         let hosted_id = format!("claude:{}", claim.persona);
         record_caller_route_with_provenance_meta(
@@ -2908,41 +2925,57 @@ fn registration_error(error: StoreError) -> (i32, String) {
     (code, error.to_string())
 }
 
+const STARTUP_WAIT: Duration = Duration::from_secs(5);
+
 fn open_registration_registry(
     env: &StateEnv<'_>,
     generation: Option<&str>,
+    mut ready: impl FnMut(&AnyStore) -> Result<bool, String>,
 ) -> Result<(AnyStore, RegistryAuthorityGuard), (i32, String)> {
-    const STARTUP_WAIT: Duration = Duration::from_secs(5);
     const RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
+    let deadline = Instant::now() + STARTUP_WAIT;
     let store = env
         .open_for_scope(Some(&StateScope::Workspace))
         .map_err(|error| (1, error))?;
-    let error = match RegistryAuthorityGuard::acquire(&store, false) {
-        Ok(guard) => return Ok((store, guard)),
-        Err(error) => error,
-    };
-    if !matches!(error, RegistryAuthorityError::Busy)
-        || sanitize_generation_token(generation).is_none()
-    {
-        return Err((1, error.to_string()));
+    let mut pending = false;
+    match RegistryAuthorityGuard::acquire(&store, false) {
+        Ok(guard) => {
+            if ready(&store).map_err(|error| (1, error))? {
+                return Ok((store, guard));
+            }
+            pending = true;
+        }
+        Err(RegistryAuthorityError::Busy) if sanitize_generation_token(generation).is_some() => {}
+        Err(error) => return Err((1, error.to_string())),
     }
 
-    // A hosted agent can start before the Owner finishes its launch. Drop the store while
-    // waiting, so the Owner can continue registration and publish the final hosted record.
+    // The Owner may hold the assignment guard, or Hub may still be publishing
+    // a resumed process. Share one deadline and keep neither handle while asleep.
     let path = store.registry_path().map_err(registration_error)?;
     let kind = store.kind();
     drop(store);
-    let deadline = Instant::now() + STARTUP_WAIT;
     loop {
         std::thread::sleep(RETRY_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
         if Instant::now() >= deadline {
-            return Err((1, RegistryAuthorityError::Busy.to_string()));
+            let error = if pending {
+                "timed out waiting for the hosted Claude resume process".to_owned()
+            } else {
+                RegistryAuthorityError::Busy.to_string()
+            };
+            return Err((1, error));
         }
         match RegistryAuthorityGuard::acquire_for_bound_file(path.clone(), kind, false) {
             Ok(guard) => match guard.try_reopen_store() {
-                Ok(store) if Instant::now() < deadline => return Ok((store, guard)),
-                Ok(_) => return Err((1, RegistryAuthorityError::Busy.to_string())),
+                Ok(store) => {
+                    if ready(&store).map_err(|error| (1, error))? {
+                        if Instant::now() < deadline {
+                            return Ok((store, guard));
+                        }
+                    } else {
+                        pending = true;
+                    }
+                }
                 Err(RegistryAuthorityError::Store(error)) if fl_store::is_redb_busy(&error) => {}
                 Err(error) => return Err((1, error.to_string())),
             },
@@ -3016,7 +3049,7 @@ fn execute_register_with_hydration_env_output(
 
     // Route publication is an external effect of the checked assignment. Hold the
     // workspace guard until publication, registration and hydration acknowledgement finish.
-    let (store, assignments) = open_registration_registry(env, fence_generation)?;
+    let (store, assignments) = open_registration_registry(env, fence_generation, |_| Ok(true))?;
 
     let captured_session_id = captured_route
         .as_ref()
