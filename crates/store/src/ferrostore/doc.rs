@@ -213,7 +213,7 @@ pub(super) fn revision_sequence(key: &str) -> Result<u64, StoreError> {
 }
 
 /// Read matching revisions from a read-only transaction's pinned snapshot.
-/// Write transactions use the ordinary scan, which records a read set.
+/// Import transactions use `import_state_history` to validate their reads.
 pub(super) fn read_state_revisions(
     txn: &Txn,
     filter: RevisionFilter,
@@ -223,6 +223,68 @@ pub(super) fn read_state_revisions(
     }
     let mut rows = scan_u64::<StateRevision>(txn, STATE_REVISIONS)?;
     rows.retain(|(seq, revision)| filter.includes(*seq, Some(revision.entry_id.iri())));
+    Ok(rows)
+}
+
+/// The numeric sequence when the row belongs to one of the requested lineages.
+pub(super) fn import_revision_sequence(
+    ids: &BTreeSet<String>,
+    through: u64,
+    key: &str,
+    revision: &Value,
+) -> Result<Option<u64>, StoreError> {
+    let seq = key
+        .parse::<u64>()
+        .map_err(|_| decode(format!("sequence key `{key}` is not a u64")))?;
+    if seq > through {
+        return Ok(None);
+    }
+    let raw = revision
+        .get("entry_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| decode(format!("State revision `{key}` has no entry_id")))?;
+    let id = Iri::parse(raw).map_err(decode)?;
+    Ok(ids.contains(id.as_str()).then_some(seq))
+}
+
+/// Read the selected lineages through the transaction overlay. For remote
+/// transactions, the matching base rows belong to the validated read set.
+pub(super) fn import_state_history(
+    txn: &Txn,
+    ids: BTreeSet<String>,
+    through: u64,
+) -> Result<Vec<(u64, String, StateRevision)>, StoreError> {
+    let mut rows = Vec::new();
+    let mut status: Result<(), StoreError> = Ok(());
+    let visit = |key: &str, revision: &Value| {
+        if status.is_ok() {
+            status = (|| {
+                if let Some(seq) = import_revision_sequence(&ids, through, key, revision)? {
+                    rows.push((
+                        seq,
+                        key.to_owned(),
+                        StateRevision::deserialize(revision).map_err(decode)?,
+                    ));
+                }
+                Ok(())
+            })();
+        }
+    };
+    if let Some(remote) = txn.remote_base() {
+        let Some(base) = remote.import_state_history(&ids, through) else {
+            // The transaction will propagate the recorded read error.
+            return Ok(Vec::new());
+        };
+        txn.overlay.visit_over(
+            STATE_REVISIONS,
+            base.iter().map(|(key, row)| (key.as_str(), row)),
+            visit,
+        );
+    } else {
+        txn.visit(STATE_REVISIONS, visit);
+    }
+    status?;
+    rows.sort_by_key(|(seq, _, _)| *seq);
     Ok(rows)
 }
 

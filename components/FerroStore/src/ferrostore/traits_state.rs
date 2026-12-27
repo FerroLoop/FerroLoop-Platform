@@ -40,9 +40,21 @@ fn append_registry_event(txn: &mut super::Txn, ev: &RegistryEvent) -> Result<u64
     Ok(seq)
 }
 
-fn append_state_revision(txn: &mut super::Txn, rev: &StateRevision) -> Result<u64, StoreError> {
+fn append_state_revision(
+    txn: &mut super::Txn,
+    rev: &StateRevision,
+    importing: bool,
+) -> Result<u64, StoreError> {
     let seq = doc::bump_meta(txn, NEXT_STATE_REV)?;
-    doc::put_json(txn, STATE_REVISIONS, &doc::key_u64(seq), rev)?;
+    let key = doc::key_u64(seq);
+    // The import's history filter can omit an unrelated row at this slot.
+    // Reading the slot also detects a concurrent raw put at commit.
+    if importing && txn.get(STATE_REVISIONS, &key).is_some() {
+        return Err(StoreError::InvalidState(format!(
+            "State revision sequence `{seq}` is already occupied"
+        )));
+    }
+    doc::put_json(txn, STATE_REVISIONS, &key, rev)?;
     doc::put_json(txn, STATE_REVISION_IDS, rev.revision_id.as_str(), &seq)?;
     Ok(seq)
 }
@@ -106,17 +118,15 @@ fn state_history_ids(txn: &super::Txn, entry_id: &StateId) -> BTreeSet<String> {
     ids
 }
 
-fn state_history(
+fn state_import_history(
     txn: &super::Txn,
     entry_id: &StateId,
     through: u64,
 ) -> Result<Vec<StateRevision>, StoreError> {
     let ids = state_history_ids(txn, entry_id);
-    Ok(doc::scan_u64::<StateRevision>(txn, STATE_REVISIONS)?
+    Ok(doc::import_state_history(txn, ids, through)?
         .into_iter()
-        .take_while(|(seq, _)| *seq <= through)
         .map(|(_, rev)| rev)
-        .filter(|rev| ids.contains(rev.entry_id.as_str()))
         .collect())
 }
 
@@ -167,7 +177,10 @@ fn apply_imported_state_revision(
     let mut existing_entry =
         doc::get_json::<StateEntry>(txn, STATE_ENTRIES, resolved_entry_id.as_str())?;
     if existing_entry.is_none() && txn.get(doc::IDS, resolved_entry_id.as_str()).is_some() {
-        check_retained_key(&key_rev, &state_history(txn, &resolved_entry_id, u64::MAX)?)?;
+        check_retained_key(
+            &key_rev,
+            &state_import_history(txn, &resolved_entry_id, u64::MAX)?,
+        )?;
     }
     if let Some(existing) = &mut existing_entry
         && check_live_key(&key_rev, existing)?
@@ -223,7 +236,7 @@ fn apply_imported_state_revision(
     })?;
     doc::index_imported(txn, Kind::State, resolved_entry_id.iri())?;
     // Resolve aliases for the live state and keep the wire revision intact.
-    append_state_revision(txn, &rev)?;
+    append_state_revision(txn, &rev, true)?;
 
     let Some(existing) = existing_entry else {
         let entry = StateEntry {
@@ -243,7 +256,7 @@ fn apply_imported_state_revision(
         return Ok(());
     };
 
-    let dag: BTreeMap<_, _> = state_history(txn, &resolved_entry_id, u64::MAX)?
+    let dag: BTreeMap<_, _> = state_import_history(txn, &resolved_entry_id, u64::MAX)?
         .into_iter()
         .map(|r| (r.revision_id.clone(), r))
         .collect();
@@ -337,7 +350,7 @@ fn apply_imported_state_revision(
             at: merge_at.clone(),
             by: "fl".to_string(),
         };
-        append_state_revision(txn, &merge_rev)?;
+        append_state_revision(txn, &merge_rev, true)?;
         let updated = StateEntry {
             id: resolved_entry_id.clone(),
             scope: existing.scope,
@@ -1012,7 +1025,7 @@ impl FerroStore {
                 updated_at: args.at.clone(),
                 by: args.by.trim().to_string(),
             };
-            append_state_revision(txn, &rev)?;
+            append_state_revision(txn, &rev, false)?;
             doc::put_json(txn, STATE_ENTRIES, entry_id.as_str(), &entry)?;
             put_state_key(txn, &key, physical.as_deref(), &entry_id)?;
             Ok(Some(entry))
@@ -1216,7 +1229,7 @@ impl StateStore for FerroStore {
                 at: at.clone(),
                 by: by.trim().to_string(),
             };
-            append_state_revision(txn, &merge_rev)?;
+            append_state_revision(txn, &merge_rev, false)?;
             let updated = StateEntry {
                 id: resolved.clone(),
                 scope: existing.scope,
@@ -1266,7 +1279,7 @@ impl StateStore for FerroStore {
             checks.finish(
                 |id| doc::resolve_iri(txn, &self.label, id),
                 |id| Ok(txn.get(STATE_ENTRIES, id.as_str()).is_some()),
-                |id| state_history(txn, id, retained_through),
+                |id| state_import_history(txn, id, retained_through),
             )
         })
     }

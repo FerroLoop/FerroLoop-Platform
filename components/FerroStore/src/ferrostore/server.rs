@@ -2534,13 +2534,7 @@ impl RemoteClient {
             params.insert("session".into(), json!(session));
             params.insert("base_seq".into(), json!(base_seq));
         }
-        let mut encoded = Vec::with_capacity(reads.len());
-        for (key, hash) in reads {
-            let key =
-                serde_json::to_value(key).map_err(|err| backend(format!("encode read: {err}")))?;
-            encoded.push(json!({ "read": key, "hash": hash }));
-        }
-        params.insert("reads".into(), Value::Array(encoded));
+        params.insert("reads".into(), session::encode_commit_reads(reads)?);
         params.insert(
             "ops".into(),
             Value::Array(ops.iter().map(op_value).collect()),
