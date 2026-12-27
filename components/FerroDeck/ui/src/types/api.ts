@@ -582,6 +582,11 @@ export interface PromptRecoveryDraft {
     session_id: string;
     registered_at: string | null;
   };
+  attempted_route?: {
+    persona: string | null;
+    session_id: string | null;
+    registered_at: string | null;
+  };
   outcome: "refused" | "unconfirmed";
   detail: string;
   prompt: string;

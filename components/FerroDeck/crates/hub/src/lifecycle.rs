@@ -770,6 +770,8 @@ pub struct DecommissionResponse {
     pub unregistered: bool,
     pub runtime_stopped: bool,
     pub prompt: Option<String>,
+    #[serde(skip)]
+    pub(crate) deferred_registration: Option<crate::prompt_recovery::Registration>,
 }
 
 /// A session a decommission acts on: its hosted record when one exists, else the caller's guess.
@@ -941,8 +943,38 @@ pub fn prepare_decommission<S: AgentRegistry + StateStore>(
         &project,
         &reforge_role_label(&agent_role_from_label(&role)),
     );
-    let handshake_dispatched =
-        deliver_prompt(env, &target.persona, &target.session_id, by, &prompt);
+    let routes = observe_routes(env.home_override);
+    let delivery_route = select_route_entry(&routes, Some(&target.persona), &target.session_id);
+    // An explicit native ID can identify the outgoing route even when the hosted
+    // record uses a synthetic session ID. A persona-only match is delivery routing,
+    // and may already point to a successor.
+    let explicit_native_id = target.raw_id == target.discovered_id
+        && !target.raw_id.eq_ignore_ascii_case(&target.persona)
+        && split_vendor_id(&target.raw_id).is_none();
+    let outgoing_id = if explicit_native_id {
+        &target.raw_id
+    } else {
+        &target.session_id
+    };
+    let matches_outgoing = |entry: &fl_wire::identity::RouteEntry| {
+        route_matches_session_id(&entry.route, outgoing_id)
+            && (!explicit_native_id || entry.persona.eq_ignore_ascii_case(&target.persona))
+    };
+    let original_route = delivery_route
+        .filter(|entry| matches_outgoing(entry))
+        .or_else(|| {
+            routes
+                .entries
+                .values()
+                .find(|entry| matches_outgoing(entry))
+        });
+    let deferred_registration = crate::prompt_recovery::Registration::capture(
+        outgoing_id,
+        Some(&target.persona),
+        original_route,
+    );
+    let handshake_dispatched = delivery_route
+        .is_some_and(|entry| dispatch_operator_prompt_to_route(&entry.route, by, &prompt).is_ok());
 
     let now = now_ms();
     let mut record = record_for_target(store, target)?;
@@ -960,6 +992,7 @@ pub fn prepare_decommission<S: AgentRegistry + StateStore>(
         unregistered: false,
         runtime_stopped: false,
         prompt: Some(prompt),
+        deferred_registration: (!handshake_dispatched).then_some(deferred_registration),
     })
 }
 
@@ -1142,6 +1175,7 @@ pub fn teardown_session<S: AgentRegistry + StateStore>(
         unregistered: true,
         runtime_stopped,
         prompt: None,
+        deferred_registration: None,
     })
 }
 

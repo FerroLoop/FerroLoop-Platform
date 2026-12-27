@@ -30,7 +30,12 @@ it("reviews the original draft and submits only its displayed recovery version",
     if (input === `${path}/draft-1/dismiss`) {
       mutation(input, init?.method, JSON.parse(String(init?.body)));
       if (JSON.parse(String(init?.body)).version !== reviewVersion) {
-        current = [{ ...draft, version: reviewVersion, prompt: "Updated draft" }];
+        current = [{
+          ...draft,
+          version: reviewVersion,
+          prompt: "Updated draft",
+          attempted_route: { persona: "worker", session_id: "successor-session", registered_at: null },
+        }];
         return Response.json({ error: "changed" }, { status: 409 });
       }
       current = [];
@@ -65,6 +70,8 @@ it("reviews the original draft and submits only its displayed recovery version",
   const revised = await review.findByText("Delivery unconfirmed · worker");
   revised.closest("details")!.open = true;
   expect(review.getByText("Updated draft")).toBeVisible();
+  expect(review.getByText("old-session").parentElement).toHaveTextContent("Original session");
+  expect(review.getByText("successor-session").parentElement).toHaveTextContent("Attempted session");
   fireEvent.click(review.getByRole("button", { name: "Dismiss draft" }));
   expect(await review.findByText("No drafts to review.")).toBeVisible();
   expect(review.getByRole("status")).toHaveTextContent("Draft dismissed.");

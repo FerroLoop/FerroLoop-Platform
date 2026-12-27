@@ -18,9 +18,8 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Registration {
     pub(crate) id: String,
-    persona: Option<String>,
-    session_id: String,
-    registered_at: Option<String>,
+    #[serde(flatten)]
+    route: RouteEvidence,
     #[serde(skip)]
     observed_route: Option<String>,
 }
@@ -31,40 +30,59 @@ impl Registration {
         persona: Option<&str>,
         entry: Option<&RouteEntry>,
     ) -> Self {
-        let Some(entry) = entry else {
-            return Self {
-                id: Uuid::now_v7().to_string(),
-                persona: persona.map(str::to_owned),
-                session_id: session_id.to_owned(),
-                registered_at: None,
-                observed_route: None,
-            };
-        };
-        let native_id = match &entry.route {
-            VendorRoute::Agy {
-                conversation_id, ..
-            } => conversation_id,
-            VendorRoute::Codex { thread_id, .. } => thread_id,
-            VendorRoute::Claude { session_id, .. }
-            | VendorRoute::Muse { session_id, .. }
-            | VendorRoute::Grok { session_id, .. } => session_id,
-            VendorRoute::Webhook { .. } => session_id,
-        };
-        // Keep the comparison private. The recovery API receives an item-local token,
-        // together with the original session fields, and never exposes route credentials.
-        let observed_route = crate::sha256_hex(&format!("{entry:?}"));
         Self {
             id: Uuid::now_v7().to_string(),
-            persona: Some(entry.persona.clone()),
-            session_id: native_id.to_owned(),
-            registered_at: (entry.updated_at.unix_millis() != 0)
-                .then(|| entry.updated_at.to_string()),
-            observed_route: Some(observed_route),
+            route: RouteEvidence::capture(session_id, persona, entry),
+            // Compare full route observations privately, without exposing route credentials.
+            observed_route: entry.map(|entry| crate::sha256_hex(&format!("{entry:?}"))),
         }
     }
 
     pub(crate) fn matches(&self, observed: &Self) -> bool {
         self.observed_route.is_some() && self.observed_route == observed.observed_route
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RouteEvidence {
+    persona: Option<String>,
+    session_id: Option<String>,
+    registered_at: Option<String>,
+}
+
+impl RouteEvidence {
+    pub(crate) fn attempted(entry: &RouteEntry) -> Self {
+        let native_id = match &entry.route {
+            VendorRoute::Agy {
+                conversation_id, ..
+            } => Some(conversation_id),
+            VendorRoute::Codex { thread_id, .. } => Some(thread_id),
+            VendorRoute::Claude { session_id, .. }
+            | VendorRoute::Muse { session_id, .. }
+            | VendorRoute::Grok { session_id, .. } => Some(session_id),
+            VendorRoute::Webhook { .. } => None,
+        };
+        Self {
+            persona: Some(entry.persona.clone()),
+            session_id: native_id.cloned(),
+            registered_at: (entry.updated_at.unix_millis() != 0)
+                .then(|| entry.updated_at.to_string()),
+        }
+    }
+
+    fn capture(session_id: &str, persona: Option<&str>, entry: Option<&RouteEntry>) -> Self {
+        let mut evidence = match entry {
+            Some(entry) => Self::attempted(entry),
+            None => Self {
+                persona: persona.map(str::to_owned),
+                session_id: None,
+                registered_at: None,
+            },
+        };
+        if evidence.session_id.is_none() {
+            evidence.session_id = Some(session_id.to_owned());
+        }
+        evidence
     }
 }
 
@@ -80,6 +98,8 @@ struct Draft {
     id: String,
     version: String,
     registration: Registration,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attempted_route: Option<RouteEvidence>,
     outcome: Outcome,
     detail: String,
     prompt: String,
@@ -92,6 +112,7 @@ impl Draft {
     fn new(
         item: &QueuedOperatorPrompt,
         registration: Registration,
+        attempted_route: Option<RouteEvidence>,
         outcome: Outcome,
         detail: &str,
     ) -> Self {
@@ -99,6 +120,7 @@ impl Draft {
             id: item.id.clone(),
             version: Uuid::now_v7().to_string(),
             registration,
+            attempted_route,
             outcome,
             detail: detail.into(),
             prompt: item.prompt.clone(),
@@ -111,16 +133,45 @@ impl Draft {
 
 #[derive(Debug)]
 pub(crate) struct Recovery {
+    store_path: PathBuf,
     dir: PathBuf,
 }
 
 impl Recovery {
-    pub(crate) fn new(store: &Path) -> Self {
-        let mut dir = store.as_os_str().to_owned();
+    pub(crate) fn new(store: &Path) -> io::Result<Self> {
+        let store_path = match fs::canonicalize(store) {
+            Ok(path) => path,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                // An absent database can be created under an existing physical parent.
+                // A dangling link or inaccessible parent cannot establish that identity.
+                match fs::symlink_metadata(store) {
+                    Err(missing) if missing.kind() == io::ErrorKind::NotFound => {}
+                    Err(other) => return Err(other),
+                    Ok(_) => return fs::canonicalize(store).map(Self::for_store_path),
+                }
+                let name = store.file_name().ok_or(err)?;
+                let parent = store
+                    .parent()
+                    .filter(|path| !path.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                fs::canonicalize(parent)?.join(name)
+            }
+            Err(err) => return Err(err),
+        };
+        Ok(Self::for_store_path(store_path))
+    }
+
+    fn for_store_path(store_path: PathBuf) -> Self {
+        let mut dir = store_path.as_os_str().to_owned();
         dir.push(".prompt-recovery");
         Self {
+            store_path,
             dir: PathBuf::from(dir),
         }
+    }
+
+    pub(crate) fn store_path(&self) -> &Path {
+        &self.store_path
     }
 
     fn path(&self, id: &str) -> PathBuf {
@@ -131,15 +182,22 @@ impl Recovery {
         &self,
         item: &QueuedOperatorPrompt,
         registration: Registration,
+        attempted_route: Option<RouteEvidence>,
         refusal: Option<&str>,
     ) -> io::Result<Attempt<'_>> {
+        let unconfirmed_detail = if attempted_route.is_some() {
+            "The Hub has no confirmed delivery result. The attempted session may have received the prompt."
+        } else {
+            "The Hub has no confirmed delivery result. The original session may have received the prompt."
+        };
         let draft = match refusal {
-            Some(detail) => Draft::new(item, registration, Outcome::Refused, detail),
+            Some(detail) => Draft::new(item, registration, None, Outcome::Refused, detail),
             None => Draft::new(
                 item,
                 registration,
+                attempted_route,
                 Outcome::Unconfirmed,
-                "The Hub has no confirmed delivery result. The original session may have received the prompt.",
+                unconfirmed_detail,
             ),
         };
         if !self.dir.is_dir() {
@@ -206,7 +264,7 @@ impl Recovery {
             else {
                 continue;
             };
-            if let Some(file) = Self::open_locked(&path, File::try_lock_shared)? {
+            if let Some(file) = Self::open_locked(&path, false)? {
                 result.push(Self::read(&file, &id.to_string())?);
             }
         }
@@ -214,16 +272,18 @@ impl Recovery {
         Ok(result)
     }
 
-    fn open_locked(
-        path: &Path,
-        lock: fn(&File) -> Result<(), TryLockError>,
-    ) -> io::Result<Option<File>> {
-        let file = match File::open(path) {
+    fn open_locked(path: &Path, exclusive: bool) -> io::Result<Option<File>> {
+        let file = match File::options().read(true).write(exclusive).open(path) {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err),
         };
-        match lock(&file) {
+        let locked = if exclusive {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        };
+        match locked {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return Ok(None),
             Err(TryLockError::Error(err)) => return Err(err),
@@ -257,7 +317,7 @@ impl Recovery {
     }
 
     fn dismiss(&self, id: &str, review: Review) -> io::Result<bool> {
-        let Some(file) = Self::open_locked(&self.path(id), File::try_lock)? else {
+        let Some(file) = Self::open_locked(&self.path(id), true)? else {
             return Ok(false);
         };
         let draft = Self::read(&file, id)?;
@@ -298,7 +358,7 @@ pub(crate) fn handle(
         return HttpResponse::json(403, json!({ "error": "owner access required" }));
     }
     match (req.method.as_str(), segments) {
-        ("GET", []) => match state.prompt_recovery.list() {
+        ("GET", []) => match state.prompt_recovery().and_then(Recovery::list) {
             Ok(drafts) => HttpResponse::json(200, json!({ "drafts": drafts }))
                 .with_header("Cache-Control", "no-store"),
             Err(err) => storage_error(err),
@@ -314,7 +374,10 @@ pub(crate) fn handle(
                 );
             };
             let id = id.to_string();
-            match state.prompt_recovery.dismiss(&id, review) {
+            match state
+                .prompt_recovery()
+                .and_then(|recovery| recovery.dismiss(&id, review))
+            {
                 Ok(true) => HttpResponse::json(200, json!({ "id": id })),
                 Ok(false) => HttpResponse::json(
                     409,

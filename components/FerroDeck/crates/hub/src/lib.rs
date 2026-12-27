@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use fl_core::pr_policy::{DEFAULT_OWNER_LOGIN, DEFAULT_REVIEWER_APP_LOGINS};
@@ -96,6 +96,8 @@ pub struct QueuedOperatorPrompt {
     #[serde(skip)]
     registration: Option<prompt_recovery::Registration>,
     #[serde(skip)]
+    deferred_handshake: Option<prompt_recovery::Registration>,
+    #[serde(skip)]
     revision: u64,
 }
 
@@ -118,6 +120,7 @@ impl QueuedOperatorPrompt {
             attachments,
             created_at: stamp::now().to_string(),
             registration: None,
+            deferred_handshake: None,
             revision: 0,
         }
     }
@@ -280,7 +283,7 @@ pub struct HubState {
     /// One lock per per-project store file (see [`HubState::open_project_store_at`]).
     path_locks: Arc<Mutex<HashMap<PathBuf, Arc<PathLock>>>>,
     prompt_queues: Arc<Mutex<PromptQueueState>>,
-    prompt_recovery: Arc<prompt_recovery::Recovery>,
+    prompt_recovery: Arc<OnceLock<prompt_recovery::Recovery>>,
     session_queue_drain: Arc<SessionQueueDrain>,
     model_overrides: Arc<Mutex<BTreeMap<String, session_actions::ModelOverride>>>,
     /// Login throttling and passkey challenges, in memory only.
@@ -388,7 +391,6 @@ impl HubState {
             config.session_ttl_secs,
         );
         let (ws_tx, _rx) = broadcast::channel(256);
-        let prompt_recovery = Arc::new(prompt_recovery::Recovery::new(&config.store_path));
         Self {
             config,
             auth,
@@ -396,7 +398,7 @@ impl HubState {
             store_lock: Arc::new(Mutex::new(())),
             path_locks: Arc::new(Mutex::new(HashMap::new())),
             prompt_queues: Arc::new(Mutex::new(PromptQueueState::default())),
-            prompt_recovery,
+            prompt_recovery: Arc::new(OnceLock::new()),
             session_queue_drain: Arc::new(SessionQueueDrain::default()),
             model_overrides: Arc::new(Mutex::new(BTreeMap::new())),
             login_guard: Arc::new(operators::LoginGuard::default()),
@@ -697,12 +699,32 @@ impl HubState {
         self.mark_session_in_flight_from_turns(session_key, &turns);
     }
 
+    fn prompt_recovery(&self) -> std::io::Result<&prompt_recovery::Recovery> {
+        if let Some(recovery) = self.prompt_recovery.get() {
+            return Ok(recovery);
+        }
+        let recovery = prompt_recovery::Recovery::new(&self.config.store_path)?;
+        Ok(self.prompt_recovery.get_or_init(|| recovery))
+    }
+
     /// Open the workspace `RedbStore` for the duration of a single operation, retrying
     /// briefly if an external CLI process holds a transient lock on the `.redb` file.
     /// The returned [`HubStoreGuard`] holds `store_lock` for the store's whole
     /// lifetime, serializing concurrent in-process opens.
     pub fn open_store(&self) -> Result<HubStoreGuard<'_>, StoreError> {
-        self.open_store_at(&self.config.store_path)
+        if self.prompt_recovery.get().is_none()
+            && let Some(parent) = self.config.store_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = fl_store::private::create_private_dir_all(parent);
+        }
+        let recovery = self
+            .prompt_recovery()
+            .map_err(|err| StoreError::Unreachable {
+                store: self.config.store_path.display().to_string(),
+                cause: err.to_string(),
+            })?;
+        self.open_store_at(recovery.store_path())
     }
 
     /// [`HubState::open_store`] for another `.redb` file (a per-project store): the same retry
@@ -2569,8 +2591,9 @@ mod tests {
             );
             let registration = prompt_recovery::Registration::capture(session, None, None);
             let staged = state
-                .prompt_recovery
-                .stage(&claim.item, registration, None)
+                .prompt_recovery()
+                .unwrap()
+                .stage(&claim.item, registration, None, None)
                 .unwrap();
             match action {
                 "edit" => {
@@ -2596,6 +2619,180 @@ mod tests {
             );
             state.clear_session_prompt_queue(session);
         }
+    }
+
+    #[test]
+    fn deferred_decommission_recovers_original_and_attempted_sessions_separately() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for original_known in [true, false] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            let mut spin_up_request = spin_up_body("worker");
+            spin_up_request["vendor"] = json!("antigravity");
+            assert_eq!(spin_up(&state, &spin_up_request).status, 200);
+            let queue_key = "antigravity:worker";
+            let vendor = tmp.path().join("agy");
+            let calls = tmp.path().join("calls");
+            fs::write(
+                &vendor,
+                "#!/bin/sh\nprintf '%s\\n' \"$4\" >> \"${0%/*}/calls\"\nexit 1\n",
+            )
+            .unwrap();
+            fs::set_permissions(&vendor, fs::Permissions::from_mode(0o700)).unwrap();
+            let install = |id: &str| {
+                install_route(
+                    tmp.path(),
+                    "worker",
+                    fl_wire::identity::VendorRoute::Agy {
+                        conversation_id: id.into(),
+                        ls_pid: None,
+                        ls_address: None,
+                        csrf_token: None,
+                        agentapi_exe: Some(vendor.clone()),
+                    },
+                )
+            };
+            let outgoing = if original_known {
+                install("outgoing-native");
+                "outgoing-native"
+            } else {
+                // The existing persona route alone cannot establish the outgoing
+                // identity of an explicitly addressed session.
+                install("already-replaced");
+                queue_key
+            };
+            let prepare = decommission_as(&state, OWNER, outgoing, "prepare");
+            assert_eq!(prepare.status, 200, "{}", error_text(&prepare));
+            let prepared = prepare.json_value().unwrap();
+            assert_eq!(prepared["handshake_dispatched"], false);
+            assert_eq!(prepared["session_id"], queue_key);
+            assert_eq!(state.session_queue(queue_key).len(), 1);
+
+            install("successor-native");
+            drain_ready_session_queues(&state);
+            assert!(state.session_queue(queue_key).is_empty());
+            let response = call(
+                &state,
+                "GET",
+                "/api/v1/prompt-recovery",
+                OWNER,
+                &json!(null),
+            );
+            assert_eq!(response.status, 200);
+            let body = response.json_value().unwrap();
+            let drafts = body["drafts"].as_array().unwrap();
+            assert_eq!(drafts.len(), 1);
+            let draft = &drafts[0];
+            assert_eq!(draft["outcome"], "unconfirmed");
+            assert_eq!(draft["prompt"], prepared["prompt"]);
+            assert_eq!(draft["registration"]["persona"], "worker");
+            assert_eq!(draft["registration"]["session_id"], outgoing);
+            assert_eq!(
+                draft["registration"]["registered_at"].is_string(),
+                original_known
+            );
+            assert_eq!(draft["attempted_route"]["persona"], "worker");
+            assert_eq!(draft["attempted_route"]["session_id"], "successor-native");
+            assert!(draft["attempted_route"]["registered_at"].is_string());
+            assert_eq!(
+                fs::read_to_string(calls).unwrap(),
+                if original_known {
+                    "outgoing-native\nsuccessor-native\n"
+                } else {
+                    "already-replaced\nsuccessor-native\n"
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn prompt_recovery_reopens_physical_store_after_symlink_restart() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let config = state.config.clone();
+        assert!(!config.store_path.exists());
+        let recovery = state.prompt_recovery().unwrap();
+        assert_eq!(
+            recovery.store_path(),
+            tmp.path().canonicalize().unwrap().join("store.redb")
+        );
+        drop(state.open_store().unwrap());
+
+        let (item, _) = state.enqueue_session_prompt(
+            "outgoing",
+            None,
+            "draft".into(),
+            "draft".into(),
+            "owner".into(),
+            Vec::new(),
+        );
+        let registration = prompt_recovery::Registration::capture("outgoing", None, None);
+        drop(
+            recovery
+                .stage(&item, registration, None, Some("no route"))
+                .unwrap(),
+        );
+        let path = "/api/v1/prompt-recovery";
+        let listed = call(&state, "GET", path, OWNER, &json!(null))
+            .json_value()
+            .unwrap();
+        drop(state);
+
+        let alias = tmp.path().join("alias.redb");
+        symlink("store.redb", &alias).unwrap();
+        let alternate_directory = tmp.path().join("alternate");
+        symlink(tmp.path(), &alternate_directory).unwrap();
+        let mut alternate_config = config;
+        alternate_config.store_path = alternate_directory.join("./alias.redb");
+        let restarted = HubState::new(alternate_config);
+        drop(restarted.open_store().unwrap());
+        assert_eq!(
+            restarted.prompt_recovery().unwrap().store_path(),
+            tmp.path().canonicalize().unwrap().join("store.redb")
+        );
+        assert_eq!(
+            call(&restarted, "GET", path, OWNER, &json!(null))
+                .json_value()
+                .unwrap(),
+            listed,
+        );
+
+        // Later alias changes do not redirect either store or draft operations in this Hub.
+        fs::remove_file(&alias).unwrap();
+        symlink("unavailable.redb", &alias).unwrap();
+        drop(restarted.open_store().unwrap());
+        assert_eq!(
+            call(&restarted, "GET", path, OWNER, &json!(null))
+                .json_value()
+                .unwrap(),
+            listed,
+        );
+        let unavailable = HubState::new(restarted.config.clone());
+        assert!(unavailable.open_store().is_err());
+        assert_eq!(
+            call(&unavailable, "GET", path, OWNER, &json!(null)).status,
+            500
+        );
+        assert!(!tmp.path().join("alias.redb.prompt-recovery").exists());
+        assert!(!tmp.path().join("unavailable.redb").exists());
+
+        let draft = &listed["drafts"][0];
+        let dismiss = format!("{path}/{}/dismiss", item.id);
+        let version =
+            json!({"registration": draft["registration"]["id"], "version": draft["version"]});
+        assert_eq!(
+            call(&restarted, "POST", &dismiss, OWNER, &version).status,
+            200
+        );
+        assert!(
+            fs::read_dir(tmp.path().join("store.redb.prompt-recovery"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
     }
 
     #[cfg(unix)]
@@ -2737,7 +2934,11 @@ exit 1
         );
         let config = test_hub_state(&tmp).config;
         let sending_hub = HubServer::bind(config.clone()).await.unwrap();
-        let review_hub = HubServer::bind(config).await.unwrap();
+        drop(sending_hub.state().open_store().unwrap());
+        let mut review_config = config;
+        review_config.store_path = tmp.path().join("alias.redb");
+        std::os::unix::fs::symlink("store.redb", &review_config.store_path).unwrap();
+        let review_hub = HubServer::bind(review_config).await.unwrap();
         let sender_addr = sending_hub.local_addr();
         let review_addr = review_hub.local_addr();
         let sender_shutdown = sending_hub.shutdown_handle();

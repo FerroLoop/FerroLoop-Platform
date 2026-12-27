@@ -93,7 +93,7 @@ use crate::nodes::{
     record_task_result, revoke_node, touch_node,
 };
 use crate::operators;
-use crate::prompt_recovery::{self, Attempt, Registration};
+use crate::prompt_recovery::{self, Attempt, Registration, RouteEvidence};
 use crate::records;
 use crate::session_actions::{
     self, METHOD_OPERATOR_PROMPT, METHOD_OVERRIDE_ONLY, ModelOverride, route_vendor,
@@ -4273,21 +4273,36 @@ fn stage_operator_draft<'a>(
     route: Option<RouteEntry>,
 ) -> io::Result<StagedOperatorDraft<'a>> {
     let observed = Registration::capture(&item.session_id, item.persona.as_deref(), route.as_ref());
-    let admitted = item.registration.as_ref().unwrap_or(&observed);
+    let admitted = item
+        .deferred_handshake
+        .as_ref()
+        .or(item.registration.as_ref())
+        .unwrap_or(&observed);
+    let attempted_route = if item.deferred_handshake.is_some() {
+        route.as_ref().map(RouteEvidence::attempted)
+    } else {
+        None
+    };
     let route = match route {
         None => Err(format!(
             "no active vendor route for `{}`",
             item.persona.as_deref().unwrap_or(&item.session_id)
         )),
-        Some(_) if item.registration.is_some() && !admitted.matches(&observed) => {
+        Some(_)
+            if item
+                .registration
+                .as_ref()
+                .is_some_and(|registration| !registration.matches(&observed)) =>
+        {
             Err("The registered target changed while the prompt was queued.".into())
         }
         Some(entry) => Ok(entry.route),
     };
 
-    let attempt = state.prompt_recovery.stage(
+    let attempt = state.prompt_recovery()?.stage(
         item,
         admitted.clone(),
+        attempted_route,
         route.as_ref().err().map(String::as_str),
     )?;
     Ok(StagedOperatorDraft { attempt, route })
@@ -5292,11 +5307,11 @@ fn handle_post_session_decommission(
         Ok(out) => out,
         Err(e) => return lifecycle_error_response(&e),
     };
-    if let (DecommissionMode::Prepare, false, Some(prompt)) =
-        (mode, out.handshake_dispatched, out.prompt.as_ref())
+    if let (Some(registration), Some(prompt)) =
+        (out.deferred_registration.as_ref(), out.prompt.as_ref())
     {
         // No live route took the handshake: leave it on the session queue for the next idle turn.
-        let (_, queue) = state.enqueue_session_prompt(
+        let mut item = QueuedOperatorPrompt::new(
             &target.session_id,
             Some(target.persona.clone()),
             prompt.clone(),
@@ -5304,6 +5319,8 @@ fn handle_post_session_decommission(
             by.to_string(),
             Vec::new(),
         );
+        item.deferred_handshake = Some(registration.clone());
+        let (_, queue) = state.enqueue_prompt(item);
         state.broadcast(
             "session",
             "queue_updated",
