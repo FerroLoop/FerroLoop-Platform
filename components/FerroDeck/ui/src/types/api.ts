@@ -573,6 +573,23 @@ export interface QueuedOperatorPrompt {
   created_at: string;
 }
 
+export interface PromptRecoveryDraft {
+  id: string;
+  version: string;
+  registration: {
+    id: string;
+    persona: string | null;
+    session_id: string;
+    registered_at: string | null;
+  };
+  outcome: "refused" | "unconfirmed";
+  detail: string;
+  prompt: string;
+  by: string;
+  attachments: SavedPromptAttachment[];
+  created_at: string;
+}
+
 export interface SessionQueueResponse {
   session_id: string;
   is_busy: boolean;

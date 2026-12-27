@@ -1,4 +1,5 @@
 import React from "react";
+import { PromptRecovery } from "./PromptRecovery";
 import type { HubApiClient } from "../api/client";
 import {
   DEFAULT_SLASH_COMMANDS,
@@ -919,6 +920,7 @@ function clearSessionDraft(targetKey: string): void {
 }
 
 export interface ChatPaneProps {
+  recoveryOwner?: string;
   agentName?: string | null;
   agentDisplayName?: string | null;
   agentRole?: string | null;
@@ -990,6 +992,7 @@ function fileToPromptAttachment(file: File): Promise<PromptAttachment> {
 }
 
 export const ChatPane: React.FC<ChatPaneProps> = ({
+  recoveryOwner,
   agentName,
   agentDisplayName,
   agentRole = null,
@@ -2282,7 +2285,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           )}
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: "6px", flexShrink: 0 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: "6px", maxWidth: "100%", flexWrap: "wrap" }}>
+          {recoveryOwner && apiClient && <PromptRecovery key={recoveryOwner} apiClient={apiClient} />}
           {(onRefresh || apiClient) && (
             <button
               type="button"

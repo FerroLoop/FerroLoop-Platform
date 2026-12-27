@@ -3821,6 +3821,10 @@ fn handle_dynamic_api_routes(
         .filter(|s| !s.is_empty())
         .collect();
 
+    if let ["api", "v1", "prompt-recovery", rest @ ..] = segments.as_slice() {
+        return crate::prompt_recovery::handle(state, authority, req, rest);
+    }
+
     // /api/v1/attachments/:filename
     if segments.len() == 4
         && segments[0] == "api"
@@ -4198,6 +4202,54 @@ fn dispatch_operator_prompt_for_session(
     dispatch_operator_prompt_to_route(&route, sender_name, effective_body)
 }
 
+fn prompt_route(
+    state: &HubState,
+    item: &QueuedOperatorPrompt,
+) -> Option<fl_wire::identity::RouteEntry> {
+    crate::lifecycle::find_route_entry(
+        state.config.home_override.as_deref(),
+        item.persona.as_deref(),
+        &item.session_id,
+    )
+}
+
+fn dispatch_operator_draft(
+    state: &HubState,
+    item: &QueuedOperatorPrompt,
+    route: Option<fl_wire::identity::RouteEntry>,
+) -> Result<(), String> {
+    use crate::prompt_recovery::Registration;
+    let observed = Registration::capture(&item.session_id, item.persona.as_deref(), route.as_ref());
+    let admitted = item.registration.as_ref().unwrap_or(&observed);
+
+    let refuse = |detail: String| {
+        state
+            .prompt_recovery
+            .refuse(item, admitted.clone(), &detail)
+            .map_err(|error| format!("Prompt recovery storage is unavailable: {error}"))?;
+        Err(detail)
+    };
+    let Some(route) = route else {
+        return refuse(format!(
+            "no active vendor route for `{}`",
+            item.persona.as_deref().unwrap_or(&item.session_id)
+        ));
+    };
+    if item.registration.is_some() && !admitted.matches(&observed) {
+        return refuse("The registered target changed while the prompt was queued.".into());
+    }
+
+    let attempt = state
+        .prompt_recovery
+        .begin(item, admitted.clone())
+        .map_err(|error| format!("Prompt recovery storage is unavailable: {error}"))?;
+    let delivered = dispatch_operator_prompt_to_route(&route.route, &item.by, &item.effective_body);
+    if let Err(err) = attempt.finish(&delivered) {
+        eprintln!("hub prompt recovery could not record delivery result: {err}");
+    }
+    delivered
+}
+
 /// Automatically drain and dispatch the next queued operator prompt for any session whose
 /// transcript/in-flight state has transitioned from busy to idle.
 pub fn drain_ready_session_queues(state: &HubState) {
@@ -4227,13 +4279,7 @@ pub fn drain_ready_session_queues(state: &HubState) {
     for session_id in keys {
         let turns = read_session_transcript_from_snapshot(&session_id, &snap, home);
         if let Some((item, _reservation)) = state.claim_ready_queued_prompt(&session_id, &turns) {
-            let delivery_res = dispatch_operator_prompt_for_session(
-                state,
-                item.persona.as_deref(),
-                &item.session_id,
-                &item.by,
-                &item.effective_body,
-            );
+            let delivery_res = dispatch_operator_draft(state, &item, prompt_route(state, &item));
             let after = read_session_transcript_from_snapshot(&session_id, &snap, home);
             state.mark_session_in_flight_from_turns(&session_id, &after);
             // Observe the current queue and send both events before any subsequent queue mutation.
@@ -4285,17 +4331,16 @@ fn handle_post_queued_prompt_send_now(
         return HttpResponse::json(404, json!({ "error": "queued prompt not found" }));
     };
 
-    let delivery_res = dispatch_operator_prompt_for_session(
-        state,
+    let route = crate::lifecycle::find_route_entry(
+        state.config.home_override.as_deref(),
         item.persona.as_deref().or(target_persona.as_deref()),
         &canonical_id,
-        &item.by,
-        &item.effective_body,
     );
-    state.mark_session_in_flight_released(&canonical_id);
+    let delivery_res = dispatch_operator_draft(state, &item, route);
+    state.mark_session_in_flight_released(&item.session_id);
 
     let data = json!({
-        "session_id": canonical_id,
+        "session_id": item.session_id,
         "persona": item.persona.clone().or(target_persona.clone()),
         "status": "sent",
         "queued": false,
@@ -4314,7 +4359,7 @@ fn handle_post_queued_prompt_send_now(
         "session",
         "queue_updated",
         json!({
-            "session_id": canonical_id,
+            "session_id": item.session_id,
             "persona": item.persona.or(target_persona),
             "is_busy": true,
             "queue": queue,
@@ -4531,15 +4576,22 @@ fn handle_post_session_prompt(
     drain_ready_session_queues(state);
     let (canonical_session_id, target_persona) = resolve_session_target(state, session_id);
     let busy_or_queued = state.is_session_busy_or_queued_released(&canonical_session_id);
+    let mut item = QueuedOperatorPrompt::new(
+        &canonical_session_id,
+        target_persona.clone(),
+        prompt_text,
+        effective_body,
+        sender_name,
+        saved_attachments,
+    );
+    let route = prompt_route(state, &item);
     if !payload.send_now && busy_or_queued {
-        let (item, queue) = state.enqueue_session_prompt(
-            &canonical_session_id,
-            target_persona.clone(),
-            prompt_text,
-            effective_body,
-            sender_name,
-            saved_attachments.clone(),
-        );
+        item.registration = Some(crate::prompt_recovery::Registration::capture(
+            &item.session_id,
+            item.persona.as_deref(),
+            route.as_ref(),
+        ));
+        let (item, queue) = state.enqueue_prompt(item);
         state.broadcast(
             "session",
             "queue_updated",
@@ -4560,18 +4612,12 @@ fn handle_post_session_prompt(
                 "is_busy": true,
                 "queued_prompt": item,
                 "queue": queue,
-                "attachments": saved_attachments,
+                "attachments": item.attachments,
             }),
         );
     }
 
-    let delivery_res = dispatch_operator_prompt_for_session(
-        state,
-        target_persona.as_deref(),
-        &canonical_session_id,
-        &sender_name,
-        &effective_body,
-    );
+    let delivery_res = dispatch_operator_draft(state, &item, route);
     state.mark_session_in_flight_released(&canonical_session_id);
     let queue = state.session_queue(&canonical_session_id);
 
@@ -4583,11 +4629,12 @@ fn handle_post_session_prompt(
         "is_busy": true,
         "delivered": delivery_res.is_ok(),
         "delivery_error": delivery_res.as_ref().err(),
-        "prompt": prompt_text,
-        "effective_body": effective_body,
-        "by": sender_name,
+        "prompt_id": item.id,
+        "prompt": item.prompt,
+        "effective_body": item.effective_body,
+        "by": item.by,
         "queue": queue,
-        "attachments": saved_attachments,
+        "attachments": item.attachments,
     });
     state.broadcast("session", "prompt_sent", data.clone());
     HttpResponse::json(200, data)
