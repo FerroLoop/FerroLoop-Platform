@@ -1098,6 +1098,12 @@ and no `list_pr_reviews` call in the hub crate. Those commands are not inserted 
 
 ### Hosted restart and bounded crash-loop recovery
 
+For a manual switchover, set `FL_HUB_AUTO_RESPAWN=0` in the `fl hub serve` process
+environment. This pauses Hub's automatic hosted restarts during boot and periodic
+reconciliation. Hub still checks session liveness and records verified running
+evidence. The Owner can use `fl agent restart` or Hub's hosted-session restart endpoint.
+Start Hub with the variable unset to restore the default automatic recovery behavior.
+
 `fl agent restart <persona-or-session-id> [--by owner] [--json]` restarts a hosted
 record from its saved settings, including vendor, model, thinking level, permission
 posture, working directory, node and context. It accepts no launch-setting overrides.
