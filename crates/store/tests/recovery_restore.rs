@@ -16,7 +16,7 @@ fn state_restore_integrated_ferro_offline() {
     use state_restore_support::{image_sha256, populate_ferro, verify_restored};
 
     let fixture = Fixture::unseeded();
-    let expected = populate_ferro(&fixture.source, &fixture.root.path().join("s"));
+    let expected = populate_ferro(&fixture.source);
     let source_sha256 = image_sha256(&fixture.source);
 
     let mut backup_request = fixture.backup_request();
@@ -81,7 +81,9 @@ fn state_restore_integrated_ferro_offline() {
     eprintln!(
         "{case} bytes={bytes} source_sha256={source_sha256} image_sha256={input_sha256} restored_sha256={output_sha256}"
     );
-    verify_restored(case, &expected, || FerroStore::open(&destination).unwrap());
+    verify_restored(case, &expected, &fixture.source, &destination, |path| {
+        FerroStore::open(path).unwrap()
+    });
 }
 
 #[test]
@@ -97,7 +99,9 @@ fn state_restore_integrated_redb() {
 
     let expected = populate_redb(&source);
     copy_native_image(case, &source, &image, &destination);
-    verify_restored(case, &expected, || RedbStore::open(&destination).unwrap());
+    verify_restored(case, &expected, &source, &destination, |path| {
+        RedbStore::open(path).unwrap()
+    });
 }
 
 #[test]

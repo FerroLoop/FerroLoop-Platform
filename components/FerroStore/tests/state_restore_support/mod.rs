@@ -6,7 +6,7 @@ use fl_core::{
     ferrowire::{
         DeliveryReceipt, DeliveryStatus, MessageKind, MessageUrgency, SendWireArgs, WireAddress,
     },
-    ids::{RevisionId, seq_iri},
+    ids::{MessageId, RevisionId, seq_iri},
     install::sha256_hex,
     state::{
         MergeMode, RuntimeEntry, SensitivityPatch, StateConcern, StateEntry, StatePayload,
@@ -30,6 +30,9 @@ const RECIPIENT: &str = "restore-recipient";
 // integrated offline restore's fixed metadata allocation on 4 KiB blocks.
 const RETAINED_REVISIONS: usize = 88;
 const LEGACY_FRAME_BYTES: usize = 16 << 20;
+const SENT_AT: u64 = 4_600;
+const FIRST_DELIVERY_AT: u64 = 5_000;
+const SECOND_DELIVERY_AT: u64 = 5_100;
 const ACK_AT: u64 = 5_300;
 
 fn at(ms: u64) -> At {
@@ -100,7 +103,9 @@ fn seed_state(store: &impl StateStore) -> StateRevision {
     incoming
 }
 
-fn seed_wire(store: &(impl AgentRegistry + MessageStore)) {
+fn seed_wire(store: &(impl AgentRegistry + MessageStore)) -> [DeliveryReceipt; 5] {
+    use DeliveryStatus::{Acked, Delivered, Pending};
+
     let recipient = store
         .register_agent(RegisterAgentArgs {
             display_name: "Restore-Recipient".into(),
@@ -114,7 +119,7 @@ fn seed_wire(store: &(impl AgentRegistry + MessageStore)) {
             by: "restore fixture".into(),
         })
         .unwrap();
-    for (subject, acknowledged) in [("Pending fixture", false), ("Acknowledged fixture", true)] {
+    let send = |subject: &str| {
         let (message, receipts) = store
             .send_wire(SendWireArgs {
                 id: None,
@@ -130,7 +135,7 @@ fn seed_wire(store: &(impl AgentRegistry + MessageStore)) {
                 reply_to: None,
                 thread_id: None,
                 deadline_at: None,
-                at: at(4_600),
+                at: at(SENT_AT),
             })
             .unwrap();
         let [pending] = receipts.as_slice() else {
@@ -139,34 +144,50 @@ fn seed_wire(store: &(impl AgentRegistry + MessageStore)) {
         assert_eq!(pending.message_id, message.id);
         assert_eq!(&pending.recipient_id, recipient.id.iri());
         assert!(pending.is_unattempted());
-        if acknowledged {
-            for timestamp in [5_000, 5_100] {
-                store
-                    .update_wire_receipt_for_recipient_id(
-                        &message.id,
-                        &pending.recipient_id,
-                        DeliveryStatus::Delivered,
-                        true,
-                        at(timestamp),
-                    )
-                    .unwrap()
-                    .unwrap();
-            }
-            let ack = store
-                .update_wire_receipt_for_recipient_id(
-                    &message.id,
-                    &pending.recipient_id,
-                    DeliveryStatus::Acked,
-                    false,
-                    at(ACK_AT),
-                )
-                .unwrap()
-                .unwrap();
-            assert_eq!(ack.status, DeliveryStatus::Acked);
-            assert_eq!(ack.attempts, 2);
-            assert_eq!(ack.acked_at, Some(at(ACK_AT)));
-        }
+        message.id
+    };
+    let pending = send("Pending fixture");
+    let acknowledged = send("Acknowledged fixture");
+    for timestamp in [FIRST_DELIVERY_AT, SECOND_DELIVERY_AT] {
+        store
+            .update_wire_receipt_for_recipient_id(
+                &acknowledged,
+                recipient.id.iri(),
+                Delivered,
+                true,
+                at(timestamp),
+            )
+            .unwrap()
+            .unwrap();
     }
+    let ack = store
+        .update_wire_receipt_for_recipient_id(
+            &acknowledged,
+            recipient.id.iri(),
+            Acked,
+            false,
+            at(ACK_AT),
+        )
+        .unwrap()
+        .unwrap();
+    let event = |message_id: &MessageId, status, attempts, updated_at| DeliveryReceipt {
+        message_id: message_id.clone(),
+        recipient_id: recipient.id.iri().clone(),
+        recipient_name: RECIPIENT.into(),
+        status,
+        attempts,
+        updated_at: at(updated_at),
+        acked_at: (status == Acked).then(|| at(ACK_AT)),
+    };
+    let acked = event(&acknowledged, Acked, 2, ACK_AT);
+    assert_eq!(ack, acked);
+    [
+        event(&pending, Pending, 0, SENT_AT),
+        event(&acknowledged, Pending, 0, SENT_AT),
+        event(&acknowledged, Delivered, 1, FIRST_DELIVERY_AT),
+        event(&acknowledged, Delivered, 2, SECOND_DELIVERY_AT),
+        acked,
+    ]
 }
 
 pub struct Snapshot {
@@ -183,7 +204,7 @@ impl Snapshot {
         let mut revisions = store.state_revisions_after(0).unwrap();
         revisions.sort_by_key(|(sequence, _)| *sequence);
         let mut receipts = Vec::new();
-        // Enumerate destination messages independently, so an extra receipt on
+        // Enumerate each store's messages independently, so an extra receipt on
         // an unexpected message cannot be hidden by the expected IDs.
         for (_, message) in store.wire_messages_after(0).unwrap() {
             receipts.extend(store.list_wire_receipts(&message.id).unwrap());
@@ -299,6 +320,7 @@ fn import_and_snapshot(
     importer: &impl StateStore,
     native: &(impl StateStore + MessageStore),
     incoming: &StateRevision,
+    wire_events: &[DeliveryReceipt; 5],
 ) -> Snapshot {
     importer
         .import_state_revisions(std::slice::from_ref(incoming), at(4_100))
@@ -306,6 +328,17 @@ fn import_and_snapshot(
     let expected = Snapshot::read(native);
     assert_eq!(expected.entries.len(), 2);
     assert_eq!(expected.receipts.len(), 2);
+    assert_eq!(
+        expected.receipt_log.len(),
+        wire_events.len(),
+        "source Wire receipt event count differs from the seeded history"
+    );
+    for ((sequence, actual), seeded) in expected.receipt_log.iter().zip(wire_events) {
+        assert_eq!(
+            actual, seeded,
+            "source Wire receipt event at sequence {sequence}"
+        );
+    }
     assert_eq!(expected.revisions.len(), RETAINED_REVISIONS + 2);
     assert_eq!(&expected.revisions.last().unwrap().1, incoming);
     let current = expected
@@ -333,14 +366,21 @@ fn import_and_snapshot(
     expected
 }
 
-pub fn populate_ferro(source: &Path, socket: &Path) -> Snapshot {
+pub fn populate_ferro(source: &Path) -> Snapshot {
+    // A valid data directory can exceed the Unix socket address limit.
+    let socket_root = tempfile::Builder::new()
+        .prefix("sr-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
+    let socket = socket_root.path().join("s");
     let owner = FerroStore::open(source).unwrap();
     let incoming = seed_state(&owner);
-    seed_wire(&owner);
+    let wire_events = seed_wire(&owner);
 
-    let server = FerroStoreServer::bind_unix(socket, owner.clone()).unwrap();
+    let server = FerroStoreServer::bind_unix(&socket, owner.clone()).unwrap();
     let client = FerroStore::connect_uri(&format!("unix://{}", socket.display())).unwrap();
-    let expected = import_and_snapshot(&client, &owner, &incoming);
+    let expected = import_and_snapshot(&client, &owner, &incoming, &wire_events);
     drop(client);
     drop(server);
     owner.checkpoint().unwrap();
@@ -350,8 +390,8 @@ pub fn populate_ferro(source: &Path, socket: &Path) -> Snapshot {
 pub fn populate_redb(source: &Path) -> Snapshot {
     let owner = RedbStore::open(source).unwrap();
     let incoming = seed_state(&owner);
-    seed_wire(&owner);
-    import_and_snapshot(&owner, &owner, &incoming)
+    let wire_events = seed_wire(&owner);
+    import_and_snapshot(&owner, &owner, &incoming, &wire_events)
 }
 
 pub fn image_sha256(path: &Path) -> String {
@@ -383,9 +423,11 @@ pub fn copy_native_image(case: &str, source: &Path, image: &Path, destination: &
 pub fn verify_restored<S: StateStore + MessageStore>(
     case: &str,
     expected: &Snapshot,
-    open_destination: impl Fn() -> S,
+    source: &Path,
+    destination_path: &Path,
+    open: impl Fn(&Path) -> S,
 ) {
-    let destination = open_destination();
+    let destination = open(destination_path);
     let restored = Snapshot::read(&destination);
     let differences = expected.compare(&restored);
     assert!(
@@ -417,8 +459,9 @@ pub fn verify_restored<S: StateStore + MessageStore>(
     assert_eq!(modified.updated_at, ack.updated_at);
     assert_eq!(modified.acked_at, Some(at(ACK_AT - 1)));
     drop(destination);
+    drop(restored);
 
-    let destination = open_destination();
+    let destination = open(destination_path);
     assert_eq!(
         destination
             .get_state_by_key(&StateScope::Workspace, StateConcern::Runtime, SLUG)
@@ -437,4 +480,13 @@ pub fn verify_restored<S: StateStore + MessageStore>(
         ]
     );
     eprintln!("{case} deliberate persisted differences detected: {mismatches:?}");
+    drop(destination);
+
+    let source_store = open(source);
+    let differences = expected.compare(&Snapshot::read(&source_store));
+    assert!(
+        differences.is_empty(),
+        "{case} destination mutation changed source rows: {differences:?}"
+    );
+    eprintln!("{case} reopened source rows unchanged after destination mutation");
 }
