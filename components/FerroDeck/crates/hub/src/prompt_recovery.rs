@@ -245,7 +245,7 @@ impl Recovery {
         let dir = File::open(&self.dir)?;
         let dest = self.path(&draft.id);
         let tmp = self.dir.join(format!(".{}.tmp", Uuid::now_v7()));
-        let mut file = fs::OpenOptions::new()
+        let file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
@@ -254,23 +254,23 @@ impl Recovery {
             // The lock belongs to this inode before publication and stays held through
             // delivery. A second Hub cannot review the draft while the attempt is live.
             file.lock()?;
-            serde_json::to_writer(&mut file, &draft)?;
-            file.sync_all()?;
+            let mut lock = LockedDraft(file);
+            serde_json::to_writer(&mut lock.0, &draft)?;
+            lock.0.sync_all()?;
             fs::hard_link(&tmp, &dest)?;
             if let Err(err) = fs::remove_file(&tmp).and_then(|()| dir.sync_all()) {
                 let _ = fs::remove_file(&dest);
                 return Err(err);
             }
-            Ok::<_, io::Error>(())
+            Ok::<_, io::Error>(lock)
         })();
         if placed.is_err() {
             let _ = fs::remove_file(tmp);
         }
-        placed?;
         Ok(Attempt {
             recovery: self,
             id: draft.id,
-            lock: file,
+            _lock: placed?,
         })
     }
 
@@ -293,15 +293,15 @@ impl Recovery {
             else {
                 continue;
             };
-            if let Some(file) = Self::open_locked(&path, false)? {
-                result.push(Self::read(&file, &id.to_string())?);
+            if let Some(lock) = Self::open_locked(&path, false)? {
+                result.push(Self::read(&lock.0, &id.to_string())?);
             }
         }
         result.sort_by(|a, b| b.id.cmp(&a.id));
         Ok(result)
     }
 
-    fn open_locked(path: &Path, exclusive: bool) -> io::Result<Option<File>> {
+    fn open_locked(path: &Path, exclusive: bool) -> io::Result<Option<LockedDraft>> {
         let file = match File::options().read(true).write(exclusive).open(path) {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -312,11 +312,11 @@ impl Recovery {
         } else {
             file.try_lock_shared()
         };
-        match locked {
-            Ok(()) => {}
+        let lock = match locked {
+            Ok(()) => LockedDraft(file),
             Err(TryLockError::WouldBlock) => return Ok(None),
             Err(TryLockError::Error(err)) => return Err(err),
-        }
+        };
         // A reviewer may have opened a version just before someone removed it.
         // Verify the locked inode still names the current draft before using it.
         let current = match fs::metadata(path) {
@@ -324,8 +324,8 @@ impl Recovery {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err),
         };
-        let locked = file.metadata()?;
-        Ok((current.dev() == locked.dev() && current.ino() == locked.ino()).then_some(file))
+        let locked = lock.0.metadata()?;
+        Ok((current.dev() == locked.dev() && current.ino() == locked.ino()).then_some(lock))
     }
 
     fn read(file: &File, id: &str) -> io::Result<Draft> {
@@ -346,10 +346,10 @@ impl Recovery {
     }
 
     fn dismiss(&self, id: &str, review: Review) -> io::Result<bool> {
-        let Some(file) = Self::open_locked(&self.path(id), true)? else {
+        let Some(lock) = Self::open_locked(&self.path(id), true)? else {
             return Ok(false);
         };
-        let draft = Self::read(&file, id)?;
+        let draft = Self::read(&lock.0, id)?;
         if draft.registration.id != review.registration || draft.version != review.version {
             return Ok(false);
         }
@@ -361,7 +361,7 @@ impl Recovery {
 pub(crate) struct Attempt<'a> {
     recovery: &'a Recovery,
     id: String,
-    lock: File,
+    _lock: LockedDraft,
 }
 
 impl Attempt<'_> {
@@ -371,11 +371,13 @@ impl Attempt<'_> {
     }
 }
 
-impl Drop for Attempt<'_> {
+struct LockedDraft(File);
+
+impl Drop for LockedDraft {
     fn drop(&mut self) {
         // A concurrently forked child may retain the descriptor until exec.
         // Release the lock even if closing our descriptor is not the last close.
-        if let Err(err) = self.lock.unlock() {
+        if let Err(err) = self.0.unlock() {
             eprintln!("hub prompt recovery: failed to unlock draft: {err}");
         }
     }
@@ -444,11 +446,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dropping_attempt_releases_lock_with_retained_file_descriptor() {
+    fn settled_attempt_is_reviewable_by_another_hub_with_retained_descriptor() {
         let temp = tempfile::tempdir().unwrap();
-        let recovery = Recovery::resolve(&temp.path().join("store.fls"))
-            .unwrap()
-            .unwrap();
+        let config = crate::HubServerConfig {
+            store_path: temp.path().join("store.fls"),
+            repo_root: temp.path().to_path_buf(),
+            home_override: Some(temp.path().to_path_buf()),
+            ..Default::default()
+        };
+        let sender = HubState::new(config.clone());
+        let reviewer = HubState::new(config);
+        let owner = HubAuthority::Owner {
+            login: "operator".into(),
+        };
         let item = QueuedOperatorPrompt::new(
             "session",
             None,
@@ -457,16 +467,57 @@ mod tests {
             "operator".into(),
             Vec::new(),
         );
+        let recovery = sender.prompt_recovery().unwrap();
         let registration = Registration::capture(&item.session_id, None, None);
         let attempt = recovery.stage(&item, registration, None, None).unwrap();
-        let retained = attempt.lock.try_clone().unwrap();
+        let retained = attempt._lock.0.try_clone().unwrap();
+        let draft: serde_json::Value =
+            serde_json::from_slice(&fs::read(recovery.path(&item.id)).unwrap()).unwrap();
+        let list = HttpRequest::new("GET", "/api/v1/prompt-recovery");
+        let dismiss = HttpRequest::new(
+            "POST",
+            format!("/api/v1/prompt-recovery/{}/dismiss", item.id),
+        )
+        .with_json_body(&json!({
+            "registration": draft["registration"]["id"],
+            "version": draft["version"],
+        }));
+        let segments = &[item.id.as_str(), "dismiss"];
 
-        assert!(recovery.list().unwrap().is_empty());
+        assert_eq!(
+            handle(&reviewer, &owner, &list, &[]).json_value().unwrap()["drafts"],
+            json!([])
+        );
+        assert_eq!(handle(&reviewer, &owner, &dismiss, segments).status, 409);
         drop(attempt);
 
-        let drafts = recovery.list().unwrap();
-        assert_eq!(drafts.len(), 1);
-        assert_eq!(drafts[0].id, item.id);
+        assert_eq!(draft["outcome"], "unconfirmed");
+        assert_eq!(
+            handle(&reviewer, &owner, &list, &[]).json_value().unwrap()["drafts"],
+            json!([draft])
+        );
+        let stale = HttpRequest::new("POST", &dismiss.path).with_json_body(&json!({
+            "registration": draft["registration"]["id"],
+            "version": "stale",
+        }));
+        assert_eq!(handle(&reviewer, &owner, &stale, segments).status, 409);
+        assert_eq!(handle(&reviewer, &owner, &dismiss, segments).status, 200);
+        assert!(!recovery.path(&item.id).exists());
         drop(retained);
+    }
+
+    #[test]
+    fn dropping_review_lock_releases_shared_and_exclusive_locks_with_retained_descriptors() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("draft.json");
+        File::create(&path).unwrap();
+        for exclusive in [false, true] {
+            let lock = Recovery::open_locked(&path, exclusive).unwrap().unwrap();
+            let retained = lock.0.try_clone().unwrap();
+            assert!(Recovery::open_locked(&path, true).unwrap().is_none());
+            drop(lock);
+            assert!(Recovery::open_locked(&path, true).unwrap().is_some());
+            drop(retained);
+        }
     }
 }
