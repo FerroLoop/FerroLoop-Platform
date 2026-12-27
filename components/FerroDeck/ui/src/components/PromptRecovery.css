@@ -1,0 +1,48 @@
+.fd-prompt-recovery {
+  width: min(38rem, calc(100vw - 2rem));
+  max-height: calc(100dvh - 2rem);
+  padding: 1rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.fd-prompt-recovery::backdrop {
+  background: rgb(0 0 0 / 60%);
+}
+
+.fd-prompt-recovery header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.fd-prompt-recovery h2 {
+  margin: 0;
+}
+
+.fd-prompt-recovery [role="status"]:empty {
+  margin: 0;
+}
+
+.fd-prompt-recovery-list {
+  padding: 0;
+  list-style: none;
+}
+
+.fd-prompt-recovery-list > li {
+  padding: 0.65rem 0;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.fd-prompt-recovery summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.fd-prompt-recovery-text {
+  white-space: pre-wrap;
+}

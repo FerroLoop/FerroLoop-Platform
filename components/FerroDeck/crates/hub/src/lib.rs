@@ -12,6 +12,7 @@ pub mod discovery;
 pub mod lifecycle;
 pub mod nodes;
 mod operators;
+mod prompt_recovery;
 mod records;
 pub mod runtime_matrix;
 pub mod session_actions;
@@ -92,6 +93,31 @@ pub struct QueuedOperatorPrompt {
     #[serde(default)]
     pub attachments: Vec<SavedPromptAttachment>,
     pub created_at: String,
+    #[serde(skip)]
+    registration: Option<prompt_recovery::Registration>,
+}
+
+impl QueuedOperatorPrompt {
+    fn new(
+        session_id: &str,
+        persona: Option<String>,
+        prompt: String,
+        effective_body: String,
+        by: String,
+        attachments: Vec<SavedPromptAttachment>,
+    ) -> Self {
+        Self {
+            id: uuid::Uuid::now_v7().to_string(),
+            session_id: session_id.to_owned(),
+            persona,
+            prompt,
+            effective_body,
+            by,
+            attachments,
+            created_at: stamp::now().to_string(),
+            registration: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -106,7 +132,6 @@ struct PromptQueueState {
     queues: BTreeMap<String, Vec<QueuedOperatorPrompt>>,
     in_flight: BTreeMap<String, InFlightPrompt>,
     draining: Option<String>,
-    next_seq: u64,
 }
 
 impl PromptQueueState {
@@ -231,6 +256,7 @@ pub struct HubState {
     /// One lock per per-project store file (see [`HubState::open_project_store_at`]).
     path_locks: Arc<Mutex<HashMap<PathBuf, Arc<PathLock>>>>,
     prompt_queues: Arc<Mutex<PromptQueueState>>,
+    prompt_recovery: Arc<prompt_recovery::Recovery>,
     session_queue_drain: Arc<SessionQueueDrain>,
     model_overrides: Arc<Mutex<BTreeMap<String, session_actions::ModelOverride>>>,
     /// Login throttling and passkey challenges, in memory only.
@@ -338,6 +364,7 @@ impl HubState {
             config.session_ttl_secs,
         );
         let (ws_tx, _rx) = broadcast::channel(256);
+        let prompt_recovery = Arc::new(prompt_recovery::Recovery::new(&config.store_path));
         Self {
             config,
             auth,
@@ -345,6 +372,7 @@ impl HubState {
             store_lock: Arc::new(Mutex::new(())),
             path_locks: Arc::new(Mutex::new(HashMap::new())),
             prompt_queues: Arc::new(Mutex::new(PromptQueueState::default())),
+            prompt_recovery,
             session_queue_drain: Arc::new(SessionQueueDrain::default()),
             model_overrides: Arc::new(Mutex::new(BTreeMap::new())),
             login_guard: Arc::new(operators::LoginGuard::default()),
@@ -449,22 +477,22 @@ impl HubState {
         by: String,
         attachments: Vec<SavedPromptAttachment>,
     ) -> (QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>) {
-        let now = stamp::now();
-        let now_ms = now.unix_millis();
-        let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        guard.next_seq += 1;
-        let seq = guard.next_seq;
-        let item = QueuedOperatorPrompt {
-            id: format!("qp-{now_ms}-{seq}"),
-            session_id: session_key.to_string(),
+        self.enqueue_prompt(QueuedOperatorPrompt::new(
+            session_key,
             persona,
             prompt,
             effective_body,
             by,
             attachments,
-            created_at: now.to_string(),
-        };
-        let queue = guard.queues.entry(session_key.to_string()).or_default();
+        ))
+    }
+
+    fn enqueue_prompt(
+        &self,
+        item: QueuedOperatorPrompt,
+    ) -> (QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>) {
+        let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        let queue = guard.queues.entry(item.session_id.clone()).or_default();
         queue.push(item.clone());
         let snapshot = queue.clone();
         (item, snapshot)
@@ -2252,6 +2280,213 @@ mod tests {
         );
         drop(_guard);
         handle.join().expect("drain thread");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prompt_recovery_is_owner_only_versioned_and_survives_same_name_reuse() {
+        use std::os::unix::fs::PermissionsExt;
+
+        async fn request(
+            addr: std::net::SocketAddr,
+            method: &str,
+            path: &str,
+            token: &str,
+            body: Value,
+        ) -> HttpResponse {
+            let req = authed(method, path, token, &body);
+            tokio::task::spawn_blocking(move || send_http_over_tcp(addr, &req))
+                .await
+                .unwrap()
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let vendor = tmp.path().join("agy");
+        let calls = tmp.path().join("calls");
+        fs::write(
+            &vendor,
+            "#!/bin/sh\nprintf '%s\\n' \"$4\" >> \"${0%/*}/calls\"\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&vendor, fs::Permissions::from_mode(0o700)).unwrap();
+        let add_route = |thread: &str| {
+            install_route(
+                tmp.path(),
+                "recovery-worker",
+                fl_wire::identity::VendorRoute::Agy {
+                    conversation_id: thread.into(),
+                    ls_pid: None,
+                    ls_address: None,
+                    csrf_token: None,
+                    agentapi_exe: Some(vendor.clone()),
+                },
+            );
+        };
+        add_route("recovery-original");
+
+        let config = test_hub_state(&tmp).config;
+        let server = HubServer::bind(config.clone()).await.unwrap();
+        let addr = server.local_addr();
+        let shutdown = server.shutdown_handle();
+        let task = tokio::spawn(server.serve());
+        let send = request(
+            addr,
+            "POST",
+            "/api/v1/sessions/recovery-worker/prompt",
+            OWNER,
+            json!({"prompt":"the original draft", "by":"ferris", "send_now":true}),
+        )
+        .await;
+        assert_eq!(send.status, 200, "{}", send.json_value().unwrap());
+        assert_eq!(send.json_value().unwrap()["delivered"], false);
+        assert_eq!(fs::read_to_string(&calls).unwrap(), "recovery-original\n");
+        let refused = request(
+            addr,
+            "POST",
+            "/api/v1/sessions/recovery-unrouted/prompt",
+            OWNER,
+            json!({"prompt":"unrouted draft", "send_now":true}),
+        )
+        .await;
+        assert_eq!(refused.json_value().unwrap()["delivered"], false);
+
+        let queued = request(
+            addr,
+            "POST",
+            "/api/v1/sessions/recovery-worker/prompt",
+            OWNER,
+            json!({"prompt":"draft queued for the original", "by":"ferris"}),
+        )
+        .await
+        .json_value()
+        .unwrap();
+        assert_eq!(queued["queued"], true);
+        let queued = &queued["queued_prompt"];
+        let queued_id = queued["id"].as_str().unwrap();
+        let queue_path = format!(
+            "/api/v1/sessions/{}/queue/{queued_id}",
+            queued["session_id"].as_str().unwrap()
+        );
+        assert_eq!(
+            request(
+                addr,
+                "PATCH",
+                &queue_path,
+                OWNER,
+                json!({"prompt":"edited draft for the original"})
+            )
+            .await
+            .status,
+            200
+        );
+
+        let path = "/api/v1/prompt-recovery";
+        assert_eq!(
+            request(addr, "GET", path, PEER, json!(null)).await.status,
+            403
+        );
+        let list = request(addr, "GET", path, OWNER, json!(null)).await;
+        assert_eq!(list.status, 200);
+        let body = list.json_value().unwrap();
+        let drafts = body["drafts"].as_array().unwrap();
+        assert_eq!(drafts.len(), 2);
+        assert!(
+            drafts
+                .iter()
+                .any(|d| d["outcome"] == "refused" && d["prompt"] == "unrouted draft")
+        );
+        let original = drafts
+            .iter()
+            .find(|d| d["outcome"] == "unconfirmed")
+            .unwrap();
+        assert_eq!(original["prompt"], "the original draft");
+        assert_eq!(original["by"], "ferris");
+        assert_eq!(original["registration"]["persona"], "recovery-worker");
+        assert_eq!(original["registration"]["session_id"], "recovery-original");
+        let target = format!("{path}/{}/dismiss", original["id"].as_str().unwrap());
+        let reviewed = json!({
+            "registration": original["registration"]["id"],
+            "version": original["version"],
+        });
+
+        add_route("recovery-replacement");
+        let send_now = request(
+            addr,
+            "POST",
+            &format!("{queue_path}/send-now"),
+            OWNER,
+            json!(null),
+        )
+        .await;
+        assert_eq!(send_now.status, 200);
+        assert_eq!(send_now.json_value().unwrap()["delivered"], false);
+        let body = request(addr, "GET", path, OWNER, json!(null))
+            .await
+            .json_value()
+            .unwrap();
+        let drafts = body["drafts"].as_array().unwrap();
+        assert_eq!(drafts.len(), 3);
+        let queued_draft = drafts
+            .iter()
+            .find(|draft| draft["id"] == queued_id)
+            .unwrap();
+        assert_eq!(queued_draft["outcome"], "refused");
+        assert_eq!(queued_draft["prompt"], "edited draft for the original");
+        assert_eq!(
+            queued_draft["registration"]["session_id"],
+            "recovery-original"
+        );
+        shutdown.send(true).unwrap();
+        task.await.unwrap().unwrap();
+
+        let server = HubServer::bind(config).await.unwrap();
+        let addr = server.local_addr();
+        let shutdown = server.shutdown_handle();
+        let task = tokio::spawn(server.serve());
+        let list = request(addr, "GET", path, OWNER, json!(null)).await;
+        assert_eq!(list.json_value().unwrap(), body);
+        assert_eq!(
+            request(addr, "POST", &target, PEER, reviewed.clone())
+                .await
+                .status,
+            403
+        );
+        for stale in [
+            json!({"registration": reviewed["registration"], "version": "00000000-0000-0000-0000-000000000000"}),
+            json!({"registration": "replacement", "version": reviewed["version"]}),
+        ] {
+            assert_eq!(
+                request(addr, "POST", &target, OWNER, stale).await.status,
+                409
+            );
+        }
+        assert_eq!(
+            request(addr, "GET", path, OWNER, json!(null))
+                .await
+                .json_value()
+                .unwrap(),
+            body
+        );
+        assert_eq!(
+            request(addr, "POST", &target, OWNER, reviewed.clone())
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            request(addr, "POST", &target, OWNER, reviewed).await.status,
+            409
+        );
+        let list = request(addr, "GET", path, OWNER, json!(null))
+            .await
+            .json_value()
+            .unwrap();
+        let remaining = list["drafts"].as_array().unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().all(|d| d["outcome"] == "refused"));
+        shutdown.send(true).unwrap();
+        task.await.unwrap().unwrap();
+        assert_eq!(fs::read_to_string(calls).unwrap(), "recovery-original\n");
     }
 
     #[cfg(unix)]
