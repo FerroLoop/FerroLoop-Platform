@@ -1660,7 +1660,11 @@ fn native_import_recovers_after_staged_failure(open: impl Fn(&Path) -> crate::An
     assert!(store.list_state(None, None).unwrap() == original_entries);
     assert!(store.state_revisions_after(0).unwrap() == original_revisions);
     assert!(store.list_conflicts().unwrap().is_empty());
-    assert!(store.get_state(&remote_alias.entry_id).unwrap().is_none());
+    let unowned = store.get_state(&remote_alias.entry_id);
+    assert!(
+        matches!(unowned, Err(StoreError::NotOwned { ref id, .. }) if id == remote_alias.entry_id.iri()),
+        "{unowned:?}"
+    );
     assert_eq!(
         store.get_state(&local_alias.entry_id).unwrap().unwrap().id,
         local_alias.entry_id
@@ -1810,11 +1814,10 @@ fn state_import_reconciles_connection_loss_before_and_after_commit() {
                 Some(counter)
             );
             assert_eq!(reopened.list_state(None, None).unwrap(), original_entries);
+            let unowned = reopened.get_state(&remote_alias.entry_id);
             assert!(
-                reopened
-                    .get_state(&remote_alias.entry_id)
-                    .unwrap()
-                    .is_none()
+                matches!(unowned, Err(StoreError::NotOwned { ref id, .. }) if id == remote_alias.entry_id.iri()),
+                "{unowned:?}"
             );
         }
         for revision in &incoming {
