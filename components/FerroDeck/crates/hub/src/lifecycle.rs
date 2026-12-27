@@ -552,39 +552,50 @@ pub(crate) fn find_route(
     find_route_entry(home_override, persona, fallback_session_id).map(|entry| entry.route)
 }
 
-/// The selected route together with its registration evidence. Passive discovery can
-/// synthesize an observation timestamp. Preserve the saved registration time when possible.
+/// The selected route together with its registration evidence.
 pub(crate) fn find_route_entry(
     home_override: Option<&Path>,
     persona: Option<&str>,
     fallback_session_id: &str,
 ) -> Option<fl_wire::identity::RouteEntry> {
+    select_route_entry(&observe_routes(home_override), persona, fallback_session_id).cloned()
+}
+
+pub(crate) fn select_route_entry<'a>(
+    routes: &'a RouteTable,
+    persona: Option<&str>,
+    fallback_session_id: &str,
+) -> Option<&'a fl_wire::identity::RouteEntry> {
+    routes
+        .get(persona.unwrap_or(fallback_session_id))
+        .or_else(|| {
+            routes
+                .entries
+                .values()
+                .find(|entry| route_matches_session_id(&entry.route, fallback_session_id))
+        })
+}
+
+/// Passive discovery can synthesize a timestamp. Retain a saved registration time when possible.
+pub(crate) fn observe_routes(home_override: Option<&Path>) -> RouteTable {
     let route_override =
         home_override.map(|h| h.join(".cache").join("agent-bus").join("routes.json"));
     let mut routes = RouteTable::load(route_override.as_deref());
     let registered = routes.clone();
     let observed_at = stamp::now();
     routes.discover_routes(home_override, observed_at.clone());
-    let lookup_key = persona.unwrap_or(fallback_session_id);
-    let mut entry = routes
-        .get(lookup_key)
-        .or_else(|| {
-            routes
-                .entries
-                .values()
-                .find(|entry| route_matches_session_id(&entry.route, fallback_session_id))
-        })?
-        .clone();
-    if let Some(saved) = registered
-        .get(&entry.persona)
-        .filter(|saved| saved.route == entry.route)
-    {
-        entry.updated_at = saved.updated_at.clone();
-    } else if entry.updated_at == observed_at {
-        // An ephemeral discovery timestamp is not a registration generation.
-        entry.updated_at = fl_core::at::At::from_unix_millis(0);
+    for entry in routes.entries.values_mut() {
+        if let Some(saved) = registered
+            .get(&entry.persona)
+            .filter(|saved| saved.route == entry.route)
+        {
+            entry.updated_at = saved.updated_at.clone();
+        } else if entry.updated_at == observed_at {
+            // An ephemeral discovery timestamp is not a registration generation.
+            entry.updated_at = fl_core::at::At::from_unix_millis(0);
+        }
     }
-    Some(entry)
+    routes
 }
 
 /// Best-effort delivery of `prompt` to a live route for the session; `true` when delivered.

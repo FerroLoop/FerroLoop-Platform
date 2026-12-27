@@ -1,12 +1,10 @@
 //! Durable operator drafts. Only the live call that recorded a draft may submit it.
 //! Recovery lists and dismisses evidence without consulting current routes.
 
-use std::collections::BTreeSet;
-use std::fs::{self, File};
-use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::fs::{self, File, TryLockError};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use fl_wire::identity::{RouteEntry, VendorRoute};
 use serde::{Deserialize, Serialize};
@@ -114,8 +112,6 @@ impl Draft {
 #[derive(Debug)]
 pub(crate) struct Recovery {
     dir: PathBuf,
-    /// Serializes local file updates and hides attempts still owned by a dispatch call.
-    active: Mutex<BTreeSet<String>>,
 }
 
 impl Recovery {
@@ -124,7 +120,6 @@ impl Recovery {
         dir.push(".prompt-recovery");
         Self {
             dir: PathBuf::from(dir),
-            active: Mutex::default(),
         }
     }
 
@@ -132,70 +127,67 @@ impl Recovery {
         self.dir.join(format!("{id}.json"))
     }
 
-    fn write(&self, draft: &Draft) -> io::Result<()> {
+    pub(crate) fn stage(
+        &self,
+        item: &QueuedOperatorPrompt,
+        registration: Registration,
+        refusal: Option<&str>,
+    ) -> io::Result<Attempt<'_>> {
+        let draft = match refusal {
+            Some(detail) => Draft::new(item, registration, Outcome::Refused, detail),
+            None => Draft::new(
+                item,
+                registration,
+                Outcome::Unconfirmed,
+                "The Hub has no confirmed delivery result. The original session may have received the prompt.",
+            ),
+        };
         if !self.dir.is_dir() {
             fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
                 .create(&self.dir)?;
-            let parent = self
-                .dir
-                .parent()
-                .filter(|path| !path.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            File::open(parent)?.sync_all()?;
         }
+        let parent = self
+            .dir
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        File::open(parent)?.sync_all()?;
+
         let dir = File::open(&self.dir)?;
         let dest = self.path(&draft.id);
         let tmp = self.dir.join(format!(".{}.tmp", Uuid::now_v7()));
-        let bytes = serde_json::to_vec(draft)?;
-        let written = fs::OpenOptions::new()
+        let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&tmp)
-            .and_then(|mut file| file.write_all(&bytes).and_then(|()| file.sync_all()));
-        let placed = written
-            .and_then(|()| fs::rename(&tmp, &dest))
-            .and_then(|()| dir.sync_all());
+            .open(&tmp)?;
+        let placed = (|| {
+            // The lock belongs to this inode before publication and stays held through
+            // delivery. A second Hub cannot review the draft while the attempt is live.
+            file.lock()?;
+            serde_json::to_writer(&mut file, &draft)?;
+            file.sync_all()?;
+            fs::hard_link(&tmp, &dest)?;
+            if let Err(err) = fs::remove_file(&tmp).and_then(|()| dir.sync_all()) {
+                let _ = fs::remove_file(&dest);
+                return Err(err);
+            }
+            Ok::<_, io::Error>(())
+        })();
         if placed.is_err() {
             let _ = fs::remove_file(tmp);
         }
-        placed
-    }
-
-    pub(crate) fn refuse(
-        &self,
-        item: &QueuedOperatorPrompt,
-        registration: Registration,
-        detail: &str,
-    ) -> io::Result<()> {
-        let _guard = self.active.lock().unwrap_or_else(|err| err.into_inner());
-        self.write(&Draft::new(item, registration, Outcome::Refused, detail))
-    }
-
-    pub(crate) fn begin(
-        &self,
-        item: &QueuedOperatorPrompt,
-        registration: Registration,
-    ) -> io::Result<Attempt<'_>> {
-        let mut active = self.active.lock().unwrap_or_else(|err| err.into_inner());
-        let draft = Draft::new(
-            item,
-            registration,
-            Outcome::Unconfirmed,
-            "The Hub did not record a delivery result. The original session may have received the prompt.",
-        );
-        self.write(&draft)?;
-        active.insert(draft.id.clone());
+        placed?;
         Ok(Attempt {
             recovery: self,
-            draft,
+            id: draft.id,
+            _lock: file,
         })
     }
 
     fn list(&self) -> io::Result<Vec<Draft>> {
-        let active = self.active.lock().unwrap_or_else(|err| err.into_inner());
         let entries = match fs::read_dir(&self.dir) {
             Ok(entries) => entries,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -214,17 +206,41 @@ impl Recovery {
             else {
                 continue;
             };
-            let id = id.to_string();
-            if !active.contains(&id) {
-                result.push(Self::read(&path, &id)?);
+            if let Some(file) = Self::open_locked(&path, File::try_lock_shared)? {
+                result.push(Self::read(&file, &id.to_string())?);
             }
         }
         result.sort_by(|a, b| b.id.cmp(&a.id));
         Ok(result)
     }
 
-    fn read(path: &Path, id: &str) -> io::Result<Draft> {
-        let draft: Draft = serde_json::from_reader(File::open(path)?)?;
+    fn open_locked(
+        path: &Path,
+        lock: fn(&File) -> Result<(), TryLockError>,
+    ) -> io::Result<Option<File>> {
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        match lock(&file) {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(err)) => return Err(err),
+        }
+        // A reviewer may have opened a version just before someone removed it.
+        // Verify the locked inode still names the current draft before using it.
+        let current = match fs::metadata(path) {
+            Ok(current) => current,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let locked = file.metadata()?;
+        Ok((current.dev() == locked.dev() && current.ino() == locked.ino()).then_some(file))
+    }
+
+    fn read(file: &File, id: &str) -> io::Result<Draft> {
+        let draft: Draft = serde_json::from_reader(file)?;
         if draft.id != id {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -241,15 +257,10 @@ impl Recovery {
     }
 
     fn dismiss(&self, id: &str, review: Review) -> io::Result<bool> {
-        let active = self.active.lock().unwrap_or_else(|err| err.into_inner());
-        if active.contains(id) {
+        let Some(file) = Self::open_locked(&self.path(id), File::try_lock)? else {
             return Ok(false);
-        }
-        let draft = match Self::read(&self.path(id), id) {
-            Ok(draft) => draft,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(err) => return Err(err),
         };
+        let draft = Self::read(&file, id)?;
         if draft.registration.id != review.registration || draft.version != review.version {
             return Ok(false);
         }
@@ -260,29 +271,14 @@ impl Recovery {
 
 pub(crate) struct Attempt<'a> {
     recovery: &'a Recovery,
-    draft: Draft,
+    id: String,
+    _lock: File,
 }
 
 impl Attempt<'_> {
-    pub(crate) fn finish(mut self, result: &Result<(), String>) -> io::Result<()> {
-        match result {
-            Ok(()) => self.recovery.remove(&self.draft.id),
-            Err(_) => {
-                self.draft.version = Uuid::now_v7().to_string();
-                self.draft.detail = "The vendor did not confirm delivery. The original session may have received the prompt.".into();
-                self.recovery.write(&self.draft)
-            }
-        }
-    }
-}
-
-impl Drop for Attempt<'_> {
-    fn drop(&mut self) {
-        self.recovery
-            .active
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .remove(&self.draft.id);
+    // Drop the lock on unconfirmed delivery to expose the same durable evidence.
+    pub(crate) fn discard(self) -> io::Result<()> {
+        self.recovery.remove(&self.id)
     }
 }
 
@@ -331,7 +327,7 @@ pub(crate) fn handle(
     }
 }
 
-fn storage_error(err: io::Error) -> HttpResponse {
+pub(crate) fn storage_error(err: io::Error) -> HttpResponse {
     eprintln!("hub prompt recovery: {err}");
     HttpResponse::json(
         500,

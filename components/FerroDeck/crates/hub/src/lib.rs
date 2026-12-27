@@ -20,7 +20,7 @@ mod settings;
 pub mod terminal;
 pub mod ws;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -95,6 +95,8 @@ pub struct QueuedOperatorPrompt {
     pub created_at: String,
     #[serde(skip)]
     registration: Option<prompt_recovery::Registration>,
+    #[serde(skip)]
+    revision: u64,
 }
 
 impl QueuedOperatorPrompt {
@@ -116,6 +118,7 @@ impl QueuedOperatorPrompt {
             attachments,
             created_at: stamp::now().to_string(),
             registration: None,
+            revision: 0,
         }
     }
 }
@@ -132,6 +135,7 @@ struct PromptQueueState {
     queues: BTreeMap<String, Vec<QueuedOperatorPrompt>>,
     in_flight: BTreeMap<String, InFlightPrompt>,
     draining: Option<String>,
+    staging: BTreeSet<String>,
 }
 
 impl PromptQueueState {
@@ -173,18 +177,38 @@ impl PromptQueueState {
     }
 }
 
-/// Keep the session busy from the queue pop through delivery bookkeeping, including on unwind.
-struct DrainingPrompt<'a> {
+/// Retain a queued draft until recovery storage can take ownership of its exact revision.
+struct QueuedPromptClaim<'a> {
     state: &'a HubState,
+    item: QueuedOperatorPrompt,
+    draining: bool,
 }
 
-impl Drop for DrainingPrompt<'_> {
-    fn drop(&mut self) {
-        self.state
+impl QueuedPromptClaim<'_> {
+    fn commit(&self) -> Option<()> {
+        let mut guard = self
+            .state
             .prompt_queues
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .draining = None;
+            .unwrap_or_else(|e| e.into_inner());
+        let queue = guard.queues.get_mut(&self.item.session_id)?;
+        let position = queue.iter().position(|item| item == &self.item)?;
+        queue.remove(position);
+        Some(())
+    }
+}
+
+impl Drop for QueuedPromptClaim<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .state
+            .prompt_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.staging.remove(&self.item.id);
+        if self.draining {
+            guard.draining = None;
+        }
     }
 }
 
@@ -507,19 +531,52 @@ impl HubState {
         Some((item, guard.queue(session_key).to_vec()))
     }
 
-    // The serialized drain pass dispatches one claimed prompt at a time.
+    // The serialized drain pass keeps its session busy until delivery bookkeeping completes.
     fn claim_ready_queued_prompt(
         &self,
         session_key: &str,
         turns: &[TranscriptTurn],
-    ) -> Option<(QueuedOperatorPrompt, DrainingPrompt<'_>)> {
+    ) -> Option<QueuedPromptClaim<'_>> {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_busy(session_key, turns) {
             return None;
         }
-        let item = guard.pop_next(session_key)?;
+        let item = guard.queue(session_key).first()?.clone();
+        if !guard.staging.insert(item.id.clone()) {
+            return None;
+        }
         guard.draining = Some(session_key.to_string());
-        Some((item, DrainingPrompt { state: self }))
+        Some(QueuedPromptClaim {
+            state: self,
+            item,
+            draining: true,
+        })
+    }
+
+    fn claim_queued_prompt(
+        &self,
+        canonical_key: &str,
+        fallback_key: &str,
+        prompt_id: &str,
+    ) -> Result<Option<QueuedPromptClaim<'_>>, ()> {
+        let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(item) = guard
+            .queue(canonical_key)
+            .iter()
+            .chain(guard.queue(fallback_key))
+            .find(|item| item.id == prompt_id)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        if !guard.staging.insert(item.id.clone()) {
+            return Err(());
+        }
+        Ok(Some(QueuedPromptClaim {
+            state: self,
+            item,
+            draining: false,
+        }))
     }
 
     /// Drop queued operator prompts and the in-flight marker for `session_key`.
@@ -561,6 +618,7 @@ impl HubState {
         }
         item.prompt = new_prompt;
         item.effective_body = effective_body;
+        item.revision += 1;
         let updated = item.clone();
         let snapshot = queue.clone();
         Some((updated, snapshot))
@@ -2487,6 +2545,260 @@ mod tests {
         shutdown.send(true).unwrap();
         task.await.unwrap().unwrap();
         assert_eq!(fs::read_to_string(calls).unwrap(), "recovery-original\n");
+    }
+
+    #[test]
+    fn staged_queue_claim_yields_to_edits_cancellation_and_reset() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let session = "fixture";
+        for action in ["edit", "cancel", "reset"] {
+            let (item, _) = state.enqueue_session_prompt(
+                session,
+                None,
+                "draft".into(),
+                "draft".into(),
+                "operator".into(),
+                Vec::new(),
+            );
+            let claim = state.claim_ready_queued_prompt(session, &[]).unwrap();
+            assert!(
+                state
+                    .claim_queued_prompt(session, session, &item.id)
+                    .is_err()
+            );
+            let registration = prompt_recovery::Registration::capture(session, None, None);
+            let staged = state
+                .prompt_recovery
+                .stage(&claim.item, registration, None)
+                .unwrap();
+            match action {
+                "edit" => {
+                    // Returning to the same content still creates a different draft revision.
+                    state
+                        .update_queued_prompt(session, &item.id, "edited".into())
+                        .unwrap();
+                    state
+                        .update_queued_prompt(session, &item.id, item.prompt)
+                        .unwrap();
+                }
+                "cancel" => {
+                    state.remove_queued_prompt(session, &item.id).unwrap();
+                }
+                "reset" => state.clear_session_prompt_queue(session),
+                _ => unreachable!(),
+            }
+            assert!(claim.commit().is_none(), "{action} must invalidate staging");
+            staged.discard().unwrap();
+            assert_eq!(
+                state.session_queue(session).len(),
+                usize::from(action == "edit")
+            );
+            state.clear_session_prompt_queue(session);
+        }
+    }
+
+    #[cfg(unix)]
+    async fn recovery_http(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        body: Value,
+    ) -> HttpResponse {
+        let request = authed(method, path, OWNER, &body);
+        tokio::task::spawn_blocking(move || send_http_over_tcp(addr, &request))
+            .await
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prompt_recovery_storage_failure_preserves_edited_queue_and_blocks_direct_send() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let vendor = tmp.path().join("agy");
+        let calls = tmp.path().join("calls");
+        fs::write(
+            &vendor,
+            "#!/bin/sh\nprintf '%s\\n' \"$4\" >> \"${0%/*}/calls\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&vendor, fs::Permissions::from_mode(0o700)).unwrap();
+        for (persona, id) in [("worker", "queue-thread"), ("direct", "direct-thread")] {
+            install_route(
+                tmp.path(),
+                persona,
+                fl_wire::identity::VendorRoute::Agy {
+                    conversation_id: id.into(),
+                    ls_pid: None,
+                    ls_address: None,
+                    csrf_token: None,
+                    agentapi_exe: Some(vendor.clone()),
+                },
+            );
+        }
+        fs::write(tmp.path().join("store.redb.prompt-recovery"), "occupied").unwrap();
+        let server = HubServer::bind(test_hub_state(&tmp).config).await.unwrap();
+        let addr = server.local_addr();
+        let shutdown = server.shutdown_handle();
+        let state = server.state().clone();
+        let mut events = state.subscribe();
+        // Keep the listener's background drain out until PATCH and Send Now are checked.
+        let drain = state.session_queue_drain.active.lock().await;
+        let seed = |prompt: &str| {
+            state.enqueue_session_prompt(
+                "queue-thread",
+                Some("worker".into()),
+                prompt.into(),
+                prompt.into(),
+                "operator".into(),
+                Vec::new(),
+            )
+        };
+        let (first, _) = seed("original");
+        seed("next");
+        let task = tokio::spawn(server.serve());
+        let queue_path = "/api/v1/sessions/queue-thread/queue";
+        let item_path = format!("{queue_path}/{}", first.id);
+        let patch = recovery_http(addr, "PATCH", &item_path, json!({"prompt": "edited"})).await;
+        assert_eq!(patch.status, 200);
+        let expected = patch.json_value().unwrap()["queue"].clone();
+        assert_eq!(expected[0]["prompt"], "edited");
+        assert_eq!(expected[1]["prompt"], "next");
+        assert_eq!(events.try_recv().unwrap().event, "queue_updated");
+
+        let force =
+            recovery_http(addr, "POST", &format!("{item_path}/send-now"), json!(null)).await;
+        let after_force = json!(state.session_queue("queue-thread"));
+        let direct = recovery_http(
+            addr,
+            "POST",
+            "/api/v1/sessions/direct/prompt",
+            json!({"prompt": "direct draft", "send_now": true}),
+        )
+        .await;
+        drop(drain);
+        // This endpoint runs the normal drain pass before reporting queue state.
+        let drained = recovery_http(addr, "GET", queue_path, json!(null)).await;
+        shutdown.send(true).unwrap();
+        task.await.unwrap().unwrap();
+
+        assert_eq!(force.status, 500);
+        assert_eq!(direct.status, 500);
+        assert_eq!(after_force, expected);
+        assert_eq!(drained.status, 200);
+        let after_drain = drained.json_value().unwrap();
+        assert_eq!(after_drain["queue"], expected);
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(!calls.exists(), "storage failure reached native submission");
+        assert!(!state.is_session_busy_released("direct-thread"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prompt_recovery_hides_active_attempt_from_another_hub() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let vendor = tmp.path().join("agy");
+        let started = tmp.path().join("started");
+        let release = tmp.path().join("release");
+        fs::write(
+            &vendor,
+            r#"#!/bin/sh
+set -eu
+fixture=${0%/*}
+printf '%s\n' "$4" >> "$fixture/started"
+waits=0
+while [ -d "$fixture" ] && [ ! -e "$fixture/release" ]; do
+    [ "$waits" -lt 1500 ] || exit 1
+    sleep 0.01
+    waits=$((waits + 1))
+done
+exit 1
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&vendor, fs::Permissions::from_mode(0o700)).unwrap();
+        install_route(
+            tmp.path(),
+            "worker",
+            fl_wire::identity::VendorRoute::Agy {
+                conversation_id: "active-thread".into(),
+                ls_pid: None,
+                ls_address: None,
+                csrf_token: None,
+                agentapi_exe: Some(vendor),
+            },
+        );
+        let config = test_hub_state(&tmp).config;
+        let sending_hub = HubServer::bind(config.clone()).await.unwrap();
+        let review_hub = HubServer::bind(config).await.unwrap();
+        let sender_addr = sending_hub.local_addr();
+        let review_addr = review_hub.local_addr();
+        let sender_shutdown = sending_hub.shutdown_handle();
+        let review_shutdown = review_hub.shutdown_handle();
+        let sender_task = tokio::spawn(sending_hub.serve());
+        let review_task = tokio::spawn(review_hub.serve());
+        let delivery = tokio::spawn(recovery_http(
+            sender_addr,
+            "POST",
+            "/api/v1/sessions/worker/prompt",
+            json!({"prompt": "one native attempt", "send_now": true}),
+        ));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !started.is_file() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("native fixture did not start");
+
+        let path = "/api/v1/prompt-recovery";
+        let while_active = recovery_http(review_addr, "GET", path, json!(null)).await;
+        // Obtain the active token from the private fixture to exercise dismissal even
+        // when list correctly hides it. This is outside the public recovery flow.
+        let sidecar = tmp.path().join("store.redb.prompt-recovery");
+        let file = fs::read_dir(sidecar)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|e| e == "json"))
+            .unwrap();
+        let active: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let dismiss = format!("{path}/{}/dismiss", active["id"].as_str().unwrap());
+        let review =
+            json!({"registration": active["registration"]["id"], "version": active["version"]});
+        let racing_dismissal = recovery_http(review_addr, "POST", &dismiss, review.clone()).await;
+
+        fs::write(release, []).unwrap();
+        let delivered = delivery.await.unwrap();
+        assert_eq!(delivered.json_value().unwrap()["delivered"], false);
+        assert_eq!(while_active.status, 200);
+        assert_eq!(while_active.json_value().unwrap()["drafts"], json!([]));
+        assert_eq!(racing_dismissal.status, 409);
+        let recovered = recovery_http(review_addr, "GET", path, json!(null)).await;
+        assert_eq!(recovered.json_value().unwrap()["drafts"], json!([active]));
+        assert_eq!(
+            recovery_http(review_addr, "POST", &dismiss, review.clone())
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            recovery_http(sender_addr, "POST", &dismiss, review)
+                .await
+                .status,
+            409
+        );
+        assert_eq!(fs::read_to_string(started).unwrap(), "active-thread\n");
+        sender_shutdown.send(true).unwrap();
+        review_shutdown.send(true).unwrap();
+        sender_task.await.unwrap().unwrap();
+        review_task.await.unwrap().unwrap();
     }
 
     #[cfg(unix)]
