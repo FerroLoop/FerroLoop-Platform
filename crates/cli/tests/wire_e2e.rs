@@ -1043,7 +1043,7 @@ fn hosted_claude_resume_refuses_missing_replaced_or_invalid_publication() {
     use fl_core::MessageStore;
     use fl_core::ferrowire::DeliveryStatus;
     use fl_hub::lifecycle::{HydrationStatus, next_hydration_generation, persist_hosted_session};
-    use fl_store::registry_authority::RegistryAuthorityGuard;
+    use fl_store::registry_authority::{RegistryAuthorityError, RegistryAuthorityGuard};
     use std::os::unix::net::UnixListener;
     use std::time::{Duration, Instant};
 
@@ -1099,7 +1099,19 @@ fn hosted_claude_resume_refuses_missing_replaced_or_invalid_publication() {
         };
         untouched();
         if !matches!(case, "timeout" | "partial" | "stale" | "clear") {
-            let _guard = RegistryAuthorityGuard::acquire(&store, true).unwrap();
+            // After the first guard closes, a later hook poll can take it again.
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let _guard = loop {
+                match RegistryAuthorityGuard::acquire(&store, true) {
+                    Ok(guard) => break guard,
+                    Err(RegistryAuthorityError::Busy) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => {
+                        panic!("{case}: could not acquire fixture mutation guard: {error}")
+                    }
+                }
+            };
             match case {
                 "generation" => record.hydration_generation = Some(next_hydration_generation()),
                 "native" => record.vendor_session_id = Some("different-native-session".into()),
