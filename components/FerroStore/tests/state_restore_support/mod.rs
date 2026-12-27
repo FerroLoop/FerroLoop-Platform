@@ -378,12 +378,12 @@ pub fn populate_ferro(source: &Path) -> Snapshot {
     let incoming = seed_state(&owner);
     let wire_events = seed_wire(&owner);
 
-    let server = FerroStoreServer::bind_unix(&socket, owner.clone()).unwrap();
+    let server = FerroStoreServer::bind_unix(&socket, owner).unwrap();
     let client = FerroStore::connect_uri(&format!("unix://{}", socket.display())).unwrap();
-    let expected = import_and_snapshot(&client, &owner, &incoming, &wire_events);
+    let expected = import_and_snapshot(&client, &client, &incoming, &wire_events);
     drop(client);
     drop(server);
-    owner.checkpoint().unwrap();
+    FerroStore::open(source).unwrap().checkpoint().unwrap();
     expected
 }
 
