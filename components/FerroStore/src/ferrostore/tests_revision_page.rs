@@ -747,6 +747,117 @@ fn check_many_lineage_import(change_before_commit: bool) {
 }
 
 #[test]
+fn state_import_page_bounds_cold_tail_for_single_commit() {
+    check_cold_tail_import_page(false);
+}
+
+#[test]
+fn state_import_page_bounds_cold_tail_for_grouped_commit() {
+    check_cold_tail_import_page(true);
+}
+
+fn check_cold_tail_import_page(grouped: bool) {
+    const FIRST_UNRELATED_KEY: u64 = 10_000;
+    const UNRELATED_ROWS: u64 = 2_048;
+    const AFTER: &str = "80000";
+    const THROUGH: u64 = 80_002;
+    const TAIL_ROWS: usize = 4;
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("import.sock");
+    let store = FerroStore::open(dir.path().join("history.fls")).unwrap();
+    let unrelated = later_revision(&seed(&store, "unrelated"));
+    let first = later_revision(&seed(&store, "target"));
+    let last = later_revision(&first);
+    store
+        .with_write(|txn| {
+            for key in FIRST_UNRELATED_KEY..FIRST_UNRELATED_KEY + UNRELATED_ROWS {
+                doc::put_json(txn, doc::STATE_REVISIONS, &key.to_string(), &unrelated)?;
+            }
+            for (key, revision) in [
+                (AFTER, json!(first)),
+                ("80001", json!(first)),
+                ("80002", json!(unrelated)),
+                ("80003", json!({"entry_id": 123})),
+                ("9", json!(last)),
+            ] {
+                doc::put_json(txn, doc::STATE_REVISIONS, key, &revision)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let server = FerroStoreServer::bind_unix(&socket, store).unwrap();
+    let live = server.store();
+    let visits = Arc::clone(live.read_state().unwrap().docs.state_import_visits());
+    let raw = connect_unix(socket.to_str().unwrap()).unwrap();
+    let pin = raw.call("open_session", json!({})).unwrap();
+    let ids = json!([first.entry_id]);
+    let read = |after| json!({"p": IMPORT_PAGE, "ids": ids, "through": THROUGH, "after": after});
+    let read_pinned = |after| {
+        raw.call(
+            "txn_read",
+            json!({"session": pin["session"], "read": read(after)}),
+        )
+        .unwrap()
+    };
+
+    let tail = read_pinned(Some(AFTER));
+    let served_visits = visits.served.load(Ordering::Relaxed);
+    assert_eq!(
+        tail["result"],
+        json!({"complete": true, "rows": [["80001", first], ["9", last]]})
+    );
+    read_pinned(None);
+    let indexed_tail = read_pinned(Some(AFTER));
+    assert_eq!(indexed_tail["result"], tail["result"]);
+    assert_eq!(indexed_tail["hash"], tail["hash"]);
+
+    // Invalidate the owner's index without changing the pinned tail.
+    put_row(
+        live,
+        FIRST_UNRELATED_KEY + UNRELATED_ROWS,
+        &json!(later_revision(&unrelated)),
+    );
+    let before = live.last_seq().unwrap();
+    let check = if grouped {
+        json!({"read": {
+            "p": IMPORT_PAGES, "ids": ids, "through": THROUGH, "pages": [[AFTER, tail["hash"]]],
+        }})
+    } else {
+        json!({"read": read(Some(AFTER)), "hash": tail["hash"]})
+    };
+    let result = raw
+        .call_req(
+            "commit_txn",
+            json!({
+                "session": pin["session"], "base_seq": pin["base_seq"], "reads": [check],
+                "ops": [op_value(&Op::Put {
+                    collection: "marker".into(),
+                    id: "cold-tail".into(),
+                    doc: json!(true),
+                })],
+            }),
+        )
+        .unwrap();
+    assert_eq!(result["committed"], true);
+    assert_eq!(live.last_seq().unwrap(), before + 1);
+    assert_eq!(
+        live.get_doc("marker", "cold-tail").unwrap(),
+        Some(json!(true))
+    );
+
+    let validation_visits = visits.validation.load(Ordering::Relaxed);
+    eprintln!(
+        "grouped {grouped}: cold tail served visits {served_visits}, validation visits {validation_visits} (limit {TAIL_ROWS})"
+    );
+    assert!(
+        (1..=TAIL_ROWS).contains(&served_visits) && (1..=TAIL_ROWS).contains(&validation_visits),
+        "cold tail visited {served_visits} rows when served and {validation_visits} during validation, limit {TAIL_ROWS} apiece",
+    );
+}
+
+#[test]
 fn state_import_page_preserves_reachable_malformed_rows() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("import.sock");
@@ -780,7 +891,24 @@ fn state_import_page_preserves_reachable_malformed_rows() {
         )
     };
 
+    let cold_entry_error = read(Some("1255"), 80_000).unwrap_err();
+    assert!(
+        cold_entry_error
+            .to_string()
+            .contains("State revision `80000` has no entry_id"),
+        "{cold_entry_error}"
+    );
+    let cold_key_error = read(Some("1255"), 2_000).unwrap_err();
+    assert!(
+        cold_key_error
+            .to_string()
+            .contains("sequence key `zz-invalid`"),
+        "{cold_key_error}"
+    );
+
+    let cold_long_tail = read(Some("0"), u64::MAX).unwrap();
     let early = &read(None, u64::MAX).unwrap()["result"];
+    assert_eq!(&cold_long_tail["result"], early);
     let rows = early["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 256);
     assert_eq!(early["complete"], false);

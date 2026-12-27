@@ -447,20 +447,41 @@ fn state_import_page(
     } else {
         &state.docs.state_import_visits().served
     };
-    let mut rows = Vec::new();
-    let mut complete = true;
-    let mut budget = PageBudget(READ_RESULT_BYTES - b"[]".len());
+    if let Some(after) = after
+        && let Some(tail) = state.docs.cold_state_import_tail(
+            after,
+            STATE_REVISIONS_PAGE_KEYS,
+            #[cfg(test)]
+            visits,
+        )
+    {
+        return render_state_import_page(tail, ids, through);
+    }
     let history = state.docs.state_import_history(
         #[cfg(test)]
         visits,
     );
-    for key in history.keys_after(ids, after) {
+    let revisions = history.keys_after(ids, after).map(|key| {
         #[cfg(test)]
         visits.fetch_add(1, Ordering::Relaxed);
         let revision = state
             .docs
             .get(doc::STATE_REVISIONS, key)
             .expect("State import index key belongs to the snapshot");
+        (key, revision)
+    });
+    render_state_import_page(revisions, ids, through)
+}
+
+fn render_state_import_page<'a>(
+    revisions: impl IntoIterator<Item = (&'a str, &'a Value)>,
+    ids: &BTreeSet<String>,
+    through: u64,
+) -> Result<Value, StoreError> {
+    let mut rows = Vec::new();
+    let mut complete = true;
+    let mut budget = PageBudget(READ_RESULT_BYTES - b"[]".len());
+    for (key, revision) in revisions {
         if doc::import_revision_sequence(ids, through, key, revision)?.is_none() {
             continue;
         }

@@ -225,6 +225,29 @@ impl Docs {
         &self.4
     }
 
+    /// A short physical tail can be read without indexing the whole collection.
+    /// The extra row distinguishes a complete tail from a bounded probe.
+    pub(super) fn cold_state_import_tail<'a>(
+        &'a self,
+        after: &'a str,
+        max_rows: usize,
+        #[cfg(test)] visits: &std::sync::atomic::AtomicUsize,
+    ) -> Option<Vec<(&'a str, &'a Value)>> {
+        if self.3.get().is_some() {
+            return None;
+        }
+        let mut tail = Vec::new();
+        for (key, revision) in self.in_collection_after(doc::STATE_REVISIONS, Some(after)) {
+            #[cfg(test)]
+            visits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if tail.len() == max_rows {
+                return None;
+            }
+            tail.push((key.as_str(), revision));
+        }
+        Some(tail)
+    }
+
     pub(super) fn state_import_history(
         &self,
         #[cfg(test)] visits: &std::sync::atomic::AtomicUsize,
