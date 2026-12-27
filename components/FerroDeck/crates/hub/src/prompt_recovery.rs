@@ -161,6 +161,19 @@ impl Recovery {
                 "invalid Store path",
             ));
         };
+        // Path components hide trailing separators and "/." even though the
+        // filesystem treats them as directory lookups. Preserve that distinction
+        // before binding an absent Store to the reconstructed filename.
+        if !store
+            .as_os_str()
+            .as_encoded_bytes()
+            .ends_with(name.as_encoded_bytes())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Store path must end with a filename",
+            ));
+        }
         if let Some(path) = canonical_if_present(parent)? {
             return Ok(Some(Self::for_store_path(path.join(name))));
         }
