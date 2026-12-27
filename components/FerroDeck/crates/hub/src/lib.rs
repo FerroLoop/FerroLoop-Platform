@@ -2961,6 +2961,68 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn prompt_recovery_rejects_directory_spelling_of_dangling_store_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("missing.redb");
+        let alias = tmp.path().join("alias.redb");
+        symlink(&target, &alias).unwrap();
+
+        let vendor = tmp.path().join("agy");
+        let calls = tmp.path().join("calls");
+        fs::write(&vendor, "#!/bin/sh\nprintf called > \"${0%/*}/calls\"\n").unwrap();
+        fs::set_permissions(&vendor, fs::Permissions::from_mode(0o700)).unwrap();
+        install_route(
+            tmp.path(),
+            "worker",
+            fl_wire::identity::VendorRoute::Agy {
+                conversation_id: "thread".into(),
+                ls_pid: None,
+                ls_address: None,
+                csrf_token: None,
+                agentapi_exe: Some(vendor),
+            },
+        );
+
+        let path = "/api/v1/prompt-recovery";
+        let dismiss = format!("{path}/{}/dismiss", uuid::Uuid::now_v7());
+        let review = json!({"registration": uuid::Uuid::now_v7().to_string(), "version": uuid::Uuid::now_v7().to_string()});
+        for suffix in ["/", "/."] {
+            let mut config = test_hub_state(&tmp).config;
+            let mut store = alias.as_os_str().to_owned();
+            store.push(suffix);
+            config.store_path = store.into();
+            let state = HubState::new(config);
+
+            for response in [
+                call(&state, "GET", path, OWNER, &json!(null)),
+                call(&state, "POST", &dismiss, OWNER, &review),
+                call(
+                    &state,
+                    "POST",
+                    "/api/v1/sessions/worker/prompt",
+                    OWNER,
+                    &json!({"prompt": "direct draft", "send_now": true}),
+                ),
+            ] {
+                assert_eq!(response.status, 500, "{suffix}");
+                assert_eq!(
+                    error_text(&response),
+                    "Prompt recovery storage is unavailable."
+                );
+            }
+            assert!(
+                !calls.exists(),
+                "unresolved recovery reached native submission"
+            );
+            assert!(!tmp.path().join("alias.redb.prompt-recovery").exists());
+            assert!(!target.exists());
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn prompt_recovery_storage_failure_preserves_edited_queue_and_blocks_direct_send() {
         use std::os::unix::fs::PermissionsExt;
