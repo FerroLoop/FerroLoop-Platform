@@ -699,12 +699,21 @@ impl HubState {
         self.mark_session_in_flight_from_turns(session_key, &turns);
     }
 
-    fn prompt_recovery(&self) -> std::io::Result<&prompt_recovery::Recovery> {
+    fn resolve_prompt_recovery(&self) -> std::io::Result<Option<&prompt_recovery::Recovery>> {
         if let Some(recovery) = self.prompt_recovery.get() {
-            return Ok(recovery);
+            return Ok(Some(recovery));
         }
-        let recovery = prompt_recovery::Recovery::new(&self.config.store_path)?;
-        Ok(self.prompt_recovery.get_or_init(|| recovery))
+        let recovery = prompt_recovery::Recovery::resolve(&self.config.store_path)?;
+        Ok(recovery.map(|recovery| self.prompt_recovery.get_or_init(|| recovery)))
+    }
+
+    fn prompt_recovery(&self) -> std::io::Result<&prompt_recovery::Recovery> {
+        self.resolve_prompt_recovery()?.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "Store parent identity unavailable",
+            )
+        })
     }
 
     /// Open the workspace `RedbStore` for the duration of a single operation, retrying
@@ -2707,6 +2716,74 @@ mod tests {
     }
 
     #[test]
+    fn deferred_decommission_recovers_generated_outgoing_and_attempted_session_ids() {
+        use fl_wire::identity::VendorRoute;
+
+        for (outgoing, attempted) in [
+            ("webhook-worker", "claude-worker-4294967295"),
+            ("claude-worker-4294967295", "webhook-worker"),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            let mut spin_up_request = spin_up_body("worker");
+            spin_up_request["vendor"] = json!("claude");
+            assert_eq!(spin_up(&state, &spin_up_request).status, 200);
+            let queue_key = "claude:worker";
+            let socket_path = tmp.path().join("private-socket");
+            let key_path = tmp.path().join("private-key");
+            let install = |id: &str| {
+                let route = if id.starts_with("claude-") {
+                    VendorRoute::Claude {
+                        pid: u32::MAX,
+                        session_id: " ".into(),
+                        socket_path: socket_path.clone(),
+                        key_path: Some(key_path.clone()),
+                    }
+                } else {
+                    webhook_route(&socket_path)
+                };
+                install_route(tmp.path(), "worker", route);
+            };
+            install(outgoing);
+            let prepare = decommission_as(&state, OWNER, outgoing, "prepare");
+            assert_eq!(prepare.status, 200, "{}", error_text(&prepare));
+            let prepared = prepare.json_value().unwrap();
+            assert_eq!(prepared["handshake_dispatched"], false);
+            assert_eq!(prepared["session_id"], queue_key);
+            assert_eq!(state.session_queue(queue_key).len(), 1);
+
+            install(attempted);
+            drain_ready_session_queues(&state);
+            assert!(state.session_queue(queue_key).is_empty());
+            let response = call(
+                &state,
+                "GET",
+                "/api/v1/prompt-recovery",
+                OWNER,
+                &json!(null),
+            );
+            assert_eq!(response.status, 200);
+            let body = response.json_value().unwrap();
+            let drafts = body["drafts"].as_array().unwrap();
+            assert_eq!(drafts.len(), 1);
+            let draft = &drafts[0];
+            let registered_at = fl_core::at::At::from_unix_millis(1).to_string();
+            assert_eq!(draft["outcome"], "unconfirmed");
+            assert_eq!(draft["prompt"], prepared["prompt"]);
+            assert_eq!(draft["registration"]["persona"], "worker");
+            assert_eq!(draft["registration"]["session_id"], outgoing);
+            assert_eq!(draft["registration"]["registered_at"], registered_at);
+            assert_eq!(
+                draft["attempted_route"],
+                json!({"persona": "worker", "session_id": attempted, "registered_at": registered_at}),
+            );
+            let serialized = body.to_string();
+            assert!(!serialized.contains("private-socket"));
+            assert!(!serialized.contains("private-key"));
+        }
+    }
+
+    #[test]
     fn prompt_recovery_reopens_physical_store_after_symlink_restart() {
         use std::os::unix::fs::symlink;
 
@@ -2806,6 +2883,81 @@ mod tests {
         tokio::task::spawn_blocking(move || send_http_over_tcp(addr, &request))
             .await
             .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prompt_recovery_reviews_a_missing_store_parent_without_binding_it() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let parent = tmp.path().join("new-parent");
+        let store = parent.join("nested").join("store.redb");
+        let mut config = test_hub_state(&tmp).config;
+        config.store_path = store.clone();
+        let server = HubServer::bind(config).await.unwrap();
+        let addr = server.local_addr();
+        let shutdown = server.shutdown_handle();
+        let task = tokio::spawn(server.serve());
+        let path = "/api/v1/prompt-recovery";
+        let dismiss_path = format!("{path}/{}/dismiss", uuid::Uuid::now_v7());
+        let review = json!({"registration": uuid::Uuid::now_v7().to_string(), "version": uuid::Uuid::now_v7().to_string()});
+
+        let response = recovery_http(addr, "GET", path, json!(null)).await;
+        assert_eq!(response.status, 200);
+        assert_eq!(response.json_value().unwrap(), json!({"drafts": []}));
+        assert_eq!(
+            recovery_http(addr, "POST", &dismiss_path, review.clone())
+                .await
+                .status,
+            409
+        );
+        assert!(!parent.exists());
+
+        let target = tmp.path().join("missing-link-target");
+        symlink(&target, &parent).unwrap();
+        assert_eq!(
+            recovery_http(addr, "GET", path, json!(null)).await.status,
+            500
+        );
+        assert_eq!(
+            recovery_http(addr, "POST", &dismiss_path, review.clone())
+                .await
+                .status,
+            500
+        );
+        assert!(!target.exists());
+        fs::remove_file(&parent).unwrap();
+
+        fs::create_dir_all(store.parent().unwrap()).unwrap();
+        symlink(&target, &store).unwrap();
+        assert_eq!(
+            recovery_http(addr, "GET", path, json!(null)).await.status,
+            500
+        );
+        fs::remove_file(&store).unwrap();
+
+        fs::create_dir(&store).unwrap();
+        assert_eq!(
+            recovery_http(addr, "GET", path, json!(null)).await.status,
+            500
+        );
+        fs::remove_dir(&store).unwrap();
+        assert_eq!(
+            recovery_http(addr, "GET", path, json!(null)).await.status,
+            200
+        );
+        assert_eq!(
+            recovery_http(addr, "POST", &dismiss_path, review)
+                .await
+                .status,
+            409
+        );
+        assert!(!store.exists());
+        assert_eq!(fs::read_dir(store.parent().unwrap()).unwrap().count(), 0);
+
+        shutdown.send(true).unwrap();
+        task.await.unwrap().unwrap();
     }
 
     #[cfg(unix)]
