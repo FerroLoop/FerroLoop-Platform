@@ -620,6 +620,186 @@ fn later_revision(parent: &StateRevision) -> StateRevision {
 }
 
 #[test]
+fn state_import_many_lineages_shares_history_selection() {
+    check_many_lineage_import(false);
+}
+
+#[test]
+fn state_import_many_lineages_bounds_validation_after_unrelated_revision() {
+    check_many_lineage_import(true);
+}
+
+fn check_many_lineage_import(change_before_commit: bool) {
+    const LINEAGES: usize = 24;
+    const UNRELATED_ROWS: usize = 2_048;
+    const FIRST_UNRELATED_KEY: u64 = 10_000;
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("import.sock");
+    let store = FerroStore::open(dir.path().join("history.fls")).unwrap();
+    let unrelated = seed(&store, "unrelated");
+    let incoming: Vec<_> = (0..LINEAGES)
+        .map(|index| later_revision(&seed(&store, &format!("short-{index}"))))
+        .collect();
+    store
+        .with_write(|txn| {
+            for offset in 0..UNRELATED_ROWS {
+                let key = FIRST_UNRELATED_KEY + offset as u64;
+                doc::put_json(
+                    txn,
+                    doc::STATE_REVISIONS,
+                    &key.to_string(),
+                    &later_revision(&unrelated),
+                )?;
+            }
+            let last_retained = FIRST_UNRELATED_KEY + UNRELATED_ROWS as u64 - 1;
+            doc::put_json(txn, doc::META, doc::NEXT_STATE_REV, &last_retained)
+        })
+        .unwrap();
+
+    let server = FerroStoreServer::bind_unix(&socket, store).unwrap();
+    let live = server.store();
+    let before = live.last_seq().unwrap();
+    let visits = Arc::clone(live.read_state().unwrap().docs.state_import_visits());
+    let served = || visits.served.load(Ordering::Relaxed);
+    let validation = || visits.validation.load(Ordering::Relaxed);
+    assert_eq!((served(), validation()), (0, 0));
+
+    let unread: std::collections::BTreeSet<_> = incoming
+        .iter()
+        .map(|revision| revision.entry_id.as_str())
+        .collect();
+    with_peer(
+        dir.path(),
+        |wire| {
+            let upstream = connect_unix(socket.to_str().unwrap()).unwrap();
+            let mut unread = unread;
+            loop {
+                let Incoming::Value(request) = wire.read_value(MAX_FRAME_BYTES as usize).unwrap()
+                else {
+                    panic!("expected import read or commit");
+                };
+                let method = request["method"].as_str().unwrap();
+                assert!(matches!(method, "txn_read" | "commit_txn"));
+                let params = &request["params"];
+                if method == "commit_txn" {
+                    assert!(unread.is_empty(), "missing lineage pages: {unread:?}");
+                    let reads = params["reads"].as_array().unwrap();
+                    assert_eq!(
+                        reads
+                            .iter()
+                            .filter(|read| read["read"]["p"] == IMPORT_PAGE)
+                            .count(),
+                        LINEAGES
+                    );
+                    if change_before_commit {
+                        put_row(
+                            live,
+                            FIRST_UNRELATED_KEY - 1,
+                            &json!(later_revision(&unrelated)),
+                        );
+                    }
+                }
+                let result = upstream.call(method, params.clone()).unwrap();
+                if params["read"]["p"] == IMPORT_PAGE {
+                    let ids = params["read"]["ids"].as_array().unwrap();
+                    assert_eq!(ids.len(), 1);
+                    assert!(params["read"]["after"].is_null());
+                    assert_eq!(result["result"]["complete"], true);
+                    assert_eq!(result["result"]["rows"].as_array().unwrap().len(), 1);
+                    assert!(unread.remove(ids[0].as_str().unwrap()));
+                }
+                if method == "commit_txn" {
+                    assert_eq!(result["committed"], true);
+                    reply(wire, &request, result);
+                    break;
+                }
+                reply(wire, &request, result);
+            }
+        },
+        |client| client.import_state_revisions(&incoming, At::from_unix_millis(4)),
+    )
+    .unwrap();
+    assert_eq!(
+        live.last_seq().unwrap(),
+        before + 1 + u64::from(change_before_commit)
+    );
+
+    let rows = LINEAGES + 1 + UNRELATED_ROWS;
+    let served_limit = rows + LINEAGES;
+    let validation_limit = LINEAGES + if change_before_commit { rows + 1 } else { 0 };
+    eprintln!(
+        "{LINEAGES} short lineages, {UNRELATED_ROWS} unrelated rows, changed snapshot {change_before_commit}: pinned visits {}, validation visits {}",
+        served(),
+        validation(),
+    );
+    assert!(
+        (LINEAGES..=served_limit).contains(&served())
+            && (LINEAGES..=validation_limit).contains(&validation()),
+        "pinned visits {} (limit {served_limit}), validation visits {} (limit {validation_limit})",
+        served(),
+        validation(),
+    );
+    for revision in &incoming {
+        let entry = live.get_state(&revision.entry_id).unwrap().unwrap();
+        assert_eq!(entry.head_revision, revision.revision_id);
+    }
+}
+
+#[test]
+fn state_import_page_preserves_reachable_malformed_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("import.sock");
+    let store = FerroStore::in_memory();
+    let target = seed(&store, "target");
+    store
+        .with_write(|txn| {
+            for seq in 1_000..=1_256 {
+                doc::put_json(txn, doc::STATE_REVISIONS, &seq.to_string(), &target)?;
+            }
+            doc::put_json(
+                txn,
+                doc::STATE_REVISIONS,
+                "80000",
+                &json!({"entry_id": 123}),
+            )?;
+            doc::put_json(txn, doc::STATE_REVISIONS, "zz-invalid", &target)?;
+            Ok(())
+        })
+        .unwrap();
+    let _server = FerroStoreServer::bind_unix(&socket, store).unwrap();
+    let raw = connect_unix(socket.to_str().unwrap()).unwrap();
+    let pin = raw.call("open_session", json!({})).unwrap()["session"].clone();
+    let read = |after: Option<&str>, through| {
+        raw.call(
+            "txn_read",
+            json!({
+                "session": pin,
+                "read": {"p": IMPORT_PAGE, "ids": [target.entry_id], "through": through, "after": after},
+            }),
+        )
+    };
+
+    let early = &read(None, u64::MAX).unwrap()["result"];
+    let rows = early["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 256);
+    assert_eq!(early["complete"], false);
+    let after = rows.last().unwrap()[0].as_str().unwrap();
+    let bad_entry = read(Some(after), 80_000).unwrap_err();
+    assert!(
+        bad_entry
+            .to_string()
+            .contains("State revision `80000` has no entry_id"),
+        "{bad_entry}"
+    );
+    let bad_key = read(Some(after), 2_000).unwrap_err();
+    assert!(
+        bad_key.to_string().contains("sequence key `zz-invalid`"),
+        "{bad_key}"
+    );
+}
+
+#[test]
 fn state_import_fast_forwards_and_rolls_back_above_the_scan_limit() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("import.sock");

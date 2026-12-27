@@ -3,6 +3,7 @@
 
 use super::Txn;
 use super::columnar::{ColumnDef, ColumnTable, check_new_table, validate_row_group};
+use super::doc;
 use super::layout::{Op, backend, corrupt};
 use super::vector::{self, Fusion, KnowledgeHit, VectorCollection};
 use fl_core::StoreError;
@@ -45,6 +46,9 @@ pub(super) struct Docs(
     BTreeMap<String, Arc<Collection>>,
     [WireJournalKeys; 2],
     OnceLock<Arc<BTreeSet<Vec<u8>>>>,
+    // Share even an uninitialized cache until this revision collection changes.
+    Arc<OnceLock<StateImportHistory>>,
+    #[cfg(test)] Arc<StateImportVisits>,
 );
 
 impl PartialEq for Docs {
@@ -150,7 +154,92 @@ impl WireJournalKeys {
     }
 }
 
+/// Import-only physical keys, indexed by normalized State entry ID. Keep
+/// malformed keys in the merge so paging decides when an error is reachable.
+#[derive(Debug, Default)]
+pub(super) struct StateImportHistory {
+    by_entry: BTreeMap<String, BTreeSet<String>>,
+    malformed: BTreeSet<String>,
+}
+
+impl StateImportHistory {
+    fn insert(&mut self, key: &str, revision: &Value) {
+        let entry_id = key
+            .parse::<u64>()
+            .ok()
+            .and_then(|_| doc::import_revision_entry_id(key, revision).ok());
+        let keys = match entry_id {
+            Some(id) => self.by_entry.entry(id.as_str().to_owned()).or_default(),
+            None => &mut self.malformed,
+        };
+        keys.insert(key.to_owned());
+    }
+
+    pub(super) fn keys_after<'a>(
+        &'a self,
+        ids: &'a BTreeSet<String>,
+        after: Option<&'a str>,
+    ) -> impl Iterator<Item = &'a str> + 'a {
+        use std::ops::Bound::{Excluded, Unbounded};
+
+        let lower = after.map_or(Unbounded, Excluded);
+        let mut next = BTreeMap::new();
+        for keys in ids
+            .iter()
+            .filter_map(|id| self.by_entry.get(id))
+            .chain(std::iter::once(&self.malformed))
+        {
+            let mut tail = keys.range::<str, _>((lower, Unbounded));
+            if let Some(key) = tail.next() {
+                next.insert(key.as_str(), tail);
+            }
+        }
+        std::iter::from_fn(move || {
+            let (key, mut tail) = next.pop_first()?;
+            if let Some(following) = tail.next() {
+                next.insert(following.as_str(), tail);
+            }
+            Some(key)
+        })
+    }
+}
+
+fn invalidate_state_import_history(cache: &mut Arc<OnceLock<StateImportHistory>>) {
+    if let Some(held) = Arc::get_mut(cache) {
+        *held = OnceLock::new();
+    } else {
+        *cache = Arc::default();
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(super) struct StateImportVisits {
+    pub(super) served: std::sync::atomic::AtomicUsize,
+    pub(super) validation: std::sync::atomic::AtomicUsize,
+}
+
 impl Docs {
+    #[cfg(test)]
+    pub(super) fn state_import_visits(&self) -> &Arc<StateImportVisits> {
+        &self.4
+    }
+
+    pub(super) fn state_import_history(
+        &self,
+        #[cfg(test)] visits: &std::sync::atomic::AtomicUsize,
+    ) -> &StateImportHistory {
+        self.3.get_or_init(|| {
+            let mut index = StateImportHistory::default();
+            for (key, revision) in self.in_collection(doc::STATE_REVISIONS) {
+                #[cfg(test)]
+                visits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                index.insert(key, revision);
+            }
+            index
+        })
+    }
+
     pub(super) fn wire_journal_highest(&self, collection: &str) -> Result<u64, StoreError> {
         let keys = &self.1[WireJournalKeys::slot(collection).expect("Wire journal collection")];
         if keys.malformed {
@@ -282,6 +371,9 @@ impl Docs {
 
     /// Insert or replace one document. Copies the collection only when it is shared.
     pub(super) fn insert(&mut self, collection: String, id: String, doc: Arc<Value>) {
+        if collection == doc::STATE_REVISIONS {
+            invalidate_state_import_history(&mut self.3);
+        }
         let journal = WireJournalKeys::slot(&collection);
         let inbox_keys = self
             .2
@@ -310,6 +402,9 @@ impl Docs {
         };
         if !docs.contains_key(id) {
             return;
+        }
+        if collection == doc::STATE_REVISIONS {
+            invalidate_state_import_history(&mut self.3);
         }
         let docs = Arc::make_mut(docs);
         let removed = docs.remove(id);
@@ -341,6 +436,9 @@ impl Docs {
             .any(|(id, doc)| doc.is_some() || held.is_some_and(|docs| docs.contains_key(id)));
         if !changes_something {
             return;
+        }
+        if collection == doc::STATE_REVISIONS {
+            invalidate_state_import_history(&mut self.3);
         }
         let slot = WireJournalKeys::slot(&collection);
         let rebuild = slot.is_some_and(|slot| {
@@ -412,6 +510,9 @@ impl Docs {
                 .collect(),
             Default::default(),
             OnceLock::new(),
+            Arc::default(),
+            #[cfg(test)]
+            Arc::default(),
         );
         for collection in [super::doc::WIRE_MSG_LOG, super::doc::WIRE_RCPT_LOG] {
             docs.rebuild_wire_journal_keys(

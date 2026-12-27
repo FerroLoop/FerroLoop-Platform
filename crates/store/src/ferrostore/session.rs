@@ -223,7 +223,11 @@ impl ReadKey {
 /// The canonical answer to `key` at `state`. An error that depends on the
 /// state (a missing vector collection) is part of the answer, so a commit
 /// validates it as it validates a value.
-fn eval(state: &DocState, key: &ReadKey) -> Result<Value, StoreError> {
+fn eval(
+    state: &DocState,
+    key: &ReadKey,
+    #[cfg(test)] validating: bool,
+) -> Result<Value, StoreError> {
     Ok(match key {
         ReadKey::Get { collection, .. } if collection == doc::WIRE_QUEUE_RETENTION => Value::Null,
         ReadKey::Scan { collection } | ReadKey::Query { collection, .. }
@@ -246,7 +250,16 @@ fn eval(state: &DocState, key: &ReadKey) -> Result<Value, StoreError> {
             ids,
             through,
             after,
-        } => return state_import_page(state, ids, *through, after.as_deref()),
+        } => {
+            return state_import_page(
+                state,
+                ids,
+                *through,
+                after.as_deref(),
+                #[cfg(test)]
+                validating,
+            );
+        }
         ReadKey::StateImportSlot { seq, legacy_source } => Value::Bool(
             doc::import_slot_occupied_in(state, *seq, legacy_source.as_deref()),
         ),
@@ -318,7 +331,12 @@ fn encode(result: &Value) -> Result<Vec<u8>, StoreError> {
 /// larger than a frame holds is an error that names the primitive and the
 /// collection (spec §6.1).
 pub(super) fn answer(state: &DocState, key: &ReadKey) -> Result<(Value, String), StoreError> {
-    let result = eval(state, key)?;
+    let result = eval(
+        state,
+        key,
+        #[cfg(test)]
+        false,
+    )?;
     let bytes = encode(&result)?;
     let budget = match key {
         ReadKey::StateImportPage { .. } => IMPORT_PAGE_RESULT_BYTES,
@@ -421,11 +439,28 @@ fn state_import_page(
     ids: &BTreeSet<String>,
     through: u64,
     after: Option<&str>,
+    #[cfg(test)] validating: bool,
 ) -> Result<Value, StoreError> {
+    #[cfg(test)]
+    let visits = if validating {
+        &state.docs.state_import_visits().validation
+    } else {
+        &state.docs.state_import_visits().served
+    };
     let mut rows = Vec::new();
     let mut complete = true;
     let mut budget = PageBudget(READ_RESULT_BYTES - b"[]".len());
-    for (key, revision) in state.docs.in_collection_after(doc::STATE_REVISIONS, after) {
+    let history = state.docs.state_import_history(
+        #[cfg(test)]
+        visits,
+    );
+    for key in history.keys_after(ids, after) {
+        #[cfg(test)]
+        visits.fetch_add(1, Ordering::Relaxed);
+        let revision = state
+            .docs
+            .get(doc::STATE_REVISIONS, key)
+            .expect("State import index key belongs to the snapshot");
         if doc::import_revision_sequence(ids, through, key, revision)?.is_none() {
             continue;
         }
@@ -488,7 +523,13 @@ impl Write for PageBudget {
 
 /// The hash of `key`'s answer at `state`, as a commit recomputes it.
 fn fingerprint(state: &DocState, key: &ReadKey) -> Result<String, StoreError> {
-    Ok(hex_digest(&encode(&eval(state, key)?)?))
+    let result = eval(
+        state,
+        key,
+        #[cfg(test)]
+        true,
+    )?;
+    Ok(hex_digest(&encode(&result)?))
 }
 
 /// What a remote commit's op does to the schema version.
@@ -638,6 +679,8 @@ pub(super) fn commit_txn(
                             &group.ids,
                             group.through,
                             after.as_deref(),
+                            #[cfg(test)]
+                            true,
                         )
                         .and_then(|page| encode(&page))
                         .is_ok_and(|bytes| hex_digest(&bytes) == *hash);

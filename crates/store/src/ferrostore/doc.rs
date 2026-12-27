@@ -239,12 +239,16 @@ pub(super) fn import_revision_sequence(
     if seq > through {
         return Ok(None);
     }
+    let id = import_revision_entry_id(key, revision)?;
+    Ok(ids.contains(id.as_str()).then_some(seq))
+}
+
+pub(super) fn import_revision_entry_id(key: &str, revision: &Value) -> Result<Iri, StoreError> {
     let raw = revision
         .get("entry_id")
         .and_then(Value::as_str)
         .ok_or_else(|| decode(format!("State revision `{key}` has no entry_id")))?;
-    let id = Iri::parse(raw).map_err(decode)?;
-    Ok(ids.contains(id.as_str()).then_some(seq))
+    Iri::parse(raw).map_err(decode)
 }
 
 /// Test the next append's slot, or a relocation slot for competing legacy keys.
