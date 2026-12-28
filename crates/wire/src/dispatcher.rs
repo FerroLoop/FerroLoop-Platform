@@ -933,15 +933,10 @@ fn dispatch_to_claude(
             }
         })
         .and_then(|()| {
-            if queue_guard.is_none()
-                || claude_transcript_accepted_receipt(session_id, msg.id.as_str())
-            {
+            if queue_guard.is_none() {
                 Ok(DeliveryStatus::Acked)
             } else {
-                Err(WirePushError::NativeSubmissionUnconfirmed(
-                    "Claude terminal submission lacks a matching turn in its native transcript"
-                        .into(),
-                ))
+                confirm_claude_terminal_receipt(Some(session_id), msg.id.as_str())
             }
         })
     };
@@ -6525,6 +6520,19 @@ fn claude_transcript_accepted_receipt(session_id: &str, wire_id: &str) -> bool {
         })
 }
 
+fn confirm_claude_terminal_receipt(
+    session_id: Option<&str>,
+    wire_id: &str,
+) -> Result<DeliveryStatus, WirePushError> {
+    if session_id.is_some_and(|id| claude_transcript_accepted_receipt(id, wire_id)) {
+        Ok(DeliveryStatus::Acked)
+    } else {
+        Err(WirePushError::NativeSubmissionUnconfirmed(
+            "Claude terminal submission lacks a matching turn in its native transcript".into(),
+        ))
+    }
+}
+
 struct MuseTranscriptTracker {
     initial: Option<(PathBuf, u64)>,
     claude_initial: Option<(PathBuf, u64)>,
@@ -6878,7 +6886,7 @@ pub(crate) enum RecoveryReadiness {
 enum RecoveryPasteError {
     Refused(FenceRecoveryOutcome),
     AlreadyResolved,
-    Uncertain(PushError),
+    Uncertain(WirePushError),
 }
 
 /// Carry typed refusal and mutation evidence through the shared paste executor.
@@ -6962,7 +6970,7 @@ impl<'a> RecoveryPasteGuard<'a> {
         delivery.map_err(|err| match self.permission.get() {
             Ok(false) => RecoveryPasteError::AlreadyResolved,
             _ if self.write_attempted.get() => {
-                RecoveryPasteError::Uncertain(PushError::Failed(err))
+                RecoveryPasteError::Uncertain(WirePushError::failed(err))
             }
             permission => RecoveryPasteError::Refused(
                 permission
@@ -6990,12 +6998,13 @@ impl RecoveryTarget {
         self,
         entry: &RouteEntry,
         message: &WireMessage,
-        still_current: &dyn Fn() -> Result<bool, FenceRecoveryOutcome>,
+        still_current: &dyn Fn(bool) -> Result<bool, FenceRecoveryOutcome>,
+        queue_guard: &ReceiptQueueGuard<'_>,
     ) -> Result<DeliveryStatus, RecoveryPasteError> {
         use FenceRecoveryOutcome::{HostedBindingUnavailable, HostedCaptureUnavailable};
         use RecoveryPasteError::Refused;
 
-        if !still_current().map_err(Refused)? {
+        if !still_current(false).map_err(Refused)? {
             return Err(RecoveryPasteError::AlreadyResolved);
         }
         let (stream, hosted_id) = match self {
@@ -7004,7 +7013,7 @@ impl RecoveryTarget {
             Self::FixtureWebhook => {
                 return push_to_route(&entry.route, message)
                     .map(|()| DeliveryStatus::Acked)
-                    .map_err(RecoveryPasteError::Uncertain);
+                    .map_err(|error| RecoveryPasteError::Uncertain(WirePushError::Push(error)));
             }
         };
         if entry.hosted_id.as_deref() != Some(hosted_id.as_str()) {
@@ -7024,7 +7033,29 @@ impl RecoveryTarget {
             .map_err(Refused)?;
         let target = stream.session.clone();
         let vendor = route.canonical_vendor();
-        let guard = RecoveryPasteGuard::new(route, still_current);
+        let is_claude = vendor == claude_route::VENDOR_ID;
+        let authorize_write = || {
+            let owns_guard = is_claude && queue_guard.armed.get();
+            if !still_current(owns_guard)? {
+                return Ok(false);
+            }
+            if is_claude {
+                if owns_guard {
+                    if !matches!(
+                        queue_guard.store.queue_receipt_current(queue_guard.receipt),
+                        Ok(true)
+                    ) {
+                        return Err(FenceRecoveryOutcome::InboxUnavailable);
+                    }
+                } else {
+                    arm_native_submission(Some(queue_guard))
+                        .map_err(|_| FenceRecoveryOutcome::InboxUnavailable)?;
+                }
+            }
+            Ok(true)
+        };
+        let progress = TerminalInputProgress::default();
+        let guard = RecoveryPasteGuard::new(route, &authorize_write);
         let delivery = deliver_via_tmux_paste_with_resolved_host(
             target.as_str(),
             &sanitize_for_paste(&format_push_message(message)),
@@ -7032,9 +7063,37 @@ impl RecoveryTarget {
             Some((client, stream, true)),
             None,
             Some(&guard),
-            None,
+            is_claude.then_some(&progress),
         );
-        guard.finish(delivery)?;
+        let outcome = guard.finish(delivery);
+        if is_claude {
+            if queue_guard.armed.get() && !progress.possibly_written() {
+                clear_unwritten_native_submission(Some(queue_guard), true)
+                    .map_err(|_| Refused(FenceRecoveryOutcome::InboxUnavailable))?;
+                return Err(Refused(FenceRecoveryOutcome::ReplayFailed));
+            }
+            outcome.map_err(|error| match error {
+                RecoveryPasteError::Uncertain(error) if progress.possibly_written() => {
+                    RecoveryPasteError::Uncertain(WirePushError::NativeSubmissionUnconfirmed(
+                        error.into(),
+                    ))
+                }
+                other => other,
+            })?;
+            let registered_id = entry
+                .registered_hosted_launch(&entry.persona)
+                .and(entry.registered_hosted_native_id.as_deref());
+            return confirm_claude_terminal_receipt(registered_id, message.id.as_str()).map_err(
+                |error| {
+                    if progress.possibly_written() {
+                        RecoveryPasteError::Uncertain(error)
+                    } else {
+                        Refused(FenceRecoveryOutcome::Inconclusive)
+                    }
+                },
+            );
+        }
+        outcome?;
         Ok(if vendor == CODEX_VENDOR_ID {
             DeliveryStatus::Delivered
         } else {
@@ -8497,7 +8556,7 @@ pub(crate) fn dispatch_message_for_recipient_on_recovery_target<S: MessageStore>
     entry: &RouteEntry,
     target: RecoveryTarget,
     write_receipt: &DispatchReceiptWriter<'_>,
-    still_current: impl Fn() -> Result<bool, FenceRecoveryOutcome>,
+    still_current: impl Fn(bool) -> Result<bool, FenceRecoveryOutcome>,
 ) -> Result<(Vec<DeliveryReceipt>, Option<bool>), FenceRecoveryOutcome> {
     let mut refusal = None;
     let dispatched = dispatch_message_selected_with_status(
@@ -8510,7 +8569,8 @@ pub(crate) fn dispatch_message_for_recipient_on_recovery_target<S: MessageStore>
         report,
         Some(FixedRecoveryDispatch {
             entry,
-            deliver: &mut |message| target.clone().dispatch(entry, message, &still_current),
+            target,
+            still_current: &still_current,
             refusal: &mut refusal,
         }),
         Some(write_receipt),
@@ -8592,7 +8652,8 @@ fn dispatch_message_selected<S: MessageStore>(
 
 struct FixedRecoveryDispatch<'a> {
     entry: &'a RouteEntry,
-    deliver: &'a mut dyn FnMut(&WireMessage) -> Result<DeliveryStatus, RecoveryPasteError>,
+    target: RecoveryTarget,
+    still_current: &'a dyn Fn(bool) -> Result<bool, FenceRecoveryOutcome>,
     refusal: &'a mut Option<FenceRecoveryOutcome>,
 }
 
@@ -8719,11 +8780,16 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         let mut attempted_entry = &entry;
         let fresh_entry;
         let mut pushed = if let Some(recovery) = &mut recovery {
-            match (recovery.deliver)(msg) {
+            match recovery.target.clone().dispatch(
+                recovery.entry,
+                msg,
+                recovery.still_current,
+                &guard,
+            ) {
                 Ok(status) => Ok(status),
                 Err(RecoveryPasteError::Uncertain(err)) => {
                     may_have_sent_keys = true;
-                    Err(WirePushError::Push(err))
+                    Err(err)
                 }
                 Err(RecoveryPasteError::AlreadyResolved) => {
                     report.record_call_finished(slot, DispatchCallOutcome::ReturnedOk);
