@@ -159,6 +159,54 @@ fn pinned_startup_connection(
     Ok(conn)
 }
 
+fn managed_thread_permissions(args: &[String]) -> Result<ThreadPermissions, VendorAdapterError> {
+    ThreadPermissions::from_args(args).map_err(|reason| VendorAdapterError::PermissionRefused {
+        vendor: "codex".into(),
+        reason: reason.into(),
+    })
+}
+
+#[cfg(unix)]
+fn check_web_search_requirements(
+    conn: &mut Conn,
+    permissions: &ThreadPermissions,
+) -> Result<(), VendorAdapterError> {
+    if permissions.has_web_search_override() {
+        let refusal = |reason: &str| VendorAdapterError::PermissionRefused {
+            vendor: "codex".into(),
+            reason: reason.into(),
+        };
+        let requirements = conn
+            .rpc_reply(6, "configRequirements/read", json!({}))
+            .map_err(|_| refusal("managed Codex could not check web-search requirements"))?;
+        permissions
+            .check_web_search_requirements(&requirements)
+            .map_err(refusal)?;
+    }
+    Ok(())
+}
+
+pub(super) fn validate_hosted_thread_options(
+    endpoint: &VendorDaemonLaunchEvidence,
+    permission_args: &[String],
+    timeout: Duration,
+) -> Result<(), VendorAdapterError> {
+    let permissions = managed_thread_permissions(permission_args)?;
+    #[cfg(unix)]
+    if permissions.has_web_search_override() {
+        let mut conn = pinned_startup_connection(endpoint, timeout).map_err(|reason| {
+            VendorAdapterError::Protocol {
+                vendor: "codex".into(),
+                reason,
+            }
+        })?;
+        check_web_search_requirements(&mut conn, &permissions)?;
+    }
+    #[cfg(not(unix))]
+    let _ = (endpoint, permissions, timeout);
+    Ok(())
+}
+
 pub(super) fn provision_hosted_thread(
     endpoint: &VendorDaemonLaunchEvidence,
     cwd: &Path,
@@ -179,14 +227,10 @@ pub(super) fn provision_hosted_thread(
                 "managed Codex startup requires an absolute project directory",
             ));
         }
-        let permission = ThreadPermissions::from_args(permission_args).map_err(|reason| {
-            VendorAdapterError::PermissionRefused {
-                vendor: "codex".into(),
-                reason: reason.into(),
-            }
-        })?;
+        let permission = managed_thread_permissions(permission_args)?;
         let mut conn =
             pinned_startup_connection(endpoint, timeout).map_err(|reason| fail(&reason))?;
+        check_web_search_requirements(&mut conn, &permission)?;
         let mut params = json!({"cwd":cwd,"historyMode":"paginated"});
         if let Some(model) = model {
             params["model"] = json!(model);
@@ -2496,7 +2540,7 @@ mod tests {
             "-c",
             r#"approvals_reviewer="user""#,
         ][..];
-        for (args, approval, sandbox, reviewer, start_reviewer, resume_reviewer) in [
+        for (args, approval, sandbox, reviewer, start_reviewer, resume_reviewer, web_search) in [
             (
                 &["--approve-for-me"][..],
                 "on-request",
@@ -2504,6 +2548,7 @@ mod tests {
                 Some("auto_review"),
                 "auto_review",
                 "auto_review",
+                None,
             ),
             (
                 ask_human,
@@ -2512,6 +2557,7 @@ mod tests {
                 Some("user"),
                 "user",
                 "user",
+                None,
             ),
             (
                 ask_human,
@@ -2520,6 +2566,7 @@ mod tests {
                 Some("user"),
                 "auto_review",
                 "auto_review",
+                None,
             ),
             (
                 ask_human,
@@ -2528,6 +2575,7 @@ mod tests {
                 Some("user"),
                 "user",
                 "auto_review",
+                None,
             ),
             (
                 &["-a", "on-request", "-s", "read-only"][..],
@@ -2536,6 +2584,7 @@ mod tests {
                 None,
                 "user",
                 "user",
+                None,
             ),
             (
                 &["-a", "never", "-s", "danger-full-access"][..],
@@ -2544,6 +2593,32 @@ mod tests {
                 None,
                 "user",
                 "user",
+                None,
+            ),
+            (
+                &["--approve-for-me", "--search"][..],
+                "on-request",
+                "workspace-write",
+                Some("auto_review"),
+                "auto_review",
+                "auto_review",
+                Some("live"),
+            ),
+            (
+                &[
+                    "-a",
+                    "on-request",
+                    "-s",
+                    "read-only",
+                    "-c",
+                    r#"web_search="disabled""#,
+                ][..],
+                "on-request",
+                "read-only",
+                None,
+                "user",
+                "user",
+                Some("disabled"),
             ),
         ] {
             let home = tempfile::tempdir().unwrap();
@@ -2558,6 +2633,17 @@ mod tests {
                 assert_eq!(conn.expect_json()["method"], "initialize");
                 conn.send_text(r#"{"id":1,"result":{}}"#);
                 assert_eq!(conn.expect_json()["method"], "initialized");
+                if let Some(mode) = web_search {
+                    let requirements = conn.expect_json();
+                    assert_eq!(requirements["method"], "configRequirements/read");
+                    conn.send_text(
+                        &json!({
+                            "id":requirements["id"],
+                            "result":{"requirements":{"allowedWebSearchModes":[mode]}}
+                        })
+                        .to_string(),
+                    );
+                }
                 let start = conn.expect_json();
                 assert_eq!(start["method"], "thread/start");
                 let mut expected = json!({"cwd":"/fixture","historyMode":"paginated",
@@ -2566,6 +2652,9 @@ mod tests {
                 });
                 if let Some(reviewer) = reviewer {
                     expected["approvalsReviewer"] = json!(reviewer);
+                }
+                if let Some(mode) = web_search {
+                    expected["config"]["web_search"] = json!(mode);
                 }
                 assert_eq!(start["params"], expected);
                 let sandbox_type = match sandbox {
@@ -2624,6 +2713,52 @@ mod tests {
             }
             server.join().unwrap();
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_web_search_requirements_refuse_before_allocating_a_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let socket = codex_launch_control_socket(home.path());
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let server = spawn_fake_server_at(&socket, |conn| {
+            conn.handshake();
+            assert_eq!(conn.expect_json()["method"], "initialize");
+            conn.send_text(r#"{"id":1,"result":{}}"#);
+            assert_eq!(conn.expect_json()["method"], "initialized");
+            let requirements = conn.expect_json();
+            assert_eq!(requirements["method"], "configRequirements/read");
+            conn.send_text(
+                &json!({
+                    "id":requirements["id"],
+                    "result":{"requirements":{"allowedWebSearchModes":["cached","disabled"]}}
+                })
+                .to_string(),
+            );
+            assert!(conn.read_client_frame().is_none());
+        });
+        let endpoint = VendorDaemonLaunchEvidence {
+            config_home: home.path().into(),
+            socket_identity: VendorDaemonLaunchEvidence::socket_identity(&socket),
+            socket,
+            peer_pid: Some(std::process::id()),
+        };
+        let error = provision_hosted_thread(
+            &endpoint,
+            Path::new("/fixture"),
+            "fixture",
+            None,
+            None,
+            &["--search".into()],
+            CODEX_RPC_TIMEOUT,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("forbid the requested web-search mode")
+        );
+        server.join().unwrap();
     }
 
     #[cfg(target_os = "linux")]

@@ -151,6 +151,15 @@ impl Launch for CodexHostAdapter {
 }
 
 impl VendorHostAdapter for CodexHostAdapter {
+    fn validate_hosted_thread_options(
+        &self,
+        endpoint: &VendorDaemonLaunchEvidence,
+        options: &VendorLaunchOptions,
+    ) -> Result<(), VendorAdapterError> {
+        self.native()
+            .validate_hosted_thread_options(endpoint, options)
+    }
+
     fn provision_hosted_thread(
         &self,
         endpoint: &VendorDaemonLaunchEvidence,

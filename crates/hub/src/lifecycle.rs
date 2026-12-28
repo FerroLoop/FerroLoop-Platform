@@ -1442,15 +1442,21 @@ fn provision_supervisor_thread(
     let adapter = env
         .host_vendor_adapter(fl_core::permissions::Vendor::Codex.as_str())
         .ok_or_else(unavailable)?;
-    if let Some(previous) = previous {
+    let refused = |err: fl_core::vendor_adapter::VendorAdapterError| {
+        LifecycleError::PrerequisiteUnavailable {
+            code: "codex_supervisor_thread_unavailable".into(),
+            detail: bounded_prerequisite_detail(&err.to_string()),
+        }
+    };
+    if let Some(previous) = previous.filter(|previous| previous.has_unbound_thread()) {
+        adapter
+            .validate_hosted_thread_options(endpoint, options)
+            .map_err(refused)?;
         previous.release_unbound_thread(env, &format!("codex:{persona}"))?;
     }
     let thread = adapter
         .provision_hosted_thread(endpoint, cwd, persona, settings.0, settings.1, options)
-        .map_err(|err| LifecycleError::PrerequisiteUnavailable {
-            code: "codex_supervisor_thread_unavailable".into(),
-            detail: bounded_prerequisite_detail(&err.to_string()),
-        })?;
+        .map_err(refused)?;
     if daemon.current_endpoint().is_none() || uuid::Uuid::parse_str(&thread).is_err() {
         return Err(unavailable());
     }

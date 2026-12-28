@@ -116,6 +116,10 @@ impl SupervisorTransfer {
         self.cleanup = CleanupProgress::RuntimeStopped;
     }
 
+    pub(super) fn has_unbound_thread(&self) -> bool {
+        self.stream.is_none() && self.cleanup != CleanupProgress::ThreadArchived
+    }
+
     /// An interrupted or refused spawn still owns its provisioned thread. Finish that
     /// allocation before another launch can replace the only durable reference to it.
     pub(super) fn release_unbound_thread(
@@ -123,14 +127,11 @@ impl SupervisorTransfer {
         env: &LifecycleEnv<'_>,
         hosted_id: &str,
     ) -> Result<(), LifecycleError> {
-        if self.stream.is_none() && self.cleanup != CleanupProgress::ThreadArchived {
-            if self.cleanup == CleanupProgress::Pending {
-                env.runtime
-                    .stop_transfer_stream(self.host_instance.as_ref(), None, hosted_id)?;
-            }
-            self.archive_thread(env)?;
+        if self.cleanup == CleanupProgress::Pending {
+            env.runtime
+                .stop_transfer_stream(self.host_instance.as_ref(), None, hosted_id)?;
         }
-        Ok(())
+        self.archive_thread(env)
     }
 
     fn archive_thread(&self, env: &LifecycleEnv<'_>) -> Result<(), LifecycleError> {

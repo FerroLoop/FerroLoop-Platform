@@ -135,7 +135,11 @@ pub fn translate_web_rule(
                 (
                     &["web_search=\"disabled\""],
                     fidelity,
-                    "search tool disabled (key unverified until runtime-proven)",
+                    if remote_app_server {
+                        "requests disabled web search; app-server launch responses omit search mode"
+                    } else {
+                        "search tool disabled (key unverified until runtime-proven)"
+                    },
                 ),
             )
         }
@@ -151,7 +155,15 @@ pub fn translate_web_rule(
                 false,
                 (&[ENABLED_NETWORK_RECEIPT], Exact, transport_note),
                 (&[], Exact, "all hosts allowed; no host rules"),
-                (&[ENABLE_SEARCH_ARG], Exact, "search tool enabled"),
+                (
+                    &[ENABLE_SEARCH_ARG],
+                    Exact,
+                    if remote_app_server {
+                        "requests live web search; app-server launch responses omit search mode"
+                    } else {
+                        "search tool enabled"
+                    },
+                ),
             )
         }
         (WebRuleIntent::Allow { broad: true }, SandboxMode::DangerFullAccess) => report(

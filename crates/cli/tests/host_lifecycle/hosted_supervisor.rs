@@ -127,6 +127,7 @@ fn shared_codex_supervisor_confirms_initial_and_recovery_launches() {
         "project": "FerroLoop",
         "role": "lead",
         "vendor": "codex",
+        "permission_preset": "workspace",
         "model":"gpt-6.2-sol",
         "thinking_level":"high",
         "cwd": root
@@ -794,6 +795,7 @@ fn mock_codex_app_server(
                         serde_json::json!({"userAgent":"codex/0.0.0"})
                     }
                     "initialized" => continue,
+                    "configRequirements/read" => serde_json::json!({"requirements":null}),
                     "thread/start" => {
                         assert!(experimental);
                         assert!(allocation.is_none());
@@ -803,6 +805,11 @@ fn mock_codex_app_server(
                         assert_eq!(params["historyMode"], "paginated");
                         assert_eq!(params["model"], "gpt-6.2-sol");
                         assert_eq!(params["config"]["model_reasoning_effort"], "high");
+                        assert_eq!(params["config"]["web_search"], "live");
+                        assert_eq!(
+                            params["config"]["sandbox_workspace_write.network_access"],
+                            true
+                        );
                         assert_eq!(params["approvalPolicy"], "on-request");
                         assert_eq!(params["approvalsReviewer"], "auto_review");
                         assert_eq!(params["sandbox"], "workspace-write");
@@ -811,7 +818,7 @@ fn mock_codex_app_server(
                             "cwd": cwd,
                             "approvalPolicy": params["approvalPolicy"],
                             "approvalsReviewer": params["approvalsReviewer"],
-                            "sandbox": {"type": "workspaceWrite"},
+                            "sandbox": {"type": "workspaceWrite", "networkAccess": true},
                             "thread": {"id": pending.peek().unwrap(), "historyMode": "paginated", "cwd": cwd},
                         });
                         allocation = Some(response.clone());

@@ -11,6 +11,22 @@ pub(super) struct ThreadPermissions {
     reviewer: Option<ApprovalReviewer>,
     sandbox: Option<SandboxMode>,
     workspace: BTreeMap<WorkspaceSetting, bool>,
+    web_search: Option<WebSearchMode>,
+}
+
+#[derive(Clone, Copy)]
+enum WebSearchMode {
+    Live,
+    Disabled,
+}
+
+impl WebSearchMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Disabled => "disabled",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -73,6 +89,7 @@ impl ThreadPermissions {
                     };
                     set_once(&mut request.sandbox, mode)?;
                 }
+                "--search" => set_once(&mut request.web_search, WebSearchMode::Live)?,
                 "-c" | "--config" => request.add_config(args.next())?,
                 _ => return Err("managed Codex cannot verify this launch permission argument"),
             }
@@ -86,6 +103,9 @@ impl ThreadPermissions {
     fn add_config(&mut self, argument: Option<&str>) -> Result<(), &'static str> {
         if argument == Some(r#"approvals_reviewer="user""#) {
             return set_once(&mut self.reviewer, ApprovalReviewer::Human);
+        }
+        if argument == Some(r#"web_search="disabled""#) {
+            return set_once(&mut self.web_search, WebSearchMode::Disabled);
         }
         let Some((key, value)) = argument.and_then(|arg| arg.split_once('=')) else {
             return Err("missing or invalid managed Codex permission override");
@@ -127,6 +147,43 @@ impl ThreadPermissions {
         }
         for (setting, value) in &self.workspace {
             params["config"][setting.config_key()] = json!(value);
+        }
+        if let Some(mode) = self.web_search {
+            params["config"]["web_search"] = json!(mode.as_str());
+        }
+    }
+
+    pub(super) fn has_web_search_override(&self) -> bool {
+        self.web_search.is_some()
+    }
+
+    // The start/resume results expose the approval and sandbox axes, but omit web search.
+    // Check managed constraints separately before sending the native config override.
+    pub(super) fn check_web_search_requirements(
+        &self,
+        response: &Value,
+    ) -> Result<(), &'static str> {
+        let Some(mode) = self.web_search else {
+            return Ok(());
+        };
+        let allowed = match response.get("requirements") {
+            Some(Value::Null) => return Ok(()),
+            Some(Value::Object(requirements)) => requirements.get("allowedWebSearchModes"),
+            _ => return Err("managed Codex returned invalid web-search requirements"),
+        };
+        match allowed {
+            None | Some(Value::Null) => Ok(()),
+            Some(Value::Array(modes)) if modes.iter().all(Value::is_string) => {
+                if modes
+                    .iter()
+                    .any(|entry| entry.as_str() == Some(mode.as_str()))
+                {
+                    Ok(())
+                } else {
+                    Err("managed Codex requirements forbid the requested web-search mode")
+                }
+            }
+            _ => Err("managed Codex returned invalid web-search requirements"),
         }
     }
 
@@ -211,13 +268,58 @@ mod tests {
     }
 
     #[test]
+    fn shipped_web_permission_arguments_preserve_live_and_disabled_modes() {
+        for (args, expected) in [
+            (&["--search"][..], "live"),
+            (&["-c", r#"web_search="disabled""#][..], "disabled"),
+        ] {
+            let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+            let permission = ThreadPermissions::from_args(&args).unwrap();
+            let mut request = json!({"config":{"model_reasoning_effort":"high"}});
+            permission.apply(&mut request);
+            assert_eq!(request["config"]["web_search"], expected);
+            assert_eq!(request["config"]["model_reasoning_effort"], "high");
+            for requirements in [
+                Value::Null,
+                json!({}),
+                json!({"allowedWebSearchModes":null}),
+                json!({"allowedWebSearchModes":[expected]}),
+            ] {
+                assert!(
+                    permission
+                        .check_web_search_requirements(&json!({"requirements":requirements}))
+                        .is_ok()
+                );
+            }
+            for response in [
+                json!({}),
+                json!({"requirements":true}),
+                json!({"requirements":{"allowedWebSearchModes":["cached"]}}),
+                json!({"requirements":{"allowedWebSearchModes":[expected,true]}}),
+            ] {
+                assert!(permission.check_web_search_requirements(&response).is_err());
+            }
+            // Codex includes disabled in the advertised allowlist even if the administrator
+            // configured only cached search.
+            let cached_only =
+                json!({"requirements":{"allowedWebSearchModes":["cached","disabled"]}});
+            assert_eq!(
+                permission
+                    .check_web_search_requirements(&cached_only)
+                    .is_ok(),
+                expected == "disabled"
+            );
+        }
+    }
+
+    #[test]
     fn ambiguous_or_unverified_native_permission_arguments_are_refused() {
         for args in [
             &["--approve-for-me", "-a", "never"][..],
             &["-a", "untrusted"][..],
             &["-s"][..],
-            &["--search"][..],
-            &["-c", r#"web_search="disabled""#][..],
+            &["--search", "-c", r#"web_search="disabled""#][..],
+            &["-c", r#"web_search="cached""#][..],
             &[
                 "-c",
                 r#"sandbox_workspace_write.writable_roots=["/fixture"]"#,

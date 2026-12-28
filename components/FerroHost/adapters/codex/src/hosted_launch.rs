@@ -84,6 +84,20 @@ impl Launch for HostedCodexAdapter {
 }
 
 impl VendorHostAdapter for HostedCodexAdapter {
+    fn validate_hosted_thread_options(
+        &self,
+        endpoint: &VendorDaemonLaunchEvidence,
+        options: &VendorLaunchOptions,
+    ) -> Result<(), VendorAdapterError> {
+        let args = resolve_hosted_permission_args(
+            options.permission_args.as_deref(),
+            options.posture,
+            options.auto_approval,
+            self.permission_fallback,
+        )?;
+        crate::app_server::validate_hosted_thread_options(endpoint, &args, self.rpc_timeout)
+    }
+
     fn prepare_bound_launch(
         &self,
         request: &VendorLaunchRequest,
