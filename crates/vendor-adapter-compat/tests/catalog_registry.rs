@@ -182,8 +182,6 @@ const PROTECTED_GAP: &str = "Cannot block writes to protected paths like .git.";
 const MCP_UNGATED: &str = "Does not ask before MCP tool calls.";
 const VENDOR_DECIDES_REST: &str = "The vendor's own settings decide the rest.";
 const ASK_NOT_EXACT: &str = "The vendor's own settings may let some actions run without asking.";
-const WEB_NOT_GRANTED: &str =
-    "This vendor cannot be told to allow the web; its own setting or prompt decides.";
 
 fn read_only() -> PresetRow {
     PresetRow {
@@ -253,12 +251,13 @@ fn with_protected_gap(row: PresetRow) -> PresetRow {
     }
 }
 
-/// The `workspace` preset on a vendor that acknowledges the protected-path default and whose
-/// plan does not grant the web allow: the description makes no web claim, and the notes follow
-/// in order (acknowledged deny, then the allow not granted).
-fn acknowledged_workspace_without_web() -> PresetRow {
+fn antigravity_workspace() -> PresetRow {
     PresetRow {
-        description: format!("Edits the project without asking. {PROTECTED_GAP} {WEB_NOT_GRANTED}"),
+        description: format!(
+            "Requests Auto at startup when the account and sandbox support it. Auto may approve \
+             reads and some writes outside the project. {PROTECTED_GAP} Native settings govern \
+             permissions, including MCP tool approvals."
+        ),
         unenforced_defaults: UnenforcedDefaults::Acknowledge,
         ..workspace()
     }
@@ -350,30 +349,22 @@ fn codex_approval_presets() -> [PresetRow; 3] {
     ]
 }
 
-/// Antigravity "Plan first": its plan emits `--mode plan` (exact) and nothing else. Plan is a
-/// starting mode the user or the agent can leave in the chat, so the text says so and that
-/// FerroLoop cannot stop writes. Antigravity never gates MCP tool calls, so the text says so.
 fn antigravity_plan_first() -> PresetRow {
     tailored(
         "antigravity-plan-first",
         "Plan first",
-        "Starts in plan mode, so the agent plans before it acts. This is a starting mode: you or \
-         the agent can leave it in the chat, and FerroLoop cannot stop writes. Does not ask \
-         before MCP tool calls.",
+        "Requests Plan as the starting mode. You or the agent can leave it in the chat, \
+         and FerroLoop cannot stop writes. Native settings govern tool approvals, including MCP.",
         Posture::Plan,
     )
 }
 
-/// Antigravity "Accept edits": its plan emits `--mode accept-edits` (exact) and no
-/// `allowNonWorkspaceAccess`, so the text says nothing about access outside the project. It
-/// says that MCP tool calls are not gated and that the vendor's settings decide the rest.
 fn antigravity_accept_edits() -> PresetRow {
     tailored(
         "antigravity-accept-edits",
         "Accept edits",
-        "Starts in accept-edits mode, so file edits run without asking. This is a starting mode: \
-         you or the agent can change it in the chat. Does not ask before MCP tool calls. The \
-         vendor's own settings decide the rest.",
+        "Requests Accept Edits at startup, which generally approves workspace edits. You or the \
+         agent can change modes in chat. Native settings govern tool approvals, including MCP.",
         Posture::AcceptEdits,
     )
 }
@@ -456,17 +447,14 @@ fn permission_presets_are_the_owner_presets_that_compile() {
             full_access(false)
         ]
     );
-    // No `ask` posture. Antigravity has no native deny for workspace writes, so `read-only` is
-    // hidden. `workspace` allows the web and names no deny, so it compiles once the
-    // protected-path default is acknowledged. Antigravity has no web grammar, so the web allow
-    // is not granted: no web claim, and a note says so. It does not gate MCP tool calls either.
-    // Antigravity adds its plan and accept-edits modes as tailored presets, listed by posture.
+    // The workspace preset acknowledges the protected-path gap and discloses vendor-managed
+    // permissions. Plan and Accept Edits are tailored startup modes.
     assert_eq!(
         presets("antigravity"),
         [
             antigravity_plan_first(),
             antigravity_accept_edits(),
-            with_mcp_ungated(acknowledged_workspace_without_web()),
+            antigravity_workspace(),
             full_access(true)
         ]
     );
@@ -520,13 +508,19 @@ fn tailored_presets_have_no_rule_set_and_claim_no_block() {
             let description = preset.description.unwrap_or_default();
             let mcp_note = match vendor {
                 "codex" => "Codex settings govern MCP approvals.",
+                "antigravity" => "Native settings govern tool approvals, including MCP.",
                 _ => MCP_UNGATED,
             };
             assert!(description.contains(mcp_note), "{vendor} {}", preset.id);
             // An accept-edits preset leaves the vendor's unpinned settings in charge, and says so.
             if preset.posture == Posture::AcceptEdits {
+                let settings_note = if vendor == "antigravity" {
+                    mcp_note
+                } else {
+                    VENDOR_DECIDES_REST
+                };
                 assert!(
-                    description.ends_with(VENDOR_DECIDES_REST),
+                    description.ends_with(settings_note),
                     "{vendor} {}",
                     preset.id
                 );

@@ -142,6 +142,11 @@ const PRESETS: [PresetSpec; 4] = [
 /// settings decide which changes it can make), and that it can use the web only when the plan
 /// grants the web allow.
 fn auto_description(auto_approval: AutoApproval, grants: Grants) -> String {
+    if grants.vendor_managed_auto {
+        return "Requests Auto at startup when the account and sandbox support it. Auto may approve \
+                reads and some writes outside the project."
+            .to_owned();
+    }
     let subject = if grants.writes {
         "Edits the project"
     } else {
@@ -210,6 +215,8 @@ fn web_allow_has_exact_form(plan: &CompiledPlan, matches: impl Fn(&str) -> bool)
 /// descriptions claim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Grants {
+    /// The Auto flag requests a vendor-managed mode with conditional availability.
+    vendor_managed_auto: bool,
     /// The rule allow of `fs_write_workspace`.
     writes: bool,
     /// The rule allow of `network_web`.
@@ -620,6 +627,7 @@ fn grants_exactly(plan: &CompiledPlan, capability: Capability) -> bool {
 /// What `plan` grants exactly of the allows that the preset descriptions claim.
 fn grants_of(plan: &CompiledPlan) -> Grants {
     Grants {
+        vendor_managed_auto: plan.vendor == Vendor::Antigravity,
         writes: grants_exactly(plan, Capability::FsWriteWorkspace),
         web: grants_exactly(plan, Capability::NetworkWeb),
         open_network: opens_sandbox_network(plan),
@@ -731,12 +739,15 @@ fn fit_from(
     if unenforced_defaults == UnenforcedDefaults::Acknowledge {
         notes.extend(acknowledged_denies(&plan).map(unenforced_note));
     }
-    notes.extend(
-        ungranted_allows(&plan)
-            .into_iter()
-            .map(ungranted_allow_note),
-    );
-    notes.extend(ungated_ask_notes(&plan));
+    let ungranted = ungranted_allows(&plan);
+    if plan.vendor == Vendor::Antigravity {
+        if !ungranted.is_empty() || ungated_asks(&plan).next().is_some() {
+            notes.push("Native settings govern permissions, including MCP tool approvals.");
+        }
+    } else {
+        notes.extend(ungranted.into_iter().map(ungranted_allow_note));
+        notes.extend(ungated_ask_notes(&plan));
+    }
     if posture == Posture::Ask && !axis_exact(&plan, ReceiptSubject::Posture) {
         notes.push(ASK_NOT_EXACT_NOTE);
     }
@@ -1061,6 +1072,7 @@ mod tests {
 
     /// A plan that grants the workspace writes and the web exactly.
     const GRANTED: Grants = Grants {
+        vendor_managed_auto: false,
         writes: true,
         web: true,
         open_network: false,
@@ -1261,6 +1273,7 @@ mod tests {
                 notes: vec![ungranted_allow_note(Capability::FsWriteWorkspace)],
                 unenforced_defaults: UnenforcedDefaults::Refuse,
                 grants: Grants {
+                    vendor_managed_auto: false,
                     writes,
                     web,
                     open_network: false,
@@ -1331,6 +1344,7 @@ mod tests {
                 notes: Vec::new(),
                 unenforced_defaults: UnenforcedDefaults::Refuse,
                 grants: Grants {
+                    vendor_managed_auto: false,
                     writes,
                     web,
                     open_network: true,
@@ -1465,7 +1479,11 @@ mod tests {
                     !description.contains(web_claim),
                     "{vendor:?}: {description}"
                 );
-                assert!(description.contains(web_note), "{vendor:?}: {description}");
+                if vendor == Vendor::Antigravity {
+                    assert!(description.contains("Native settings govern permissions"));
+                } else {
+                    assert!(description.contains(web_note), "{vendor:?}: {description}");
+                }
             }
             assert!(
                 !description.contains(write_note),
@@ -1487,22 +1505,26 @@ mod tests {
                     !description.contains(write_claim),
                     "{vendor:?}: {description}"
                 );
-                assert!(
-                    description.starts_with("Works in the project"),
-                    "{vendor:?}: {description}"
-                );
-                assert!(
-                    description.contains("The vendor's own settings decide which changes"),
-                    "{vendor:?}: {description}"
-                );
+                if vendor == Vendor::Antigravity {
+                    assert!(description.starts_with("Requests Auto at startup"));
+                    assert!(description.contains("when the account and sandbox support it"));
+                    assert!(description.contains("reads and some writes outside the project"));
+                } else {
+                    assert!(
+                        description.starts_with("Works in the project"),
+                        "{vendor:?}: {description}"
+                    );
+                    assert!(
+                        description.contains("The vendor's own settings decide which changes"),
+                        "{vendor:?}: {description}"
+                    );
+                }
             }
         }
-        // Both cases occur today. The web: Claude, Grok, Codex and Muse grant it; Antigravity
-        // has no web grammar. Workspace writes: all but Muse, which has no verified workspace
-        // profile, grant them. Of the web grants, Codex and Muse open the sandbox network and
-        // Claude and Grok scope it to their web tools.
+        // Codex and Muse open the sandbox network. Claude and Grok scope it to web tools.
+        // Muse and Antigravity leave the workspace writes to native configuration.
         assert_eq!(web, (4, 1));
-        assert_eq!(writes, (4, 1));
+        assert_eq!(writes, (3, 2));
         assert_eq!(network, (2, 2));
     }
 
@@ -2019,6 +2041,7 @@ mod tests {
                 (
                     vec![ungranted_allow_note(Capability::NetworkWeb)],
                     Grants {
+                        vendor_managed_auto: false,
                         writes: true,
                         web: false,
                         open_network: false,

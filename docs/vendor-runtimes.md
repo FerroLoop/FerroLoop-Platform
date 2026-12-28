@@ -382,16 +382,16 @@ Today the presets are:
 | Grok | all four (default: Work in the project) | |
 | Codex | Read only, Use Codex approval settings (tailored), Work in the project (default, acknowledged), Ask for approval (tailored), Approve for me (tailored), Full access | Ask before changes: no `ask` posture |
 | Muse | Ask before changes (notes that the vendor's own settings may let some actions run without asking: the vendor default profile governs, which the plan does not pin); Work in the project (default, acknowledged; says commands can reach any host on the network; workspace writes not granted, so the base text says "Works in the project" and that the vendor's settings decide the changes); Full access | Read only: Muse cannot enforce the `plan` posture without a caller-verified read-only profile, so `plan` is not listed |
-| Antigravity | Plan first (tailored); Accept edits (tailored); Work in the project (default, acknowledged; no web claim: Antigravity has no web grammar, so the web allow is not granted and the note says so; notes ungated MCP tool calls); Full access | Ask before changes: no `ask` posture. Read only: the `read-only` rules deny workspace writes, which Antigravity has no native deny for; the compiler refuses it outright (`UnenforceableDeny`) under both `refuse` and `acknowledge`, so it never reaches the acknowledgement |
+| Antigravity | Plan first (tailored); Accept edits (tailored); Work in the project (default, acknowledged; requests Auto and discloses its outside-project access); Full access | Ask before changes: no `ask` posture. Read only: the `read-only` rules deny workspace writes, which the compiler refuses (`UnenforceableDeny`) under both `refuse` and `acknowledge` |
 | `local` | none | no permission compiler, so no rule set can apply |
 
 On Codex, Muse and Antigravity, the acknowledged presets accept one gap: the `workspace-web`
 rules leave the canonical default deny of `fs_write_protected`, which the vendor cannot enforce
 under a writable sandbox. Because `workspace-web` names no deny, Antigravity can offer Work in
-the project; it is no longer advanced only. It does not grant the web allow, though: its Work in
-the project reads "Edits the project without asking." with the protected-path, web
-and MCP notes. Muse does not grant the workspace-write allow without a verified workspace
-profile. Its Work in the project reads "Works in the project and uses the web; an automatic
+the project. Its description says that Auto may approve outside-project reads and some writes,
+and that native settings govern permissions, including MCP tool approvals. Muse does not grant
+the workspace-write allow without a verified workspace profile. Its Work in the project reads
+"Works in the project and uses the web; an automatic
 reviewer approves each action. Commands can reach any host on the network. The vendor's own
 settings decide which changes it can make." with the protected-path note. Codex's Work in the
 project, compiled as a hosted launch, is the longest built-in description (253 bytes): "Edits

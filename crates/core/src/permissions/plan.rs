@@ -280,10 +280,9 @@ pub fn evidence_for(vendor: Vendor, surface: Surface, facts: &VendorFacts) -> Ev
         (Vendor::Muse, _) => Documented,
         // §2 Grok: Claude-compatible rule syntax and flags from help text.
         (Vendor::Grok, _) => Documented,
-        // §2 Antigravity: `command(...)` allows and `allowNonWorkspaceAccess` seen in live
-        // config; flags from help. No path, network, MCP or protected-path grammar.
-        (Vendor::Antigravity, Posture | Sandbox | ShellRule) => Documented,
-        (Vendor::Antigravity, FsRule) => Documented, // the single boolean only
-        (Vendor::Antigravity, ProtectedPath | NetworkRule | McpRule) => Unsupported,
+        // Antigravity startup flags and the shared external-access setting. Native permission
+        // lists do not provide qualified per-session enforcement for this compiler.
+        (Vendor::Antigravity, Posture | Sandbox | FsRule) => Documented,
+        (Vendor::Antigravity, ShellRule | ProtectedPath | NetworkRule | McpRule) => Unsupported,
     }
 }
