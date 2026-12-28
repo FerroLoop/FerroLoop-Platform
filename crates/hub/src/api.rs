@@ -16455,6 +16455,8 @@ default_target = "session:{native}"
         let target = crate::PromptQueueTarget::observed(session, native)
             .unwrap()
             .with_registration(&routes);
+        let admitted = target.registration.as_ref().unwrap();
+        assert_eq!(admitted.route.route_pid(), Some(native_fixture.pid()));
         let query = session_route_query(Some("ferris"), native);
         let mut attempts = 0;
         let result = dispatch_operator_prompt_route(&state, query, Some(&target), false, |route| {
@@ -16491,8 +16493,8 @@ default_target = "session:{native}"
                 _ => panic!("only one pre-write retry is allowed"),
             }
         });
+        assert_eq!(attempts, 2, "{result:?}");
         assert!(matches!(result, Ok(Some(Ok(())))), "{result:?}");
-        assert_eq!(attempts, 2);
         assert_eq!(
             files.load().get("ferris").unwrap().route,
             saved.get("ferris").unwrap().route,

@@ -4163,9 +4163,7 @@ impl RouteTable {
         let Some(home) = home else {
             return;
         };
-        let host_discovery_enabled =
-            std::env::var("FL_WIRE_DISABLE_HOST_DISCOVERY").as_deref() != Ok("1");
-        let check_proc = home_override.is_none() && host_discovery_enabled;
+        let check_proc = home_override.is_none();
         self.drop_decommissioned_routes(home_override);
         let pre_existing: BTreeSet<String> = self
             .entries
@@ -4174,14 +4172,9 @@ impl RouteTable {
             .collect();
         let agy_candidates = self.revalidate_passive_agy_entries(&home);
         self.discover_claude_routes(&home, check_proc, &at);
-        // Antigravity checks the conversation's own lock inside this home
-        // before recovering process evidence, including for an explicit home.
-        self.discover_agy_routes_with_candidates(
-            &home,
-            host_discovery_enabled,
-            &at,
-            agy_candidates,
-        );
+        // Antigravity process discovery requires the exact conversation lock
+        // under the selected home, including when ambient host discovery is off.
+        self.discover_agy_routes_with_candidates(&home, true, &at, agy_candidates);
         self.discover_codex_routes(&home, &at);
         self.discover_muse_routes(&home, home_override.is_some(), &at);
         self.discover_grok_routes(&home, check_proc, &at);
