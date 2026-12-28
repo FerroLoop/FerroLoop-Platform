@@ -198,7 +198,7 @@ pub(super) fn provision_hosted_thread(
         let start = conn.rpc_reply(2, "thread/start", params).map_err(|_| {
             fail("managed Codex daemon could not allocate a thread with paginated history")
         })?;
-        let id = provisioned_thread_id(&start, cwd).map_err(fail)?;
+        let id = provisioned_thread_id(&start).map_err(fail)?;
         let verify_config = |result: &Value| {
             if model.is_some_and(|model| result["model"].as_str() != Some(model)) {
                 return Err("managed Codex daemon did not select the requested model");
@@ -206,6 +206,7 @@ pub(super) fn provision_hosted_thread(
             permission.verify(result)
         };
         let admitted = (|| {
+            verify_provisioned_thread_metadata(&start, cwd)?;
             verify_config(&start)?;
             conn.rpc_reply(3, "thread/name/set", json!({"threadId":id,"name":persona}))
                 .map_err(|_| "managed Codex daemon could not persist the thread")?;
@@ -214,9 +215,10 @@ pub(super) fn provision_hosted_thread(
             let resumed = conn
                 .rpc_reply(4, "thread/resume", json!({"threadId":id}))
                 .map_err(|_| "managed Codex daemon could not verify the bound thread resume")?;
-            if provisioned_thread_id(&resumed, cwd)? != id {
+            if provisioned_thread_id(&resumed)? != id {
                 return Err("managed Codex daemon resumed a different native thread");
             }
+            verify_provisioned_thread_metadata(&resumed, cwd)?;
             verify_config(&resumed)
         })();
         if let Err(reason) = admitted {
@@ -245,20 +247,26 @@ pub(super) fn provision_hosted_thread(
 }
 
 #[cfg(unix)]
-fn provisioned_thread_id<'a>(response: &'a Value, cwd: &Path) -> Result<&'a str, &'static str> {
-    let thread = &response["thread"];
-    let id = thread["id"]
+fn provisioned_thread_id(response: &Value) -> Result<&str, &'static str> {
+    response["thread"]["id"]
         .as_str()
         .filter(|id| crate::startup::valid_thread_id(id))
-        .filter(|_| thread["historyMode"] == "paginated")
-        .ok_or("managed Codex daemon did not return a paginated native thread")?;
+        .ok_or("managed Codex daemon did not return a valid native thread ID")
+}
+
+#[cfg(unix)]
+fn verify_provisioned_thread_metadata(response: &Value, cwd: &Path) -> Result<(), &'static str> {
+    let thread = &response["thread"];
+    if thread["historyMode"] != "paginated" {
+        return Err("managed Codex daemon did not return paginated history");
+    }
     if [thread, response]
         .into_iter()
         .any(|result| result["cwd"].as_str().map(Path::new) != Some(cwd))
     {
         return Err("managed Codex daemon did not return the requested project directory");
     }
-    Ok(id)
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -2339,7 +2347,95 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn supervisor_allocation_refuses_a_mismatched_native_directory() {
+    fn supervisor_rejected_start_archives_only_a_valid_correlated_thread() {
+        let thread = "aaaaaaaa-0000-4000-8000-000000000001";
+        for (id, history, cwd, archive_accepted, expected) in [
+            (
+                Some(thread),
+                "paginated",
+                "/different",
+                Some(true),
+                "requested project directory",
+            ),
+            (
+                Some(thread),
+                "embedded",
+                "/fixture",
+                Some(true),
+                "paginated history",
+            ),
+            (
+                Some(thread),
+                "paginated",
+                "/different",
+                Some(false),
+                "allocation cleanup unconfirmed",
+            ),
+            (
+                Some("invalid-thread-id"),
+                "paginated",
+                "/fixture",
+                None,
+                "valid native thread ID",
+            ),
+            (
+                None,
+                "paginated",
+                "/fixture",
+                None,
+                "valid native thread ID",
+            ),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let socket = codex_launch_control_socket(home.path());
+            std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+            let server = spawn_fake_server_at(&socket, move |conn| {
+                conn.handshake();
+                assert_eq!(conn.expect_json()["method"], "initialize");
+                conn.send_text(r#"{"id":1,"result":{}}"#);
+                assert_eq!(conn.expect_json()["method"], "initialized");
+                assert_eq!(conn.expect_json()["method"], "thread/start");
+                let mut result = json!({"thread":{"historyMode":history,"cwd":cwd},"cwd":cwd});
+                if let Some(id) = id {
+                    result["thread"]["id"] = json!(id);
+                }
+                conn.send_text(&json!({"id":2,"result":result}).to_string());
+                if let Some(accepted) = archive_accepted {
+                    let archive = conn.expect_json();
+                    assert_eq!(archive["method"], "thread/archive");
+                    assert_eq!(archive["params"], json!({"threadId":thread}));
+                    conn.send_text(if accepted {
+                        r#"{"id":5,"result":{}}"#
+                    } else {
+                        r#"{"id":5,"error":{"code":-32000,"message":"archive unavailable"}}"#
+                    });
+                }
+                assert_eq!(conn.stream.read(&mut [0; 1]).unwrap(), 0);
+            });
+            let endpoint = VendorDaemonLaunchEvidence {
+                config_home: home.path().into(),
+                socket_identity: VendorDaemonLaunchEvidence::socket_identity(&socket),
+                socket,
+                peer_pid: Some(std::process::id()),
+            };
+            let error = provision_hosted_thread(
+                &endpoint,
+                Path::new("/fixture"),
+                "fixture",
+                None,
+                None,
+                &[],
+                CODEX_RPC_TIMEOUT,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+            server.join().unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_rejected_resume_archives_only_the_allocation() {
         let home = tempfile::tempdir().unwrap();
         let socket = codex_launch_control_socket(home.path());
         std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
@@ -2350,13 +2446,19 @@ mod tests {
             conn.send_text(r#"{"id":1,"result":{}}"#);
             assert_eq!(conn.expect_json()["method"], "initialized");
             assert_eq!(conn.expect_json()["method"], "thread/start");
-            conn.send_text(
-                &json!({"id":2,"result":{
-                    "thread":{"id":thread,"historyMode":"paginated","cwd":"/different"},
-                    "cwd":"/different"
-                }})
-                .to_string(),
-            );
+            let result = |id| json!({"thread":{"id":id,"historyMode":"paginated","cwd":"/fixture"}, "cwd":"/fixture"});
+            conn.send_text(&json!({"id":2,"result":result(thread)}).to_string());
+            assert_eq!(conn.expect_json()["method"], "thread/name/set");
+            conn.send_text(r#"{"id":3,"result":{}}"#);
+            let resume = conn.expect_json();
+            assert_eq!(resume["method"], "thread/resume");
+            assert_eq!(resume["params"], json!({"threadId":thread}));
+            let other = "bbbbbbbb-0000-4000-8000-000000000001";
+            conn.send_text(&json!({"id":4,"result":result(other)}).to_string());
+            let archive = conn.expect_json();
+            assert_eq!(archive["method"], "thread/archive");
+            assert_eq!(archive["params"], json!({"threadId":thread}));
+            conn.send_text(r#"{"id":5,"result":{}}"#);
             assert_eq!(conn.stream.read(&mut [0; 1]).unwrap(), 0);
         });
         let endpoint = VendorDaemonLaunchEvidence {
@@ -2365,17 +2467,20 @@ mod tests {
             socket,
             peer_pid: Some(std::process::id()),
         };
+        let error = provision_hosted_thread(
+            &endpoint,
+            Path::new("/fixture"),
+            "fixture",
+            None,
+            None,
+            &[],
+            CODEX_RPC_TIMEOUT,
+        )
+        .unwrap_err();
         assert!(
-            provision_hosted_thread(
-                &endpoint,
-                Path::new("/fixture"),
-                "fixture",
-                None,
-                None,
-                &[],
-                CODEX_RPC_TIMEOUT
-            )
-            .is_err()
+            error
+                .to_string()
+                .contains("resumed a different native thread")
         );
         server.join().unwrap();
     }
