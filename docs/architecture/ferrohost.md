@@ -253,6 +253,14 @@ FerroHost owns startup update policy, settings reads, and passive installed-vers
 FerroLoop's Codex host adapter still runs active app-server version observations and matches the
 observed peer to the launched process.
 
+For a new managed supervisor, the adapter supplies the selected approval policy, reviewer,
+and sandbox to `thread/start` and reads those fields back at start and fresh resume. The
+Work in the project and Read only presets request native live and disabled web search,
+respectively. The adapter checks the pinned daemon's managed requirements before requesting
+either mode. The native startup responses omit effective web search, so the receipt identifies
+it as a request. A daemon that cannot report managed requirements refuses an explicit web mode
+before thread allocation.
+
 ### Native project MCP renderers
 
 FerroHost renders fields for each of the five built-in vendors' MCP project servers. FerroLoop

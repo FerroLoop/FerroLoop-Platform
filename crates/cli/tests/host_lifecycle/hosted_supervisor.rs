@@ -72,7 +72,7 @@ fn shared_codex_supervisor_confirms_initial_and_recovery_launches() {
     };
     let admitted_instance = host_instance(&f);
     let private_host = std::sync::Arc::downgrade(&f);
-    let app_server = mock_codex_app_server(&socket, &THREADS, move |thread| {
+    let app_server = mock_codex_app_server(&socket, root.to_path_buf(), &THREADS, move |thread| {
         if thread == THREADS[3] {
             private_host
                 .upgrade()
@@ -127,6 +127,7 @@ fn shared_codex_supervisor_confirms_initial_and_recovery_launches() {
         "project": "FerroLoop",
         "role": "lead",
         "vendor": "codex",
+        "permission_preset": "workspace",
         "model":"gpt-6.2-sol",
         "thinking_level":"high",
         "cwd": root
@@ -697,6 +698,7 @@ impl MockCodexAppServer {
 
 fn mock_codex_app_server(
     socket: &std::path::Path,
+    project_directory: std::path::PathBuf,
     threads: &'static [&'static str],
     on_provision: impl Fn(&str) + Send + 'static,
 ) -> MockCodexAppServer {
@@ -763,7 +765,8 @@ fn mock_codex_app_server(
             if write!(socket, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").is_err() {
                 continue;
             }
-            let mut started = false;
+            let mut allocation = None;
+            let mut named = false;
             let mut experimental = false;
             loop {
                 let mut header = [0; 2];
@@ -792,24 +795,51 @@ fn mock_codex_app_server(
                         serde_json::json!({"userAgent":"codex/0.0.0"})
                     }
                     "initialized" => continue,
+                    "configRequirements/read" => serde_json::json!({"requirements":null}),
                     "thread/start" => {
                         assert!(experimental);
-                        assert!(request["params"]["cwd"].is_string());
-                        assert_eq!(request["params"]["historyMode"], "paginated");
-                        assert_eq!(request["params"]["model"], "gpt-6.2-sol");
+                        assert!(allocation.is_none());
+                        let params = &request["params"];
+                        let cwd = params["cwd"].as_str().unwrap();
+                        assert_eq!(std::path::Path::new(cwd), project_directory);
+                        assert_eq!(params["historyMode"], "paginated");
+                        assert_eq!(params["model"], "gpt-6.2-sol");
+                        assert_eq!(params["config"]["model_reasoning_effort"], "high");
+                        assert_eq!(params["config"]["web_search"], "live");
                         assert_eq!(
-                            request["params"]["config"]["model_reasoning_effort"],
-                            "high"
+                            params["config"]["sandbox_workspace_write.network_access"],
+                            true
                         );
-                        started = true;
-                        serde_json::json!({"model":"gpt-6.2-sol","thread":{"id":pending.peek().unwrap(), "historyMode":"paginated"}})
+                        assert_eq!(params["approvalPolicy"], "on-request");
+                        assert_eq!(params["approvalsReviewer"], "auto_review");
+                        assert_eq!(params["sandbox"], "workspace-write");
+                        let response = serde_json::json!({
+                            "model": params["model"],
+                            "cwd": cwd,
+                            "approvalPolicy": params["approvalPolicy"],
+                            "approvalsReviewer": params["approvalsReviewer"],
+                            "sandbox": {"type": "workspaceWrite", "networkAccess": true},
+                            "thread": {"id": pending.peek().unwrap(), "historyMode": "paginated", "cwd": cwd},
+                        });
+                        allocation = Some(response.clone());
+                        response
                     }
                     "thread/name/set" => {
-                        assert!(started);
+                        assert!(allocation.is_some());
+                        assert!(!named);
                         assert_eq!(request["params"]["threadId"], *pending.peek().unwrap());
                         assert_eq!(request["params"]["name"], "ada");
                         on_provision(pending.peek().unwrap());
+                        named = true;
                         serde_json::json!({})
+                    }
+                    "thread/resume" => {
+                        assert!(named);
+                        assert_eq!(
+                            request["params"],
+                            serde_json::json!({"threadId": pending.peek().unwrap()})
+                        );
+                        allocation.take().unwrap()
                     }
                     "thread/read" => {
                         let thread = request["params"]["threadId"].as_str().unwrap();
@@ -855,7 +885,7 @@ fn mock_codex_app_server(
                         .unwrap();
                 }
                 socket.write_all(&response).unwrap();
-                if request["method"] == "thread/name/set" {
+                if request["method"] == "thread/resume" {
                     pending.next();
                     break;
                 }

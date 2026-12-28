@@ -6,8 +6,8 @@ use ferrohost_contracts::argv::{is_plain_model_id, positional_prompt_argument};
 use ferrohost_contracts::{
     Adapter, ConfigEffectiveScope, HostedPermissionFallback, Launch, LaunchPrerequisiteRefusal,
     LaunchSignInIssue, Session, TeardownOutcome, TeardownTarget, VendorAdapterError,
-    VendorConfigSpec, VendorDaemonLaunchEvidence, VendorHostAdapter, VendorLaunchPlan,
-    VendorLaunchRequest, resolve_hosted_permission_args,
+    VendorConfigSpec, VendorDaemonLaunchEvidence, VendorHostAdapter, VendorLaunchOptions,
+    VendorLaunchPlan, VendorLaunchRequest, resolve_hosted_permission_args,
 };
 
 use crate::app_server::{
@@ -84,6 +84,20 @@ impl Launch for HostedCodexAdapter {
 }
 
 impl VendorHostAdapter for HostedCodexAdapter {
+    fn validate_hosted_thread_options(
+        &self,
+        endpoint: &VendorDaemonLaunchEvidence,
+        options: &VendorLaunchOptions,
+    ) -> Result<(), VendorAdapterError> {
+        let args = resolve_hosted_permission_args(
+            options.permission_args.as_deref(),
+            options.posture,
+            options.auto_approval,
+            self.permission_fallback,
+        )?;
+        crate::app_server::validate_hosted_thread_options(endpoint, &args, self.rpc_timeout)
+    }
+
     fn prepare_bound_launch(
         &self,
         request: &VendorLaunchRequest,
@@ -105,14 +119,22 @@ impl VendorHostAdapter for HostedCodexAdapter {
         persona: &str,
         model: Option<&str>,
         effort: Option<&str>,
+        options: &VendorLaunchOptions,
     ) -> Result<String, VendorAdapterError> {
         let (model, effort) = validate_hosted_config(model, effort)?;
+        let permission_args = resolve_hosted_permission_args(
+            options.permission_args.as_deref(),
+            options.posture,
+            options.auto_approval,
+            self.permission_fallback,
+        )?;
         crate::app_server::provision_hosted_thread(
             endpoint,
             cwd,
             persona,
             model.as_deref(),
             effort.as_deref(),
+            &permission_args,
             self.rpc_timeout,
         )
     }

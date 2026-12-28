@@ -10,6 +10,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 #[cfg(unix)]
+use crate::thread_permissions::ThreadPermissions;
+#[cfg(unix)]
 use base64::Engine;
 #[cfg(unix)]
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -157,22 +159,94 @@ fn pinned_startup_connection(
     Ok(conn)
 }
 
+#[cfg(unix)]
+fn managed_thread_permissions(args: &[String]) -> Result<ThreadPermissions, VendorAdapterError> {
+    ThreadPermissions::from_args(args).map_err(|reason| VendorAdapterError::PermissionRefused {
+        vendor: "codex".into(),
+        reason: reason.into(),
+    })
+}
+
+#[cfg(unix)]
+fn check_web_search_requirements(
+    conn: &mut Conn,
+    permissions: &ThreadPermissions,
+) -> Result<(), VendorAdapterError> {
+    if permissions.has_web_search_override() {
+        let refusal = |reason: &str| VendorAdapterError::PermissionRefused {
+            vendor: "codex".into(),
+            reason: reason.into(),
+        };
+        let requirements = conn
+            .rpc_reply(6, "configRequirements/read", json!({}))
+            .map_err(|_| refusal("managed Codex could not check web-search requirements"))?;
+        permissions
+            .check_web_search_requirements(&requirements)
+            .map_err(refusal)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn validate_hosted_thread_options(
+    endpoint: &VendorDaemonLaunchEvidence,
+    permission_args: &[String],
+    timeout: Duration,
+) -> Result<(), VendorAdapterError> {
+    let permissions = managed_thread_permissions(permission_args)?;
+    if permissions.has_web_search_override() {
+        let mut conn = pinned_startup_connection(endpoint, timeout).map_err(|reason| {
+            VendorAdapterError::Protocol {
+                vendor: "codex".into(),
+                reason,
+            }
+        })?;
+        check_web_search_requirements(&mut conn, &permissions)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(super) fn validate_hosted_thread_options(
+    _endpoint: &VendorDaemonLaunchEvidence,
+    _permission_args: &[String],
+    _timeout: Duration,
+) -> Result<(), VendorAdapterError> {
+    Err(managed_startup_requires_unix_socket())
+}
+
+#[cfg(not(unix))]
+fn managed_startup_requires_unix_socket() -> VendorAdapterError {
+    VendorAdapterError::Protocol {
+        vendor: "codex".into(),
+        reason: "managed Codex startup requires a Unix socket".into(),
+    }
+}
+
 pub(super) fn provision_hosted_thread(
     endpoint: &VendorDaemonLaunchEvidence,
     cwd: &Path,
     persona: &str,
     model: Option<&str>,
     effort: Option<&str>,
+    permission_args: &[String],
     timeout: Duration,
 ) -> Result<String, VendorAdapterError> {
-    let fail = |reason: &str| VendorAdapterError::Protocol {
-        vendor: "codex".into(),
-        reason: reason.into(),
-    };
     #[cfg(unix)]
     {
+        let fail = |reason: &str| VendorAdapterError::Protocol {
+            vendor: "codex".into(),
+            reason: reason.into(),
+        };
+        if !cwd.is_absolute() {
+            return Err(fail(
+                "managed Codex startup requires an absolute project directory",
+            ));
+        }
+        let permission = managed_thread_permissions(permission_args)?;
         let mut conn =
             pinned_startup_connection(endpoint, timeout).map_err(|reason| fail(&reason))?;
+        check_web_search_requirements(&mut conn, &permission)?;
         let mut params = json!({"cwd":cwd,"historyMode":"paginated"});
         if let Some(model) = model {
             params["model"] = json!(model);
@@ -180,31 +254,79 @@ pub(super) fn provision_hosted_thread(
         if let Some(effort) = effort {
             params["config"] = json!({"model_reasoning_effort":effort});
         }
+        permission.apply(&mut params);
         let start = conn.rpc_reply(2, "thread/start", params).map_err(|_| {
             fail("managed Codex daemon could not allocate a thread with paginated history")
         })?;
-        if let Some(model) = model
-            && start["model"].as_str() != Some(model)
-        {
-            return Err(fail(
-                "managed Codex daemon did not select the requested model",
-            ));
+        let id = provisioned_thread_id(&start).map_err(fail)?;
+        let verify_config = |result: &Value| {
+            if model.is_some_and(|model| result["model"].as_str() != Some(model)) {
+                return Err("managed Codex daemon did not select the requested model");
+            }
+            permission.verify(result)
+        };
+        let admitted = (|| {
+            verify_provisioned_thread_metadata(&start, cwd)?;
+            verify_config(&start)?;
+            conn.rpc_reply(3, "thread/name/set", json!({"threadId":id,"name":persona}))
+                .map_err(|_| "managed Codex daemon could not persist the thread")?;
+            // Resume only the fresh, empty thread allocated on this connection. Sending no
+            // overrides or prompt observes the configuration the bound TUI will inherit.
+            let resumed = conn
+                .rpc_reply(4, "thread/resume", json!({"threadId":id}))
+                .map_err(|_| "managed Codex daemon could not verify the bound thread resume")?;
+            if provisioned_thread_id(&resumed)? != id {
+                return Err("managed Codex daemon resumed a different native thread");
+            }
+            verify_provisioned_thread_metadata(&resumed, cwd)?;
+            verify_config(&resumed)
+        })();
+        if let Err(reason) = admitted {
+            // Only the correlated, exact new thread can be cleaned up. Never issue a second
+            // allocation or assume cleanup on a broken connection.
+            return match archive_pinned_thread(&mut conn, 5, id) {
+                Ok(_) => Err(fail(reason)),
+                Err(_) => Err(fail(&format!("{reason}; allocation cleanup unconfirmed"))),
+            };
         }
-        let thread = &start["thread"];
-        let id = thread["id"]
-            .as_str()
-            .filter(|id| crate::startup::valid_thread_id(id))
-            .filter(|_| thread["historyMode"] == "paginated")
-            .ok_or_else(|| fail("managed Codex daemon did not return a paginated native thread"))?;
-        conn.rpc_reply(3, "thread/name/set", json!({"threadId":id,"name":persona}))
-            .map_err(|_| fail("managed Codex daemon could not persist the thread"))?;
         Ok(id.to_owned())
     }
     #[cfg(not(unix))]
     {
-        let _ = (endpoint, cwd, persona, model, effort, timeout);
-        Err(fail("managed Codex startup requires a Unix socket"))
+        let _ = (
+            endpoint,
+            cwd,
+            persona,
+            model,
+            effort,
+            permission_args,
+            timeout,
+        );
+        Err(managed_startup_requires_unix_socket())
     }
+}
+
+#[cfg(unix)]
+fn provisioned_thread_id(response: &Value) -> Result<&str, &'static str> {
+    response["thread"]["id"]
+        .as_str()
+        .filter(|id| crate::startup::valid_thread_id(id))
+        .ok_or("managed Codex daemon did not return a valid native thread ID")
+}
+
+#[cfg(unix)]
+fn verify_provisioned_thread_metadata(response: &Value, cwd: &Path) -> Result<(), &'static str> {
+    let thread = &response["thread"];
+    if thread["historyMode"] != "paginated" {
+        return Err("managed Codex daemon did not return paginated history");
+    }
+    if [thread, response]
+        .into_iter()
+        .any(|result| result["cwd"].as_str().map(Path::new) != Some(cwd))
+    {
+        return Err("managed Codex daemon did not return the requested project directory");
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1036,22 +1158,9 @@ pub(super) fn archive_provisioned_thread(
                 reason,
             }
         })?;
-        let response = conn.rpc_reply(2, "thread/archive", json!({ "threadId": thread }));
+        let outcome = archive_pinned_thread(&mut conn, 2, thread);
         let _ = conn.send(OP_CLOSE, &1000u16.to_be_bytes());
-        match response {
-            Ok(result) if result.is_object() => Ok(TeardownOutcome::Completed),
-            Err(RpcReplyError::Rejected(error)) if archive_already_applied(&error, thread) => {
-                Ok(TeardownOutcome::AlreadyAbsent)
-            }
-            other => Err(VendorAdapterError::Protocol {
-                vendor: "codex".into(),
-                reason: match other {
-                    Err(RpcReplyError::Rejected(error)) => describe_rpc_error(&error),
-                    Err(RpcReplyError::Protocol(reason)) => reason,
-                    Ok(_) => "invalid thread/archive response".into(),
-                },
-            }),
-        }
+        outcome
     }
     #[cfg(not(unix))]
     {
@@ -1060,6 +1169,27 @@ pub(super) fn archive_provisioned_thread(
             vendor: "codex".into(),
             reason: NON_UNIX_CONTROL_SOCKET_REASON.into(),
         })
+    }
+}
+
+#[cfg(unix)]
+fn archive_pinned_thread(
+    conn: &mut Conn,
+    request_id: i64,
+    thread: &str,
+) -> Result<TeardownOutcome, VendorAdapterError> {
+    match conn.rpc_reply(request_id, "thread/archive", json!({ "threadId": thread })) {
+        Ok(_) => Ok(TeardownOutcome::Completed),
+        Err(RpcReplyError::Rejected(error)) if archive_already_applied(&error, thread) => {
+            Ok(TeardownOutcome::AlreadyAbsent)
+        }
+        Err(error) => Err(VendorAdapterError::Protocol {
+            vendor: "codex".into(),
+            reason: match error {
+                RpcReplyError::Rejected(error) => describe_rpc_error(&error),
+                RpcReplyError::Protocol(reason) => reason,
+            },
+        }),
     }
 }
 
@@ -1830,6 +1960,32 @@ fn io_failure(doing: &str, e: &io::Error) -> String {
     }
 }
 
+#[cfg(all(test, not(unix)))]
+mod unsupported_startup_tests {
+    use super::*;
+
+    #[test]
+    fn managed_startup_preflight_refuses_unavailable_transport() {
+        let endpoint = VendorDaemonLaunchEvidence {
+            config_home: PathBuf::new(),
+            socket: PathBuf::new(),
+            socket_identity: None,
+            peer_pid: None,
+        };
+        let error = validate_hosted_thread_options(&endpoint, &[], CODEX_RPC_TIMEOUT).unwrap_err();
+        let allocation = provision_hosted_thread(
+            &endpoint,
+            Path::new("."),
+            "agent",
+            None,
+            None,
+            &[],
+            CODEX_RPC_TIMEOUT,
+        );
+        assert_eq!(allocation, Err(error));
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -2229,8 +2385,11 @@ mod tests {
                 json!({"cwd":"/fixture","historyMode":"paginated"})
             );
             conn.send_text(
-                &json!({"id":2,"result":{"thread":{"id":thread,"historyMode":"paginated"}}})
-                    .to_string(),
+                &json!({"id":2,"result":{
+                    "thread":{"id":thread,"historyMode":"paginated","cwd":"/fixture"},
+                    "cwd":"/fixture","approvalsReviewer":"auto_review"
+                }})
+                .to_string(),
             );
             let persist = conn.expect_json();
             assert_eq!(persist["method"], "thread/name/set");
@@ -2239,6 +2398,16 @@ mod tests {
                 json!({"threadId":thread,"name":"fixture"})
             );
             conn.send_text(r#"{"id":3,"result":{}}"#);
+            let resume = conn.expect_json();
+            assert_eq!(resume["method"], "thread/resume");
+            assert_eq!(resume["params"], json!({"threadId":thread}));
+            conn.send_text(
+                &json!({"id":4,"result":{
+                    "thread":{"id":thread,"historyMode":"paginated","cwd":"/fixture"},
+                    "cwd":"/fixture","approvalsReviewer":"auto_review"
+                }})
+                .to_string(),
+            );
         });
         let endpoint = VendorDaemonLaunchEvidence {
             config_home: home.path().into(),
@@ -2253,10 +2422,383 @@ mod tests {
                 "fixture",
                 None,
                 None,
+                &[],
                 CODEX_RPC_TIMEOUT
             )
             .unwrap(),
             thread
+        );
+        server.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_rejected_start_archives_only_a_valid_correlated_thread() {
+        let thread = "aaaaaaaa-0000-4000-8000-000000000001";
+        for (id, history, cwd, archive_accepted, expected) in [
+            (
+                Some(thread),
+                "paginated",
+                "/different",
+                Some(true),
+                "requested project directory",
+            ),
+            (
+                Some(thread),
+                "embedded",
+                "/fixture",
+                Some(true),
+                "paginated history",
+            ),
+            (
+                Some(thread),
+                "paginated",
+                "/different",
+                Some(false),
+                "allocation cleanup unconfirmed",
+            ),
+            (
+                Some("invalid-thread-id"),
+                "paginated",
+                "/fixture",
+                None,
+                "valid native thread ID",
+            ),
+            (
+                None,
+                "paginated",
+                "/fixture",
+                None,
+                "valid native thread ID",
+            ),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let socket = codex_launch_control_socket(home.path());
+            std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+            let server = spawn_fake_server_at(&socket, move |conn| {
+                conn.handshake();
+                assert_eq!(conn.expect_json()["method"], "initialize");
+                conn.send_text(r#"{"id":1,"result":{}}"#);
+                assert_eq!(conn.expect_json()["method"], "initialized");
+                assert_eq!(conn.expect_json()["method"], "thread/start");
+                let mut result = json!({"thread":{"historyMode":history,"cwd":cwd},"cwd":cwd});
+                if let Some(id) = id {
+                    result["thread"]["id"] = json!(id);
+                }
+                conn.send_text(&json!({"id":2,"result":result}).to_string());
+                if let Some(accepted) = archive_accepted {
+                    let archive = conn.expect_json();
+                    assert_eq!(archive["method"], "thread/archive");
+                    assert_eq!(archive["params"], json!({"threadId":thread}));
+                    conn.send_text(if accepted {
+                        r#"{"id":5,"result":{}}"#
+                    } else {
+                        r#"{"id":5,"error":{"code":-32000,"message":"archive unavailable"}}"#
+                    });
+                }
+                assert_eq!(conn.stream.read(&mut [0; 1]).unwrap(), 0);
+            });
+            let endpoint = VendorDaemonLaunchEvidence {
+                config_home: home.path().into(),
+                socket_identity: VendorDaemonLaunchEvidence::socket_identity(&socket),
+                socket,
+                peer_pid: Some(std::process::id()),
+            };
+            let error = provision_hosted_thread(
+                &endpoint,
+                Path::new("/fixture"),
+                "fixture",
+                None,
+                None,
+                &[],
+                CODEX_RPC_TIMEOUT,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+            server.join().unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_rejected_resume_archives_only_the_allocation() {
+        let home = tempfile::tempdir().unwrap();
+        let socket = codex_launch_control_socket(home.path());
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let thread = "aaaaaaaa-0000-4000-8000-000000000001";
+        let server = spawn_fake_server_at(&socket, move |conn| {
+            conn.handshake();
+            assert_eq!(conn.expect_json()["method"], "initialize");
+            conn.send_text(r#"{"id":1,"result":{}}"#);
+            assert_eq!(conn.expect_json()["method"], "initialized");
+            assert_eq!(conn.expect_json()["method"], "thread/start");
+            let result = |id| json!({"thread":{"id":id,"historyMode":"paginated","cwd":"/fixture"}, "cwd":"/fixture"});
+            conn.send_text(&json!({"id":2,"result":result(thread)}).to_string());
+            assert_eq!(conn.expect_json()["method"], "thread/name/set");
+            conn.send_text(r#"{"id":3,"result":{}}"#);
+            let resume = conn.expect_json();
+            assert_eq!(resume["method"], "thread/resume");
+            assert_eq!(resume["params"], json!({"threadId":thread}));
+            let other = "bbbbbbbb-0000-4000-8000-000000000001";
+            conn.send_text(&json!({"id":4,"result":result(other)}).to_string());
+            let archive = conn.expect_json();
+            assert_eq!(archive["method"], "thread/archive");
+            assert_eq!(archive["params"], json!({"threadId":thread}));
+            conn.send_text(r#"{"id":5,"result":{}}"#);
+            assert_eq!(conn.stream.read(&mut [0; 1]).unwrap(), 0);
+        });
+        let endpoint = VendorDaemonLaunchEvidence {
+            config_home: home.path().into(),
+            socket_identity: VendorDaemonLaunchEvidence::socket_identity(&socket),
+            socket,
+            peer_pid: Some(std::process::id()),
+        };
+        let error = provision_hosted_thread(
+            &endpoint,
+            Path::new("/fixture"),
+            "fixture",
+            None,
+            None,
+            &[],
+            CODEX_RPC_TIMEOUT,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("resumed a different native thread")
+        );
+        server.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_allocation_verifies_explicit_native_permission_axes() {
+        let ask_human = &[
+            "-a",
+            "on-request",
+            "-s",
+            "workspace-write",
+            "-c",
+            r#"approvals_reviewer="user""#,
+        ][..];
+        for (args, approval, sandbox, reviewer, start_reviewer, resume_reviewer, web_search) in [
+            (
+                &["--approve-for-me"][..],
+                "on-request",
+                "workspace-write",
+                Some("auto_review"),
+                "auto_review",
+                "auto_review",
+                None,
+            ),
+            (
+                ask_human,
+                "on-request",
+                "workspace-write",
+                Some("user"),
+                "user",
+                "user",
+                None,
+            ),
+            (
+                ask_human,
+                "on-request",
+                "workspace-write",
+                Some("user"),
+                "auto_review",
+                "auto_review",
+                None,
+            ),
+            (
+                ask_human,
+                "on-request",
+                "workspace-write",
+                Some("user"),
+                "user",
+                "auto_review",
+                None,
+            ),
+            (
+                &["-a", "on-request", "-s", "read-only"][..],
+                "on-request",
+                "read-only",
+                None,
+                "user",
+                "user",
+                None,
+            ),
+            (
+                &["-a", "never", "-s", "danger-full-access"][..],
+                "never",
+                "danger-full-access",
+                None,
+                "user",
+                "user",
+                None,
+            ),
+            (
+                &["--approve-for-me", "--search"][..],
+                "on-request",
+                "workspace-write",
+                Some("auto_review"),
+                "auto_review",
+                "auto_review",
+                Some("live"),
+            ),
+            (
+                &[
+                    "-a",
+                    "on-request",
+                    "-s",
+                    "read-only",
+                    "-c",
+                    r#"web_search="disabled""#,
+                ][..],
+                "on-request",
+                "read-only",
+                None,
+                "user",
+                "user",
+                Some("disabled"),
+            ),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let socket = codex_launch_control_socket(home.path());
+            std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+            let thread = "aaaaaaaa-0000-4000-8000-000000000001";
+            let start_matches = reviewer.is_none_or(|reviewer| reviewer == start_reviewer);
+            let matches =
+                start_matches && reviewer.is_none_or(|reviewer| reviewer == resume_reviewer);
+            let server = spawn_fake_server_at(&socket, move |conn| {
+                conn.handshake();
+                assert_eq!(conn.expect_json()["method"], "initialize");
+                conn.send_text(r#"{"id":1,"result":{}}"#);
+                assert_eq!(conn.expect_json()["method"], "initialized");
+                if let Some(mode) = web_search {
+                    let requirements = conn.expect_json();
+                    assert_eq!(requirements["method"], "configRequirements/read");
+                    conn.send_text(
+                        &json!({
+                            "id":requirements["id"],
+                            "result":{"requirements":{"allowedWebSearchModes":[mode]}}
+                        })
+                        .to_string(),
+                    );
+                }
+                let start = conn.expect_json();
+                assert_eq!(start["method"], "thread/start");
+                let mut expected = json!({"cwd":"/fixture","historyMode":"paginated",
+                    "approvalPolicy":approval,"sandbox":sandbox,"model":"fixture-model",
+                    "config":{"model_reasoning_effort":"high"}
+                });
+                if let Some(reviewer) = reviewer {
+                    expected["approvalsReviewer"] = json!(reviewer);
+                }
+                if let Some(mode) = web_search {
+                    expected["config"]["web_search"] = json!(mode);
+                }
+                assert_eq!(start["params"], expected);
+                let sandbox_type = match sandbox {
+                    "workspace-write" => "workspaceWrite",
+                    "read-only" => "readOnly",
+                    _ => "dangerFullAccess",
+                };
+                let mut result = json!({
+                    "thread":{"id":thread,"historyMode":"paginated","cwd":"/fixture"},
+                    "cwd":"/fixture","approvalsReviewer":start_reviewer,
+                    "approvalPolicy":approval,"sandbox":{"type":sandbox_type},"model":"fixture-model"
+                });
+                conn.send_text(&json!({"id":2,"result":result}).to_string());
+                if start_matches {
+                    let next = conn.expect_json();
+                    assert_eq!(next["method"], "thread/name/set");
+                    assert_eq!(next["params"], json!({"threadId":thread,"name":"fixture"}));
+                    conn.send_text(r#"{"id":3,"result":{}}"#);
+                    let resume = conn.expect_json();
+                    assert_eq!(resume["method"], "thread/resume");
+                    assert_eq!(resume["params"], json!({"threadId":thread}));
+                    result["approvalsReviewer"] = json!(resume_reviewer);
+                    conn.send_text(&json!({"id":4,"result":result}).to_string());
+                }
+                if !matches {
+                    let next = conn.expect_json();
+                    assert_eq!(next["method"], "thread/archive");
+                    assert_eq!(next["params"], json!({"threadId":thread}));
+                    conn.send_text(r#"{"id":5,"result":{}}"#);
+                }
+            });
+            let endpoint = VendorDaemonLaunchEvidence {
+                config_home: home.path().into(),
+                socket_identity: VendorDaemonLaunchEvidence::socket_identity(&socket),
+                socket,
+                peer_pid: Some(std::process::id()),
+            };
+            let result = provision_hosted_thread(
+                &endpoint,
+                Path::new("/fixture"),
+                "fixture",
+                Some("fixture-model"),
+                Some("high"),
+                &args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>(),
+                CODEX_RPC_TIMEOUT,
+            );
+            if matches {
+                assert_eq!(result.unwrap(), thread);
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("requested approvals reviewer")
+                );
+            }
+            server.join().unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_web_search_requirements_refuse_before_allocating_a_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let socket = codex_launch_control_socket(home.path());
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let server = spawn_fake_server_at(&socket, |conn| {
+            conn.handshake();
+            assert_eq!(conn.expect_json()["method"], "initialize");
+            conn.send_text(r#"{"id":1,"result":{}}"#);
+            assert_eq!(conn.expect_json()["method"], "initialized");
+            let requirements = conn.expect_json();
+            assert_eq!(requirements["method"], "configRequirements/read");
+            conn.send_text(
+                &json!({
+                    "id":requirements["id"],
+                    "result":{"requirements":{"allowedWebSearchModes":["cached","disabled"]}}
+                })
+                .to_string(),
+            );
+            assert!(conn.read_client_frame().is_none());
+        });
+        let endpoint = VendorDaemonLaunchEvidence {
+            config_home: home.path().into(),
+            socket_identity: VendorDaemonLaunchEvidence::socket_identity(&socket),
+            socket,
+            peer_pid: Some(std::process::id()),
+        };
+        let error = provision_hosted_thread(
+            &endpoint,
+            Path::new("/fixture"),
+            "fixture",
+            None,
+            None,
+            &["--search".into()],
+            CODEX_RPC_TIMEOUT,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("forbid the requested web-search mode")
         );
         server.join().unwrap();
     }
@@ -2283,6 +2825,7 @@ mod tests {
                 "fixture",
                 None,
                 None,
+                &[],
                 CODEX_RPC_TIMEOUT
             )
             .is_err()

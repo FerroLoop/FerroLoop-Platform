@@ -1432,6 +1432,11 @@ to = "ferrohost_codex_model_evidence"
 label = "shares interpretation of native Codex model cache fields"
 
 [[edges]]
+from = "ferrohost_adapter_codex"
+to = "ferrohost_codex_permission_syntax"
+label = "shares native permission syntax for hosted launch and verification"
+
+[[edges]]
 from = "ferrohost_codex_app_server_client"
 to = "ferrohost_codex_app_server_protocol"
 label = "uses native Codex app-server WebSocket framing"

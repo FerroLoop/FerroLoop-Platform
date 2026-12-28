@@ -346,7 +346,17 @@ pub trait Launch: Adapter {
 /// hosted operation supports fallback. Implementations must override
 /// [`Launch::prepare_launch`] and [`Session::archive`].
 pub trait VendorHostAdapter: Launch + Session {
-    /// Allocate a fresh native thread on the same daemon that passed launch preflight.
+    /// Check a prospective native allocation without creating or retiring a thread.
+    fn validate_hosted_thread_options(
+        &self,
+        _endpoint: &VendorDaemonLaunchEvidence,
+        _options: &VendorLaunchOptions,
+    ) -> Result<(), VendorAdapterError> {
+        Ok(())
+    }
+
+    /// Allocate a fresh native thread on the same daemon that passed launch preflight,
+    /// applying the same permissions as the subsequent bound launch.
     fn provision_hosted_thread(
         &self,
         _endpoint: &VendorDaemonLaunchEvidence,
@@ -354,6 +364,7 @@ pub trait VendorHostAdapter: Launch + Session {
         _persona: &str,
         _model: Option<&str>,
         _effort: Option<&str>,
+        _options: &VendorLaunchOptions,
     ) -> Result<String, VendorAdapterError> {
         Err(VendorAdapterError::Unsupported {
             vendor: self.vendor_id().into(),
