@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ferrohost_antigravity_route_evidence as antigravity_route;
 pub use ferrohost_antigravity_route_evidence::agentapi::{agy_exe_is_usable, resolve_agy_exe};
 #[cfg(test)]
 use ferrohost_antigravity_route_evidence::cli_log_candidates as agy_log_candidates;
+use ferrohost_antigravity_route_evidence::{self as antigravity_route, control as agy_control};
 use ferrohost_antigravity_transcript_evidence::{IdentityRecordKind, identity_record_kind};
 use ferrohost_claude_route_evidence as claude_route;
 use ferrohost_claude_route_evidence::project_transcript_candidates;
@@ -43,12 +43,117 @@ use crate::dispatch_diagnostics::{
     RouteAdapter, RouteRegistrationDiagnostic, sanitize_generation_token,
 };
 
-mod agy_ownership;
 pub(crate) mod persisted;
-pub use agy_ownership::{
-    AgyWritableEndpoint, admit_agy_writable_endpoint, checked_agy_writable_endpoint,
-};
 pub mod refusal_observation;
+
+/// Verify the exact native owner immediately before sending, resetting or interrupting.
+pub fn checked_agy_writable_endpoint<'a>(
+    conversation_id: &str,
+    address: Option<&str>,
+    token: Option<&'a str>,
+    operation: &str,
+) -> Result<(u16, &'a str), String> {
+    let endpoint = admit_agy_writable_endpoint(conversation_id, address, token, operation, None)?;
+    Ok((endpoint.port(), endpoint.token()))
+}
+
+/// A registered endpoint bound to the observed native owner for one operation.
+pub struct AgyWritableEndpoint<'a> {
+    port: u16,
+    token: &'a str,
+    owner: EndpointOwner,
+}
+
+enum EndpointOwner {
+    #[cfg(target_os = "linux")]
+    Native(agy_control::NativeEndpointOwner),
+    #[cfg(feature = "wire-test-isolation")]
+    Isolated,
+}
+
+impl<'a> AgyWritableEndpoint<'a> {
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn token(&self) -> &'a str {
+        self.token
+    }
+
+    /// Revalidate the original listener, lock, and process incarnation before dialing or writing.
+    pub fn check_target(&self, target: &SocketAddr) -> io::Result<()> {
+        if *target != SocketAddr::from(([127, 0, 0, 1], self.port)) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "antigravity language-server destination changed",
+            ));
+        }
+        match &self.owner {
+            #[cfg(target_os = "linux")]
+            EndpointOwner::Native(owner) => {
+                if owner.is_current() {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "antigravity could not revalidate the original conversation's language-server owner",
+                    ))
+                }
+            }
+            #[cfg(feature = "wire-test-isolation")]
+            EndpointOwner::Isolated => crate::test_isolation::ensure_tcp(target),
+            #[cfg(not(any(target_os = "linux", feature = "wire-test-isolation")))]
+            _ => unreachable!("Antigravity endpoint admission requires owner evidence"),
+        }
+    }
+}
+
+/// Capture the exact native owner in the caller's vendor home.
+pub fn admit_agy_writable_endpoint<'a>(
+    conversation_id: &str,
+    address: Option<&str>,
+    token: Option<&'a str>,
+    operation: &str,
+    home_override: Option<&Path>,
+) -> Result<AgyWritableEndpoint<'a>, String> {
+    let (port, token) = agy_control::checked_endpoint(address, token, operation)?;
+    let owner = native_endpoint_owner(conversation_id, port, home_override);
+    #[cfg(feature = "wire-test-isolation")]
+    let owner = owner.or_else(|| {
+        crate::test_isolation::is_enabled()
+            .then(|| {
+                crate::test_isolation::ensure_tcp(&SocketAddr::from(([127, 0, 0, 1], port)))
+                    .ok()
+                    .map(|()| EndpointOwner::Isolated)
+            })
+            .flatten()
+    });
+    let owner = owner.ok_or_else(|| {
+        format!(
+            "antigravity {operation} could not verify the exact conversation's language-server owner"
+        )
+    })?;
+    Ok(AgyWritableEndpoint { port, token, owner })
+}
+
+fn native_endpoint_owner(
+    conversation_id: &str,
+    port: u16,
+    home_override: Option<&Path>,
+) -> Option<EndpointOwner> {
+    #[cfg(target_os = "linux")]
+    {
+        let process_home = std::env::var_os("HOME");
+        let home = home_override.or_else(|| process_home.as_deref().map(Path::new))?;
+        agy_control::NativeEndpointOwner::capture(home, conversation_id, port)
+            .map(EndpointOwner::Native)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (conversation_id, port, home_override);
+        None
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -4488,9 +4593,9 @@ impl RouteTable {
                         "discover",
                     )
                     .ok();
-                    if let Some(owner) = pair.and_then(|(port, _)| {
-                        agy_ownership::live_owner(home, conversation_id, port)
-                    }) {
+                    if let Some(owner) = pair
+                        .and_then(|(port, _)| agy_control::live_owner(home, conversation_id, port))
+                    {
                         *ls_pid = Some(owner);
                         entry.pid_start_time = proc_start_time_ticks(owner);
                     } else {
@@ -4503,9 +4608,13 @@ impl RouteTable {
                             entry.pid_start_time = None;
                         }
                         #[cfg(target_os = "linux")]
-                        if let Some((owner, addr, token, exe)) =
-                            agy_ownership::recover_endpoint(home, conversation_id)
-                        {
+                        if let Some((owner, addr, token, exe)) = agy_control::recover_endpoint(
+                            home,
+                            conversation_id,
+                            |pid, owner, start| {
+                                pid_is_nearest_vendor_ancestor(pid, owner, Some(start))
+                            },
+                        ) {
                             *ls_pid = Some(owner);
                             *ls_address = Some(addr);
                             *csrf_token = Some(token);
@@ -4576,7 +4685,11 @@ impl RouteTable {
                 };
                 #[cfg(target_os = "linux")]
                 let owned = check_proc
-                    .then(|| agy_ownership::recover_endpoint(home, &conv_id))
+                    .then(|| {
+                        agy_control::recover_endpoint(home, &conv_id, |pid, owner, start| {
+                            pid_is_nearest_vendor_ancestor(pid, owner, Some(start))
+                        })
+                    })
                     .flatten();
                 #[cfg(not(target_os = "linux"))]
                 let owned: Option<(u32, String, String, Option<PathBuf>)> = None;
@@ -6182,7 +6295,7 @@ pub fn capture_current_env_route() -> Option<VendorRoute> {
             "register",
         )
     {
-        *ls_pid = agy_ownership::live_owner(Path::new(&home), conversation_id, port);
+        *ls_pid = agy_control::live_owner(Path::new(&home), conversation_id, port);
     }
     Some(route)
 }
@@ -17076,5 +17189,212 @@ mod tests {
             );
             assert_eq!(resolve_muse_session_from_fs(home, id), None);
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod endpoint_ownership_tests {
+    use std::{
+        io::{BufRead, BufReader},
+        net::TcpListener,
+        os::fd::AsRawFd,
+        process::{Command, Stdio},
+    };
+
+    use agy_control::{live_owner, presence_lock_path};
+    use ferrohost_antigravity_route_evidence::{
+        CONVERSATION_ID_ENV, CSRF_TOKEN_ENV, LS_ADDRESS_ENV,
+    };
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn hold_conversation(home: &Path, conversation_id: &str) -> fs::File {
+        let path = presence_lock_path(home, conversation_id).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = fs::File::create(path).unwrap();
+        // SAFETY: file owns this live descriptor. Its drop releases the fixture lock.
+        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
+        file
+    }
+
+    #[test]
+    fn legacy_route_accepts_only_a_listener_held_by_the_exact_current_owner() {
+        let home = TempDir::new().unwrap();
+        let lock = hold_conversation(home.path(), "own-conversation");
+        let own = TcpListener::bind("127.0.0.1:0").unwrap();
+        let own_port = own.local_addr().unwrap().port();
+        assert_eq!(
+            live_owner(home.path(), "own-conversation", own_port),
+            Some(std::process::id())
+        );
+        assert_eq!(
+            live_owner(home.path(), "different-conversation", own_port),
+            None
+        );
+
+        let mut foreign = Command::new("/usr/bin/python3")
+            .args([
+                "-c",
+                "import socket, sys; s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(); print(s.getsockname()[1], flush=True); sys.stdin.read()",
+            ])
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        let mut output = BufReader::new(foreign.stdout.take().unwrap());
+        output.read_line(&mut line).unwrap();
+        let foreign_port = line.trim().parse().unwrap();
+        let owner_of_foreign = live_owner(home.path(), "own-conversation", foreign_port);
+        drop(foreign.stdin.take());
+        assert!(foreign.wait().unwrap().success());
+        assert_eq!(owner_of_foreign, None);
+
+        drop(lock);
+        assert_eq!(live_owner(home.path(), "own-conversation", own_port), None);
+    }
+
+    #[test]
+    fn revert_refuses_retry_after_the_exact_presence_lock_is_replaced() {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+
+        let home = TempDir::new().unwrap();
+        let conversation_id = "revert-lock-fixture";
+        let lock = hold_conversation(home.path(), conversation_id);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let endpoint = admit_agy_writable_endpoint(
+            conversation_id,
+            Some(&address.to_string()),
+            Some("fixture-token"),
+            "reset",
+            Some(home.path()),
+        )
+        .expect("real Linux listener and lock proof");
+
+        let server = listener.try_clone().unwrap();
+        server.set_nonblocking(true).unwrap();
+        let worker = std::thread::spawn(move || {
+            for (method, status, body) in [
+                ("RevertToCascadeStep", 400, "plan model not specified"),
+                ("GetCascadeModelConfigData", 200, "alternate"),
+            ] {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let mut stream = loop {
+                    match server.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "missing native request");
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(err) => panic!("cannot accept native request: {err}"),
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.contains(method), "{line:?}");
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.strip_prefix("Content-Length: ") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let mut replacement_lock = None;
+        let result = ferrohost_antigravity_connect_rpc::control::revert_to_start(
+            endpoint.port(),
+            endpoint.token(),
+            conversation_id,
+            |body| {
+                assert_eq!(body, "alternate");
+                // Unlink while still holding the original inode so its replacement must differ.
+                fs::remove_file(presence_lock_path(home.path(), conversation_id).unwrap()).unwrap();
+                replacement_lock = Some(hold_conversation(home.path(), conversation_id));
+                drop(lock);
+                assert!(
+                    native_endpoint_owner(conversation_id, address.port(), Some(home.path()))
+                        .is_some()
+                );
+                Some(body.to_owned())
+            },
+            |target| endpoint.check_target(target),
+        );
+        worker.join().unwrap();
+        assert!(matches!(
+            result,
+            Err(ferrohost_antigravity_connect_rpc::control::RequestFailure::NotSubmitted(reason))
+                if reason.contains("revalidate the original")
+        ));
+        assert!(replacement_lock.is_some());
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn recover_pair_from_a_tool_child_of_the_exact_native_owner() {
+        let home = TempDir::new().unwrap();
+        let _lock = hold_conversation(home.path(), "own-conversation");
+        let own = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = own.local_addr().unwrap().to_string();
+        let child_with_evidence = |id| {
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", "printf '%s\\n' ready; read -r line || :"])
+                .env_clear()
+                .env(CONVERSATION_ID_ENV, id)
+                .env(LS_ADDRESS_ENV, &address)
+                .env(CSRF_TOKEN_ENV, "fixture-token")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert_eq!(line.trim(), "ready");
+            child
+        };
+        let recover = || {
+            agy_control::recover_endpoint(home.path(), "own-conversation", |pid, owner, start| {
+                pid_is_nearest_vendor_ancestor(pid, owner, Some(start))
+            })
+        };
+        let mut other = child_with_evidence("another-conversation");
+        let foreign = recover();
+        drop(other.stdin.take());
+        assert!(other.wait().unwrap().success());
+        assert!(foreign.is_none());
+
+        let mut own_child = child_with_evidence("own-conversation");
+        let exact = recover();
+        drop(own_child.stdin.take());
+        assert!(own_child.wait().unwrap().success());
+        assert_eq!(
+            exact,
+            Some((std::process::id(), address, "fixture-token".into(), None))
+        );
     }
 }

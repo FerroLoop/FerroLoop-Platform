@@ -10461,7 +10461,9 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
     let route_ids = bound_ids
         .as_ref()
         .map_or(session_ids.as_slice(), |ids| ids.as_slice());
-    let antigravity = record.vendor.eq_ignore_ascii_case("antigravity");
+    let antigravity = record
+        .vendor
+        .eq_ignore_ascii_case(ferrohost_antigravity_route_evidence::VENDOR_ID);
     let (selected_routes, agy_cascade, surviving_agy_route) =
         edit_saved_routes(env.route_files(), |files| {
             let agy_cascade = if antigravity {

@@ -1,11 +1,27 @@
 //! Validation of a registered Antigravity address and its paired token.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::{cli_root, loopback_ls_port};
 
+#[cfg(target_os = "linux")]
+pub use crate::linux_owner::{NativeEndpointOwner, recover_endpoint};
+
+/// Return the native PID only if the exact conversation owns the loopback listener.
+pub fn live_owner(home: &Path, conversation_id: &str, port: u16) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_owner::live_owner(home, conversation_id, port)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (home, conversation_id, port);
+        None
+    }
+}
+
 /// Native Antigravity keeps an exclusive presence lock for each live conversation.
-pub fn presence_lock_path(home: &std::path::Path, conversation_id: &str) -> Option<PathBuf> {
+pub fn presence_lock_path(home: &Path, conversation_id: &str) -> Option<PathBuf> {
     let valid = !conversation_id.is_empty()
         && conversation_id.len() <= 255
         && conversation_id != "."
