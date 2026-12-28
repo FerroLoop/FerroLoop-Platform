@@ -2640,8 +2640,7 @@ fn handle_post_wire_send(
     let mut routes = saved.clone();
     let mut scan_started: Option<Instant> = None;
     let deliverable = |rcpt: &DeliveryReceipt| {
-        !matches!(rcpt.status, DeliveryStatus::Acked | DeliveryStatus::Expired)
-            && rcpt.attempts < MAX_DELIVER
+        rcpt.status == DeliveryStatus::Pending && rcpt.attempts < MAX_DELIVER
     };
     let to_deliver: Vec<&DeliveryReceipt> = receipts
         .iter()
@@ -2732,10 +2731,7 @@ fn handle_post_wire_send(
                 pushed = retried;
             }
         }
-        let target_status = match pushed {
-            Ok(()) => DeliveryStatus::Acked,
-            Err(_) => DeliveryStatus::Pending,
-        };
+        let target_status = pushed.unwrap_or(DeliveryStatus::Pending);
         if let Ok(store) = state.open_store()
             && store
                 .update_wire_receipt_for_recipient_id(
@@ -6716,6 +6712,8 @@ enum OperatorPromptError {
     },
     #[error("{0}")]
     CodexQueueUnconfirmed(String),
+    #[error("Antigravity delivery is unconfirmed. Check the session before resending. {0}")]
+    AntigravityUnconfirmed(String),
     #[error("{0}")]
     CodexJournal(prompt_delivery::Refusal),
     #[error("{message}")]
@@ -7349,6 +7347,9 @@ fn dispatch_operator_prompt_with_intent_for_session(
                         WireOperatorPromptError::CodexQueueUnconfirmed(message) => {
                             OperatorPromptError::CodexQueueUnconfirmed(message)
                         }
+                        WireOperatorPromptError::AntigravityUnconfirmed(message) => {
+                            OperatorPromptError::AntigravityUnconfirmed(message)
+                        }
                         WireOperatorPromptError::CodexSteerNotLoaded { refusal, diagnosis } => {
                             OperatorPromptError::CodexSteerNotLoaded { refusal, diagnosis }
                         }
@@ -7605,7 +7606,8 @@ fn complete_operator_queue_item(
         ),
         Err(
             error @ (OperatorPromptError::ClaudeUnconfirmed
-            | OperatorPromptError::CodexQueueUnconfirmed(_)),
+            | OperatorPromptError::CodexQueueUnconfirmed(_)
+            | OperatorPromptError::AntigravityUnconfirmed(_)),
         ) => state.finish_unconfirmed_queued_prompt(key, id, error.to_string()),
         Err(OperatorPromptError::Push(
             PushError::NotConnected(message) | PushError::Failed(message),

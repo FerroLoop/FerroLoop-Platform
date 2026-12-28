@@ -17,8 +17,8 @@ use ferrohost_antigravity_route_evidence::agentapi::{
 };
 use ferrohost_antigravity_route_evidence::{
     AGENTAPI_EXE_ENV, CSRF_TOKEN_ENV, LS_ADDRESS_ENV, VENDOR_ID as AGY_VENDOR_ID,
-    compact_transcript_path, full_transcript_path, host_fallback_persona_hint,
-    host_fallback_transcript_path, validate_conversation_id as validate_agy_conversation_id,
+    compact_transcript_path, full_transcript_path,
+    validate_conversation_id as validate_agy_conversation_id,
 };
 use ferrohost_antigravity_terminal::AntigravityTerminalAdapter;
 use ferrohost_antigravity_transcript_evidence::rewind_transcript_files;
@@ -183,7 +183,7 @@ pub fn dispatch_to_route_for_recipient_with_status(
 
 fn dispatch_to_route_observing_steer_error(
     route: &VendorRoute,
-    recipient_persona: Option<&str>,
+    _recipient_persona: Option<&str>,
     msg: &WireMessage,
     queue_guard: Option<&ReceiptQueueGuard<'_>>,
     observe_steer_error: impl FnOnce(&CodexSteerError),
@@ -203,8 +203,8 @@ fn dispatch_to_route_observing_steer_error(
                     key_path.as_deref(),
                 ),
                 msg,
-            )
-            .map(|()| DeliveryStatus::Acked);
+                queue_guard,
+            );
         }
         VendorRoute::Agy {
             conversation_id,
@@ -226,14 +226,8 @@ fn dispatch_to_route_observing_steer_error(
             } else {
                 format_push_message(msg)
             };
-            let persona = recipient_persona
-                .filter(|s| !s.trim().is_empty())
-                .or(match &msg.to {
-                    fl_core::ferrowire::WireAddress::AgentName(name) => Some(name.as_str()),
-                    _ => None,
-                });
-            deliver_to_agy_route(
-                persona,
+            return deliver_to_agy_route(
+                queue_guard,
                 conversation_id,
                 ls_address,
                 csrf_token,
@@ -241,7 +235,7 @@ fn dispatch_to_route_observing_steer_error(
                 &title,
                 &delivered_body,
             )
-            .map(|()| DeliveryStatus::Acked)
+            .map(|()| DeliveryStatus::Delivered);
         }
         VendorRoute::Codex { .. } => {
             let binding = route.codex_binding().expect("matched the Codex variant");
@@ -300,12 +294,32 @@ fn dispatch_codex_wire_message(
     let sock = crate::codex_control::resolve_control_socket_for_home(None)
         .map_err(|err| WirePushError::failed(err.to_string()))?;
     if let Some(sock) = sock {
-        match crate::codex_control::steer_active_turn(
+        let mut guard_error = None;
+        let mut armed = false;
+        let result = crate::codex_control::steer_active_turn_before_write(
             &sock,
             binding.raw_thread_id(),
             formatted,
-            crate::codex_control::STEER_TIMEOUT,
-        ) {
+            || match arm_native_submission(queue_guard) {
+                Ok(did_arm) => {
+                    armed = did_arm;
+                    Ok(())
+                }
+                Err(error) => {
+                    let message = error.as_str().to_owned();
+                    guard_error = Some(error);
+                    Err(CodexSteerError::Refused {
+                        stage: CodexSteerStage::Steer,
+                        reason: CodexSteerRefusalReason::Rejected,
+                        message,
+                    })
+                }
+            },
+        );
+        if let Some(error) = guard_error {
+            return Err(error);
+        }
+        match result {
             Ok(_ack) => return Ok(DeliveryStatus::Acked),
             Err(CodexSteerError::Refused {
                 stage: CodexSteerStage::ThreadRead,
@@ -319,6 +333,10 @@ fn dispatch_codex_wire_message(
             }) => {}
             Err(err) => {
                 observe_steer_error(&err);
+                if matches!(err, CodexSteerError::Unconfirmed { .. }) {
+                    return Err(WirePushError::NativeSubmissionUnconfirmed(err.to_string()));
+                }
+                clear_unwritten_native_submission(queue_guard, armed)?;
                 return Err(WirePushError::failed(err.to_string()));
             }
         }
@@ -341,6 +359,10 @@ enum WirePushError {
         endpoint: Option<CodexQueueEndpoint>,
     },
     CodexQueueUnconfirmed(String),
+    /// The native operation may have received input; preserve the exact receipt guard.
+    NativeSubmissionUnconfirmed(String),
+    /// Older Stores cannot persist the guard. The message remains available in the inbox.
+    NativeSubmissionGuardInactive,
     QueueGuardBlocked,
     QueueGuardUnavailable,
     QueueReceiptChanged,
@@ -355,11 +377,14 @@ impl WirePushError {
         match self {
             Self::Push(error) => error.as_str(),
             Self::ClaudeDirectInput { detail, .. } => detail,
-            Self::CodexQueueNotSpawned { message, .. } | Self::CodexQueueUnconfirmed(message) => {
-                message
+            Self::CodexQueueNotSpawned { message, .. }
+            | Self::CodexQueueUnconfirmed(message)
+            | Self::NativeSubmissionUnconfirmed(message) => message,
+            Self::NativeSubmissionGuardInactive => {
+                "native Wire push needs an active receipt guard; message remains in the inbox"
             }
             Self::QueueGuardBlocked => {
-                "Codex queue receipt requires reconciliation before delivery"
+                "native Wire receipt requires reconciliation before delivery"
             }
             Self::QueueGuardUnavailable => {
                 "Codex queue guard could not be verified before delivery"
@@ -375,23 +400,29 @@ impl WirePushError {
             Self::ClaudeDirectInput {
                 may_have_written, ..
             } => *may_have_written,
-            Self::CodexQueueUnconfirmed(_) => true,
-            Self::QueueGuardBlocked | Self::QueueGuardUnavailable | Self::QueueReceiptChanged => {
-                false
-            }
+            Self::CodexQueueUnconfirmed(_) | Self::NativeSubmissionUnconfirmed(_) => true,
+            Self::NativeSubmissionGuardInactive
+            | Self::QueueGuardBlocked
+            | Self::QueueGuardUnavailable
+            | Self::QueueReceiptChanged => false,
         }
     }
     fn queue_gate_refused(&self) -> bool {
         matches!(
             self,
-            Self::QueueGuardBlocked | Self::QueueGuardUnavailable | Self::QueueReceiptChanged
+            Self::NativeSubmissionGuardInactive
+                | Self::QueueGuardBlocked
+                | Self::QueueGuardUnavailable
+                | Self::QueueReceiptChanged
         )
     }
 
     fn requires_queue_reconciliation(&self) -> bool {
         matches!(
             self,
-            Self::QueueGuardBlocked | Self::CodexQueueUnconfirmed(_)
+            Self::QueueGuardBlocked
+                | Self::CodexQueueUnconfirmed(_)
+                | Self::NativeSubmissionUnconfirmed(_)
         )
     }
 }
@@ -463,7 +494,7 @@ pub fn push_to_route_for_receipt<T>(
     route: &VendorRoute,
     receipt: &DeliveryReceipt,
     msg: &WireMessage,
-) -> Option<Result<(), PushError>>
+) -> Option<Result<DeliveryStatus, PushError>>
 where
     T: std::ops::Deref,
     T::Target: MessageStore,
@@ -482,7 +513,7 @@ where
         |_| {},
     );
     match result {
-        Ok(_) => Some(Ok(())),
+        Ok(status) => Some(Ok(status)),
         Err(error) if error.queue_gate_refused() => None,
         Err(WirePushError::Push(error)) => Some(Err(error)),
         Err(error) => Some(Err(PushError::Failed(error.into()))),
@@ -537,6 +568,8 @@ pub enum OperatorPromptError {
     },
     /// A queue submission had an unknown outcome and must not be retried automatically.
     CodexQueueUnconfirmed(String),
+    /// Antigravity may have received input but did not confirm delivery.
+    AntigravityUnconfirmed(String),
 }
 
 impl std::fmt::Display for OperatorPromptError {
@@ -544,9 +577,9 @@ impl std::fmt::Display for OperatorPromptError {
         match self {
             Self::Push(e) => e.fmt(f),
             Self::Steer(e) | Self::CodexSteerNotLoaded { refusal: e, .. } => e.fmt(f),
-            Self::CodexQueueNotSpawned { message, .. } | Self::CodexQueueUnconfirmed(message) => {
-                f.write_str(message)
-            }
+            Self::CodexQueueNotSpawned { message, .. }
+            | Self::CodexQueueUnconfirmed(message)
+            | Self::AntigravityUnconfirmed(message) => f.write_str(message),
         }
     }
 }
@@ -585,6 +618,31 @@ fn push_operator_prompt(
 ) -> Result<(OperatorPromptOutcome, Option<CodexNativeQueueReceipt>), OperatorPromptError> {
     if let Some(binding) = route.codex_binding() {
         return push_codex_operator_prompt(binding, body, intent, observe_refusals);
+    }
+    if let VendorRoute::Agy {
+        conversation_id,
+        ls_address,
+        csrf_token,
+        agentapi_exe,
+        ..
+    } = route
+    {
+        return deliver_agy_operator_prompt(
+            conversation_id,
+            ls_address,
+            csrf_token,
+            agentapi_exe,
+            sender_name,
+            body,
+        )
+        .map(|()| (OperatorPromptOutcome::TransportAccepted, None))
+        .map_err(|error| match error {
+            WirePushError::Push(error) => OperatorPromptError::Push(error),
+            WirePushError::NativeSubmissionUnconfirmed(error) => {
+                OperatorPromptError::AntigravityUnconfirmed(error)
+            }
+            other => OperatorPromptError::Push(PushError::Failed(other.into())),
+        });
     }
     push_operator_prompt_to_route(route, sender_name, body).map_err(OperatorPromptError::Push)?;
     Ok((OperatorPromptOutcome::TransportAccepted, None))
@@ -828,16 +886,13 @@ fn push_webhook_line(socket_path: &Path, mut line: String) -> Result<(), PushErr
 /// Push `msg` to a live Claude Code session.
 ///
 /// Try the session's messaging socket first and fall back to its tmux pane while idle.
-/// Once the peer socket or first terminal may have received direct input, preserve its
-/// failure for reconciliation. Group messages retain their existing fallback.
-///
-/// Known limits: a successful socket write counts as delivered without reading any reply from the
-/// session, and a tmux paste into an idle prompt may merge with a half-typed draft the operator
-/// left there.
+/// A successful peer-socket write is transport handoff only and stays unread. After
+/// possible input, keep the receipt for reconciliation instead of trying another path.
 fn dispatch_to_claude(
     binding: claude_route::DirectRouteBinding<'_>,
     msg: &WireMessage,
-) -> Result<(), WirePushError> {
+    queue_guard: Option<&ReceiptQueueGuard<'_>>,
+) -> Result<DeliveryStatus, WirePushError> {
     let pid = binding.raw_pid();
     let session_id = binding.raw_session_id();
     let socket_path = binding.socket_path();
@@ -856,18 +911,13 @@ fn dispatch_to_claude(
             "claude pid {pid} is no longer running"
         )));
     }
-    let socket_err = match push_claude_socket(pid, socket_path, key_path, msg) {
-        Ok(()) => return Ok(()),
-        Err(PushError::Failed(detail)) if msg.to.is_direct() => {
-            return Err(WirePushError::ClaudeDirectInput {
-                detail,
-                may_have_written: true,
-            });
-        }
-        Err(e) => e,
+    let socket_err = match push_claude_socket(pid, socket_path, key_path, msg, queue_guard) {
+        Ok(()) => return Ok(DeliveryStatus::Delivered),
+        Err(WirePushError::Push(PushError::NotConnected(detail))) => detail,
+        Err(error) => return Err(error),
     };
     match push_claude_tmux(pid, session_id, socket_path, key_path, msg, tracked_input) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(DeliveryStatus::Acked),
         Err(tmux_err) if is_composer_occupied_error(&tmux_err) => Err(terminal_error(tmux_err)),
         Err(tmux_err) => {
             if !progress.possibly_written() && std::env::var_os("FL_WIRE_TMUX_BIN").is_none() {
@@ -892,6 +942,7 @@ fn dispatch_to_claude(
                         None,
                         tracked_input,
                     )
+                    .map(|()| DeliveryStatus::Acked)
                     .map_err(terminal_error);
                 }
             }
@@ -907,30 +958,43 @@ fn push_claude_socket(
     socket_path: &Path,
     key_path: Option<&Path>,
     msg: &WireMessage,
-) -> Result<(), PushError> {
+    queue_guard: Option<&ReceiptQueueGuard<'_>>,
+) -> Result<(), WirePushError> {
+    let not_connected = |error| WirePushError::Push(PushError::NotConnected(error));
     if socket_path.as_os_str().is_empty() {
-        return Err(PushError::NotConnected(
+        return Err(not_connected(
             "claude route has no messaging socket".to_string(),
         ));
     }
     if !socket_path.exists() {
-        return Err(PushError::NotConnected(format!(
+        return Err(not_connected(format!(
             "claude socket {} does not exist",
             socket_path.display()
         )));
     }
-    let (kpath, key_json) =
-        read_claude_key(pid, socket_path, key_path).map_err(PushError::NotConnected)?;
-    let peer_token = claude_route::peer_token(&key_json).ok_or_else(|| {
-        PushError::NotConnected(format!("missing `peerToken` in {}", kpath.display()))
-    })?;
+    let (kpath, key_json) = read_claude_key(pid, socket_path, key_path).map_err(not_connected)?;
+    let peer_token = claude_route::peer_token(&key_json)
+        .ok_or_else(|| not_connected(format!("missing `peerToken` in {}", kpath.display())))?;
 
-    send_claude_socket_prompt(
+    let mut guard_error = None;
+    match send_claude_socket_prompt(
         socket_path,
         peer_token,
         &msg.sender_name,
         &format_push_message(msg),
-    )
+        || match arm_native_submission(queue_guard) {
+            Ok(_) => true,
+            Err(error) => {
+                guard_error = Some(error);
+                false
+            }
+        },
+    ) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(guard_error.expect("the write gate records its refusal")),
+        Err(PushError::NotConnected(error)) => Err(not_connected(error)),
+        Err(PushError::Failed(error)) => Err(WirePushError::NativeSubmissionUnconfirmed(error)),
+    }
 }
 
 fn send_claude_socket_prompt(
@@ -938,14 +1002,32 @@ fn send_claude_socket_prompt(
     token: &str,
     sender_name: &str,
     body: &str,
-) -> Result<(), PushError> {
+    before_write: impl FnOnce() -> bool,
+) -> Result<bool, PushError> {
     #[cfg(feature = "wire-test-isolation")]
     crate::test_isolation::ensure_socket(socket_path)
         .map_err(|e| PushError::NotConnected(e.to_string()))?;
-    let send = || claude_route::send_peer_prompt(socket_path, token, sender_name, body);
     #[cfg(test)]
-    let send = || tests::claude_peer_write_failure(socket_path).unwrap_or_else(send);
-    send().map_err(|error| match error {
+    let write_result = if tests::take_claude_peer_write_failure() {
+        tests::claude_peer_write_failure(socket_path, before_write)
+    } else {
+        claude_route::send_peer_prompt_before_write(
+            socket_path,
+            token,
+            sender_name,
+            body,
+            before_write,
+        )
+    };
+    #[cfg(not(test))]
+    let write_result = claude_route::send_peer_prompt_before_write(
+        socket_path,
+        token,
+        sender_name,
+        body,
+        before_write,
+    );
+    write_result.map_err(|error| match error {
         claude_route::PeerSocketError::Connect(e) => PushError::NotConnected(format!(
             "failed to connect to claude socket {}: {e}",
             socket_path.display()
@@ -1339,6 +1421,16 @@ fn run_vendor_cli_captured(
     env_removals: &[&str],
     kind: CliKind,
 ) -> std::io::Result<CapturedRun> {
+    prepare_vendor_cli_captured(cmd, vendor, extra, env_removals);
+    run_captured_with_timeout(cmd, cli_timeout(kind))
+}
+
+fn prepare_vendor_cli_captured(
+    cmd: &mut Command,
+    vendor: Option<AdapterKind>,
+    extra: &[(OsString, OsString)],
+    env_removals: &[&str],
+) {
     cmd.env_clear().envs(wire_cli_environment(vendor, extra));
     if vendor == Some(AdapterKind::Antigravity) {
         for key in SEND_MESSAGE_ENV_REMOVALS {
@@ -1348,7 +1440,6 @@ fn run_vendor_cli_captured(
     for key in env_removals {
         cmd.env_remove(key);
     }
-    run_captured_with_timeout(cmd, cli_timeout(kind))
 }
 
 fn wire_cli_environment(
@@ -1475,12 +1566,33 @@ fn capture_stream<R: std::io::Read + Send + 'static>(stream: Option<R>) -> Strea
 /// [`CAPTURE_DRAIN_GRACE`] after the child exits; a stream still open then (a grandchild holds
 /// the pipe) keeps the output that already arrived.
 fn run_captured_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<CapturedRun> {
+    run_captured_with_timeout_classified(cmd, timeout).map_err(|error| match error {
+        CapturedRunError::Spawn(error) | CapturedRunError::Wait(error) => error,
+    })
+}
+
+enum CapturedRunError {
+    Spawn(std::io::Error),
+    Wait(std::io::Error),
+}
+
+fn run_captured_with_timeout_classified(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> Result<CapturedRun, CapturedRunError> {
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let mut child = spawn_retrying_text_busy(cmd)?;
+    let mut child = spawn_retrying_text_busy(cmd).map_err(CapturedRunError::Spawn)?;
     let out = capture_stream(child.stdout.take());
     let err = capture_stream(child.stderr.take());
-    let status = wait_with_deadline(&mut child, timeout)?;
+    let status = match wait_with_deadline(&mut child, timeout) {
+        Ok(status) => status,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CapturedRunError::Wait(error));
+        }
+    };
     let drain_deadline = Instant::now() + CAPTURE_DRAIN_GRACE;
     Ok(CapturedRun {
         status,
@@ -2036,155 +2148,78 @@ fn terminal_turn_command(bin: &Path, cwd: Option<&Path>) -> Result<Command, Stri
     Ok(cmd)
 }
 
-fn resolve_agy_host_fallback_target(
-    persona: Option<&str>,
-    conversation_id: &str,
-) -> Option<String> {
-    fn push_persona(personas: &mut Vec<String>, raw: &str) {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty()
-            && !personas
-                .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
-        {
-            personas.push(trimmed.to_string());
-        }
-    }
-    let mut personas: Vec<String> = Vec::new();
-    if let Some(p) = persona {
-        push_persona(&mut personas, p);
-    }
-    if let Some(hint) = host_fallback_persona_hint(conversation_id) {
-        push_persona(&mut personas, hint);
-    }
-    if personas.is_empty() {
-        #[cfg(not(test))]
-        let route_path = Some(crate::identity::resolve_routes_path(
-            None,
-            std::env::var_os("FL_WIRE_ROUTES").as_deref(),
-            None,
-        ));
-        #[cfg(test)]
-        let route_path = std::env::var_os("FL_WIRE_ROUTES").map(PathBuf::from);
-        if let Some(path) = route_path {
-            let table = RouteTable::load(Some(&path));
-            for entry in table.entries.values() {
-                if matches!(
-                    &entry.route,
-                    VendorRoute::Agy {
-                        conversation_id: cid,
-                        ..
-                    } if cid == conversation_id
-                ) {
-                    push_persona(&mut personas, &entry.persona);
-                }
-            }
-        }
-    }
-    if personas.is_empty()
-        && let Some(home) = std::env::var_os("HOME")
-    {
-        let transcript = host_fallback_transcript_path(Path::new(&home), conversation_id);
-        if transcript.is_file()
-            && let Some(found) = crate::identity::scan_transcript_for_persona(&transcript, 50)
-        {
-            push_persona(&mut personas, &found);
-        }
-    }
-
-    let mut candidates: Vec<String> = Vec::new();
-    let mut push_candidate = |c: String| {
-        if !c.is_empty() && !candidates.contains(&c) {
-            candidates.push(c);
-        }
-    };
-    for p in &personas {
-        let lower = p.to_ascii_lowercase();
-        let mut titled = lower.clone();
-        if let Some(first) = titled.get_mut(0..1) {
-            first.make_ascii_uppercase();
-        }
-        push_candidate(format!("{titled}.{AGY_VENDOR_ID}"));
-        push_candidate(format!("{lower}.{AGY_VENDOR_ID}"));
-        push_candidate(titled);
-        push_candidate(lower);
-    }
-
-    for candidate in &candidates {
-        if let Some((_client, stream)) = resolve_live_host_session(candidate) {
-            return Some(stream.session.as_str().to_string());
-        }
-    }
-    None
-}
-
 fn deliver_to_agy_route(
-    persona: Option<&str>,
+    guard: Option<&ReceiptQueueGuard<'_>>,
     conversation_id: &str,
     ls_address: &Option<String>,
     csrf_token: &Option<String>,
     agentapi_exe: &Option<PathBuf>,
     title: &str,
     body: &str,
-) -> Result<(), String> {
-    let env_exe = std::env::var_os(AGENTAPI_EXE_ENV).map(PathBuf::from);
+) -> Result<(), WirePushError> {
+    let not_connected = |error| WirePushError::Push(PushError::NotConnected(error));
+    validate_agy_conversation_id(conversation_id).map_err(not_connected)?;
     let home = std::env::var_os("HOME").map(PathBuf::from);
+    let endpoint = crate::identity::admit_agy_writable_endpoint(
+        conversation_id,
+        ls_address.as_deref(),
+        csrf_token.as_deref(),
+        "send",
+        home.as_deref(),
+    )
+    .map_err(not_connected)?;
+    let target = SocketAddr::from(([127, 0, 0, 1], endpoint.port()));
+    let address = target.to_string();
+    let env_exe = std::env::var_os(AGENTAPI_EXE_ENV).map(PathBuf::from);
     let exe = resolve_agy_exe(agentapi_exe.as_deref(), env_exe.as_deref(), home.as_deref());
-    // Mock binaries (`FL_WIRE_AGY_BIN`) may target a port with no listener.
-    // Otherwise a dead route port must not clobber a live language server.
-    let trust_unverified = std::env::var_os("FL_WIRE_AGY_BIN").is_some();
-    let env_address = std::env::var(LS_ADDRESS_ENV).ok();
-    let env_token = std::env::var(CSRF_TOKEN_ENV).ok();
     let plan = AgentApiSendPlan::new(
         exe,
         conversation_id,
         title,
         body,
         AgentApiEndpoint {
-            address: ls_address.as_deref(),
-            csrf_token: csrf_token.as_deref(),
+            address: Some(&address),
+            csrf_token: Some(endpoint.token()),
         },
         AgentApiEndpoint {
-            address: env_address.as_deref(),
-            csrf_token: env_token.as_deref(),
+            address: None,
+            csrf_token: None,
         },
-        |address| trust_unverified || crate::identity::agy_ls_address_listening(address),
+        |candidate| candidate == address,
     );
 
     #[cfg(feature = "wire-test-isolation")]
-    crate::test_isolation::ensure_executable(&plan.executable).map_err(|err| err.to_string())?;
+    crate::test_isolation::ensure_executable(&plan.executable)
+        .map_err(|err| not_connected(err.to_string()))?;
     let mut cmd = Command::new(&plan.executable);
     cmd.args(&plan.args);
-    let run = match run_vendor_cli_captured(
+    prepare_vendor_cli_captured(
         &mut cmd,
         Some(AdapterKind::Antigravity),
         &plan.env_overrides,
         &plan.env_removals,
-        CliKind::Enqueue,
-    ) {
-        Ok(run) => run,
-        Err(e) => {
-            if std::env::var_os("FL_WIRE_TMUX_BIN").is_none()
-                && let Some(host_target) =
-                    resolve_agy_host_fallback_target(persona, conversation_id)
-            {
-                return deliver_via_tmux_paste_opts(&host_target, &sanitize_for_paste(body), true);
-            }
-            return Err(format!(
-                "failed to spawn {}: {e}",
-                plan.executable.display()
-            ));
-        }
-    };
-    if !run.status.success() {
-        if std::env::var_os("FL_WIRE_TMUX_BIN").is_none()
-            && let Some(host_target) = resolve_agy_host_fallback_target(persona, conversation_id)
-        {
-            return deliver_via_tmux_paste_opts(&host_target, &sanitize_for_paste(body), true);
-        }
-        return Err(failure_with_output(SEND_MESSAGE_LABEL, &run));
+    );
+    let armed = arm_native_submission(guard)?;
+    if let Err(error) = endpoint.check_target(&target) {
+        clear_unwritten_native_submission(guard, armed)?;
+        return Err(not_connected(error.to_string()));
     }
-    Ok(())
+    match run_captured_with_timeout_classified(&mut cmd, cli_timeout(CliKind::Enqueue)) {
+        Ok(run) if run.status.success() => Ok(()),
+        Ok(run) => Err(WirePushError::NativeSubmissionUnconfirmed(
+            failure_with_output(SEND_MESSAGE_LABEL, &run),
+        )),
+        Err(CapturedRunError::Spawn(error)) => {
+            clear_unwritten_native_submission(guard, armed)?;
+            Err(not_connected(format!(
+                "failed to spawn {}: {error}",
+                plan.executable.display()
+            )))
+        }
+        Err(CapturedRunError::Wait(error)) => Err(WirePushError::NativeSubmissionUnconfirmed(
+            format!("{SEND_MESSAGE_LABEL} did not confirm delivery: {error}"),
+        )),
+    }
 }
 
 fn deliver_to_host_cli_route(
@@ -7913,7 +7948,8 @@ pub fn dispatch_operator_prompt_to_route(
             let peer_token = claude_route::peer_token(&key_json)
                 .ok_or_else(|| format!("missing `peerToken` in {}", kpath.display()))?;
 
-            send_claude_socket_prompt(socket_path, peer_token, sender_name, body)
+            send_claude_socket_prompt(socket_path, peer_token, sender_name, body, || true)
+                .map(|_| ())
                 .map_err(String::from)
         }
         VendorRoute::Agy {
@@ -7922,28 +7958,15 @@ pub fn dispatch_operator_prompt_to_route(
             csrf_token,
             agentapi_exe,
             ..
-        } => {
-            let title = "[Operator Prompt via FerroDeck]";
-            // `/clear` and `/new` must reach Antigravity as the reset command.
-            // Every other body, including the reforge prompt, keeps the prefix.
-            let trimmed = body.trim();
-            let delivered_body = if matches!(trimmed, "/clear" | "/new") {
-                trimmed.to_string()
-            } else if body.starts_with("[Operator Prompt via FerroDeck") {
-                body.to_string()
-            } else {
-                format!("[Operator Prompt via FerroDeck — from {sender_name}]\n\n{body}")
-            };
-            deliver_to_agy_route(
-                None,
-                conversation_id,
-                ls_address,
-                csrf_token,
-                agentapi_exe,
-                title,
-                &delivered_body,
-            )
-        }
+        } => deliver_agy_operator_prompt(
+            conversation_id,
+            ls_address,
+            csrf_token,
+            agentapi_exe,
+            sender_name,
+            body,
+        )
+        .map_err(String::from),
         VendorRoute::Codex { .. } => {
             let binding = route.codex_binding().expect("matched the Codex variant");
             deliver_to_codex_route(binding, body, false, true)
@@ -7970,6 +7993,35 @@ pub fn dispatch_operator_prompt_to_route(
             push_webhook_operator_prompt(socket_path, sender_name, body).map_err(String::from)
         }
     }
+}
+
+fn deliver_agy_operator_prompt(
+    conversation_id: &str,
+    ls_address: &Option<String>,
+    csrf_token: &Option<String>,
+    agentapi_exe: &Option<PathBuf>,
+    sender_name: &str,
+    body: &str,
+) -> Result<(), WirePushError> {
+    // Native reset commands reach Antigravity verbatim; all other operator input
+    // retains its provenance prefix.
+    let trimmed = body.trim();
+    let delivered_body = if matches!(trimmed, "/clear" | "/new") {
+        trimmed.to_string()
+    } else if body.starts_with("[Operator Prompt via FerroDeck") {
+        body.to_owned()
+    } else {
+        format!("[Operator Prompt via FerroDeck — from {sender_name}]\n\n{body}")
+    };
+    deliver_to_agy_route(
+        None,
+        conversation_id,
+        ls_address,
+        csrf_token,
+        agentapi_exe,
+        "[Operator Prompt via FerroDeck]",
+        &delivered_body,
+    )
 }
 
 trait QueueGuardStore {
@@ -8138,6 +8190,30 @@ impl<'a> ReceiptQueueGuard<'a> {
             }
         }
     }
+}
+
+/// Arm only just before native mutation. An inactive legacy Store may still serve
+/// inbox reads and explicit acks, but it cannot authorize a recoverable push.
+fn arm_native_submission(guard: Option<&ReceiptQueueGuard<'_>>) -> Result<bool, WirePushError> {
+    match guard {
+        None => Ok(false),
+        Some(guard) => match guard.arm() {
+            Ok(true) => Ok(true),
+            Ok(false) => Err(WirePushError::NativeSubmissionGuardInactive),
+            Err(CodexQueueError::Guard(error)) => Err(error),
+            Err(_) => unreachable!("receipt arming only returns guard errors"),
+        },
+    }
+}
+
+fn clear_unwritten_native_submission(
+    guard: Option<&ReceiptQueueGuard<'_>>,
+    armed: bool,
+) -> Result<(), WirePushError> {
+    if let Some(guard) = guard.filter(|_| armed) {
+        guard.clear_after_no_spawn()?;
+    }
+    Ok(())
 }
 
 fn dispatch_to_route_for_recipient_with_push_error(
@@ -8799,12 +8875,14 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                 && matches!(updated.status, DeliveryStatus::Delivered | DeliveryStatus::Acked))
         {
             let mut hold = QueueGuardHold::new(&rcpt, Some(attempted_entry));
-            // Delivered with a live arm comes only from the native queue path.
-            // Proven no-spawn clears the arm before any terminal fallback.
+            // A lost receipt update after confirmed transport can still require
+            // exact acknowledgement before any further attempt.
             hold.uncertain_submission = exact_pending
                 && matches!(
                     pushed,
-                    Ok(DeliveryStatus::Delivered) | Err(WirePushError::CodexQueueUnconfirmed(_))
+                    Ok(DeliveryStatus::Delivered | DeliveryStatus::Acked)
+                        | Err(WirePushError::CodexQueueUnconfirmed(_)
+                            | WirePushError::NativeSubmissionUnconfirmed(_))
                 );
             report.queue_guard_hold = Some(hold);
         } else if !guard.armed.get()
@@ -10379,8 +10457,20 @@ mod tests {
         assert!(err.contains("no session id"), "{err}");
     }
 
+    fn enable_guard_for_test(store: &impl MessageStore, receipt: &DeliveryReceipt) {
+        assert_eq!(
+            store.arm_wire_queue_guard(receipt, true).unwrap(),
+            WireQueueGuardArm::Armed
+        );
+        assert!(
+            store
+                .clear_wire_queue_guard_after_no_spawn(receipt)
+                .unwrap()
+        );
+    }
+
     #[test]
-    fn claude_socket_dispatch_sends_auth_and_user_frame_and_acks_receipt() {
+    fn claude_socket_dispatch_preserves_unread_receipt_until_explicit_ack() {
         let tmp = TempDir::new().unwrap();
         let sock_path = tmp.path().join("claude.sock");
         let key_path = tmp.path().join("0.key");
@@ -10390,7 +10480,7 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
 
         let store = MemStore::default();
-        let (msg, _) = store
+        let (msg, receipts) = store
             .send_wire(SendWireArgs {
                 id: None,
                 sender_id: None,
@@ -10421,6 +10511,22 @@ mod tests {
             At::from_unix_millis(10),
         );
 
+        assert!(
+            dispatch_message_for_store(
+                &store,
+                &mut routes,
+                Some(tmp.path()),
+                &msg,
+                At::from_unix_millis(19),
+            )
+            .is_empty()
+        );
+        assert_eq!(socket_payload(&listener).as_deref(), Some(""));
+        assert_eq!(store.list_wire_receipts(&msg.id).unwrap()[0].attempts, 0);
+
+        let receipt = &receipts[0];
+        enable_guard_for_test(&store, receipt);
+
         let updated = dispatch_message_for_store(
             &store,
             &mut routes,
@@ -10429,7 +10535,21 @@ mod tests {
             At::from_unix_millis(20),
         );
         assert_eq!(updated.len(), 1);
-        assert_eq!(updated[0].status, DeliveryStatus::Acked);
+        assert_eq!(updated[0].status, DeliveryStatus::Delivered);
+        assert!(updated[0].acked_at.is_none());
+        assert_eq!(
+            store
+                .list_wire_inbox(&fl_core::ferrowire::WireFilter {
+                    recipient: Some("synthetic-recipient-a".into()),
+                    unread_only: true,
+                    thread_id: None,
+                    correlation_id: None,
+                    limit: None,
+                })
+                .unwrap()
+                .len(),
+            1,
+        );
         assert_eq!(updated[0].attempts, 1);
 
         let expected = format!(
@@ -10441,6 +10561,29 @@ mod tests {
             msg.id, msg.thread_id,
         );
         assert_eq!(socket_payload(&listener).unwrap(), expected);
+        assert!(
+            dispatch_message_for_store(
+                &store,
+                &mut routes,
+                Some(tmp.path()),
+                &msg,
+                At::from_unix_millis(21),
+            )
+            .is_empty()
+        );
+        assert!(socket_payload(&listener).is_none());
+        let acked = store
+            .update_wire_receipt_for_recipient_id(
+                &msg.id,
+                &receipt.recipient_id,
+                DeliveryStatus::Acked,
+                false,
+                At::from_unix_millis(22),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(acked.status, DeliveryStatus::Acked);
+        assert_eq!(acked.attempts, 1);
     }
 
     #[test]
@@ -11164,19 +11307,26 @@ mod tests {
         static FAIL_CLAUDE_PEER_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
+    pub(super) fn take_claude_peer_write_failure() -> bool {
+        FAIL_CLAUDE_PEER_WRITE.with(std::cell::Cell::take)
+    }
+
     pub(super) fn claude_peer_write_failure(
         socket: &Path,
-    ) -> Option<Result<(), claude_route::PeerSocketError>> {
+        before_write: impl FnOnce() -> bool,
+    ) -> Result<bool, claude_route::PeerSocketError> {
         use std::net::Shutdown;
 
-        FAIL_CLAUDE_PEER_WRITE.with(std::cell::Cell::take).then(|| {
-            let mut stream = UnixStream::connect(socket).expect("disposable peer should connect");
-            // Force a real write syscall to fail after connect without relying on peer timing.
-            stream.shutdown(Shutdown::Write).unwrap();
-            stream
-                .write_all(b"test peer frame")
-                .map_err(claude_route::PeerSocketError::Write)
-        })
+        let mut stream = UnixStream::connect(socket).expect("disposable peer should connect");
+        if !before_write() {
+            return Ok(false);
+        }
+        // Force a real write syscall to fail after connect without relying on peer timing.
+        stream.shutdown(Shutdown::Write).unwrap();
+        stream
+            .write_all(b"test peer frame")
+            .map(|()| true)
+            .map_err(claude_route::PeerSocketError::Write)
     }
 
     fn refuse_claude_fixture_connections(listener: UnixListener, socket: &Path) -> std::io::Error {
@@ -11216,6 +11366,7 @@ mod tests {
             let route = claude_route_with_record(tmp.path(), socket, "idle", "Wendy:@6.%12");
             let store = MemStore::default();
             let msg = claude_fallback_msg(&store, "synthetic-recipient-c");
+            enable_guard_for_test(&store, &store.list_wire_receipts(&msg.id).unwrap()[0]);
 
             let receipt = dispatch_one(route, tmp.path(), &store, &msg);
             let commands = fs::read_to_string(tmux_out).unwrap_or_default();
@@ -11787,8 +11938,9 @@ mod tests {
         let store = MemStore::default();
         let msg = claude_fallback_msg(&store, "synthetic-recipient-c");
 
+        enable_guard_for_test(&store, &store.list_wire_receipts(&msg.id).unwrap()[0]);
         let rcpt = dispatch_one(route, tmp.path(), &store, &msg);
-        assert_eq!(rcpt.status, DeliveryStatus::Acked);
+        assert_eq!(rcpt.status, DeliveryStatus::Delivered);
         assert_eq!(reader.join().unwrap().len(), 2);
         let cmds = fs::read_to_string(&tmux_out).unwrap_or_default();
         assert!(!cmds.contains("paste-buffer"), "{cmds}");
@@ -11952,8 +12104,10 @@ mod tests {
             socket_path.display()
         );
         assert_eq!(
-            push_claude_socket(0, &socket_path, Some(&key_path), &message).unwrap_err(),
-            PushError::NotConnected(expected.clone())
+            push_claude_socket(0, &socket_path, Some(&key_path), &message, None)
+                .unwrap_err()
+                .as_str(),
+            expected
         );
         assert_eq!(
             dispatch_operator_prompt_to_route(&route, "peer", "hello").unwrap_err(),
@@ -14810,7 +14964,7 @@ mod tests {
         crate::identity::DISCOVERIES.with(std::cell::Cell::get)
     }
 
-    fn mail_to(store: &MemStore, to: &str) -> WireMessage {
+    fn mail_to(store: &impl MessageStore, to: &str) -> WireMessage {
         store
             .send_wire(SendWireArgs {
                 id: None,
@@ -15560,6 +15714,7 @@ mod tests {
         });
         let store = MemStore::default();
         let msg = mail_to(&store, "synthetic-recipient-g");
+        enable_guard_for_test(&store, &store.list_wire_receipts(&msg.id).unwrap()[0]);
         let mut routes = RouteTable::default();
         let before = discoveries();
         let updated = dispatch_message_for_store(
@@ -15572,7 +15727,7 @@ mod tests {
         assert_eq!(discoveries(), before + 1);
         assert!(routes.get("synthetic-recipient-g").is_some());
         assert_eq!(updated.len(), 1, "{updated:?}");
-        assert_eq!(updated[0].status, DeliveryStatus::Acked);
+        assert_eq!(updated[0].status, DeliveryStatus::Delivered);
         let lines = handle.join().unwrap();
         assert!(lines[1].contains("discovery"), "{lines:?}");
     }
@@ -16056,6 +16211,7 @@ exit 1"#,
         );
         let err =
             deliver_to_agy_route(None, "conv-1", &None, &None, &Some(rpc), "t", "b").unwrap_err();
+        let err = err.as_str();
         assert!(err.starts_with("agy send-message exited with"), "{err}");
         assert!(err.contains("invalid CSRF token"), "{err}");
         assert!(err.contains("line two"), "{err}");
@@ -16063,6 +16219,7 @@ exit 1"#,
         let silent = write_script(tmp.path(), "silent-agy.sh", "exit 1");
         let err = deliver_to_agy_route(None, "conv-1", &None, &None, &Some(silent), "t", "b")
             .unwrap_err();
+        let err = err.as_str();
         assert_eq!(err, "agy send-message exited with exit status: 1");
 
         let noisy = write_script(
@@ -16072,6 +16229,7 @@ exit 1"#,
         );
         let err =
             deliver_to_agy_route(None, "conv-1", &None, &None, &Some(noisy), "t", "b").unwrap_err();
+        let err = err.as_str();
         assert!(err.ends_with("..."), "{err}");
         assert!(!err.contains("  "), "whitespace collapsed: {err}");
         assert!(
@@ -16217,6 +16375,7 @@ exit 1"#,
         let started = Instant::now();
         let err =
             deliver_to_agy_route(None, "conv-1", &None, &None, &Some(bin), "t", "b").unwrap_err();
+        let err = err.as_str();
         let took = started.elapsed();
         assert!(err.contains("rpc refused: bad token"), "{err}");
         assert!(took < Duration::from_secs(5), "bounded: {took:?}");
@@ -16914,7 +17073,7 @@ exit 1"#,
         let _no_csrf = EnvGuard::remove("ANTIGRAVITY_CSRF_TOKEN");
 
         deliver_to_agy_route(
-            Some("feira"),
+            None,
             "conv-feira-123",
             &None,
             &None,
@@ -16944,7 +17103,7 @@ exit 1"#,
     }
 
     #[test]
-    fn deliver_to_agy_route_falls_back_to_fl_host_pty_by_persona_instead_of_uuid() {
+    fn agy_send_failure_never_falls_back_to_the_persona_terminal() {
         use fl_host_proto::{
             ChildRecord, ChildState, ControllerLease, ExtensionRequest, ExtensionResponse,
             HostConfig, HostEndpoint, HostInstance, HostListener, HostRequest, HostResponse,
@@ -16990,6 +17149,7 @@ exit 1"#,
         let writes_srv = Arc::clone(&writes);
         let ep_srv = endpoint.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
         let server_thread = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -17003,7 +17163,11 @@ exit 1"#,
                     crate::test_isolation::register_unix_socket(listener.endpoint().socket_path())
                         .unwrap();
                 let _ = ready_tx.send(());
-                while let Ok(mut conn) = listener.accept().await {
+                loop {
+                    let mut conn = tokio::select! {
+                        accepted = listener.accept() => accepted.unwrap(),
+                        _ = &mut stop_rx => break,
+                    };
                     let summaries = summaries.clone();
                     let writes = Arc::clone(&writes_srv);
                     tokio::spawn(async move {
@@ -17074,80 +17238,34 @@ exit 1"#,
         let _routes = EnvGuard::set("FL_WIRE_ROUTES", &routes_path);
         let _home = EnvGuard::set("HOME", &home);
 
-        // 1. Direct deliver_to_agy_route with persona and UUID conversation_id falls back to Feira.antigravity.
-        deliver_to_agy_route(
-            Some("feira"),
+        let direct = deliver_to_agy_route(
+            None,
             conv_uuid,
             &None,
             &None,
             &Some(failing_agy),
             "title",
             "hello feira",
-        )
-        .unwrap();
-        let recorded = writes.lock().unwrap().clone();
-        assert_eq!(
-            recorded,
-            vec![
-                (
-                    "Feira.antigravity".to_string(),
-                    b"\x1b[200~hello feira\x1b[201~".to_vec()
-                ),
-                ("Feira.antigravity".to_string(), b"\r".to_vec()),
-            ]
         );
+        assert!(matches!(
+            direct,
+            Err(WirePushError::NativeSubmissionUnconfirmed(_))
+        ));
+        assert!(writes.lock().unwrap().is_empty());
 
-        // 2. dispatch_operator_prompt_to_route (where persona is resolved from the route table)
-        // also falls back to Feira.antigravity rather than the UUID conversation_id.
-        writes.lock().unwrap().clear();
-        dispatch_operator_prompt_to_route(&route, "owner", "prompt from deck").unwrap();
-        let recorded = writes.lock().unwrap().clone();
-        assert_eq!(recorded.len(), 2);
-        assert_eq!(recorded[0].0, "Feira.antigravity");
-        assert!(
-            String::from_utf8_lossy(&recorded[0].1).contains("prompt from deck"),
-            "got {:?}",
-            recorded[0].1
-        );
-        assert_eq!(
-            recorded[1],
-            ("Feira.antigravity".to_string(), b"\r".to_vec())
-        );
+        assert!(matches!(
+            push_operator_prompt_with_intent(
+                &route,
+                "owner",
+                "prompt from deck",
+                OperatorPromptIntent::Ordinary
+            ),
+            Err(OperatorPromptError::AntigravityUnconfirmed(_)),
+        ));
+        assert!(writes.lock().unwrap().is_empty());
 
-        for (persona, conversation_id, expected) in [
-            (Some("feira"), "other.AgY", Some("Feira.antigravity")),
-            (None, "other.AgY", Some("Other.antigravity")),
-            (None, "AgY:Feira", Some("Feira.antigravity")),
-            (None, "Feira.ANTIGRAVITY", Some("Feira.antigravity")),
-            (None, "agy-Feira", Some("Feira.antigravity")),
-            (None, "AGY-Feira", None),
-            (None, "agy-Feira:other", None),
-            (None, conv_uuid, Some("Feira.antigravity")),
-            (Some("other"), conv_uuid, Some("Other.antigravity")),
-            (Some("absent"), conv_uuid, None),
-        ] {
-            assert_eq!(
-                resolve_agy_host_fallback_target(persona, conversation_id).as_deref(),
-                expected,
-                "{persona:?} {conversation_id:?}",
-            );
-        }
-
-        let transcript = home.join(
-            ".gemini/antigravity-cli/brain/ trace-identity /.system_generated/logs/transcript.jsonl",
-        );
-        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
-        let identity = r#"{"type":"PLANNER_RESPONSE","content":"You are Feira. Continue."}"#;
-        fs::write(&transcript, format!("{}{identity}\n", "\n".repeat(50))).unwrap();
-        assert!(resolve_agy_host_fallback_target(None, " trace-identity ").is_none());
-        fs::write(&transcript, format!("{}{identity}\n", "\n".repeat(49))).unwrap();
-        assert!(resolve_agy_host_fallback_target(None, "trace-identity").is_none());
-        assert_eq!(
-            resolve_agy_host_fallback_target(None, " trace-identity ").as_deref(),
-            Some("Feira.antigravity")
-        );
-
-        drop(server_thread);
+        stop_tx.send(()).unwrap();
+        server_thread.join().unwrap();
     }
 
     #[test]
@@ -17281,6 +17399,211 @@ exit 1"#,
     }
 
     #[test]
+    fn codex_active_steer_requires_exact_guard_and_uncertainty_survives_store_reopen() {
+        use crate::codex_control::fake_server;
+        use fl_core::agent::{
+            AgentRole, AreaRecord, RegisterAgentArgs, RegistryEvent, RegistryEventKind,
+        };
+        use fl_core::store::AgentRegistry;
+        use fl_store::ferrostore::FerroStore;
+
+        let _tmux = TMUX_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _codex = CODEX_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for (guard_enabled, group) in [(false, false), (false, true), (true, false), (true, true)] {
+            let tmp = TempDir::new().unwrap();
+            let home = tmp.path().join(".codex");
+            fs::create_dir(&home).unwrap();
+            let _home = EnvGuard::set("CODEX_HOME", &home);
+            let _tmux = EnvGuard::set("FL_WIRE_TMUX_BIN", &tmp.path().join("unused"));
+            let (bin, queue_log) = fake_codex_queue_bin(tmp.path());
+            let _bin = EnvGuard::set("FL_WIRE_CODEX_BIN", &bin);
+            let (socket, server) = fake_server::spawn(tmp.path(), move |connection| {
+                connection.handshake();
+                connection.expect_json();
+                connection.send_text(r#"{"id":1,"result":{}}"#);
+                connection.expect_json();
+                assert_eq!(connection.expect_json()["method"], "thread/read");
+                connection.send_text(&serde_json::json!({"id":2,"result":{"thread":{
+                    "id":"active-thread", "sessionId":"s-1", "cliVersion":"0.166.0", "createdAt":1,
+                    "cwd":"/tmp", "ephemeral":false, "modelProvider":"openai", "path":null,
+                    "preview":"", "source":"cli", "status":{"type":"active","activeFlags":[]},
+                    "canAcceptDirectInput":true, "turns":[], "updatedAt":1
+                }}}).to_string());
+                assert_eq!(connection.expect_json()["method"], "thread/turns/list");
+                connection.send_text(
+                    r#"{"id":3,"result":{"data":[{"id":"current-turn","status":"inProgress","items":[],"itemsView":"notLoaded"}],"nextCursor":null,"backwardsCursor":null}}"#,
+                );
+                if guard_enabled {
+                    let write = connection.expect_json();
+                    assert_eq!(write["method"], "turn/steer");
+                    assert_eq!(write["params"]["expectedTurnId"], "current-turn");
+                    // Lose the response after reading the actual write.
+                } else {
+                    connection.drain_until_eof();
+                }
+            });
+            let _socket = EnvGuard::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+            let at = At::from_unix_millis(100);
+            let store_path = tmp.path().join("wire.fls");
+            let store = FerroStore::open(&store_path).unwrap();
+            let parent = AreaRecord::new("parent", None, "fixture", at.clone(), "fixture").unwrap();
+            let mut child =
+                AreaRecord::new("child", None, "fixture", at.clone(), "fixture").unwrap();
+            child.parent = Some("parent".into());
+            let event = |sequence, area| RegistryEvent {
+                event_id: fl_core::ids::seq_iri(sequence),
+                at: at.clone(),
+                by: "fixture".into(),
+                kind: RegistryEventKind::AreaUpsert(area),
+            };
+            store
+                .import_registry_events(&[event(1, parent), event(2, child)])
+                .unwrap();
+            assert_eq!(
+                store.format_version().unwrap(),
+                Some(fl_store::FORMAT_WITH_AREA_PARENT)
+            );
+
+            let msg = if group {
+                for name in ["resident", "bystander"] {
+                    store
+                        .register_agent(RegisterAgentArgs {
+                            display_name: name.into(),
+                            email: None,
+                            project: "child".into(),
+                            role: AgentRole::Assistant,
+                            extra_areas: vec![],
+                            create_area: false,
+                            replace: false,
+                            at: at.clone(),
+                            by: "fixture".into(),
+                        })
+                        .unwrap();
+                }
+                store
+                    .send_wire(SendWireArgs {
+                        id: None,
+                        sender_id: None,
+                        sender_name: "fixture".into(),
+                        sender_host: None,
+                        to: WireAddress::All,
+                        kind: MessageKind::Mail,
+                        urgency: MessageUrgency::Normal,
+                        durable: true,
+                        subject: "active Codex group delivery".into(),
+                        body: "body".into(),
+                        reply_to: None,
+                        thread_id: None,
+                        deadline_at: None,
+                        at: at.clone(),
+                    })
+                    .unwrap()
+                    .0
+            } else {
+                mail_to(&store, "resident")
+            };
+
+            let mut routes = RouteTable::default();
+            routes.upsert_explicit("resident", codex_route("active-thread"), at.clone());
+            let mut report = DispatchReport {
+                allow_queue_guard_raise: Some(guard_enabled),
+                ..DispatchReport::default()
+            };
+            let (updated, _) = dispatch_message_selected_with_status(
+                &store,
+                &mut routes,
+                Some(tmp.path()),
+                &msg,
+                at.clone(),
+                None,
+                &mut report,
+                None,
+                None,
+                None,
+                |route, name, msg, guard, refusal| {
+                    let result = dispatch_to_route_for_recipient_with_push_error(
+                        route, name, msg, guard, refusal,
+                    );
+                    fs::write(
+                        home.join("session_index.jsonl"),
+                        r#"{"id":"replacement-thread","persona":"resident"}"#,
+                    )
+                    .unwrap();
+                    result
+                },
+            );
+            let steer_count = server
+                .join()
+                .unwrap()
+                .iter()
+                .filter(|frame| frame.opcode == 1 && frame.json()["method"] == "turn/steer")
+                .count();
+            assert_eq!(steer_count, usize::from(guard_enabled));
+            assert_eq!(report.route_dispatch_calls, 1);
+            assert_eq!(updated.len(), usize::from(guard_enabled));
+            assert_eq!(report.queue_guard_hold.is_some(), guard_enabled);
+            assert_eq!(report.queue_guard_deferred.is_some(), !guard_enabled);
+            assert_eq!(
+                store.format_version().unwrap(),
+                Some(if guard_enabled {
+                    fl_store::FORMAT_WITH_WIRE_QUEUE_GUARD
+                } else {
+                    fl_store::FORMAT_WITH_AREA_PARENT
+                })
+            );
+            drop(store);
+
+            let store = FerroStore::open(&store_path).unwrap();
+            let receipt = store
+                .list_wire_receipts(&msg.id)
+                .unwrap()
+                .into_iter()
+                .find(|receipt| receipt.recipient_name == "resident")
+                .unwrap();
+            assert_eq!(receipt.status, DeliveryStatus::Pending);
+            assert_eq!(receipt.attempts, u32::from(guard_enabled));
+            assert_eq!(store.wire_queue_guarded(&receipt).unwrap(), guard_enabled);
+            let unread = store
+                .list_wire_inbox(&WireFilter {
+                    recipient: Some("resident".into()),
+                    unread_only: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(unread[0].message.id, msg.id);
+            if guard_enabled {
+                routes.upsert_explicit("resident", codex_route("replacement-thread"), at.clone());
+                assert!(
+                    dispatch_message_for_store(
+                        &store,
+                        &mut routes,
+                        Some(tmp.path()),
+                        &msg,
+                        at.clone()
+                    )
+                    .is_empty()
+                );
+            }
+            assert!(!queue_log.exists());
+            let acked = store
+                .update_wire_receipt_for_recipient_id(
+                    &msg.id,
+                    &receipt.recipient_id,
+                    DeliveryStatus::Acked,
+                    false,
+                    at,
+                )
+                .unwrap()
+                .unwrap();
+            assert!(acked.acked_at.is_some());
+        }
+    }
+
+    #[test]
     fn codex_wire_dispatch_steers_busy_turn_and_queues_only_on_idle_or_no_active_turn() {
         use crate::codex_control::fake_server;
         let _lock = CODEX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -17320,6 +17643,7 @@ exit 1"#,
 
             let store = MemStore::default();
             let msg = mail_to(&store, "fiona");
+            enable_guard_for_test(&store, &store.list_wire_receipts(&msg.id).unwrap()[0]);
             let mut routes = RouteTable::default();
             routes.upsert_explicit(
                 "fiona",
@@ -17503,6 +17827,9 @@ exit 1"#,
 
             let store = MemStore::default();
             let msg = mail_to(&store, "fiona");
+            if status == "active" {
+                enable_guard_for_test(&store, &store.list_wire_receipts(&msg.id).unwrap()[0]);
+            }
             let mut routes = RouteTable::default();
             routes
                 .register_route_checked(crate::identity::RegisterRouteCheckArgs {
@@ -17588,7 +17915,12 @@ exit 1"#,
                 !out.exists(),
                 "refused steer on {status} route must never fall back to `codex queue`"
             );
-            assert_eq!(report.failure_stages, vec![FailureStage::TransportError]);
+            let expected_failure = if status == "active" {
+                FailureStage::UnresolvedReceiptStatus
+            } else {
+                FailureStage::TransportError
+            };
+            assert_eq!(report.failure_stages, [expected_failure]);
             assert_eq!(report.route_observations[0].native_refusal, refusal);
             let observation = serde_json::to_value(&report.route_observations[0]).unwrap();
             if refusal.is_some() {
@@ -17647,6 +17979,13 @@ exit 1"#,
             let store = std::sync::Arc::new(
                 fl_store::RedbStore::open(&tmp.path().join("daemon.redb")).unwrap(),
             );
+            if native_status == "active" {
+                let seed = mail_to(store.as_ref(), "guard-fixture");
+                enable_guard_for_test(
+                    store.as_ref(),
+                    &store.list_wire_receipts(&seed.id).unwrap()[0],
+                );
+            }
             let routes_path = tmp.path().join("routes.json");
             let daemon_sock = tmp.path().join("wire.sock");
             let mut daemon = spawn_daemon(
@@ -24232,116 +24571,19 @@ exit 1"#,
 
     #[cfg(unix)]
     #[test]
-    fn group_fanout_passes_member_persona_to_agy_route_delivery() {
+    fn group_agy_send_uncertainty_holds_only_the_attempted_receipt() {
         use fl_core::agent::{AgentRole, RegisterAgentArgs};
         use fl_core::store::AgentRegistry;
-        use fl_host_proto::{
-            ChildRecord, ChildState, ControllerLease, ExtensionRequest, ExtensionResponse,
-            HostConfig, HostEndpoint, HostInstance, HostListener, HostRequest, HostResponse,
-            InputState, SendOutcome, SessionEpoch, SessionId, SessionMode, SessionSummary,
-            SpawnKind, StreamId,
-        };
-        use fl_store::RedbStore;
-        use std::os::unix::fs::PermissionsExt;
-        use std::sync::Arc;
 
-        let _scrub = SCRUB_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _tmux_lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _agy = AGY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp = tempfile::tempdir().unwrap();
-        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-
-        let sock_path = tmp.path().join("fl-host.sock");
-        let endpoint = HostEndpoint::unix(&sock_path).unwrap();
-        let sid = SessionId::new("Felicia.antigravity").unwrap();
-        let summary = SessionSummary {
-            stream: StreamId {
-                host: HostInstance::new([3u8; 16]),
-                session: sid.clone(),
-                epoch: SessionEpoch(1),
-            },
-            mode: SessionMode::ReliablePipe,
-            state: ChildState::Running(ChildRecord {
-                pid: std::process::id(),
-                session: sid,
-                session_epoch: SessionEpoch(1),
-                kind: SpawnKind::Pipe,
-                input: InputState::Writable,
-                started_at_ms: 1000,
-                exit: None,
-                consumer_stalled: false,
-            }),
-            acked: 0,
-            latest: 0,
-            input: InputState::Writable,
-        };
-        let writes = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
-        let writes_srv = Arc::clone(&writes);
-        let ep_srv = endpoint.clone();
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let server_thread = std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            rt.block_on(async move {
-                let mut cfg = HostConfig::new(ep_srv);
-                cfg.minor = 1;
-                let mut listener = HostListener::bind(cfg).await.unwrap();
-                let _socket_fixture =
-                    crate::test_isolation::register_unix_socket(listener.endpoint().socket_path())
-                        .unwrap();
-                let _ = ready_tx.send(());
-                while let Ok(mut conn) = listener.accept().await {
-                    let summary = summary.clone();
-                    let writes = Arc::clone(&writes_srv);
-                    tokio::spawn(async move {
-                        while let Ok(req) = conn.recv().await {
-                            let HostRequest::Extended { id, request } = req else {
-                                break;
-                            };
-                            let resp = match request {
-                                ExtensionRequest::ListSessions => ExtensionResponse::Sessions {
-                                    records: vec![summary.clone()],
-                                },
-                                ExtensionRequest::ClaimController { .. } => {
-                                    ExtensionResponse::Controller {
-                                        lease: ControllerLease(1),
-                                        acked: 0,
-                                        latest: 0,
-                                    }
-                                }
-                                ExtensionRequest::Write { stream, bytes, .. } => {
-                                    writes.lock().unwrap().push((
-                                        stream.session.as_str().to_string(),
-                                        bytes.into_vec(),
-                                    ));
-                                    ExtensionResponse::Input {
-                                        outcome: SendOutcome::Written,
-                                    }
-                                }
-                                ExtensionRequest::CaptureOutput { .. } => {
-                                    ExtensionResponse::CapturedOutput {
-                                        text: String::new(),
-                                    }
-                                }
-                                _ => break,
-                            };
-                            if conn
-                                .respond(&HostResponse::Extended { id, response: resp })
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    });
-                }
-            });
-        });
-        ready_rx.recv().unwrap();
-
-        let store = RedbStore::open(&tmp.path().join("fanout.redb")).unwrap();
+        let tmp = TempDir::new().unwrap();
+        let calls = tmp.path().join("agy-calls");
+        let failing_agy = write_script(
+            tmp.path(),
+            "failing-agy.sh",
+            &format!("printf 'sent\\n' >> '{}'; exit 1", calls.display()),
+        );
+        let store = MemStore::default();
         for name in ["felicia", "felix"] {
             store
                 .register_agent(RegisterAgentArgs {
@@ -24353,72 +24595,65 @@ exit 1"#,
                     create_area: true,
                     replace: false,
                     at: At::from_unix_millis(10),
-                    by: "owner".into(),
+                    by: "fixture".into(),
                 })
                 .unwrap();
         }
-
-        let failing_agy = write_script(tmp.path(), "failing-agy.sh", "exit 1");
-        let routes_path = tmp.path().join("routes.json");
-        let mut routes = RouteTable::load(Some(&routes_path));
-        routes.upsert_explicit(
-            "felicia",
-            VendorRoute::Agy {
-                conversation_id: "019d0000-0000-7000-8000-00000000aaaa".into(),
-                ls_pid: None,
-                ls_address: None,
-                csrf_token: None,
-                agentapi_exe: Some(failing_agy),
-            },
-            At::from_unix_millis(20),
-        );
-
-        // Intentionally do NOT save `routes` to `FL_WIRE_ROUTES`: `deliver_to_agy_route`
-        // must receive `Some("felicia")` directly from `rcpt.recipient_name` on `@all` fan-out!
-        let _no_tmux = EnvGuard::remove("FL_WIRE_TMUX_BIN");
-        let _no_disable = EnvGuard::remove("FL_WIRE_DISABLE_HOST_DISCOVERY");
-        let _no_routes = EnvGuard::remove("FL_WIRE_ROUTES");
-        let _sock = EnvGuard::set("FL_HOST_SOCK", &sock_path);
-
-        let (msg, _) = store
-            .send_wire(fl_core::ferrowire::SendWireArgs {
+        let route = VendorRoute::Agy {
+            conversation_id: "019d0000-0000-7000-8000-00000000aaaa".into(),
+            ls_pid: None,
+            ls_address: None,
+            csrf_token: None,
+            agentapi_exe: Some(failing_agy),
+        };
+        let mut routes = RouteTable::default();
+        let at = At::from_unix_millis(20);
+        routes.upsert_explicit("felicia", route, at.clone());
+        let (msg, receipts) = store
+            .send_wire(SendWireArgs {
                 id: None,
                 sender_id: None,
-                sender_name: "felix".into(),
-                sender_host: Some("node-a".into()),
-                to: fl_core::ferrowire::WireAddress::All,
-                kind: fl_core::ferrowire::MessageKind::Mail,
-                urgency: fl_core::ferrowire::MessageUrgency::Normal,
+                sender_name: "fixture".into(),
+                sender_host: None,
+                to: WireAddress::All,
+                kind: MessageKind::Mail,
+                urgency: MessageUrgency::Normal,
                 durable: true,
                 subject: "council ping".into(),
                 body: "hello group".into(),
                 reply_to: None,
                 thread_id: None,
                 deadline_at: None,
-                at: At::from_unix_millis(30),
+                at: at.clone(),
             })
             .unwrap();
+        assert_eq!(receipts.len(), 2);
 
-        let updated = dispatch_message_for_store(
-            &store,
-            &mut routes,
-            Some(tmp.path()),
-            &msg,
-            At::from_unix_millis(40),
-        );
+        let dispatch = |routes: &mut RouteTable| {
+            dispatch_message_for_store(&store, routes, Some(tmp.path()), &msg, at.clone())
+        };
+        assert!(dispatch(&mut routes).is_empty());
+        assert!(!calls.exists());
+        enable_guard_for_test(&store, &receipts[0]);
+
+        let updated = dispatch(&mut routes);
         assert_eq!(updated.len(), 1);
         assert_eq!(updated[0].recipient_name, "felicia");
-        assert_eq!(updated[0].status, DeliveryStatus::Acked);
-
-        let recorded = writes.lock().unwrap().clone();
-        assert_eq!(recorded.len(), 2);
-        assert_eq!(recorded[0].0, "Felicia.antigravity");
-        assert!(
-            String::from_utf8_lossy(&recorded[0].1).contains("hello group"),
-            "expected group body delivered to Felicia.antigravity via persona fallback: {:?}",
-            recorded[0].1
+        assert_eq!(
+            (updated[0].status, updated[0].attempts),
+            (DeliveryStatus::Pending, 1)
         );
-        drop(server_thread);
+        assert!(store.wire_queue_guarded(&updated[0]).unwrap());
+        let other = store
+            .list_wire_receipts(&msg.id)
+            .unwrap()
+            .into_iter()
+            .find(|receipt| receipt.recipient_name == "felix")
+            .unwrap();
+        assert!(other.is_unattempted());
+        assert!(!store.wire_queue_guarded(&other).unwrap());
+        assert!(dispatch(&mut routes).is_empty());
+        assert_eq!(fs::read_to_string(calls).unwrap().lines().count(), 1);
     }
 
     #[test]
@@ -26824,6 +27059,7 @@ exit 1"#,
             write_session("initial-session", &first_path);
 
             let msg = mail_to(&store, "resident");
+            enable_guard_for_test(&store, &store.list_wire_receipts(&msg.id).unwrap()[0]);
             let mut routes = RouteTable::default();
             let mut report = DispatchReport::default();
             let admissions = std::cell::RefCell::new(Vec::new());
@@ -26859,12 +27095,27 @@ exit 1"#,
             );
             assert_eq!(
                 routes.get("resident").unwrap().route.session_identity(),
-                Some(("claude", "replacement-session"))
+                Some((
+                    "claude",
+                    if postconnect {
+                        "initial-session"
+                    } else {
+                        "replacement-session"
+                    }
+                ))
             );
             assert_eq!(attempted, Some(true));
             assert_eq!(updated.len(), 1);
             assert_eq!(updated[0].attempts, 1);
-            assert_eq!(admissions.into_inner(), [false, postconnect]);
+            let admissions = admissions.into_inner();
+            assert_eq!(
+                admissions,
+                if postconnect {
+                    &[false][..]
+                } else {
+                    &[false, false][..]
+                }
+            );
             let tmux_commands = fs::read_to_string(tmux_out).unwrap_or_default();
             assert!(!tmux_commands.contains("paste-buffer"), "{tmux_commands}");
             if let Some(first_listener) = first_listener {
@@ -26879,7 +27130,7 @@ exit 1"#,
                 stream.read_to_string(&mut input).unwrap();
                 assert!(input.contains(msg.id.as_str()));
                 assert_eq!(report.route_dispatch_calls, 2);
-                assert_eq!(updated[0].status, DeliveryStatus::Acked);
+                assert_eq!(updated[0].status, DeliveryStatus::Delivered);
             }
         }
     }

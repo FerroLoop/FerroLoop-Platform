@@ -695,6 +695,18 @@ pub fn steer_active_turn(
     timeout: Duration,
     check_socket: impl FnOnce(&Path) -> io::Result<()>,
 ) -> Result<CodexSteerAck, CodexSteerError> {
+    steer_active_turn_before_write(sock, thread_id, text, timeout, check_socket, || Ok(()))
+}
+
+/// Use the caller's admission guard after read-only preflight and before native input.
+pub fn steer_active_turn_before_write(
+    sock: &Path,
+    thread_id: &str,
+    text: &str,
+    timeout: Duration,
+    check_socket: impl FnOnce(&Path) -> io::Result<()>,
+    check_before_write: impl FnOnce() -> Result<(), CodexSteerError>,
+) -> Result<CodexSteerAck, CodexSteerError> {
     use CodexSteerRefusalReason as Reason;
     use CodexSteerStage as Stage;
     let deadline = Instant::now() + timeout;
@@ -769,7 +781,7 @@ pub fn steer_active_turn(
         thread_id,
         text,
         Conn::await_steering_response,
-        || Ok(()),
+        check_before_write,
     )
 }
 

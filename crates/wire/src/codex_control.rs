@@ -425,6 +425,22 @@ pub(crate) fn steer_active_turn(
     client::steer_active_turn(sock, thread_id, text, timeout, check_socket)
 }
 
+pub(crate) fn steer_active_turn_before_write(
+    sock: &Path,
+    thread_id: &str,
+    text: &str,
+    before_write: impl FnOnce() -> Result<(), CodexSteerError>,
+) -> Result<CodexSteerAck, CodexSteerError> {
+    client::steer_active_turn_before_write(
+        sock,
+        thread_id,
+        text,
+        STEER_TIMEOUT,
+        check_socket,
+        before_write,
+    )
+}
+
 pub use client::CodexQueueAddRefusal;
 pub(crate) use client::{CodexExactPromptAck, CodexExactPromptError, CodexExactPromptIntent};
 

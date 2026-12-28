@@ -10352,6 +10352,20 @@ mod tests {
         let screen_state = &host.screen;
         let listener = &host.listener;
         let (first, since) = hold_recovery_mail(&inner);
+        let first_receipt = inner.store.list_wire_receipts(&first).unwrap().remove(0);
+        assert_eq!(
+            inner
+                .store
+                .arm_wire_queue_guard(&first_receipt, true)
+                .unwrap(),
+            fl_core::ferrowire::WireQueueGuardArm::Armed,
+        );
+        assert!(
+            inner
+                .store
+                .clear_wire_queue_guard_after_no_spawn(&first_receipt)
+                .unwrap()
+        );
         let admit_tail = |n| {
             let (response, _) = inner.handle_local_request(LocalRequest::Send {
                 args: SendWireArgs {
@@ -10521,7 +10535,11 @@ mod tests {
         for id in [&second, &third] {
             assert_eq!(
                 inner.store.list_wire_receipts(id).unwrap()[0].status,
-                DeliveryStatus::Acked
+                if exhaust_busy_parks && id == &second {
+                    DeliveryStatus::Acked
+                } else {
+                    DeliveryStatus::Delivered
+                }
             );
         }
         assert_eq!(
@@ -19219,6 +19237,18 @@ printf '%s\n' "$3" >> '{}'
         let _slow_fixture = crate::test_isolation::register_executable(&slow).unwrap();
 
         let store = Arc::new(RedbStore::open(&tmp.path().join("s.redb")).unwrap());
+        let (_, fixture) = store
+            .send_wire(mail("guard-fixture", "initialize exact guard"))
+            .unwrap();
+        assert_eq!(
+            store.arm_wire_queue_guard(&fixture[0], true).unwrap(),
+            fl_core::ferrowire::WireQueueGuardArm::Armed,
+        );
+        assert!(
+            store
+                .clear_wire_queue_guard_after_no_spawn(&fixture[0])
+                .unwrap()
+        );
         let cfg = test_config(tmp.path(), "slow");
         let sock = cfg.socket_path.clone();
         let _daemon = spawn_daemon(Arc::clone(&store), cfg).unwrap();

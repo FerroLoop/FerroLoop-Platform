@@ -16,7 +16,7 @@ Everything else was either read in the code or observed on the host.
 | --- | --- |
 | Launch | `agy <posture flags> --remote-control [--model <base>-<low/medium/high>] --prompt-interactive "<hydration prompt>"` in an fl-host PTY. There is no resume flag. |
 | Language server | Every `agy` process runs **one language server inside its own process**, on two random loopback ports (gRPC and HTTP). There is no shared server. |
-| Delivery | One `agy agentapi send-message --title=<t> <conversation_id> <body>` per message. It returns in about 0.1 s after queuing; the queued message runs after the current turn. If the command fails, FerroLoop falls back to a bracketed paste into the PTY. |
+| Delivery | One `agy agentapi send-message --title=<t> <conversation_id> <body>` per message. It returns in about 0.1 s after queuing. FerroWire records successful queuing as `Delivered` and keeps the message unread until acknowledgment. A possible send with no confirmation is held for reconciliation. |
 | Restart | Always a **fresh conversation**. Context is lost; only the FerroState handoff carries over. `agy --conversation <id>` *can* resume with context, but FerroLoop does not use it. |
 | Decommission and remodel | FerroLoop deletes the conversation on the language server (`DeleteCascadeTrajectory`). Brain files stay on disk. |
 | Self-update | `agy` replaces itself in place (same pid, `execve` of a renamed `.old` binary). The relaunch starts a **new conversation** and leaves stale state behind (see [Self-update](#self-update)). |
@@ -140,9 +140,9 @@ Code: `dispatcher.rs:1378-1497`.
 - **The command.** FerroWire runs `<agentapi exe> agentapi send-message --title=<title> <conversation_id> <body>`.
 - **Its environment.** The child gets an allow-list of `GEMINI_*`, `GOOGLE_*`, `ANTIGRAVITY_*` and `AGY_*` variables, plus the route's `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN`.
 - **Timing.** The command returns after queuing. The message runs when the current turn ends.
-- **The language server matters.** Whichever language server the address names takes the message. **If it is not the server that runs the conversation, it loads the conversation and runs a turn itself, headless.** The reply never appears in the agent's session. With no address the command fails ("ANTIGRAVITY_LS_ADDRESS is not set"); with no csrf it fails as unauthenticated.
-- **Fallback.** On a non-zero exit or a 60 s timeout, FerroWire pastes the body into the fl-host PTY (`dispatcher.rs:1283-1376`).
-- **No busy handling.** There is no busy, hold or settle logic for Antigravity.
+- **Native ownership.** Wire checks that the exact conversation owns the loopback language server and uses its registered address and token together. It rechecks the same owner after arming the receipt, just before starting the command.
+- **Unconfirmed send.** A nonzero exit or a timeout after the child starts leaves the exact Wire receipt pending for reconciliation. It suppresses automatic re-send, including a re-send through a PTY. A proven spawn failure permits fresh route discovery.
+- **Store compatibility.** Native Antigravity Wire push requires the exact receipt guard from Store schema 11. Schema 10 keeps the message readable and eligible for explicit acknowledgment. An upgrade to schema 11 requires the existing `FL_WIRE_QUEUE_GUARD_ENABLE=1` opt-in if the Store is still on an older schema.
 
 **Reset** sends `RevertToCascadeStep` to step 0 and truncates the transcripts. **Interrupt**
 sends `CancelCascadeInvocation`. Both use the exact route's verified listener and its registered
@@ -226,7 +226,7 @@ Each gap links to its issue. Gap 12 has no issue yet.
 | 5 | Medium | Processes started in the same second can share a log file, which makes manual diagnostics ambiguous. FerroLoop does not use `--log-file`. | #489 |
 | 7 | Medium | Model switches made inside the session are not stored on the hosted record; FerroDeck's switch is override-only; the FerroDeck settings modal offers `xhigh`, which the hub refuses. | #492 |
 | 8 | Medium | `fl vault install --user` / `fl state install --user` write `~/.gemini/antigravity-cli/mcp_config.json`, which `agy` does not read, and replace a file that does not parse with `{}`. | #492 |
-| 9 | Low | The PTY fallback after a failed `send-message` has no idempotency check. Now that `send-message` is known to return at once, the risk is limited to errors after queuing. | #492 |
+| 9 | Resolved | A possible `send-message` submission holds the exact receipt for reconciliation. No other terminal receives a retry. | #492 |
 | 11 | Low | `runtime_matrix` counts sessions with adapter `agy`, but sessions are labelled `antigravity`, so it always shows 0 (`runtime_matrix.rs:789-798`). | #492 |
 | 12 | Low | The csrf token is stored in plain text in `routes.json`. | — |
 | 13 | Low | The FerroDeck spin-up preview shows wrong Antigravity flags and paths (`--yolo`, `~/.gemini/antigravity/settings.json`, `terminalAutoExecutionPolicy`). | #492 |
