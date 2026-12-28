@@ -6,6 +6,8 @@ mod doctor;
 mod hosted_launch;
 mod mcp;
 mod startup;
+#[cfg(unix)]
+mod thread_permissions;
 
 pub use app_server::{
     CODEX_CONTROL_SOCKET_REL, CODEX_RPC_TIMEOUT, CodexThreadReadiness, archive_codex_target,

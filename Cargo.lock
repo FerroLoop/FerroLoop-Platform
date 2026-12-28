@@ -424,6 +424,7 @@ dependencies = [
  "ferrohost-codex-app-server-protocol",
  "ferrohost-codex-mcp-target",
  "ferrohost-codex-model-evidence",
+ "ferrohost-codex-permission-syntax",
  "ferrohost-codex-terminal",
  "ferrohost-contracts",
  "libc",

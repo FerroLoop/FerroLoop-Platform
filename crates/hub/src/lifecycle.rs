@@ -1446,7 +1446,7 @@ fn provision_supervisor_thread(
         previous.release_unbound_thread(env, &format!("codex:{persona}"))?;
     }
     let thread = adapter
-        .provision_hosted_thread(endpoint, cwd, persona, settings.0, settings.1)
+        .provision_hosted_thread(endpoint, cwd, persona, settings.0, settings.1, options)
         .map_err(|err| LifecycleError::PrerequisiteUnavailable {
             code: "codex_supervisor_thread_unavailable".into(),
             detail: bounded_prerequisite_detail(&err.to_string()),

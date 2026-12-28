@@ -12,6 +12,7 @@ pub use ferrohost_adapter_codex::{
     probe_codex_thread_readiness, resolve_codex_control_socket, steer_codex_turn,
     submit_codex_turn,
 };
+use ferrohost_contracts::VendorLaunchOptions;
 use fl_core::vendor_adapter::{
     Adapter, Launch, LaunchPrerequisiteRefusal, LaunchSignInIssue, Session, TeardownOutcome,
     TeardownTarget, VendorAdapterError, VendorConfigSpec, VendorDaemonLaunchEvidence,
@@ -157,9 +158,10 @@ impl VendorHostAdapter for CodexHostAdapter {
         persona: &str,
         model: Option<&str>,
         effort: Option<&str>,
+        options: &VendorLaunchOptions,
     ) -> Result<String, VendorAdapterError> {
         self.native()
-            .provision_hosted_thread(endpoint, cwd, persona, model, effort)
+            .provision_hosted_thread(endpoint, cwd, persona, model, effort, options)
     }
 
     fn prepare_bound_launch(

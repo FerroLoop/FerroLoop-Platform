@@ -21,6 +21,7 @@ toml.workspace = true
 [target.'cfg(unix)'.dependencies]
 base64.workspace = true
 ferrohost-codex-app-server-protocol = { path = "app-server-protocol" }
+ferrohost-codex-permission-syntax = { path = "permission-syntax" }
 libc.workspace = true
 ring.workspace = true
 sha2.workspace = true
