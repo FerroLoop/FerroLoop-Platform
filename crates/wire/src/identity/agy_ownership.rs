@@ -457,7 +457,11 @@ mod tests {
             |target| endpoint.check_target(target),
         );
         worker.join().unwrap();
-        assert!(result.unwrap_err().contains("revalidate the original"));
+        assert!(matches!(
+            result,
+            Err(ferrohost_antigravity_connect_rpc::control::RequestFailure::NotSubmitted(reason))
+                if reason.contains("revalidate the original")
+        ));
         assert!(replacement_lock.is_some());
         listener.set_nonblocking(true).unwrap();
         assert_eq!(

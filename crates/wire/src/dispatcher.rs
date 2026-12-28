@@ -13861,9 +13861,12 @@ mod tests {
         let address = Some(format!("  {}  ", listener.local_addr().unwrap()));
         let bad_token = Some("csrf\u{2003}token".into());
 
-        assert!(!reset_agy_cascade_in_place("conv-test", &address, &None).unwrap());
+        assert!(matches!(
+            reset_agy_cascade_in_place("conv-test", &address, &None),
+            Err(SessionResetError::NotSubmitted(_))
+        ));
         assert_eq!(
-            reset_agy_cascade_in_place("invalid/id", &address, &bad_token)
+            reset_agy_cascade_in_place("conv-test", &address, &bad_token)
                 .unwrap_err()
                 .to_string(),
             "antigravity reset csrf token is not a single header value"
@@ -13905,7 +13908,9 @@ mod tests {
             ),
         ] {
             let reset = reset_agy_cascade_in_place("exact-agy", &route_address, &route_token);
-            assert!(reset.unwrap_err().ends_with(expected));
+            assert!(
+                matches!(reset, Err(SessionResetError::NotSubmitted(reason)) if reason.ends_with(expected))
+            );
             let interrupt = InterruptPlan::AgyCancel {
                 conversation_id: "exact-agy".into(),
                 ls_address: route_address,
