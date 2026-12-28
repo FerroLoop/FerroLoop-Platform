@@ -187,7 +187,7 @@ paths = ["components/FerroHost/adapters/antigravity/model-evidence/**"]
 id = "ferrohost_antigravity_permission_syntax"
 title = "Antigravity Permission Syntax"
 kind = "crate"
-description = "Reads native permission settings, renders exact command settings and declares permission support"
+description = "Declares supported startup modes and renders session-only external-access settings"
 package = "ferrohost-antigravity-permission-syntax"
 paths = ["components/FerroHost/adapters/antigravity/permission-syntax/**"]
 

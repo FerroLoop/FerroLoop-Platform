@@ -173,8 +173,8 @@ compile(vendor: Vendor, facts: &VendorFacts, policy: &PermissionPolicy)
 ```
 
 `VendorFacts` is everything the caller knows: the `transport` (`pty`, `print`, `app_server`,
-`msp`), the `installed_version`, a set of `capabilities_proven`, three vendor-specific
-lists (`exact_commands` for Antigravity, `muse_profiles` for Muse, `sandbox_profile` for Grok),
+`msp`), the `installed_version`, a set of `capabilities_proven`, vendor-specific inputs
+(`muse_profiles` for Muse and `sandbox_profile` for Grok),
 and `remote_app_server` for Codex (the launch is a `codex --remote` client of the shared
 app-server; absent means `false`).
 A proven fact is one of: `interactive_ask`, `fs_enforcement_coverage`, `hard_deny(capability)`,
@@ -201,7 +201,7 @@ meaningful only for the `pty` transport.
 | Codex | `-a` approval policy and `-s` sandbox mode, kept split; `danger-full-access` only for `sandbox: off` | execpolicy `prefix_rule(pattern=[...], decision=allow\|prompt\|forbidden)`; `config.toml` for `writable_roots`, `network_access`, `web_search`; `-c sandbox_permissions=["disk-full-read-access"]` and `--search` |
 | Muse | `--approval-mode`, `--approval-judge off`; bypass is `--disable-approval`, or `--yolo` when the sandbox is also off; `--disable-sandbox` for `sandbox: off` | `--permission-profile` (a caller-verified profile) and `--sandbox-network restricted\|proxy-only\|enabled` |
 | Grok | `--permission-mode default\|acceptEdits\|auto\|plan\|bypassPermissions`; `--sandbox <profile>` from the facts | the Claude rule strings as `--allow` and `--deny`, plus a `Write(path)` beside each `Edit(path)` (not shown to be redundant on Grok); `--disable-web-search`; `--add-dir` |
-| Antigravity | `--mode accept-edits\|auto\|plan` (none for `ask`); `--dangerously-skip-permissions` for bypass | inline `--settings` JSON: `permissions.allow` with `command(<exact command>)` and `allowNonWorkspaceAccess` |
+| Antigravity | `--mode accept-edits\|auto\|plan` (none for `ask`); `--dangerously-skip-permissions` for bypass | inline `--settings` JSON: `allowNonWorkspaceAccess` |
 
 Notes on what degrades:
 
@@ -249,20 +249,25 @@ Notes on what degrades:
   allow degrades to `proxy-only`; the proxy's own allowlist governs and may be broader than the
   domains. Under `sandbox: off` no `--sandbox-network` is emitted: a domain allow is
   `unsupported` and the network ask default is listed in `plan.unenforced`. `--yolo` and `--disable-approval` come only from `bypass`.
-* **Antigravity.** A shell prefix or glob compiles by enumeration: only exact commands the caller
-  lists in `exact_commands` and that no deny or ask rule matches become `command(...)` entries
-  (matching work is capped in byte steps, and a request over the cap is refused as invalid facts);
-  everything else stays ask. One boolean stands for both external read and external write; it
-  is `true` only when both are allowed without a pattern. `artifactReviewPolicy` is left
-  unmanaged. The vendor has no native deny, so a deny is refused unless the facts prove
-  `hard_deny` for that capability. Posture `ask` emits no flag and `sandbox: off` has no flag,
-  so both receipts are `unsupported`: the vendor's default mode and sandbox govern.
+* **Antigravity.** Startup flags request Accept Edits, Auto, or Plan. Auto availability and
+  behavior depend on the account, terminal sandbox, and native settings. Plan carries no
+  read-only guarantee. Discovered sessions report no effective mode from the global
+  `toolPermission` setting. Explicit asks are refused because FerroLoop has no qualified
+  per-session prompt rule. Explicit denies require a `hard_deny` fact. Native `command(...)`
+  patterns match prefixes, so the legacy `exact_commands` field is still accepted and grants
+  no permissions. The shared external-access setting is `true` only when the policy allows
+  both external read and external write without a pattern. The receipt reports a tool-scoped
+  setting whose effect depends on the native mode, tool permission preset, sandbox, and rules.
+  The compiler requests `false` for one-sided or patterned allows and for omitted external
+  rules. Auto can still approve external reads and some writes without asking. The vendor
+  default mode and sandbox govern when there is no flag. `artifactReviewPolicy` stays
+  vendor-managed. [Antigravity CLI reference](https://antigravity.google/docs/cli/reference/)
 
 ## The fail-closed rules
 
-1. An **allow** with no exact native form is not granted. It never becomes an allow. The receipt
-   says whether the vendor falls back to a proven prompt channel (`interactive_ask`) or is
-   treated as denied.
+1. A native **allow** must stay within the requested scope. The receipt identifies any
+   narrower native form and its limits. When the compiler emits no allow, the receipt describes
+   the fallback, which may depend on the vendor's mode and settings.
 2. A **deny** with no native enforcement is refused (`CompileRefusal::UnenforceableDeny`), unless
    a strictly stronger native form exists; that form is used and receipted as
    `stricter_downgrade`. A deny never becomes an ask.
@@ -424,7 +429,8 @@ every vendor today is `workspace` ("Work in the project": posture `auto`, rule s
 * Muse: posture `on-request` with its judge as before, but no `--disable-sandbox` (the sandbox
   stays on) and `--sandbox-network enabled`. Its description says that commands can reach any
   host.
-* Antigravity: `allowNonWorkspaceAccess false`.
+* Antigravity: requests Auto when supported and `allowNonWorkspaceAccess=false`. Native Auto
+  can still approve reads and some writes outside the project without asking.
 
 The hosted record of each such agent stores the resolved permission (`launch_permission`, see
 below).

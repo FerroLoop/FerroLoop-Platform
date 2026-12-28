@@ -9,7 +9,6 @@ license.workspace = true
 ferrohost-allowance-window-evidence = { path = "../../components/FerroHost/adapters/allowance-window-evidence" }
 ferrohost-antigravity-model-evidence = { path = "../../components/FerroHost/adapters/antigravity/model-evidence" }
 ferrohost-antigravity-connect-rpc = { path = "../../components/FerroHost/adapters/antigravity/connect-rpc", features = ["trajectory-delete"] }
-ferrohost-antigravity-permission-syntax = { path = "../../components/FerroHost/adapters/antigravity/permission-syntax" }
 ferrohost-antigravity-route-evidence = { path = "../../components/FerroHost/adapters/antigravity/route-evidence" }
 ferrohost-antigravity-transcript-evidence = { path = "../../components/FerroHost/adapters/antigravity/transcript-evidence" }
 ferrohost-claude-model-evidence = { path = "../../components/FerroHost/adapters/claude/model-evidence" }

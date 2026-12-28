@@ -169,7 +169,7 @@ pub struct VendorFacts {
     pub installed_version: Option<String>,
     #[serde(default)]
     pub capabilities_proven: BTreeSet<ProvenFact>,
-    /// Antigravity only: exact commands that may be pre-seeded as `command(...)` allows.
+    /// Legacy exact-command candidates. Current compilers do not grant permissions from this list.
     #[serde(default)]
     pub exact_commands: Vec<String>,
     /// Muse only: verified permission profiles.

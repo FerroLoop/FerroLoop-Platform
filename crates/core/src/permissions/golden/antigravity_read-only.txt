@@ -1,1 +1,1 @@
-REFUSED: Antigravity cannot enforce `deny fs_write_workspace`: the vendor has no native deny for this capability
+REFUSED: Antigravity cannot enforce `deny fs_write_workspace`: no qualified session rule or proven external restriction enforces this deny

@@ -13,11 +13,10 @@
 //! |             | `approval_policy` + `sandbox_policy.type`; else `~/.codex/config.toml`              |
 //! |             | `approval_policy` + `sandbox_mode`                                                  |
 //! | Grok        | `~/.grok/config.toml` `[ui] yolo = true`, else `[ui] permission_mode`               |
-//! | Antigravity | `~/.gemini/antigravity-cli/settings.json` `toolPermission`                          |
+//! | Antigravity | No session-scoped mode evidence is read                                            |
 //! | Muse        | `~/.config/muse/settings.json` `permissions.default_profile`                        |
 
 use super::*;
-use ferrohost_antigravity_permission_syntax as antigravity_permissions;
 use ferrohost_claude_model_evidence::settings_path as claude_settings_path;
 use ferrohost_claude_settings_syntax::default_permission_mode as claude_default_permission_mode;
 use ferrohost_claude_transcript_evidence as claude_transcript;
@@ -70,7 +69,6 @@ pub(super) fn session_execution_mode(
         "claude" => claude_execution_mode(transcript_path.and_then(|p| files.raw(p)), home),
         "codex" => codex_execution_mode(transcript_path.and_then(|p| files.raw(p)), home),
         "grok" => grok_execution_mode(home),
-        "antigravity" => antigravity_execution_mode(home),
         "muse" => muse_execution_mode(home),
         _ => None,
     }
@@ -125,11 +123,6 @@ fn codex_execution_mode(transcript: Option<&str>, home: Option<&Path>) -> Option
 fn grok_execution_mode(home: Option<&Path>) -> Option<String> {
     let config = read_toml_file(&grok_config_path(home?))?;
     normalize_execution_mode(grok_permissions::configured_permission_mode(&config)?)
-}
-
-fn antigravity_execution_mode(home: Option<&Path>) -> Option<String> {
-    let settings = read_json_file(&antigravity_permissions::settings_path(home?))?;
-    normalize_execution_mode(antigravity_permissions::tool_permission(&settings)?)
 }
 
 fn muse_execution_mode(home: Option<&Path>) -> Option<String> {
@@ -492,13 +485,9 @@ mod tests {
     }
 
     #[test]
-    fn grok_antigravity_and_muse_report_only_what_their_config_states() {
+    fn grok_and_muse_report_only_what_their_config_states() {
         let home = TempDir::new().unwrap();
-        for f in [
-            grok_execution_mode,
-            antigravity_execution_mode,
-            muse_execution_mode,
-        ] {
+        for f in [grok_execution_mode, muse_execution_mode] {
             assert_eq!(f(Some(home.path())), None, "no config file");
             assert_eq!(f(None), None, "no home");
         }
@@ -535,22 +524,6 @@ mod tests {
         assert_eq!(
             grok_execution_mode(Some(home.path())).as_deref(),
             Some("accept-edits")
-        );
-
-        write(
-            home.path(),
-            ".gemini/antigravity-cli/settings.json",
-            r#"{"toolPermission":true,"permissions":{"toolPermission":"plan"}}"#,
-        );
-        assert_eq!(antigravity_execution_mode(Some(home.path())), None);
-        write(
-            home.path(),
-            ".gemini/antigravity-cli/settings.json",
-            r#"{"toolPermission":"Always-Proceed"}"#,
-        );
-        assert_eq!(
-            antigravity_execution_mode(Some(home.path())).as_deref(),
-            Some("always-proceed")
         );
 
         write(
@@ -650,7 +623,7 @@ mod tests {
     }
 
     #[test]
-    fn discovery_reads_grok_antigravity_and_muse_config_mode() {
+    fn discovery_reads_grok_and_muse_config_modes() {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path();
         write(home, ".grok/config.toml", "[ui]\nyolo = true\n");
@@ -683,23 +656,6 @@ mod tests {
 
         write(
             home,
-            ".gemini/antigravity-cli/settings.json",
-            r#"{"toolPermission":"always-proceed"}"#,
-        );
-        let identity = crate::latency_tests::write_agy_identity(home, "agy-mode-1", "ferris");
-        write_route(
-            home,
-            "ferris",
-            r#"{"kind":"agy","conversation_id":"agy-mode-1"}"#,
-        );
-        assert_eq!(
-            discover(home, true).execution_mode.as_deref(),
-            Some("always-proceed")
-        );
-
-        std::fs::remove_file(identity).unwrap();
-        write(
-            home,
             ".config/muse/settings.json",
             r#"{"permissions":{"default_profile":":unrestricted"}}"#,
         );
@@ -708,6 +664,25 @@ mod tests {
             discover(home, true).execution_mode.as_deref(),
             Some("unrestricted")
         );
+    }
+
+    #[test]
+    fn antigravity_global_setting_does_not_confirm_a_session_mode() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        write(
+            home,
+            ".gemini/antigravity-cli/settings.json",
+            r#"{"toolPermission":"always-proceed","agentMode":"auto"}"#,
+        );
+        crate::latency_tests::write_agy_identity(home, "agy-mode-1", "ferris");
+        write_route(
+            home,
+            "ferris",
+            r#"{"kind":"agy","conversation_id":"agy-mode-1"}"#,
+        );
+        let session = discover(home, true);
+        assert_eq!(session.execution_mode, None);
     }
 
     #[test]

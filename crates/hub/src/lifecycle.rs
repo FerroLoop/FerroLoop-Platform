@@ -14,6 +14,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use ferrohost_antigravity_connect_rpc::control::delete_trajectory;
+use ferrohost_antigravity_route_evidence::VENDOR_ID as ANTIGRAVITY_VENDOR_ID;
 use ferrohost_codex_config_syntax as codex_config;
 use ferrohost_muse_route_evidence::{
     is_shared_tmux_window_target as is_muse_window_target, shared_tmux_spawn_prefix,
@@ -38,7 +39,7 @@ use fl_wire::dispatcher::{
     push_operator_prompt_with_intent,
 };
 use fl_wire::hosted_recovery_notice;
-use fl_wire::identity::{RouteTable, VendorRoute, is_native_session_id};
+use fl_wire::identity::{RouteTable, VendorRoute, canonical_vendor_id, is_native_session_id};
 use fl_wire::vendor_adapter::{StartupPromptRule, VendorCliAdapter, VendorLaunchOptions};
 use serde::{Deserialize, Serialize};
 
@@ -10817,6 +10818,16 @@ fn require_manual_restart_authority(caller: Caller, by: &str) -> Result<(), Life
     Ok(())
 }
 
+fn validate_saved_restart_permission(
+    env: &LifecycleEnv<'_>,
+    record: &HostedSessionRecord,
+) -> Result<(), LifecycleError> {
+    let permission = record.launch_permission();
+    compile_launch_for(env, &record.vendor, &permission)
+        .map_err(|why| invalid_field(permission_field(&permission), &why))?;
+    Ok(())
+}
+
 /// Restart a saved hosted record with Owner authority and no configuration overrides.
 /// Selection is repeated under the lifecycle lock before any restart effects.
 pub fn restart_agent_session<S: StateStore + AgentRegistry + Catalog + MessageStore>(
@@ -11011,6 +11022,14 @@ where
                 "automatic restart requires runtime spawning".into(),
             ));
         }
+    }
+    // Older Antigravity records may contain permission rules the current CLI cannot enforce.
+    // Refuse those records before updating recovery or preserving the outgoing native history.
+    let antigravity = canonical_vendor_id(&record.vendor) == ANTIGRAVITY_VENDOR_ID;
+    if antigravity {
+        validate_saved_restart_permission(env, &record)?;
+    }
+    if automatic {
         let decision =
             classify_automatic_recovery(store, env.runtime, &mut record, &mut respawn_state, now)?;
         if !matches!(
@@ -11089,9 +11108,9 @@ where
         if record.hosted && vendor_has_runtime(&record.vendor) && env.spawn_runtime {
             env.runtime.preflight_spawn(&record.session_id)?;
         }
-        let permission = record.launch_permission();
-        compile_launch_for(env, &record.vendor, &permission)
-            .map_err(|why| invalid_field(permission_field(&permission), &why))?;
+        if !antigravity {
+            validate_saved_restart_permission(env, &record)?;
+        }
         Ok(config_home)
     })();
     let config_home = match preparation {
@@ -12321,6 +12340,17 @@ where
                 return Ok(());
             }
             let now = current_respawn_clock_ms();
+            if canonical_vendor_id(&fresh.vendor) == ANTIGRAVITY_VENDOR_ID
+                && let Err(err) = validate_saved_restart_permission(env, &fresh)
+            {
+                if should_log_auto_respawn_warning(&fresh.session_id, now) {
+                    eprintln!(
+                        "hub: warning ({} / {}): auto-respawn refused saved permission: {err}",
+                        fresh.persona, fresh.session_id
+                    );
+                }
+                return Ok(());
+            }
             let mut rstate = match load_hosted_respawn_state(&*guard, &record.session_id) {
                 Ok(state) => state,
                 Err(err) => {
@@ -22906,6 +22936,139 @@ mod tests {
         }
         std::fs::write(&path, content).unwrap();
         path
+    }
+
+    #[test]
+    fn antigravity_unenforceable_permission_refuses_spin_up_before_side_effects() {
+        use fl_core::permissions::{Capability, Effect, PermissionPolicy, Posture, SandboxChoice};
+        let store = MemStore::default();
+        let home = TempDir::new().unwrap();
+        let runtime = FakeRuntime::default();
+        let env = runtime.env(home.path());
+        let mut request = req("ada", "assistant", "antigravity");
+        request.posture = Posture::Plan;
+        request.permission_policy = Some(
+            PermissionPolicy::new(Posture::Plan, SandboxChoice::VendorDefault).rule(
+                Capability::FsWriteWorkspace,
+                Effect::Ask,
+                None,
+            ),
+        );
+
+        let error = spin_up(&store, &env, &request, "owner", Caller::Owner).unwrap_err();
+        assert!(matches!(error, LifecycleError::Invalid(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("ask fs_write_workspace"),
+            "{error}"
+        );
+        assert!(store.agent_by_name("ada").unwrap().is_none());
+        assert!(list_hosted_sessions(&store).unwrap().is_empty());
+        assert!(runtime.launches.borrow().is_empty());
+    }
+
+    fn antigravity_legacy_restart_record(home: &Path, status: &str) -> HostedSessionRecord {
+        use fl_core::permissions::{
+            Capability, Effect, LaunchPermission, PermissionPolicy, Posture, SandboxChoice,
+        };
+        let mut record = hosted_record("antigravity", "ada", status, false);
+        record.posture = Posture::Plan;
+        record.launch_permission = Some(LaunchPermission::Policy(
+            PermissionPolicy::new(Posture::Plan, SandboxChoice::VendorDefault).rule(
+                Capability::FsWriteWorkspace,
+                Effect::Ask,
+                None,
+            ),
+        ));
+        record.cwd = Some(home.display().to_string());
+        record.vendor_session_id = Some("4932fd65-2e3c-44b6-bbd9-18fd9c343c0b".into());
+        record.hydration_generation = Some("4932fd65-2e3c-44b6-bbd9-18fd9c343c0c".into());
+        record
+    }
+
+    #[test]
+    fn antigravity_unenforceable_saved_permission_leaves_manual_restart_untouched() {
+        let store = MemStore::default();
+        let home = TempDir::new().unwrap();
+        let runtime = FakeRuntime::default();
+        let env = runtime.env(home.path());
+        register(&store, "ada", "ferroloop", AgentRole::Assistant);
+        let mut record = antigravity_legacy_restart_record(home.path(), STATUS_RUNNING);
+        record.runtime_spawned = true;
+        runtime.add_session_windows(&[("Ada", "antigravity")]);
+        persist_hosted_session(&store, &record, "test").unwrap();
+        let revisions = store.state_revisions_after(0).unwrap().len();
+
+        assert!(matches!(
+            restart_agent_session(&store, &env, &record.session_id, "peer", Caller::Peer),
+            Err(LifecycleError::Forbidden(_))
+        ));
+        assert!(matches!(
+            restart_agent_session(&store, &env, &record.session_id, "owner", Caller::Owner),
+            Err(LifecycleError::Invalid(detail)) if detail.contains("ask fs_write_workspace")
+        ));
+        assert_eq!(store.state_revisions_after(0).unwrap().len(), revisions);
+        assert_eq!(
+            get_hosted_session_by_id(&store, &record.session_id).unwrap(),
+            Some(record)
+        );
+        assert!(runtime.calls.borrow().is_empty());
+        assert!(runtime.has_session_window("Ada:antigravity"));
+    }
+
+    #[test]
+    fn antigravity_unenforceable_saved_permission_leaves_automatic_recovery_untouched() {
+        let _reset = RecoveryFixtureReset;
+        let store = MemStore::default();
+        let home = TempDir::new().unwrap();
+        let runtime = FakeRuntime::default();
+        let env = runtime.env(home.path());
+        register(&store, "ada", "ferroloop", AgentRole::Assistant);
+        let mut record = antigravity_legacy_restart_record(home.path(), STATUS_STOPPED);
+        record.stop_reason = Some(STOP_REASON_RUNTIME_GONE.into());
+        persist_hosted_session(&store, &record, "test").unwrap();
+        let recovery = HostedRespawnState {
+            recovery_healthy_since_ms: Some(100),
+            ..Default::default()
+        };
+        save_hosted_respawn_state(&store, &record.session_id, &recovery, "test").unwrap();
+        let revisions = store.state_revisions_after(0).unwrap().len();
+        TEST_RESPAWN_NOW_MS.with(|clock| clock.set(Some(1_000)));
+
+        assert!(matches!(
+            restart_hosted_session(&store, &env, &record.session_id, AUTO_RESPAWN_ACTOR),
+            Err(LifecycleError::Invalid(detail)) if detail.contains("ask fs_write_workspace")
+        ));
+        assert_eq!(store.state_revisions_after(0).unwrap().len(), revisions);
+        for now in [2_000, 17_000] {
+            TEST_RESPAWN_NOW_MS.with(|clock| clock.set(Some(now)));
+            assert!(
+                reconcile_and_respawn_hosted_sessions(&store, &env)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(store.state_revisions_after(0).unwrap().len(), revisions);
+            assert_eq!(
+                load_hosted_respawn_state(&store, &record.session_id).unwrap(),
+                recovery
+            );
+            assert_eq!(
+                get_hosted_session_by_id(&store, &record.session_id)
+                    .unwrap()
+                    .as_ref(),
+                Some(&record)
+            );
+        }
+        assert!(runtime.calls.borrow().is_empty());
+        assert!(runtime.presence_calls.borrow().is_empty());
+        assert!(runtime.hosted_exit_lookups.borrow().is_empty());
+
+        record.launch_permission = None;
+        persist_hosted_session(&store, &record, "test").unwrap();
+        let restarted = reconcile_and_respawn_hosted_sessions(&store, &env).unwrap();
+        assert_eq!(restarted.len(), 1);
+        assert_eq!(restarted[0].record.session_id, record.session_id);
+        assert!(restarted[0].runtime_live);
+        assert_eq!(runtime.launches.borrow().len(), 1);
     }
 
     /// A Claude `--resume` launch carries the stored launch permission (#667): the restart

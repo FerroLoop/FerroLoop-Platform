@@ -1027,16 +1027,7 @@ fn allow_supported(v: Vendor, posture: Posture, cap: Capability, pat: &Option<Pa
             NetworkWeb => true,
             _ => false,
         },
-        Vendor::Antigravity => match cap {
-            ShellExec => match pat {
-                Some(Pattern::ArgvPrefix { argv }) => {
-                    argv == &["git".to_owned(), "status".to_owned()]
-                }
-                Some(Pattern::ShellGlob { .. }) => true,
-                _ => false,
-            },
-            _ => false,
-        },
+        Vendor::Antigravity => false,
     }
 }
 
@@ -1494,15 +1485,10 @@ fn an_ask_that_cannot_be_stated_withdraws_the_allows_it_would_lose_to() {
         "{rules}"
     );
     assert!(!rules.contains("decision=\"allow\""), "{rules}");
-    // Antigravity: matching commands leave the enumeration.
-    let mut f = facts(Vendor::Antigravity);
-    f.exact_commands = vec!["git status".into(), "git push".into()];
-    let a = compile(Vendor::Antigravity, &f, &p).unwrap();
-    let s = a.launch_args.iter().find(|x| x.starts_with('{')).unwrap();
-    assert!(
-        s.contains("command(git status)") && !s.contains("command(git push)"),
-        "{s}"
-    );
+    assert!(matches!(
+        refusal(Vendor::Antigravity, &p),
+        CompileRefusal::UnenforceableAsk { .. }
+    ));
     // An ask the sandbox cannot make a prompt at all is refused rather than run.
     let mut off = pol(
         Posture::Ask,
@@ -1784,36 +1770,69 @@ fn fixture_codex_mcp_is_classified_not_substituted() {
 }
 
 #[test]
+fn antigravity_reports_paired_external_allows_as_conditional_file_access() {
+    use Capability::*;
+    for posture in [Posture::Plan, Posture::Auto] {
+        let policy = pol(
+            posture,
+            &[
+                r(FsReadExternal, Effect::Allow, None),
+                r(FsWriteExternal, Effect::Allow, None),
+            ],
+        );
+        let plan = ok(Vendor::Antigravity, &policy);
+        assert!(pair(
+            &plan,
+            "--settings",
+            r#"{"allowNonWorkspaceAccess":true}"#
+        ));
+        for requested in ["allow fs_read_external", "allow fs_write_external"] {
+            let line = line_for(&plan, requested);
+            assert_eq!(line.native, ["allowNonWorkspaceAccess=true"]);
+            assert_eq!(line.class, ReceiptClass::ToolScopedEmulation);
+            assert_eq!(line.evidence, EvidenceClass::Documented);
+            assert!(line.note.contains("govern effective access"));
+        }
+    }
+}
+
+#[test]
+fn antigravity_external_allows_keep_narrow_rules_under_native_auto_permissions() {
+    use Capability::*;
+    let read = r(FsReadExternal, Effect::Allow, None);
+    let policy_options = [
+        vec![read.clone()],
+        vec![read, r(FsWriteExternal, Effect::Allow, ag("/opt/data/**"))],
+    ];
+    for facts in [
+        facts(Vendor::Antigravity),
+        facts(Vendor::Antigravity).with(ProvenFact::InteractiveAsk),
+    ] {
+        for rules in &policy_options {
+            let policy = pol(Posture::Auto, rules);
+            let plan = compile(Vendor::Antigravity, &facts, &policy).unwrap();
+            assert!(pair(
+                &plan,
+                "--settings",
+                r#"{"allowNonWorkspaceAccess":false}"#
+            ));
+            for rule in rules {
+                let line = line_for(&plan, &rule.describe());
+                assert_eq!(line.native, ["allowNonWorkspaceAccess=false"]);
+                assert_eq!(line.class, ReceiptClass::Unsupported);
+                assert!(line.note.contains("no rule-specific allow was emitted"));
+                assert!(
+                    line.note
+                        .contains("Auto can approve external reads and some writes")
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn fixture_mixed_external_read_and_write() {
     use Capability::*;
-    // Antigravity: one boolean for both.
-    let both = pol(
-        Posture::Ask,
-        &[
-            r(FsReadExternal, Effect::Allow, None),
-            r(FsWriteExternal, Effect::Allow, None),
-        ],
-    );
-    let a = ok(Vendor::Antigravity, &both);
-    assert!(
-        a.launch_args
-            .iter()
-            .any(|s| s.contains("\"allowNonWorkspaceAccess\":true"))
-    );
-    let one = pol(Posture::Ask, &[r(FsReadExternal, Effect::Allow, None)]);
-    let a = ok(Vendor::Antigravity, &one);
-    assert!(
-        a.launch_args
-            .iter()
-            .any(|s| s.contains("\"allowNonWorkspaceAccess\":false")),
-        "{:?}",
-        a.launch_args
-    );
-    assert!(
-        line_for(&a, "allow fs_read_external")
-            .note
-            .contains("also open the other")
-    );
     let mixed = pol(
         Posture::Ask,
         &[
@@ -1821,16 +1840,10 @@ fn fixture_mixed_external_read_and_write() {
             r(FsWriteExternal, Effect::Ask, None),
         ],
     );
-    let a = ok(Vendor::Antigravity, &mixed);
-    assert!(
-        a.launch_args
-            .iter()
-            .any(|s| s.contains("\"allowNonWorkspaceAccess\":false"))
-    );
-    assert_eq!(
-        line_for(&a, "allow fs_read_external").class,
-        ReceiptClass::StricterDowngrade
-    );
+    assert!(matches!(
+        refusal(Vendor::Antigravity, &mixed),
+        CompileRefusal::UnenforceableAsk { .. }
+    ));
     let deny = pol(
         Posture::Ask,
         &[
@@ -2003,19 +2016,11 @@ fn fixture_shell_writes_around_tool_rules() {
 }
 
 #[test]
-fn fixture_antigravity_enumeration() {
-    let mut f = facts(Vendor::Antigravity);
-    f.exact_commands = vec![
-        "git status".into(),
-        "git status -s".into(),
-        "git push".into(),
-        "git a;b".into(),
-        "gitx".into(),
-        "git  status".into(),
-        "npm test".into(),
-    ];
-    let p = pol(
-        Posture::Ask,
+fn antigravity_does_not_lower_exact_command_candidates_to_native_prefix_grants() {
+    let mut facts = facts(Vendor::Antigravity);
+    facts.exact_commands = vec!["git status".into(), "npm test".into()];
+    let policy = pol(
+        Posture::Auto,
         &[
             r(
                 Capability::ShellExec,
@@ -2026,22 +2031,96 @@ fn fixture_antigravity_enumeration() {
             r(Capability::ShellExec, Effect::Allow, None),
         ],
     );
-    let a = compile(Vendor::Antigravity, &f, &p).unwrap();
-    let s = a.launch_args.iter().find(|x| x.starts_with('{')).unwrap();
-    assert_eq!(
-        s,
-        r#"{"allowNonWorkspaceAccess":false,"permissions":{"allow":["command(git status)","command(git status -s)","command(npm test)"]}}"#
-    );
-    assert!(!s.contains("*"), "no prefix or glob is ever emitted");
-    assert_eq!(
-        line_for(&a, "allow shell_exec argv").class,
-        ReceiptClass::StricterDowngrade
-    );
-    assert!(
-        line_for(&a, "allow shell_exec argv")
-            .note
-            .contains("everything else stays ask")
-    );
+    let plan = compile(Vendor::Antigravity, &facts, &policy).unwrap();
+    assert!(pair(&plan, "--mode", "auto"));
+    assert!(pair(
+        &plan,
+        "--settings",
+        r#"{"allowNonWorkspaceAccess":false}"#
+    ));
+    for line in plan
+        .receipts
+        .iter()
+        .filter(|line| line.effect == Some(Effect::Allow))
+    {
+        assert_eq!(line.class, ReceiptClass::Unsupported, "{line:?}");
+        assert!(line.native.is_empty(), "{line:?}");
+        assert!(line.note.contains("match prefixes"), "{line:?}");
+    }
+}
+
+#[test]
+fn antigravity_refuses_explicit_asks_even_when_a_version_or_prompt_channel_is_known() {
+    use Capability::*;
+    let cases = [
+        (FsReadWorkspace, pg("src/**")),
+        (FsWriteWorkspace, pg("src/**")),
+        (FsReadExternal, ag("/opt/data/**")),
+        (FsWriteExternal, None),
+        (FsWriteProtected, class(PathClass::Git)),
+        (ShellExec, argv(&["git", "status"])),
+        (NetworkWeb, dom("a.example.com")),
+        (McpToolCall, mcp("server", None)),
+    ];
+    for version in [None, Some("1.5.0"), Some("1.6.4")] {
+        let mut facts = facts(Vendor::Antigravity).with(ProvenFact::InteractiveAsk);
+        facts.installed_version = version.map(str::to_owned);
+        for posture in [
+            Posture::Ask,
+            Posture::AcceptEdits,
+            Posture::Auto,
+            Posture::Plan,
+        ] {
+            for (capability, pattern) in &cases {
+                let rule = r(*capability, Effect::Ask, pattern.clone());
+                let policy = pol(posture, std::slice::from_ref(&rule));
+                let result = compile(Vendor::Antigravity, &facts, &policy);
+                if posture == Posture::Auto
+                    || (posture == Posture::AcceptEdits
+                        && matches!(
+                            capability,
+                            FsWriteWorkspace | FsWriteExternal | FsWriteProtected
+                        ))
+                {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(CompileRefusal::InvalidPolicy(PolicyError::PostureDisablesChecks {
+                                posture: reported, capability: rejected,
+                            })) if reported == posture && rejected == *capability
+                        ),
+                        "{result:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(CompileRefusal::UnenforceableAsk { ref rule, .. })
+                                if *rule == policy.rules[0].describe()
+                        ),
+                        "{result:?}"
+                    );
+                }
+            }
+        }
+        let plan = compile(Vendor::Antigravity, &facts, &pol(Posture::Auto, &[])).unwrap();
+        assert!(pair(&plan, "--mode", "auto"));
+        let mode = line_for(&plan, "posture Auto");
+        assert_eq!(mode.evidence, EvidenceClass::Documented);
+        assert!(mode.note.contains("account"));
+        for (capability, _) in &cases {
+            if *capability != FsWriteProtected {
+                assert!(
+                    plan.unenforced.contains(&UnenforcedItem {
+                        capability: *capability,
+                        vendor: Vendor::Antigravity,
+                        kind: Effect::Ask,
+                    }),
+                    "{capability:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -3169,34 +3248,7 @@ fn muse_filesystem_rules_preserve_proof_and_profile_precedence() {
 }
 
 #[test]
-fn pathological_shell_globs_finish_at_once() {
-    let started = std::time::Instant::now();
-    let glob = "*a*a*a*a*a*a*a*b";
-    let mut f = facts(Vendor::Antigravity);
-    f.exact_commands = vec![
-        "a".repeat(500),
-        format!("{}b", "a".repeat(499)),
-        "a".repeat(8),
-    ];
-    let p = pol(
-        Posture::Ask,
-        &[r(Capability::ShellExec, Effect::Allow, sg(glob))],
-    );
-    let plan = compile(Vendor::Antigravity, &f, &p).unwrap();
-    let s = plan
-        .launch_args
-        .iter()
-        .find(|a| a.starts_with('{'))
-        .unwrap();
-    assert!(
-        s.contains(&format!("command({}b)", "a".repeat(499)))
-            && !s.contains(&format!("command({})", "a".repeat(500)))
-    );
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(2),
-        "took {:?}",
-        started.elapsed()
-    );
+fn shell_globs_have_a_bounded_star_count() {
     // The star count is bounded by the grammar.
     let nine = "*a".repeat(MAX_SHELL_GLOB_STARS + 1);
     assert!(matches!(
@@ -3215,22 +3267,6 @@ fn pathological_shell_globs_finish_at_once() {
         .normalized()
         .is_ok()
     );
-    // Work across all commands is bounded: too many (rule, command) pairs is refused, not run.
-    let mut many = facts(Vendor::Antigravity);
-    many.exact_commands = (0..1024).map(|i| format!("cmd{i}")).collect();
-    let rules: Vec<Rule> = (0..230)
-        .map(|i| {
-            r(
-                Capability::ShellExec,
-                Effect::Allow,
-                sg(&format!("cmd{i}*")),
-            )
-        })
-        .collect();
-    assert!(matches!(
-        compile(Vendor::Antigravity, &many, &pol(Posture::Ask, &rules)),
-        Err(CompileRefusal::InvalidFacts(_))
-    ));
 }
 
 #[test]
@@ -3739,28 +3775,6 @@ fn ungated_ask_defaults_are_listed_and_never_refuse() {
     let item: UnenforcedItem =
         serde_json::from_str(r#"{"capability":"fs_write_protected","vendor":"codex"}"#).unwrap();
     assert_eq!(item.kind, Effect::Deny);
-}
-
-#[test]
-fn antigravity_match_work_is_bounded_in_byte_steps() {
-    // One long glob against many long commands is refused by the byte-step budget alone: the
-    // pair count (1024) is small.
-    let mut f = facts(Vendor::Antigravity);
-    f.exact_commands = (0..1024)
-        .map(|i| format!("{}{i}", "a".repeat(500)))
-        .collect();
-    let glob = format!("{}*", "a".repeat(400));
-    let p = pol(
-        Posture::Ask,
-        &[r(Capability::ShellExec, Effect::Allow, sg(&glob))],
-    );
-    assert!(matches!(
-        compile(Vendor::Antigravity, &f, &p),
-        Err(CompileRefusal::InvalidFacts(_))
-    ));
-    // A modest set is fine.
-    f.exact_commands.truncate(8);
-    assert!(compile(Vendor::Antigravity, &f, &p).is_ok());
 }
 
 // ---------------------------------------------------------------- review round: ask and boundary gaps

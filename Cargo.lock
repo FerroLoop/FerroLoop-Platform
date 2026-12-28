@@ -1143,7 +1143,6 @@ dependencies = [
  "ferrohost-allowance-window-evidence",
  "ferrohost-antigravity-connect-rpc",
  "ferrohost-antigravity-model-evidence",
- "ferrohost-antigravity-permission-syntax",
  "ferrohost-antigravity-route-evidence",
  "ferrohost-antigravity-transcript-evidence",
  "ferrohost-claude-model-evidence",
