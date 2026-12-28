@@ -14,7 +14,6 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use ferrohost_antigravity_connect_rpc::control::delete_trajectory;
-use ferrohost_antigravity_route_evidence::{CSRF_TOKEN_ENV, LS_ADDRESS_ENV};
 use ferrohost_codex_config_syntax as codex_config;
 use ferrohost_muse_route_evidence::{
     is_shared_tmux_window_target as is_muse_window_target, shared_tmux_spawn_prefix,
@@ -9580,7 +9579,8 @@ fn post_agy_delete_cascade_trajectory(
     )
 }
 
-/// Admit the recorded language-server address before issuing the native deletion request.
+/// Exercise the low-level RPC in loopback fixtures.
+#[cfg(test)]
 fn post_agy_delete_cascade_trajectory_with_timeout(
     ls_address: &str,
     csrf_token: Option<&str>,
@@ -9603,98 +9603,70 @@ fn delete_agy_cascade_trajectories(
     routes: &[VendorRoute],
     tombstone_ids: &[String],
 ) {
-    let mut route_ls_addr: Option<String> = None;
-    let mut route_csrf: Option<String> = None;
-    let mut cascade_ids: Vec<String> = Vec::new();
-    let mut found_agy_route = false;
-
+    let mut cascade_ids = Vec::new();
     for route in routes {
-        let VendorRoute::Agy {
-            conversation_id,
-            ls_address,
-            csrf_token,
-            ..
+        if let VendorRoute::Agy {
+            conversation_id, ..
         } = route
-        else {
-            continue;
-        };
-        found_agy_route = true;
-        push_tombstone(&mut cascade_ids, conversation_id);
-        if route_ls_addr.is_none()
-            && let Some(addr) = ls_address
-                .as_deref()
-                .map(|a| a.trim().to_string())
-                .filter(|a| !a.is_empty())
         {
-            route_ls_addr = Some(addr);
-            route_csrf = csrf_token
-                .as_deref()
-                .map(|t| t.trim().to_string())
-                .filter(|t| !t.is_empty());
+            push_tombstone(&mut cascade_ids, conversation_id);
         }
     }
-
-    let is_agy = found_agy_route || record.vendor.eq_ignore_ascii_case("antigravity");
-    if !is_agy {
+    if cascade_ids.is_empty() && !record.vendor.eq_ignore_ascii_case("antigravity") {
         return;
     }
     for id in tombstone_ids {
         push_tombstone(&mut cascade_ids, id);
     }
-    if cascade_ids.is_empty() {
-        return;
-    }
-
-    let (ls_addr, csrf) = match route_ls_addr {
-        Some(addr) => (Some(addr), route_csrf),
-        None if crate::discovery::agy_env_fallback_allowed(files.home_override) => {
-            let env_addr = std::env::var(LS_ADDRESS_ENV)
-                .ok()
-                .map(|a| a.trim().to_string())
-                .filter(|a| !a.is_empty());
-            let env_csrf = env_addr.as_ref().and_then(|_| {
-                std::env::var(CSRF_TOKEN_ENV)
-                    .ok()
-                    .map(|t| t.trim().to_string())
-                    .filter(|t| !t.is_empty())
-            });
-            (env_addr, env_csrf)
-        }
-        None => (None, None),
-    };
-
-    let Some(addr) = ls_addr else {
-        eprintln!(
-            "fl-hub: Antigravity DeleteCascadeTrajectory skipped for session `{}` (cascades {:?}): \
-             no language-server address recorded on route or environment; continuing teardown",
-            record.session_id, cascade_ids
-        );
-        return;
-    };
 
     let deadline = std::time::Instant::now() + AGY_DELETE_CASCADE_DEADLINE;
     for cascade_id in &cascade_ids {
+        let endpoint = routes.iter().find_map(|route| {
+            let VendorRoute::Agy {
+                conversation_id,
+                ls_address,
+                csrf_token,
+                ..
+            } = route
+            else {
+                return None;
+            };
+            if conversation_id != cascade_id {
+                return None;
+            }
+            fl_wire::identity::checked_agy_writable_endpoint_for_home(
+                cascade_id,
+                ls_address.as_deref(),
+                csrf_token.as_deref(),
+                "delete",
+                files.home_override,
+            )
+            .ok()
+        });
+        let Some((port, csrf)) = endpoint else {
+            eprintln!(
+                "fl-hub: Antigravity DeleteCascadeTrajectory skipped for session `{}` \
+                 (cascade `{cascade_id}`): exact language-server owner unavailable; continuing teardown",
+                record.session_id,
+            );
+            continue;
+        };
         let Some(remaining) = deadline
             .checked_duration_since(std::time::Instant::now())
             .filter(|d| !d.is_zero())
         else {
             eprintln!(
                 "fl-hub: Antigravity DeleteCascadeTrajectory deadline elapsed for session `{}` \
-                 (skipping cascade `{cascade_id}` at `{addr}`); continuing teardown",
+                 (skipping cascade `{cascade_id}`); continuing teardown",
                 record.session_id
             );
             break;
         };
         let timeout = remaining.min(AGY_DELETE_CASCADE_TIMEOUT);
-        if let Err(reason) = post_agy_delete_cascade_trajectory_with_timeout(
-            &addr,
-            csrf.as_deref(),
-            cascade_id,
-            timeout,
-        ) {
+        if let Err(reason) = delete_trajectory(port, Some(csrf), cascade_id, timeout) {
             eprintln!(
                 "fl-hub: Antigravity DeleteCascadeTrajectory failed for session `{}` \
-                 (cascade `{cascade_id}` at `{addr}`): {reason}; continuing teardown",
+                 (cascade `{cascade_id}`): {reason}; continuing teardown",
                 record.session_id
             );
             if !reason.starts_with("HTTP ") {
@@ -20074,6 +20046,7 @@ mod tests {
         .unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _listener_fixture = fl_wire::test_isolation::register_tcp_listener(&listener).unwrap();
         let ls_addr = listener.local_addr().unwrap().to_string();
         let captured_req = Arc::new(Mutex::new(String::new()));
         let captured_srv = Arc::clone(&captured_req);

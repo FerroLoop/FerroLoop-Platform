@@ -17,9 +17,8 @@ use ferrohost_antigravity_route_evidence::agentapi::{
 };
 use ferrohost_antigravity_route_evidence::{
     AGENTAPI_EXE_ENV, CSRF_TOKEN_ENV, LS_ADDRESS_ENV, VENDOR_ID as AGY_VENDOR_ID,
-    compact_transcript_path, control as agy_control_evidence, full_transcript_path,
-    host_fallback_persona_hint, host_fallback_transcript_path,
-    validate_conversation_id as validate_agy_conversation_id,
+    compact_transcript_path, full_transcript_path, host_fallback_persona_hint,
+    host_fallback_transcript_path, validate_conversation_id as validate_agy_conversation_id,
 };
 use ferrohost_antigravity_terminal::AntigravityTerminalAdapter;
 use ferrohost_antigravity_transcript_evidence::rewind_transcript_files;
@@ -2196,20 +2195,21 @@ fn reset_agy_cascade_in_place(
     ls_address: &Option<String>,
     csrf_token: &Option<String>,
 ) -> Result<bool, String> {
-    let env_address = std::env::var(LS_ADDRESS_ENV).ok();
-    let listening = agy_control_evidence::listening_address(
+    let endpoint = crate::identity::checked_agy_writable_endpoint(
+        conversation_id,
         ls_address.as_deref(),
-        env_address.as_deref(),
-        crate::identity::agy_ls_address_listening,
+        csrf_token.as_deref(),
+        "reset",
     );
-    let csrf = agy_control_evidence::csrf_token(csrf_token.as_deref(), || {
-        std::env::var(CSRF_TOKEN_ENV).ok()
-    });
-    if (listening.is_none() || csrf.is_none()) && std::env::var_os("FL_WIRE_AGY_BIN").is_some() {
+    // Only an explicitly isolated mock may run the /clear command without a native pair.
+    #[cfg(feature = "wire-test-isolation")]
+    if crate::test_isolation::is_enabled()
+        && std::env::var_os("FL_WIRE_AGY_BIN").is_some()
+        && (ls_address.is_none() || csrf_token.is_none())
+    {
         return Ok(false);
     }
-    let address = listening.ok_or_else(|| agy_reset_address_error(ls_address.as_deref()))?;
-    let (port, csrf) = agy_control_evidence::checked_endpoint(address, csrf.as_deref(), "reset")?;
+    let (port, csrf) = endpoint?;
     validate_agy_conversation_id(conversation_id)?;
     agy_control::revert_to_start(
         port,
@@ -2220,11 +2220,6 @@ fn reset_agy_cascade_in_place(
     )?;
     truncate_agy_transcripts(conversation_id)?;
     Ok(true)
-}
-
-fn agy_reset_address_error(route_address: Option<&str>) -> String {
-    let env_address = std::env::var(LS_ADDRESS_ENV).ok();
-    agy_control_evidence::reset_address_error(route_address, env_address.as_deref())
 }
 
 /// POST a JSON body to the Antigravity language server on `127.0.0.1:port` and return
@@ -2586,32 +2581,12 @@ pub fn run_interrupt(plan: &InterruptPlan) -> Result<(), String> {
             ls_address,
             csrf_token,
         } => {
-            let env_address = std::env::var(LS_ADDRESS_ENV).ok();
-            let Some(address) = agy_control_evidence::listening_address(
+            let (port, csrf) = crate::identity::checked_agy_writable_endpoint(
+                conversation_id,
                 ls_address.as_deref(),
-                env_address.as_deref(),
-                crate::identity::agy_ls_address_listening,
-            ) else {
-                if std::env::var_os("FL_WIRE_TMUX_BIN").is_none()
-                    && let Some((mut client, stream)) = resolve_live_host_session(conversation_id)
-                {
-                    let grant = client
-                        .claim_controller(stream.clone())
-                        .map_err(|e| format!("failed to claim fl-host controller: {e}"))?;
-                    client
-                        .signal_session(stream, grant.lease, fl_host_proto::SignalKind::Interrupt)
-                        .map_err(|e| format!("fl-host signal_session Interrupt failed: {e}"))?;
-                    return Ok(());
-                }
-                return Err(
-                    agy_reset_address_error(ls_address.as_deref()).replace("reset", "interrupt")
-                );
-            };
-            let csrf = agy_control_evidence::csrf_token(csrf_token.as_deref(), || {
-                std::env::var(CSRF_TOKEN_ENV).ok()
-            });
-            let (port, csrf) =
-                agy_control_evidence::checked_endpoint(address, csrf.as_deref(), "interrupt")?;
+                csrf_token.as_deref(),
+                "interrupt",
+            )?;
             agy_control::cancel_invocation(port, csrf, conversation_id, check_agy_rpc_target)
         }
     }
@@ -13595,6 +13570,46 @@ mod tests {
     }
 
     #[test]
+    fn agy_control_refuses_a_route_pair_completed_by_ambient_credentials() {
+        use std::net::TcpListener;
+
+        let _agy_lock = AGY_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let _bin = EnvGuard::remove("FL_WIRE_AGY_BIN");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let _listener_fixture = crate::test_isolation::register_tcp_listener(&listener).unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let _env_address = EnvGuard::set(LS_ADDRESS_ENV, Path::new(&address));
+        let _env_token = EnvGuard::set(CSRF_TOKEN_ENV, Path::new("ambient-token"));
+
+        for (route_address, route_token, expected) in [
+            (
+                Some(address.clone()),
+                None,
+                "needs its registered csrf token",
+            ),
+            (
+                None,
+                Some("route-token".into()),
+                "needs a registered language-server address",
+            ),
+        ] {
+            let reset = reset_agy_cascade_in_place("exact-agy", &route_address, &route_token);
+            assert!(reset.unwrap_err().ends_with(expected));
+            let interrupt = InterruptPlan::AgyCancel {
+                conversation_id: "exact-agy".into(),
+                ls_address: route_address,
+                csrf_token: route_token,
+            };
+            assert!(run_interrupt(&interrupt).unwrap_err().ends_with(expected));
+        }
+        assert!(matches!(
+            listener.accept(),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock
+        ));
+    }
+
+    #[test]
     fn agy_interrupt_preserves_the_unavailable_address_diagnostic() {
         let _tmux_lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let _agy_lock = AGY_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
@@ -13608,7 +13623,7 @@ mod tests {
 
         assert_eq!(
             run_interrupt(&interrupt).unwrap_err(),
-            "antigravity interrupt could not parse a port from interrupt.invalid:456"
+            "antigravity interrupt needs a valid loopback language-server address"
         );
     }
 
@@ -13638,7 +13653,10 @@ mod tests {
         };
         let parse_err =
             clear_or_reforge_session(&missing, SessionResetMode::Clear, "owner", None).unwrap_err();
-        assert!(parse_err.contains("could not parse a port"), "{parse_err}");
+        assert!(
+            parse_err.contains("valid loopback language-server address"),
+            "{parse_err}"
+        );
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
 
@@ -13659,8 +13677,6 @@ mod tests {
         let (req_tx, req_rx) = mpsc::channel::<String>();
         std::thread::spawn(move || {
             while let Ok((code, resp_body)) = status_rx.recv() {
-                // `agy_ls_address_listening` connects and drops before the POST.
-                // Skip that probe and answer the next request that carries headers.
                 loop {
                     let (mut stream, _) = listener.accept().unwrap();
                     stream
