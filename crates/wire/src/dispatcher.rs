@@ -16011,7 +16011,7 @@ mod tests {
         );
         assert_eq!(
             dispatch_to_route_with_status(&route(&first_alias, Some(" \t")), &msg).unwrap(),
-            DeliveryStatus::Acked
+            DeliveryStatus::Delivered
         );
         assert_eq!(
             capture(),
@@ -17981,10 +17981,18 @@ exit 1"#,
             );
             if native_status == "active" {
                 let seed = mail_to(store.as_ref(), "guard-fixture");
-                enable_guard_for_test(
-                    store.as_ref(),
-                    &store.list_wire_receipts(&seed.id).unwrap()[0],
-                );
+                let receipt = store.list_wire_receipts(&seed.id).unwrap().remove(0);
+                enable_guard_for_test(store.as_ref(), &receipt);
+                store
+                    .update_wire_receipt_for_recipient_id(
+                        &seed.id,
+                        &receipt.recipient_id,
+                        DeliveryStatus::Acked,
+                        false,
+                        At::from_unix_millis(20),
+                    )
+                    .unwrap()
+                    .unwrap();
             }
             let routes_path = tmp.path().join("routes.json");
             let daemon_sock = tmp.path().join("wire.sock");
