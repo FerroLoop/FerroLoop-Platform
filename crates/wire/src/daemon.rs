@@ -19235,6 +19235,8 @@ printf '%s\n' "$3" >> '{}'
         .unwrap();
         fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).unwrap();
         let _slow_fixture = crate::test_isolation::register_executable(&slow).unwrap();
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let _endpoint_fixture = crate::test_isolation::register_tcp_listener(&listener).unwrap();
 
         let store = Arc::new(RedbStore::open(&tmp.path().join("s.redb")).unwrap());
         let (_, fixture) = store
@@ -19258,8 +19260,8 @@ printf '%s\n' "$3" >> '{}'
             "synthetic-recipient",
             VendorRoute::Agy {
                 conversation_id: "t1".into(),
-                ls_address: None,
-                csrf_token: None,
+                ls_address: Some(listener.local_addr().unwrap().to_string()),
+                csrf_token: Some("fixture-token".into()),
                 agentapi_exe: Some(slow.clone()),
                 ls_pid: None,
             },

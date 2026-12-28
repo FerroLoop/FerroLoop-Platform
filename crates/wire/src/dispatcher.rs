@@ -2162,7 +2162,7 @@ fn deliver_to_agy_route(
 ) -> Result<(), WirePushError> {
     let not_connected = |error| WirePushError::Push(PushError::NotConnected(error));
     validate_agy_conversation_id(conversation_id).map_err(not_connected)?;
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = crate::runtime_context::vendor_home();
     let endpoint = crate::identity::admit_agy_writable_endpoint(
         conversation_id,
         ls_address.as_deref(),
@@ -2202,6 +2202,9 @@ fn deliver_to_agy_route(
         &plan.env_overrides,
         &plan.env_removals,
     );
+    if let Some(home) = &home {
+        cmd.env("HOME", home);
+    }
     let armed = arm_native_submission(guard)?;
     if let Err(error) = endpoint.check_target(&target) {
         clear_unwritten_native_submission(guard, armed)?;
@@ -2264,7 +2267,7 @@ fn reset_agy_cascade_in_place(
         ls_address.as_deref(),
         csrf_token.as_deref(),
         "reset",
-        None,
+        crate::runtime_context::vendor_home().as_deref(),
     )
     .map_err(SessionResetError::NotSubmitted)?;
     agy_control::revert_to_start(
@@ -2341,10 +2344,10 @@ fn post_agy_connect_rpc_with_deadline(
 }
 
 fn truncate_agy_transcripts(conversation_id: &str) -> Result<(), String> {
-    let Some(home) = std::env::var_os("HOME") else {
+    let Some(home) = crate::runtime_context::vendor_home() else {
         return Ok(());
     };
-    let compact = compact_transcript_path(Path::new(&home), conversation_id);
+    let compact = compact_transcript_path(&home, conversation_id);
     let full = full_transcript_path(&compact);
     rewind_transcript_files(&compact, &full)
 }
@@ -2696,7 +2699,7 @@ pub fn run_interrupt(plan: &InterruptPlan) -> Result<(), String> {
                 ls_address.as_deref(),
                 csrf_token.as_deref(),
                 "interrupt",
-                None,
+                crate::runtime_context::vendor_home().as_deref(),
             )?;
             agy_control::cancel_invocation(
                 endpoint.port(),
@@ -8615,6 +8618,7 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         &mut Option<DispatchNativeRefusal>,
     ) -> Result<DeliveryStatus, WirePushError>,
 ) -> (Vec<DeliveryReceipt>, Option<bool>) {
+    let _home_scope = home_override.map(crate::runtime_context::pin_vendor_home);
     let store_receipt = |receipt: &DeliveryReceipt, exact, status, increment, at| {
         write_dispatch_receipt(store, receipt, exact, status, increment, at)
     };

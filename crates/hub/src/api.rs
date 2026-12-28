@@ -72,8 +72,8 @@ use fl_wire::dispatcher::{
     ClaudeBoundError, CodexNativeQueueReceipt, CodexSteerError, MAX_DELIVER,
     OperatorPromptError as WireOperatorPromptError, OperatorPromptIntent, OperatorPromptOutcome,
     PushError, SessionResetError, SessionResetMode, deliver_to_live_grok_pane,
-    preflight_session_reset, push_operator_prompt_to_route, push_operator_prompt_with_receipt,
-    push_to_route_for_receipt, reset_session_with_evidence,
+    preflight_session_reset, push_operator_prompt_to_route, push_operator_prompt_with_intent,
+    push_operator_prompt_with_receipt, push_to_route_for_receipt, reset_session_with_evidence,
 };
 use fl_wire::identity::{
     RouteEntry, RouteTable, hosted_codex_assistant_binding, hosted_codex_delivery_binding,
@@ -9816,6 +9816,35 @@ fn with_antigravity_prompt<T>(
     .map_err(|_| refuse())?
 }
 
+/// Record the outcome while the bridge or bulk callback still owns the exact dispatch slot.
+fn dispatch_bound_antigravity_prompt(
+    state: &HubState,
+    observed: &RouteEntry,
+    session_id: &str,
+    actor: &str,
+    body: &str,
+) -> Result<(), OperatorPromptError> {
+    with_antigravity_prompt(state, observed, session_id, false, false, |route| {
+        match push_operator_prompt_with_intent(route, actor, body, OperatorPromptIntent::Ordinary) {
+            Ok(_) => {
+                state.mark_session_in_flight_released(session_id);
+                Ok(())
+            }
+            Err(WireOperatorPromptError::AntigravityUnconfirmed(message)) => {
+                state.mark_antigravity_delivery_unconfirmed(
+                    session_id,
+                    crate::UnconfirmedOrigin::Direct,
+                );
+                Err(OperatorPromptError::AntigravityUnconfirmed(message))
+            }
+            Err(WireOperatorPromptError::Push(error)) => Err(OperatorPromptError::Push(error)),
+            Err(error) => Err(OperatorPromptError::Push(PushError::Failed(
+                error.to_string(),
+            ))),
+        }
+    })?
+}
+
 #[derive(Debug, thiserror::Error)]
 enum HubResetError {
     #[error("{0}")]
@@ -10904,13 +10933,10 @@ fn compact_session(
 ) -> Result<(), String> {
     if let Some(observed) = registration {
         if observed.route.canonical_vendor() == ANTIGRAVITY_VENDOR {
-            return with_antigravity_prompt(state, observed, session_id, false, false, |route| {
-                push_operator_prompt_to_route(route, actor, "/compact")?;
-                state.mark_session_in_flight_released(session_id);
-                Ok(())
-            })
-            .map_err(|error| error.to_string())?
-            .map_err(|error: PushError| error.to_string());
+            return dispatch_bound_antigravity_prompt(
+                state, observed, session_id, actor, "/compact",
+            )
+            .map_err(|error| error.to_string());
         }
         use prompt_delivery::DispatchError;
         // Direct Compact validates the registration and holds its writer guard
@@ -12846,31 +12872,42 @@ fn handle_post_gate_bridge_webhook(
                     f();
                 }
             });
-            let delivered = match target {
-                Some(target) => target.registration.as_deref().is_some_and(|observed| {
-                    with_antigravity_prompt(state, observed, &canonical_id, false, false, |route| {
-                        push_operator_prompt_to_route(route, &sender_label, &plan.prompt_body)
-                            .inspect(|_| state.mark_session_in_flight_released(&canonical_id))
-                    })
-                    .is_ok_and(|result| result.is_ok())
-                }),
-                None => dispatch_unpinned_bridge_prompt(
-                    state,
-                    target_persona.as_deref(),
-                    &canonical_id,
-                    &sender_label,
-                    &plan.prompt_body,
+            let (delivered, unconfirmed) = match target {
+                Some(target) => match target.registration.as_deref() {
+                    Some(observed) => match dispatch_bound_antigravity_prompt(
+                        state,
+                        observed,
+                        &canonical_id,
+                        &sender_label,
+                        &plan.prompt_body,
+                    ) {
+                        Ok(()) => (true, false),
+                        Err(OperatorPromptError::AntigravityUnconfirmed(_)) => (false, true),
+                        Err(_) => (false, false),
+                    },
+                    None => (false, false),
+                },
+                None => (
+                    dispatch_unpinned_bridge_prompt(
+                        state,
+                        target_persona.as_deref(),
+                        &canonical_id,
+                        &sender_label,
+                        &plan.prompt_body,
+                    ),
+                    false,
                 ),
             };
-            HttpResponse::json(
-                200,
-                json!({
-                    "status": "dispatched",
-                    "delivered": delivered,
-                    "session_id": canonical_id,
-                    "plan": plan,
-                }),
-            )
+            let mut data = json!({
+                "status": "dispatched",
+                "delivered": delivered,
+                "session_id": canonical_id,
+                "plan": plan,
+            });
+            if unconfirmed {
+                data["delivery_unconfirmed"] = json!(true);
+            }
+            HttpResponse::json(200, data)
         }
         BridgeTarget::Connector {
             connector_id,
@@ -16204,6 +16241,79 @@ mod council_guidance_tests {
         assert!(!tmp.path().join(".local/bin/agy.calls").exists());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn antigravity_bulk_and_bridge_keep_uncertain_delivery_on_the_exact_native_lane() {
+        for bridge in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let state = crate::latency_tests::hub_with_ferris(&tmp, 3);
+            let native = "conv-ferris-1";
+            let exe = tmp.path().join(".local/bin/agy");
+            fs::write(
+                &exe,
+                "#!/bin/sh\nprintf 'attempt\\n' >> \"$0.calls\"\nexit 1\n",
+            )
+            .unwrap();
+            let _native = crate::latency_tests::AgyNativeFixture::start(tmp.path(), native);
+
+            if bridge {
+                let config = tmp.path().join(".config/fl/gate");
+                fs::create_dir_all(&config).unwrap();
+                fs::write(
+                    config.join("bridge-hook.toml"),
+                    format!(
+                        r#"
+id = "bridge-hook"
+title = "Bridge hook"
+base_url = "http://127.0.0.1:1"
+allowed_hosts = ["127.0.0.1"]
+[[bridges]]
+id = "bridge-hook"
+kind = "webhook"
+allowed_user_ids = ["*"]
+default_target = "session:{native}"
+"#
+                    ),
+                )
+                .unwrap();
+                let response = handle_http_request(
+                    &state,
+                    &HttpRequest::new("POST", "/api/v1/gate/bridges/bridge-hook/webhook")
+                        .with_header("Authorization", "Bearer owner-tok-secret")
+                        .with_json_body(&json!({
+                            "bridge_id": "ignored", "channel_id": "channel", "sender_id": "sender",
+                            "content": "record an uncertain native delivery",
+                        })),
+                );
+                let body = response.json_value().unwrap();
+                assert_eq!(response.status, 200, "{body}");
+                assert_eq!(body["session_id"], native);
+                assert_eq!(body["delivered"], false);
+                assert_eq!(body["delivery_unconfirmed"], true);
+            } else {
+                let targets = crate::discovery::bulk_compact_targets(
+                    &load_discovery_snapshot(&state),
+                    state.route_files(),
+                );
+                let observed = targets
+                    .iter()
+                    .find(|(id, _, _)| id == native)
+                    .and_then(|(_, _, registration)| registration.as_ref())
+                    .expect("Bulk Compact selects the exact Antigravity registration");
+                let error =
+                    compact_session(&state, "owner", native, Some("ferris"), Some(observed))
+                        .unwrap_err();
+                assert!(error.contains("unconfirmed"), "{error}");
+            }
+            assert_eq!(
+                fs::read_to_string(exe.with_extension("calls")).unwrap(),
+                "attempt\n"
+            );
+            assert!(state.session_in_flight_unconfirmed(native));
+            assert!(!state.session_in_flight_unconfirmed("ferris"));
+        }
+    }
+
     #[test]
     fn antigravity_bridge_missing_snapshot_keeps_the_exact_native_lane() {
         use fl_wire::identity::VendorRoute;
@@ -16283,6 +16393,7 @@ default_target = "session:{native}"
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn antigravity_explicit_prompt_repairs_transport_on_selection_and_retry() {
         use fl_wire::identity::VendorRoute;
@@ -16312,18 +16423,7 @@ default_target = "session:{native}"
             stamp::now(),
         );
         saved.save(Some(&files.primary())).unwrap();
-        let log = tmp.path().join(".gemini/antigravity-cli/cli.log");
-        let set_port = |port| {
-            fs::write(
-                &log,
-                format!(
-                    "Language server listening on random port at {port} for HTTP
-"
-                ),
-            )
-            .unwrap();
-        };
-        set_port(16001);
+        let mut native_fixture = crate::latency_tests::AgyNativeFixture::start(tmp.path(), native);
         let (sessions, routes) =
             lookup_sessions_with_routes(&load_discovery_snapshot(&state), files);
         let session = discovered_session_target(&sessions, native).unwrap();
@@ -16331,12 +16431,12 @@ default_target = "session:{native}"
             .unwrap()
             .with_registration(&routes);
         let query = session_route_query(Some("ferris"), native);
-        let expected_addr = |port| format!("127.0.0.1:{port}");
         let mut attempts = 0;
         let result = dispatch_operator_prompt_route(&state, query, Some(&target), false, |route| {
             let VendorRoute::Agy {
                 conversation_id,
                 ls_address,
+                csrf_token,
                 agentapi_exe,
                 ..
             } = route
@@ -16346,18 +16446,23 @@ default_target = "session:{native}"
             attempts += 1;
             assert_eq!(conversation_id, native);
             assert_eq!(agentapi_exe.as_deref(), Some(local_exe.as_path()));
+            assert_eq!(ls_address.as_deref(), Some(native_fixture.address.as_str()));
+            fl_wire::identity::admit_agy_writable_endpoint(
+                conversation_id,
+                ls_address.as_deref(),
+                csrf_token.as_deref(),
+                "test prompt",
+                Some(tmp.path()),
+            )
+            .expect("the current listener belongs to the exact conversation");
             match attempts {
                 1 => {
-                    assert_eq!(ls_address.as_deref(), Some(expected_addr(16001).as_str()));
-                    set_port(16002);
+                    native_fixture.rebind();
                     Err(PushError::NotConnected(
                         "old endpoint failed before writing".into(),
                     ))
                 }
-                2 => {
-                    assert_eq!(ls_address.as_deref(), Some(expected_addr(16002).as_str()));
-                    Ok(())
-                }
+                2 => Ok(()),
                 _ => panic!("only one pre-write retry is allowed"),
             }
         });

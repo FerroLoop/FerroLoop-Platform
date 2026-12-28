@@ -7872,6 +7872,9 @@ pub(crate) fn with_lifecycle_fences<T>(
     personas.dedup();
     let fence = lock::LifecycleFence::acquire_many(env, &personas, name)?;
     let _pin = fence.pin();
+    let _home = env
+        .home_override
+        .map(fl_wire::runtime_context::pin_vendor_home);
     let mutexes: Vec<_> = personas
         .iter()
         .map(|p| hosted_session_lifecycle_mutex(env, p))

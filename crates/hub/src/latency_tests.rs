@@ -80,6 +80,110 @@ pub(crate) fn hub_with_ferris(tmp: &TempDir, turns: usize) -> HubState {
     state
 }
 
+/// A separate fixture process owns the exact conversation lock and listener.
+#[cfg(target_os = "linux")]
+pub(crate) struct AgyNativeFixture {
+    child: std::process::Child,
+    output: std::io::BufReader<std::process::ChildStdout>,
+    pub(crate) address: String,
+}
+
+#[cfg(target_os = "linux")]
+impl AgyNativeFixture {
+    pub(crate) fn start(home: &Path, conversation: &str) -> Self {
+        use std::process::{Command, Stdio};
+
+        let lock =
+            ferrohost_antigravity_route_evidence::control::presence_lock_path(home, conversation)
+                .unwrap();
+        fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        let executable = home.join(".local/bin/agy");
+        let mut child = Command::new("/usr/bin/python3")
+            .args([
+                "-u",
+                "-c",
+                r#"
+import contextlib
+import fcntl
+import socket
+import subprocess
+import sys
+
+lock_path, conversation, executable = sys.argv[1:]
+with open(lock_path, "w") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    while True:
+        with contextlib.closing(socket.socket()) as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            address = f"127.0.0.1:{port}"
+            with subprocess.Popen(
+                ["/bin/cat"],
+                env={
+                    "ANTIGRAVITY_CONVERSATION_ID": conversation,
+                    "ANTIGRAVITY_LS_ADDRESS": address,
+                    "ANTIGRAVITY_CSRF_TOKEN": "fixture-token",
+                    "ANTIGRAVITY_AGENTAPI_EXE": executable,
+                },
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+            ) as evidence:
+                print(address, flush=True)
+                restart = sys.stdin.readline() == "rebind\n"
+                evidence.stdin.close()
+        if not restart:
+            break
+"#,
+            ])
+            .arg(lock)
+            .arg(conversation)
+            .arg(executable)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut fixture = Self {
+            child,
+            output,
+            address: String::new(),
+        };
+        fixture.read_address();
+        fixture
+    }
+
+    fn read_address(&mut self) {
+        use std::io::BufRead;
+
+        self.address.clear();
+        self.output.read_line(&mut self.address).unwrap();
+        self.address.truncate(self.address.trim_end().len());
+        assert!(self.address.starts_with("127.0.0.1:"), "{}", self.address);
+    }
+
+    pub(crate) fn rebind(&mut self) {
+        use std::io::Write;
+
+        let previous = self.address.clone();
+        writeln!(self.child.stdin.as_mut().unwrap(), "rebind").unwrap();
+        self.read_address();
+        assert_ne!(
+            self.address, previous,
+            "the fixture must move to a different listener"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for AgyNativeFixture {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        let _ = self.child.wait();
+    }
+}
+
 /// `turns` Antigravity turns for the `ferris` persona; the last one is an assistant reply.
 pub(crate) fn write_ferris_transcript(home: &Path, turns: usize) {
     let logs = home
@@ -737,12 +841,14 @@ fn normal_prompt_queues_while_finished_queue_send_has_not_marked_inflight() {
     assert_eq!(state.session_queue("conv-ferris-1").len(), 1);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn direct_dispatch_fences_queue_drain_and_other_direct_prompts() {
     use std::sync::{Arc, Mutex};
     let _delivery = crate::api::stub_queued_delivery_success();
     let tmp = TempDir::new().unwrap();
     let state = Arc::new(hub_with_ferris(&tmp, 3));
+    let _native = AgyNativeFixture::start(tmp.path(), "conv-ferris-1");
     let observed = Arc::new(Mutex::new(None));
     let (state_for_hook, observed_for_hook) = (state.clone(), observed.clone());
     crate::api::after_next_prompt_dispatch(move || {
@@ -767,11 +873,13 @@ fn direct_dispatch_fences_queue_drain_and_other_direct_prompts() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn send_now_unstable_post_read_keeps_queue_until_later_completion() {
     let _queued_delivery = crate::api::stub_queued_delivery_success();
     let tmp = TempDir::new().unwrap();
     let state = hub_with_ferris(&tmp, 3);
+    let _native = AgyNativeFixture::start(tmp.path(), "conv-ferris-1");
     let home = tmp.path().to_path_buf();
     crate::discovery::after_next_transcript_read(move || write_ferris_transcript(&home, 4));
     let (sent, _) = post_prompt(&state, true);
@@ -1012,11 +1120,13 @@ fn post_paste_error_stays_unconfirmed_and_never_reprobed_b1() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn removed_route_alias_falls_back_to_original_queue_and_refuses_send_now() {
     let _delivery = crate::api::stub_queued_delivery_success();
     let tmp = TempDir::new().unwrap();
     let state = hub_with_ferris(&tmp, 3);
+    let _native = AgyNativeFixture::start(tmp.path(), "conv-ferris-1");
     let path = tmp.path().join(
         ".gemini/antigravity-cli/brain/conv-ferris-1/.system_generated/logs/transcript.jsonl",
     );
@@ -1046,11 +1156,13 @@ fn removed_route_alias_falls_back_to_original_queue_and_refuses_send_now() {
     assert_eq!(state.session_queue("conv-ferris-1").len(), 1);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn replacement_session_cannot_overtake_fenced_queue_via_persona_alias() {
     for send_now in [false, true] {
         let tmp = TempDir::new().unwrap();
         let state = hub_with_ferris(&tmp, 3);
+        let _native = AgyNativeFixture::start(tmp.path(), "conv-ferris-1");
         let original = tmp.path().join(
             ".gemini/antigravity-cli/brain/conv-ferris-1/.system_generated/logs/transcript.jsonl",
         );
@@ -1061,6 +1173,7 @@ fn replacement_session_cannot_overtake_fenced_queue_via_persona_alias() {
         assert_eq!(first.json_value().unwrap()["in_flight_unconfirmed"], true);
         let (second, _) = post_prompt(&state, false);
         assert_eq!(second.json_value().unwrap()["status"], "queued");
+        let _replacement_native = AgyNativeFixture::start(tmp.path(), "conv-ferris-2");
         let replacement = write_agy_identity(tmp.path(), "conv-ferris-2", "Ferris");
         fs::write(replacement, transcript).unwrap();
         crate::discovery::scan_and_save_route_table(RouteFiles::for_home(Some(tmp.path())));
@@ -1157,11 +1270,13 @@ fn replacement_admission_checks_queue_created_after_its_discovery() {
     assert!(state.session_queue(&replacement.id).is_empty());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn queued_delivery_stub_does_not_short_circuit_direct_transport() {
     let _delivery = crate::api::stub_queued_delivery_success();
     let tmp = TempDir::new().unwrap();
     let state = hub_with_ferris(&tmp, 3);
+    let _native = AgyNativeFixture::start(tmp.path(), "conv-ferris-1");
     let (response, _) = post_prompt(&state, false);
     assert_eq!(response.json_value().unwrap()["delivered"], true);
     let calls = tmp.path().join(".local/bin/agy.calls");
@@ -1230,6 +1345,7 @@ fn ambiguous_queued_alias_records_delivery_error_without_push() {
     assert!(!tmp.path().join(".local/bin/agy.calls").exists());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn retained_queue_refuses_replacement_route_even_when_changed_before_dispatch() {
     use fl_wire::identity::{RouteTable, VendorRoute};
@@ -1237,6 +1353,7 @@ fn retained_queue_refuses_replacement_route_even_when_changed_before_dispatch() 
         let _delivery = crate::api::stub_queued_delivery_success();
         let tmp = TempDir::new().unwrap();
         let state = hub_with_ferris(&tmp, 3);
+        let _native = AgyNativeFixture::start(tmp.path(), "conv-ferris-1");
         let path = tmp.path().join(
             ".gemini/antigravity-cli/brain/conv-ferris-1/.system_generated/logs/transcript.jsonl",
         );
@@ -1456,12 +1573,14 @@ fn retained_alias_is_ambiguous_until_its_original_queue_and_flight_are_gone() {
     assert!(state.prompt_queue_target("ferris").unwrap().is_none());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn removed_post_dispatch_transcript_keeps_queue_fenced_until_new_reply() {
     let _queued_delivery = crate::api::stub_queued_delivery_success();
     for send_now in [false, true] {
         let tmp = TempDir::new().unwrap();
         let state = hub_with_ferris(&tmp, 3);
+        let _native = AgyNativeFixture::start(tmp.path(), "conv-ferris-1");
         let path = tmp.path().join(
             ".gemini/antigravity-cli/brain/conv-ferris-1/.system_generated/logs/transcript.jsonl",
         );
@@ -1540,6 +1659,7 @@ fn removed_queued_dispatch_transcript_keeps_following_prompt_fenced() {
     assert!(state.session_queue("conv-ferris-1").is_empty());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn accepted_at_is_captured_before_dispatch_across_direct_send_now_and_auto_drain() {
     use fl_core::at::At;
@@ -1550,6 +1670,7 @@ fn accepted_at_is_captured_before_dispatch_across_direct_send_now_and_auto_drain
     let _queued_delivery = crate::api::stub_queued_delivery_success();
     let tmp = TempDir::new().unwrap();
     let state = hub_with_ferris(&tmp, 3);
+    let _native = AgyNativeFixture::start(tmp.path(), "conv-ferris-1");
     let mut rx = state.subscribe();
 
     let next_prompt_sent = |rx: &mut tokio::sync::broadcast::Receiver<crate::HubWsFrame>| loop {
@@ -1653,10 +1774,12 @@ fn accepted_at_is_captured_before_dispatch_across_direct_send_now_and_auto_drain
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn known_prompt_skips_attempt_snapshot_and_reuses_unchanged_transcript() {
     let tmp = TempDir::new().unwrap();
     let state = hub_with_ferris(&tmp, 3);
+    let _native = AgyNativeFixture::start(tmp.path(), "conv-ferris-1");
     let (queued_check, checked) = post_prompt(&state, false);
     assert_eq!(queued_check.json_value().unwrap()["status"], "sent");
     // Busy check and in-flight mark share the unchanged transcript.

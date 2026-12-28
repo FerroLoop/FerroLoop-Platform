@@ -3644,11 +3644,16 @@ fn daemon_hosted_replace_operator_replace_and_foreign_child_replace_e2e() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn mcp_and_cli_discover_daemon_via_run_user_fallback_without_xdg_runtime_dir_and_fanout_agy_persona()
  {
-    use std::os::unix::fs::PermissionsExt;
+    use fl_core::ferrowire::{
+        MessageKind, MessageUrgency, SendWireArgs, WireAddress, WireQueueGuardArm,
+    };
+    use fl_core::store::MessageStore;
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::os::{fd::AsRawFd, unix::fs::PermissionsExt};
     use std::time::{Duration, Instant};
 
     let env = TestEnv::new();
@@ -3702,14 +3707,27 @@ fn mcp_and_cli_discover_daemon_via_run_user_fallback_without_xdg_runtime_dir_and
     ]);
     assert!(reg_felix.output().unwrap().status.success());
 
+    let conversation = "019d0000-0000-7000-8000-00000000beef";
+    let presence =
+        ferrohost_antigravity_route_evidence::control::presence_lock_path(&env.root, conversation)
+            .unwrap();
+    std::fs::create_dir_all(presence.parent().unwrap()).unwrap();
+    let presence_lock = std::fs::File::create(presence).unwrap();
+    // SAFETY: the held file descriptor belongs to this isolated native listener fixture.
+    assert_eq!(
+        unsafe { libc::flock(presence_lock.as_raw_fd(), libc::LOCK_EX) },
+        0
+    );
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+
     let mut table = fl_wire::identity::RouteTable::default();
     table.upsert_explicit(
         "felicia",
         fl_wire::identity::VendorRoute::Agy {
-            conversation_id: "019d0000-0000-7000-8000-00000000beef".into(),
-            ls_pid: None,
-            ls_address: None,
-            csrf_token: None,
+            conversation_id: conversation.into(),
+            ls_pid: Some(std::process::id()),
+            ls_address: Some(listener.local_addr().unwrap().to_string()),
+            csrf_token: Some("fixture-token".into()),
             agentapi_exe: Some(fake_agy),
         },
         fl_core::At::from_unix_millis(100),
@@ -3718,6 +3736,33 @@ fn mcp_and_cli_discover_daemon_via_run_user_fallback_without_xdg_runtime_dir_and
 
     // Start daemon at `<run_user_dir>/fl-wire.sock` with `<run_user_dir>/fl-wire-routes.json`.
     let store = std::sync::Arc::new(fl_store::open_store(&store_path).unwrap());
+    let (_, fixture) = store
+        .send_wire(SendWireArgs {
+            id: None,
+            sender_id: None,
+            sender_name: "fixture".into(),
+            sender_host: None,
+            to: WireAddress::AgentName("guard-fixture".into()),
+            kind: MessageKind::Mail,
+            urgency: MessageUrgency::Normal,
+            durable: true,
+            subject: "enable fixture receipt guard".into(),
+            body: "fixture".into(),
+            reply_to: None,
+            thread_id: None,
+            deadline_at: None,
+            at: fl_core::At::from_unix_millis(100),
+        })
+        .unwrap();
+    assert_eq!(
+        store.arm_wire_queue_guard(&fixture[0], true).unwrap(),
+        WireQueueGuardArm::Armed
+    );
+    assert!(
+        store
+            .clear_wire_queue_guard_after_no_spawn(&fixture[0])
+            .unwrap()
+    );
     let mut daemon = fl_wire::daemon::spawn_daemon(
         store,
         fl_wire::daemon::DaemonConfig {

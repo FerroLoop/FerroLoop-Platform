@@ -47,3 +47,27 @@ pub fn tmux_command(binary: &Path) -> Result<Command, String> {
         Ok(command)
     })
 }
+
+// Keep discovery and native ownership checks in the same configured vendor home.
+thread_local! { static VENDOR_HOME: RefCell<Option<PathBuf>> = const { RefCell::new(None) }; }
+
+pub struct VendorHomeScope(Option<PathBuf>, PhantomData<Rc<()>>);
+
+impl Drop for VendorHomeScope {
+    fn drop(&mut self) {
+        VENDOR_HOME.with(|home| *home.borrow_mut() = self.0.take());
+    }
+}
+
+pub fn pin_vendor_home(home: &Path) -> VendorHomeScope {
+    VendorHomeScope(
+        VENDOR_HOME.with(|current| current.replace(Some(home.to_path_buf()))),
+        PhantomData,
+    )
+}
+
+pub(crate) fn vendor_home() -> Option<PathBuf> {
+    VENDOR_HOME
+        .with_borrow(|home| home.clone())
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+}
