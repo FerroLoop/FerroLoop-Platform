@@ -10603,7 +10603,11 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
     // when this runtime proves ownership; foreign or unverifiable units stay up.
     // An HTTP API vendor has no tmux unit, so its teardown never stops one.
     let mut restore_source = None;
-    let runtime_stopped = if env.spawn_runtime && record.runtime_spawned {
+    let runtime_stopped = if surviving_agy_route {
+        // Ownership of the persona's runtime alias cannot distinguish native conversations.
+        // The retained route may still use that unit, so leave it and its restore entry intact.
+        false
+    } else if env.spawn_runtime && record.runtime_spawned {
         match &record.tmux_target {
             Some(tmux_target) => {
                 let unit = env.runtime.unit(tmux_target);
@@ -20130,8 +20134,9 @@ mod tests {
 
         let store = MemStore::default();
         let home = TempDir::new().unwrap();
-        let env = env(&home);
-        spin_up(
+        let fake = FakeRuntime::default();
+        let env = fake.env(home.path());
+        let predecessor = spin_up(
             &store,
             &env,
             &req("ada", "assistant", "antigravity"),
@@ -20139,6 +20144,9 @@ mod tests {
             Caller::Owner,
         )
         .unwrap();
+        assert!(predecessor.runtime_spawned);
+        let unit = fake.unit(predecessor.tmux_target.as_deref().unwrap());
+        assert!(fake.exists(unit));
         let predecessor_id = "conv-ada-predecessor";
         let successor_id = "conv-ada-successor";
         bind_agy_teardown_test_route(&store, predecessor_id);
@@ -20197,6 +20205,16 @@ mod tests {
         .unwrap();
         assert_eq!(cleared, [predecessor_id]);
         assert_eq!(out.status, STATUS_DECOMMISSIONED);
+        assert!(fake.exists(unit), "the replacement must keep its runtime");
+        assert!(!out.runtime_stopped);
+        assert_eq!(out.restore_source, None);
+        assert!(
+            !fake
+                .calls
+                .borrow()
+                .iter()
+                .any(|call| call.starts_with("kill"))
+        );
         assert_eq!(
             store.agent_by_name("ada").unwrap().unwrap().status,
             AgentStatus::Active
@@ -20332,6 +20350,7 @@ mod tests {
             teardown_session(&store, &fake_env, &target, "owner", Caller::Owner, |_| {}).unwrap();
         assert_eq!(out.status, "decommissioned");
         assert!(out.runtime_stopped);
+        assert!(out.restore_source.is_some());
         server_handle.join().unwrap();
         assert_eq!(
             *events.lock().unwrap(),
