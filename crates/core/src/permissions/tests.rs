@@ -1770,36 +1770,69 @@ fn fixture_codex_mcp_is_classified_not_substituted() {
 }
 
 #[test]
+fn antigravity_reports_paired_external_allows_as_conditional_file_access() {
+    use Capability::*;
+    for posture in [Posture::Plan, Posture::Auto] {
+        let policy = pol(
+            posture,
+            &[
+                r(FsReadExternal, Effect::Allow, None),
+                r(FsWriteExternal, Effect::Allow, None),
+            ],
+        );
+        let plan = ok(Vendor::Antigravity, &policy);
+        assert!(pair(
+            &plan,
+            "--settings",
+            r#"{"allowNonWorkspaceAccess":true}"#
+        ));
+        for requested in ["allow fs_read_external", "allow fs_write_external"] {
+            let line = line_for(&plan, requested);
+            assert_eq!(line.native, ["allowNonWorkspaceAccess=true"]);
+            assert_eq!(line.class, ReceiptClass::ToolScopedEmulation);
+            assert_eq!(line.evidence, EvidenceClass::Documented);
+            assert!(line.note.contains("govern effective access"));
+        }
+    }
+}
+
+#[test]
+fn antigravity_external_allows_keep_narrow_rules_under_native_auto_permissions() {
+    use Capability::*;
+    let read = r(FsReadExternal, Effect::Allow, None);
+    let policy_options = [
+        vec![read.clone()],
+        vec![read, r(FsWriteExternal, Effect::Allow, ag("/opt/data/**"))],
+    ];
+    for facts in [
+        facts(Vendor::Antigravity),
+        facts(Vendor::Antigravity).with(ProvenFact::InteractiveAsk),
+    ] {
+        for rules in &policy_options {
+            let policy = pol(Posture::Auto, rules);
+            let plan = compile(Vendor::Antigravity, &facts, &policy).unwrap();
+            assert!(pair(
+                &plan,
+                "--settings",
+                r#"{"allowNonWorkspaceAccess":false}"#
+            ));
+            for rule in rules {
+                let line = line_for(&plan, &rule.describe());
+                assert_eq!(line.native, ["allowNonWorkspaceAccess=false"]);
+                assert_eq!(line.class, ReceiptClass::Unsupported);
+                assert!(line.note.contains("no rule-specific allow was emitted"));
+                assert!(
+                    line.note
+                        .contains("Auto can approve external reads and some writes")
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn fixture_mixed_external_read_and_write() {
     use Capability::*;
-    // Antigravity: one boolean for both.
-    let both = pol(
-        Posture::Ask,
-        &[
-            r(FsReadExternal, Effect::Allow, None),
-            r(FsWriteExternal, Effect::Allow, None),
-        ],
-    );
-    let a = ok(Vendor::Antigravity, &both);
-    assert!(
-        a.launch_args
-            .iter()
-            .any(|s| s.contains("\"allowNonWorkspaceAccess\":true"))
-    );
-    let one = pol(Posture::Ask, &[r(FsReadExternal, Effect::Allow, None)]);
-    let a = ok(Vendor::Antigravity, &one);
-    assert!(
-        a.launch_args
-            .iter()
-            .any(|s| s.contains("\"allowNonWorkspaceAccess\":false")),
-        "{:?}",
-        a.launch_args
-    );
-    assert!(
-        line_for(&a, "allow fs_read_external")
-            .note
-            .contains("would also open access outside the requested rule")
-    );
     let mixed = pol(
         Posture::Ask,
         &[

@@ -6,9 +6,9 @@
 [Exact/Documented] Sandbox Axis: sandbox vendor-default ->  | no --sandbox flag is compiled; terminal restrictions stay as the vendor ships them
 [Unsupported/Documented] Posture Axis: artifactReviewPolicy ->  | a vendor-local review posture with no canonical counterpart: left unmanaged
 [Unsupported/Documented] Capability(FsReadWorkspace) Rule: allow fs_read_workspace ->  | no session rule was emitted; native mode and settings govern
-[Unsupported/Documented] Capability(FsReadExternal) Default: ask fs_read_external (canonical default) -> allowNonWorkspaceAccess=false | requests a restrictive setting; this does not establish that access prompts
+[Unsupported/Documented] Capability(FsReadExternal) Default: ask fs_read_external (canonical default) -> allowNonWorkspaceAccess=false | native mode and settings govern access. Auto can approve external reads and some writes even with this setting disabled
 [Unsupported/Documented] Capability(FsWriteWorkspace) Rule: allow fs_write_workspace ->  | no session rule was emitted; native mode and settings govern
-[Unsupported/Documented] Capability(FsWriteExternal) Default: ask fs_write_external (canonical default) -> allowNonWorkspaceAccess=false | requests a restrictive setting; this does not establish that access prompts
+[Unsupported/Documented] Capability(FsWriteExternal) Default: ask fs_write_external (canonical default) -> allowNonWorkspaceAccess=false | native mode and settings govern access. Auto can approve external reads and some writes even with this setting disabled
 [Unsupported/Unsupported] Capability(FsWriteProtected) Default: deny fs_write_protected (canonical default) ->  | no qualified protected-path rule is emitted; the default is not enforced
 [Unsupported/Unsupported] Capability(ShellExec) Default: ask shell_exec (canonical default) ->  | canonical default is not pinned by this plan; native mode and settings govern
 [Unsupported/Unsupported] Capability(NetworkWeb) Rule: allow network_web ->  | no session rule was emitted; native mode and settings govern

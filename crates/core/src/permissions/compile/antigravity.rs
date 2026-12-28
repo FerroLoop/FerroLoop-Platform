@@ -111,7 +111,7 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
                         non_ws = Some(false);
                         (
                             vec!["allowNonWorkspaceAccess=false".to_owned()],
-                            "requests a restrictive setting; this does not establish that access prompts",
+                            "native mode and settings govern access. Auto can approve external reads and some writes even with this setting disabled",
                         )
                     }
                     Capability::FsWriteProtected => (vec![], PROTECTED_DEFAULT_NOTE),
@@ -177,16 +177,21 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
                                 Some(Effect::Allow),
                                 rule.describe(),
                                 vec!["allowNonWorkspaceAccess=true".to_owned()],
-                                ReceiptClass::Exact,
+                                ReceiptClass::ToolScopedEmulation,
                                 surface,
-                                "requests external read and write access together; both are allowed by this policy",
+                                "requests the native file-tool setting for external reads and writes. Native mode, tool permissions, sandbox, and rules govern effective access",
                             );
                         } else {
                             non_ws = Some(false);
-                            cx.dropped_allow(
-                                rule,
+                            cx.push(
+                                sub,
+                                Origin::Rule,
+                                Some(Effect::Allow),
+                                rule.describe(),
+                                vec!["allowNonWorkspaceAccess=false".to_owned()],
+                                ReceiptClass::Unsupported,
                                 surface,
-                                "the shared setting would also open access outside the requested rule",
+                                "no rule-specific allow was emitted. Native mode and settings govern access, and Auto can approve external reads and some writes",
                             );
                         }
                     }

@@ -143,7 +143,8 @@ const PRESETS: [PresetSpec; 4] = [
 /// grants the web allow.
 fn auto_description(auto_approval: AutoApproval, grants: Grants) -> String {
     if grants.vendor_managed_auto {
-        return "Requests Auto at startup. Availability depends on the account and terminal sandbox."
+        return "Requests Auto at startup when the account and sandbox support it. Auto may approve \
+                reads and some writes outside the project."
             .to_owned();
     }
     let subject = if grants.writes {
@@ -1506,7 +1507,8 @@ mod tests {
                 );
                 if vendor == Vendor::Antigravity {
                     assert!(description.starts_with("Requests Auto at startup"));
-                    assert!(description.contains("depends on the account and terminal sandbox"));
+                    assert!(description.contains("when the account and sandbox support it"));
+                    assert!(description.contains("reads and some writes outside the project"));
                 } else {
                     assert!(
                         description.starts_with("Works in the project"),

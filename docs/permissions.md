@@ -256,15 +256,18 @@ Notes on what degrades:
   per-session prompt rule. Explicit denies require a `hard_deny` fact. Native `command(...)`
   patterns match prefixes, so the legacy `exact_commands` field is still accepted and grants
   no permissions. The shared external-access setting is `true` only when the policy allows
-  both external read and external write without a pattern. Its `false` value does not prove
-  that access prompts. The vendor default mode and sandbox govern when there is no flag.
-  `artifactReviewPolicy` stays vendor-managed.
+  both external read and external write without a pattern. The receipt reports a tool-scoped
+  setting whose effect depends on the native mode, tool permission preset, sandbox, and rules.
+  The compiler requests `false` for one-sided or patterned allows and for omitted external
+  rules. Auto can still approve external reads and some writes without asking. The vendor
+  default mode and sandbox govern when there is no flag. `artifactReviewPolicy` stays
+  vendor-managed. [Antigravity CLI reference](https://antigravity.google/docs/cli/reference/)
 
 ## The fail-closed rules
 
-1. An **allow** with no exact native form is not granted. It never becomes an allow. The receipt
-   says whether the vendor falls back to a proven prompt channel (`interactive_ask`) or is
-   treated as denied.
+1. A native **allow** must stay within the requested scope. The receipt identifies any
+   narrower native form and its limits. When the compiler emits no allow, the receipt describes
+   the fallback, which may depend on the vendor's mode and settings.
 2. A **deny** with no native enforcement is refused (`CompileRefusal::UnenforceableDeny`), unless
    a strictly stronger native form exists; that form is used and receipted as
    `stricter_downgrade`. A deny never becomes an ask.
@@ -426,7 +429,8 @@ every vendor today is `workspace` ("Work in the project": posture `auto`, rule s
 * Muse: posture `on-request` with its judge as before, but no `--disable-sandbox` (the sandbox
   stays on) and `--sandbox-network enabled`. Its description says that commands can reach any
   host.
-* Antigravity: `allowNonWorkspaceAccess false`.
+* Antigravity: requests Auto when supported and `allowNonWorkspaceAccess=false`. Native Auto
+  can still approve reads and some writes outside the project without asking.
 
 The hosted record of each such agent stores the resolved permission (`launch_permission`, see
 below).

@@ -254,8 +254,9 @@ fn with_protected_gap(row: PresetRow) -> PresetRow {
 fn antigravity_workspace() -> PresetRow {
     PresetRow {
         description: format!(
-            "Requests Auto at startup. Availability depends on the account and terminal sandbox. \
-             {PROTECTED_GAP} Native settings govern permissions, including MCP tool approvals."
+            "Requests Auto at startup when the account and sandbox support it. Auto may approve \
+             reads and some writes outside the project. {PROTECTED_GAP} Native settings govern \
+             permissions, including MCP tool approvals."
         ),
         unenforced_defaults: UnenforcedDefaults::Acknowledge,
         ..workspace()
