@@ -9733,9 +9733,18 @@ fn with_antigravity_prompt<T>(
     refresh_transport: bool,
     send: impl FnOnce(&fl_wire::identity::VendorRoute) -> T,
 ) -> Result<T, OperatorPromptError> {
+    use fl_wire::identity::VendorRoute;
+
     let refuse = antigravity_prompt_target_refused;
-    if !matches!(&observed.route, fl_wire::identity::VendorRoute::Agy { conversation_id, .. } if conversation_id == native)
-    {
+    let VendorRoute::Agy {
+        conversation_id,
+        agentapi_exe,
+        ..
+    } = &observed.route
+    else {
+        return Err(refuse());
+    };
+    if conversation_id != native {
         return Err(refuse());
     }
     let env = lifecycle_env(state);
@@ -9781,12 +9790,28 @@ fn with_antigravity_prompt<T>(
                 }
                 true
             };
+            if refresh_transport {
+                // The initial send admitted this route. Re-probe from that
+                // transport, without adopting fields published after selection.
+                let persona = normalize_persona(&observed.persona).ok_or_else(refuse)?;
+                table.entries.insert(persona, observed.clone());
+            }
             if rediscover {
                 crate::discovery::discover_routes_into(&mut table, files.home_override);
             }
             let current = exact_antigravity_route(&table, native, Some(&observed.persona))
                 .filter(same_registration)
                 .ok_or_else(refuse)?;
+            let transport_admitted = if refresh_transport {
+                // Only the endpoint can be repaired after proven non-submission.
+                matches!(&current.route, VendorRoute::Agy { agentapi_exe: refreshed, .. } if refreshed == agentapi_exe)
+            } else {
+                // A deterministic read-only repair must reproduce our selection.
+                current.same_registration_identity(observed)
+            };
+            if !transport_admitted {
+                return Err(refuse());
+            }
             let tombstones = fl_wire::identity::checked_decommissioned_session_ids(files.home_override)
                 .map_err(|_| refuse())?;
             if tombstones.contains(native) {
@@ -16472,6 +16497,85 @@ default_target = "session:{native}"
             files.load().get("ferris").unwrap().route,
             saved.get("ferris").unwrap().route,
             "prompt rediscovery and retry must be read-only",
+        );
+    }
+
+    #[test]
+    fn antigravity_prompt_keeps_executable_bound_across_same_launch_publication() {
+        use fl_wire::identity::VendorRoute;
+
+        let tmp = TempDir::new().unwrap();
+        let state = crate::latency_tests::hub_with_ferris(&tmp, 3);
+        let native = "conv-ferris-1";
+        let hosted = "antigravity:ferris";
+        let generation = "generation-one";
+        let active: lifecycle::HostedSessionRecord = serde_json::from_value(json!({
+            "session_id": hosted, "persona": "ferris", "project": "one", "role": "assistant",
+            "vendor": ANTIGRAVITY_VENDOR, "node_id": "fixture", "hosted": true,
+            "status": lifecycle::STATUS_RUNNING, "restart_policy": "manual", "restart_count": 0,
+            "hydration_dispatched": true, "created_at_ms": 1, "updated_at_ms": 1,
+            "hydration_generation": generation, "vendor_session_id": native,
+        }))
+        .unwrap();
+        lifecycle::persist_hosted_session(&*state.open_store().unwrap(), &active, "test").unwrap();
+
+        let admitted_exe = tmp.path().join(".local/bin/agy");
+        let late_exe = tmp.path().join(".local/bin/late-agentapi");
+        fs::copy(&admitted_exe, &late_exe).unwrap();
+        let path = state.route_files().primary();
+        let route_file = |exe| {
+            let mut routes = RouteTable::default();
+            routes.upsert_explicit_with_meta(
+                "ferris",
+                VendorRoute::Agy {
+                    conversation_id: native.into(),
+                    ls_pid: None,
+                    ls_address: None,
+                    csrf_token: None,
+                    agentapi_exe: Some(exe),
+                },
+                stamp::now(),
+                Some(hosted.into()),
+                Some(generation.into()),
+                false,
+            );
+            routes.save(Some(&path)).unwrap();
+            routes
+        };
+
+        let admitted = route_file(admitted_exe.clone());
+        let observed = admitted.get("ferris").unwrap();
+        assert_eq!(
+            observed.registered_hosted_launch("ferris"),
+            Some((hosted, generation))
+        );
+        let late = route_file(late_exe);
+        assert_eq!(
+            late.get("ferris")
+                .unwrap()
+                .registered_hosted_launch("ferris"),
+            observed.registered_hosted_launch("ferris")
+        );
+
+        assert!(matches!(
+            with_antigravity_prompt(&state, observed, native, false, false, |_| {
+                panic!("a late executable reached initial prompt dispatch")
+            }),
+            Err(OperatorPromptError::AntigravityResetRefused {
+                code: ANTIGRAVITY_REGISTRATION_UNVERIFIED,
+                ..
+            })
+        ));
+        with_antigravity_prompt(&state, observed, native, false, true, |route| {
+            let VendorRoute::Agy { agentapi_exe, .. } = route else {
+                panic!("expected Antigravity route");
+            };
+            assert_eq!(agentapi_exe.as_deref(), Some(admitted_exe.as_path()));
+        })
+        .unwrap();
+        assert_eq!(
+            RouteTable::load(Some(&path)).get("ferris").unwrap().route,
+            late.get("ferris").unwrap().route
         );
     }
 
