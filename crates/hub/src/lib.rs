@@ -152,6 +152,8 @@ pub struct QueuedOperatorPrompt {
     pub intended_codex_thread_id: Option<String>,
     #[serde(skip)]
     pub(crate) codex_registration: Option<Arc<fl_wire::identity::RouteEntry>>,
+    #[serde(skip)]
+    pub(crate) antigravity_target: Option<PromptQueueTarget>,
     /// Persisted intent only; it never authorizes delivery after deserialization.
     #[serde(default)]
     pub(crate) claude_terminal: bool,
@@ -302,12 +304,13 @@ enum ObservedPromptDispatch {
 }
 
 /// Dispatch ownership only: this does not restore a route or establish discovery identity.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PromptQueueTarget {
     pub(crate) session_id: String,
     pub(crate) persona: Option<String>,
     adapter: String,
     aliases: std::collections::BTreeSet<String>,
+    pub(crate) registration: Option<Arc<fl_wire::identity::RouteEntry>>,
 }
 
 impl PromptQueueTarget {
@@ -323,7 +326,19 @@ impl PromptQueueTarget {
             persona: session.persona.clone(),
             adapter: session.adapter.clone(),
             aliases,
+            registration: None,
         })
+    }
+
+    pub(crate) fn with_registration(mut self, routes: &fl_wire::identity::RouteTable) -> Self {
+        self.registration = self
+            .persona
+            .as_deref()
+            .and_then(|persona| routes.get(persona))
+            .filter(|entry| self.accepts(&entry.route))
+            .cloned()
+            .map(Arc::new);
+        self
     }
 
     pub(crate) fn accepts(&self, route: &fl_wire::identity::VendorRoute) -> bool {
@@ -504,8 +519,12 @@ impl SessionDispatchGuard<'_> {
         (canonical.strip_prefix(prefix) == Some(peer)).then_some((peer, canonical))
     }
 
+    pub(crate) fn covers_session(&self, session: &str) -> bool {
+        self.canonical == session || self.raw == session
+    }
+
     pub(crate) fn covers_codex_peer(&self, peer: &str) -> bool {
-        self.canonical == peer || self.raw == peer || self.codex_peer.as_deref() == Some(peer)
+        self.covers_session(peer) || self.codex_peer.as_deref() == Some(peer)
     }
 
     /// Discovery can supply an exact native route after the initial claim was taken.
@@ -914,7 +933,7 @@ impl PromptQueueState {
         input: DirectPromptInput,
         admission_seq: u64,
     ) -> QueuedOperatorPrompt {
-        self.remember_target(input.queue_target);
+        self.remember_target(input.queue_target.clone());
         let now = stamp::now();
         QueuedOperatorPrompt {
             id: format!("qp-{}-{admission_seq}", now.unix_millis()),
@@ -922,6 +941,7 @@ impl PromptQueueState {
             session_id: session_key.to_string(),
             intended_codex_thread_id: input.intended_codex_thread_id,
             codex_registration: input.codex_registration,
+            antigravity_target: input.queue_target,
             claude_terminal: input.claude_terminal,
             claude_binding: input.claude_binding,
             claude_stream: None,
@@ -1625,12 +1645,13 @@ impl HubState {
         by: String,
         attachments: Vec<SavedPromptAttachment>,
     ) -> Option<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>)> {
-        let observed = discovery::lookup_one_route_session(
+        let observed_route = discovery::lookup_one_route_session_with_routes(
             &discovery::DiscoveryStoreSnapshot::default(),
             self.route_files(),
             session_key,
         );
-        let intended_codex_thread_id = match &observed {
+        let observed = observed_route.as_ref().map(|(session, _)| session);
+        let intended_codex_thread_id = match observed {
             Some(session) if session.adapter == codex_route::VENDOR_ID => Some(session.id.clone()),
             Some(_) => None,
             None => session_key
@@ -1646,27 +1667,26 @@ impl HubState {
         if !guard.has_room(session_key) || effective_body.len() > MAX_QUEUED_PROMPT_BYTES {
             return None;
         }
-        Some(
-            guard.enqueue(
-                session_key,
-                DirectPromptInput {
-                    queue_target: observed
-                        .as_ref()
-                        .and_then(|session| PromptQueueTarget::observed(session, session_key)),
-                    intended_codex_thread_id,
-                    codex_registration,
-                    claude_terminal: observed.as_ref().is_some_and(|s| s.adapter == "claude")
-                        && fl_wire::dispatcher::is_owner_sender(&by),
-                    claude_binding: None,
-                    intended_vendor: None,
-                    persona,
-                    prompt,
-                    effective_body,
-                    by,
-                    attachments,
-                },
-            ),
-        )
+        Some(guard.enqueue(
+            session_key,
+            DirectPromptInput {
+                queue_target: observed_route.as_ref().and_then(|(session, routes)| {
+                    PromptQueueTarget::observed(session, session_key)
+                        .map(|target| target.with_registration(routes))
+                }),
+                intended_codex_thread_id,
+                codex_registration,
+                claude_terminal: observed.is_some_and(|s| s.adapter == "claude")
+                    && fl_wire::dispatcher::is_owner_sender(&by),
+                claude_binding: None,
+                intended_vendor: None,
+                persona,
+                prompt,
+                effective_body,
+                by,
+                attachments,
+            },
+        ))
     }
 
     /// Claim against both names under one lock so an alias cannot bypass the send fence.
@@ -1839,6 +1859,30 @@ impl HubState {
             native,
             keys,
             hold: Some(AntigravityResetHold::Unconfirmed),
+        })
+    }
+
+    /// A bridge or bulk action has no queue item but must own the same dispatch slot.
+    pub(crate) fn claim_unqueued_antigravity_prompt(
+        &self,
+        native: &str,
+    ) -> Option<SessionDispatchGuard<'_>> {
+        let mut queues = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        if queues.antigravity_reset_holds.contains_key(native)
+            || !queues.active_queue_sends.insert(native.to_owned())
+        {
+            return None;
+        }
+        Some(SessionDispatchGuard {
+            state: self,
+            canonical: native.into(),
+            raw: native.into(),
+            codex_peer: None,
+            prompt_id: None,
+            require_idle: false,
+            direct_admission_seq: None,
+            claude_dispatch: false,
+            completed: false,
         })
     }
 

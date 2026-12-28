@@ -1011,8 +1011,8 @@ pub(crate) fn before_next_bulk_compact_save(f: impl FnOnce(&RouteTable) + 'stati
     BEFORE_BULK_COMPACT_SAVE.with_borrow_mut(|hook| *hook = Some(Box::new(f)));
 }
 
-/// Select the same live targets as session discovery, keeping each Codex
-/// registration from the snapshot that supplied its native thread.
+/// Select the same live targets as session discovery, keeping exact
+/// registrations from the snapshot that supplied their native sessions.
 pub(crate) fn bulk_compact_targets(
     snap: &DiscoveryStoreSnapshot,
     files: RouteFiles<'_>,
@@ -1047,13 +1047,16 @@ pub(crate) fn bulk_compact_targets(
         .into_iter()
         .filter(|session| session.source == "route")
         .map(|session| {
-            let codex_registration = session
+            let registration = session
                 .persona
                 .as_deref()
                 .and_then(|persona| routes.entries.get(persona))
-                .filter(|entry| entry.route.codex_binding().is_some())
+                .filter(|entry| {
+                    entry.route.codex_binding().is_some()
+                        || matches!(entry.route, VendorRoute::Agy { .. })
+                })
                 .cloned();
-            (session.id, session.persona, codex_registration)
+            (session.id, session.persona, registration)
         })
         .collect()
 }
