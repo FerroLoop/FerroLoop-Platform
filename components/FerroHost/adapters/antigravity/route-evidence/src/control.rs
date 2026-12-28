@@ -1,163 +1,102 @@
-//! Native endpoint evidence for Antigravity reset and interrupt.
+//! Validation of a registered Antigravity address and its paired token.
 
-use std::borrow::Cow;
+use std::path::{Path, PathBuf};
 
-use crate::{CSRF_TOKEN_ENV, LS_ADDRESS_ENV, loopback_ls_port};
+use crate::{cli_root, loopback_ls_port};
 
-fn nonempty_hint(hint: Option<&str>) -> Option<&str> {
-    hint.map(str::trim).filter(|hint| !hint.is_empty())
-}
+#[cfg(target_os = "linux")]
+pub use crate::linux_owner::{NativeEndpointOwner, recover_endpoint};
 
-fn address_candidates<'a>(
-    route: Option<&'a str>,
-    environment: Option<&'a str>,
-) -> impl Iterator<Item = &'a str> {
-    let route = nonempty_hint(route);
-    route
-        .into_iter()
-        .chain(nonempty_hint(environment).filter(|environment| Some(*environment) != route))
-}
-
-/// Try the route and environment addresses in order, leaving the probe to the caller.
-pub fn listening_address<'a>(
-    route: Option<&'a str>,
-    environment: Option<&'a str>,
-    mut is_listening: impl FnMut(&str) -> bool,
-) -> Option<&'a str> {
-    address_candidates(route, environment).find(|address| is_listening(address))
-}
-
-/// Describe why a reset could not find a listening address, citing the first hint.
-pub fn reset_address_error(route: Option<&str>, environment: Option<&str>) -> String {
-    match address_candidates(route, environment).next() {
-        Some(address) if loopback_ls_port(address).is_none() => {
-            format!("antigravity reset could not parse a port from {address}")
-        }
-        Some(address) => format!(
-            "antigravity reset needs a listening language-server address; {address} is not accepting connections on 127.0.0.1"
-        ),
-        None => format!(
-            "antigravity reset needs a listening language-server address (route ls_address or {LS_ADDRESS_ENV})"
-        ),
+/// Return the native PID only if the exact conversation owns the loopback listener.
+pub fn live_owner(home: &Path, conversation_id: &str, port: u16) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_owner::live_owner(home, conversation_id, port)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (home, conversation_id, port);
+        None
     }
 }
 
-/// Control calls consult the environment only when the route has no usable token.
-pub fn csrf_token(
-    route: Option<&str>,
-    read_environment: impl FnOnce() -> Option<String>,
-) -> Option<Cow<'_, str>> {
-    if let Some(token) = nonempty_hint(route) {
-        return Some(Cow::Borrowed(token));
-    }
-    read_environment()
-        .and_then(|token| nonempty_hint(Some(&token)).map(|token| Cow::Owned(token.to_owned())))
+/// Native Antigravity keeps an exclusive presence lock for each live conversation.
+pub fn presence_lock_path(home: &Path, conversation_id: &str) -> Option<PathBuf> {
+    let valid = !conversation_id.is_empty()
+        && conversation_id.len() <= 255
+        && conversation_id != "."
+        && conversation_id != ".."
+        && !conversation_id.contains(['/', '\\', '\0']);
+    valid.then(|| {
+        cli_root(home)
+            .join("presence")
+            .join(format!("{conversation_id}.lock"))
+    })
 }
 
-/// Check the selected native control endpoint before constructing a request.
+/// Check one registered endpoint pair before constructing a native request.
+/// A token from another source cannot complete an incomplete pair.
 pub fn checked_endpoint<'a>(
-    address: &str,
+    address: Option<&str>,
     csrf: Option<&'a str>,
     operation: &str,
 ) -> Result<(u16, &'a str), String> {
-    let csrf = csrf.ok_or_else(|| {
-        format!("antigravity {operation} needs a csrf token (route csrf_token or {CSRF_TOKEN_ENV})")
-    })?;
+    let address = address
+        .map(str::trim)
+        .filter(|address| !address.is_empty())
+        .ok_or_else(|| {
+            format!("antigravity {operation} needs a registered language-server address")
+        })?;
+    let port = loopback_ls_port(address)
+        .filter(|port| *port > 0)
+        .ok_or_else(|| {
+            format!("antigravity {operation} needs a valid loopback language-server address")
+        })?;
+    let csrf = csrf
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| format!("antigravity {operation} needs its registered csrf token"))?;
     if csrf.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
         return Err(format!(
             "antigravity {operation} csrf token is not a single header value"
         ));
     }
-    let port = loopback_ls_port(address)
-        .ok_or_else(|| format!("antigravity {operation} could not parse a port from {address}"))?;
     Ok((port, csrf))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     #[test]
-    fn native_control_probes_trimmed_hints_in_order_and_deduplicates_exactly() {
-        let mut probes = Vec::new();
-        let matched = listening_address(
-            Some(" localhost:7123 "),
-            Some("\tlocalhost:7123"),
-            |address| {
-                probes.push(address.to_owned());
-                false
-            },
-        );
-        assert_eq!(matched, None);
-        assert_eq!(probes, ["localhost:7123"]);
-
-        probes.clear();
-        let matched = listening_address(
-            Some(" LOCALHOST:7123 "),
-            Some(" localhost:7123 "),
-            |address| {
-                probes.push(address.to_owned());
-                address == "localhost:7123"
-            },
-        );
-        assert_eq!(matched, Some("localhost:7123"));
-        assert_eq!(probes, ["LOCALHOST:7123", "localhost:7123"]);
-
-        probes.clear();
-        let matched = listening_address(Some("7123"), Some("4567"), |address| {
-            probes.push(address.to_owned());
-            true
-        });
-        assert_eq!(matched, Some("7123"));
-        assert_eq!(probes, ["7123"]);
-    }
-
-    #[test]
-    fn native_control_reports_the_first_address_hint() {
+    fn checked_endpoint_requires_a_complete_pair() {
+        assert!(checked_endpoint(Some("localhost:7123"), None, "reset").is_err());
+        assert!(checked_endpoint(None, Some("stale-token"), "reset").is_err());
+        assert!(checked_endpoint(Some("foreign.invalid:7123"), Some("token"), "reset").is_err());
+        assert!(checked_endpoint(Some("localhost:0"), Some("token"), "reset").is_err());
         assert_eq!(
-            reset_address_error(Some(" malformed "), Some("localhost:7123")),
-            "antigravity reset could not parse a port from malformed"
+            checked_endpoint(Some(" localhost:7123 "), Some(" token "), "reset"),
+            Ok((7123, "token"))
         );
-        assert_eq!(
-            reset_address_error(Some("  "), Some(" localhost:7123 ")),
-            "antigravity reset needs a listening language-server address; localhost:7123 is not accepting connections on 127.0.0.1"
-        );
-        assert_eq!(
-            reset_address_error(None, Some("\t ")),
-            "antigravity reset needs a listening language-server address (route ls_address or ANTIGRAVITY_LS_ADDRESS)"
-        );
-    }
-
-    #[test]
-    fn native_control_keeps_token_precedence_and_validates_it_before_the_port() {
-        let address = listening_address(Some("7122"), Some("7123"), |address| address == "7123")
-            .expect("environment address");
-        let route_token = csrf_token(Some(" route-token "), || {
-            panic!("the environment must not be read when the route supplies a token")
-        });
-        assert_eq!(
-            checked_endpoint(address, route_token.as_deref(), "reset"),
-            Ok((7123, "route-token"))
-        );
-        assert_eq!(
-            csrf_token(Some(" \t "), || Some(" environment-token ".to_owned())).as_deref(),
-            Some("environment-token")
-        );
-        assert_eq!(csrf_token(None, || Some(" ".to_owned())), None);
-
         for token in ["has\u{2003}space", "has\u{0085}control", "has\tspace"] {
             assert_eq!(
-                checked_endpoint("malformed", Some(token), "reset").unwrap_err(),
+                checked_endpoint(Some("localhost:7123"), Some(token), "reset").unwrap_err(),
                 "antigravity reset csrf token is not a single header value"
             );
         }
+    }
+
+    #[test]
+    fn presence_path_rejects_non_native_path_components() {
+        let home = Path::new("/fixture");
+        for invalid in ["", ".", "..", "a/b", "a\\b", "a\0b"] {
+            assert_eq!(presence_lock_path(home, invalid), None);
+        }
         assert_eq!(
-            checked_endpoint("malformed", Some("token"), "interrupt").unwrap_err(),
-            "antigravity interrupt could not parse a port from malformed"
-        );
-        assert_eq!(
-            checked_endpoint("7123", None, "interrupt").unwrap_err(),
-            "antigravity interrupt needs a csrf token (route csrf_token or ANTIGRAVITY_CSRF_TOKEN)"
+            presence_lock_path(home, "valid-native-id"),
+            Some(cli_root(home).join("presence/valid-native-id.lock"))
         );
     }
 }

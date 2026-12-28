@@ -16,7 +16,7 @@ Everything else was either read in the code or observed on the host.
 | --- | --- |
 | Launch | `agy <posture flags> --remote-control [--model <base>-<low/medium/high>] --prompt-interactive "<hydration prompt>"` in an fl-host PTY. There is no resume flag. |
 | Language server | Every `agy` process runs **one language server inside its own process**, on two random loopback ports (gRPC and HTTP). There is no shared server. |
-| Delivery | One `agy agentapi send-message --title=<t> <conversation_id> <body>` per message. It returns in about 0.1 s after queuing; the queued message runs after the current turn. If the command fails, FerroLoop falls back to a bracketed paste into the PTY. |
+| Delivery | One `agy agentapi send-message --title=<t> <conversation_id> <body>` per message. It returns in about 0.1 s after queuing. FerroWire records successful queuing as `Delivered` and keeps the message unread until acknowledgment. A possible send with no confirmation is held for reconciliation. |
 | Restart | Always a **fresh conversation**. Context is lost; only the FerroState handoff carries over. `agy --conversation <id>` *can* resume with context, but FerroLoop does not use it. |
 | Decommission and remodel | FerroLoop deletes the conversation on the language server (`DeleteCascadeTrajectory`). Brain files stay on disk. |
 | Self-update | `agy` replaces itself in place (same pid, `execve` of a renamed `.old` binary). The relaunch starts a **new conversation** and leaves stale state behind (see [Self-update](#self-update)). |
@@ -140,27 +140,38 @@ Code: `dispatcher.rs:1378-1497`.
 - **The command.** FerroWire runs `<agentapi exe> agentapi send-message --title=<title> <conversation_id> <body>`.
 - **Its environment.** The child gets an allow-list of `GEMINI_*`, `GOOGLE_*`, `ANTIGRAVITY_*` and `AGY_*` variables, plus the route's `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN`.
 - **Timing.** The command returns after queuing. The message runs when the current turn ends.
-- **The language server matters.** Whichever language server the address names takes the message. **If it is not the server that runs the conversation, it loads the conversation and runs a turn itself, headless.** The reply never appears in the agent's session. With no address the command fails ("ANTIGRAVITY_LS_ADDRESS is not set"); with no csrf it fails as unauthenticated.
-- **Fallback.** On a non-zero exit or a 60 s timeout, FerroWire pastes the body into the fl-host PTY (`dispatcher.rs:1283-1376`).
-- **No busy handling.** There is no busy, hold or settle logic for Antigravity.
+- **Native ownership.** Wire checks that the exact conversation owns the loopback language server and uses its registered address and token together. It rechecks the same owner after arming the receipt, just before starting the command.
+- **Unconfirmed send.** A nonzero exit or a timeout after the child starts leaves the exact Wire receipt pending for reconciliation. It suppresses automatic re-send, including a re-send through a PTY. A proven spawn failure permits fresh route discovery.
+- **Store compatibility.** Native Antigravity Wire push requires the exact receipt guard from Store schema 11. Schema 10 keeps the message readable and eligible for explicit acknowledgment. An upgrade to schema 11 requires the existing `FL_WIRE_QUEUE_GUARD_ENABLE=1` opt-in if the Store is still on an older schema.
 
-**Reset** sends `RevertToCascadeStep` to step 0 and truncates the transcripts. **Interrupt** sends `CancelCascadeInvocation`. Both use raw HTTP to the language server with the `x-codeium-csrf-token` header (`dispatcher.rs:1520-1632, 1759-1790, 1884-2010, 2147-2337`). Reset has no PTY fallback. Interrupt falls back to fl-host `Interrupt`; SIGINT makes `agy` **exit** (cleanly), not cancel the turn.
+**Reset** sends `RevertToCascadeStep` to step 0 and truncates the transcripts. **Interrupt**
+sends `CancelCascadeInvocation`. Both use the exact route's verified listener and its registered
+`x-codeium-csrf-token` value. If that evidence is unavailable, both operations fail before
+submitting the request. A reset rechecks the original lock, listener, and process incarnation
+at every connection, including model lookup and retry. Only a complete native response can
+confirm a rewind. Teardown archives a single exact native conversation identified by the
+request or hosted binding and leaves a replacement conversation's route in place.
 
 ### Route discovery
 
-Code: `identity.rs:2601-2916`, run at most every 60 s by the daemon and every 2.5 s by the hub.
+A brain transcript can associate a persona with a conversation. Native mutations also require
+evidence that the current process owns that exact conversation and its HTTP listener. On Linux,
+FerroWire checks the owner's exclusive `presence/<conversation_id>.lock` against
+`/proc/locks`, matches the loopback socket inode to an open descriptor in that same native
+process, and verifies that the process is still live with the same start time. Existing route
+files can supply the complete address and CSRF pair even if they predate stored process IDs.
 
-1. **Read the logs.** Read `cli.log` and the 8 newest `log/cli-*.log`. Take the newest "listening on random port … for HTTP" line that is not followed by a shutdown line. This sets one host-wide shared address.
-2. **Read process environments.** Read `/proc/*/environ` of every same-user process for `ANTIGRAVITY_LS_ADDRESS`, `CSRF_TOKEN` and `AGENTAPI_EXE`, paired by port.
-3. **Fall back to stored routes.** Fall back to the stored Antigravity routes, newest first.
-4. **Refresh routes.** For every Antigravity route:
-   - **Keep its own pair** if its address is listening and it has a csrf.
-   - **Otherwise take the shared pair** if `ls_pid` is unset, dead, or equal to the shared pid.
-   - **Otherwise clear** a dead address.
-   - **Explicit routes** keep their conversation id: passive discovery never replaces them (`identity.rs:2178-2183`).
-5. **Create passive routes** from brain transcripts. A transcript's first 50 lines are matched for "take the name of …" and similar markers.
+Discovery preserves the saved registration during a failed ownership observation. A process
+in the owner's tool subtree can recover a replacement pair when its environment names
+the exact conversation and the reported listener belongs to that native owner. Startup logs and
+other conversations' routes cannot supply fallback credentials. Explicit native identities
+remain protected by normal route registration rules. Without the Linux ownership evidence, the
+native identity can remain discoverable but mutations are unavailable.
 
-A route made by `fl wire register` has `ls_pid` unset, so it always qualifies for the shared pair once its own port stops listening. Every `agy` process now has its own language server, so the shared pair can belong to **another agent or to the daemon**. Together with the headless-turn behaviour above, mail can then be answered by a turn the agent never sees.
+An isolated startup of installed Antigravity 1.6.4 confirmed that the native process held both
+the presence lock and the announced HTTP listener. The automated fixtures create real Linux
+locks, listeners and tool-child processes to check route admission without using the vendor
+service.
 
 ### Model and effort changes
 
@@ -173,7 +184,7 @@ A route made by `fl wire register` has `ls_pid` unset, so it always qualifies fo
 Code: `lifecycle.rs:7549-8095`; respawn #483 `7014-7174, 8212-8434`.
 
 - **Always a new launch.** Every restart, crash respawn and host restart starts a new `agy` with a new conversation, new ports and a new csrf. The previous conversation is not resumed; its context is lost, and the agent continues from its FerroState handoff.
-- **The stale route lingers.** The old explicit route stays in `routes.json` until the new session runs `fl wire register --replace`. In between, discovery can point it at the shared address (see above), and mail still reports `Acked`.
+- **The stale route lingers.** The old explicit route stays in `routes.json` until the new session runs `fl wire register --replace`. Without ownership evidence for that conversation, the stale route cannot receive native writes.
 - **Resume is possible.** `agy --conversation <id>` resumes a conversation **with its context**, as long as the conversation was not deleted. An unknown id prints a warning and silently starts a new conversation, with exit code 0.
 
 ### Remodel and decommission
@@ -182,7 +193,7 @@ Code: `lifecycle.rs:7303-7490, 6616-6862, 9017-9255`.
 
 Teardown follows these steps:
 1. Tombstones the conversation ids.
-2. Sends `DeleteCascadeTrajectory` for each one, best effort with a 2 s budget, to the route's language server.
+2. Sends `DeleteCascadeTrajectory` for each cascade with a verified exact route, best effort with a 2 s budget.
 3. Removes the routes.
 4. Stops the fl-host session.
 
@@ -209,16 +220,13 @@ Each gap links to its issue. Gap 12 has no issue yet.
 
 | # | Severity | Gap | Issue |
 | --- | --- | --- | --- |
-| 1 | High | A route without its own live language server takes the host-wide newest one, which may belong to another agent or the daemon. That server then runs the message as a headless turn the agent never sees. | #489 |
 | 2 | High | Restart, respawn and host restart lose the conversation, although `agy --conversation <id>` can resume it. Remodel and decommission delete it. | #490 |
 | 3 | High | A self-update relaunch silently starts a new conversation, writes the screen into a log file, and leaves stale instances and zombie processes. The app can trigger it at any time on any `--remote-control` session. | #491 |
-| 4 | Medium | The stale explicit route lingers after a restart until `register --replace`; if hydration fails it never heals, and mail still reports `Acked`. | #490 |
-| 5 | Medium | Logs from processes started in the same second share one file, so ports can be attributed to the wrong process. FerroLoop does not use `--log-file`. | #489 |
-| 6 | Medium | `ls_pid` means three different things (TUI pid, any process with the env, or unset), and liveness and endpoint sharing depend on it. With one language server per process, the hosted record pid is the right liveness anchor. | #489 |
+| 4 | Medium | An old explicit identity remains visible until `register --replace`; failed hydration can leave it unavailable for native writes. | #490 |
+| 5 | Medium | Processes started in the same second can share a log file, which makes manual diagnostics ambiguous. FerroLoop does not use `--log-file`. | #489 |
 | 7 | Medium | Model switches made inside the session are not stored on the hosted record; FerroDeck's switch is override-only; the FerroDeck settings modal offers `xhigh`, which the hub refuses. | #492 |
 | 8 | Medium | `fl vault install --user` / `fl state install --user` write `~/.gemini/antigravity-cli/mcp_config.json`, which `agy` does not read, and replace a file that does not parse with `{}`. | #492 |
-| 9 | Low | The PTY fallback after a failed `send-message` has no idempotency check. Now that `send-message` is known to return at once, the risk is limited to errors after queuing. | #492 |
-| 10 | Low | Interrupt falls back to a signal that makes `agy` exit; reset has no fallback. | #492 |
+| 9 | Resolved | A possible `send-message` submission holds the exact receipt for reconciliation. No other terminal receives a retry. | #492 |
 | 11 | Low | `runtime_matrix` counts sessions with adapter `agy`, but sessions are labelled `antigravity`, so it always shows 0 (`runtime_matrix.rs:789-798`). | #492 |
 | 12 | Low | The csrf token is stored in plain text in `routes.json`. | — |
 | 13 | Low | The FerroDeck spin-up preview shows wrong Antigravity flags and paths (`--yolo`, `~/.gemini/antigravity/settings.json`, `terminalAutoExecutionPolicy`). | #492 |

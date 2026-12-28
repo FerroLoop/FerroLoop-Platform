@@ -4,7 +4,8 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use crate::transport::{Limits, post_loopback};
+pub use crate::transport::RequestFailure;
+use crate::transport::{Limits, post_control};
 use crate::{
     CascadeControlRequest, ModelObservationRequest, REVERT_FALLBACK_MODEL,
     language_server_procedure,
@@ -16,37 +17,38 @@ const RESPONSE_BODY_BYTES: usize = 256 * 1024;
 
 /// Revert the conversation to its first step. A model-related failure permits one retry
 /// using a distinct default model returned by the language server and decoded by the caller.
-/// The caller's target check runs before each connection.
+/// The caller's target check runs before each connection and write.
 pub fn revert_to_start(
     port: u16,
     csrf: &str,
     conversation_id: &str,
     parse_default_model: impl FnOnce(&str) -> Option<String>,
     check_target: impl Fn(&SocketAddr) -> io::Result<()>,
-) -> Result<(), String> {
+) -> Result<(), RequestFailure> {
     revert(
         conversation_id,
-        |procedure, body, limits| post_loopback(port, csrf, procedure, body, limits, &check_target),
+        |procedure, body, limits| post_control(port, csrf, procedure, body, limits, &check_target),
         parse_default_model,
     )
 }
 
-/// Interrupt the current invocation. The caller's target check runs before the connection.
+/// Interrupt the current invocation after checking the target before connection and write.
 pub fn cancel_invocation(
     port: u16,
     csrf: &str,
     conversation_id: &str,
-    check_target: impl FnOnce(&SocketAddr) -> io::Result<()>,
+    check_target: impl Fn(&SocketAddr) -> io::Result<()>,
 ) -> Result<(), String> {
     let (procedure, body) = CascadeControlRequest::Cancel { conversation_id }.request();
-    let response = post_loopback(
+    let response = post_control(
         port,
         csrf,
         &procedure,
         &body,
         Limits::new(CONTROL_TIMEOUT, RESPONSE_BODY_BYTES),
         check_target,
-    )?;
+    )
+    .map_err(|error| error.to_string())?;
     require_success("interrupt", response)
 }
 
@@ -58,36 +60,28 @@ pub fn delete_trajectory(
     csrf_token: Option<&str>,
     conversation_id: &str,
     timeout: Duration,
+    check_target: impl Fn(&SocketAddr) -> io::Result<()>,
 ) -> Result<(), String> {
     let (procedure, body) = CascadeControlRequest::DeleteTrajectory { conversation_id }.request();
-    let url = format!("http://127.0.0.1:{port}{procedure}");
-    let cfg = ureq::config::Config::builder()
-        .proxy(None)
-        .max_redirects(0)
-        .timeout_global(Some(timeout))
-        .http_status_as_error(false)
-        .build();
-    let agent: ureq::Agent = cfg.into();
-    let mut req = agent
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .header("Connect-Protocol-Version", "1");
-    if let Some(token) = csrf_token.map(str::trim).filter(|t| !t.is_empty()) {
-        req = req.header("x-codeium-csrf-token", token);
-    }
-    let resp = req.send(body.as_bytes()).map_err(|e| e.to_string())?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(format!("HTTP {}", status.as_u16()));
+    let status = crate::transport::post_connect_status(
+        port,
+        csrf_token.map(str::trim).filter(|t| !t.is_empty()),
+        &procedure,
+        &body,
+        timeout,
+        check_target,
+    )?;
+    if !(200..300).contains(&status) {
+        return Err(format!("HTTP {status}"));
     }
     Ok(())
 }
 
 fn revert(
     conversation_id: &str,
-    mut post: impl FnMut(&str, &str, Limits) -> Result<(u16, String, String), String>,
+    mut post: impl FnMut(&str, &str, Limits) -> Result<(u16, String, String), RequestFailure>,
     parse_default_model: impl FnOnce(&str) -> Option<String>,
-) -> Result<(), String> {
+) -> Result<(), RequestFailure> {
     let revert_request = |plan_model: &str| {
         CascadeControlRequest::RevertToStart {
             conversation_id,
@@ -101,8 +95,8 @@ fn revert(
         &body,
         Limits::new(CONTROL_TIMEOUT, RESPONSE_BODY_BYTES),
     )?;
-    if initial.0 == 200 || !initial.2.to_ascii_lowercase().contains("model") {
-        return require_success("revert", initial);
+    if !rejected_model(&initial) {
+        return require_revert_success(initial);
     }
 
     let (method, body) = ModelObservationRequest::Config.request();
@@ -116,7 +110,7 @@ fn revert(
     .and_then(|(_, _, body)| parse_default_model(&body))
     .filter(|model| model != REVERT_FALLBACK_MODEL);
     let Some(model) = model else {
-        return require_success("revert", initial);
+        return require_revert_success(initial);
     };
     let (procedure, body) = revert_request(&model);
     let response = post(
@@ -124,7 +118,27 @@ fn revert(
         &body,
         Limits::new(CONTROL_TIMEOUT, RESPONSE_BODY_BYTES),
     )?;
-    require_success("revert", response)
+    require_revert_success(response)
+}
+
+/// Only the vendor's known pre-revert planner validation error permits a second write.
+fn rejected_model(response: &(u16, String, String)) -> bool {
+    matches!(response.0, 400 | 500)
+        && response
+            .2
+            .to_ascii_lowercase()
+            .contains("plan model not specified")
+}
+
+fn require_revert_success(response: (u16, String, String)) -> Result<(), RequestFailure> {
+    let rejected = rejected_model(&response) || matches!(response.0, 401 | 403 | 404);
+    require_success("revert", response).map_err(|error| {
+        if rejected {
+            RequestFailure::NotSubmitted(error)
+        } else {
+            RequestFailure::Unconfirmed(error)
+        }
+    })
 }
 
 fn require_success(
@@ -151,7 +165,7 @@ mod tests {
     const INITIAL_MODEL: &str = "MODEL_PLACEHOLDER_M418";
     const OBSERVED_MODEL: &str = "MODEL_PLACEHOLDER_M417";
 
-    type Reply = Result<(u16, String, String), String>;
+    type Reply = Result<(u16, String, String), RequestFailure>;
 
     struct Exchange {
         method: &'static str,
@@ -218,7 +232,7 @@ mod tests {
             parse_default_model,
         );
         assert!(exchanges.next().is_none(), "missing RPC");
-        result
+        result.map_err(|error| error.to_string())
     }
 
     #[test]
@@ -230,7 +244,9 @@ mod tests {
                 Err("antigravity revert returned HTTP/1.1 204 Fixture: denied"),
             ),
             (
-                Err("initial transport error".into()),
+                Err(RequestFailure::Unconfirmed(
+                    "initial transport error".into(),
+                )),
                 Err("initial transport error"),
             ),
         ] {
@@ -244,7 +260,13 @@ mod tests {
     #[test]
     fn unusable_default_preserves_the_original_model_refusal() {
         for (config_reply, expected_body, decoded) in [
-            (Err("config transport error".into()), None, None),
+            (
+                Err(RequestFailure::NotSubmitted(
+                    "config transport error".into(),
+                )),
+                None,
+                None,
+            ),
             (http(503, "unavailable"), None, None),
             (http(200, "missing"), Some("missing"), None),
             (
@@ -256,7 +278,7 @@ mod tests {
             let parsed = std::cell::Cell::new(false);
             let error = script(
                 [
-                    Exchange::revert(INITIAL_MODEL, http(401, "  PLAN MODEL missing  ")),
+                    Exchange::revert(INITIAL_MODEL, http(500, "  PLAN MODEL not specified  ")),
                     Exchange::config(config_reply),
                 ],
                 |body| {
@@ -269,7 +291,7 @@ mod tests {
             assert_eq!(parsed.get(), expected_body.is_some());
             assert_eq!(
                 error,
-                "antigravity revert returned HTTP/1.1 401 Fixture: PLAN MODEL missing"
+                "antigravity revert returned HTTP/1.1 500 Fixture: PLAN MODEL not specified"
             );
         }
     }
@@ -283,13 +305,13 @@ mod tests {
                 Err("antigravity revert returned HTTP/1.1 503 Fixture: new MODEL refusal"),
             ),
             (
-                Err("retry transport error".into()),
+                Err(RequestFailure::Unconfirmed("retry transport error".into())),
                 Err("retry transport error"),
             ),
         ] {
             let result = script(
                 [
-                    Exchange::revert(INITIAL_MODEL, http(500, "MiXeD mOdEl")),
+                    Exchange::revert(INITIAL_MODEL, http(500, "MiXeD: plan MoDeL not specified")),
                     Exchange::config(http(200, OBSERVED_MODEL)),
                     Exchange::revert(OBSERVED_MODEL, reply),
                 ],
@@ -321,6 +343,48 @@ mod tests {
     }
 
     #[test]
+    fn revert_requires_a_complete_response_before_confirmation() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        for (response, confirmed) in [
+            ("HTTP/1.1 200 OK\r\n", false),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n{}", false),
+            (
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n",
+                false,
+            ),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", true),
+            (
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+                true,
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let reader = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                let mut request = [0; 1024];
+                assert_ne!(stream.read(&mut request).unwrap(), 0);
+                stream.write_all(response.as_bytes()).unwrap();
+            });
+            let outcome = revert_to_start(port, "csrf", "conversation", |_| None, |_| Ok(()));
+            reader.join().unwrap();
+            if confirmed {
+                assert_eq!(outcome, Ok(()), "{response:?}");
+            } else {
+                assert!(
+                    matches!(outcome, Err(RequestFailure::Unconfirmed(_))),
+                    "{response:?}: {outcome:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn control_checks_the_caller_target_before_connecting() {
         let check_target = |target: &SocketAddr| {
             assert_eq!(*target, SocketAddr::from(([127, 0, 0, 1], 7)));
@@ -338,7 +402,10 @@ mod tests {
         )
         .unwrap_err();
         let cancel_error = cancel_invocation(7, "csrf", "conversation", check_target).unwrap_err();
-        assert_eq!(revert_error, "target refused");
+        assert_eq!(
+            revert_error,
+            RequestFailure::NotSubmitted("target refused".into())
+        );
         assert_eq!(cancel_error, "target refused");
     }
 }

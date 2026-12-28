@@ -9,9 +9,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub use ferrohost_antigravity_route_evidence::agentapi::{agy_exe_is_usable, resolve_agy_exe};
-use ferrohost_antigravity_route_evidence::{
-    self as antigravity_route, cli_log_candidates as agy_log_candidates,
-};
+#[cfg(test)]
+use ferrohost_antigravity_route_evidence::cli_log_candidates as agy_log_candidates;
+use ferrohost_antigravity_route_evidence::{self as antigravity_route, control as agy_control};
 use ferrohost_antigravity_transcript_evidence::{IdentityRecordKind, identity_record_kind};
 use ferrohost_claude_route_evidence as claude_route;
 use ferrohost_claude_route_evidence::project_transcript_candidates;
@@ -45,6 +45,115 @@ use crate::dispatch_diagnostics::{
 
 pub(crate) mod persisted;
 pub mod refusal_observation;
+
+/// Verify the exact native owner immediately before sending, resetting or interrupting.
+pub fn checked_agy_writable_endpoint<'a>(
+    conversation_id: &str,
+    address: Option<&str>,
+    token: Option<&'a str>,
+    operation: &str,
+) -> Result<(u16, &'a str), String> {
+    let endpoint = admit_agy_writable_endpoint(conversation_id, address, token, operation, None)?;
+    Ok((endpoint.port(), endpoint.token()))
+}
+
+/// A registered endpoint bound to the observed native owner for one operation.
+pub struct AgyWritableEndpoint<'a> {
+    port: u16,
+    token: &'a str,
+    owner: EndpointOwner,
+}
+
+enum EndpointOwner {
+    #[cfg(target_os = "linux")]
+    Native(agy_control::NativeEndpointOwner),
+    #[cfg(feature = "wire-test-isolation")]
+    Isolated,
+}
+
+impl<'a> AgyWritableEndpoint<'a> {
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn token(&self) -> &'a str {
+        self.token
+    }
+
+    /// Revalidate the original listener, lock, and process incarnation before dialing or writing.
+    pub fn check_target(&self, target: &SocketAddr) -> io::Result<()> {
+        if *target != SocketAddr::from(([127, 0, 0, 1], self.port)) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "antigravity language-server destination changed",
+            ));
+        }
+        match &self.owner {
+            #[cfg(target_os = "linux")]
+            EndpointOwner::Native(owner) => {
+                if owner.is_current() {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "antigravity could not revalidate the original conversation's language-server owner",
+                    ))
+                }
+            }
+            #[cfg(feature = "wire-test-isolation")]
+            EndpointOwner::Isolated => crate::test_isolation::ensure_tcp(target),
+            #[cfg(not(any(target_os = "linux", feature = "wire-test-isolation")))]
+            _ => unreachable!("Antigravity endpoint admission requires owner evidence"),
+        }
+    }
+}
+
+/// Capture the exact native owner in the caller's vendor home.
+pub fn admit_agy_writable_endpoint<'a>(
+    conversation_id: &str,
+    address: Option<&str>,
+    token: Option<&'a str>,
+    operation: &str,
+    home_override: Option<&Path>,
+) -> Result<AgyWritableEndpoint<'a>, String> {
+    let (port, token) = agy_control::checked_endpoint(address, token, operation)?;
+    let owner = native_endpoint_owner(conversation_id, port, home_override);
+    #[cfg(feature = "wire-test-isolation")]
+    let owner = owner.or_else(|| {
+        crate::test_isolation::is_enabled()
+            .then(|| {
+                crate::test_isolation::ensure_tcp(&SocketAddr::from(([127, 0, 0, 1], port)))
+                    .ok()
+                    .map(|()| EndpointOwner::Isolated)
+            })
+            .flatten()
+    });
+    let owner = owner.ok_or_else(|| {
+        format!(
+            "antigravity {operation} could not verify the exact conversation's language-server owner"
+        )
+    })?;
+    Ok(AgyWritableEndpoint { port, token, owner })
+}
+
+fn native_endpoint_owner(
+    conversation_id: &str,
+    port: u16,
+    home_override: Option<&Path>,
+) -> Option<EndpointOwner> {
+    #[cfg(target_os = "linux")]
+    {
+        let process_home = std::env::var_os("HOME");
+        let home = home_override.or_else(|| process_home.as_deref().map(Path::new))?;
+        agy_control::NativeEndpointOwner::capture(home, conversation_id, port)
+            .map(EndpointOwner::Native)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (conversation_id, port, home_override);
+        None
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1730,31 +1839,13 @@ fn preserve_muse_tmux_fields(target_route: &mut VendorRoute, fallback_route: &Ve
                 agentapi_exe: src_exe,
             },
         ) => {
-            let same_or_placeholder_conv = dst_conv == src_conv
-                || !is_native_session_id(dst_conv)
-                || !is_native_session_id(src_conv);
-            let port_compatible = match (
-                dst_addr.as_deref().and_then(agy_ls_port),
-                src_addr.as_deref().and_then(agy_ls_port),
-            ) {
-                (Some(dp), Some(sp)) => dp == sp,
-                _ => true,
-            };
-            let dst_has_live_pair = dst_addr.as_deref().is_some_and(agy_ls_address_listening)
-                && dst_csrf.as_deref().is_some_and(|t| !t.trim().is_empty());
-            let src_has_live_pair = src_addr.as_deref().is_some_and(agy_ls_address_listening)
-                && src_csrf.as_deref().is_some_and(|t| !t.trim().is_empty());
-            if same_or_placeholder_conv
-                && port_compatible
-                && !dst_has_live_pair
-                && src_has_live_pair
+            // Never borrow a listener or a process from a placeholder or another native ID.
+            if dst_conv == src_conv
+                && is_native_session_id(dst_conv)
+                && dst_pid.is_none()
+                && dst_addr == src_addr
+                && dst_csrf == src_csrf
             {
-                *dst_addr = src_addr.clone();
-                *dst_csrf = src_csrf.clone();
-                if dst_pid.is_none() {
-                    *dst_pid = *src_pid;
-                }
-            } else if same_or_placeholder_conv && dst_pid.is_none() {
                 *dst_pid = *src_pid;
             }
             if dst_exe.as_ref().is_none_or(|path| !agy_exe_is_usable(path))
@@ -1882,10 +1973,6 @@ pub fn proc_alive(pid: u32) -> bool {
     {
         pid > 0
     }
-}
-
-fn pid_alive(pid: u32) -> bool {
-    proc_alive(pid)
 }
 
 pub fn host_probes_allowed(home_override: Option<&Path>) -> bool {
@@ -2587,85 +2674,6 @@ pub fn incumbent_conflict_reason(
         Some(RegistrationConflictReason::HostedIdentityMismatch)
     } else {
         None
-    }
-}
-
-fn agy_route_accepts_shared_endpoint(
-    route_pid: Option<u32>,
-    shared_ls_pid: Option<u32>,
-    check_proc: bool,
-) -> bool {
-    match route_pid {
-        None | Some(0) => true,
-        Some(pid) if check_proc && !pid_alive(pid) => true,
-        Some(pid) => shared_ls_pid == Some(pid),
-    }
-}
-
-/// Read one `/proc/<pid>/environ` blob. A language-server address is kept only
-/// when its port is listening, a CSRF token is kept only as a pair with a live
-/// listening language-server address from that same process, and an `agentapi`
-/// path is kept only when the file is usable. Dead `bwrap` ports and unlinked
-/// `.old` binaries are skipped so a later process can still supply the live values.
-#[cfg(test)]
-fn note_agy_proc_env(
-    env_bytes: &[u8],
-    shared_csrf: &mut Option<String>,
-    shared_ls_addr: &mut Option<String>,
-    shared_exe: &mut Option<PathBuf>,
-) {
-    let mut ignored_pid = None;
-    note_agy_proc_env_with_pid(
-        env_bytes,
-        None,
-        &mut ignored_pid,
-        shared_csrf,
-        shared_ls_addr,
-        shared_exe,
-    );
-}
-
-fn note_agy_proc_env_with_pid(
-    env_bytes: &[u8],
-    proc_pid: Option<u32>,
-    shared_ls_pid: &mut Option<u32>,
-    shared_csrf: &mut Option<String>,
-    shared_ls_addr: &mut Option<String>,
-    shared_exe: &mut Option<PathBuf>,
-) {
-    let evidence = antigravity_route::process_route_evidence(
-        env_bytes,
-        agy_ls_address_listening,
-        agy_exe_is_usable,
-    );
-    if shared_exe.is_none()
-        && let Some(exe) = evidence.agentapi_exe
-    {
-        *shared_exe = Some(exe.to_owned());
-    }
-    if let Some(addr) = evidence.ls_address {
-        if let Some(existing_addr) = shared_ls_addr.as_deref() {
-            if agy_ls_port(existing_addr).is_some()
-                && agy_ls_port(existing_addr) == agy_ls_port(addr)
-            {
-                if shared_ls_pid.is_none() {
-                    *shared_ls_pid = proc_pid;
-                }
-                if shared_csrf.is_none()
-                    && let Some(csrf) = evidence.csrf_token
-                {
-                    *shared_csrf = Some(csrf.to_string());
-                }
-            }
-        } else {
-            *shared_ls_addr = Some(addr.to_string());
-            *shared_ls_pid = proc_pid;
-            if shared_csrf.is_none()
-                && let Some(csrf) = evidence.csrf_token
-            {
-                *shared_csrf = Some(csrf.to_string());
-            }
-        }
     }
 }
 
@@ -4260,8 +4268,9 @@ impl RouteTable {
         let Some(home) = home else {
             return;
         };
-        let check_proc = home_override.is_none()
-            && std::env::var("FL_WIRE_DISABLE_HOST_DISCOVERY").as_deref() != Ok("1");
+        let host_discovery_enabled =
+            std::env::var("FL_WIRE_DISABLE_HOST_DISCOVERY").as_deref() != Ok("1");
+        let check_proc = home_override.is_none() && host_discovery_enabled;
         self.drop_decommissioned_routes(home_override);
         let pre_existing: BTreeSet<String> = self
             .entries
@@ -4270,7 +4279,14 @@ impl RouteTable {
             .collect();
         let agy_candidates = self.revalidate_passive_agy_entries(&home);
         self.discover_claude_routes(&home, check_proc, &at);
-        self.discover_agy_routes_with_candidates(&home, check_proc, &at, agy_candidates);
+        // Antigravity checks the conversation's own lock inside this home
+        // before recovering process evidence, including for an explicit home.
+        self.discover_agy_routes_with_candidates(
+            &home,
+            host_discovery_enabled,
+            &at,
+            agy_candidates,
+        );
         self.discover_codex_routes(&home, &at);
         self.discover_muse_routes(&home, home_override.is_some(), &at);
         self.discover_grok_routes(&home, check_proc, &at);
@@ -4556,164 +4572,8 @@ impl RouteTable {
         at: &At,
         mut candidates: Vec<(u64, String, String)>,
     ) {
-        let agy_dir = antigravity_route::cli_root(home);
-        let brain_dir = antigravity_route::brain_root_from_cli(&agy_dir);
-        if !brain_dir.is_dir() {
-            // No transcript to scan. Still replace a missing or `.old` exe with
-            // `$HOME/.local/bin/agy` when that file exists, otherwise `agy`.
-            // cli.log and /proc stay unused on this path.
-            let fallback = resolve_agy_exe(None, None, Some(home));
-            for entry in self.entries.values_mut() {
-                if let VendorRoute::Agy { agentapi_exe, .. } = &mut entry.route
-                    && agentapi_exe
-                        .as_ref()
-                        .is_none_or(|path| !agy_exe_is_usable(path))
-                {
-                    let replaced = agentapi_exe.is_some();
-                    *agentapi_exe = Some(fallback.clone());
-                    if replaced {
-                        restamp_if_newer(&mut entry.updated_at, at);
-                    }
-                }
-            }
-            return;
-        }
-        let mut shared_ls_pid: Option<u32> = None;
-        let mut shared_ls_addr: Option<String> = None;
-        let mut shared_csrf: Option<String> = None;
-        let mut shared_exe: Option<PathBuf> = None;
-
-        // 1. Prefer live language-server HTTP port from the agy logs so host reboots immediately
-        // override stale pre-reboot ports persisted in routes.json. `cli.log` is the newest log,
-        // but a one-shot `agy` command (`agy models`) rotates it to a log of its own that shuts
-        // its language server down within a second, while the persistent `agy remote-control
-        // serve` daemon keeps writing to the log it opened. A log whose last listener was shut
-        // down names no port, so the scan falls through to the logs next to it.
-        'logs: for log in agy_log_candidates(&agy_dir) {
-            let Ok(ports) = antigravity_route::read_cli_log_ports(&log) else {
-                continue;
-            };
-            for port in ports {
-                let candidate = format!("127.0.0.1:{port}");
-                // Offline temp-home discovery does not probe listeners.
-                // Host discovery keeps scanning until a port accepts.
-                if !check_proc || agy_ls_address_listening(&candidate) {
-                    shared_ls_addr = Some(candidate);
-                    break 'logs;
-                }
-            }
-        }
-
-        // 2. Inspect live /proc/*/environ when host discovery is enabled.
-        if check_proc
-            && (shared_csrf.is_none()
-                || shared_ls_addr.is_none()
-                || shared_ls_pid.is_none()
-                || shared_exe.is_none())
-            && let Ok(proc_dir) = fs::read_dir("/proc")
-        {
-            for entry in proc_dir.flatten() {
-                let name = entry.file_name();
-                let Some(s) = name.to_str() else {
-                    continue;
-                };
-                if !s.chars().all(|c| c.is_ascii_digit()) {
-                    continue;
-                }
-                let proc_pid = s.parse::<u32>().ok().filter(|&p| p > 0);
-                let Ok(env_bytes) = fs::read(entry.path().join("environ")) else {
-                    continue;
-                };
-                note_agy_proc_env_with_pid(
-                    &env_bytes,
-                    proc_pid,
-                    &mut shared_ls_pid,
-                    &mut shared_csrf,
-                    &mut shared_ls_addr,
-                    &mut shared_exe,
-                );
-                if shared_csrf.is_some()
-                    && shared_ls_addr.is_some()
-                    && shared_ls_pid.is_some()
-                    && shared_exe.is_some()
-                {
-                    break;
-                }
-            }
-        }
-
-        // 3. Fall back to existing Agy entries ordered from newest updated_at to oldest.
-        // Keep `(ls_address, csrf_token)` paired to the same endpoint so a `cli.log` port from one
-        // process is never mixed with a CSRF token from a different session's language server.
-        let mut agy_entries: Vec<&RouteEntry> = self
-            .entries
-            .values()
-            .filter(|e| matches!(e.route, VendorRoute::Agy { .. }))
-            .collect();
-        agy_entries.sort_by_key(|e| std::cmp::Reverse(e.updated_at.unix_millis()));
-        for entry in agy_entries {
-            if let VendorRoute::Agy {
-                ls_pid,
-                ls_address,
-                csrf_token,
-                agentapi_exe,
-                ..
-            } = &entry.route
-            {
-                let live_pid = ls_pid.filter(|&pid| pid > 0 && (!check_proc || pid_alive(pid)));
-                let live_addr = ls_address.as_ref().filter(|addr| {
-                    !addr.trim().is_empty() && (!check_proc || agy_ls_address_listening(addr))
-                });
-                let valid_csrf = csrf_token.as_ref().filter(|t| !t.trim().is_empty());
-                if shared_ls_addr.is_none() {
-                    if let Some(addr) = live_addr {
-                        shared_ls_addr = Some(addr.clone());
-                        if shared_ls_pid.is_none() {
-                            shared_ls_pid = live_pid;
-                        }
-                        if shared_csrf.is_none() {
-                            shared_csrf = valid_csrf.cloned();
-                        }
-                    }
-                } else if let (Some(current_addr), Some(entry_addr)) =
-                    (shared_ls_addr.as_deref(), live_addr)
-                    && agy_ls_port(current_addr).is_some()
-                    && agy_ls_port(current_addr) == agy_ls_port(entry_addr)
-                {
-                    if shared_ls_pid.is_none() {
-                        shared_ls_pid = live_pid;
-                    }
-                    if shared_csrf.is_none()
-                        && let Some(csrf) = valid_csrf
-                    {
-                        shared_csrf = Some(csrf.clone());
-                    }
-                }
-                if shared_exe.is_none()
-                    && let Some(exe) = agentapi_exe.as_ref().filter(|path| agy_exe_is_usable(path))
-                {
-                    shared_exe = Some(exe.clone());
-                }
-            }
-        }
-
-        // 4. Propagate the live/newest shared ls_address and csrf_token across Agy routes that do
-        // not already hold a live listening `(ls_address, csrf_token)` pair of their own and whose
-        // `ls_pid` is absent, dead, or matches `shared_ls_pid`, so pre-reboot entries do not retain
-        // stale language-server ports or CSRF tokens while live standalone `fl-host` Antigravity
-        // sessions keep their own process-bound endpoint.
-        // Replace a missing or `.old` agentapi binary. A usable exe already on the route stays.
-        // Host `ANTIGRAVITY_AGENTAPI_EXE` is consulted only for live `/proc` discovery so a
-        // temp-home unit test does not pick up the machine's binary.
-        let env_exe = if check_proc {
-            std::env::var_os(antigravity_route::AGENTAPI_EXE_ENV).map(PathBuf::from)
-        } else {
-            None
-        };
-        let resolved_shared =
-            resolve_agy_exe(shared_exe.as_deref(), env_exe.as_deref(), Some(home));
+        let fallback_exe = resolve_agy_exe(None, None, Some(home));
         for entry in self.entries.values_mut() {
-            let mut changed = false;
             if let VendorRoute::Agy {
                 conversation_id,
                 ls_pid,
@@ -4722,52 +4582,63 @@ impl RouteTable {
                 agentapi_exe,
             } = &mut entry.route
             {
-                let before = (ls_address.clone(), csrf_token.clone(), agentapi_exe.clone());
-                let has_live_paired_endpoint =
-                    ls_address.as_deref().is_some_and(agy_ls_address_listening)
-                        && csrf_token
-                            .as_deref()
-                            .is_some_and(|token| !token.trim().is_empty());
-                let accepts_shared =
-                    agy_route_accepts_shared_endpoint(*ls_pid, shared_ls_pid, check_proc);
-                if !has_live_paired_endpoint {
-                    if accepts_shared && shared_ls_addr.is_some() {
-                        *ls_address = shared_ls_addr.clone();
-                    } else if check_proc
-                        && ls_address
-                            .as_deref()
-                            .is_some_and(|addr| !agy_ls_address_listening(addr))
+                let before = (*ls_pid, ls_address.clone(), csrf_token.clone());
+                let replaced_exe = agentapi_exe
+                    .as_ref()
+                    .is_some_and(|path| !agy_exe_is_usable(path));
+                if check_proc && is_native_session_id(conversation_id) {
+                    let pair = antigravity_route::control::checked_endpoint(
+                        ls_address.as_deref(),
+                        csrf_token.as_deref(),
+                        "discover",
+                    )
+                    .ok();
+                    if let Some(owner) = pair
+                        .and_then(|(port, _)| agy_control::live_owner(home, conversation_id, port))
                     {
-                        *ls_address = None;
-                    }
-                    if accepts_shared && shared_csrf.is_some() {
-                        *csrf_token = shared_csrf.clone();
-                    } else if before.0.as_deref().and_then(agy_ls_port)
-                        != ls_address.as_deref().and_then(agy_ls_port)
-                    {
-                        *csrf_token = None;
+                        *ls_pid = Some(owner);
+                        entry.pid_start_time = proc_start_time_ticks(owner);
+                    } else {
+                        // An unavailable observation does not invalidate a complete saved pair.
+                        // Native writes still require fresh owner evidence.
+                        if pair.is_none() {
+                            *ls_pid = None;
+                            *ls_address = None;
+                            *csrf_token = None;
+                            entry.pid_start_time = None;
+                        }
+                        #[cfg(target_os = "linux")]
+                        if let Some((owner, addr, token, exe)) = agy_control::recover_endpoint(
+                            home,
+                            conversation_id,
+                            |pid, owner, start| {
+                                pid_is_nearest_vendor_ancestor(pid, owner, Some(start))
+                            },
+                        ) {
+                            *ls_pid = Some(owner);
+                            *ls_address = Some(addr);
+                            *csrf_token = Some(token);
+                            entry.pid_start_time = proc_start_time_ticks(owner);
+                            if agentapi_exe
+                                .as_ref()
+                                .is_none_or(|path| !agy_exe_is_usable(path))
+                            {
+                                *agentapi_exe = exe;
+                            }
+                        }
                     }
                 }
                 if agentapi_exe
                     .as_ref()
                     .is_none_or(|path| !agy_exe_is_usable(path))
                 {
-                    *agentapi_exe = Some(resolved_shared.clone());
+                    *agentapi_exe = Some(fallback_exe.clone());
                 }
-                // Filling an exe the route never had is no correction: the legacy copy holds none
-                // either, or a stale one a later scan replaces. Do not advance a placeholder's
-                // `updated_at` before the brain scan compares it against transcript `file_ms`.
-                changed = is_native_session_id(conversation_id)
-                    && (before.0 != *ls_address
-                        || before.1 != *csrf_token
-                        || (before.2.is_some() && before.2 != *agentapi_exe));
-            }
-            // A corrected endpoint is a newer entry: `RouteTable::load` merges the legacy
-            // agent-bus file in by `updated_at`, and an entry that kept its old stamp would lose
-            // to a legacy copy still holding the stale pre-reboot endpoint. Nothing changed, no
-            // restamp, so a steady-state scan stays a no-op for the callers that save on change.
-            if changed {
-                restamp_if_newer(&mut entry.updated_at, at);
+                if is_native_session_id(conversation_id)
+                    && (before != (*ls_pid, ls_address.clone(), csrf_token.clone()) || replaced_exe)
+                {
+                    restamp_if_newer(&mut entry.updated_at, at);
+                }
             }
         }
 
@@ -4788,10 +4659,8 @@ impl RouteTable {
                     Some(entry) => match &entry.route {
                         VendorRoute::Agy {
                             conversation_id,
-                            ls_pid,
-                            ls_address,
-                            csrf_token,
                             agentapi_exe,
+                            ..
                         } if !is_native_session_id(conversation_id) => {
                             let placeholder_ms = if entry.explicit {
                                 entry.updated_at.unix_millis()
@@ -4804,9 +4673,6 @@ impl RouteTable {
                                 continue;
                             }
                             Some((
-                                *ls_pid,
-                                ls_address.clone(),
-                                csrf_token.clone(),
                                 agentapi_exe.clone(),
                                 entry.updated_at.clone(),
                                 entry.explicit,
@@ -4817,26 +4683,28 @@ impl RouteTable {
                     },
                     None => None,
                 };
-                if let Some((
-                    existing_pid,
-                    existing_addr,
-                    existing_csrf,
-                    existing_exe,
-                    mut upgraded_at,
-                    explicit_placeholder,
-                )) = placeholder
-                {
-                    let accepts_shared =
-                        agy_route_accepts_shared_endpoint(existing_pid, shared_ls_pid, check_proc);
-                    let route = VendorRoute::Agy {
-                        conversation_id: conv_id,
-                        ls_pid: existing_pid,
-                        ls_address: existing_addr
-                            .or_else(|| accepts_shared.then(|| shared_ls_addr.clone()).flatten()),
-                        csrf_token: existing_csrf
-                            .or_else(|| accepts_shared.then(|| shared_csrf.clone()).flatten()),
-                        agentapi_exe: existing_exe.or_else(|| Some(resolved_shared.clone())),
-                    };
+                #[cfg(target_os = "linux")]
+                let owned = check_proc
+                    .then(|| {
+                        agy_control::recover_endpoint(home, &conv_id, |pid, owner, start| {
+                            pid_is_nearest_vendor_ancestor(pid, owner, Some(start))
+                        })
+                    })
+                    .flatten();
+                #[cfg(not(target_os = "linux"))]
+                let owned: Option<(u32, String, String, Option<PathBuf>)> = None;
+                let (pid, address, token, exe) = owned
+                    .map(|(pid, address, token, exe)| (Some(pid), Some(address), Some(token), exe))
+                    .unwrap_or_default();
+                let preferred_exe = placeholder.as_ref().and_then(|(exe, _, _)| exe.clone());
+                let route = VendorRoute::Agy {
+                    conversation_id: conv_id,
+                    ls_pid: pid,
+                    ls_address: address,
+                    csrf_token: token,
+                    agentapi_exe: preferred_exe.or(exe).or_else(|| Some(fallback_exe.clone())),
+                };
+                if let Some((_, mut upgraded_at, explicit_placeholder)) = placeholder {
                     let file_at = At::from_unix_millis(file_ms);
                     restamp_if_newer(&mut upgraded_at, &file_at);
                     self.upsert_inner(
@@ -4847,15 +4715,6 @@ impl RouteTable {
                         explicit_placeholder,
                     );
                 } else {
-                    let accepts_shared =
-                        agy_route_accepts_shared_endpoint(None, shared_ls_pid, check_proc);
-                    let route = VendorRoute::Agy {
-                        conversation_id: conv_id,
-                        ls_pid: None,
-                        ls_address: accepts_shared.then(|| shared_ls_addr.clone()).flatten(),
-                        csrf_token: accepts_shared.then(|| shared_csrf.clone()).flatten(),
-                        agentapi_exe: Some(resolved_shared.clone()),
-                    };
                     self.upsert_discovered(&persona, route, file_ms, at);
                 }
             }
@@ -5386,9 +5245,13 @@ impl RouteTable {
                         }
                     }
                     (
-                        VendorRoute::Agy { ls_pid, .. },
+                        VendorRoute::Agy {
+                            conversation_id,
+                            ls_pid,
+                            ..
+                        },
                         antigravity_route::VENDOR_ID | antigravity_route::LEGACY_ROUTE_ID,
-                    ) if ls_pid.is_none_or(|pid| !Path::new(&format!("/proc/{pid}")).exists()) => {
+                    ) if !is_native_session_id(conversation_id) && ls_pid.is_none() => {
                         *ls_pid = Some(rec.pid);
                     }
                     _ => {}
@@ -6417,7 +6280,24 @@ fn grok_env_route(home: Option<&Path>, session_id: String) -> Option<VendorRoute
 /// Capture the current process's vendor environment route so `fl wire` / `agent-msg`
 /// can register it in the route table automatically.
 pub fn capture_current_env_route() -> Option<VendorRoute> {
-    capture_env_route_from(&|k| std::env::var_os(k))
+    let mut route = capture_env_route_from(&|k| std::env::var_os(k))?;
+    if let VendorRoute::Agy {
+        conversation_id,
+        ls_pid,
+        ls_address,
+        csrf_token,
+        ..
+    } = &mut route
+        && let Some(home) = std::env::var_os("HOME")
+        && let Ok((port, _)) = antigravity_route::control::checked_endpoint(
+            ls_address.as_deref(),
+            csrf_token.as_deref(),
+            "register",
+        )
+    {
+        *ls_pid = agy_control::live_owner(Path::new(&home), conversation_id, port);
+    }
+    Some(route)
 }
 
 /// [`capture_current_env_route`] over an injected environment.
@@ -7298,9 +7178,10 @@ mod tests {
             table.get("kacey").map(|e| &e.route),
             Some(VendorRoute::Agy {
                 conversation_id,
-                ls_address: Some(addr),
+                ls_address: None,
+                csrf_token: None,
                 ..
-            }) if conversation_id == "conv-abc" && addr == "127.0.0.1:54321"
+            }) if conversation_id == "conv-abc"
         ));
         assert!(matches!(
             table.get("kage").map(|e| &e.route),
@@ -7903,7 +7784,7 @@ mod tests {
     }
 
     #[test]
-    fn discover_agy_routes_overwrites_stale_pre_reboot_ls_address_and_csrf_token() {
+    fn discover_agy_routes_keeps_unverified_saved_pairs_separate() {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path();
         agy_registration_fixture(home, "conv-kayla", "Kayla", 100);
@@ -7943,16 +7824,22 @@ mod tests {
             At::parse("2026-10-28T17:50:00.000Z").unwrap(),
         );
 
-        table.discover_routes(Some(home), At::parse("2026-10-28T17:55:00.000Z").unwrap());
+        table.discover_agy_routes(home, true, &At::parse("2026-10-28T17:55:00.000Z").unwrap());
 
-        assert!(matches!(
-            table.get("kayla").map(|e| &e.route),
-            Some(VendorRoute::Agy {
-                ls_address: Some(addr),
-                csrf_token: Some(csrf),
-                ..
-            }) if addr == "127.0.0.1:41547" && csrf == "fresh-csrf-post-reboot"
-        ));
+        for (persona, address, token) in [
+            ("kayla", "localhost:36313", "stale-csrf-pre-reboot"),
+            ("ferris", "localhost:41547", "fresh-csrf-post-reboot"),
+        ] {
+            assert!(matches!(
+                table.get(persona).map(|entry| &entry.route),
+                Some(VendorRoute::Agy {
+                    ls_pid: None,
+                    ls_address: Some(saved_address),
+                    csrf_token: Some(saved_token),
+                    ..
+                }) if saved_address == address && saved_token == token
+            ));
+        }
     }
 
     #[test]
@@ -9849,89 +9736,7 @@ mod tests {
     }
 
     #[test]
-    fn note_agy_proc_env_skips_dead_ports_and_old_binaries() {
-        let tmp = TempDir::new().unwrap();
-        let live = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let _live_fixture = crate::test_isolation::register_tcp_listener(&live).unwrap();
-        let live_port = live.local_addr().unwrap().port();
-        // Port 1 is closed and is not recycled by other tests that bind port 0.
-        let dead_port = 1u16;
-
-        let old = tmp.path().join("agy.9.old");
-        fs::write(&old, b"old").unwrap();
-        let good = tmp.path().join("agy-bin");
-        fs::write(&good, b"good").unwrap();
-
-        let mut csrf = None;
-        let mut addr = None;
-        let mut exe = None;
-        let dead_env = format!(
-            "ANTIGRAVITY_CSRF_TOKEN=csrf-1\0ANTIGRAVITY_LS_ADDRESS=127.0.0.1:{dead_port}\0ANTIGRAVITY_AGENTAPI_EXE={}\0",
-            old.display()
-        );
-        note_agy_proc_env(dead_env.as_bytes(), &mut csrf, &mut addr, &mut exe);
-        assert!(
-            csrf.is_none(),
-            "csrf token from a process with a dead port must not be kept"
-        );
-        assert!(addr.is_none());
-        assert!(exe.is_none());
-
-        let live_env = format!(
-            "ANTIGRAVITY_CSRF_TOKEN=csrf-live\0ANTIGRAVITY_LS_ADDRESS=127.0.0.1:{live_port}\0ANTIGRAVITY_AGENTAPI_EXE={}\0",
-            good.display()
-        );
-        note_agy_proc_env(live_env.as_bytes(), &mut csrf, &mut addr, &mut exe);
-        assert_eq!(csrf.as_deref(), Some("csrf-live"));
-        assert_eq!(
-            addr.as_deref(),
-            Some(format!("127.0.0.1:{live_port}").as_str())
-        );
-        assert_eq!(exe.as_deref(), Some(good.as_path()));
-    }
-
-    #[test]
-    fn note_agy_proc_env_never_mixes_cli_log_address_with_unpaired_csrf_token() {
-        let live1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let _live1_fixture = crate::test_isolation::register_tcp_listener(&live1).unwrap();
-        let port1 = live1.local_addr().unwrap().port();
-        let live2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let _live2_fixture = crate::test_isolation::register_tcp_listener(&live2).unwrap();
-        let port2 = live2.local_addr().unwrap().port();
-
-        // Start with an unpaired address from cli.log.
-        let mut addr = Some(format!("127.0.0.1:{port1}"));
-        let mut csrf = None;
-        let mut exe = None;
-
-        // A process with only ANTIGRAVITY_CSRF_TOKEN (no ANTIGRAVITY_LS_ADDRESS) must not
-        // attach its CSRF token to the unrelated cli.log address.
-        note_agy_proc_env(
-            b"ANTIGRAVITY_CSRF_TOKEN=orphan-csrf\0",
-            &mut csrf,
-            &mut addr,
-            &mut exe,
-        );
-        assert!(csrf.is_none());
-        assert_eq!(addr.as_deref(), Some(format!("127.0.0.1:{port1}").as_str()));
-
-        // A process on a different port (port2) must not mix its CSRF token with port1.
-        let other_port_env =
-            format!("ANTIGRAVITY_LS_ADDRESS=127.0.0.1:{port2}\0ANTIGRAVITY_CSRF_TOKEN=csrf-p2\0");
-        note_agy_proc_env(other_port_env.as_bytes(), &mut csrf, &mut addr, &mut exe);
-        assert_eq!(addr.as_deref(), Some(format!("127.0.0.1:{port1}").as_str()));
-        assert!(csrf.is_none());
-
-        // A process whose ANTIGRAVITY_LS_ADDRESS matches port1 supplies its paired CSRF token.
-        let matching_port_env =
-            format!("ANTIGRAVITY_LS_ADDRESS=localhost:{port1}\0ANTIGRAVITY_CSRF_TOKEN=csrf-p1\0");
-        note_agy_proc_env(matching_port_env.as_bytes(), &mut csrf, &mut addr, &mut exe);
-        assert_eq!(addr.as_deref(), Some(format!("127.0.0.1:{port1}").as_str()));
-        assert_eq!(csrf.as_deref(), Some("csrf-p1"));
-    }
-
-    #[test]
-    fn discover_agy_routes_preserves_live_listening_route_pair_and_never_mixes_endpoints() {
+    fn offline_agy_discovery_keeps_stored_pairs_separate() {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path();
         let agy_dir = home.join(".gemini").join("antigravity-cli");
@@ -9995,51 +9800,15 @@ mod tests {
             other => panic!("expected Agy route for feira, got {other:?}"),
         }
 
-        // Kayla gets the cli.log daemon port, and must NOT steal Feira's CSRF token or retain
-        // her own dead-port CSRF token.
-        match &table.get("kayla").expect("kayla route").route {
-            VendorRoute::Agy {
-                ls_address,
-                csrf_token,
+        // An offline scan has no ownership evidence and leaves the stored pair intact.
+        assert!(matches!(
+            table.get("kayla").map(|entry| &entry.route),
+            Some(VendorRoute::Agy {
+                ls_address: Some(address),
+                csrf_token: Some(token),
                 ..
-            } => {
-                assert_eq!(
-                    ls_address.as_deref(),
-                    Some(format!("127.0.0.1:{daemon_port}").as_str())
-                );
-                assert!(
-                    csrf_token.is_none(),
-                    "must not mix daemon cli.log port with another process's csrf_token, got {csrf_token:?}"
-                );
-            }
-            other => panic!("expected Agy route for kayla, got {other:?}"),
-        }
-
-        // Upserting Feira with empty ls_address/csrf_token preserves her live listening pair.
-        table.upsert(
-            "feira",
-            VendorRoute::Agy {
-                conversation_id: "conv-feira".into(),
-                ls_pid: None,
-                ls_address: None,
-                csrf_token: None,
-                agentapi_exe: None,
-            },
-            At::from_unix_millis(400),
-        );
-        match &table.get("feira").expect("feira route after upsert").route {
-            VendorRoute::Agy {
-                ls_address,
-                csrf_token,
-                ls_pid,
-                ..
-            } => {
-                assert_eq!(ls_address.as_deref(), Some(feira_addr.as_str()));
-                assert_eq!(csrf_token.as_deref(), Some("csrf-feira-live"));
-                assert_eq!(*ls_pid, Some(4242));
-            }
-            other => panic!("expected Agy route for feira, got {other:?}"),
-        }
+            }) if address == "127.0.0.1:1" && token == "csrf-kayla-dead"
+        ));
     }
 
     #[test]
@@ -10164,9 +9933,8 @@ mod tests {
             other => panic!("expected Agy route for jarvis, got {other:?}"),
         }
 
-        // 3. Felix's placeholder route is upgraded to `conv-felix-new` and preserves `ls_pid`,
-        // without copying an unpaired cli.log address or Jarvis's `f5174f82` CSRF token onto a
-        // route with a different live `ls_pid`.
+        // 3. The transcript upgrades Felix's native ID. Endpoint and PID require
+        // independent evidence for the exact conversation.
         match &table.get("felix").expect("felix route").route {
             VendorRoute::Agy {
                 conversation_id,
@@ -10176,7 +9944,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(conversation_id, "conv-felix-new");
-                assert_eq!(*ls_pid, Some(2667475));
+                assert_eq!(*ls_pid, None);
                 assert!(
                     ls_address.is_none(),
                     "felix must not inherit an unverified shared ls_address, got {ls_address:?}"
@@ -10207,12 +9975,7 @@ mod tests {
         for (persona, expected_addr, expected_csrf, expected_pid) in [
             ("jarvis", daemon_addr.as_str(), "f5174f82", Some(7701)),
             ("feira", feira_addr.as_str(), "6f09f521", Some(2270049)),
-            (
-                "felix",
-                felix_addr.as_str(),
-                "felix-csrf-42959",
-                Some(2667475),
-            ),
+            ("felix", felix_addr.as_str(), "felix-csrf-42959", None),
         ] {
             match &table.get(persona).expect(persona).route {
                 VendorRoute::Agy {
@@ -10338,7 +10101,7 @@ mod tests {
     }
 
     #[test]
-    fn discover_agy_routes_ignores_dead_cli_log_port() {
+    fn discover_agy_routes_ignores_live_and_dead_unbound_cli_log_ports() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let _listener_fixture = crate::test_isolation::register_tcp_listener(&listener).unwrap();
         let live_port = listener.local_addr().unwrap().port();
@@ -10347,8 +10110,7 @@ mod tests {
         agy_registration_fixture(home, "conv-felicia", "Felicia", 100);
         let agy_dir = home.join(".gemini").join("antigravity-cli");
         fs::create_dir_all(agy_dir.join("brain")).unwrap();
-        // Reverse scan sees port 1 first. The HTTPS line stays skipped. The
-        // earlier HTTP line is the bound listener, so Step 1 wins over /proc.
+        // Neither the bound listener nor the dead endpoint proves conversation ownership.
         fs::write(
             agy_dir.join("cli.log"),
             format!(
@@ -10375,12 +10137,7 @@ mod tests {
         table.discover_agy_routes(home, true, &at);
 
         match &table.get("felicia").unwrap().route {
-            VendorRoute::Agy { ls_address, .. } => {
-                assert_eq!(
-                    ls_address.as_deref(),
-                    Some(format!("127.0.0.1:{live_port}").as_str())
-                );
-            }
+            VendorRoute::Agy { ls_address, .. } => assert!(ls_address.is_none()),
             other => panic!("expected agy route, got {other:?}"),
         }
         drop(listener);
@@ -10404,7 +10161,7 @@ mod tests {
     }
 
     #[test]
-    fn agy_discovery_restamps_a_corrected_route_so_the_legacy_file_cannot_clobber_it() {
+    fn agy_discovery_preserves_saved_pair_and_stamp_when_owner_unavailable() {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path().join("home");
         agy_registration_fixture(&home, "conv-kayla", "Kayla", 100);
@@ -10442,19 +10199,16 @@ mod tests {
         }
 
         let mut table = RouteTable::load_with_legacy(&primary, None);
-        table.discover_routes(Some(&home), At::from_unix_millis(300));
-        assert_eq!(
-            agy_ls_address_of(&table, "kayla").as_deref(),
-            Some("127.0.0.1:41547")
-        );
-        assert_eq!(table.get("kayla").unwrap().updated_at.unix_millis(), 300);
+        table.discover_agy_routes(&home, true, &At::from_unix_millis(300));
+        assert_eq!(agy_ls_address_of(&table, "kayla").as_deref(), Some(stale));
+        assert_eq!(table.get("kayla").unwrap().updated_at.unix_millis(), 100);
         table.save(Some(&primary)).unwrap();
 
         let reloaded = RouteTable::load_with_legacy(&primary, Some(&legacy));
         assert_eq!(
             agy_ls_address_of(&reloaded, "kayla").as_deref(),
-            Some("127.0.0.1:41547"),
-            "the stale legacy entry must not win when primary exists"
+            Some(stale),
+            "the legacy file must not win when primary exists"
         );
         assert!(
             reloaded.get("stale-legacy-only").is_none(),
@@ -10470,7 +10224,7 @@ mod tests {
 
         // A scan that changes nothing leaves the stamp alone.
         table.discover_routes(Some(&home), At::from_unix_millis(400));
-        assert_eq!(table.get("kayla").unwrap().updated_at.unix_millis(), 300);
+        assert_eq!(table.get("kayla").unwrap().updated_at.unix_millis(), 100);
     }
 
     #[test]
@@ -10500,7 +10254,7 @@ mod tests {
     }
 
     #[test]
-    fn agy_discovery_skips_a_one_shot_cli_log_that_shut_its_language_server_down() {
+    fn agy_discovery_does_not_fall_back_to_daemon_log_after_one_shot_exit() {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path();
         agy_registration_fixture(home, "conv-kayla", "Kayla", 1);
@@ -10532,10 +10286,10 @@ mod tests {
             stale_agy_route("conv-kayla", "localhost:36313", "csrf"),
             At::from_unix_millis(1),
         );
-        table.discover_agy_routes(home, false, &at);
+        table.discover_agy_routes(home, true, &at);
         assert_eq!(
             agy_ls_address_of(&table, "kayla").as_deref(),
-            Some("127.0.0.1:41699")
+            Some("localhost:36313")
         );
     }
 
@@ -10624,7 +10378,7 @@ mod tests {
     }
 
     #[test]
-    fn agy_discovery_skips_invalid_utf8_before_using_a_rotated_cli_log() {
+    fn agy_discovery_does_not_adopt_rotated_cli_log_addresses() {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path();
         agy_registration_fixture(home, "conv-kayla", "Kayla", 1);
@@ -10645,10 +10399,7 @@ mod tests {
 
         let mut table = RouteTable::default();
         table.discover_agy_routes(home, false, &At::from_unix_millis(10));
-        assert_eq!(
-            agy_ls_address_of(&table, "kayla").as_deref(),
-            Some("127.0.0.1:44998"),
-        );
+        assert_eq!(agy_ls_address_of(&table, "kayla"), None);
     }
 
     #[test]
@@ -14601,7 +14352,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(conversation_id, "conv-felix-new");
-                assert_eq!(*ls_pid, Some(2222));
+                assert_eq!(*ls_pid, None);
                 assert!(ls_address.is_none(), "got {ls_address:?}");
                 assert!(csrf_token.is_none(), "got {csrf_token:?}");
             }
@@ -14826,7 +14577,7 @@ mod tests {
             // updated_at advances to 9500 while identity_at revalidates to 100 (never 9000/9500).
             write_persisted();
             let mut agy_only = RouteTable::load_with_legacy(&primary, Some(&fallback));
-            agy_only.discover_routes(Some(&home), At::from_unix_millis(9500));
+            agy_only.discover_agy_routes(&home, true, &At::from_unix_millis(9500));
             let repaired = agy_only.get("kayla").expect("repaired agy route");
             assert_eq!(
                 repaired.updated_at,
@@ -14845,12 +14596,8 @@ mod tests {
                     agentapi_exe,
                     ..
                 } => {
-                    assert_eq!(
-                        ls_address.as_deref(),
-                        Some(format!("127.0.0.1:{live_port}").as_str()),
-                        "{disk_shape}"
-                    );
-                    assert!(csrf_token.is_none(), "{disk_shape}");
+                    assert_eq!(ls_address.as_deref(), Some("127.0.0.1:1"), "{disk_shape}");
+                    assert_eq!(csrf_token.as_deref(), Some("stale-csrf"), "{disk_shape}");
                     assert_eq!(
                         agentapi_exe.as_deref(),
                         Some(local_agy.as_path()),
@@ -14940,7 +14687,7 @@ mod tests {
                 );
 
                 let mut working = base.clone();
-                working.discover_routes(Some(home), At::from_unix_millis(9000));
+                working.discover_agy_routes(home, true, &At::from_unix_millis(9000));
                 let mut live = base.clone();
                 match merge_mode {
                     "direct" => live.merge_newer(working),
@@ -14969,8 +14716,8 @@ mod tests {
                         ..
                     } => {
                         assert_eq!(conversation_id, "conv-kayla-1");
-                        assert_eq!(ls_address.as_deref(), Some(live_addr.as_str()));
-                        assert_eq!(csrf_token.as_deref(), Some("fresh-csrf"));
+                        assert_eq!(ls_address.as_deref(), Some("127.0.0.1:1"));
+                        assert_eq!(csrf_token.as_deref(), Some("stale-csrf"));
                         assert_eq!(agentapi_exe.as_deref(), Some(local_agy.as_path()));
                     }
                     other => panic!("expected Agy route, got {other:?}"),
@@ -15902,7 +15649,6 @@ mod tests {
             let _listener_fixture =
                 crate::test_isolation::register_tcp_listener(&listener).unwrap();
             let live_port = listener.local_addr().unwrap().port();
-            let live_addr = format!("127.0.0.1:{live_port}");
             fs::write(
                 agy_dir.join("cli.log"),
                 format!("Language server listening on random port at {live_port} for HTTP\n"),
@@ -15944,6 +15690,7 @@ mod tests {
                 VendorRoute::Agy {
                     conversation_id,
                     ls_address,
+                    csrf_token,
                     agentapi_exe,
                     ..
                 } => {
@@ -15951,7 +15698,8 @@ mod tests {
                         conversation_id, "conv-old",
                         "explicit Agy route must stay on conv-old (with_newer={with_newer_transcript})"
                     );
-                    assert_eq!(ls_address.as_deref(), Some(live_addr.as_str()));
+                    assert_eq!(ls_address.as_deref(), Some("127.0.0.1:1"));
+                    assert_eq!(csrf_token.as_deref(), Some("stale-csrf"));
                     assert_eq!(agentapi_exe.as_deref(), Some(local_agy.as_path()));
                 }
                 other => panic!("expected Agy route, got {other:?}"),
@@ -16091,7 +15839,7 @@ mod tests {
 
         // 2. Direct `discover_routes` on `base`.
         let mut working = base.clone();
-        working.discover_routes(Some(home), At::from_unix_millis(9000));
+        working.discover_agy_routes(home, true, &At::from_unix_millis(9000));
         assert_unchanged(&working, "direct discover_routes");
 
         // 3. Reconciling `working` into `live` across all merge entry points.
@@ -17441,5 +17189,212 @@ mod tests {
             );
             assert_eq!(resolve_muse_session_from_fs(home, id), None);
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod endpoint_ownership_tests {
+    use std::{
+        io::{BufRead, BufReader},
+        net::TcpListener,
+        os::fd::AsRawFd,
+        process::{Command, Stdio},
+    };
+
+    use agy_control::{live_owner, presence_lock_path};
+    use ferrohost_antigravity_route_evidence::{
+        CONVERSATION_ID_ENV, CSRF_TOKEN_ENV, LS_ADDRESS_ENV,
+    };
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn hold_conversation(home: &Path, conversation_id: &str) -> fs::File {
+        let path = presence_lock_path(home, conversation_id).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = fs::File::create(path).unwrap();
+        // SAFETY: file owns this live descriptor. Its drop releases the fixture lock.
+        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
+        file
+    }
+
+    #[test]
+    fn legacy_route_accepts_only_a_listener_held_by_the_exact_current_owner() {
+        let home = TempDir::new().unwrap();
+        let lock = hold_conversation(home.path(), "own-conversation");
+        let own = TcpListener::bind("127.0.0.1:0").unwrap();
+        let own_port = own.local_addr().unwrap().port();
+        assert_eq!(
+            live_owner(home.path(), "own-conversation", own_port),
+            Some(std::process::id())
+        );
+        assert_eq!(
+            live_owner(home.path(), "different-conversation", own_port),
+            None
+        );
+
+        let mut foreign = Command::new("/usr/bin/python3")
+            .args([
+                "-c",
+                "import socket, sys; s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(); print(s.getsockname()[1], flush=True); sys.stdin.read()",
+            ])
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        let mut output = BufReader::new(foreign.stdout.take().unwrap());
+        output.read_line(&mut line).unwrap();
+        let foreign_port = line.trim().parse().unwrap();
+        let owner_of_foreign = live_owner(home.path(), "own-conversation", foreign_port);
+        drop(foreign.stdin.take());
+        assert!(foreign.wait().unwrap().success());
+        assert_eq!(owner_of_foreign, None);
+
+        drop(lock);
+        assert_eq!(live_owner(home.path(), "own-conversation", own_port), None);
+    }
+
+    #[test]
+    fn revert_refuses_retry_after_the_exact_presence_lock_is_replaced() {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+
+        let home = TempDir::new().unwrap();
+        let conversation_id = "revert-lock-fixture";
+        let lock = hold_conversation(home.path(), conversation_id);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let endpoint = admit_agy_writable_endpoint(
+            conversation_id,
+            Some(&address.to_string()),
+            Some("fixture-token"),
+            "reset",
+            Some(home.path()),
+        )
+        .expect("real Linux listener and lock proof");
+
+        let server = listener.try_clone().unwrap();
+        server.set_nonblocking(true).unwrap();
+        let worker = std::thread::spawn(move || {
+            for (method, status, body) in [
+                ("RevertToCascadeStep", 400, "plan model not specified"),
+                ("GetCascadeModelConfigData", 200, "alternate"),
+            ] {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let mut stream = loop {
+                    match server.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "missing native request");
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(err) => panic!("cannot accept native request: {err}"),
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.contains(method), "{line:?}");
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.strip_prefix("Content-Length: ") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let mut replacement_lock = None;
+        let result = ferrohost_antigravity_connect_rpc::control::revert_to_start(
+            endpoint.port(),
+            endpoint.token(),
+            conversation_id,
+            |body| {
+                assert_eq!(body, "alternate");
+                // Unlink while still holding the original inode so its replacement must differ.
+                fs::remove_file(presence_lock_path(home.path(), conversation_id).unwrap()).unwrap();
+                replacement_lock = Some(hold_conversation(home.path(), conversation_id));
+                drop(lock);
+                assert!(
+                    native_endpoint_owner(conversation_id, address.port(), Some(home.path()))
+                        .is_some()
+                );
+                Some(body.to_owned())
+            },
+            |target| endpoint.check_target(target),
+        );
+        worker.join().unwrap();
+        assert!(matches!(
+            result,
+            Err(ferrohost_antigravity_connect_rpc::control::RequestFailure::NotSubmitted(reason))
+                if reason.contains("revalidate the original")
+        ));
+        assert!(replacement_lock.is_some());
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn recover_pair_from_a_tool_child_of_the_exact_native_owner() {
+        let home = TempDir::new().unwrap();
+        let _lock = hold_conversation(home.path(), "own-conversation");
+        let own = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = own.local_addr().unwrap().to_string();
+        let child_with_evidence = |id| {
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", "printf '%s\\n' ready; read -r line || :"])
+                .env_clear()
+                .env(CONVERSATION_ID_ENV, id)
+                .env(LS_ADDRESS_ENV, &address)
+                .env(CSRF_TOKEN_ENV, "fixture-token")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert_eq!(line.trim(), "ready");
+            child
+        };
+        let recover = || {
+            agy_control::recover_endpoint(home.path(), "own-conversation", |pid, owner, start| {
+                pid_is_nearest_vendor_ancestor(pid, owner, Some(start))
+            })
+        };
+        let mut other = child_with_evidence("another-conversation");
+        let foreign = recover();
+        drop(other.stdin.take());
+        assert!(other.wait().unwrap().success());
+        assert!(foreign.is_none());
+
+        let mut own_child = child_with_evidence("own-conversation");
+        let exact = recover();
+        drop(own_child.stdin.take());
+        assert!(own_child.wait().unwrap().success());
+        assert_eq!(
+            exact,
+            Some((std::process::id(), address, "fixture-token".into(), None))
+        );
     }
 }

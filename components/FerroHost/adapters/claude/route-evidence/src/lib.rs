@@ -19,7 +19,7 @@ pub use direct_binding::{
 };
 pub use messaging_key::{read_claude_key, resolve_claude_key_path};
 #[cfg(unix)]
-pub use peer_socket::{PeerSocketError, send_peer_prompt};
+pub use peer_socket::{PeerSocketError, send_peer_prompt, send_peer_prompt_before_write};
 pub use terminal_address::{
     has_hosted_session_suffix, qualified_host_target, transcript_target_persona_hint,
 };

@@ -54,7 +54,8 @@ use crate::dispatch_diagnostics::{
 use crate::dispatcher::{
     DirectAdmission, RecoveryReadiness, RecoveryTarget, claim_direct_route,
     dispatch_message_for_recipient_on_recovery_target, dispatch_message_for_recipient_with_report,
-    permits_direct_hosted_route, probe_retained_fence_readiness, write_dispatch_receipt,
+    hosted_native_control_pending, permits_direct_hosted_route, probe_retained_fence_readiness,
+    write_dispatch_receipt,
 };
 use crate::hosted_socket_hook::HostedClaudeHook;
 use crate::identity::{
@@ -1768,6 +1769,7 @@ struct DaemonInner<S> {
     hosted_lookup: HostedLookup<S>,
     hosted_codex_lookup: HostedCodexLookup<S>,
     hosted_codex_delivery_lookup: HostedCodexDeliveryLookup<S>,
+    lookup_native_control_hold: fn(&S, &str) -> Result<bool, StoreError>,
     attach_recovery_excerpts: fn(&S, &WireFilter, &mut [WireInboxItem]),
     recovery_host_lookup: RecoveryHostLookup<S>,
     fence_recovery_policy: FenceRecoveryPolicy,
@@ -1983,6 +1985,11 @@ where
         let pinned_replay = recovery.is_some();
         let mut route_refresh_failed = false;
         let (updated, attempted, route) = if let Some((entry, target, binding)) = recovery {
+            let _home_scope = self
+                .config
+                .home_override
+                .as_deref()
+                .map(crate::runtime_context::pin_vendor_home);
             let gate_read_failure = std::cell::Cell::new(None);
             let required_receipt_id = report.required_receipt_id.clone();
             let result = dispatch_message_for_recipient_on_recovery_target(
@@ -1996,7 +2003,7 @@ where
                 &|receipt, exact, status, increment, at| {
                     self.commit_worker_receipt(receipt, exact, status, increment, at)
                 },
-                || {
+                |owns_guard| {
                     let binding_check = if let Some(ref expected) = binding {
                         (self.recovery_host_lookup)(self.store.as_ref(), recipient, entry).and_then(
                             |current| match current {
@@ -2035,8 +2042,8 @@ where
                     }
                     binding_check?;
                     match self.store.wire_queue_guarded(&receipt) {
-                        Ok(false) => (),
-                        Ok(true) | Err(_) => return Err(FenceRecoveryOutcome::InboxUnavailable),
+                        Ok(guarded) if guarded == owns_guard => (),
+                        _ => return Err(FenceRecoveryOutcome::InboxUnavailable),
                     }
                     if receipt.attempts >= crate::dispatcher::MAX_DELIVER {
                         return Err(FenceRecoveryOutcome::ReplayFailed);
@@ -2179,6 +2186,9 @@ where
             _ if route_refresh_failed => DispatchOutcome::RouteRefreshDeferred,
             _ if report.queue_guard_hold.is_some() => DispatchOutcome::Unconfirmed,
             _ if report.queue_guard_deferred.is_some() => DispatchOutcome::QueueGuardDeferred,
+            // A conversation hold leaves the envelope in the inbox. The worker has no
+            // transport to retry and must not park subsequent work behind this receipt.
+            _ if report.native_control_inbox_only => DispatchOutcome::Resolved,
             Some(_)
                 if attempted == Some(false)
                     && direct.skipped.get()
@@ -2646,6 +2656,7 @@ where
                 }
                 admission
             }),
+            &|native| (self.lookup_native_control_hold)(self.store.as_ref(), native),
         );
         // Discovery inside the dispatch also learns replaced sessions and prunes dead routes;
         // carry both back, and persist them so a restart starts from the refreshed table.
@@ -7545,6 +7556,7 @@ where
         hosted_lookup: hosted_reference::<S>,
         hosted_codex_lookup: hosted_codex_assistant_binding::<S>,
         hosted_codex_delivery_lookup: hosted_codex_delivery_binding::<S>,
+        lookup_native_control_hold: hosted_native_control_pending,
         attach_recovery_excerpts: crate::hosted_recovery_notice::attach_to_local_inbox,
         recovery_host_lookup: recovery_host_session::<S>,
         fence_recovery_policy: FenceRecoveryPolicy::from_env(),
@@ -7990,6 +8002,7 @@ mod tests {
             hosted_lookup,
             hosted_codex_lookup: |_, _| Ok(None),
             hosted_codex_delivery_lookup: |_, _| Ok((None, None)),
+            lookup_native_control_hold: |_, _| Ok(false),
             attach_recovery_excerpts,
             recovery_host_lookup: |_, _, _| Ok(None),
             fence_recovery_policy: FenceRecoveryPolicy::default(),
@@ -8497,6 +8510,7 @@ mod tests {
         report: &mut DispatchReport,
         write_receipt: Option<&crate::dispatcher::DispatchReceiptWriter<'_>>,
         admit_direct: Option<&crate::dispatcher::DirectRouteAdmission<'_>>,
+        lookup_control_hold: &crate::dispatcher::NativeControlLookup<'_>,
     ) -> (Vec<DeliveryReceipt>, Option<bool>) {
         if TRANSPORT_RESULT.with(|cell| cell.borrow().is_some()) {
             crate::dispatcher::dispatch_message_for_recipient_with_test_dispatch(
@@ -8530,6 +8544,7 @@ mod tests {
                 report,
                 write_receipt,
                 admit_direct,
+                lookup_control_hold,
             )
         }
     }
@@ -9992,12 +10007,62 @@ mod tests {
 
     #[test]
     fn timed_fence_recovery_one_submit_releases_hosted_backlog_before_claude_turn_finishes() {
-        exercise_timed_recovery_hosted_busy_backlog(false);
+        if !run_timed_claude_recovery_in_isolation(
+            "timed_fence_recovery_one_submit_releases_hosted_backlog_before_claude_turn_finishes",
+        ) {
+            exercise_timed_recovery_hosted_busy_backlog(false);
+        }
     }
 
     #[test]
     fn timed_fence_recovery_retries_after_hosted_busy_parks_are_exhausted() {
-        exercise_timed_recovery_hosted_busy_backlog(true);
+        if !run_timed_claude_recovery_in_isolation(
+            "timed_fence_recovery_retries_after_hosted_busy_parks_are_exhausted",
+        ) {
+            exercise_timed_recovery_hosted_busy_backlog(true);
+        }
+    }
+
+    fn run_timed_claude_recovery_in_isolation(test: &str) -> bool {
+        const CHILD: &str = "FL_WIRE_TEST_TIMED_CLAUDE_RECOVERY";
+        if std::env::var_os(CHILD).is_some() {
+            return false;
+        }
+        let home = TempDir::new().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("daemon::tests::{test}"),
+                "--test-threads=1",
+            ])
+            .env("HOME", home.path())
+            .env(CHILD, "1")
+            .env_remove("FL_WIRE_QUEUE_GUARD_ENABLE")
+            .env_remove("FL_WIRE_DISABLE_HOST_DISCOVERY")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+            "isolated timed Claude recovery failed: {}\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
+
+    fn enable_hosted_recovery_guard(inner: &DaemonInner<FaultStore>, receipt: &DeliveryReceipt) {
+        assert_eq!(
+            inner.store.arm_wire_queue_guard(receipt, true).unwrap(),
+            fl_core::ferrowire::WireQueueGuardArm::Armed
+        );
+        assert!(
+            inner
+                .store
+                .clear_wire_queue_guard_after_no_spawn(receipt)
+                .unwrap()
+        );
     }
 
     #[derive(Debug, Default)]
@@ -10008,6 +10073,7 @@ mod tests {
         busy_captures: usize,
         busy_on_capture: Option<usize>,
         busy_after_paste: bool,
+        refuse_first_write: bool,
     }
 
     struct HostedRecoveryFixture {
@@ -10030,6 +10096,7 @@ mod tests {
         inner: &DaemonInner<FaultStore>,
         tmp: &TempDir,
         host_session: &str,
+        record_native_transcript: bool,
     ) -> HostedRecoveryFixture {
         use fl_host_proto::{
             ChildRecord, ChildState, ControllerLease, ExtensionLimits, ExtensionRequest,
@@ -10039,6 +10106,13 @@ mod tests {
         };
         use std::os::unix::fs::PermissionsExt;
 
+        const NATIVE_SESSION: &str = "550e8400-e29b-41d4-a716-446655440066";
+        let transcript = record_native_transcript.then(|| {
+            let project =
+                PathBuf::from(std::env::var_os("HOME").unwrap()).join(".claude/projects/recovery");
+            fs::create_dir_all(&project).unwrap();
+            project.join(format!("{NATIVE_SESSION}.jsonl"))
+        });
         fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let endpoint = HostEndpoint::unix(tmp.path().join("fl-host.sock")).unwrap();
         let session_id = SessionId::new(host_session).unwrap();
@@ -10161,13 +10235,36 @@ mod tests {
                                         !state.busy,
                                         "write attempted during active Claude turn"
                                     );
-                                    if bytes == "\r" {
-                                        state.busy = true;
-                                    }
-                                    state.writes.push(bytes);
-                                    ExtensionResponse::Input {
-                                        outcome: SendOutcome::Written,
-                                    }
+                                    let outcome = if std::mem::take(&mut state.refuse_first_write) {
+                                        SendOutcome::NotWritten {
+                                            reason: fl_host_proto::SendBlock::QueueFull,
+                                        }
+                                    } else {
+                                        if bytes == "\r" {
+                                            state.busy = true;
+                                            if let Some(transcript) = &transcript {
+                                                use std::io::Write;
+                                                let paste = state.writes.last().unwrap();
+                                                let payload = paste
+                                                    .strip_prefix("\x1b[200~")
+                                                    .and_then(|text| text.strip_suffix("\x1b[201~"))
+                                                    .unwrap();
+                                                let row = serde_json::json!({
+                                                    "type": "user",
+                                                    "message": { "content": payload }
+                                                });
+                                                let mut file = fs::OpenOptions::new()
+                                                    .create(true)
+                                                    .append(true)
+                                                    .open(transcript)
+                                                    .unwrap();
+                                                writeln!(file, "{row}").unwrap();
+                                            }
+                                        }
+                                        state.writes.push(bytes);
+                                        SendOutcome::Written
+                                    };
+                                    ExtensionResponse::Input { outcome }
                                 }
                                 request => {
                                     panic!("unexpected recovery fixture request: {request:?}")
@@ -10193,7 +10290,7 @@ mod tests {
             "held",
             VendorRoute::Claude {
                 pid: 0,
-                session_id: "held-session".into(),
+                session_id: NATIVE_SESSION.into(),
                 socket_path,
                 key_path: Some(key_path),
             },
@@ -10227,19 +10324,112 @@ mod tests {
     }
 
     #[test]
+    fn timed_claude_recovery_keeps_unconfirmed_terminal_input_pending() {
+        if run_timed_claude_recovery_in_isolation(
+            "timed_claude_recovery_keeps_unconfirmed_terminal_input_pending",
+        ) {
+            return;
+        }
+        let _env_lock = lock(&crate::dispatcher::TMUX_ENV_LOCK);
+        let (tmp, mut inner) = production_recovery_rig();
+        Arc::get_mut(&mut inner).unwrap().config.home_override = None;
+        let host = hosted_claude_recovery_fixture(&inner, &tmp, "hEld.claude", false);
+        let _scope = crate::runtime_context::pin(host.endpoint.clone(), None);
+        let (message, since) = hold_recovery_mail(&inner);
+        let before = inner.store.list_wire_receipts(&message).unwrap().remove(0);
+        enable_hosted_recovery_guard(&inner, &before);
+        let delay = inner.fence_recovery_policy.delay_ms;
+        let due = since.unix_millis() + delay;
+        inner.poll_retained_fences(At::from_unix_millis(due));
+        wait_on_recovery(|| {
+            lock(&inner.fence_recoveries)["held"].phase == RetainedFencePhase::QueueGuarded
+        });
+
+        let receipt = inner.store.list_wire_receipts(&message).unwrap().remove(0);
+        assert_eq!(receipt.status, DeliveryStatus::Pending);
+        assert!(receipt.acked_at.is_none());
+        assert!(inner.store.wire_queue_guarded(&receipt).unwrap());
+        assert_eq!(receipt.attempts, before.attempts + 1);
+        assert!(inner.is_recipient_fenced("held"));
+        let captures = {
+            let mut screen = lock(&host.screen);
+            assert_eq!(screen.writes.len(), 2);
+            screen.busy = false;
+            screen.captures
+        };
+        inner.poll_retained_fences(At::from_unix_millis(due + delay * 2));
+        {
+            let screen = lock(&host.screen);
+            assert_eq!(screen.captures, captures);
+            assert_eq!(screen.writes.len(), 2);
+        }
+        host.stop();
+    }
+
+    #[test]
+    fn timed_claude_recovery_leaves_unwritten_receipts_unmodified() {
+        if run_timed_claude_recovery_in_isolation(
+            "timed_claude_recovery_leaves_unwritten_receipts_unmodified",
+        ) {
+            return;
+        }
+        for (host_session, guard_enabled) in [("heLd.claude", false), ("helD.claude", true)] {
+            let (tmp, mut inner) = production_recovery_rig();
+            Arc::get_mut(&mut inner).unwrap().config.home_override = None;
+            let host = hosted_claude_recovery_fixture(&inner, &tmp, host_session, false);
+            let _scope = crate::runtime_context::pin(host.endpoint.clone(), None);
+            lock(&host.screen).refuse_first_write = true;
+            let (message, since) = hold_recovery_mail(&inner);
+            let before = inner.store.list_wire_receipts(&message).unwrap().remove(0);
+            if guard_enabled {
+                enable_hosted_recovery_guard(&inner, &before);
+            }
+            inner.poll_retained_fences(At::from_unix_millis(
+                since.unix_millis() + inner.fence_recovery_policy.delay_ms,
+            ));
+            wait_on_recovery(|| {
+                !inner
+                    .diagnostics_snapshot()
+                    .fence_recovery_attempts
+                    .is_empty()
+            });
+
+            assert_eq!(
+                inner.store.list_wire_receipts(&message).unwrap(),
+                std::slice::from_ref(&before)
+            );
+            assert!(!inner.store.wire_queue_guarded(&before).unwrap());
+            assert!(inner.is_recipient_fenced("held"));
+            {
+                let screen = lock(&host.screen);
+                assert!(screen.writes.is_empty());
+                // The older Store must stop before sending the request.
+                assert_eq!(screen.refuse_first_write, !guard_enabled);
+            }
+            host.stop();
+        }
+    }
+
+    #[test]
     fn timed_fence_recovery_refunds_busy_at_target_dispatch() {
+        if run_timed_claude_recovery_in_isolation(
+            "timed_fence_recovery_refunds_busy_at_target_dispatch",
+        ) {
+            return;
+        }
         let _env_lock = lock(&crate::dispatcher::TMUX_ENV_LOCK);
         let (tmp, mut inner) = production_recovery_rig();
         let daemon = Arc::get_mut(&mut inner).unwrap();
         daemon.config.home_override = None;
         daemon.fence_recovery_policy.max_attempts = 1;
-        let host = hosted_claude_recovery_fixture(&inner, &tmp, "HELD.claude");
+        let host = hosted_claude_recovery_fixture(&inner, &tmp, "HELD.claude", true);
         let _scope = crate::runtime_context::pin(host.endpoint.clone(), None);
         // The scheduler and worker probes find a ready composer. Only the
         // pinned RecoveryTarget's own capture observes the busy footer.
         lock(&host.screen).busy_on_capture = Some(3);
         let (message, since) = hold_recovery_mail(&inner);
         let before = inner.store.list_wire_receipts(&message).unwrap();
+        enable_hosted_recovery_guard(&inner, &before[0]);
         let delay = inner.fence_recovery_policy.delay_ms;
         let due = since.unix_millis() + delay;
 
@@ -10288,38 +10478,30 @@ mod tests {
     }
 
     #[test]
-    fn timed_fence_recovery_charges_busy_after_hosted_paste() {
+    fn timed_fence_recovery_holds_busy_after_hosted_paste() {
         let _env_lock = lock(&crate::dispatcher::TMUX_ENV_LOCK);
         let (tmp, mut inner) = production_recovery_rig();
         let daemon = Arc::get_mut(&mut inner).unwrap();
         daemon.config.home_override = None;
         daemon.fence_recovery_policy.max_attempts = 1;
-        let host = hosted_claude_recovery_fixture(&inner, &tmp, "held.claude");
+        let host = hosted_claude_recovery_fixture(&inner, &tmp, "held.claude", false);
         let _scope = crate::runtime_context::pin(host.endpoint.clone(), None);
         lock(&host.screen).busy_after_paste = true;
         let (message, since) = hold_recovery_mail(&inner);
         let before = inner.store.list_wire_receipts(&message).unwrap();
+        enable_hosted_recovery_guard(&inner, &before[0]);
         let delay = inner.fence_recovery_policy.delay_ms;
         let due = since.unix_millis() + delay;
 
         inner.poll_retained_fences(At::from_unix_millis(due));
         wait_on_recovery(|| {
-            !inner
-                .diagnostics_snapshot()
-                .fence_recovery_attempts
-                .is_empty()
+            lock(&inner.fence_recoveries)["held"].phase == RetainedFencePhase::QueueGuarded
         });
-        let status = inner.diagnostics_snapshot();
-        let attempt = &status.fence_recovery_attempts[0];
-        assert_eq!(attempt.outcome, FenceRecoveryOutcome::ReplayFailed);
-        assert_eq!(attempt.attempt, 1);
-        assert_eq!(attempt.busy_probe_count, None);
-        assert!(status.fence_recovery_attention[0].exhausted);
         assert!(inner.is_recipient_fenced("held"));
-        assert_eq!(lock(&inner.fence_recoveries)["held"].attempts, 1);
         let receipt = &inner.store.list_wire_receipts(&message).unwrap()[0];
         assert_eq!(receipt.status, DeliveryStatus::Pending);
         assert_eq!(receipt.attempts, before[0].attempts + 1);
+        assert!(inner.store.wire_queue_guarded(receipt).unwrap());
         let captures = {
             let screen = lock(&host.screen);
             assert!(screen.busy_captures > 0);
@@ -10331,10 +10513,6 @@ mod tests {
             screen.captures
         };
         inner.poll_retained_fences(At::from_unix_millis(due + delay));
-        assert_eq!(
-            inner.diagnostics_snapshot().fence_recovery_attempts.len(),
-            1
-        );
         {
             let screen = lock(&host.screen);
             assert_eq!(screen.captures, captures);
@@ -10347,11 +10525,13 @@ mod tests {
         let _env_lock = lock(&crate::dispatcher::TMUX_ENV_LOCK);
         let (tmp, mut inner) = production_recovery_rig();
         Arc::get_mut(&mut inner).unwrap().config.home_override = None;
-        let host = hosted_claude_recovery_fixture(&inner, &tmp, "Held.claude");
+        let host = hosted_claude_recovery_fixture(&inner, &tmp, "Held.claude", true);
         let _scope = crate::runtime_context::pin(host.endpoint.clone(), None);
         let screen_state = &host.screen;
         let listener = &host.listener;
         let (first, since) = hold_recovery_mail(&inner);
+        let first_receipt = inner.store.list_wire_receipts(&first).unwrap().remove(0);
+        enable_hosted_recovery_guard(&inner, &first_receipt);
         let admit_tail = |n| {
             let (response, _) = inner.handle_local_request(LocalRequest::Send {
                 args: SendWireArgs {
@@ -10521,7 +10701,11 @@ mod tests {
         for id in [&second, &third] {
             assert_eq!(
                 inner.store.list_wire_receipts(id).unwrap()[0].status,
-                DeliveryStatus::Acked
+                if exhaust_busy_parks && id == &second {
+                    DeliveryStatus::Acked
+                } else {
+                    DeliveryStatus::Delivered
+                }
             );
         }
         assert_eq!(
@@ -19217,8 +19401,22 @@ printf '%s\n' "$3" >> '{}'
         .unwrap();
         fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).unwrap();
         let _slow_fixture = crate::test_isolation::register_executable(&slow).unwrap();
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let _endpoint_fixture = crate::test_isolation::register_tcp_listener(&listener).unwrap();
 
         let store = Arc::new(RedbStore::open(&tmp.path().join("s.redb")).unwrap());
+        let (_, fixture) = store
+            .send_wire(mail("guard-fixture", "initialize exact guard"))
+            .unwrap();
+        assert_eq!(
+            store.arm_wire_queue_guard(&fixture[0], true).unwrap(),
+            fl_core::ferrowire::WireQueueGuardArm::Armed,
+        );
+        assert!(
+            store
+                .clear_wire_queue_guard_after_no_spawn(&fixture[0])
+                .unwrap()
+        );
         let cfg = test_config(tmp.path(), "slow");
         let sock = cfg.socket_path.clone();
         let _daemon = spawn_daemon(Arc::clone(&store), cfg).unwrap();
@@ -19228,8 +19426,8 @@ printf '%s\n' "$3" >> '{}'
             "synthetic-recipient",
             VendorRoute::Agy {
                 conversation_id: "t1".into(),
-                ls_address: None,
-                csrf_token: None,
+                ls_address: Some(listener.local_addr().unwrap().to_string()),
+                csrf_token: Some("fixture-token".into()),
                 agentapi_exe: Some(slow.clone()),
                 ls_pid: None,
             },

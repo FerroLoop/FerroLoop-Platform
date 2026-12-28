@@ -65,7 +65,7 @@ pub mod ws;
 mod ws_accept;
 
 use api::prompt_delivery;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -152,6 +152,8 @@ pub struct QueuedOperatorPrompt {
     pub intended_codex_thread_id: Option<String>,
     #[serde(skip)]
     pub(crate) codex_registration: Option<Arc<fl_wire::identity::RouteEntry>>,
+    #[serde(skip)]
+    pub(crate) antigravity_target: Option<PromptQueueTarget>,
     /// Persisted intent only; it never authorizes delivery after deserialization.
     #[serde(default)]
     pub(crate) claude_terminal: bool,
@@ -302,12 +304,13 @@ enum ObservedPromptDispatch {
 }
 
 /// Dispatch ownership only: this does not restore a route or establish discovery identity.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PromptQueueTarget {
     pub(crate) session_id: String,
     pub(crate) persona: Option<String>,
     adapter: String,
     aliases: std::collections::BTreeSet<String>,
+    pub(crate) registration: Option<Arc<fl_wire::identity::RouteEntry>>,
 }
 
 impl PromptQueueTarget {
@@ -323,7 +326,19 @@ impl PromptQueueTarget {
             persona: session.persona.clone(),
             adapter: session.adapter.clone(),
             aliases,
+            registration: None,
         })
+    }
+
+    pub(crate) fn with_registration(mut self, routes: &fl_wire::identity::RouteTable) -> Self {
+        self.registration = self
+            .persona
+            .as_deref()
+            .and_then(|persona| routes.get(persona))
+            .filter(|entry| self.accepts(&entry.route))
+            .cloned()
+            .map(Arc::new);
+        self
     }
 
     pub(crate) fn accepts(&self, route: &fl_wire::identity::VendorRoute) -> bool {
@@ -398,6 +413,8 @@ struct PromptQueueState {
     in_flight: BTreeMap<String, InFlightPrompt>,
     active_queue_sends: std::collections::BTreeSet<String>,
     active_claude_clears: std::collections::BTreeSet<String>,
+    active_antigravity_resets: BTreeSet<String>,
+    antigravity_reset_holds: BTreeMap<String, AntigravityResetHold>,
     // An ordinary direct Claude dispatch may turn into a zero-key hold.
     // Reserve room and admission order up front, before the wire call can hold.
     direct_park_reservations: BTreeMap<String, DirectParkReservation>,
@@ -405,6 +422,76 @@ struct PromptQueueState {
     targets: BTreeMap<String, PromptQueueTarget>,
     /// Per-prompt `(probes_run, next_probe_at_ms, session_busy)` for zero-key holds.
     composer_hold_probes: BTreeMap<String, (u32, i64, bool)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AntigravityResetHold {
+    Unconfirmed,
+    TranscriptRepair,
+    ReforgeUnconfirmed,
+}
+
+impl AntigravityResetHold {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Unconfirmed => "reset_unconfirmed",
+            Self::TranscriptRepair => "reset_transcript_repair_required",
+            Self::ReforgeUnconfirmed => "reforge_delivery_unconfirmed",
+        }
+    }
+
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::Unconfirmed => {
+                "The earlier Antigravity reset is unconfirmed. Inspect that conversation before further work."
+            }
+            Self::TranscriptRepair => {
+                "Antigravity reset succeeded, but the local transcript needs repair before further work."
+            }
+            Self::ReforgeUnconfirmed => {
+                "Antigravity reset succeeded, but Reforge guidance delivery is unconfirmed."
+            }
+        }
+    }
+}
+
+pub(crate) enum AntigravityResetRefusal {
+    Busy,
+    Held(AntigravityResetHold),
+}
+
+/// Fence the exact Antigravity conversation and its aliases while reset and cleanup are running.
+/// A possibly executed reset keeps a hold on the old conversation rather than on its persona.
+pub(crate) struct AntigravityResetGuard<'a> {
+    state: &'a HubState,
+    native: &'a str,
+    keys: BTreeSet<&'a str>,
+    hold: Option<AntigravityResetHold>,
+}
+
+impl AntigravityResetGuard<'_> {
+    pub(crate) fn finish(mut self, hold: Option<AntigravityResetHold>) {
+        self.hold = hold;
+    }
+}
+
+impl Drop for AntigravityResetGuard<'_> {
+    fn drop(&mut self) {
+        let mut queues = self
+            .state
+            .prompt_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(hold) = self.hold {
+            queues
+                .antigravity_reset_holds
+                .insert(self.native.to_owned(), hold);
+        }
+        for key in &self.keys {
+            queues.active_antigravity_resets.remove(*key);
+            queues.active_queue_sends.remove(*key);
+        }
+    }
 }
 
 /// A logical dispatch claim, held across I/O without holding the queue mutex.
@@ -432,8 +519,12 @@ impl SessionDispatchGuard<'_> {
         (canonical.strip_prefix(prefix) == Some(peer)).then_some((peer, canonical))
     }
 
+    pub(crate) fn covers_session(&self, session: &str) -> bool {
+        self.canonical == session || self.raw == session
+    }
+
     pub(crate) fn covers_codex_peer(&self, peer: &str) -> bool {
-        self.canonical == peer || self.raw == peer || self.codex_peer.as_deref() == Some(peer)
+        self.covers_session(peer) || self.codex_peer.as_deref() == Some(peer)
     }
 
     /// Discovery can supply an exact native route after the initial claim was taken.
@@ -699,6 +790,20 @@ impl PromptQueueState {
         self.queues.get(key)?.first()
     }
 
+    fn has_unresolved_dispatch(&self, key: &str) -> bool {
+        self.in_flight
+            .get(key)
+            .is_some_and(InFlightPrompt::has_dispatch_uncertainty)
+            || self.queues.get(key).is_some_and(|queue| {
+                queue.iter().any(|item| {
+                    matches!(
+                        item.delivery_state,
+                        QueuedDeliveryState::Sending | QueuedDeliveryState::Unconfirmed
+                    )
+                })
+            })
+    }
+
     fn oldest_codex_queue_head(
         &self,
         canonical: &str,
@@ -842,7 +947,7 @@ impl PromptQueueState {
         input: DirectPromptInput,
         admission_seq: u64,
     ) -> QueuedOperatorPrompt {
-        self.remember_target(input.queue_target);
+        self.remember_target(input.queue_target.clone());
         let now = stamp::now();
         QueuedOperatorPrompt {
             id: format!("qp-{}-{admission_seq}", now.unix_millis()),
@@ -850,6 +955,7 @@ impl PromptQueueState {
             session_id: session_key.to_string(),
             intended_codex_thread_id: input.intended_codex_thread_id,
             codex_registration: input.codex_registration,
+            antigravity_target: input.queue_target,
             claude_terminal: input.claude_terminal,
             claude_binding: input.claude_binding,
             claude_stream: None,
@@ -1553,12 +1659,13 @@ impl HubState {
         by: String,
         attachments: Vec<SavedPromptAttachment>,
     ) -> Option<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>)> {
-        let observed = discovery::lookup_one_route_session(
+        let observed_route = discovery::lookup_one_route_session_with_routes(
             &discovery::DiscoveryStoreSnapshot::default(),
             self.route_files(),
             session_key,
         );
-        let intended_codex_thread_id = match &observed {
+        let observed = observed_route.as_ref().map(|(session, _)| session);
+        let intended_codex_thread_id = match observed {
             Some(session) if session.adapter == codex_route::VENDOR_ID => Some(session.id.clone()),
             Some(_) => None,
             None => session_key
@@ -1574,27 +1681,26 @@ impl HubState {
         if !guard.has_room(session_key) || effective_body.len() > MAX_QUEUED_PROMPT_BYTES {
             return None;
         }
-        Some(
-            guard.enqueue(
-                session_key,
-                DirectPromptInput {
-                    queue_target: observed
-                        .as_ref()
-                        .and_then(|session| PromptQueueTarget::observed(session, session_key)),
-                    intended_codex_thread_id,
-                    codex_registration,
-                    claude_terminal: observed.as_ref().is_some_and(|s| s.adapter == "claude")
-                        && fl_wire::dispatcher::is_owner_sender(&by),
-                    claude_binding: None,
-                    intended_vendor: None,
-                    persona,
-                    prompt,
-                    effective_body,
-                    by,
-                    attachments,
-                },
-            ),
-        )
+        Some(guard.enqueue(
+            session_key,
+            DirectPromptInput {
+                queue_target: observed_route.as_ref().and_then(|(session, routes)| {
+                    PromptQueueTarget::observed(session, session_key)
+                        .map(|target| target.with_registration(routes))
+                }),
+                intended_codex_thread_id,
+                codex_registration,
+                claude_terminal: observed.is_some_and(|s| s.adapter == "claude")
+                    && fl_wire::dispatcher::is_owner_sender(&by),
+                claude_binding: None,
+                intended_vendor: None,
+                persona,
+                prompt,
+                effective_body,
+                by,
+                attachments,
+            },
+        ))
     }
 
     /// Claim against both names under one lock so an alias cannot bypass the send fence.
@@ -1618,11 +1724,10 @@ impl HubState {
     ) -> Option<QueuedOperatorPrompt> {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         let keys = [Some(canonical), Some(raw), codex_legacy];
-        if keys
-            .into_iter()
-            .flatten()
-            .any(|key| guard.active_queue_sends.contains(key))
-        {
+        if keys.into_iter().flatten().any(|key| {
+            guard.active_queue_sends.contains(key)
+                || guard.antigravity_reset_holds.contains_key(key)
+        }) {
             return None;
         }
         if require_idle
@@ -1728,6 +1833,60 @@ impl HubState {
                 completed: false,
             },
         ))
+    }
+
+    pub(crate) fn claim_antigravity_reset<'a>(
+        &'a self,
+        native: &'a str,
+        aliases: impl IntoIterator<Item = &'a str>,
+    ) -> Result<AntigravityResetGuard<'a>, AntigravityResetRefusal> {
+        let keys: BTreeSet<_> = std::iter::once(native).chain(aliases).collect();
+        let mut queues = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hold) = queues.antigravity_reset_holds.get(native) {
+            return Err(AntigravityResetRefusal::Held(*hold));
+        }
+        if keys.iter().any(|key| {
+            queues.active_queue_sends.contains(*key) || queues.has_unresolved_dispatch(key)
+        }) {
+            return Err(AntigravityResetRefusal::Busy);
+        }
+        queues
+            .active_antigravity_resets
+            .extend(keys.iter().map(|key| (*key).to_owned()));
+        queues
+            .active_queue_sends
+            .extend(keys.iter().map(|key| (*key).to_owned()));
+        Ok(AntigravityResetGuard {
+            state: self,
+            native,
+            keys,
+            hold: Some(AntigravityResetHold::Unconfirmed),
+        })
+    }
+
+    /// A bridge or bulk action has no queue item but must own the same dispatch slot.
+    pub(crate) fn claim_unqueued_antigravity_prompt(
+        &self,
+        native: &str,
+    ) -> Option<SessionDispatchGuard<'_>> {
+        let mut queues = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        if queues.antigravity_reset_holds.contains_key(native)
+            || queues.has_unresolved_dispatch(native)
+            || !queues.active_queue_sends.insert(native.to_owned())
+        {
+            return None;
+        }
+        Some(SessionDispatchGuard {
+            state: self,
+            canonical: native.into(),
+            raw: native.into(),
+            codex_peer: None,
+            prompt_id: None,
+            require_idle: false,
+            direct_admission_seq: None,
+            claude_dispatch: false,
+            completed: false,
+        })
     }
 
     /// Hold the same claim used by prompt dispatch while a Claude clear changes its conversation.
@@ -1852,7 +2011,13 @@ impl HubState {
             .into_iter()
             .flatten()
             .any(|key| guard.active_queue_sends.contains(key));
-        if (force && active) || guard.active_claude_clears.contains(canonical) {
+        if (force && active)
+            || guard.active_claude_clears.contains(canonical)
+            || keys.into_iter().flatten().any(|key| {
+                guard.active_antigravity_resets.contains(key)
+                    || guard.antigravity_reset_holds.contains_key(key)
+            })
+        {
             return Some(DirectPromptDecision::DispatchBusy);
         }
         if !force {
@@ -2790,6 +2955,19 @@ impl HubState {
         );
     }
 
+    pub(crate) fn mark_antigravity_delivery_unconfirmed(
+        &self,
+        session_key: &str,
+        origin: UnconfirmedOrigin,
+    ) {
+        self.mark_observed_prompt_dispatch(
+            session_key,
+            None,
+            ObservedPromptDispatch::Generic,
+            Some(origin),
+        );
+    }
+
     pub(crate) fn mark_codex_dispatch_unconfirmed(
         &self,
         session_key: &str,
@@ -2832,7 +3010,7 @@ impl HubState {
                     || (dispatch == ObservedPromptDispatch::ClaudeAccepted
                         && flight.has_dispatch_uncertainty())
                     || (dispatch == ObservedPromptDispatch::Generic
-                        && flight.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed)
+                        && (flight.has_dispatch_uncertainty() || unconfirmed_origin.is_some()))
                 {
                     flight.record_overlapping_dispatch(dispatch, unconfirmed_origin);
                     return;
@@ -3519,6 +3697,101 @@ mod tests {
         }];
         assert!(state.is_session_busy_from_observation("canonical", Some(&turns)));
         assert!(state.prompt_queues.lock().unwrap().in_flight["canonical"].unknown_overridden);
+    }
+
+    #[test]
+    fn exact_antigravity_queue_uncertainty_blocks_unqueued_dispatch_without_an_active_claim() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let native = "native-conversation";
+        state.enqueue_session_prompt(
+            native,
+            None,
+            "queued prompt".into(),
+            "queued prompt".into(),
+            "owner".into(),
+            vec![],
+        );
+
+        for delivery_state in [
+            QueuedDeliveryState::Sending,
+            QueuedDeliveryState::Unconfirmed,
+        ] {
+            state
+                .prompt_queues
+                .lock()
+                .unwrap()
+                .queues
+                .get_mut(native)
+                .unwrap()[0]
+                .delivery_state = delivery_state;
+            assert!(state.claim_unqueued_antigravity_prompt(native).is_none());
+            state
+                .claim_unqueued_antigravity_prompt("another-conversation")
+                .unwrap()
+                .finish();
+        }
+    }
+
+    #[test]
+    fn successful_owner_override_keeps_direct_and_queued_antigravity_uncertainty() {
+        for origin in [UnconfirmedOrigin::Direct, UnconfirmedOrigin::Queued] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            let queue_item = if origin == UnconfirmedOrigin::Queued {
+                let (item, _) = state.enqueue_session_prompt(
+                    "raw",
+                    None,
+                    "unconfirmed".into(),
+                    "unconfirmed".into(),
+                    "owner".into(),
+                    vec![],
+                );
+                let (_, claim) = state
+                    .claim_queued_for_dispatch("canonical", "raw", &item.id, false)
+                    .unwrap();
+                state.finish_queued_prompt(
+                    "raw",
+                    &item.id,
+                    Err(fl_wire::dispatcher::PushError::Failed("unknown".into())),
+                );
+                state.mark_antigravity_delivery_unconfirmed("canonical", origin);
+                state.associate_unconfirmed_queue("canonical", "raw", &item.id);
+                claim.finish();
+                Some(item)
+            } else {
+                state.mark_antigravity_delivery_unconfirmed("canonical", origin);
+                None
+            };
+            let older = state.prompt_queues.lock().unwrap().in_flight["canonical"].clone();
+            assert!(older.has_dispatch_uncertainty());
+
+            // A successful Send Now goes through the ordinary Generic observation path.
+            state.mark_session_in_flight_from_observation("canonical", Some(&[]));
+            let flight = state.prompt_queues.lock().unwrap().in_flight["canonical"].clone();
+            assert!(flight.unknown_overridden);
+            assert_eq!(
+                flight.direct_unconfirmed.map(|evidence| evidence.id),
+                older.direct_unconfirmed.map(|evidence| evidence.id)
+            );
+            if let Some(item) = queue_item {
+                assert_eq!(
+                    state.session_queue("raw")[0].delivery_state,
+                    QueuedDeliveryState::Unconfirmed
+                );
+                state.remove_queued_prompt("raw", &item.id).unwrap();
+            }
+            let reply = TranscriptTurn {
+                index: 0,
+                role: "assistant".into(),
+                content: "reply to the later prompt".into(),
+                thinking: None,
+                tool_calls: vec![],
+                created_at: None,
+            };
+            assert!(state.is_session_busy_from_observation("canonical", Some(&[reply])));
+            assert!(state.session_in_flight_unconfirmed("canonical"));
+        }
     }
 
     #[test]
@@ -4416,9 +4689,9 @@ mod tests {
     #[test]
     fn hosted_internal_state_is_private_to_the_hub() {
         use fl_core::state::{
-            HOSTED_NATIVE_STATE_SLUG_PREFIX, HOSTED_VERSION_STATE_SLUG_PREFIXES, MergeMode,
-            RuntimeEntry, SensitivityPatch, StateConcern, StatePayload, StateScope,
-            UpsertStateArgs,
+            HOSTED_NATIVE_CONTROL_SLUG_PREFIX, HOSTED_NATIVE_STATE_SLUG_PREFIX,
+            HOSTED_VERSION_STATE_SLUG_PREFIXES, MergeMode, RuntimeEntry, SensitivityPatch,
+            StateConcern, StatePayload, StateScope, UpsertStateArgs,
         };
         use fl_core::store::StateStore;
 
@@ -4426,7 +4699,10 @@ mod tests {
         let state = test_hub_state(&tmp);
         let keys: Vec<_> = HOSTED_VERSION_STATE_SLUG_PREFIXES
             .into_iter()
-            .chain([HOSTED_NATIVE_STATE_SLUG_PREFIX])
+            .chain([
+                HOSTED_NATIVE_STATE_SLUG_PREFIX,
+                HOSTED_NATIVE_CONTROL_SLUG_PREFIX,
+            ])
             .map(|prefix| format!("{prefix}fixture"))
             .collect();
         let request = |method: &str, path: &str, token: &str| {

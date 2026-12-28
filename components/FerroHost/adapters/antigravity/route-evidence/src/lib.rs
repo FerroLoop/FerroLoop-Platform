@@ -4,6 +4,8 @@ pub mod agentapi;
 mod brain;
 mod cli_log;
 pub mod control;
+#[cfg(target_os = "linux")]
+mod linux_owner;
 
 use std::path::{Path, PathBuf};
 

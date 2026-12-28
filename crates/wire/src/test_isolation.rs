@@ -99,6 +99,11 @@ pub fn is_enabled() -> bool {
     ACTIVE.load(Ordering::SeqCst)
 }
 
+/// Select a private root when a transport fixture did not pin its own home.
+pub(crate) fn fixture_root() -> Option<&'static Path> {
+    ROOT.get().map(tempfile::TempDir::path)
+}
+
 /// Refuse any external or symlinked Unix socket / terminal fixture.
 pub(crate) fn ensure_fixture(path: &Path) -> std::io::Result<()> {
     if !is_enabled() {
