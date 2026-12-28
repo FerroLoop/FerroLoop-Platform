@@ -4,6 +4,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 
+pub use crate::transport::RequestFailure;
 use crate::transport::{Limits, post_control};
 use crate::{
     CascadeControlRequest, ModelObservationRequest, REVERT_FALLBACK_MODEL,
@@ -23,7 +24,7 @@ pub fn revert_to_start(
     conversation_id: &str,
     parse_default_model: impl FnOnce(&str) -> Option<String>,
     check_target: impl Fn(&SocketAddr) -> io::Result<()>,
-) -> Result<(), String> {
+) -> Result<(), RequestFailure> {
     revert(
         conversation_id,
         |procedure, body, limits| post_control(port, csrf, procedure, body, limits, &check_target),
@@ -46,7 +47,8 @@ pub fn cancel_invocation(
         &body,
         Limits::new(CONTROL_TIMEOUT, RESPONSE_BODY_BYTES),
         check_target,
-    )?;
+    )
+    .map_err(|error| error.to_string())?;
     require_success("interrupt", response)
 }
 
@@ -77,9 +79,9 @@ pub fn delete_trajectory(
 
 fn revert(
     conversation_id: &str,
-    mut post: impl FnMut(&str, &str, Limits) -> Result<(u16, String, String), String>,
+    mut post: impl FnMut(&str, &str, Limits) -> Result<(u16, String, String), RequestFailure>,
     parse_default_model: impl FnOnce(&str) -> Option<String>,
-) -> Result<(), String> {
+) -> Result<(), RequestFailure> {
     let revert_request = |plan_model: &str| {
         CascadeControlRequest::RevertToStart {
             conversation_id,
@@ -93,8 +95,8 @@ fn revert(
         &body,
         Limits::new(CONTROL_TIMEOUT, RESPONSE_BODY_BYTES),
     )?;
-    if initial.0 == 200 || !initial.2.to_ascii_lowercase().contains("model") {
-        return require_success("revert", initial);
+    if !rejected_model(&initial) {
+        return require_revert_success(initial);
     }
 
     let (method, body) = ModelObservationRequest::Config.request();
@@ -108,7 +110,7 @@ fn revert(
     .and_then(|(_, _, body)| parse_default_model(&body))
     .filter(|model| model != REVERT_FALLBACK_MODEL);
     let Some(model) = model else {
-        return require_success("revert", initial);
+        return require_revert_success(initial);
     };
     let (procedure, body) = revert_request(&model);
     let response = post(
@@ -116,7 +118,27 @@ fn revert(
         &body,
         Limits::new(CONTROL_TIMEOUT, RESPONSE_BODY_BYTES),
     )?;
-    require_success("revert", response)
+    require_revert_success(response)
+}
+
+/// Only the vendor's known pre-revert planner validation error permits a second write.
+fn rejected_model(response: &(u16, String, String)) -> bool {
+    matches!(response.0, 400 | 500)
+        && response
+            .2
+            .to_ascii_lowercase()
+            .contains("plan model not specified")
+}
+
+fn require_revert_success(response: (u16, String, String)) -> Result<(), RequestFailure> {
+    let rejected = rejected_model(&response) || matches!(response.0, 401 | 403 | 404);
+    require_success("revert", response).map_err(|error| {
+        if rejected {
+            RequestFailure::NotSubmitted(error)
+        } else {
+            RequestFailure::Unconfirmed(error)
+        }
+    })
 }
 
 fn require_success(
@@ -143,7 +165,7 @@ mod tests {
     const INITIAL_MODEL: &str = "MODEL_PLACEHOLDER_M418";
     const OBSERVED_MODEL: &str = "MODEL_PLACEHOLDER_M417";
 
-    type Reply = Result<(u16, String, String), String>;
+    type Reply = Result<(u16, String, String), RequestFailure>;
 
     struct Exchange {
         method: &'static str,
@@ -210,7 +232,7 @@ mod tests {
             parse_default_model,
         );
         assert!(exchanges.next().is_none(), "missing RPC");
-        result
+        result.map_err(|error| error.to_string())
     }
 
     #[test]
@@ -222,7 +244,9 @@ mod tests {
                 Err("antigravity revert returned HTTP/1.1 204 Fixture: denied"),
             ),
             (
-                Err("initial transport error".into()),
+                Err(RequestFailure::Unconfirmed(
+                    "initial transport error".into(),
+                )),
                 Err("initial transport error"),
             ),
         ] {
@@ -236,7 +260,13 @@ mod tests {
     #[test]
     fn unusable_default_preserves_the_original_model_refusal() {
         for (config_reply, expected_body, decoded) in [
-            (Err("config transport error".into()), None, None),
+            (
+                Err(RequestFailure::NotSubmitted(
+                    "config transport error".into(),
+                )),
+                None,
+                None,
+            ),
             (http(503, "unavailable"), None, None),
             (http(200, "missing"), Some("missing"), None),
             (
@@ -248,7 +278,7 @@ mod tests {
             let parsed = std::cell::Cell::new(false);
             let error = script(
                 [
-                    Exchange::revert(INITIAL_MODEL, http(401, "  PLAN MODEL missing  ")),
+                    Exchange::revert(INITIAL_MODEL, http(500, "  PLAN MODEL not specified  ")),
                     Exchange::config(config_reply),
                 ],
                 |body| {
@@ -261,7 +291,7 @@ mod tests {
             assert_eq!(parsed.get(), expected_body.is_some());
             assert_eq!(
                 error,
-                "antigravity revert returned HTTP/1.1 401 Fixture: PLAN MODEL missing"
+                "antigravity revert returned HTTP/1.1 500 Fixture: PLAN MODEL not specified"
             );
         }
     }
@@ -275,13 +305,13 @@ mod tests {
                 Err("antigravity revert returned HTTP/1.1 503 Fixture: new MODEL refusal"),
             ),
             (
-                Err("retry transport error".into()),
+                Err(RequestFailure::Unconfirmed("retry transport error".into())),
                 Err("retry transport error"),
             ),
         ] {
             let result = script(
                 [
-                    Exchange::revert(INITIAL_MODEL, http(500, "MiXeD mOdEl")),
+                    Exchange::revert(INITIAL_MODEL, http(500, "MiXeD: plan MoDeL not specified")),
                     Exchange::config(http(200, OBSERVED_MODEL)),
                     Exchange::revert(OBSERVED_MODEL, reply),
                 ],
@@ -343,7 +373,14 @@ mod tests {
             });
             let outcome = revert_to_start(port, "csrf", "conversation", |_| None, |_| Ok(()));
             reader.join().unwrap();
-            assert_eq!(outcome.is_ok(), confirmed, "{response:?}: {outcome:?}");
+            if confirmed {
+                assert_eq!(outcome, Ok(()), "{response:?}");
+            } else {
+                assert!(
+                    matches!(outcome, Err(RequestFailure::Unconfirmed(_))),
+                    "{response:?}: {outcome:?}"
+                );
+            }
         }
     }
 
@@ -365,7 +402,10 @@ mod tests {
         )
         .unwrap_err();
         let cancel_error = cancel_invocation(7, "csrf", "conversation", check_target).unwrap_err();
-        assert_eq!(revert_error, "target refused");
+        assert_eq!(
+            revert_error,
+            RequestFailure::NotSubmitted("target refused".into())
+        );
         assert_eq!(cancel_error, "target refused");
     }
 }

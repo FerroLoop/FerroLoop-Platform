@@ -2194,7 +2194,7 @@ fn reset_agy_cascade_in_place(
     conversation_id: &str,
     ls_address: &Option<String>,
     csrf_token: &Option<String>,
-) -> Result<bool, String> {
+) -> Result<bool, SessionResetError> {
     let endpoint = crate::identity::admit_agy_writable_endpoint(
         conversation_id,
         ls_address.as_deref(),
@@ -2210,16 +2210,22 @@ fn reset_agy_cascade_in_place(
     {
         return Ok(false);
     }
-    let endpoint = endpoint?;
-    validate_agy_conversation_id(conversation_id)?;
+    let endpoint = endpoint.map_err(SessionResetError::NotSubmitted)?;
+    validate_agy_conversation_id(conversation_id).map_err(SessionResetError::NotSubmitted)?;
     agy_control::revert_to_start(
         endpoint.port(),
         endpoint.token(),
         conversation_id,
         parse_default_plan_model,
         |target| endpoint.check_target(target),
-    )?;
-    truncate_agy_transcripts(conversation_id)?;
+    )
+    .map_err(|error| match error {
+        agy_control::RequestFailure::NotSubmitted(reason) => {
+            SessionResetError::NotSubmitted(reason)
+        }
+        agy_control::RequestFailure::Unconfirmed(reason) => SessionResetError::Unconfirmed(reason),
+    })?;
+    truncate_agy_transcripts(conversation_id).map_err(SessionResetError::TranscriptRepair)?;
     Ok(true)
 }
 
@@ -2301,12 +2307,59 @@ pub fn clear_or_reforge_session(
     sender_name: &str,
     reforge_prompt: Option<&str>,
 ) -> Result<(), String> {
+    reset_session_with_evidence(route, mode, sender_name, reforge_prompt)
+        .map_err(|error| error.to_string())
+}
+
+/// Antigravity distinguishes transport uncertainty from a confirmed rewind with a follow-up failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionResetError {
+    NotSubmitted(String),
+    Unconfirmed(String),
+    TranscriptRepair(String),
+    ReforgeAfterReset(String),
+    Legacy(String),
+}
+
+impl std::fmt::Display for SessionResetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotSubmitted(reason) | Self::Legacy(reason) => f.write_str(reason),
+            Self::Unconfirmed(reason) => {
+                write!(f, "Antigravity reset is unconfirmed: {reason}")
+            }
+            Self::TranscriptRepair(reason) => {
+                write!(
+                    f,
+                    "Antigravity reset succeeded, but transcript repair is required: {reason}"
+                )
+            }
+            Self::ReforgeAfterReset(reason) => {
+                write!(
+                    f,
+                    "Antigravity reset succeeded, but Reforge guidance delivery failed: {reason}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for SessionResetError {}
+
+/// Reset with outcome evidence for callers that manage queue cleanup and recovery.
+pub fn reset_session_with_evidence(
+    route: &VendorRoute,
+    mode: SessionResetMode,
+    sender_name: &str,
+    reforge_prompt: Option<&str>,
+) -> Result<(), SessionResetError> {
     let prompt = if mode == SessionResetMode::Reforge {
-        Some(require_reforge_prompt(reforge_prompt)?)
+        Some(require_reforge_prompt(reforge_prompt).map_err(SessionResetError::NotSubmitted)?)
     } else {
         None
     };
-    preflight_session_reset(route).map_err(|refusal| refusal.to_string())?;
+    preflight_session_reset(route)
+        .map_err(|refusal| SessionResetError::NotSubmitted(refusal.to_string()))?;
     // Production Claude Reforge must prove the pre-`/clear` session id before
     // any slash or hydration dispatch; without a confirmable id it refuses
     // with zero keys. The only bypass is the explicit `FL_WIRE_TMUX_BIN`
@@ -2325,10 +2378,9 @@ pub fn clear_or_reforge_session(
         match before {
                 Some(id) => Some(id),
                 None => {
-                    return Err(
-                        "reforge unconfirmed: Claude session record/session id unavailable before /clear; refusing to reset or send the reforge prompt"
-                            .to_string(),
-                    )
+                    return Err(SessionResetError::Legacy(
+                        "reforge unconfirmed: Claude session record/session id unavailable before /clear; refusing to reset or send the reforge prompt".into(),
+                    ))
                 }
             }
     } else {
@@ -2343,17 +2395,20 @@ pub fn clear_or_reforge_session(
         && reset_agy_cascade_in_place(conversation_id, ls_address, csrf_token)?
     {
         if let Some(prompt) = prompt {
-            dispatch_operator_prompt_to_route(route, sender_name, prompt)?;
+            dispatch_operator_prompt_to_route(route, sender_name, prompt)
+                .map_err(SessionResetError::ReforgeAfterReset)?;
         }
         return Ok(());
     }
-    dispatch_operator_prompt_to_route(route, sender_name, "/clear")?;
+    dispatch_operator_prompt_to_route(route, sender_name, "/clear")
+        .map_err(SessionResetError::Legacy)?;
     if let Some(prompt) = prompt {
         if let Some(before_id) = claude_before_session_id.as_deref() {
             // On timeout this errors and the reforge prompt is not dispatched.
-            wait_for_claude_reforge_settle(route, before_id)?;
+            wait_for_claude_reforge_settle(route, before_id).map_err(SessionResetError::Legacy)?;
         }
-        dispatch_operator_prompt_to_route(route, sender_name, prompt)?;
+        dispatch_operator_prompt_to_route(route, sender_name, prompt)
+            .map_err(SessionResetError::Legacy)?;
     }
     Ok(())
 }
@@ -13562,7 +13617,9 @@ mod tests {
 
         assert!(!reset_agy_cascade_in_place("conv-test", &address, &None).unwrap());
         assert_eq!(
-            reset_agy_cascade_in_place("invalid/id", &address, &bad_token).unwrap_err(),
+            reset_agy_cascade_in_place("invalid/id", &address, &bad_token)
+                .unwrap_err()
+                .to_string(),
             "antigravity reset csrf token is not a single header value"
         );
         let interrupt = InterruptPlan::AgyCancel {
@@ -13823,7 +13880,8 @@ mod tests {
                 &Some(format!("127.0.0.1:{port}")),
                 &Some("csrf-test".into()),
             )
-            .unwrap_err(),
+            .unwrap_err()
+            .to_string(),
             "antigravity conversation id `.` is not a single directory name"
         );
         assert!(req_rx.try_recv().is_err());
@@ -13902,6 +13960,39 @@ mod tests {
         assert!(prompt_log.contains("reforge agy now"), "{prompt_log}");
         assert!(!prompt_log.contains("\n/clear\n"), "{prompt_log}");
 
+        // A definite native rewind must not be reported as a pre-write failure,
+        // even when the first or second local transcript cannot be read.
+        for invalid_path in [&transcript, &full] {
+            write_logs();
+            let full_before = fs::read(&full).unwrap();
+            fs::write(invalid_path, [0xff]).unwrap();
+            status_tx.send((200, "{}".into())).unwrap();
+            let err = reset_session_with_evidence(
+                &route,
+                SessionResetMode::Reforge,
+                "owner",
+                Some("must wait for transcript repair"),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, SessionResetError::TranscriptRepair(_)),
+                "{err}"
+            );
+            assert!(
+                req_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .contains("RevertToCascadeStep")
+            );
+            assert_eq!(fs::read(invalid_path).unwrap(), [0xff]);
+            if invalid_path == &transcript {
+                assert_eq!(fs::read(&full).unwrap(), full_before);
+            } else {
+                assert_eq!(fs::read_to_string(&transcript).unwrap(), step_zero);
+            }
+            assert_eq!(fs::read_to_string(&out).unwrap(), prompt_log);
+        }
+
         write_logs();
         let before = fs::read_to_string(&transcript).unwrap();
         status_tx
@@ -13921,7 +14012,7 @@ mod tests {
         let full_before = fs::read(&full).unwrap();
         let prompt_log_before = fs::read(&out).unwrap();
         status_tx
-            .send((500, "unexpected PLAN MODEL".into()))
+            .send((500, "unexpected: PLAN MODEL not specified".into()))
             .unwrap();
         status_tx
             .send((
@@ -13941,7 +14032,9 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             retry_error,
-            format!("antigravity revert returned HTTP/1.1 409 ERR: {detail}")
+            format!(
+                "Antigravity reset is unconfirmed: antigravity revert returned HTTP/1.1 409 ERR: {detail}"
+            )
         );
         let methods = [
             "RevertToCascadeStep",

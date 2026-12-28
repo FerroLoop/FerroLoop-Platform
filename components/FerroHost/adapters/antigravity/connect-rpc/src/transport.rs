@@ -179,6 +179,21 @@ enum ResponseMode {
     StatusOnly,
 }
 
+/// Delivery evidence when a loopback RPC cannot return an HTTP response.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RequestFailure {
+    NotSubmitted(String),
+    Unconfirmed(String),
+}
+
+impl std::fmt::Display for RequestFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotSubmitted(reason) | Self::Unconfirmed(reason) => f.write_str(reason),
+        }
+    }
+}
+
 /// POST a JSON body to `127.0.0.1:port`, returning the status code, status line, and body.
 /// `check_target` runs before connecting and again before sending any request bytes.
 pub fn post_loopback(
@@ -198,6 +213,7 @@ pub fn post_loopback(
         ResponseMode::Bounded,
         check_target,
     )
+    .map_err(|error| error.to_string())
 }
 
 /// Send a mutating RPC whose response must be complete before confirmation.
@@ -208,7 +224,7 @@ pub(crate) fn post_control(
     body: &str,
     limits: Limits,
     check_target: impl Fn(&SocketAddr) -> io::Result<()>,
-) -> Result<(u16, String, String), String> {
+) -> Result<(u16, String, String), RequestFailure> {
     post(
         port,
         Some(csrf),
@@ -245,6 +261,7 @@ pub(crate) fn post_connect_status(
         check_target,
     )
     .map(|(code, _, _)| code)
+    .map_err(|error| error.to_string())
 }
 
 fn post(
@@ -255,7 +272,8 @@ fn post(
     limits: Limits,
     mode: ResponseMode,
     check_target: impl Fn(&SocketAddr) -> io::Result<()>,
-) -> Result<(u16, String, String), String> {
+) -> Result<(u16, String, String), RequestFailure> {
+    use RequestFailure::{NotSubmitted, Unconfirmed};
     let Limits {
         timeout,
         overall_timeout: overall,
@@ -267,9 +285,9 @@ fn post(
     // would end that field and let the caller add headers or a second request.
     for (what, value) in [("procedure", Some(procedure)), ("csrf token", csrf)] {
         if value.is_some_and(|v| v.bytes().any(|b| b.is_ascii_control() || b == b' ')) {
-            return Err(format!(
+            return Err(NotSubmitted(format!(
                 "antigravity revert {what} is not a single header-safe token"
-            ));
+            )));
         }
     }
     let csrf_header = csrf.map_or_else(String::new, |csrf| {
@@ -295,21 +313,24 @@ fn post(
     let operation_timeout = || {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            Err("antigravity request deadline exceeded".to_string())
+            Err(NotSubmitted("antigravity request deadline exceeded".into()))
         } else {
             Ok(timeout.min(remaining))
         }
     };
-    check_target(&target).map_err(|e| e.to_string())?;
-    let mut stream = TcpStream::connect_timeout(&target, operation_timeout()?)
-        .map_err(|err| format!("antigravity revert connect to {host} failed: {err}"))?;
-    check_target(&target).map_err(|e| e.to_string())?;
+    check_target(&target).map_err(|err| NotSubmitted(err.to_string()))?;
+    let mut stream = TcpStream::connect_timeout(&target, operation_timeout()?).map_err(|err| {
+        NotSubmitted(format!(
+            "antigravity revert connect to {host} failed: {err}"
+        ))
+    })?;
     stream
         .set_write_timeout(Some(operation_timeout()?))
-        .map_err(|err| format!("antigravity revert write timeout failed: {err}"))?;
+        .map_err(|err| NotSubmitted(format!("antigravity revert write timeout failed: {err}")))?;
+    check_target(&target).map_err(|err| NotSubmitted(err.to_string()))?;
     stream
         .write_all(request.as_bytes())
-        .map_err(|err| format!("antigravity revert write to {host} failed: {err}"))?;
+        .map_err(|err| Unconfirmed(format!("antigravity revert write to {host} failed: {err}")))?;
     let mut reader = std::io::BufReader::new(DeadlineReader {
         inner: stream,
         deadline,
@@ -318,7 +339,7 @@ fn post(
     });
     let mut status = String::new();
     read_bounded_agy_line(&mut reader, &mut status)
-        .map_err(|err| format!("antigravity revert read from {host} failed: {err}"))?;
+        .map_err(|err| Unconfirmed(format!("antigravity revert read from {host} failed: {err}")))?;
     // A server that closes without answering is not an HTTP "status 0".
     let mut status_fields = status.split_whitespace();
     let protocol = status_fields.next();
@@ -327,9 +348,9 @@ fn post(
         || (strict
             && (!matches!(protocol, Some("HTTP/1.1" | "HTTP/1.0")) || !status.ends_with("\r\n")))
     {
-        return Err(format!(
+        return Err(Unconfirmed(format!(
             "antigravity revert read from {host} returned no valid HTTP status line"
-        ));
+        )));
     }
     let mut header_bytes = status.len();
     let mut content_length: Option<usize> = None;
@@ -338,22 +359,22 @@ fn post(
         let mut line = String::new();
         match read_bounded_agy_line(&mut reader, &mut line) {
             Ok(0) if strict => {
-                return Err(format!(
+                return Err(Unconfirmed(format!(
                     "antigravity response from {host} has incomplete headers"
-                ));
+                )));
             }
             Ok(0) => break,
             Ok(read) => {
                 if strict && !line.ends_with("\r\n") {
-                    return Err(format!(
+                    return Err(Unconfirmed(format!(
                         "antigravity response from {host} has incomplete headers"
-                    ));
+                    )));
                 }
                 header_bytes += read;
                 if header_bytes > MAX_AGY_HEADER_SECTION_BYTES {
-                    return Err(format!(
+                    return Err(Unconfirmed(format!(
                         "antigravity revert response headers from {host} are too long"
-                    ));
+                    )));
                 }
                 if line == "\r\n" || line == "\n" {
                     break;
@@ -367,41 +388,52 @@ fn post(
                             && (length.is_none()
                                 || content_length.is_some_and(|seen| Some(seen) != length))
                         {
-                            return Err(format!(
+                            return Err(Unconfirmed(format!(
                                 "antigravity response from {host} has invalid content length"
-                            ));
+                            )));
                         }
                         content_length = length;
                     } else if name.eq_ignore_ascii_case("transfer-encoding") {
                         if strict && (!value.eq_ignore_ascii_case("chunked") || is_chunked) {
-                            return Err(format!(
+                            return Err(Unconfirmed(format!(
                                 "antigravity response from {host} has unsupported transfer encoding"
-                            ));
+                            )));
                         }
                         is_chunked |= value.to_ascii_lowercase().contains("chunked");
                     }
                 }
             }
             Err(err) if reader.get_ref().expired.get() => {
-                return Err(format!("antigravity revert read from {host} failed: {err}"));
+                return Err(Unconfirmed(format!(
+                    "antigravity revert read from {host} failed: {err}"
+                )));
             }
             Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
-                return Err(format!("antigravity revert read from {host} failed: {err}"));
+                return Err(Unconfirmed(format!(
+                    "antigravity revert read from {host} failed: {err}"
+                )));
             }
             Err(err) if strict => {
-                return Err(format!("antigravity revert read from {host} failed: {err}"));
+                return Err(Unconfirmed(format!(
+                    "antigravity revert read from {host} failed: {err}"
+                )));
             }
             Err(_) => break,
         }
     }
     if strict && is_chunked && content_length.is_some() {
-        return Err(format!(
+        return Err(Unconfirmed(format!(
             "antigravity response from {host} has conflicting body framing"
-        ));
+        )));
     }
     let resp_bytes = if matches!(mode, ResponseMode::Complete) {
-        read_complete_agy_body(&mut reader, content_length, is_chunked, max_body_bytes)
-            .map_err(|err| format!("antigravity response from {host} is incomplete: {err}"))?
+        read_complete_agy_body(&mut reader, content_length, is_chunked, max_body_bytes).map_err(
+            |err| {
+                Unconfirmed(format!(
+                    "antigravity response from {host} is incomplete: {err}"
+                ))
+            },
+        )?
     } else if max_body_bytes == 0 {
         Vec::new()
     } else if is_chunked {
@@ -415,9 +447,9 @@ fn post(
         buf
     };
     if reader.get_ref().expired.get() {
-        return Err(format!(
+        return Err(Unconfirmed(format!(
             "antigravity revert read from {host} exceeded its {overall:?} deadline"
-        ));
+        )));
     }
     let resp_body = String::from_utf8_lossy(&resp_bytes).into_owned();
     Ok((code.unwrap_or(0), status.trim().to_string(), resp_body))

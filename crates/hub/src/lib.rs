@@ -65,7 +65,7 @@ pub mod ws;
 mod ws_accept;
 
 use api::prompt_delivery;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -398,6 +398,8 @@ struct PromptQueueState {
     in_flight: BTreeMap<String, InFlightPrompt>,
     active_queue_sends: std::collections::BTreeSet<String>,
     active_claude_clears: std::collections::BTreeSet<String>,
+    active_antigravity_resets: BTreeSet<String>,
+    antigravity_reset_holds: BTreeMap<String, AntigravityResetHold>,
     // An ordinary direct Claude dispatch may turn into a zero-key hold.
     // Reserve room and admission order up front, before the wire call can hold.
     direct_park_reservations: BTreeMap<String, DirectParkReservation>,
@@ -405,6 +407,76 @@ struct PromptQueueState {
     targets: BTreeMap<String, PromptQueueTarget>,
     /// Per-prompt `(probes_run, next_probe_at_ms, session_busy)` for zero-key holds.
     composer_hold_probes: BTreeMap<String, (u32, i64, bool)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AntigravityResetHold {
+    Unconfirmed,
+    TranscriptRepair,
+    ReforgeUnconfirmed,
+}
+
+impl AntigravityResetHold {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Unconfirmed => "reset_unconfirmed",
+            Self::TranscriptRepair => "reset_transcript_repair_required",
+            Self::ReforgeUnconfirmed => "reforge_delivery_unconfirmed",
+        }
+    }
+
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::Unconfirmed => {
+                "The earlier Antigravity reset is unconfirmed. Inspect that conversation before further work."
+            }
+            Self::TranscriptRepair => {
+                "Antigravity reset succeeded, but the local transcript needs repair before further work."
+            }
+            Self::ReforgeUnconfirmed => {
+                "Antigravity reset succeeded, but Reforge guidance delivery is unconfirmed."
+            }
+        }
+    }
+}
+
+pub(crate) enum AntigravityResetRefusal {
+    Busy,
+    Held(AntigravityResetHold),
+}
+
+/// Fence the exact Antigravity conversation and its aliases while reset and cleanup are running.
+/// A possibly executed reset keeps a hold on the old conversation rather than on its persona.
+pub(crate) struct AntigravityResetGuard<'a> {
+    state: &'a HubState,
+    native: &'a str,
+    keys: BTreeSet<&'a str>,
+    hold: Option<AntigravityResetHold>,
+}
+
+impl AntigravityResetGuard<'_> {
+    pub(crate) fn finish(mut self, hold: Option<AntigravityResetHold>) {
+        self.hold = hold;
+    }
+}
+
+impl Drop for AntigravityResetGuard<'_> {
+    fn drop(&mut self) {
+        let mut queues = self
+            .state
+            .prompt_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(hold) = self.hold {
+            queues
+                .antigravity_reset_holds
+                .insert(self.native.to_owned(), hold);
+        }
+        for key in &self.keys {
+            queues.active_antigravity_resets.remove(*key);
+            queues.active_queue_sends.remove(*key);
+        }
+    }
 }
 
 /// A logical dispatch claim, held across I/O without holding the queue mutex.
@@ -1618,11 +1690,10 @@ impl HubState {
     ) -> Option<QueuedOperatorPrompt> {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         let keys = [Some(canonical), Some(raw), codex_legacy];
-        if keys
-            .into_iter()
-            .flatten()
-            .any(|key| guard.active_queue_sends.contains(key))
-        {
+        if keys.into_iter().flatten().any(|key| {
+            guard.active_queue_sends.contains(key)
+                || guard.antigravity_reset_holds.contains_key(key)
+        }) {
             return None;
         }
         if require_idle
@@ -1728,6 +1799,47 @@ impl HubState {
                 completed: false,
             },
         ))
+    }
+
+    pub(crate) fn claim_antigravity_reset<'a>(
+        &'a self,
+        native: &'a str,
+        aliases: impl IntoIterator<Item = &'a str>,
+    ) -> Result<AntigravityResetGuard<'a>, AntigravityResetRefusal> {
+        let keys: BTreeSet<_> = std::iter::once(native).chain(aliases).collect();
+        let mut queues = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hold) = queues.antigravity_reset_holds.get(native) {
+            return Err(AntigravityResetRefusal::Held(*hold));
+        }
+        if keys.iter().any(|key| {
+            queues.active_queue_sends.contains(*key)
+                || queues
+                    .in_flight
+                    .get(*key)
+                    .is_some_and(InFlightPrompt::has_dispatch_uncertainty)
+                || queues.queues.get(*key).is_some_and(|queue| {
+                    queue.iter().any(|item| {
+                        matches!(
+                            item.delivery_state,
+                            QueuedDeliveryState::Sending | QueuedDeliveryState::Unconfirmed
+                        )
+                    })
+                })
+        }) {
+            return Err(AntigravityResetRefusal::Busy);
+        }
+        queues
+            .active_antigravity_resets
+            .extend(keys.iter().map(|key| (*key).to_owned()));
+        queues
+            .active_queue_sends
+            .extend(keys.iter().map(|key| (*key).to_owned()));
+        Ok(AntigravityResetGuard {
+            state: self,
+            native,
+            keys,
+            hold: Some(AntigravityResetHold::Unconfirmed),
+        })
     }
 
     /// Hold the same claim used by prompt dispatch while a Claude clear changes its conversation.
@@ -1852,7 +1964,13 @@ impl HubState {
             .into_iter()
             .flatten()
             .any(|key| guard.active_queue_sends.contains(key));
-        if (force && active) || guard.active_claude_clears.contains(canonical) {
+        if (force && active)
+            || guard.active_claude_clears.contains(canonical)
+            || keys.into_iter().flatten().any(|key| {
+                guard.active_antigravity_resets.contains(key)
+                    || guard.antigravity_reset_holds.contains_key(key)
+            })
+        {
             return Some(DirectPromptDecision::DispatchBusy);
         }
         if !force {
@@ -4416,9 +4534,9 @@ mod tests {
     #[test]
     fn hosted_internal_state_is_private_to_the_hub() {
         use fl_core::state::{
-            HOSTED_NATIVE_STATE_SLUG_PREFIX, HOSTED_VERSION_STATE_SLUG_PREFIXES, MergeMode,
-            RuntimeEntry, SensitivityPatch, StateConcern, StatePayload, StateScope,
-            UpsertStateArgs,
+            HOSTED_NATIVE_CONTROL_SLUG_PREFIX, HOSTED_NATIVE_STATE_SLUG_PREFIX,
+            HOSTED_VERSION_STATE_SLUG_PREFIXES, MergeMode, RuntimeEntry, SensitivityPatch,
+            StateConcern, StatePayload, StateScope, UpsertStateArgs,
         };
         use fl_core::store::StateStore;
 
@@ -4426,7 +4544,10 @@ mod tests {
         let state = test_hub_state(&tmp);
         let keys: Vec<_> = HOSTED_VERSION_STATE_SLUG_PREFIXES
             .into_iter()
-            .chain([HOSTED_NATIVE_STATE_SLUG_PREFIX])
+            .chain([
+                HOSTED_NATIVE_STATE_SLUG_PREFIX,
+                HOSTED_NATIVE_CONTROL_SLUG_PREFIX,
+            ])
             .map(|prefix| format!("{prefix}fixture"))
             .collect();
         let request = |method: &str, path: &str, token: &str| {

@@ -69,9 +69,9 @@ use fl_wire::daemon::WorkspaceReceiptAck;
 use fl_wire::dispatcher::{
     ClaudeBoundError, CodexNativeQueueReceipt, CodexSteerError, MAX_DELIVER,
     OperatorPromptError as WireOperatorPromptError, OperatorPromptIntent, OperatorPromptOutcome,
-    PushError, SessionResetMode, clear_or_reforge_session, deliver_to_live_grok_pane,
+    PushError, SessionResetError, SessionResetMode, deliver_to_live_grok_pane,
     preflight_session_reset, push_operator_prompt_to_route, push_operator_prompt_with_receipt,
-    push_to_route_for_receipt,
+    push_to_route_for_receipt, reset_session_with_evidence,
 };
 use fl_wire::identity::{
     RouteEntry, RouteTable, hosted_codex_assistant_binding, hosted_codex_delivery_binding,
@@ -6716,6 +6716,11 @@ enum OperatorPromptError {
     CodexQueueUnconfirmed(String),
     #[error("{0}")]
     CodexJournal(prompt_delivery::Refusal),
+    #[error("{message}")]
+    AntigravityResetRefused {
+        code: &'static str,
+        message: &'static str,
+    },
     #[error("Claude terminal delivery refused: {}; re-register and resubmit", .0.trim_end_matches("; re-register and resubmit"))]
     ClaudeRefused(String),
     #[error("{0}")]
@@ -7265,6 +7270,11 @@ fn dispatch_operator_prompt_with_intent_for_session(
                     }
                 }
             } else {
+                if let Err(error) = refuse_held_antigravity_prompt(state, route) {
+                    let message = error.to_string();
+                    terminal_error = Some(error);
+                    return Err(PushError::Failed(message));
+                }
                 push_operator_prompt_with_receipt(route, sender_name, body, intent)
             };
             delivery
@@ -7399,7 +7409,8 @@ fn with_operator_delivery(
                 | OperatorPromptError::ClaudeRefused(_)
                 | OperatorPromptError::ClaudePeerRefused(_)
                 | OperatorPromptError::VendorMismatch
-                | OperatorPromptError::CodexJournal(_) => "refused",
+                | OperatorPromptError::CodexJournal(_)
+                | OperatorPromptError::AntigravityResetRefused { .. } => "refused",
                 OperatorPromptError::Push(PushError::NotConnected(message))
                     if message.contains("re-register and resubmit") =>
                 {
@@ -7451,6 +7462,9 @@ fn with_operator_delivery(
                 }
                 OperatorPromptError::CodexJournal(refusal) => {
                     fields["refusal_reason"] = json!(refusal.code());
+                }
+                OperatorPromptError::AntigravityResetRefused { code, .. } => {
+                    fields["refusal_reason"] = json!(code);
                 }
                 OperatorPromptError::CodexQueueNotSpawned { diagnosis, .. } => {
                     fields["failure_stage"] = json!(QueuedPromptFailureStage::QueueSpawn);
@@ -7550,6 +7564,9 @@ fn complete_operator_queue_item(
         )) if auto_drain => {
             state.finish_queued_prompt(key, id, Err(PushError::NotConnected(refusal.to_string())))
         }
+        Err(OperatorPromptError::AntigravityResetRefused { code, message }) => {
+            state.hold_refused_queued_prompt(key, id, (*message).into(), Some(code), None, None)
+        }
         Err(OperatorPromptError::CodexJournal(refusal)) => state.hold_refused_queued_prompt(
             key,
             id,
@@ -7595,6 +7612,8 @@ fn dispatch_operator_prompt_for_session(
     effective_body: &str,
 ) -> Result<OperatorPromptOutcome, String> {
     let result = dispatch_to_session_route(state, persona, fallback_session_id, |route| {
+        refuse_held_antigravity_prompt(state, route)
+            .map_err(|error| PushError::Failed(error.to_string()))?;
         if route.codex_binding().is_some()
             && ferrohost_codex_terminal::delivery::is_compact_command(effective_body)
         {
@@ -7904,6 +7923,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                         | OperatorPromptError::ClaudePeerRefused(_)
                         | OperatorPromptError::VendorMismatch
                         | OperatorPromptError::CodexJournal(_)
+                        | OperatorPromptError::AntigravityResetRefused { .. }
                         | OperatorPromptError::Steer(CodexSteerError::Refused { .. })
                         | OperatorPromptError::CodexSteerNotLoaded { .. }
                         | OperatorPromptError::CodexQueueNotSpawned { .. }
@@ -8161,6 +8181,7 @@ fn handle_post_queued_prompt_send_now(
             | OperatorPromptError::ClaudePeerRefused(_)
             | OperatorPromptError::VendorMismatch
             | OperatorPromptError::CodexJournal(_)
+            | OperatorPromptError::AntigravityResetRefused { .. }
             | OperatorPromptError::CodexSteerNotLoaded { .. }
             | OperatorPromptError::CodexQueueNotSpawned { .. }
             | OperatorPromptError::Steer(CodexSteerError::Refused { .. }))
@@ -9047,6 +9068,7 @@ fn handle_post_session_prompt(
             | OperatorPromptError::ClaudePeerRefused(_)
             | OperatorPromptError::VendorMismatch
             | OperatorPromptError::CodexJournal(_)
+            | OperatorPromptError::AntigravityResetRefused { .. }
             | OperatorPromptError::CodexSteerNotLoaded { .. }
             | OperatorPromptError::CodexQueueNotSpawned { .. }
             | OperatorPromptError::Steer(CodexSteerError::Refused { .. }),
@@ -9354,8 +9376,8 @@ fn handle_post_session_clear(
     }
 }
 
-/// Clear or reforge one session: select and preflight its route, prepare guidance, then drop
-/// prompts from the active queue, clear model overrides and reset the live vendor route.
+/// Clear or reforge one session: select and preflight its route, prepare guidance, and
+/// dispatch the reset. Antigravity commits queue cleanup only after a confirmed native rewind.
 /// `mode` is `"clear"` or `"reforge"`. `raw_session_id` is the caller's queue alias;
 /// `canonical_id` and `persona` come from
 /// the saved reset target metadata. Returns the response body, or `(status, error)`: 404 when there
@@ -9382,9 +9404,259 @@ fn reset_session(
 }
 
 #[cfg(test)]
+type ResetDispatchStub = Box<dyn FnOnce() -> Result<(), SessionResetError>>;
+
+#[cfg(test)]
 thread_local! {
-    static RESET_DISPATCH_STUB: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+    static RESET_DISPATCH_STUB: std::cell::RefCell<Option<ResetDispatchStub>> =
         const { std::cell::RefCell::new(None) };
+}
+
+fn dispatch_reset(
+    route: &fl_wire::identity::VendorRoute,
+    mode: SessionResetMode,
+    actor: &str,
+    prompt: Option<&str>,
+) -> Result<(), SessionResetError> {
+    #[cfg(test)]
+    if let Some(run) = RESET_DISPATCH_STUB.with_borrow_mut(Option::take) {
+        return run();
+    }
+    reset_session_with_evidence(route, mode, actor, prompt)
+}
+
+fn exact_antigravity_reset_route<'a>(
+    table: &'a RouteTable,
+    native: &str,
+    persona: Option<&str>,
+) -> Option<&'a RouteEntry> {
+    use fl_wire::identity::VendorRoute;
+    let mut matching = table.entries.values().filter(|entry| {
+        matches!(&entry.route, VendorRoute::Agy { conversation_id, .. } if conversation_id == native)
+    });
+    let entry = matching.next()?;
+    if matching.next().is_some()
+        || persona.is_some_and(|name| !entry.persona.eq_ignore_ascii_case(name))
+        || !fl_wire::identity::is_native_session_id(native)
+        || ((entry.hosted_id.is_some()
+            || entry.hydration_generation.is_some()
+            || entry.registered_hosted_native_id.is_some())
+            && entry.registered_hosted_launch(&entry.persona).is_none())
+    {
+        return None;
+    }
+    Some(entry)
+}
+
+fn reset_target_refused() -> (u16, Value) {
+    (
+        409,
+        json!({
+            "code": "reset_target_unverified",
+            "error": "The exact Antigravity conversation or launch changed. Refresh the session before resetting."
+        }),
+    )
+}
+
+fn clear_reset_queue_state(state: &HubState, keys: impl IntoIterator<Item = impl AsRef<str>>) {
+    for key in keys {
+        let key = key.as_ref();
+        state.clear_session_prompt_queue(key);
+        state.clear_session_model_override(key);
+    }
+}
+
+fn antigravity_reset_slug(native: &str) -> String {
+    use fl_core::state::HOSTED_NATIVE_CONTROL_SLUG_PREFIX;
+    use sha2::{Digest, Sha256};
+
+    let digest = format!("{:x}", Sha256::digest(native.as_bytes()));
+    format!("{HOSTED_NATIVE_CONTROL_SLUG_PREFIX}{}", &digest[..48])
+}
+
+fn persisted_antigravity_reset_hold(
+    store: &impl StateStore,
+    native: &str,
+) -> Result<Option<crate::AntigravityResetHold>, StoreError> {
+    use crate::AntigravityResetHold;
+    let Some(entry) = store.get_state_by_key(
+        &StateScope::Workspace,
+        StateConcern::Runtime,
+        &antigravity_reset_slug(native),
+    )?
+    else {
+        return Ok(None);
+    };
+    let StatePayload::Runtime(runtime) = entry.payload else {
+        return Ok(Some(AntigravityResetHold::Unconfirmed));
+    };
+    if runtime.value["native"].as_str() != Some(native) {
+        return Ok(Some(AntigravityResetHold::Unconfirmed));
+    }
+    Ok(Some(match runtime.value["hold"].as_str() {
+        Some("reset_transcript_repair_required") => AntigravityResetHold::TranscriptRepair,
+        Some("reforge_delivery_unconfirmed") => AntigravityResetHold::ReforgeUnconfirmed,
+        _ => AntigravityResetHold::Unconfirmed,
+    }))
+}
+
+fn set_antigravity_reset_hold(
+    store: &impl StateStore,
+    native: &str,
+    hold: Option<crate::AntigravityResetHold>,
+) -> Result<(), StoreError> {
+    let slug = antigravity_reset_slug(native);
+    if let Some(hold) = hold {
+        store.upsert_state(UpsertStateArgs {
+            scope: StateScope::Workspace,
+            slug,
+            sensitivity: SensitivityPatch::Inherit,
+            payload: StatePayload::Runtime(RuntimeEntry {
+                value: json!({ "native": native, "hold": hold.code() }),
+                merge_mode: MergeMode::LastWriter,
+            }),
+            at: stamp::now(),
+            by: "hub".into(),
+        })?;
+    } else {
+        store.delete_state_by_key(&StateScope::Workspace, StateConcern::Runtime, &slug)?;
+    }
+    Ok(())
+}
+
+fn refuse_held_antigravity_prompt(
+    state: &HubState,
+    route: &fl_wire::identity::VendorRoute,
+) -> Result<(), OperatorPromptError> {
+    if let fl_wire::identity::VendorRoute::Agy {
+        conversation_id, ..
+    } = route
+    {
+        let hold = state
+            .open_store()
+            .and_then(|store| persisted_antigravity_reset_hold(&*store, conversation_id))
+            .map_err(|_| OperatorPromptError::AntigravityResetRefused {
+                code: "reset_evidence_unavailable",
+                message: "Antigravity reset evidence is unavailable. Retry after the Store recovers.",
+            })?;
+        if let Some(hold) = hold {
+            return Err(OperatorPromptError::AntigravityResetRefused {
+                code: hold.code(),
+                message: hold.message(),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
+enum HubResetError {
+    #[error("{0}")]
+    Wire(#[from] SessionResetError),
+    #[error(
+        "Antigravity reset evidence could not be finalized. Further work requires reconciliation."
+    )]
+    EvidenceUnconfirmed { reset_confirmed: bool },
+}
+
+fn dispatch_antigravity_reset(
+    state: &HubState,
+    observed: &RouteEntry,
+    native: &str,
+    requested: &str,
+    dispatch: impl FnOnce() -> Result<(), SessionResetError>,
+) -> Result<Result<(), HubResetError>, (u16, Value)> {
+    use crate::{AntigravityResetHold, AntigravityResetRefusal};
+
+    let env = lifecycle_env(state);
+    lifecycle::with_lifecycle_fence(&env, &observed.persona, "reset", |_| {
+        Ok((|| {
+            let store = state.try_open_lifecycle_store()
+                .map_err(|error| (error.status(), json!({ "error": error.to_string() })))?;
+            let record = lifecycle::find_hosted_session(&*store, &[&observed.persona])
+                .map_err(|error| (error.status(), json!({ "error": error.to_string() })))?;
+            let hold = persisted_antigravity_reset_hold(&*store, native)
+                .map_err(|error| (503, json!({ "error": error.to_string() })))?;
+            drop(store);
+            if let Some(hold) = hold {
+                return Err((409, json!({ "code": hold.code(), "error": hold.message() })));
+            }
+            if let Some(record) = record.filter(|record| record.hosted && record.status != "decommissioned") {
+                if record.status != "running"
+                    || observed.hosted_id.as_deref() != Some(record.session_id.as_str())
+                    || observed.hydration_generation != record.hydration_generation
+                    || record.vendor_session_id.as_deref().is_some_and(|id| id != native)
+                {
+                    return Err(reset_target_refused());
+                }
+            }
+            let files = state.route_files();
+            let primary = files.primary();
+            let fallback = files.durable_fallback(&primary);
+            let (_route_locks, table) = RouteTable::lock_authoritative_snapshot(
+                &primary,
+                fallback.as_deref(),
+                Instant::now() + Duration::from_secs(2),
+            )
+            .map_err(|_| reset_target_refused())?;
+            let current = exact_antigravity_reset_route(&table, native, Some(&observed.persona))
+                .filter(|current| current.same_registration_identity(observed))
+                .ok_or_else(reset_target_refused)?;
+            let tombstones = fl_wire::identity::checked_decommissioned_session_ids(files.home_override)
+                .map_err(|_| reset_target_refused())?;
+            if tombstones.contains(native) {
+                return Err(reset_target_refused());
+            }
+            let keys = [native, requested, current.persona.as_str()];
+            let claim = state.claim_antigravity_reset(native, keys).map_err(|error| {
+                match error {
+                    AntigravityResetRefusal::Busy => (409, json!({
+                        "code": "reset_dispatch_busy",
+                        "error": "This Antigravity conversation has an active or unconfirmed prompt dispatch."
+                    })),
+                    AntigravityResetRefusal::Held(hold) => (409, json!({
+                        "code": hold.code(), "error": hold.message()
+                    })),
+                }
+            })?;
+            // The route lock fences registration while the write-ahead hold commits.
+            // A process exit at any later boundary leaves a conservative hold.
+            let persisted = state.try_open_lifecycle_store()
+                .and_then(|store| set_antigravity_reset_hold(
+                    &*store, native, Some(AntigravityResetHold::Unconfirmed),
+                ).map_err(Into::into));
+            if let Err(error) = persisted {
+                claim.finish(None);
+                return Err((503, json!({
+                    "code": "reset_evidence_unavailable",
+                    "error": error.to_string(),
+                })));
+            }
+            let result = dispatch();
+            drop(_route_locks);
+            let hold = match &result {
+                Err(SessionResetError::Unconfirmed(_)) => Some(AntigravityResetHold::Unconfirmed),
+                Err(SessionResetError::TranscriptRepair(_)) => Some(AntigravityResetHold::TranscriptRepair),
+                Err(SessionResetError::ReforgeAfterReset(_)) => Some(AntigravityResetHold::ReforgeUnconfirmed),
+                _ => None,
+            };
+            if matches!(&result, Ok(()) | Err(SessionResetError::TranscriptRepair(_) | SessionResetError::ReforgeAfterReset(_))) {
+                clear_reset_queue_state(state, BTreeSet::from(keys));
+            }
+            let finalized = state.open_store()
+                .and_then(|store| set_antigravity_reset_hold(&*store, native, hold));
+            if let Err(error) = finalized {
+                eprintln!("fl-hub: failed to finalize Antigravity reset evidence for {native}: {error}");
+                let reset_confirmed = matches!(&result, Ok(()) |
+                    Err(SessionResetError::TranscriptRepair(_) | SessionResetError::ReforgeAfterReset(_)));
+                claim.finish(hold.or(Some(AntigravityResetHold::Unconfirmed)));
+                return Ok(Err(HubResetError::EvidenceUnconfirmed { reset_confirmed }));
+            }
+            claim.finish(hold);
+            Ok(result.map_err(Into::into))
+        })())
+    })
+    .map_err(|error| (error.status(), json!({ "error": error.to_string() })))?
 }
 
 /// Prepare guidance only after the selected route passes the pure reset policy. Retain that
@@ -9398,10 +9670,17 @@ fn reset_session_with_prompt(
     mode: &str,
     prepare_prompt: impl FnOnce() -> Result<String, LifecycleError>,
 ) -> Result<Value, (u16, Value)> {
-    let route = match crate::lifecycle::lookup_reset_route_read_only(
-        state.route_files(),
-        session_route_query(persona, canonical_id),
-    ) {
+    let files = state.route_files();
+    let saved = files.load();
+    let exact_registration = exact_antigravity_reset_route(&saved, canonical_id, persona);
+    let route = match exact_registration
+        .map(|entry| entry.route.clone())
+        .or_else(|| {
+            crate::lifecycle::lookup_reset_route_read_only(
+                files,
+                session_route_query(persona, canonical_id),
+            )
+        }) {
         Some(route) => route,
         None => {
             log_session_clear(actor, persona.or(Some(canonical_id)), "-", mode, "failed");
@@ -9422,6 +9701,15 @@ fn reset_session_with_prompt(
         );
         return Err((409, json!(refusal)));
     }
+    let antigravity_registration = if matches!(&route, fl_wire::identity::VendorRoute::Agy { .. }) {
+        Some(
+            exact_registration
+                .cloned()
+                .ok_or_else(reset_target_refused)?,
+        )
+    } else {
+        None
+    };
     // Fallible guidance preparation must not erase queues or model choices on refusal.
     let prompt = if mode == "reforge" {
         match prepare_prompt() {
@@ -9441,61 +9729,47 @@ fn reset_session_with_prompt(
         None
     };
 
-    let reset_claim = if let fl_wire::identity::VendorRoute::Claude { session_id, .. } = &route {
-        let Some(claim) = state.claim_claude_clear(session_id, raw_session_id) else {
-            return Err((
-                409,
-                json!({"error": "A prompt is being sent to this Claude session. Wait, then try clearing it again."}),
-            ));
-        };
-        state.clear_session_prompt_queue(session_id);
-        Some(claim)
-    } else {
-        None
-    };
-    state.clear_session_prompt_queue(canonical_id);
-    if raw_session_id != canonical_id {
-        state.clear_session_prompt_queue(raw_session_id);
-    }
-    if let Some(name) = persona
-        && name != canonical_id
-        && name != raw_session_id
-    {
-        state.clear_session_prompt_queue(name);
-    }
-    // The session starts over, so a model the operator chose for the old run no longer applies.
-    for key in [Some(canonical_id), Some(raw_session_id), persona]
-        .into_iter()
-        .flatten()
-    {
-        state.clear_session_model_override(key);
-    }
-
     let reset_mode = if mode == "reforge" {
         SessionResetMode::Reforge
     } else {
         SessionResetMode::Clear
     };
-    // A reset runs once: after its `/clear` or `/new` lands the session has changed, so a reset
-    // that then fails is never run again on another route.
-    #[cfg(test)]
-    let reset = RESET_DISPATCH_STUB
-        .with(|slot| slot.borrow_mut().take())
-        .map_or_else(
-            || clear_or_reforge_session(&route, reset_mode, actor, prompt.as_deref()),
-            |run| {
-                run();
-                Ok(())
-            },
+    let dispatch = || dispatch_reset(&route, reset_mode, actor, prompt.as_deref());
+    let reset = if let Some(observed) = &antigravity_registration {
+        dispatch_antigravity_reset(state, observed, canonical_id, raw_session_id, dispatch)?
+    } else {
+        let reset_claim = if let fl_wire::identity::VendorRoute::Claude { session_id, .. } = &route
+        {
+            let Some(claim) = state.claim_claude_clear(session_id, raw_session_id) else {
+                return Err((
+                    409,
+                    json!({
+                        "error": "A prompt is being sent to this Claude session. Wait, then try clearing it again."
+                    }),
+                ));
+            };
+            state.clear_session_prompt_queue(session_id);
+            Some(claim)
+        } else {
+            None
+        };
+        clear_reset_queue_state(
+            state,
+            BTreeSet::from_iter(
+                [Some(canonical_id), Some(raw_session_id), persona]
+                    .into_iter()
+                    .flatten(),
+            ),
         );
-    #[cfg(not(test))]
-    let reset = clear_or_reforge_session(&route, reset_mode, actor, prompt.as_deref());
-    if let Some(claim) = reset_claim {
-        claim.finish();
-    }
-    // A clear can start a new vendor session (a new id) behind the same persona.
+        let result = dispatch();
+        if let Some(claim) = reset_claim {
+            claim.finish();
+        }
+        result.map_err(Into::into)
+    };
+    // The original exact target was dispatched once. Never resolve a second route to retry reset.
     crate::discovery::invalidate_route_discovery_cache();
-    if let Err(e) = reset {
+    if let Err(error) = reset {
         log_session_clear(
             actor,
             persona.or(Some(canonical_id)),
@@ -9503,7 +9777,47 @@ fn reset_session_with_prompt(
             mode,
             "failed",
         );
-        return Err((502, json!({ "error": e })));
+        let (code, reset_confirmed) = match &error {
+            HubResetError::Wire(SessionResetError::NotSubmitted(_))
+                if antigravity_registration.is_some() =>
+            {
+                (Some("reset_not_submitted"), false)
+            }
+            HubResetError::Wire(SessionResetError::Unconfirmed(_)) => {
+                (Some("reset_unconfirmed"), false)
+            }
+            HubResetError::Wire(SessionResetError::TranscriptRepair(_)) => {
+                (Some("reset_transcript_repair_required"), true)
+            }
+            HubResetError::Wire(SessionResetError::ReforgeAfterReset(_)) => {
+                (Some("reforge_delivery_unconfirmed"), true)
+            }
+            HubResetError::EvidenceUnconfirmed { reset_confirmed } => {
+                (Some("reset_evidence_unconfirmed"), *reset_confirmed)
+            }
+            _ => (None, false),
+        };
+        let mut failure = json!({ "error": error.to_string() });
+        if let Some(code) = code {
+            failure["code"] = json!(code);
+            failure["reset_confirmed"] = json!(reset_confirmed);
+        }
+        if reset_confirmed {
+            state.broadcast(
+                "sessions",
+                "session.cleared",
+                json!({
+                    "ok": false,
+                    "session_id": canonical_id,
+                    "persona": persona,
+                    "mode": mode,
+                    "prompt": null,
+                    "code": code,
+                    "reset_confirmed": true,
+                }),
+            );
+        }
+        return Err((502, failure));
     }
     log_session_clear(
         actor,
@@ -15416,6 +15730,180 @@ mod council_guidance_tests {
     }
 
     #[test]
+    fn antigravity_reset_preserves_drafts_until_confirmed_and_persists_holds() {
+        use fl_wire::identity::{RouteTable, VendorRoute};
+
+        let native = "conversation-reset";
+        let aliases = [native, "ada", "saved-query-alias"];
+        let cases = [
+            (
+                "reset_not_submitted",
+                false,
+                None,
+                SessionResetError::NotSubmitted("refused".into()),
+            ),
+            (
+                "reset_unconfirmed",
+                false,
+                Some(crate::AntigravityResetHold::Unconfirmed),
+                SessionResetError::Unconfirmed("lost response".into()),
+            ),
+            (
+                "reset_transcript_repair_required",
+                true,
+                Some(crate::AntigravityResetHold::TranscriptRepair),
+                SessionResetError::TranscriptRepair("read failed".into()),
+            ),
+            (
+                "reforge_delivery_unconfirmed",
+                true,
+                Some(crate::AntigravityResetHold::ReforgeUnconfirmed),
+                SessionResetError::ReforgeAfterReset("lost response".into()),
+            ),
+        ];
+        for (code, confirmed, expected_hold, result) in cases {
+            let tmp = TempDir::new().unwrap();
+            let config = || HubServerConfig {
+                store_path: tmp.path().join("store.redb"),
+                repo_root: tmp.path().into(),
+                home_override: Some(tmp.path().into()),
+                ..HubServerConfig::default()
+            };
+            let state = HubState::new(config());
+            let route = VendorRoute::Agy {
+                conversation_id: native.into(),
+                ls_pid: None,
+                ls_address: None,
+                csrf_token: None,
+                agentapi_exe: None,
+            };
+            let mut routes = RouteTable::default();
+            routes.upsert_explicit("ada", route.clone(), stamp::now());
+            routes.save(Some(&state.route_files().primary())).unwrap();
+            seed_reset_choices(&state, &aliases);
+            let mut events = state.subscribe();
+            let during = state.clone();
+            RESET_DISPATCH_STUB.with(|stub| {
+                *stub.borrow_mut() = Some(Box::new(move || {
+                    for key in aliases {
+                        assert_eq!(during.session_queue(key).len(), 1);
+                        assert!(during.session_model_override(key).is_some());
+                    }
+                    let store = during.open_store().unwrap();
+                    assert_eq!(
+                        persisted_antigravity_reset_hold(&*store, native).unwrap(),
+                        Some(crate::AntigravityResetHold::Unconfirmed)
+                    );
+                    Err(result)
+                }));
+            });
+            let (status, failure) = reset_session_with_prompt(
+                &state,
+                "owner",
+                "saved-query-alias",
+                native,
+                Some("ada"),
+                "clear",
+                || panic!("clear must not prepare guidance"),
+            )
+            .unwrap_err();
+            assert_eq!(status, 502, "{failure}");
+            assert_eq!(failure["code"], code);
+            assert_eq!(failure["reset_confirmed"], confirmed);
+            for key in aliases {
+                assert_eq!(state.session_queue(key).is_empty(), confirmed);
+                assert_eq!(state.session_model_override(key).is_none(), confirmed);
+            }
+            if confirmed {
+                assert_eq!(events.try_recv().unwrap().event, "session.cleared");
+            } else {
+                assert!(events.try_recv().is_err());
+            }
+
+            // A new Hub's queue is empty, so only the Store can protect against
+            // resubmitting to the exact affected conversation after a restart.
+            let restarted = HubState::new(config());
+            let store = restarted.open_store().unwrap();
+            assert_eq!(
+                persisted_antigravity_reset_hold(&*store, native).unwrap(),
+                expected_hold
+            );
+            assert_eq!(
+                persisted_antigravity_reset_hold(&*store, "replacement-conversation").unwrap(),
+                None
+            );
+            drop(store);
+            assert_eq!(
+                refuse_held_antigravity_prompt(&restarted, &route).is_err(),
+                expected_hold.is_some()
+            );
+            if let Some(hold) = expected_hold {
+                let (status, error) = reset_session_with_prompt(
+                    &restarted,
+                    "owner",
+                    "saved-query-alias",
+                    native,
+                    Some("ada"),
+                    "clear",
+                    || panic!("clear must not prepare guidance"),
+                )
+                .unwrap_err();
+                assert_eq!(status, 409, "{error}");
+                assert_eq!(error["code"], hold.code());
+            }
+        }
+    }
+
+    #[test]
+    fn antigravity_reset_with_unreachable_endpoint_retains_drafts_and_model() {
+        use fl_wire::identity::{RouteTable, VendorRoute};
+
+        let tmp = TempDir::new().unwrap();
+        let state = HubState::new(HubServerConfig {
+            store_path: tmp.path().join("store.redb"),
+            repo_root: tmp.path().into(),
+            home_override: Some(tmp.path().into()),
+            ..HubServerConfig::default()
+        });
+        let native = "conversation-unreachable";
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit(
+            "ada",
+            VendorRoute::Agy {
+                conversation_id: native.into(),
+                ls_pid: None,
+                ls_address: Some("invalid-address".into()),
+                csrf_token: Some("fixture-only".into()),
+                agentapi_exe: None,
+            },
+            stamp::now(),
+        );
+        routes.save(Some(&state.route_files().primary())).unwrap();
+        seed_reset_choices(&state, &[native]);
+        let mut events = state.subscribe();
+        let (status, error) = reset_session_with_prompt(
+            &state,
+            "owner",
+            native,
+            native,
+            Some("ada"),
+            "clear",
+            || panic!("clear must not prepare guidance"),
+        )
+        .unwrap_err();
+        assert_eq!(status, 502, "{error}");
+        assert_eq!(error["code"], "reset_not_submitted");
+        assert_eq!(state.session_queue(native).len(), 1);
+        assert!(state.session_model_override(native).is_some());
+        let store = state.open_store().unwrap();
+        assert_eq!(
+            persisted_antigravity_reset_hold(&*store, native).unwrap(),
+            None
+        );
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
     fn supported_reset_dispatch_failure_retains_plain_error() {
         use fl_wire::identity::{RouteTable, VendorRoute};
         let tmp = TempDir::new().unwrap();
@@ -18194,6 +18682,7 @@ mod claude_registration_binding_tests {
                     .status,
                     409
                 );
+                Ok(())
             }))
         });
         let response = clear();
