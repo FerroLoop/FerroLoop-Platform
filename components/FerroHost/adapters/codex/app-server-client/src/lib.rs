@@ -60,12 +60,15 @@ pub fn compact_thread(
     sock: &Path,
     thread_id: &str,
     timeout: Duration,
-    check_socket: impl FnOnce(&Path) -> io::Result<()>,
+    check_socket: impl Fn(&Path) -> io::Result<()>,
 ) -> Result<(), String> {
-    let deadline = Instant::now() + timeout;
-    // Known limit: a Unix-socket `connect` has no timeout (it blocks only on a full backlog).
-    check_socket(sock).map_err(|e| e.to_string())?;
-    let stream = UnixStream::connect(sock).map_err(|e| {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or("invalid Codex compaction deadline")?;
+    if thread_id.trim().is_empty() || thread_id.len() > MAX_STEER_INPUT {
+        return Err("invalid Codex compaction thread identity".into());
+    }
+    let stream = connect_for_steering(sock, deadline, &check_socket).map_err(|e| {
         format!(
             "cannot connect to the Codex app-server control socket {}: {e}",
             sock.display()
@@ -86,6 +89,8 @@ pub fn compact_thread(
     }))?;
     conn.await_response(1, "initialize")?;
     conn.send_json(&json!({ "method": "initialized", "params": {} }))?;
+    check_socket(sock)
+        .map_err(|e| format!("Codex compaction socket changed during preflight: {e}"))?;
     conn.send_json(&json!({
         "id": 2,
         "method": "thread/compact/start",
@@ -942,8 +947,8 @@ fn encode_steering_request(
 }
 
 /// Nonblocking connect + deadline-bounded poll, with descriptor ownership held by `Socket`
-/// throughout. A full Unix backlog may fail immediately; it is never retried. Keep the
-/// compaction path unchanged. `peer_addr` prevents an unconnected writable socket from being
+/// throughout. A full Unix backlog may fail immediately; it is never retried.
+/// `peer_addr` prevents an unconnected writable socket from being
 /// mistaken for success on platforms whose backlog handling differs.
 fn connect_for_steering(
     sock: &Path,

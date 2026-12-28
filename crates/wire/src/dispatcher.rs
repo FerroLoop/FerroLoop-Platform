@@ -637,7 +637,10 @@ pub fn push_exact_codex_operator_prompt(
         );
     }
     if codex_delivery::is_compact_command(body) {
-        return compact_codex_thread(binding.raw_thread_id())
+        let outcome = crate::codex_control::resolve_journal_control_socket()
+            .map_err(|error| error.to_string())
+            .and_then(|socket| compact_codex_thread_on(socket, binding.raw_thread_id()));
+        return outcome
             .map(|()| (OperatorPromptOutcome::CompactionAccepted, None))
             .map_err(|error| OperatorPromptError::Push(PushError::Failed(error)).into());
     }
@@ -1681,7 +1684,31 @@ fn compact_codex_thread(thread_id: &str) -> Result<(), String> {
     let socket = crate::codex_control::resolve_control_socket_for_home(None)
         .map_err(|err| err.to_string())?
         .ok_or_else(|| "Codex app-server control socket is unavailable".to_owned())?;
-    crate::codex_control::compact_thread(&socket, thread_id, crate::codex_control::COMPACT_TIMEOUT)
+    compact_codex_thread_on(socket, thread_id)
+}
+
+fn compact_codex_thread_on(socket: PathBuf, thread_id: &str) -> Result<(), String> {
+    let endpoint = CodexQueueEndpoint::capture_socket(socket.clone()).ok_or_else(|| {
+        format!(
+            "Codex app-server control socket identity is unavailable at {}",
+            socket.display()
+        )
+    })?;
+    let check_identity = || {
+        if endpoint.is_current() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(
+                "Codex control socket identity changed",
+            ))
+        }
+    };
+    crate::codex_control::compact_thread(
+        &endpoint.socket,
+        thread_id,
+        crate::codex_control::COMPACT_TIMEOUT,
+        check_identity,
+    )
 }
 
 fn deliver_to_codex_route_classified(

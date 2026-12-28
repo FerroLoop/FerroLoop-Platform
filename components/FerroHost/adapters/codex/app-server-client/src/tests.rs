@@ -816,6 +816,34 @@ fn compacts_with_the_exact_message_sequence_all_masked() {
 }
 
 #[test]
+fn compaction_rechecks_admission_at_the_mutation_boundary() {
+    let dir = TempDir::new().unwrap();
+    let (sock, server) = spawn(dir.path(), |c| {
+        c.handshake();
+        c.expect_json();
+        c.send_text(r#"{"id":1,"result":{}}"#);
+        c.expect_json();
+        c.drain_until_eof();
+    });
+    let checks = std::cell::Cell::new(0);
+    let error = super::compact_thread(&sock, "thread-1", SHORT, |_| {
+        checks.set(checks.get() + 1);
+        if checks.get() == 1 {
+            Ok(())
+        } else {
+            Err(io::Error::other("replaced fixture"))
+        }
+    })
+    .unwrap_err();
+    assert!(error.contains("replaced fixture"), "{error}");
+    assert_eq!(checks.get(), 2);
+    assert_eq!(
+        methods(&server.join().unwrap()),
+        ["initialize", "initialized"]
+    );
+}
+
+#[test]
 fn thread_ids_are_escaped_in_the_request() {
     let dir = TempDir::new().unwrap();
     let tricky = "a\"b\\c\n</x>\u{1F600}";

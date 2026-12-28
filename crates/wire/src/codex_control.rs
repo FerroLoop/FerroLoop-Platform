@@ -385,8 +385,12 @@ pub(crate) fn compact_thread(
     sock: &Path,
     thread_id: &str,
     timeout: Duration,
+    check_identity: impl Fn() -> io::Result<()>,
 ) -> Result<(), String> {
-    client::compact_thread(sock, thread_id, timeout, check_socket)
+    client::compact_thread(sock, thread_id, timeout, |path| {
+        check_socket(path)?;
+        check_identity()
+    })
 }
 
 pub(crate) fn inspect_thread_queues(
@@ -747,7 +751,7 @@ mod tests {
     fn missing_socket_is_a_clear_error() {
         let dir = TempDir::new().unwrap();
         let sock = dir.path().join("absent.sock");
-        let unregistered = compact_thread(&sock, "t", SHORT).unwrap_err();
+        let unregistered = compact_thread(&sock, "t", SHORT, || Ok(())).unwrap_err();
         assert!(
             unregistered.contains("unregistered wire test socket"),
             "{unregistered}"
@@ -756,7 +760,7 @@ mod tests {
         // fails before the handshake even if another test is spawning processes.
         let _socket = std::os::unix::net::UnixDatagram::bind(&sock).unwrap();
         let _fixture = crate::test_isolation::register_unix_socket(&sock).unwrap();
-        let err = compact_thread(&sock, "t", SHORT).unwrap_err();
+        let err = compact_thread(&sock, "t", SHORT, || Ok(())).unwrap_err();
         assert!(
             err.contains("cannot connect") && err.contains("absent.sock"),
             "{err}"
