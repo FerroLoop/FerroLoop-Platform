@@ -10381,7 +10381,7 @@ mod tests {
 
             assert_eq!(
                 inner.store.list_wire_receipts(&message).unwrap(),
-                [before.clone()]
+                std::slice::from_ref(&before)
             );
             assert!(!inner.store.wire_queue_guarded(&before).unwrap());
             assert!(inner.is_recipient_fenced("held"));
