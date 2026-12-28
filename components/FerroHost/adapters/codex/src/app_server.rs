@@ -159,6 +159,7 @@ fn pinned_startup_connection(
     Ok(conn)
 }
 
+#[cfg(unix)]
 fn managed_thread_permissions(args: &[String]) -> Result<ThreadPermissions, VendorAdapterError> {
     ThreadPermissions::from_args(args).map_err(|reason| VendorAdapterError::PermissionRefused {
         vendor: "codex".into(),
@@ -186,13 +187,13 @@ fn check_web_search_requirements(
     Ok(())
 }
 
+#[cfg(unix)]
 pub(super) fn validate_hosted_thread_options(
     endpoint: &VendorDaemonLaunchEvidence,
     permission_args: &[String],
     timeout: Duration,
 ) -> Result<(), VendorAdapterError> {
     let permissions = managed_thread_permissions(permission_args)?;
-    #[cfg(unix)]
     if permissions.has_web_search_override() {
         let mut conn = pinned_startup_connection(endpoint, timeout).map_err(|reason| {
             VendorAdapterError::Protocol {
@@ -202,9 +203,24 @@ pub(super) fn validate_hosted_thread_options(
         })?;
         check_web_search_requirements(&mut conn, &permissions)?;
     }
-    #[cfg(not(unix))]
-    let _ = (endpoint, permissions, timeout);
     Ok(())
+}
+
+#[cfg(not(unix))]
+pub(super) fn validate_hosted_thread_options(
+    _endpoint: &VendorDaemonLaunchEvidence,
+    _permission_args: &[String],
+    _timeout: Duration,
+) -> Result<(), VendorAdapterError> {
+    Err(managed_startup_requires_unix_socket())
+}
+
+#[cfg(not(unix))]
+fn managed_startup_requires_unix_socket() -> VendorAdapterError {
+    VendorAdapterError::Protocol {
+        vendor: "codex".into(),
+        reason: "managed Codex startup requires a Unix socket".into(),
+    }
 }
 
 pub(super) fn provision_hosted_thread(
@@ -216,12 +232,12 @@ pub(super) fn provision_hosted_thread(
     permission_args: &[String],
     timeout: Duration,
 ) -> Result<String, VendorAdapterError> {
-    let fail = |reason: &str| VendorAdapterError::Protocol {
-        vendor: "codex".into(),
-        reason: reason.into(),
-    };
     #[cfg(unix)]
     {
+        let fail = |reason: &str| VendorAdapterError::Protocol {
+            vendor: "codex".into(),
+            reason: reason.into(),
+        };
         if !cwd.is_absolute() {
             return Err(fail(
                 "managed Codex startup requires an absolute project directory",
@@ -286,7 +302,7 @@ pub(super) fn provision_hosted_thread(
             permission_args,
             timeout,
         );
-        Err(fail("managed Codex startup requires a Unix socket"))
+        Err(managed_startup_requires_unix_socket())
     }
 }
 
@@ -1941,6 +1957,32 @@ fn io_failure(doing: &str, e: &io::Error) -> String {
     match e.kind() {
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => timed_out(),
         _ => format!("error {doing}: {e}"),
+    }
+}
+
+#[cfg(all(test, not(unix)))]
+mod unsupported_startup_tests {
+    use super::*;
+
+    #[test]
+    fn managed_startup_preflight_refuses_unavailable_transport() {
+        let endpoint = VendorDaemonLaunchEvidence {
+            config_home: PathBuf::new(),
+            socket: PathBuf::new(),
+            socket_identity: None,
+            peer_pid: None,
+        };
+        let error = validate_hosted_thread_options(&endpoint, &[], CODEX_RPC_TIMEOUT).unwrap_err();
+        let allocation = provision_hosted_thread(
+            &endpoint,
+            Path::new("."),
+            "agent",
+            None,
+            None,
+            &[],
+            CODEX_RPC_TIMEOUT,
+        );
+        assert_eq!(allocation, Err(error));
     }
 }
 
