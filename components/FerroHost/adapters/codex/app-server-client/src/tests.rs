@@ -434,29 +434,59 @@ fn steering_refuses_unproven_thread_state_before_requesting_turns() {
 }
 
 #[test]
-fn steering_refuses_missing_or_non_active_latest_turn_without_steering() {
-    for data in [
-        json!([]),
-        Value::Null,
-        json!([{"id": "turn-7", "status": "completed", "items": []}]),
-        json!([{"id": "turn-7", "status": "interrupted", "items": []}]),
-        json!([{"id": "turn-7", "status": "failed", "items": []}]),
-        json!([{"id": "turn-7", "status": "futureState", "items": []}]),
-        json!([{"id": "", "status": "inProgress", "items": []}]),
-        json!([{"id": " ", "status": "inProgress", "items": []}]),
-        json!([{"status": "inProgress", "items": []}]),
-        json!([{"id": "turn-7", "status": "inProgress", "items": []}, {"id": "turn-8", "status": "inProgress", "items": []}]),
+fn steering_only_classifies_valid_empty_or_terminal_pages_as_no_active_turn() {
+    use CodexSteerRefusalReason::{InvalidResponse, NoActiveTurn};
+    for (page, reason) in [
+        (json!({"data": [], "nextCursor": null}), NoActiveTurn),
+        (
+            json!({"data": [{"id": "turn-7", "status": "completed"}]}),
+            NoActiveTurn,
+        ),
+        (
+            json!({"data": [{"id": "turn-7", "status": "interrupted"}]}),
+            NoActiveTurn,
+        ),
+        (
+            json!({"data": [{"id": "turn-7", "status": "failed"}]}),
+            NoActiveTurn,
+        ),
+        (
+            json!({"data": [], "nextCursor": "ambiguous"}),
+            InvalidResponse,
+        ),
+        (json!({"data": [], "nextCursor": 5}), InvalidResponse),
+        (
+            json!({"data": [], "threadId": "a different thread"}),
+            InvalidResponse,
+        ),
+        (json!({"data": null}), InvalidResponse),
+        (
+            json!({"data": [{"id": "turn-7", "status": "futureState"}]}),
+            InvalidResponse,
+        ),
+        (
+            json!({"data": [{"id": "", "status": "inProgress"}]}),
+            InvalidResponse,
+        ),
+        (
+            json!({"data": [{"id": " ", "status": "inProgress"}]}),
+            InvalidResponse,
+        ),
+        (json!({"data": [{"status": "inProgress"}]}), InvalidResponse),
+        (json!({"data": [{"status": "completed"}]}), InvalidResponse),
+        (
+            json!({"data": [{"id": "turn-7", "status": "inProgress"}, {"id": "turn-8", "status": "inProgress"}]}),
+            InvalidResponse,
+        ),
     ] {
         let mut reply = active_turn_reply();
-        reply["result"]["data"] = data;
+        reply["result"] = page;
         let mut replies = steer_replies();
         replies.truncate(3);
         replies[2] = reply.to_string();
         let (result, log) = steer_exchange(replies, "hello", SHORT);
-        assert!(
-            matches!(result, Err(CodexSteerError::Refused { .. })),
-            "{result:?}"
-        );
+        let error = result.unwrap_err();
+        assert_eq!(error.refusal_reason(), Some(reason), "{error:?}");
         assert_eq!(
             methods(&log),
             [

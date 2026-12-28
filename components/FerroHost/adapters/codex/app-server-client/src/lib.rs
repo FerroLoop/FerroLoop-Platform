@@ -782,21 +782,7 @@ fn steer_proven_active_thread(
         "params": {"threadId": thread_id, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"},
     })).map_err(|message| CodexSteerError::refused(Stage::TurnsList, Reason::Transport, message))?;
     let turns = await_response(conn, 3, "thread/turns/list", Stage::TurnsList)?;
-    let latest = turns["data"]
-        .as_array()
-        .filter(|turns| turns.len() == 1)
-        .and_then(|turns| turns.first())
-        .filter(|turn| turn["status"].as_str() == Some("inProgress"));
-    let turn_id = latest
-        .and_then(|turn| turn["id"].as_str())
-        .filter(|id| !id.trim().is_empty())
-        .ok_or_else(|| {
-            CodexSteerError::refused(
-                Stage::TurnsList,
-                Reason::NoActiveTurn,
-                "thread/turns/list did not prove one latest active turn",
-            )
-        })?;
+    let turn_id = active_turn_from_latest_page(&turns, thread_id)?;
     // Encoding is bounded before the first mutating write. A large proven turn ID or the
     // combined fields can still exceed the cap even though the caller's fields passed above.
     let mut request = Vec::new();
@@ -824,6 +810,61 @@ fn steer_proven_active_thread(
     // A close failure cannot change the acknowledgment's meaning.
     let _ = conn.send(OP_CLOSE, &1000u16.to_be_bytes());
     outcome
+}
+
+/// Only a validated empty page or a known terminal latest turn can be classified as
+/// no active turn. Ordinary queue admission may use that distinction after a read check.
+fn active_turn_from_latest_page<'a>(
+    page: &'a Value,
+    thread_id: &str,
+) -> Result<&'a str, CodexSteerError> {
+    use CodexSteerRefusalReason as Reason;
+    use CodexSteerStage as Stage;
+
+    let invalid = || {
+        CodexSteerError::refused(
+            Stage::TurnsList,
+            Reason::InvalidResponse,
+            "thread/turns/list returned ambiguous turn evidence",
+        )
+    };
+    let no_active = || {
+        CodexSteerError::refused(
+            Stage::TurnsList,
+            Reason::NoActiveTurn,
+            "thread/turns/list shows no active latest turn",
+        )
+    };
+    if page
+        .get("threadId")
+        .is_some_and(|id| id.as_str() != Some(thread_id))
+    {
+        return Err(invalid());
+    }
+    let has_more = match page.get("nextCursor") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(cursor)) if !cursor.trim().is_empty() => true,
+        Some(_) => return Err(invalid()),
+    };
+    let turns = page
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid)?;
+    let turn = match turns.as_slice() {
+        [] if !has_more => return Err(no_active()),
+        [turn] => turn,
+        _ => return Err(invalid()),
+    };
+    let id = turn
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(invalid)?;
+    match turn.get("status").and_then(Value::as_str) {
+        Some("inProgress") => Ok(id),
+        Some("completed" | "interrupted" | "failed") => Err(no_active()),
+        _ => Err(invalid()),
+    }
 }
 
 fn oversized_steering_request() -> CodexSteerError {
