@@ -2213,6 +2213,12 @@ fn deliver_to_agy_route(
     if let Some(home) = &home {
         cmd.env("HOME", home);
     }
+    // A reset shares this conversation lock through rewind and hold finalization.
+    // Guardless reforge is sent from inside that reset and already owns its lock.
+    let _native_control = guard
+        .map(|_| crate::runtime_context::try_lock_native_control(conversation_id))
+        .transpose()
+        .map_err(|_| WirePushError::NativeControlInboxOnly)?;
     let armed = arm_native_submission(guard)?;
     if let Some(guard) = guard
         && let Err(error) = guard.check_native_control(conversation_id)
@@ -16355,6 +16361,64 @@ mod tests {
                 by: "fixture".into(),
             })
             .unwrap();
+
+        let busy = mail_to(&store, "other-agent");
+        let busy_receipt = store.list_wire_receipts(&busy.id).unwrap().remove(0);
+        enable_guard_for_test(&store, &busy_receipt);
+        let _home_scope = crate::runtime_context::pin_vendor_home(tmp.path());
+        let native_lock =
+            crate::runtime_context::try_lock_native_control("other-conversation").unwrap();
+        assert!(
+            push_to_route_for_receipt(
+                || Ok(&store),
+                &route("other-conversation"),
+                &busy_receipt,
+                &busy,
+            )
+            .is_none()
+        );
+        assert_eq!(
+            store.list_wire_receipts(&busy.id).unwrap().as_slice(),
+            std::slice::from_ref(&busy_receipt)
+        );
+        assert!(!store.wire_queue_guarded(&busy_receipt).unwrap());
+        assert!(!output.exists());
+        let mut busy_routes = RouteTable::default();
+        busy_routes.upsert_explicit("other-agent", route("other-conversation"), at.clone());
+        let mut report = DispatchReport::default();
+        let (updated, attempted) = dispatch_message_for_recipient_with_report(
+            &store,
+            &mut busy_routes,
+            Some(tmp.path()),
+            &busy,
+            at.clone(),
+            "other-agent",
+            &mut report,
+            None,
+            None,
+            &|native| hosted_native_control_pending(&store, native),
+        );
+        assert_eq!((updated, attempted), (Vec::new(), Some(false)));
+        assert!(report.native_control_inbox_only);
+        assert!(!store.wire_queue_guarded(&busy_receipt).unwrap());
+        assert!(!output.exists());
+        let unrelated = mail_to(&store, "other-agent");
+        let unrelated_receipt = store.list_wire_receipts(&unrelated.id).unwrap().remove(0);
+        assert!(matches!(
+            push_to_route_for_receipt(
+                || Ok(&store),
+                &route("unrelated-conversation"),
+                &unrelated_receipt,
+                &unrelated,
+            ),
+            Some(Ok(DeliveryStatus::Delivered))
+        ));
+        assert_eq!(
+            fs::read_to_string(&output).unwrap(),
+            "unrelated-conversation\n"
+        );
+        fs::remove_file(&output).unwrap();
+        drop(native_lock);
 
         let direct = mail_to(&store, "held-agent");
         let direct_receipt = store.list_wire_receipts(&direct.id).unwrap().remove(0);

@@ -3,6 +3,7 @@
 use fl_host_proto::{HostEndpoint, HostError};
 use std::{
     cell::RefCell,
+    fs, io,
     marker::PhantomData,
     path::{Path, PathBuf},
     process::Command,
@@ -70,4 +71,58 @@ pub(crate) fn vendor_home() -> Option<PathBuf> {
     VENDOR_HOME
         .with_borrow(|home| home.clone())
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+}
+
+/// Serialize changes to an exact native conversation across Hub and Wire processes.
+/// Keep the returned file open through submission or reset finalization.
+pub fn try_lock_native_control(native_id: &str) -> io::Result<fs::File> {
+    #[cfg(feature = "wire-test-isolation")]
+    let fixture_root =
+        crate::test_isolation::fixture_root().filter(|_| crate::test_isolation::is_enabled());
+    let home = VENDOR_HOME.with_borrow(|home| home.clone());
+    #[cfg(feature = "wire-test-isolation")]
+    let home = home.or_else(|| fixture_root.map(Path::to_path_buf));
+    let home = home
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .filter(|home| home.is_absolute())
+        .ok_or_else(|| io::Error::other("no absolute native runtime home"))?;
+    // Use a fixed path below the selected home so different XDG settings do not
+    // split synchronization for the same native session. Keep lock inodes stable.
+    let directory = home.join(".local/state/fl/native-control-locks");
+    #[cfg(feature = "wire-test-isolation")]
+    if fixture_root.is_some() {
+        let existing = directory
+            .ancestors()
+            .find(|ancestor| ancestor.exists())
+            .ok_or_else(|| io::Error::other("native control fixture home is missing"))?;
+        crate::test_isolation::ensure_fixture(&existing.join("native-control-locks"))?;
+    }
+    fl_store::private::create_private_dir_all(&directory)?;
+    let metadata = fs::symlink_metadata(&directory)?;
+    if !metadata.is_dir() {
+        return Err(io::Error::other(
+            "native control lock directory is not a directory",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+            return Err(io::Error::other(
+                "native control lock directory must be owner-only",
+            ));
+        }
+    }
+    let key = fl_core::state::hosted_native_control_slug(native_id);
+    let path = directory.join(key);
+    #[cfg(feature = "wire-test-isolation")]
+    if fixture_root.is_some() {
+        crate::test_isolation::ensure_fixture(&path)?;
+    }
+    let file = fl_store::private::open_private_lock(&path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(io::ErrorKind::WouldBlock.into()),
+        Err(fs::TryLockError::Error(error)) => Err(error),
+    }
 }

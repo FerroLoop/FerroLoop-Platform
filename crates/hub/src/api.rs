@@ -9878,10 +9878,31 @@ fn dispatch_antigravity_reset(
 ) -> Result<Result<(), HubResetError>, (u16, Value)> {
     use crate::{AntigravityResetHold, AntigravityResetRefusal};
 
+    let reset_busy = || {
+        (
+            409,
+            json!({
+                "code": "reset_dispatch_busy",
+                "error": "This Antigravity conversation has an active or unconfirmed prompt dispatch."
+            }),
+        )
+    };
     let env = lifecycle_env(state);
     lifecycle::with_lifecycle_fence(&env, &observed.persona, "reset", |_| {
         Ok((|| {
-            let store = state.try_open_lifecycle_store()
+            let _native_control = fl_wire::runtime_context::try_lock_native_control(native)
+                .map_err(|error| match error.kind() {
+                    std::io::ErrorKind::WouldBlock => reset_busy(),
+                    _ => (
+                        503,
+                        json!({
+                            "code": "reset_evidence_unavailable",
+                            "error": error.to_string(),
+                        }),
+                    ),
+                })?;
+            let store = state
+                .try_open_lifecycle_store()
                 .map_err(|error| (error.status(), json!({ "error": error.to_string() })))?;
             let authorized = antigravity_lifecycle_authorizes(&*store, observed, native)
                 .map_err(|error| (error.status(), json!({ "error": error.to_string() })))?;
@@ -9906,53 +9927,74 @@ fn dispatch_antigravity_reset(
             let current = exact_antigravity_route(&table, native, Some(&observed.persona))
                 .filter(|current| current.same_registration_identity(observed))
                 .ok_or_else(reset_target_refused)?;
-            let tombstones = fl_wire::identity::checked_decommissioned_session_ids(files.home_override)
-                .map_err(|_| reset_target_refused())?;
+            let tombstones =
+                fl_wire::identity::checked_decommissioned_session_ids(files.home_override)
+                    .map_err(|_| reset_target_refused())?;
             if tombstones.contains(native) {
                 return Err(reset_target_refused());
             }
             let keys = [native, requested, current.persona.as_str()];
-            let claim = state.claim_antigravity_reset(native, keys).map_err(|error| {
-                match error {
-                    AntigravityResetRefusal::Busy => (409, json!({
-                        "code": "reset_dispatch_busy",
-                        "error": "This Antigravity conversation has an active or unconfirmed prompt dispatch."
-                    })),
-                    AntigravityResetRefusal::Held(hold) => (409, json!({
-                        "code": hold.code(), "error": hold.message()
-                    })),
-                }
-            })?;
+            let claim =
+                state
+                    .claim_antigravity_reset(native, keys)
+                    .map_err(|error| match error {
+                        AntigravityResetRefusal::Busy => reset_busy(),
+                        AntigravityResetRefusal::Held(hold) => (
+                            409,
+                            json!({
+                                "code": hold.code(), "error": hold.message()
+                            }),
+                        ),
+                    })?;
             // The route lock fences registration while the write-ahead hold commits.
             // A process exit at any later boundary leaves a conservative hold.
-            let persisted = state.try_open_lifecycle_store()
-                .and_then(|store| set_antigravity_reset_hold(
-                    &*store, native, Some(AntigravityResetHold::Unconfirmed),
-                ).map_err(Into::into));
+            let persisted = state.try_open_lifecycle_store().and_then(|store| {
+                set_antigravity_reset_hold(&*store, native, Some(AntigravityResetHold::Unconfirmed))
+                    .map_err(Into::into)
+            });
             if let Err(error) = persisted {
                 claim.finish(None);
-                return Err((503, json!({
-                    "code": "reset_evidence_unavailable",
-                    "error": error.to_string(),
-                })));
+                return Err((
+                    503,
+                    json!({
+                        "code": "reset_evidence_unavailable",
+                        "error": error.to_string(),
+                    }),
+                ));
             }
             let result = dispatch();
             drop(_route_locks);
             let hold = match &result {
                 Err(SessionResetError::Unconfirmed(_)) => Some(AntigravityResetHold::Unconfirmed),
-                Err(SessionResetError::TranscriptRepair(_)) => Some(AntigravityResetHold::TranscriptRepair),
-                Err(SessionResetError::ReforgeAfterReset(_)) => Some(AntigravityResetHold::ReforgeUnconfirmed),
+                Err(SessionResetError::TranscriptRepair(_)) => {
+                    Some(AntigravityResetHold::TranscriptRepair)
+                }
+                Err(SessionResetError::ReforgeAfterReset(_)) => {
+                    Some(AntigravityResetHold::ReforgeUnconfirmed)
+                }
                 _ => None,
             };
-            if matches!(&result, Ok(()) | Err(SessionResetError::TranscriptRepair(_) | SessionResetError::ReforgeAfterReset(_))) {
+            if matches!(
+                &result,
+                Ok(())
+                    | Err(SessionResetError::TranscriptRepair(_)
+                        | SessionResetError::ReforgeAfterReset(_))
+            ) {
                 clear_reset_queue_state(state, BTreeSet::from(keys));
             }
-            let finalized = state.open_store()
+            let finalized = state
+                .open_store()
                 .and_then(|store| set_antigravity_reset_hold(&*store, native, hold));
             if let Err(error) = finalized {
-                eprintln!("fl-hub: failed to finalize Antigravity reset evidence for {native}: {error}");
-                let reset_confirmed = matches!(&result, Ok(()) |
-                    Err(SessionResetError::TranscriptRepair(_) | SessionResetError::ReforgeAfterReset(_)));
+                eprintln!(
+                    "fl-hub: failed to finalize Antigravity reset evidence for {native}: {error}"
+                );
+                let reset_confirmed = matches!(
+                    &result,
+                    Ok(())
+                        | Err(SessionResetError::TranscriptRepair(_)
+                            | SessionResetError::ReforgeAfterReset(_))
+                );
                 claim.finish(hold.or(Some(AntigravityResetHold::Unconfirmed)));
                 return Ok(Err(HubResetError::EvidenceUnconfirmed { reset_confirmed }));
             }
@@ -16786,7 +16828,29 @@ default_target = "session:{native}"
             })
         ));
         routes.save(Some(&state.route_files().primary())).unwrap();
+        {
+            let _home = fl_wire::runtime_context::pin_vendor_home(tmp.path());
+            let _wire_submit = fl_wire::runtime_context::try_lock_native_control(native).unwrap();
+            let busy = dispatch_antigravity_reset(&state, observed, native, native, || {
+                panic!("reset raced an active Wire submission");
+            })
+            .unwrap_err();
+            assert_eq!(busy.0, 409, "{busy:?}");
+            assert_eq!(busy.1["code"], "reset_dispatch_busy");
+            assert!(
+                persisted_antigravity_reset_hold(&*state.open_store().unwrap(), native)
+                    .unwrap()
+                    .is_none()
+            );
+        }
         let result = dispatch_antigravity_reset(&state, observed, native, native, || {
+            assert_eq!(
+                fl_wire::runtime_context::try_lock_native_control(native)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::WouldBlock,
+                "reset must hold the shared lock through native dispatch"
+            );
             Err(SessionResetError::NotSubmitted(
                 "synthetic native refusal".into(),
             ))
