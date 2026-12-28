@@ -7413,7 +7413,8 @@ fn deliver_prompt_matching(
                 .map_err(|error| match error {
                     OperatorPromptError::Push(error) => error,
                     OperatorPromptError::CodexQueueNotSpawned { message, .. }
-                    | OperatorPromptError::CodexQueueUnconfirmed(message) => {
+                    | OperatorPromptError::CodexQueueUnconfirmed(message)
+                    | OperatorPromptError::AntigravityUnconfirmed(message) => {
                         PushError::Failed(message)
                     }
                     // Ordinary delivery does not steer. If it ever returns such an error,

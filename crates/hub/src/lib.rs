@@ -2952,6 +2952,19 @@ impl HubState {
         );
     }
 
+    pub(crate) fn mark_antigravity_delivery_unconfirmed(
+        &self,
+        session_key: &str,
+        origin: UnconfirmedOrigin,
+    ) {
+        self.mark_observed_prompt_dispatch(
+            session_key,
+            None,
+            ObservedPromptDispatch::Generic,
+            Some(origin),
+        );
+    }
+
     pub(crate) fn mark_codex_dispatch_unconfirmed(
         &self,
         session_key: &str,
@@ -2994,7 +3007,8 @@ impl HubState {
                     || (dispatch == ObservedPromptDispatch::ClaudeAccepted
                         && flight.has_dispatch_uncertainty())
                     || (dispatch == ObservedPromptDispatch::Generic
-                        && flight.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed)
+                        && (flight.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed
+                            || unconfirmed_origin.is_some()))
                 {
                     flight.record_overlapping_dispatch(dispatch, unconfirmed_origin);
                     return;

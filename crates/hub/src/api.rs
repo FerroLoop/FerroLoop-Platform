@@ -8014,6 +8014,12 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                             crate::UnconfirmedOrigin::Queued,
                         );
                     }
+                    Err(OperatorPromptError::AntigravityUnconfirmed(_)) => {
+                        state.mark_antigravity_delivery_unconfirmed(
+                            &canonical_id,
+                            crate::UnconfirmedOrigin::Queued,
+                        );
+                    }
                     _ => {
                         let after = transcript_observation_from_sessions(
                             &canonical_id,
@@ -8036,6 +8042,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                     delivery_res,
                     Err(OperatorPromptError::ClaudeUnconfirmed
                         | OperatorPromptError::CodexQueueUnconfirmed(_)
+                        | OperatorPromptError::AntigravityUnconfirmed(_)
                         | OperatorPromptError::Push(PushError::Failed(_)))
                 ) {
                     state.associate_unconfirmed_queue(&canonical_id, &session_id, &item.id);
@@ -8289,6 +8296,12 @@ fn handle_post_queued_prompt_send_now(
             }
             Err(OperatorPromptError::ClaudeUnconfirmed) => {
                 state.mark_claude_delivery_unconfirmed(
+                    &canonical_id,
+                    crate::UnconfirmedOrigin::Queued,
+                );
+            }
+            Err(OperatorPromptError::AntigravityUnconfirmed(_)) => {
+                state.mark_antigravity_delivery_unconfirmed(
                     &canonical_id,
                     crate::UnconfirmedOrigin::Queued,
                 );
@@ -9189,6 +9202,12 @@ fn handle_post_session_prompt(
                 crate::UnconfirmedOrigin::Direct,
             );
         }
+        Err(OperatorPromptError::AntigravityUnconfirmed(_)) => {
+            state.mark_antigravity_delivery_unconfirmed(
+                &canonical_session_id,
+                crate::UnconfirmedOrigin::Direct,
+            );
+        }
         _ if !codex_tracked => {
             let after = transcript_observation_from_sessions(
                 &canonical_session_id,
@@ -9250,7 +9269,8 @@ fn handle_post_session_prompt(
             delivery_res,
             Err(OperatorPromptError::Steer(_)
                 | OperatorPromptError::ClaudeUnconfirmed
-                | OperatorPromptError::CodexQueueUnconfirmed(_))
+                | OperatorPromptError::CodexQueueUnconfirmed(_)
+                | OperatorPromptError::AntigravityUnconfirmed(_))
         )
     {
         data["status"] = json!("delivery_failed");
