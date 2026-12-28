@@ -24,22 +24,16 @@ impl AntigravityCatalogAdapter {
         tailored_presets: &Self::TAILORED_PERMISSION_PRESETS,
     };
 
-    /// The presets Antigravity adds to the owner's presets (owner decision 2026-11-30): its plan
-    /// and accept-edits modes. A mode is where a session starts, not a permission boundary: the user
-    /// or the agent can change it in the chat, so neither text claims that anything is blocked.
-    /// With no rule set the plan emits only `--mode <mode>` (exact) and no sandbox flag; it sets no
-    /// `allowNonWorkspaceAccess`, so the text says nothing about access outside the project.
-    /// Antigravity never gates MCP tool calls, and an axes-only plan records no default ask to
-    /// leave ungated, so both carry the shared MCP note; Accept edits also says that the vendor's
-    /// settings decide the rest.
+    /// These presets request a starting mode; native configuration governs tool approvals.
     const TAILORED_PERMISSION_PRESETS: [TailoredPermissionPreset; 2] = [
         TailoredPermissionPreset {
             id: "antigravity-plan-first",
             label: "Plan first",
-            description: "Starts in plan mode, so the agent plans before it acts. This is a starting \
-                          mode: you or the agent can leave it in the chat, and FerroLoop cannot stop \
-                          writes.",
-            notes: &[TailoredPresetNote::UngatedMcp],
+            description: "Requests Plan as the starting mode. You or the agent can leave it in the chat, \
+                          and FerroLoop cannot stop writes.",
+            notes: &[TailoredPresetNote::Text(
+                "Native settings govern tool approvals, including MCP.",
+            )],
             posture: Posture::Plan,
             sandbox: SandboxChoice::VendorDefault,
             auto_approval: None,
@@ -48,12 +42,11 @@ impl AntigravityCatalogAdapter {
         TailoredPermissionPreset {
             id: "antigravity-accept-edits",
             label: "Accept edits",
-            description: "Starts in accept-edits mode, so file edits run without asking. This is a \
-                          starting mode: you or the agent can change it in the chat.",
-            notes: &[
-                TailoredPresetNote::UngatedMcp,
-                TailoredPresetNote::VendorSettings,
-            ],
+            description: "Requests Accept Edits at startup, which generally approves workspace edits. \
+                          You or the agent can change modes in chat.",
+            notes: &[TailoredPresetNote::Text(
+                "Native settings govern tool approvals, including MCP.",
+            )],
             posture: Posture::AcceptEdits,
             sandbox: SandboxChoice::VendorDefault,
             auto_approval: None,

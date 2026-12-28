@@ -22902,6 +22902,34 @@ mod tests {
         path
     }
 
+    #[test]
+    fn antigravity_unenforceable_permission_refuses_spin_up_before_side_effects() {
+        use fl_core::permissions::{Capability, Effect, PermissionPolicy, Posture, SandboxChoice};
+        let store = MemStore::default();
+        let home = TempDir::new().unwrap();
+        let runtime = FakeRuntime::default();
+        let env = runtime.env(home.path());
+        let mut request = req("ada", "assistant", "antigravity");
+        request.posture = Posture::Plan;
+        request.permission_policy = Some(
+            PermissionPolicy::new(Posture::Plan, SandboxChoice::VendorDefault).rule(
+                Capability::FsWriteWorkspace,
+                Effect::Ask,
+                None,
+            ),
+        );
+
+        let error = spin_up(&store, &env, &request, "owner", Caller::Owner).unwrap_err();
+        assert!(matches!(error, LifecycleError::Invalid(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("ask fs_write_workspace"),
+            "{error}"
+        );
+        assert!(store.agent_by_name("ada").unwrap().is_none());
+        assert!(list_hosted_sessions(&store).unwrap().is_empty());
+        assert!(runtime.launches.borrow().is_empty());
+    }
+
     /// A Claude `--resume` launch carries the stored launch permission (#667): the restart
     /// resumes with the same per-session `--settings` rules as the spin-up, once.
     #[test]

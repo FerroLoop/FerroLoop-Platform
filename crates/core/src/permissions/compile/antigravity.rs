@@ -1,28 +1,13 @@
-//! Antigravity `agy` (spec §1 and §2, "Antigravity"): `--mode`, and
-//! `--dangerously-skip-permissions` only for bypass. `permissions.allow` holds exact
-//! `command(<exact command>)` entries: a canonical shell prefix compiles by enumeration of the
-//! exact commands the caller supplied, never by a prefix or glob. One boolean,
-//! `allowNonWorkspaceAccess`, stands for both external read and external write.
-//! `artifactReviewPolicy` is left unmanaged. Settings go inline through `--settings`
-//! (session-only, never saved), so no shared vendor file is written.
+//! Compile Antigravity startup modes and the session-only external access setting.
+//! The current renderer does not lower canonical rules to native permission lists.
 
-use super::{Cx, safe_token, surface_of};
+use super::{Cx, surface_of};
 use crate::permissions::facts::{ProvenFact, Surface};
 use crate::permissions::plan::{CompileRefusal, Origin, ReceiptClass, ReceiptSubject};
-use crate::permissions::policy::{Capability, Effect, Pattern, Posture};
+use crate::permissions::policy::{Capability, Effect, Posture};
 use ferrohost_antigravity_permission_syntax::{
-    ACCEPT_EDITS_ARGS, AUTO_ARGS, BYPASS_ARGS, CommandRule, CommandSelector,
-    ExactCommandEnumeration, PLAN_ARGS, command_entry, settings_args,
+    ACCEPT_EDITS_ARGS, AUTO_ARGS, BYPASS_ARGS, PLAN_ARGS, settings_args,
 };
-
-fn command_selector(pattern: Option<&Pattern>) -> CommandSelector<'_> {
-    match pattern {
-        None => CommandSelector::Any,
-        Some(Pattern::ArgvPrefix { argv }) => CommandSelector::ArgvPrefix(argv),
-        Some(Pattern::ShellGlob { glob }) => CommandSelector::ShellGlob(glob),
-        Some(_) => CommandSelector::Unsupported,
-    }
-}
 
 pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
     let vendor = cx.vendor;
@@ -42,9 +27,21 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
             "no flag: no explicit ask mode exists, so the vendor's default mode governs and is not pinned by this plan",
             ReceiptClass::Unsupported,
         ),
-        Posture::AcceptEdits => (ACCEPT_EDITS_ARGS, "launch flag", ReceiptClass::Exact),
-        Posture::Auto => (AUTO_ARGS, "launch flag", ReceiptClass::Exact),
-        Posture::Plan => (PLAN_ARGS, "launch flag", ReceiptClass::Exact),
+        Posture::AcceptEdits => (
+            ACCEPT_EDITS_ARGS,
+            "requests Accept Edits at startup; native settings and rules can change tool behavior",
+            ReceiptClass::Exact,
+        ),
+        Posture::Auto => (
+            AUTO_ARGS,
+            "requests Auto at startup; the account, terminal sandbox and native settings determine availability and behavior",
+            ReceiptClass::Exact,
+        ),
+        Posture::Plan => (
+            PLAN_ARGS,
+            "requests Plan at startup; this is a working mode and carries no read-only guarantee",
+            ReceiptClass::Exact,
+        ),
         Posture::Bypass => (BYPASS_ARGS, "bypass; restart required", ReceiptClass::Exact),
     };
     let args: Vec<_> = args.iter().copied().map(str::to_owned).collect();
@@ -97,156 +94,132 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
         return Ok(());
     }
 
-    let mut enumeration = ExactCommandEnumeration::default();
-    let shell_rules = cx.rules(Capability::ShellExec);
-    let shell_selectors: Vec<_> = shell_rules
-        .iter()
-        .map(|rule| CommandRule {
-            selector: command_selector(rule.pattern.as_ref()),
-            blocks: rule.effect != Effect::Allow,
-        })
-        .collect();
-    let mut non_ws: Option<bool> = None;
+    let mut non_ws = None;
+    const DEFAULT_NOTE: &str =
+        "canonical default is not pinned by this plan; native mode and settings govern";
+    const PROTECTED_DEFAULT_NOTE: &str =
+        "no qualified protected-path rule is emitted; the default is not enforced";
 
     for cap in Capability::ALL {
         let rules = cx.rules(cap);
         let surface = surface_of(cap);
         let sub = ReceiptSubject::Capability(cap);
         if rules.is_empty() {
-            if bypass {
-                continue;
-            }
-            match cap {
-                Capability::FsReadExternal | Capability::FsWriteExternal => {
-                    non_ws = Some(false);
-                    cx.default_line(cap, surface, vec!["allowNonWorkspaceAccess=false".to_owned()], ReceiptClass::Exact,
-                        "outside-workspace access prompts; one boolean stands for read and write");
-                }
-                Capability::FsWriteProtected | Capability::NetworkWeb | Capability::McpToolCall => cx.default_line(cap, surface, vec![], ReceiptClass::Unsupported,
-                    "the vendor has no grammar for this capability; the default is not enforced"),
-                _ => cx.default_line(cap, surface, vec![], ReceiptClass::Exact, "the mode and the prompt decide unmatched requests"),
+            if !bypass {
+                let (native, note) = match cap {
+                    Capability::FsReadExternal | Capability::FsWriteExternal => {
+                        non_ws = Some(false);
+                        (
+                            vec!["allowNonWorkspaceAccess=false".to_owned()],
+                            "requests a restrictive setting; this does not establish that access prompts",
+                        )
+                    }
+                    Capability::FsWriteProtected => (vec![], PROTECTED_DEFAULT_NOTE),
+                    _ => (vec![], DEFAULT_NOTE),
+                };
+                cx.default_line(cap, surface, native, ReceiptClass::Unsupported, note);
             }
             continue;
         }
+
         let hard = cx.proves(&ProvenFact::HardDeny(cap));
-        let restricted = rules.iter().any(|r| r.effect != Effect::Allow);
-        let mut ask_seen = false;
-        for r in &rules {
-            if r.effect == Effect::Deny {
-                // Every deny needs a proven hard restriction: nothing here denies natively.
-                if hard {
+        let restricted = rules.iter().any(|rule| rule.effect == Effect::Deny);
+        for rule in &rules {
+            match rule.effect {
+                Effect::Ask => {
+                    return Err(CompileRefusal::UnenforceableAsk {
+                        vendor,
+                        rule: rule.describe(),
+                        reason: "no qualified session rule enforces an approval prompt for this request"
+                            .into(),
+                    });
+                }
+                Effect::Deny if !hard => {
+                    return Err(cx.refuse_deny(
+                        rule,
+                        "no qualified session rule or proven external restriction enforces this deny",
+                    ));
+                }
+                Effect::Deny => {
                     cx.push(
                         sub,
                         Origin::Rule,
                         Some(Effect::Deny),
-                        r.describe(),
+                        rule.describe(),
                         vec![],
                         ReceiptClass::Exact,
                         surface,
                         "enforcement asserted by the facts (HardDeny)",
                     );
-                    continue;
                 }
-                return Err(cx.refuse_deny(
-                    r,
-                    match cap {
-                        Capability::FsReadExternal | Capability::FsWriteExternal => {
-                            "allowNonWorkspaceAccess=false asks; it is not a proven hard deny"
+                Effect::Allow if restricted => {
+                    cx.dropped_allow(rule, surface, "a proven hard restriction also applies");
+                }
+                Effect::Allow => match cap {
+                    Capability::FsReadExternal | Capability::FsWriteExternal => {
+                        let other = if cap == Capability::FsReadExternal {
+                            Capability::FsWriteExternal
+                        } else {
+                            Capability::FsReadExternal
+                        };
+                        let other_rules = cx.rules(other);
+                        let both_unrestricted = rules.iter().all(|candidate| {
+                            candidate.effect == Effect::Allow && candidate.pattern.is_none()
+                        }) && !other_rules.is_empty()
+                            && other_rules.iter().all(|other| {
+                                other.effect == Effect::Allow && other.pattern.is_none()
+                            });
+                        if both_unrestricted {
+                            non_ws = Some(true);
+                            cx.push(
+                                sub,
+                                Origin::Rule,
+                                Some(Effect::Allow),
+                                rule.describe(),
+                                vec!["allowNonWorkspaceAccess=true".to_owned()],
+                                ReceiptClass::Exact,
+                                surface,
+                                "requests external read and write access together; both are allowed by this policy",
+                            );
+                        } else {
+                            non_ws = Some(false);
+                            cx.dropped_allow(
+                                rule,
+                                surface,
+                                "the shared setting would also open access outside the requested rule",
+                            );
                         }
-                        _ => "the vendor has no native deny for this capability",
-                    },
-                ));
-            }
-            match (cap, r.effect) {
-                (_, Effect::Deny) => unreachable!("a deny is settled before the match"),
-                (Capability::FsReadWorkspace, Effect::Allow) => cx.push(sub, Origin::Rule, Some(Effect::Allow), r.describe(), vec![],
-                    if r.pattern.is_none() { ReceiptClass::Exact } else { ReceiptClass::Unsupported }, surface,
-                    if r.pattern.is_none() { "the workspace is readable" } else { "the workspace is readable as a whole; a narrower allow is not narrowed and nothing was emitted" }),
-                (Capability::FsReadWorkspace, Effect::Ask) => return Err(CompileRefusal::UnenforceableAsk {
-                    vendor, rule: r.describe(), reason: "workspace reads are not prompted".into() }),
-                (Capability::FsWriteWorkspace, Effect::Allow) => {
-                    if restricted {
-                        cx.withdrawn_allow(r, surface);
-                    } else if r.pattern.is_none() && matches!(posture, Posture::AcceptEdits | Posture::Auto) {
-                        cx.push(sub, Origin::Rule, Some(Effect::Allow), r.describe(), vec![], ReceiptClass::Exact, surface,
-                            "the mode accepts workspace edits");
-                    } else if r.pattern.is_none() {
-                        cx.dropped_allow(r, surface, "no flag allows workspace edits outside accept-edits or auto");
-                    } else {
-                        cx.dropped_allow(r, surface, "no path grammar");
                     }
-                }
-                (Capability::FsWriteWorkspace | Capability::FsWriteProtected, Effect::Ask) => cx.push(sub, Origin::Rule, Some(Effect::Ask), r.describe(), vec![],
-                    ReceiptClass::StricterDowngrade, surface, "every write prompts under this posture (stricter for a pattern)"),
-                (Capability::FsReadExternal | Capability::FsWriteExternal, Effect::Ask) => {
-                    non_ws = Some(false);
-                    cx.push(sub, Origin::Rule, Some(Effect::Ask), r.describe(), vec!["allowNonWorkspaceAccess=false".to_owned()],
-                        ReceiptClass::StricterDowngrade, surface, "one boolean stands for external read and write; false prompts for both");
-                }
-                (Capability::FsReadExternal | Capability::FsWriteExternal, Effect::Allow) => {
-                    let other = if cap == Capability::FsReadExternal { Capability::FsWriteExternal } else { Capability::FsReadExternal };
-                    let other_ok = {
-                        let o = cx.rules(other);
-                        !o.is_empty() && o.iter().all(|x| x.effect == Effect::Allow && x.pattern.is_none())
-                    };
-                    if restricted {
-                        cx.withdrawn_allow(r, surface);
-                    } else if r.pattern.is_some() {
-                        cx.dropped_allow(r, surface, "no path grammar: the boolean opens every external path");
-                    } else if !other_ok {
-                        cx.dropped_allow(r, surface, "the single boolean would also open the other external capability");
-                    } else {
-                        non_ws = Some(true);
-                        cx.push(sub, Origin::Rule, Some(Effect::Allow), r.describe(), vec!["allowNonWorkspaceAccess=true".to_owned()],
-                            ReceiptClass::Exact, surface, "one boolean stands for both external read and write; both are allowed here");
-                    }
-                }
-                (Capability::ShellExec, Effect::Ask) => {
-                    ask_seen = true;
-                    cx.push(sub, Origin::Rule, Some(Effect::Ask), r.describe(), vec![], ReceiptClass::Exact, surface,
-                        "everything outside the enumerated allows prompts; matching commands are removed from the enumeration");
-                }
-                (Capability::ShellExec, Effect::Allow) => {
-                    if r.pattern.is_none() {
-                        cx.dropped_allow(r, surface, "an all-commands allow has no exact-command form");
-                        continue;
-                    }
-                    let matches = enumeration.add(
-                        command_selector(r.pattern.as_ref()),
-                        &shell_selectors,
-                        &cx.facts.exact_commands,
-                        safe_token,
-                    ).map_err(|_| CompileRefusal::InvalidFacts(
-                        "too many exact commands for the shell rules to match within the work budget".into(),
-                    ))?;
-                    let n = matches.commands.len();
-                    let total = matches.matching;
-                    let skipped = matches.skipped_not_plain;
-                    cx.push(sub, Origin::Rule, Some(Effect::Allow), r.describe(),
-                        matches.commands.iter().map(|command| command_entry(command)).collect(), ReceiptClass::StricterDowngrade, surface,
-                        format!("enumeration: {n} supplied exact command(s) pre-seeded ({skipped} of {total} matching skipped as not plain); everything else stays ask"));
-                }
-                (Capability::NetworkWeb | Capability::McpToolCall, Effect::Ask) => {
-                    ask_seen = true;
-                    cx.push(sub, Origin::Rule, Some(Effect::Ask), r.describe(), vec![], ReceiptClass::StricterDowngrade, surface,
-                        "no grammar: the vendor prompt decides, and allows of this capability are withdrawn");
-                }
-                (Capability::NetworkWeb | Capability::McpToolCall | Capability::FsWriteProtected, Effect::Allow) => {
-                    if ask_seen || restricted { cx.withdrawn_allow(r, surface) } else { cx.dropped_allow(r, surface, "the vendor has no grammar for this capability") }
-                }
+                    Capability::ShellExec => cx.push(
+                        sub,
+                        Origin::Rule,
+                        Some(Effect::Allow),
+                        rule.describe(),
+                        vec![],
+                        ReceiptClass::Unsupported,
+                        surface,
+                        "native command entries match prefixes; no qualified exact-command rule was emitted",
+                    ),
+                    _ => cx.push(
+                        sub,
+                        Origin::Rule,
+                        Some(Effect::Allow),
+                        rule.describe(),
+                        vec![],
+                        ReceiptClass::Unsupported,
+                        surface,
+                        "no session rule was emitted; native mode and settings govern",
+                    ),
+                },
             }
         }
         if cap == Capability::FsWriteProtected {
-            cx.protected_class_defaults(
-                ReceiptClass::Unsupported,
-                vec![],
-                "the vendor has no grammar for this capability; the default is not enforced",
-            );
+            cx.protected_class_defaults(ReceiptClass::Unsupported, vec![], PROTECTED_DEFAULT_NOTE);
         }
     }
 
-    if let Some(args) = settings_args(&enumeration.into_commands(), non_ws)
-        .map_err(|e| CompileRefusal::InternalInvariant(e.to_string()))?
+    if let Some(args) = settings_args(non_ws)
+        .map_err(|error| CompileRefusal::InternalInvariant(error.to_string()))?
     {
         cx.args.extend(args);
     }

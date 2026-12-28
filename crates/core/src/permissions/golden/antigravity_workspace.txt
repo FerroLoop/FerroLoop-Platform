@@ -1,1 +1,1 @@
-REFUSED: Antigravity cannot enforce `deny network_web`: the vendor has no native deny for this capability
+REFUSED: Antigravity cannot enforce `deny network_web`: no qualified session rule or proven external restriction enforces this deny

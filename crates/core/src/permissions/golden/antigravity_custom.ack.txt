@@ -5,14 +5,14 @@
 [Unsupported/Documented] Posture Axis: posture Ask ->  | no flag: no explicit ask mode exists, so the vendor's default mode governs and is not pinned by this plan
 [Exact/Documented] Sandbox Axis: sandbox vendor-default ->  | no --sandbox flag is compiled; terminal restrictions stay as the vendor ships them
 [Unsupported/Documented] Posture Axis: artifactReviewPolicy ->  | a vendor-local review posture with no canonical counterpart: left unmanaged
-[Exact/Documented] Capability(FsReadWorkspace) Default: ask fs_read_workspace (canonical default) ->  | the mode and the prompt decide unmatched requests
-[Exact/Documented] Capability(FsReadExternal) Default: ask fs_read_external (canonical default) -> allowNonWorkspaceAccess=false | outside-workspace access prompts; one boolean stands for read and write
-[Exact/Documented] Capability(FsWriteWorkspace) Default: ask fs_write_workspace (canonical default) ->  | the mode and the prompt decide unmatched requests
-[Exact/Documented] Capability(FsWriteExternal) Default: ask fs_write_external (canonical default) -> allowNonWorkspaceAccess=false | outside-workspace access prompts; one boolean stands for read and write
-[Unsupported/Unsupported] Capability(FsWriteProtected) Default: deny fs_write_protected (canonical default) ->  | the vendor has no grammar for this capability; the default is not enforced
-[Exact/Documented] Capability(ShellExec) Default: ask shell_exec (canonical default) ->  | the mode and the prompt decide unmatched requests
-[Unsupported/Unsupported] Capability(NetworkWeb) Default: ask network_web (canonical default) ->  | the vendor has no grammar for this capability; the default is not enforced
-[Unsupported/Unsupported] Capability(McpToolCall) Default: ask mcp_tool_call (canonical default) ->  | the vendor has no grammar for this capability; the default is not enforced
+[Unsupported/Documented] Capability(FsReadWorkspace) Default: ask fs_read_workspace (canonical default) ->  | canonical default is not pinned by this plan; native mode and settings govern
+[Unsupported/Documented] Capability(FsReadExternal) Default: ask fs_read_external (canonical default) -> allowNonWorkspaceAccess=false | requests a restrictive setting; this does not establish that access prompts
+[Unsupported/Documented] Capability(FsWriteWorkspace) Default: ask fs_write_workspace (canonical default) ->  | canonical default is not pinned by this plan; native mode and settings govern
+[Unsupported/Documented] Capability(FsWriteExternal) Default: ask fs_write_external (canonical default) -> allowNonWorkspaceAccess=false | requests a restrictive setting; this does not establish that access prompts
+[Unsupported/Unsupported] Capability(FsWriteProtected) Default: deny fs_write_protected (canonical default) ->  | no qualified protected-path rule is emitted; the default is not enforced
+[Unsupported/Unsupported] Capability(ShellExec) Default: ask shell_exec (canonical default) ->  | canonical default is not pinned by this plan; native mode and settings govern
+[Unsupported/Unsupported] Capability(NetworkWeb) Default: ask network_web (canonical default) ->  | canonical default is not pinned by this plan; native mode and settings govern
+[Unsupported/Unsupported] Capability(McpToolCall) Default: ask mcp_tool_call (canonical default) ->  | canonical default is not pinned by this plan; native mode and settings govern
 == change classes ==
 Posture Respawn
 Sandbox Respawn
@@ -25,4 +25,4 @@ Rules(ShellExec) Respawn
 Rules(NetworkWeb) Respawn
 Rules(McpToolCall) Respawn
 requires_respawn true
-unenforced [Antigravity/FsWriteProtected/Deny, Antigravity/NetworkWeb/Ask, Antigravity/McpToolCall/Ask]
+unenforced [Antigravity/FsReadWorkspace/Ask, Antigravity/FsReadExternal/Ask, Antigravity/FsWriteWorkspace/Ask, Antigravity/FsWriteExternal/Ask, Antigravity/FsWriteProtected/Deny, Antigravity/ShellExec/Ask, Antigravity/NetworkWeb/Ask, Antigravity/McpToolCall/Ask]
