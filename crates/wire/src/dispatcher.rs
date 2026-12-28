@@ -348,11 +348,8 @@ fn dispatch_codex_wire_message(
 #[derive(Debug)]
 enum WirePushError {
     Push(PushError),
-    /// Direct Claude input evidence, retained even if a later operation refuses input.
-    ClaudeDirectInput {
-        detail: String,
-        may_have_written: bool,
-    },
+    /// Claude terminal admission or input was refused before any possible write.
+    ClaudeTerminalRefused(String),
     /// None of the CLI candidates spawned and the Host paste fallback was unused.
     CodexQueueNotSpawned {
         message: String,
@@ -376,8 +373,8 @@ impl WirePushError {
     fn as_str(&self) -> &str {
         match self {
             Self::Push(error) => error.as_str(),
-            Self::ClaudeDirectInput { detail, .. } => detail,
-            Self::CodexQueueNotSpawned { message, .. }
+            Self::ClaudeTerminalRefused(message)
+            | Self::CodexQueueNotSpawned { message, .. }
             | Self::CodexQueueUnconfirmed(message)
             | Self::NativeSubmissionUnconfirmed(message) => message,
             Self::NativeSubmissionGuardInactive => {
@@ -395,11 +392,10 @@ impl WirePushError {
 
     fn may_have_submitted(&self) -> bool {
         match self {
-            Self::Push(PushError::NotConnected(_)) | Self::CodexQueueNotSpawned { .. } => false,
+            Self::Push(PushError::NotConnected(_))
+            | Self::ClaudeTerminalRefused(_)
+            | Self::CodexQueueNotSpawned { .. } => false,
             Self::Push(PushError::Failed(error)) => !is_composer_occupied_zero_keys_error(error),
-            Self::ClaudeDirectInput {
-                may_have_written, ..
-            } => *may_have_written,
             Self::CodexQueueUnconfirmed(_) | Self::NativeSubmissionUnconfirmed(_) => true,
             Self::NativeSubmissionGuardInactive
             | Self::QueueGuardBlocked
@@ -897,17 +893,8 @@ fn dispatch_to_claude(
     let session_id = binding.raw_session_id();
     let socket_path = binding.socket_path();
     let key_path = binding.key_path();
-    let progress = TerminalInputProgress::default();
-    let tracked_input = msg.to.is_direct().then_some(&progress);
-    let terminal_error = |detail| match tracked_input {
-        Some(progress) => WirePushError::ClaudeDirectInput {
-            detail,
-            may_have_written: progress.possibly_written(),
-        },
-        None => WirePushError::failed(detail),
-    };
     if pid != 0 && !Path::new(&format!("/proc/{pid}")).exists() {
-        return Err(terminal_error(format!(
+        return Err(WirePushError::ClaudeTerminalRefused(format!(
             "claude pid {pid} is no longer running"
         )));
     }
@@ -916,41 +903,66 @@ fn dispatch_to_claude(
         Err(WirePushError::Push(PushError::NotConnected(detail))) => detail,
         Err(error) => return Err(error),
     };
-    match push_claude_tmux(pid, session_id, socket_path, key_path, msg, tracked_input) {
-        Ok(()) => Ok(DeliveryStatus::Acked),
-        Err(tmux_err) if is_composer_occupied_error(&tmux_err) => Err(terminal_error(tmux_err)),
-        Err(tmux_err) => {
-            if !progress.possibly_written() && std::env::var_os("FL_WIRE_TMUX_BIN").is_none() {
-                let host_target = (!session_id.trim().is_empty())
-                    .then(|| session_id.trim().to_string())
-                    .filter(|id| resolve_live_host_session(id).is_some())
-                    .or_else(|| (pid != 0).then(|| tmux_pane_for_pid(pid)).flatten());
-                if let Some(target) = host_target {
-                    return deliver_via_tmux_paste_with_resolved_host(
-                        &target,
-                        &sanitize_for_paste(&format_push_message(msg)),
-                        TmuxPasteOptions {
-                            bracketed: true,
-                            verify_submission: true,
-                            session_id: Some(session_id).filter(|s| !s.trim().is_empty()),
-                            is_muse_route: false,
-                            is_claude_route: true,
-                            composer_style: ComposerStyle::Ruled,
-                        },
-                        None,
-                        None,
-                        None,
-                        tracked_input,
-                    )
-                    .map(|()| DeliveryStatus::Acked)
-                    .map_err(terminal_error);
-                }
-            }
-            Err(terminal_error(format!(
-                "{socket_err}; tmux fallback: {tmux_err}"
-            )))
+    let progress = TerminalInputProgress::default();
+    let mut armed = false;
+    let mut paste = |target: &str| {
+        if !armed {
+            armed = arm_native_submission(queue_guard)?;
         }
+        deliver_via_tmux_paste_with_resolved_host(
+            target,
+            &sanitize_for_paste(&format_push_message(msg)),
+            TmuxPasteOptions {
+                bracketed: true,
+                verify_submission: true,
+                session_id: Some(session_id).filter(|s| !s.trim().is_empty()),
+                is_muse_route: false,
+                is_claude_route: true,
+                composer_style: ComposerStyle::Ruled,
+            },
+            None,
+            None,
+            None,
+            Some(&progress),
+        )
+        .map(|()| DeliveryStatus::Acked)
+        .map_err(|detail| {
+            if progress.possibly_written() {
+                WirePushError::NativeSubmissionUnconfirmed(detail)
+            } else {
+                WirePushError::ClaudeTerminalRefused(detail)
+            }
+        })
+    };
+    let result = (|| {
+        let tmux_err = match claude_terminal_pane(pid, socket_path, key_path) {
+            Ok(pane) => match paste(&pane) {
+                Err(WirePushError::ClaudeTerminalRefused(detail))
+                    if !is_composer_occupied_error(&detail) =>
+                {
+                    detail
+                }
+                result => return result,
+            },
+            Err(detail) => detail,
+        };
+        if std::env::var_os("FL_WIRE_TMUX_BIN").is_none() {
+            let host_target = (!session_id.trim().is_empty())
+                .then(|| session_id.trim().to_string())
+                .filter(|id| resolve_live_host_session(id).is_some())
+                .or_else(|| (pid != 0).then(|| tmux_pane_for_pid(pid)).flatten());
+            if let Some(target) = host_target {
+                return paste(&target);
+            }
+        }
+        Err(WirePushError::ClaudeTerminalRefused(format!(
+            "{socket_err}; tmux fallback: {tmux_err}"
+        )))
+    })();
+    if matches!(&result, Err(WirePushError::ClaudeTerminalRefused(_))) {
+        clear_unwritten_native_submission(queue_guard, armed)?;
     }
+    result
 }
 
 fn push_claude_socket(
@@ -1179,7 +1191,7 @@ fn sanitize_for_paste(text: &str) -> String {
         .collect()
 }
 
-/// Paste `msg` into the tmux pane of a Claude session, while the session is idle.
+/// Find the terminal pane of a Claude session that is available for delivery.
 ///
 /// With a real `pid` the pane is the one whose process tree holds that pid
 /// ([`tmux_pane_for_pid`]); a pane recorded in the key or session record is never trusted on its
@@ -1188,16 +1200,11 @@ fn sanitize_for_paste(text: &str) -> String {
 /// result, and when the process-tree lookup finds nothing the paste is refused. Only `pid == 0`
 /// (tests and hand-registered routes) falls back to the recorded pane.
 ///
-/// The text is sanitised and pasted as a bracketed paste, so embedded newlines do not submit
-/// anything and the single trailing Enter does.
-fn push_claude_tmux(
+fn claude_terminal_pane(
     pid: u32,
-    session_id: &str,
     socket_path: &Path,
     key_path: Option<&Path>,
-    msg: &WireMessage,
-    progress: Option<&TerminalInputProgress>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let record = read_claude_session_record(pid, key_path);
     let pane = claude_live_pane(pid, record.as_ref(), || {
         read_claude_key(pid, socket_path, key_path)
@@ -1218,22 +1225,7 @@ fn push_claude_tmux(
             "session in pane {pane} is not idle; leaving the message pending"
         ));
     }
-    deliver_via_tmux_paste_with_resolved_host(
-        &pane,
-        &sanitize_for_paste(&format_push_message(msg)),
-        TmuxPasteOptions {
-            bracketed: true,
-            verify_submission: true,
-            session_id: Some(session_id).filter(|s| !s.trim().is_empty()),
-            is_muse_route: false,
-            is_claude_route: true,
-            composer_style: ComposerStyle::Ruled,
-        },
-        None,
-        None,
-        None,
-        progress,
-    )
+    Ok(pane)
 }
 
 /// The live tmux pane (`%<n>`) a Claude session runs in.
@@ -4542,7 +4534,7 @@ fn bound_claude_fresh_capture_requires_phase_specific_ownership() {
     assert!(check_bound_claude_input(&dialog, &keys, payload, BoundInputPhase::Submit).is_err());
 }
 
-/// Evidence from the first direct terminal attempt, including recovery Enter
+/// Evidence from a terminal attempt, including recovery Enter
 /// before the payload. A later refusal cannot undo an earlier possible write.
 #[derive(Default)]
 struct TerminalInputProgress(std::cell::Cell<bool>);
@@ -8775,16 +8767,10 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                     FailureStage::TransportError
                 });
                 // Keep discovery and the admission recheck even when an uncertain direct Codex
-                // submission or possible direct Claude input rules out another push.
+                // submission rules out another push.
                 let uncertain_direct_submission = msg.to.is_direct()
-                    && ((may_have_sent_keys && matches!(&entry.route, VendorRoute::Codex { .. }))
-                        || matches!(
-                            err,
-                            WirePushError::ClaudeDirectInput {
-                                may_have_written: true,
-                                ..
-                            }
-                        ));
+                    && may_have_sent_keys
+                    && matches!(&entry.route, VendorRoute::Codex { .. });
                 if recovery.is_none()
                     && routes.refresh_persona(&rcpt.recipient_name, home_override, now.clone())
                     && let Some(fresh) = routes.get(&rcpt.recipient_name).cloned()
@@ -10894,12 +10880,12 @@ mod tests {
     }
 
     /// A one-message store and its receipt for `to`, for the Claude fallback tests.
-    fn claude_fallback_msg(store: &MemStore, to: &str) -> WireMessage {
+    fn claude_fallback_msg(store: &impl MessageStore, to: &str) -> WireMessage {
         claude_fallback_msg_with(store, to, "fallback", "fallback body")
     }
 
     fn claude_fallback_msg_with(
-        store: &MemStore,
+        store: &impl MessageStore,
         to: &str,
         subject: &str,
         body: &str,
@@ -11291,6 +11277,7 @@ mod tests {
             let store = MemStore::default();
             let msg = claude_fallback_msg(&store, "synthetic-recipient-c");
 
+            enable_guard_for_test(&store, &store.list_wire_receipts(&msg.id).unwrap()[0]);
             let rcpt = dispatch_one(route, tmp.path(), &store, &msg);
             drop(refused_fixture);
             assert_eq!(rcpt.status, DeliveryStatus::Acked, "{case}");
@@ -11301,6 +11288,95 @@ mod tests {
             assert!(pasted.contains("fallback body"), "{case}: {pasted}");
             assert!(pasted.contains("synthetic-sender"), "{case}: {pasted}");
         }
+    }
+
+    #[test]
+    fn claude_terminal_delivery_on_schema_10_defers_without_mutating_the_inbox() {
+        use fl_core::agent::{AreaRecord, RegistryEvent, RegistryEventKind};
+        use fl_core::store::AgentRegistry;
+        use fl_store::ferrostore::FerroStore;
+
+        let _tmux_lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let (tmux_bin, tmux_out, _) = write_fake_tmux(tmp.path(), true);
+        let _env = EnvGuard::set("FL_WIRE_TMUX_BIN", &tmux_bin);
+        let route = claude_route_with_record(
+            tmp.path(),
+            tmp.path().join("gone.sock"),
+            "idle",
+            "Wendy:@6.%12",
+        );
+
+        let at = At::from_unix_millis(1);
+        let store = FerroStore::open(tmp.path().join("wire.fls")).unwrap();
+        let parent = AreaRecord::new("parent", None, "fixture", at.clone(), "fixture").unwrap();
+        let mut child = AreaRecord::new("child", None, "fixture", at.clone(), "fixture").unwrap();
+        child.parent = Some("parent".into());
+        let event = |sequence, area| RegistryEvent {
+            event_id: fl_core::ids::seq_iri(sequence),
+            at: at.clone(),
+            by: "fixture".into(),
+            kind: RegistryEventKind::AreaUpsert(area),
+        };
+        store
+            .import_registry_events(&[event(1, parent), event(2, child)])
+            .unwrap();
+
+        let recipient = "synthetic-recipient-c";
+        let msg = claude_fallback_msg(&store, recipient);
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit(recipient, route, At::from_unix_millis(10));
+        let mut report = DispatchReport {
+            allow_queue_guard_raise: Some(false),
+            ..DispatchReport::default()
+        };
+        let now = At::from_unix_millis(20);
+        let (updates, _) = dispatch_message_selected_with_status(
+            &store,
+            &mut routes,
+            Some(tmp.path()),
+            &msg,
+            now.clone(),
+            Some(recipient),
+            &mut report,
+            None,
+            None,
+            None,
+            dispatch_to_route_for_recipient_with_push_error,
+        );
+
+        assert!(updates.is_empty());
+        assert!(report.queue_guard_deferred.is_some());
+        let commands = fs::read_to_string(tmux_out).unwrap_or_default();
+        assert!(!commands.contains("paste-buffer") && !commands.contains("send-keys"));
+        assert_eq!(
+            store.format_version().unwrap(),
+            Some(fl_store::FORMAT_WITH_AREA_PARENT)
+        );
+
+        let unread = store
+            .list_wire_inbox(&WireFilter {
+                recipient: Some(recipient.into()),
+                unread_only: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(unread[0].message.id, msg.id);
+        let receipt = store.list_wire_receipts(&msg.id).unwrap().remove(0);
+        assert_eq!(receipt.status, DeliveryStatus::Pending);
+        assert_eq!(receipt.attempts, 0);
+        assert!(!store.wire_queue_guarded(&receipt).unwrap());
+        let acked = store
+            .update_wire_receipt_for_recipient_id(
+                &msg.id,
+                &receipt.recipient_id,
+                DeliveryStatus::Acked,
+                false,
+                now,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(acked.acked_at.is_some());
     }
 
     thread_local! {
@@ -11420,7 +11496,9 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn claude_direct_host_write_uncertainty_cannot_reach_second_terminal() {
+    fn claude_host_write_uncertainty_cannot_reach_second_terminal() {
+        use fl_core::agent::{AgentRole, RegisterAgentArgs};
+        use fl_core::store::AgentRegistry;
         use fl_host_proto::{
             ChildRecord, ChildState, ControllerLease, ExtensionLimits, ExtensionRefusal,
             ExtensionRequest, ExtensionResponse, HostConfig, HostEndpoint, HostInstance,
@@ -11434,6 +11512,7 @@ mod tests {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum FirstInput {
             NotWritten,
+            BothNotWritten,
             NotWrittenThenOpaqueAlternate,
             StaleEpoch,
             OpaquePayload,
@@ -11449,13 +11528,15 @@ mod tests {
         let _no_tmux_override = EnvGuard::remove("FL_WIRE_TMUX_BIN");
         let _no_transcript_discovery =
             EnvGuard::set("FL_WIRE_DISABLE_HOST_DISCOVERY", Path::new("1"));
-        for first_input in [
-            FirstInput::NotWritten,
-            FirstInput::NotWrittenThenOpaqueAlternate,
-            FirstInput::StaleEpoch,
-            FirstInput::OpaquePayload,
-            FirstInput::OpaqueRecoveryEnter,
-            FirstInput::WrittenPayloadThenRefusedEnter,
+        for (first_input, group) in [
+            (FirstInput::NotWritten, false),
+            (FirstInput::BothNotWritten, false),
+            (FirstInput::NotWrittenThenOpaqueAlternate, false),
+            (FirstInput::StaleEpoch, false),
+            (FirstInput::OpaquePayload, false),
+            (FirstInput::OpaqueRecoveryEnter, false),
+            (FirstInput::WrittenPayloadThenRefusedEnter, false),
+            (FirstInput::OpaquePayload, true),
         ] {
             let tmp = TempDir::new().unwrap();
             fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -11576,6 +11657,7 @@ mod tests {
                                                 if session == FIRST {
                                                     match first_input {
                                                         FirstInput::NotWritten
+                                                        | FirstInput::BothNotWritten
                                                         | FirstInput::NotWrittenThenOpaqueAlternate => {
                                                             (false, refusal)
                                                         }
@@ -11600,6 +11682,8 @@ mod tests {
                                                         FirstInput::WrittenPayloadThenRefusedEnter =>
                                                             (true, written),
                                                     }
+                                                } else if first_input == FirstInput::BothNotWritten {
+                                                    (false, refusal)
                                                 } else if first_input
                                                     == FirstInput::NotWrittenThenOpaqueAlternate
                                                 {
@@ -11647,14 +11731,54 @@ mod tests {
                 key_path: Some(tmp.path().join("missing.key")),
             };
             let store = MemStore::default();
-            let msg = claude_fallback_msg(&store, "synthetic-recipient-c");
+            let msg = if group {
+                for name in ["synthetic-recipient-c", "bystander"] {
+                    store
+                        .register_agent(RegisterAgentArgs {
+                            display_name: name.into(),
+                            email: None,
+                            project: "fixture".into(),
+                            role: AgentRole::Assistant,
+                            extra_areas: vec![],
+                            create_area: true,
+                            replace: false,
+                            at: At::from_unix_millis(1),
+                            by: "fixture".into(),
+                        })
+                        .unwrap();
+                }
+                store
+                    .send_wire(SendWireArgs {
+                        id: None,
+                        sender_id: None,
+                        sender_name: "synthetic-sender".into(),
+                        sender_host: None,
+                        to: WireAddress::All,
+                        kind: MessageKind::Mail,
+                        urgency: MessageUrgency::Normal,
+                        durable: true,
+                        subject: "fallback".into(),
+                        body: "fallback body".into(),
+                        reply_to: None,
+                        thread_id: None,
+                        deadline_at: None,
+                        at: At::from_unix_millis(10),
+                    })
+                    .unwrap()
+                    .0
+            } else {
+                claude_fallback_msg(&store, "synthetic-recipient-c")
+            };
+            let mut report = DispatchReport {
+                allow_queue_guard_raise: Some(true),
+                ..DispatchReport::default()
+            };
             let keys = vec![format!("host:{FIRST}")];
             if first_input == FirstInput::OpaqueRecoveryEnter {
                 record_unconfirmed_wire_delivery(&keys, "earlier-fixture", EARLIER);
             }
             let mut routes = RouteTable::default();
             routes.upsert("synthetic-recipient-c", route, At::from_unix_millis(10));
-            let mut observed_possible_write = None;
             let (updated, _) = dispatch_message_selected_with_status(
                 &store,
                 &mut routes,
@@ -11662,26 +11786,11 @@ mod tests {
                 &msg,
                 At::from_unix_millis(20),
                 Some("synthetic-recipient-c"),
-                &mut DispatchReport::default(),
+                &mut report,
                 None,
                 None,
                 None,
-                |route, persona, msg, guard, native_refusal| {
-                    let result = dispatch_to_route_for_recipient_with_push_error(
-                        route,
-                        persona,
-                        msg,
-                        guard,
-                        native_refusal,
-                    );
-                    if let Err(WirePushError::ClaudeDirectInput {
-                        may_have_written, ..
-                    }) = &result
-                    {
-                        observed_possible_write = Some(*may_have_written);
-                    }
-                    result
-                },
+                dispatch_to_route_for_recipient_with_push_error,
             );
             assert_eq!(updated.len(), 1);
             let receipt = &updated[0];
@@ -11695,11 +11804,42 @@ mod tests {
                 .map(|(session, _, input_observed)| (session.as_str(), *input_observed))
                 .collect();
             assert_eq!(receipt.attempts, 1);
-            let expected_possible_write = match first_input {
-                FirstInput::NotWritten | FirstInput::StaleEpoch => None,
-                _ => Some(true),
-            };
-            assert_eq!(observed_possible_write, expected_possible_write);
+            let unconfirmed = matches!(
+                first_input,
+                FirstInput::NotWrittenThenOpaqueAlternate
+                    | FirstInput::OpaquePayload
+                    | FirstInput::OpaqueRecoveryEnter
+                    | FirstInput::WrittenPayloadThenRefusedEnter
+            );
+            // Successful receipt updates keep the local evidence until prune.
+            assert_eq!(
+                store.wire_queue_guarded(receipt).unwrap(),
+                first_input != FirstInput::BothNotWritten
+            );
+            assert_eq!(report.queue_guard_hold.is_some(), unconfirmed);
+            assert_eq!(report.route_dispatch_calls, 1);
+            if unconfirmed {
+                // An unresolved receipt must be safe even after the route is replaced.
+                routes.upsert_explicit(
+                    "synthetic-recipient-c",
+                    codex_route("replacement-thread"),
+                    At::from_unix_millis(30),
+                );
+                let (updates, _) = dispatch_message_selected_with_status(
+                    &store,
+                    &mut routes,
+                    Some(tmp.path()),
+                    &msg,
+                    At::from_unix_millis(31),
+                    Some("synthetic-recipient-c"),
+                    &mut DispatchReport::default(),
+                    None,
+                    None,
+                    None,
+                    |_, _, _, _, _| panic!("uncertain delivery must not reach a replacement route"),
+                );
+                assert!(updates.is_empty());
+            }
             match first_input {
                 FirstInput::NotWritten | FirstInput::StaleEpoch => {
                     assert_eq!(trace, [(FIRST, false), (SECOND, true), (SECOND, true)]);
@@ -11709,6 +11849,10 @@ mod tests {
                     );
                     assert_eq!(writes[2].1.as_slice(), b"\r");
                     assert_eq!(receipt.status, DeliveryStatus::Acked);
+                }
+                FirstInput::BothNotWritten => {
+                    assert_eq!(trace, [(FIRST, false), (SECOND, false)]);
+                    assert_eq!(receipt.status, DeliveryStatus::Pending);
                 }
                 FirstInput::NotWrittenThenOpaqueAlternate => {
                     assert_eq!(trace, [(FIRST, false), (SECOND, true)]);
@@ -11823,6 +11967,7 @@ mod tests {
             "first\r\n!rm -rf x\n\x1b[201~/exit\x03\x15\tkept\x7f",
         );
 
+        enable_guard_for_test(&store, &store.list_wire_receipts(&msg.id).unwrap()[0]);
         let rcpt = dispatch_one(route, tmp.path(), &store, &msg);
         assert_eq!(rcpt.status, DeliveryStatus::Acked);
         let pasted = fs::read_to_string(&tmux_stdin).unwrap();
@@ -11855,6 +12000,7 @@ mod tests {
         let store = MemStore::default();
         let msg = claude_fallback_msg(&store, "synthetic-recipient-c");
 
+        enable_guard_for_test(&store, &store.list_wire_receipts(&msg.id).unwrap()[0]);
         let rcpt = dispatch_one(route, tmp.path(), &store, &msg);
         assert_eq!(rcpt.status, DeliveryStatus::Pending);
         let cmds = fs::read_to_string(&tmux_out).unwrap();
@@ -11887,6 +12033,7 @@ mod tests {
             };
             let store = MemStore::default();
             let msg = claude_fallback_msg(&store, "synthetic-recipient-c");
+            enable_guard_for_test(&store, &store.list_wire_receipts(&msg.id).unwrap()[0]);
             let rcpt = dispatch_one(route, tmp, &store, &msg);
             (
                 rcpt.status,

@@ -3007,8 +3007,7 @@ impl HubState {
                     || (dispatch == ObservedPromptDispatch::ClaudeAccepted
                         && flight.has_dispatch_uncertainty())
                     || (dispatch == ObservedPromptDispatch::Generic
-                        && (flight.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed
-                            || unconfirmed_origin.is_some()))
+                        && (flight.has_dispatch_uncertainty() || unconfirmed_origin.is_some()))
                 {
                     flight.record_overlapping_dispatch(dispatch, unconfirmed_origin);
                     return;
@@ -3695,6 +3694,67 @@ mod tests {
         }];
         assert!(state.is_session_busy_from_observation("canonical", Some(&turns)));
         assert!(state.prompt_queues.lock().unwrap().in_flight["canonical"].unknown_overridden);
+    }
+
+    #[test]
+    fn successful_owner_override_keeps_direct_and_queued_antigravity_uncertainty() {
+        for origin in [UnconfirmedOrigin::Direct, UnconfirmedOrigin::Queued] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            let queue_item = if origin == UnconfirmedOrigin::Queued {
+                let (item, _) = state.enqueue_session_prompt(
+                    "raw",
+                    None,
+                    "unconfirmed".into(),
+                    "unconfirmed".into(),
+                    "owner".into(),
+                    vec![],
+                );
+                let (_, claim) = state
+                    .claim_queued_for_dispatch("canonical", "raw", &item.id, false)
+                    .unwrap();
+                state.finish_queued_prompt(
+                    "raw",
+                    &item.id,
+                    Err(fl_wire::dispatcher::PushError::Failed("unknown".into())),
+                );
+                state.mark_antigravity_delivery_unconfirmed("canonical", origin);
+                state.associate_unconfirmed_queue("canonical", "raw", &item.id);
+                claim.finish();
+                Some(item)
+            } else {
+                state.mark_antigravity_delivery_unconfirmed("canonical", origin);
+                None
+            };
+            let older = state.prompt_queues.lock().unwrap().in_flight["canonical"].clone();
+            assert!(older.has_dispatch_uncertainty());
+
+            // A successful Send Now goes through the ordinary Generic observation path.
+            state.mark_session_in_flight_from_observation("canonical", Some(&[]));
+            let flight = state.prompt_queues.lock().unwrap().in_flight["canonical"].clone();
+            assert!(flight.unknown_overridden);
+            assert_eq!(
+                flight.direct_unconfirmed.map(|evidence| evidence.id),
+                older.direct_unconfirmed.map(|evidence| evidence.id)
+            );
+            if let Some(item) = queue_item {
+                assert_eq!(
+                    state.session_queue("raw")[0].delivery_state,
+                    QueuedDeliveryState::Unconfirmed
+                );
+                state.remove_queued_prompt("raw", &item.id).unwrap();
+            }
+            let reply = TranscriptTurn {
+                index: 0,
+                role: "assistant".into(),
+                content: "reply to the later prompt".into(),
+                thinking: None,
+                tool_calls: vec![],
+                created_at: None,
+            };
+            assert!(state.is_session_busy_from_observation("canonical", Some(&[reply])));
+            assert!(state.session_in_flight_unconfirmed("canonical"));
+        }
     }
 
     #[test]
