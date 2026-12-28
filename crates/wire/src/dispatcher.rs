@@ -2195,11 +2195,12 @@ fn reset_agy_cascade_in_place(
     ls_address: &Option<String>,
     csrf_token: &Option<String>,
 ) -> Result<bool, String> {
-    let endpoint = crate::identity::checked_agy_writable_endpoint(
+    let endpoint = crate::identity::admit_agy_writable_endpoint(
         conversation_id,
         ls_address.as_deref(),
         csrf_token.as_deref(),
         "reset",
+        None,
     );
     // Only an explicitly isolated mock may run the /clear command without a native pair.
     #[cfg(feature = "wire-test-isolation")]
@@ -2209,14 +2210,14 @@ fn reset_agy_cascade_in_place(
     {
         return Ok(false);
     }
-    let (port, csrf) = endpoint?;
+    let endpoint = endpoint?;
     validate_agy_conversation_id(conversation_id)?;
     agy_control::revert_to_start(
-        port,
-        csrf,
+        endpoint.port(),
+        endpoint.token(),
         conversation_id,
         parse_default_plan_model,
-        check_agy_rpc_target,
+        |target| endpoint.check_target(target),
     )?;
     truncate_agy_transcripts(conversation_id)?;
     Ok(true)
@@ -2581,13 +2582,19 @@ pub fn run_interrupt(plan: &InterruptPlan) -> Result<(), String> {
             ls_address,
             csrf_token,
         } => {
-            let (port, csrf) = crate::identity::checked_agy_writable_endpoint(
+            let endpoint = crate::identity::admit_agy_writable_endpoint(
                 conversation_id,
                 ls_address.as_deref(),
                 csrf_token.as_deref(),
                 "interrupt",
+                None,
             )?;
-            agy_control::cancel_invocation(port, csrf, conversation_id, check_agy_rpc_target)
+            agy_control::cancel_invocation(
+                endpoint.port(),
+                endpoint.token(),
+                conversation_id,
+                |target| endpoint.check_target(target),
+            )
         }
     }
 }

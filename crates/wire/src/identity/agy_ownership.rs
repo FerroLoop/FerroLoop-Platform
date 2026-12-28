@@ -1,6 +1,6 @@
 //! Bind the Antigravity conversation's presence lock to its own loopback listener.
 
-use std::path::Path;
+use std::{io, net::SocketAddr, path::Path};
 
 use ferrohost_antigravity_route_evidence::control::checked_endpoint;
 
@@ -23,50 +23,148 @@ pub fn checked_agy_writable_endpoint<'a>(
     token: Option<&'a str>,
     operation: &str,
 ) -> Result<(u16, &'a str), String> {
-    checked_agy_writable_endpoint_for_home(conversation_id, address, token, operation, None)
+    let endpoint = admit_agy_writable_endpoint(conversation_id, address, token, operation, None)?;
+    Ok((endpoint.port(), endpoint.token()))
 }
 
-/// Verify a writable route in the specified vendor home, when the caller uses one.
-pub fn checked_agy_writable_endpoint_for_home<'a>(
+/// A registered endpoint bound to the observed native owner for one operation.
+pub struct AgyWritableEndpoint<'a> {
+    port: u16,
+    token: &'a str,
+    owner: EndpointOwner,
+}
+
+enum EndpointOwner {
+    #[cfg(target_os = "linux")]
+    Native {
+        home: PathBuf,
+        conversation_id: String,
+        proof: ListenerOwner,
+    },
+    #[cfg(feature = "wire-test-isolation")]
+    Isolated,
+}
+
+impl<'a> AgyWritableEndpoint<'a> {
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn token(&self) -> &'a str {
+        self.token
+    }
+
+    /// Revalidate the original listener, lock, and process incarnation before dialing or writing.
+    pub fn check_target(&self, target: &SocketAddr) -> io::Result<()> {
+        if *target != SocketAddr::from(([127, 0, 0, 1], self.port)) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "antigravity language-server destination changed",
+            ));
+        }
+        match &self.owner {
+            #[cfg(target_os = "linux")]
+            EndpointOwner::Native {
+                home,
+                conversation_id,
+                proof,
+            } => {
+                if listener_owner(home, conversation_id, self.port).as_ref() == Some(proof) {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "antigravity could not revalidate the original conversation's language-server owner",
+                    ))
+                }
+            }
+            #[cfg(feature = "wire-test-isolation")]
+            EndpointOwner::Isolated => crate::test_isolation::ensure_tcp(target),
+            #[cfg(not(any(target_os = "linux", feature = "wire-test-isolation")))]
+            _ => unreachable!("Antigravity endpoint admission requires owner evidence"),
+        }
+    }
+}
+
+/// Capture the exact native owner in the caller's vendor home.
+pub fn admit_agy_writable_endpoint<'a>(
     conversation_id: &str,
     address: Option<&str>,
     token: Option<&'a str>,
     operation: &str,
     home_override: Option<&Path>,
-) -> Result<(u16, &'a str), String> {
+) -> Result<AgyWritableEndpoint<'a>, String> {
     let (port, token) = checked_endpoint(address, token, operation)?;
+    let owner = native_endpoint_owner(conversation_id, port, home_override);
     #[cfg(feature = "wire-test-isolation")]
-    if crate::test_isolation::is_enabled() {
-        crate::test_isolation::ensure_tcp(&std::net::SocketAddr::from(([127, 0, 0, 1], port)))
-            .map_err(|err| err.to_string())?;
-        return Ok((port, token));
-    }
-    let home = home_override
-        .map(Path::to_path_buf)
-        .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from));
-    let owner = home.and_then(|home| live_owner(&home, conversation_id, port));
-    if owner.is_none() {
-        return Err(format!(
+    let owner = owner.or_else(|| {
+        crate::test_isolation::is_enabled()
+            .then(|| {
+                crate::test_isolation::ensure_tcp(&SocketAddr::from(([127, 0, 0, 1], port)))
+                    .ok()
+                    .map(|()| EndpointOwner::Isolated)
+            })
+            .flatten()
+    });
+    let owner = owner.ok_or_else(|| {
+        format!(
             "antigravity {operation} could not verify the exact conversation's language-server owner"
-        ));
+        )
+    })?;
+    Ok(AgyWritableEndpoint { port, token, owner })
+}
+
+fn native_endpoint_owner(
+    conversation_id: &str,
+    port: u16,
+    home_override: Option<&Path>,
+) -> Option<EndpointOwner> {
+    #[cfg(target_os = "linux")]
+    {
+        let home = home_override
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
+        let proof = listener_owner(&home, conversation_id, port)?;
+        Some(EndpointOwner::Native {
+            home,
+            conversation_id: conversation_id.to_owned(),
+            proof,
+        })
     }
-    Ok((port, token))
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (conversation_id, port, home_override);
+        None
+    }
 }
 
 pub(super) fn live_owner(home: &Path, conversation_id: &str, port: u16) -> Option<u32> {
     #[cfg(target_os = "linux")]
     {
-        let owner = PresenceOwner::read(home, conversation_id)?;
-        if !owner.owns_listener(port) {
-            return None;
-        }
-        (PresenceOwner::read(home, conversation_id)? == owner).then_some(owner.pid)
+        Some(listener_owner(home, conversation_id, port)?.presence.pid)
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (home, conversation_id, port);
         None
     }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(PartialEq, Eq)]
+struct ListenerOwner {
+    presence: PresenceOwner,
+    listener_inodes: BTreeSet<u64>,
+}
+
+#[cfg(target_os = "linux")]
+fn listener_owner(home: &Path, conversation_id: &str, port: u16) -> Option<ListenerOwner> {
+    let presence = PresenceOwner::read(home, conversation_id)?;
+    let listener_inodes = presence.listener_inodes(port)?;
+    (PresenceOwner::read(home, conversation_id)? == presence).then_some(ListenerOwner {
+        presence,
+        listener_inodes,
+    })
 }
 
 /// Return an address and token from a process in the exact live conversation's tree.
@@ -125,6 +223,8 @@ pub(super) fn recover_endpoint(
 struct PresenceOwner {
     pid: u32,
     start_time: u64,
+    lock_device: u64,
+    lock_inode: u64,
 }
 
 #[cfg(target_os = "linux")]
@@ -142,21 +242,22 @@ impl PresenceOwner {
         // A replaced path does not identify the lock we just observed.
         let current = fs::symlink_metadata(path).ok()?;
         (current.is_file() && current.ino() == metadata.ino() && current.dev() == metadata.dev())
-            .then_some(Self { pid, start_time })
+            .then_some(Self {
+                pid,
+                start_time,
+                lock_device: metadata.dev(),
+                lock_inode: metadata.ino(),
+            })
     }
 
-    fn owns_listener(&self, port: u16) -> bool {
+    fn listener_inodes(&self, port: u16) -> Option<BTreeSet<u64>> {
         // /proc/net/tcp is in the network namespace where the request will dial.
-        let Ok(tcp) = fs::read_to_string("/proc/net/tcp") else {
-            return false;
-        };
+        let tcp = fs::read_to_string("/proc/net/tcp").ok()?;
         let inodes = loopback_listener_inodes(&tcp, port);
         if inodes.is_empty() || !proc_alive_matching_start(self.pid, Some(self.start_time)) {
-            return false;
+            return None;
         }
-        let Ok(fds) = fs::read_dir(format!("/proc/{}/fd", self.pid)) else {
-            return false;
-        };
+        let fds = fs::read_dir(format!("/proc/{}/fd", self.pid)).ok()?;
         let owned_inodes: BTreeSet<_> = fds
             .flatten()
             .filter_map(|fd| {
@@ -169,8 +270,9 @@ impl PresenceOwner {
             })
             .collect();
         // Even when a port is shared, no connection may land on a different owner.
-        inodes.is_subset(&owned_inodes)
-            && proc_alive_matching_start(self.pid, Some(self.start_time))
+        (inodes.is_subset(&owned_inodes)
+            && proc_alive_matching_start(self.pid, Some(self.start_time)))
+        .then_some(inodes)
     }
 }
 
@@ -270,6 +372,98 @@ mod tests {
 
         drop(lock);
         assert_eq!(live_owner(home.path(), "own-conversation", own_port), None);
+    }
+
+    #[test]
+    fn revert_refuses_retry_after_the_exact_presence_lock_is_replaced() {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+
+        let home = TempDir::new().unwrap();
+        let conversation_id = "revert-lock-fixture";
+        let lock = hold_conversation(home.path(), conversation_id);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let evidence = native_endpoint_owner(conversation_id, address.port(), Some(home.path()))
+            .expect("real Linux listener and lock proof");
+        let endpoint = AgyWritableEndpoint {
+            port: address.port(),
+            token: "fixture-token",
+            owner: evidence,
+        };
+
+        let server = listener.try_clone().unwrap();
+        server.set_nonblocking(true).unwrap();
+        let worker = std::thread::spawn(move || {
+            for (method, status, body) in [
+                ("RevertToCascadeStep", 400, "plan model not specified"),
+                ("GetCascadeModelConfigData", 200, "alternate"),
+            ] {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let mut stream = loop {
+                    match server.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "missing native request");
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(err) => panic!("cannot accept native request: {err}"),
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.contains(method), "{line:?}");
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.strip_prefix("Content-Length: ") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let mut replacement_lock = None;
+        let result = ferrohost_antigravity_connect_rpc::control::revert_to_start(
+            endpoint.port(),
+            endpoint.token(),
+            conversation_id,
+            |body| {
+                assert_eq!(body, "alternate");
+                // Unlink while still holding the original inode so its replacement must differ.
+                fs::remove_file(presence_lock_path(home.path(), conversation_id).unwrap()).unwrap();
+                replacement_lock = Some(hold_conversation(home.path(), conversation_id));
+                drop(lock);
+                assert!(
+                    native_endpoint_owner(conversation_id, address.port(), Some(home.path()))
+                        .is_some()
+                );
+                Some(body.to_owned())
+            },
+            |target| endpoint.check_target(target),
+        );
+        worker.join().unwrap();
+        assert!(result.unwrap_err().contains("revalidate the original"));
+        assert!(replacement_lock.is_some());
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]

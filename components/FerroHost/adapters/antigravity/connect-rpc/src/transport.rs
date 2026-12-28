@@ -113,15 +113,148 @@ fn read_agy_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Vec<u8
     out
 }
 
+fn read_complete_agy_body(
+    reader: &mut impl BufRead,
+    content_length: Option<usize>,
+    chunked: bool,
+    max_bytes: usize,
+) -> io::Result<Vec<u8>> {
+    let invalid = |detail| io::Error::new(io::ErrorKind::InvalidData, detail);
+    let mut body = Vec::new();
+    if chunked {
+        loop {
+            let mut line = String::new();
+            read_bounded_agy_line(reader, &mut line)?;
+            let size = line
+                .strip_suffix("\r\n")
+                .and_then(|line| line.split(';').next())
+                .and_then(|size| usize::from_str_radix(size.trim(), 16).ok())
+                .ok_or_else(|| invalid("incomplete or invalid chunk size"))?;
+            if size == 0 {
+                let mut trailer_bytes = 0;
+                loop {
+                    line.clear();
+                    trailer_bytes += read_bounded_agy_line(reader, &mut line)?;
+                    if line == "\r\n" {
+                        return Ok(body);
+                    }
+                    if !line.ends_with("\r\n") || trailer_bytes > MAX_AGY_HEADER_SECTION_BYTES {
+                        return Err(invalid("incomplete or oversized chunk trailers"));
+                    }
+                }
+            }
+            let Some(end) = body.len().checked_add(size).filter(|end| *end <= max_bytes) else {
+                return Err(invalid("response body exceeds its limit"));
+            };
+            let start = body.len();
+            body.resize(end, 0);
+            reader.read_exact(&mut body[start..])?;
+            let mut boundary = [0; 2];
+            reader.read_exact(&mut boundary)?;
+            if boundary != *b"\r\n" {
+                return Err(invalid("invalid chunk boundary"));
+            }
+        }
+    }
+    if let Some(size) = content_length {
+        if size > max_bytes {
+            return Err(invalid("response body exceeds its limit"));
+        }
+        body.resize(size, 0);
+        reader.read_exact(&mut body)?;
+    } else {
+        reader.take(max_bytes as u64 + 1).read_to_end(&mut body)?;
+        if body.len() > max_bytes {
+            return Err(invalid("response body exceeds its limit"));
+        }
+    }
+    Ok(body)
+}
+
+#[derive(Clone, Copy)]
+enum ResponseMode {
+    Bounded,
+    Complete,
+    #[cfg(feature = "trajectory-delete")]
+    StatusOnly,
+}
+
 /// POST a JSON body to `127.0.0.1:port`, returning the status code, status line, and body.
-/// `check_target` runs before the connection is opened so the caller can enforce its policy.
+/// `check_target` runs before connecting and again before sending any request bytes.
 pub fn post_loopback(
     port: u16,
     csrf: &str,
     procedure: &str,
     body: &str,
     limits: Limits,
-    check_target: impl FnOnce(&SocketAddr) -> io::Result<()>,
+    check_target: impl Fn(&SocketAddr) -> io::Result<()>,
+) -> Result<(u16, String, String), String> {
+    post(
+        port,
+        Some(csrf),
+        procedure,
+        body,
+        limits,
+        ResponseMode::Bounded,
+        check_target,
+    )
+}
+
+/// Send a mutating RPC whose response must be complete before confirmation.
+pub(crate) fn post_control(
+    port: u16,
+    csrf: &str,
+    procedure: &str,
+    body: &str,
+    limits: Limits,
+    check_target: impl Fn(&SocketAddr) -> io::Result<()>,
+) -> Result<(u16, String, String), String> {
+    post(
+        port,
+        Some(csrf),
+        procedure,
+        body,
+        limits,
+        ResponseMode::Complete,
+        check_target,
+    )
+}
+
+/// Send a Connect RPC and read only its HTTP status and headers.
+#[cfg(feature = "trajectory-delete")]
+pub(crate) fn post_connect_status(
+    port: u16,
+    csrf: Option<&str>,
+    procedure: &str,
+    body: &str,
+    timeout: Duration,
+    check_target: impl Fn(&SocketAddr) -> io::Result<()>,
+) -> Result<u16, String> {
+    let limits = Limits {
+        timeout,
+        overall_timeout: timeout,
+        max_body_bytes: 0,
+    };
+    post(
+        port,
+        csrf,
+        procedure,
+        body,
+        limits,
+        ResponseMode::StatusOnly,
+        check_target,
+    )
+    .map(|(code, _, _)| code)
+}
+
+fn post(
+    port: u16,
+    csrf: Option<&str>,
+    procedure: &str,
+    body: &str,
+    limits: Limits,
+    mode: ResponseMode,
+    check_target: impl Fn(&SocketAddr) -> io::Result<()>,
 ) -> Result<(u16, String, String), String> {
     let Limits {
         timeout,
@@ -132,33 +265,47 @@ pub fn post_loopback(
     let host = format!("127.0.0.1:{port}");
     // `procedure` and `csrf` are written into the request line and a header: a CR, LF or space
     // would end that field and let the caller add headers or a second request.
-    for (what, value) in [("procedure", procedure), ("csrf token", csrf)] {
-        if value.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+    for (what, value) in [("procedure", Some(procedure)), ("csrf token", csrf)] {
+        if value.is_some_and(|v| v.bytes().any(|b| b.is_ascii_control() || b == b' ')) {
             return Err(format!(
                 "antigravity revert {what} is not a single header-safe token"
             ));
         }
     }
+    let csrf_header = csrf.map_or_else(String::new, |csrf| {
+        format!("x-codeium-csrf-token: {csrf}\r\n")
+    });
+    let protocol_header = match mode {
+        #[cfg(feature = "trajectory-delete")]
+        ResponseMode::StatusOnly => "Connect-Protocol-Version: 1\r\n",
+        _ => "",
+    };
+    let strict = !matches!(mode, ResponseMode::Bounded);
     let request = format!(
         "POST {procedure} HTTP/1.1\r\n\
          Host: {host}\r\n\
          Content-Type: application/json\r\n\
          Content-Length: {}\r\n\
          Connection: close\r\n\
-         x-codeium-csrf-token: {csrf}\r\n\
-         \r\n\
+         {protocol_header}{csrf_header}\r\n\
          {body}",
         body.len()
     );
     let target = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let operation_timeout = || {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            Err("antigravity request deadline exceeded".to_string())
+        } else {
+            Ok(timeout.min(remaining))
+        }
+    };
     check_target(&target).map_err(|e| e.to_string())?;
-    let mut stream = TcpStream::connect_timeout(&target, timeout)
+    let mut stream = TcpStream::connect_timeout(&target, operation_timeout()?)
         .map_err(|err| format!("antigravity revert connect to {host} failed: {err}"))?;
+    check_target(&target).map_err(|e| e.to_string())?;
     stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|err| format!("antigravity revert read timeout failed: {err}"))?;
-    stream
-        .set_write_timeout(Some(timeout))
+        .set_write_timeout(Some(operation_timeout()?))
         .map_err(|err| format!("antigravity revert write timeout failed: {err}"))?;
     stream
         .write_all(request.as_bytes())
@@ -173,11 +320,12 @@ pub fn post_loopback(
     read_bounded_agy_line(&mut reader, &mut status)
         .map_err(|err| format!("antigravity revert read from {host} failed: {err}"))?;
     // A server that closes without answering is not an HTTP "status 0".
-    if status
-        .split_whitespace()
-        .nth(1)
-        .and_then(|raw| raw.parse::<u16>().ok())
-        .is_none()
+    let mut status_fields = status.split_whitespace();
+    let protocol = status_fields.next();
+    let code = status_fields.next().and_then(|raw| raw.parse::<u16>().ok());
+    if code.is_none()
+        || (strict
+            && (!matches!(protocol, Some("HTTP/1.1" | "HTTP/1.0")) || !status.ends_with("\r\n")))
     {
         return Err(format!(
             "antigravity revert read from {host} returned no valid HTTP status line"
@@ -189,8 +337,18 @@ pub fn post_loopback(
     loop {
         let mut line = String::new();
         match read_bounded_agy_line(&mut reader, &mut line) {
+            Ok(0) if strict => {
+                return Err(format!(
+                    "antigravity response from {host} has incomplete headers"
+                ));
+            }
             Ok(0) => break,
             Ok(read) => {
+                if strict && !line.ends_with("\r\n") {
+                    return Err(format!(
+                        "antigravity response from {host} has incomplete headers"
+                    ));
+                }
                 header_bytes += read;
                 if header_bytes > MAX_AGY_HEADER_SECTION_BYTES {
                     return Err(format!(
@@ -204,11 +362,23 @@ pub fn post_loopback(
                     let name = name.trim();
                     let value = value.trim();
                     if name.eq_ignore_ascii_case("content-length") {
-                        content_length = value.parse::<usize>().ok();
-                    } else if name.eq_ignore_ascii_case("transfer-encoding")
-                        && value.to_ascii_lowercase().contains("chunked")
-                    {
-                        is_chunked = true;
+                        let length = value.parse::<usize>().ok();
+                        if strict
+                            && (length.is_none()
+                                || content_length.is_some_and(|seen| Some(seen) != length))
+                        {
+                            return Err(format!(
+                                "antigravity response from {host} has invalid content length"
+                            ));
+                        }
+                        content_length = length;
+                    } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                        if strict && (!value.eq_ignore_ascii_case("chunked") || is_chunked) {
+                            return Err(format!(
+                                "antigravity response from {host} has unsupported transfer encoding"
+                            ));
+                        }
+                        is_chunked |= value.to_ascii_lowercase().contains("chunked");
                     }
                 }
             }
@@ -218,10 +388,23 @@ pub fn post_loopback(
             Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
                 return Err(format!("antigravity revert read from {host} failed: {err}"));
             }
+            Err(err) if strict => {
+                return Err(format!("antigravity revert read from {host} failed: {err}"));
+            }
             Err(_) => break,
         }
     }
-    let resp_bytes = if is_chunked {
+    if strict && is_chunked && content_length.is_some() {
+        return Err(format!(
+            "antigravity response from {host} has conflicting body framing"
+        ));
+    }
+    let resp_bytes = if matches!(mode, ResponseMode::Complete) {
+        read_complete_agy_body(&mut reader, content_length, is_chunked, max_body_bytes)
+            .map_err(|err| format!("antigravity response from {host} is incomplete: {err}"))?
+    } else if max_body_bytes == 0 {
+        Vec::new()
+    } else if is_chunked {
         read_agy_chunked_body(&mut reader, max_body_bytes)
     } else {
         let max_body = content_length.unwrap_or(max_body_bytes).min(max_body_bytes);
@@ -237,12 +420,7 @@ pub fn post_loopback(
         ));
     }
     let resp_body = String::from_utf8_lossy(&resp_bytes).into_owned();
-    let code = status
-        .split_whitespace()
-        .nth(1)
-        .and_then(|raw| raw.parse::<u16>().ok())
-        .unwrap_or(0);
-    Ok((code, status.trim().to_string(), resp_body))
+    Ok((code.unwrap_or(0), status.trim().to_string(), resp_body))
 }
 
 #[cfg(test)]

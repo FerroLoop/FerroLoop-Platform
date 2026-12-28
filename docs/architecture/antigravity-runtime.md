@@ -147,7 +147,10 @@ Code: `dispatcher.rs:1378-1497`.
 **Reset** sends `RevertToCascadeStep` to step 0 and truncates the transcripts. **Interrupt**
 sends `CancelCascadeInvocation`. Both use the exact route's verified listener and its registered
 `x-codeium-csrf-token` value. If that evidence is unavailable, both operations fail before
-submitting the request.
+submitting the request. A reset rechecks the original lock, listener, and process incarnation
+at every connection, including model lookup and retry. Only a complete native response can
+confirm a rewind. Teardown archives a single exact native conversation identified by the
+request or hosted binding and leaves a replacement conversation's route in place.
 
 ### Route discovery
 
@@ -158,8 +161,8 @@ FerroWire checks the owner's exclusive `presence/<conversation_id>.lock` against
 process, and verifies that the process is still live with the same start time. Existing route
 files can supply the complete address and CSRF pair even if they predate stored process IDs.
 
-When the saved listener no longer matches, discovery clears its address, token and process ID
-together. A process in the owner's tool subtree can recover a pair when its environment names
+Discovery preserves the saved registration during a failed ownership observation. A process
+in the owner's tool subtree can recover a replacement pair when its environment names
 the exact conversation and the reported listener belongs to that native owner. Startup logs and
 other conversations' routes cannot supply fallback credentials. Explicit native identities
 remain protected by normal route registration rules. Without the Linux ownership evidence, the

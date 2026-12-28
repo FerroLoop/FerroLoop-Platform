@@ -4,7 +4,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use crate::transport::{Limits, post_loopback};
+use crate::transport::{Limits, post_control};
 use crate::{
     CascadeControlRequest, ModelObservationRequest, REVERT_FALLBACK_MODEL,
     language_server_procedure,
@@ -16,7 +16,7 @@ const RESPONSE_BODY_BYTES: usize = 256 * 1024;
 
 /// Revert the conversation to its first step. A model-related failure permits one retry
 /// using a distinct default model returned by the language server and decoded by the caller.
-/// The caller's target check runs before each connection.
+/// The caller's target check runs before each connection and write.
 pub fn revert_to_start(
     port: u16,
     csrf: &str,
@@ -26,20 +26,20 @@ pub fn revert_to_start(
 ) -> Result<(), String> {
     revert(
         conversation_id,
-        |procedure, body, limits| post_loopback(port, csrf, procedure, body, limits, &check_target),
+        |procedure, body, limits| post_control(port, csrf, procedure, body, limits, &check_target),
         parse_default_model,
     )
 }
 
-/// Interrupt the current invocation. The caller's target check runs before the connection.
+/// Interrupt the current invocation after checking the target before connection and write.
 pub fn cancel_invocation(
     port: u16,
     csrf: &str,
     conversation_id: &str,
-    check_target: impl FnOnce(&SocketAddr) -> io::Result<()>,
+    check_target: impl Fn(&SocketAddr) -> io::Result<()>,
 ) -> Result<(), String> {
     let (procedure, body) = CascadeControlRequest::Cancel { conversation_id }.request();
-    let response = post_loopback(
+    let response = post_control(
         port,
         csrf,
         &procedure,
@@ -58,27 +58,19 @@ pub fn delete_trajectory(
     csrf_token: Option<&str>,
     conversation_id: &str,
     timeout: Duration,
+    check_target: impl Fn(&SocketAddr) -> io::Result<()>,
 ) -> Result<(), String> {
     let (procedure, body) = CascadeControlRequest::DeleteTrajectory { conversation_id }.request();
-    let url = format!("http://127.0.0.1:{port}{procedure}");
-    let cfg = ureq::config::Config::builder()
-        .proxy(None)
-        .max_redirects(0)
-        .timeout_global(Some(timeout))
-        .http_status_as_error(false)
-        .build();
-    let agent: ureq::Agent = cfg.into();
-    let mut req = agent
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .header("Connect-Protocol-Version", "1");
-    if let Some(token) = csrf_token.map(str::trim).filter(|t| !t.is_empty()) {
-        req = req.header("x-codeium-csrf-token", token);
-    }
-    let resp = req.send(body.as_bytes()).map_err(|e| e.to_string())?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(format!("HTTP {}", status.as_u16()));
+    let status = crate::transport::post_connect_status(
+        port,
+        csrf_token.map(str::trim).filter(|t| !t.is_empty()),
+        &procedure,
+        &body,
+        timeout,
+        check_target,
+    )?;
+    if !(200..300).contains(&status) {
+        return Err(format!("HTTP {status}"));
     }
     Ok(())
 }
@@ -317,6 +309,41 @@ mod tests {
                 error,
                 format!("antigravity {operation} returned HTTP/1.1 400 Fixture")
             );
+        }
+    }
+
+    #[test]
+    fn revert_requires_a_complete_response_before_confirmation() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        for (response, confirmed) in [
+            ("HTTP/1.1 200 OK\r\n", false),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n{}", false),
+            (
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n",
+                false,
+            ),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", true),
+            (
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+                true,
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let reader = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                let mut request = [0; 1024];
+                assert_ne!(stream.read(&mut request).unwrap(), 0);
+                stream.write_all(response.as_bytes()).unwrap();
+            });
+            let outcome = revert_to_start(port, "csrf", "conversation", |_| None, |_| Ok(()));
+            reader.join().unwrap();
+            assert_eq!(outcome.is_ok(), confirmed, "{response:?}: {outcome:?}");
         }
     }
 

@@ -45,7 +45,9 @@ use crate::dispatch_diagnostics::{
 
 mod agy_ownership;
 pub(crate) mod persisted;
-pub use agy_ownership::{checked_agy_writable_endpoint, checked_agy_writable_endpoint_for_home};
+pub use agy_ownership::{
+    AgyWritableEndpoint, admit_agy_writable_endpoint, checked_agy_writable_endpoint,
+};
 pub mod refusal_observation;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4472,19 +4474,26 @@ impl RouteTable {
                     .as_ref()
                     .is_some_and(|path| !agy_exe_is_usable(path));
                 if check_proc && is_native_session_id(conversation_id) {
-                    let live = antigravity_route::control::checked_endpoint(
+                    let pair = antigravity_route::control::checked_endpoint(
                         ls_address.as_deref(),
                         csrf_token.as_deref(),
                         "discover",
                     )
-                    .ok()
-                    .and_then(|(port, _)| agy_ownership::live_owner(home, conversation_id, port));
-                    if let Some(owner) = live {
+                    .ok();
+                    if let Some(owner) = pair.and_then(|(port, _)| {
+                        agy_ownership::live_owner(home, conversation_id, port)
+                    }) {
                         *ls_pid = Some(owner);
+                        entry.pid_start_time = proc_start_time_ticks(owner);
                     } else {
-                        *ls_pid = None;
-                        *ls_address = None;
-                        *csrf_token = None;
+                        // An unavailable observation does not invalidate a complete saved pair.
+                        // Native writes still require fresh owner evidence.
+                        if pair.is_none() {
+                            *ls_pid = None;
+                            *ls_address = None;
+                            *csrf_token = None;
+                            entry.pid_start_time = None;
+                        }
                         #[cfg(target_os = "linux")]
                         if let Some((owner, addr, token, exe)) =
                             agy_ownership::recover_endpoint(home, conversation_id)
@@ -4492,6 +4501,7 @@ impl RouteTable {
                             *ls_pid = Some(owner);
                             *ls_address = Some(addr);
                             *csrf_token = Some(token);
+                            entry.pid_start_time = proc_start_time_ticks(owner);
                             if agentapi_exe
                                 .as_ref()
                                 .is_none_or(|path| !agy_exe_is_usable(path))
@@ -4500,7 +4510,6 @@ impl RouteTable {
                             }
                         }
                     }
-                    entry.pid_start_time = ls_pid.and_then(proc_start_time_ticks);
                 }
                 if agentapi_exe
                     .as_ref()
@@ -7654,7 +7663,7 @@ mod tests {
     }
 
     #[test]
-    fn discover_agy_routes_clears_stale_endpoints_without_adopting_another_routes_pair() {
+    fn discover_agy_routes_keeps_unverified_saved_pairs_separate() {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path();
         agy_registration_fixture(home, "conv-kayla", "Kayla", 100);
@@ -7696,15 +7705,18 @@ mod tests {
 
         table.discover_agy_routes(home, true, &At::parse("2026-10-28T17:55:00.000Z").unwrap());
 
-        for persona in ["kayla", "ferris"] {
+        for (persona, address, token) in [
+            ("kayla", "localhost:36313", "stale-csrf-pre-reboot"),
+            ("ferris", "localhost:41547", "fresh-csrf-post-reboot"),
+        ] {
             assert!(matches!(
                 table.get(persona).map(|entry| &entry.route),
                 Some(VendorRoute::Agy {
                     ls_pid: None,
-                    ls_address: None,
-                    csrf_token: None,
+                    ls_address: Some(saved_address),
+                    csrf_token: Some(saved_token),
                     ..
-                })
+                }) if saved_address == address && saved_token == token
             ));
         }
     }
@@ -10028,7 +10040,7 @@ mod tests {
     }
 
     #[test]
-    fn agy_discovery_restamps_a_corrected_route_so_the_legacy_file_cannot_clobber_it() {
+    fn agy_discovery_preserves_saved_pair_and_stamp_when_owner_unavailable() {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path().join("home");
         agy_registration_fixture(&home, "conv-kayla", "Kayla", 100);
@@ -10067,15 +10079,15 @@ mod tests {
 
         let mut table = RouteTable::load_with_legacy(&primary, None);
         table.discover_agy_routes(&home, true, &At::from_unix_millis(300));
-        assert_eq!(agy_ls_address_of(&table, "kayla"), None);
-        assert_eq!(table.get("kayla").unwrap().updated_at.unix_millis(), 300);
+        assert_eq!(agy_ls_address_of(&table, "kayla").as_deref(), Some(stale));
+        assert_eq!(table.get("kayla").unwrap().updated_at.unix_millis(), 100);
         table.save(Some(&primary)).unwrap();
 
         let reloaded = RouteTable::load_with_legacy(&primary, Some(&legacy));
         assert_eq!(
-            agy_ls_address_of(&reloaded, "kayla"),
-            None,
-            "the stale legacy entry must not win when primary exists"
+            agy_ls_address_of(&reloaded, "kayla").as_deref(),
+            Some(stale),
+            "the legacy file must not win when primary exists"
         );
         assert!(
             reloaded.get("stale-legacy-only").is_none(),
@@ -10091,7 +10103,7 @@ mod tests {
 
         // A scan that changes nothing leaves the stamp alone.
         table.discover_routes(Some(&home), At::from_unix_millis(400));
-        assert_eq!(table.get("kayla").unwrap().updated_at.unix_millis(), 300);
+        assert_eq!(table.get("kayla").unwrap().updated_at.unix_millis(), 100);
     }
 
     #[test]
@@ -10154,7 +10166,10 @@ mod tests {
             At::from_unix_millis(1),
         );
         table.discover_agy_routes(home, true, &at);
-        assert_eq!(agy_ls_address_of(&table, "kayla"), None);
+        assert_eq!(
+            agy_ls_address_of(&table, "kayla").as_deref(),
+            Some("localhost:36313")
+        );
     }
 
     #[cfg(unix)]
@@ -14460,8 +14475,8 @@ mod tests {
                     agentapi_exe,
                     ..
                 } => {
-                    assert!(ls_address.is_none(), "{disk_shape}");
-                    assert!(csrf_token.is_none(), "{disk_shape}");
+                    assert_eq!(ls_address.as_deref(), Some("127.0.0.1:1"), "{disk_shape}");
+                    assert_eq!(csrf_token.as_deref(), Some("stale-csrf"), "{disk_shape}");
                     assert_eq!(
                         agentapi_exe.as_deref(),
                         Some(local_agy.as_path()),
@@ -14580,8 +14595,8 @@ mod tests {
                         ..
                     } => {
                         assert_eq!(conversation_id, "conv-kayla-1");
-                        assert!(ls_address.is_none());
-                        assert!(csrf_token.is_none());
+                        assert_eq!(ls_address.as_deref(), Some("127.0.0.1:1"));
+                        assert_eq!(csrf_token.as_deref(), Some("stale-csrf"));
                         assert_eq!(agentapi_exe.as_deref(), Some(local_agy.as_path()));
                     }
                     other => panic!("expected Agy route, got {other:?}"),
