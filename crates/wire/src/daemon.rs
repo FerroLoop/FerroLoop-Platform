@@ -54,7 +54,8 @@ use crate::dispatch_diagnostics::{
 use crate::dispatcher::{
     DirectAdmission, RecoveryReadiness, RecoveryTarget, claim_direct_route,
     dispatch_message_for_recipient_on_recovery_target, dispatch_message_for_recipient_with_report,
-    permits_direct_hosted_route, probe_retained_fence_readiness, write_dispatch_receipt,
+    hosted_native_control_pending, permits_direct_hosted_route, probe_retained_fence_readiness,
+    write_dispatch_receipt,
 };
 use crate::hosted_socket_hook::HostedClaudeHook;
 use crate::identity::{
@@ -1768,6 +1769,7 @@ struct DaemonInner<S> {
     hosted_lookup: HostedLookup<S>,
     hosted_codex_lookup: HostedCodexLookup<S>,
     hosted_codex_delivery_lookup: HostedCodexDeliveryLookup<S>,
+    lookup_native_control_hold: fn(&S, &str) -> Result<bool, StoreError>,
     attach_recovery_excerpts: fn(&S, &WireFilter, &mut [WireInboxItem]),
     recovery_host_lookup: RecoveryHostLookup<S>,
     fence_recovery_policy: FenceRecoveryPolicy,
@@ -2184,6 +2186,9 @@ where
             _ if route_refresh_failed => DispatchOutcome::RouteRefreshDeferred,
             _ if report.queue_guard_hold.is_some() => DispatchOutcome::Unconfirmed,
             _ if report.queue_guard_deferred.is_some() => DispatchOutcome::QueueGuardDeferred,
+            // A conversation hold leaves the envelope in the inbox. The worker has no
+            // transport to retry and must not park subsequent work behind this receipt.
+            _ if report.native_control_inbox_only => DispatchOutcome::Resolved,
             Some(_)
                 if attempted == Some(false)
                     && direct.skipped.get()
@@ -2651,6 +2656,7 @@ where
                 }
                 admission
             }),
+            &|native| (self.lookup_native_control_hold)(self.store.as_ref(), native),
         );
         // Discovery inside the dispatch also learns replaced sessions and prunes dead routes;
         // carry both back, and persist them so a restart starts from the refreshed table.
@@ -7550,6 +7556,7 @@ where
         hosted_lookup: hosted_reference::<S>,
         hosted_codex_lookup: hosted_codex_assistant_binding::<S>,
         hosted_codex_delivery_lookup: hosted_codex_delivery_binding::<S>,
+        lookup_native_control_hold: hosted_native_control_pending,
         attach_recovery_excerpts: crate::hosted_recovery_notice::attach_to_local_inbox,
         recovery_host_lookup: recovery_host_session::<S>,
         fence_recovery_policy: FenceRecoveryPolicy::from_env(),
@@ -7995,6 +8002,7 @@ mod tests {
             hosted_lookup,
             hosted_codex_lookup: |_, _| Ok(None),
             hosted_codex_delivery_lookup: |_, _| Ok((None, None)),
+            lookup_native_control_hold: |_, _| Ok(false),
             attach_recovery_excerpts,
             recovery_host_lookup: |_, _, _| Ok(None),
             fence_recovery_policy: FenceRecoveryPolicy::default(),
@@ -8502,6 +8510,7 @@ mod tests {
         report: &mut DispatchReport,
         write_receipt: Option<&crate::dispatcher::DispatchReceiptWriter<'_>>,
         admit_direct: Option<&crate::dispatcher::DirectRouteAdmission<'_>>,
+        lookup_control_hold: &crate::dispatcher::NativeControlLookup<'_>,
     ) -> (Vec<DeliveryReceipt>, Option<bool>) {
         if TRANSPORT_RESULT.with(|cell| cell.borrow().is_some()) {
             crate::dispatcher::dispatch_message_for_recipient_with_test_dispatch(
@@ -8535,6 +8544,7 @@ mod tests {
                 report,
                 write_receipt,
                 admit_direct,
+                lookup_control_hold,
             )
         }
     }

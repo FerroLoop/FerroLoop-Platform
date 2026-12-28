@@ -40,7 +40,8 @@ use fl_core::log::{AttemptStatus, GateRun};
 use fl_core::state::{
     HandoffEntry, MemoryBasis, MemoryCategory, MemoryEntry, MemoryLifecycle, MergeMode,
     RuntimeEntry, SensitivityPatch, StateConcern, StateEntry, StatePayload, StateScope,
-    StateSearchHit, UpsertStateArgs, is_internal_hosted_runtime_key,
+    StateSearchHit, UpsertStateArgs, hosted_native_control_slug, hosted_native_control_state,
+    is_internal_hosted_runtime_key,
 };
 use fl_core::store::{
     AgentRegistry, Catalog, Handles, Ledger, MessageStore, StateStore, StoreError, WorkflowStore,
@@ -9634,25 +9635,12 @@ fn clear_reset_queue_state(state: &HubState, keys: impl IntoIterator<Item = impl
     }
 }
 
-fn antigravity_reset_slug(native: &str) -> String {
-    use fl_core::state::HOSTED_NATIVE_CONTROL_SLUG_PREFIX;
-    use sha2::{Digest, Sha256};
-
-    let digest = format!("{:x}", Sha256::digest(native.as_bytes()));
-    format!("{HOSTED_NATIVE_CONTROL_SLUG_PREFIX}{}", &digest[..48])
-}
-
 fn persisted_antigravity_reset_hold(
     store: &impl StateStore,
     native: &str,
 ) -> Result<Option<crate::AntigravityResetHold>, StoreError> {
     use crate::AntigravityResetHold;
-    let Some(entry) = store.get_state_by_key(
-        &StateScope::Workspace,
-        StateConcern::Runtime,
-        &antigravity_reset_slug(native),
-    )?
-    else {
+    let Some(entry) = hosted_native_control_state(store, native)? else {
         return Ok(None);
     };
     let StatePayload::Runtime(runtime) = entry.payload else {
@@ -9673,7 +9661,7 @@ fn set_antigravity_reset_hold(
     native: &str,
     hold: Option<crate::AntigravityResetHold>,
 ) -> Result<(), StoreError> {
-    let slug = antigravity_reset_slug(native);
+    let slug = hosted_native_control_slug(native);
     if let Some(hold) = hold {
         store.upsert_state(UpsertStateArgs {
             scope: StateScope::Workspace,

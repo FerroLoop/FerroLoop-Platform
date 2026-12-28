@@ -42,6 +42,26 @@ pub const HOSTED_NATIVE_STATE_SLUG_PREFIX: &str = "hosted-native-";
 /// Workspace runtime keys for locally unresolved native session controls.
 pub const HOSTED_NATIVE_CONTROL_SLUG_PREFIX: &str = "hosted-control-";
 
+/// Stable workspace runtime key for a native conversation's unresolved control.
+pub fn hosted_native_control_slug(native_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let digest = format!("{:x}", Sha256::digest(native_id.as_bytes()));
+    format!("{HOSTED_NATIVE_CONTROL_SLUG_PREFIX}{}", &digest[..48])
+}
+
+/// Load the exact local hold, leaving interpretation of its evidence to the caller.
+pub fn hosted_native_control_state(
+    store: &(impl crate::store::StateStore + ?Sized),
+    native_id: &str,
+) -> Result<Option<StateEntry>, crate::store::StoreError> {
+    store.get_state_by_key(
+        &StateScope::Workspace,
+        StateConcern::Runtime,
+        &hosted_native_control_slug(native_id),
+    )
+}
+
 /// Workspace runtime key prefixes for the private hosted vendor version observer.
 pub const HOSTED_VERSION_LAUNCH_PREFIX: &str = "hosted-vendor-launch-";
 pub const HOSTED_VERSION_BASELINE_PREFIX: &str = "hosted-vendor-baseline-";

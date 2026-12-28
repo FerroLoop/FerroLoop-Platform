@@ -55,6 +55,7 @@ use sha2::{Digest, Sha256};
 
 use fl_core::at::At;
 use fl_core::ferrowire::{DeliveryReceipt, DeliveryStatus, WireMessage, WireQueueGuardArm};
+use fl_core::state::hosted_native_control_state;
 use fl_core::store::{MessageStore, StateStore, StoreError};
 use fl_core::telemetry::AdapterKind;
 
@@ -359,6 +360,8 @@ enum WirePushError {
     NativeSubmissionUnconfirmed(String),
     /// Older Stores cannot persist the guard. The message remains available in the inbox.
     NativeSubmissionGuardInactive,
+    /// The selected conversation has unresolved native control state, or it could not be read.
+    NativeControlInboxOnly,
     QueueGuardBlocked,
     QueueGuardUnavailable,
     QueueReceiptChanged,
@@ -379,6 +382,9 @@ impl WirePushError {
             Self::NativeSubmissionGuardInactive => {
                 "native Wire push needs an active receipt guard; message remains in the inbox"
             }
+            Self::NativeControlInboxOnly => {
+                "native session control needs reconciliation; message remains in the inbox"
+            }
             Self::QueueGuardBlocked => {
                 "native Wire receipt requires reconciliation before delivery"
             }
@@ -397,6 +403,7 @@ impl WirePushError {
             Self::Push(PushError::Failed(error)) => !is_composer_occupied_zero_keys_error(error),
             Self::CodexQueueUnconfirmed(_) | Self::NativeSubmissionUnconfirmed(_) => true,
             Self::NativeSubmissionGuardInactive
+            | Self::NativeControlInboxOnly
             | Self::QueueGuardBlocked
             | Self::QueueGuardUnavailable
             | Self::QueueReceiptChanged => false,
@@ -406,6 +413,7 @@ impl WirePushError {
         matches!(
             self,
             Self::NativeSubmissionGuardInactive
+                | Self::NativeControlInboxOnly
                 | Self::QueueGuardBlocked
                 | Self::QueueGuardUnavailable
                 | Self::QueueReceiptChanged
@@ -492,13 +500,15 @@ pub fn push_to_route_for_receipt<T>(
 ) -> Option<Result<DeliveryStatus, PushError>>
 where
     T: std::ops::Deref,
-    T::Target: MessageStore,
+    T::Target: MessageStore + StateStore,
 {
     if receipt.message_id != msg.id || receipt.status != DeliveryStatus::Pending {
         return None;
     }
     let store = ScopedQueueGuardStore(open_store);
-    let guard = ReceiptQueueGuard::new(&store, receipt, queue_guard_format_raise_enabled());
+    let lookup_control_hold = |native: &str| hosted_native_control_pending(&*(store.0)()?, native);
+    let mut guard = ReceiptQueueGuard::new(&store, receipt, queue_guard_format_raise_enabled());
+    guard.lookup_control_hold = Some(&lookup_control_hold);
     guard.check().ok()?;
     let result = dispatch_to_route_observing_steer_error(
         route,
@@ -2157,6 +2167,9 @@ fn deliver_to_agy_route(
 ) -> Result<(), WirePushError> {
     let not_connected = |error| WirePushError::Push(PushError::NotConnected(error));
     validate_agy_conversation_id(conversation_id).map_err(not_connected)?;
+    if let Some(guard) = guard {
+        guard.check_native_control(conversation_id)?;
+    }
     let home = crate::runtime_context::vendor_home();
     let endpoint = crate::identity::admit_agy_writable_endpoint(
         conversation_id,
@@ -2201,6 +2214,12 @@ fn deliver_to_agy_route(
         cmd.env("HOME", home);
     }
     let armed = arm_native_submission(guard)?;
+    if let Some(guard) = guard
+        && let Err(error) = guard.check_native_control(conversation_id)
+    {
+        clear_unwritten_native_submission(Some(guard), armed)?;
+        return Err(error);
+    }
     if let Err(error) = endpoint.check_target(&target) {
         clear_unwritten_native_submission(guard, armed)?;
         return Err(not_connected(error.to_string()));
@@ -8167,11 +8186,22 @@ where
     }
 }
 
+pub(crate) fn hosted_native_control_pending(
+    store: &(impl StateStore + ?Sized),
+    native_id: &str,
+) -> Result<bool, StoreError> {
+    // Even an unrecognized payload at the exact key prevents submission.
+    Ok(hosted_native_control_state(store, native_id)?.is_some())
+}
+
+pub(crate) type NativeControlLookup<'a> = dyn Fn(&str) -> Result<bool, StoreError> + 'a;
+
 struct ReceiptQueueGuard<'a> {
     store: &'a dyn QueueGuardStore,
     receipt: &'a DeliveryReceipt,
     allow_format_raise: bool,
     armed: std::cell::Cell<bool>,
+    lookup_control_hold: Option<&'a NativeControlLookup<'a>>,
 }
 
 fn queue_guard_format_raise_enabled() -> bool {
@@ -8189,6 +8219,14 @@ impl<'a> ReceiptQueueGuard<'a> {
             receipt,
             allow_format_raise,
             armed: std::cell::Cell::new(false),
+            lookup_control_hold: None,
+        }
+    }
+
+    fn check_native_control(&self, native_id: &str) -> Result<(), WirePushError> {
+        match self.lookup_control_hold.map(|lookup| lookup(native_id)) {
+            Some(Ok(false)) => Ok(()),
+            _ => Err(WirePushError::NativeControlInboxOnly),
         }
     }
 
@@ -8412,7 +8450,7 @@ pub(crate) fn claim_direct_route(
 /// Attempt push delivery for all pending recipients of `msg` on this host,
 /// updating `store` receipts (`Acked` on verified push, `Pending` with `attempts + 1` on failure)
 /// and returning any modified `DeliveryReceipt`s.
-pub fn dispatch_message_for_store<S: MessageStore>(
+pub fn dispatch_message_for_store<S: MessageStore + StateStore>(
     store: &S,
     routes: &mut RouteTable,
     home_override: Option<&Path>,
@@ -8430,6 +8468,7 @@ pub fn dispatch_message_for_store<S: MessageStore>(
         None,
         None,
         None,
+        Some(&|native| hosted_native_control_pending(store, native)),
         dispatch_to_route_for_recipient_with_push_error,
     )
     .0
@@ -8497,6 +8536,7 @@ pub fn dispatch_message_for_workspace_store<S: MessageStore + StateStore>(
                 }
             }
         }),
+        Some(&|native| hosted_native_control_pending(store, native)),
         dispatch_to_route_for_recipient_with_push_error,
     );
     failure.into_inner().map_or(Ok(()), Err)
@@ -8504,7 +8544,7 @@ pub fn dispatch_message_for_workspace_store<S: MessageStore + StateStore>(
 
 /// Dispatch only one recipient; the daemon schedules each recipient independently.
 #[expect(dead_code, reason = "legacy tuple adapter retained for compatibility")]
-pub(crate) fn dispatch_message_for_recipient<S: MessageStore>(
+pub(crate) fn dispatch_message_for_recipient<S: MessageStore + StateStore>(
     store: &S,
     routes: &mut RouteTable,
     home_override: Option<&Path>,
@@ -8522,6 +8562,7 @@ pub(crate) fn dispatch_message_for_recipient<S: MessageStore>(
         &mut DispatchReport::default(),
         None,
         None,
+        &|native| hosted_native_control_pending(store, native),
     )
 }
 
@@ -8537,6 +8578,7 @@ pub(crate) fn dispatch_message_for_recipient_with_report<S: MessageStore>(
     report: &mut DispatchReport,
     write_receipt: Option<&DispatchReceiptWriter<'_>>,
     admit_direct: Option<&DirectRouteAdmission<'_>>,
+    lookup_control_hold: &NativeControlLookup<'_>,
 ) -> (Vec<DeliveryReceipt>, Option<bool>) {
     dispatch_message_selected_with_status(
         store,
@@ -8549,6 +8591,7 @@ pub(crate) fn dispatch_message_for_recipient_with_report<S: MessageStore>(
         None,
         write_receipt,
         admit_direct,
+        Some(lookup_control_hold),
         dispatch_to_route_for_recipient_with_push_error,
     )
 }
@@ -8585,6 +8628,7 @@ pub(crate) fn dispatch_message_for_recipient_on_recovery_target<S: MessageStore>
         }),
         Some(write_receipt),
         None,
+        None,
         dispatch_to_route_for_recipient_with_push_error,
     );
     match refusal {
@@ -8620,6 +8664,7 @@ pub(crate) fn dispatch_message_for_recipient_with_test_dispatch<S: MessageStore>
         None,
         write_receipt,
         admit_direct,
+        None,
         |route, _recipient, msg, _guard, _native_refusal| {
             dispatch(route, msg)
                 .map(|()| DeliveryStatus::Acked)
@@ -8652,6 +8697,7 @@ fn dispatch_message_selected<S: MessageStore>(
         None,
         write_receipt,
         None,
+        None,
         |route, _recipient, msg, _guard, _native_refusal| {
             dispatch(route, msg)
                 .map(|()| DeliveryStatus::Acked)
@@ -8681,6 +8727,7 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
     mut recovery: Option<FixedRecoveryDispatch<'_>>,
     write_receipt: Option<&DispatchReceiptWriter<'_>>,
     admit_direct: Option<&DirectRouteAdmission<'_>>,
+    lookup_control_hold: Option<&NativeControlLookup<'_>>,
     mut dispatch: impl FnMut(
         &VendorRoute,
         Option<&str>,
@@ -8757,7 +8804,8 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         } else {
             routes.get(&rcpt.recipient_name)
         };
-        let guard = ReceiptQueueGuard::new(store, &rcpt, allow_format_raise);
+        let mut guard = ReceiptQueueGuard::new(store, &rcpt, allow_format_raise);
+        guard.lookup_control_hold = lookup_control_hold;
         if let Err(error) = guard.check() {
             report.record_failure(FailureStage::UnresolvedReceiptStatus);
             if error.requires_queue_reconciliation() {
@@ -8841,7 +8889,9 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         );
         if let Err(ref err) = pushed {
             if err.queue_gate_refused() || err.requires_queue_reconciliation() {
-                report.record_failure(FailureStage::UnresolvedReceiptStatus);
+                if !matches!(err, WirePushError::NativeControlInboxOnly) {
+                    report.record_failure(FailureStage::UnresolvedReceiptStatus);
+                }
             } else if is_composer_occupied_error(err.as_str()) {
                 report.record_composer_occupied(err.as_str());
             } else {
@@ -8895,7 +8945,9 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                         if retry_err.queue_gate_refused()
                             || retry_err.requires_queue_reconciliation()
                         {
-                            report.record_failure(FailureStage::UnresolvedReceiptStatus);
+                            if !matches!(retry_err, WirePushError::NativeControlInboxOnly) {
+                                report.record_failure(FailureStage::UnresolvedReceiptStatus);
+                            }
                         } else if is_composer_occupied_error(retry_err.as_str()) {
                             report.record_composer_occupied(retry_err.as_str());
                         } else {
@@ -8921,6 +8973,9 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         if let Err(error) = &pushed {
             if error.requires_queue_reconciliation() {
                 report.queue_guard_hold = Some(QueueGuardHold::new(&rcpt, Some(attempted_entry)));
+            } else if !may_have_sent_keys && matches!(error, WirePushError::NativeControlInboxOnly)
+            {
+                report.native_control_inbox_only = true;
             } else if error.queue_gate_refused() && !may_have_sent_keys {
                 report.queue_guard_deferred = Some(rcpt.clone());
             }
@@ -9986,6 +10041,7 @@ mod tests {
                 &mut report,
                 None,
                 None,
+                &|_| Ok(false),
             );
             assert_eq!(attempted, Some(true));
             assert_eq!(updated.len(), 1);
@@ -10034,6 +10090,7 @@ mod tests {
             &mut report,
             None,
             None,
+            &|_| Ok(false),
         );
         assert_eq!(result, (vec![], None));
         assert_eq!(*store.calls.borrow(), ["receipts"]);
@@ -10336,6 +10393,7 @@ mod tests {
                 At::from_unix_millis(20),
                 Some("diagnostic-recipient"),
                 &mut report,
+                None,
                 None,
                 None,
                 None,
@@ -11500,6 +11558,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             dispatch_to_route_for_recipient_with_push_error,
         );
 
@@ -11949,6 +12008,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 dispatch_to_route_for_recipient_with_push_error,
             );
             assert_eq!(updated.len(), 1);
@@ -11984,6 +12044,7 @@ mod tests {
                     At::from_unix_millis(31),
                     Some("synthetic-recipient-c"),
                     &mut DispatchReport::default(),
+                    None,
                     None,
                     None,
                     None,
@@ -15281,6 +15342,7 @@ mod tests {
                 None,
                 None,
                 Some(&|_, _, _| DirectAdmission::Permit),
+                None,
                 |route, _, _, _, _| {
                     let (_, thread) = route.session_identity().unwrap();
                     targets.push(thread.to_string());
@@ -15493,6 +15555,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             |route, recipient, msg, guard, refusal| {
                 let result = dispatch_to_route_for_recipient_with_push_error(
                     route, recipient, msg, guard, refusal,
@@ -15609,6 +15672,7 @@ mod tests {
                 None,
                 None,
                 Some(&|_, _, _| DirectAdmission::Permit),
+                None,
                 |route, recipient, msg, guard, refusal| {
                     let original_route = route.session_identity() == Some(("codex", "old-thread"));
                     let _bin = EnvGuard::set(
@@ -15715,6 +15779,7 @@ mod tests {
                     write_dispatch_receipt(&store, receipt, exact, status, increment, at)
                 }),
                 Some(&|_, _, _| DirectAdmission::Permit),
+                None,
                 |route, _, _, _, _| match route.session_identity() {
                     Some(("codex", "original-thread")) => {
                         fs::write(
@@ -16230,6 +16295,181 @@ mod tests {
                 )
                 .expect("agy send-message ran");
             },
+        );
+    }
+
+    #[test]
+    fn agy_wire_reset_hold_leaves_only_the_exact_conversation_unread() {
+        use fl_core::agent::{AgentRole, RegisterAgentArgs};
+        use fl_core::state::{
+            MergeMode, RuntimeEntry, SensitivityPatch, StatePayload, StateScope, UpsertStateArgs,
+            hosted_native_control_slug,
+        };
+
+        use fl_core::store::AgentRegistry;
+
+        let _scrub = SCRUB_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let _agy = AGY_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let (_listener, address, token) = agy_send_fixture();
+        let output = tmp.path().join("agentapi.log");
+        let script = write_script(
+            tmp.path(),
+            "fake-agy.sh",
+            &format!("printf '%s\\n' \"$4\" >> \"{}\"", output.display()),
+        );
+        let route = |conversation_id: &str| VendorRoute::Agy {
+            conversation_id: conversation_id.into(),
+            ls_pid: None,
+            ls_address: address.clone(),
+            csrf_token: token.clone(),
+            agentapi_exe: Some(script.clone()),
+        };
+        let at = At::from_unix_millis(2);
+        let store = MemStore::default();
+        for name in ["held-agent", "other-agent"] {
+            store
+                .register_agent(RegisterAgentArgs {
+                    display_name: name.into(),
+                    email: None,
+                    project: "fixture".into(),
+                    role: AgentRole::Assistant,
+                    extra_areas: vec![],
+                    create_area: true,
+                    replace: false,
+                    at: at.clone(),
+                    by: "fixture".into(),
+                })
+                .unwrap();
+        }
+        store
+            .upsert_state(UpsertStateArgs {
+                scope: StateScope::Workspace,
+                slug: hosted_native_control_slug("held-conversation"),
+                sensitivity: SensitivityPatch::Inherit,
+                payload: StatePayload::Runtime(RuntimeEntry {
+                    value: serde_json::json!({"native": "held-conversation", "hold": "reset_unconfirmed"}),
+                    merge_mode: MergeMode::LastWriter,
+                }),
+                at: at.clone(),
+                by: "fixture".into(),
+            })
+            .unwrap();
+
+        let direct = mail_to(&store, "held-agent");
+        let direct_receipt = store.list_wire_receipts(&direct.id).unwrap().remove(0);
+        enable_guard_for_test(&store, &direct_receipt);
+        assert!(
+            push_to_route_for_receipt(
+                || Ok(&store),
+                &route("held-conversation"),
+                &direct_receipt,
+                &direct,
+            )
+            .is_none()
+        );
+        assert!(!output.exists());
+        assert_eq!(
+            store.list_wire_receipts(&direct.id).unwrap().as_slice(),
+            std::slice::from_ref(&direct_receipt)
+        );
+        assert!(!store.wire_queue_guarded(&direct_receipt).unwrap());
+
+        let late = mail_to(&store, "other-agent");
+        let late_receipt = store.list_wire_receipts(&late.id).unwrap().remove(0);
+        let mut late_routes = RouteTable::default();
+        late_routes.upsert_explicit("other-agent", route("other-conversation"), at.clone());
+        let checked = std::cell::Cell::new(false);
+        let mut late_report = DispatchReport::default();
+        let (updated, attempted) = dispatch_message_for_recipient_with_report(
+            &store,
+            &mut late_routes,
+            Some(tmp.path()),
+            &late,
+            at.clone(),
+            "other-agent",
+            &mut late_report,
+            None,
+            None,
+            &|native| {
+                assert_eq!(native, "other-conversation");
+                if checked.replace(true) {
+                    assert!(store.wire_queue_guarded(&late_receipt).unwrap());
+                    Err(StoreError::InvalidState(
+                        "fixture lookup unavailable".into(),
+                    ))
+                } else {
+                    assert!(!store.wire_queue_guarded(&late_receipt).unwrap());
+                    Ok(false)
+                }
+            },
+        );
+        assert_eq!((updated, attempted), (Vec::new(), Some(false)));
+        assert!(late_report.native_control_inbox_only);
+        assert!(!store.wire_queue_guarded(&late_receipt).unwrap());
+        assert_eq!(store.list_wire_receipts(&late.id).unwrap(), [late_receipt]);
+        assert!(!output.exists());
+
+        let (group, receipts) = store
+            .send_wire(SendWireArgs {
+                id: None,
+                sender_id: None,
+                sender_name: "synthetic-sender".into(),
+                sender_host: None,
+                to: WireAddress::All,
+                kind: MessageKind::Mail,
+                urgency: MessageUrgency::Normal,
+                durable: true,
+                subject: "held group delivery".into(),
+                body: "body".into(),
+                reply_to: None,
+                thread_id: None,
+                deadline_at: None,
+                at: at.clone(),
+            })
+            .unwrap();
+        let held = receipts
+            .iter()
+            .find(|receipt| receipt.recipient_name == "held-agent")
+            .unwrap();
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit("held-agent", route("held-conversation"), at.clone());
+        routes.upsert_explicit("other-agent", route("other-conversation"), at.clone());
+        let mut report = DispatchReport::default();
+        let (updated, attempted) = dispatch_message_for_recipient_with_report(
+            &store,
+            &mut routes,
+            Some(tmp.path()),
+            &group,
+            at.clone(),
+            "held-agent",
+            &mut report,
+            None,
+            None,
+            &|native| hosted_native_control_pending(&store, native),
+        );
+        assert_eq!((updated, attempted), (Vec::new(), Some(false)));
+        assert!(report.native_control_inbox_only);
+        assert_eq!(report.route_dispatch_calls, 1);
+        assert!(!store.wire_queue_guarded(held).unwrap());
+        assert!(!output.exists());
+
+        let updated = dispatch_message_for_store(&store, &mut routes, Some(tmp.path()), &group, at);
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].recipient_name, "other-agent");
+        assert_eq!(updated[0].status, DeliveryStatus::Delivered);
+        assert_eq!(fs::read_to_string(output).unwrap(), "other-conversation\n");
+        assert!(store.list_wire_receipts(&group.id).unwrap().contains(held));
+        assert_eq!(
+            store
+                .list_wire_inbox(&WireFilter {
+                    recipient: Some("held-agent".into()),
+                    unread_only: true,
+                    ..WireFilter::default()
+                })
+                .unwrap()
+                .len(),
+            2
         );
     }
 
@@ -17776,6 +18016,7 @@ exit 1"#,
                 None,
                 None,
                 None,
+                None,
                 |route, name, msg, guard, refusal| {
                     let result = dispatch_to_route_for_recipient_with_push_error(
                         route, name, msg, guard, refusal,
@@ -18140,6 +18381,7 @@ exit 1"#,
                 &mut report,
                 None,
                 Some(&|_, _, _| DirectAdmission::Permit),
+                &|_| Ok(false),
             );
             let frames = server.join().unwrap();
             let methods: Vec<_> = frames
@@ -21637,6 +21879,7 @@ exit 1"#,
                 &mut report,
                 None,
                 None,
+                &|_| Ok(false),
             );
             assert_eq!(attempted, Some(true), "{label}");
             assert_eq!(updated.len(), 1, "{label}");
@@ -24047,6 +24290,7 @@ exit 1"#,
                 &mut report,
                 None,
                 None,
+                &|_| Ok(false),
             );
             assert_eq!(attempted, Some(true), "{label}");
             assert_eq!(updated[0].status, DeliveryStatus::Pending, "{label}");
@@ -27375,6 +27619,7 @@ exit 1"#,
                     admissions.borrow_mut().push(may_have_sent_keys);
                     DirectAdmission::Permit
                 }),
+                None,
                 |route, persona, msg, guard, native_refusal| {
                     let result = dispatch_to_route_for_recipient_with_push_error(
                         route,
