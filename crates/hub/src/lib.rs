@@ -790,6 +790,20 @@ impl PromptQueueState {
         self.queues.get(key)?.first()
     }
 
+    fn has_unresolved_dispatch(&self, key: &str) -> bool {
+        self.in_flight
+            .get(key)
+            .is_some_and(InFlightPrompt::has_dispatch_uncertainty)
+            || self.queues.get(key).is_some_and(|queue| {
+                queue.iter().any(|item| {
+                    matches!(
+                        item.delivery_state,
+                        QueuedDeliveryState::Sending | QueuedDeliveryState::Unconfirmed
+                    )
+                })
+            })
+    }
+
     fn oldest_codex_queue_head(
         &self,
         canonical: &str,
@@ -1832,19 +1846,7 @@ impl HubState {
             return Err(AntigravityResetRefusal::Held(*hold));
         }
         if keys.iter().any(|key| {
-            queues.active_queue_sends.contains(*key)
-                || queues
-                    .in_flight
-                    .get(*key)
-                    .is_some_and(InFlightPrompt::has_dispatch_uncertainty)
-                || queues.queues.get(*key).is_some_and(|queue| {
-                    queue.iter().any(|item| {
-                        matches!(
-                            item.delivery_state,
-                            QueuedDeliveryState::Sending | QueuedDeliveryState::Unconfirmed
-                        )
-                    })
-                })
+            queues.active_queue_sends.contains(*key) || queues.has_unresolved_dispatch(key)
         }) {
             return Err(AntigravityResetRefusal::Busy);
         }
@@ -1869,6 +1871,7 @@ impl HubState {
     ) -> Option<SessionDispatchGuard<'_>> {
         let mut queues = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         if queues.antigravity_reset_holds.contains_key(native)
+            || queues.has_unresolved_dispatch(native)
             || !queues.active_queue_sends.insert(native.to_owned())
         {
             return None;
@@ -3694,6 +3697,40 @@ mod tests {
         }];
         assert!(state.is_session_busy_from_observation("canonical", Some(&turns)));
         assert!(state.prompt_queues.lock().unwrap().in_flight["canonical"].unknown_overridden);
+    }
+
+    #[test]
+    fn exact_antigravity_queue_uncertainty_blocks_unqueued_dispatch_without_an_active_claim() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let native = "native-conversation";
+        state.enqueue_session_prompt(
+            native,
+            None,
+            "queued prompt".into(),
+            "queued prompt".into(),
+            "owner".into(),
+            vec![],
+        );
+
+        for delivery_state in [
+            QueuedDeliveryState::Sending,
+            QueuedDeliveryState::Unconfirmed,
+        ] {
+            state
+                .prompt_queues
+                .lock()
+                .unwrap()
+                .queues
+                .get_mut(native)
+                .unwrap()[0]
+                .delivery_state = delivery_state;
+            assert!(state.claim_unqueued_antigravity_prompt(native).is_none());
+            state
+                .claim_unqueued_antigravity_prompt("another-conversation")
+                .unwrap()
+                .finish();
+        }
     }
 
     #[test]

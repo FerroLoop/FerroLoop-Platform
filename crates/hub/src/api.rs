@@ -2635,6 +2635,7 @@ fn handle_post_wire_send(
     // reached its receiver (`PushError::NotConnected`): nothing was delivered, so it goes to the
     // route a scan finds instead, when that route is different.
     let home = state.config.home_override.as_deref();
+    let _home_scope = home.map(fl_wire::runtime_context::pin_vendor_home);
     let files = state.route_files();
     let saved = files.load();
     let mut routes = saved.clone();
@@ -9827,7 +9828,7 @@ fn with_antigravity_prompt<T>(
                 Some(state.claim_unqueued_antigravity_prompt(native).ok_or(
                     OperatorPromptError::AntigravityResetRefused {
                         code: "reset_dispatch_busy",
-                        message: "Another prompt or reset is being dispatched to this Antigravity conversation.",
+                        message: "A prompt, unresolved delivery, or reset is blocking this Antigravity conversation.",
                     },
                 )?)
             };
@@ -16302,20 +16303,24 @@ mod council_guidance_tests {
                         ),
                     )
                     .unwrap();
-                    let response = handle_http_request(
-                        &state,
-                        &HttpRequest::new("POST", "/api/v1/gate/bridges/bridge-hook/webhook")
-                            .with_header("Authorization", "Bearer owner-tok-secret")
-                            .with_json_body(&json!({
-                                "bridge_id": "ignored", "channel_id": "channel", "sender_id": "sender",
-                                "content": "record an uncertain native delivery",
-                            })),
-                    );
-                    let body = response.json_value().unwrap();
-                    assert_eq!(response.status, 200, "{body}");
-                    assert_eq!(body["session_id"], native);
-                    assert_eq!(body["delivered"], false);
-                    assert_eq!(body["delivery_unconfirmed"], true);
+                    let dispatch = || {
+                        let response = handle_http_request(
+                            &state,
+                            &HttpRequest::new("POST", "/api/v1/gate/bridges/bridge-hook/webhook")
+                                .with_header("Authorization", "Bearer owner-tok-secret")
+                                .with_json_body(&json!({
+                                    "bridge_id": "ignored", "channel_id": "channel", "sender_id": "sender",
+                                    "content": "record an uncertain native delivery",
+                                })),
+                        );
+                        let body = response.json_value().unwrap();
+                        assert_eq!(response.status, 200, "{body}");
+                        assert_eq!(body["session_id"], native);
+                        assert_eq!(body["delivered"], false);
+                        body
+                    };
+                    assert_eq!(dispatch()["delivery_unconfirmed"], true);
+                    assert_ne!(dispatch()["delivery_unconfirmed"], true);
                 } else {
                     let targets = crate::discovery::bulk_compact_targets(
                         &load_discovery_snapshot(&state),
@@ -16326,10 +16331,14 @@ mod council_guidance_tests {
                         .find(|(id, _, _)| id == native)
                         .and_then(|(_, _, registration)| registration.as_ref())
                         .expect("Bulk Compact selects the exact Antigravity registration");
-                    let error =
+                    let dispatch = || {
                         compact_session(&state, "owner", native, Some("ferris"), Some(observed))
-                            .unwrap_err();
+                            .unwrap_err()
+                    };
+                    let error = dispatch();
                     assert!(error.contains("unconfirmed"), "{error}");
+                    let error = dispatch();
+                    assert!(error.contains("blocking"), "{error}");
                 }
                 assert_eq!(
                     fs::read_to_string(exe.with_extension("calls")).unwrap(),

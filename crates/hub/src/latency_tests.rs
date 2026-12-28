@@ -3062,6 +3062,62 @@ mod wire_send {
         assert_eq!(costs.route_scans, 0);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn antigravity_inline_wire_routes_use_the_configured_vendor_home() {
+        use fl_core::ferrowire::WireQueueGuardArm;
+
+        crate::direct_quota::with_probe_lock(|| {
+            let tmp = TempDir::new().unwrap();
+            let state = hub_with_ferris(&tmp, 1);
+            let (seed, _) = send(&state, "guard-fixture");
+            let seed_id: MessageId = serde_json::from_value(seed["message"]["id"].clone()).unwrap();
+            {
+                let store = state.open_store().unwrap();
+                let receipts = store.list_wire_receipts(&seed_id).unwrap();
+                assert_eq!(
+                    store.arm_wire_queue_guard(&receipts[0], true).unwrap(),
+                    WireQueueGuardArm::Armed
+                );
+                assert!(
+                    store
+                        .clear_wire_queue_guard_after_no_spawn(&receipts[0])
+                        .unwrap()
+                );
+            }
+
+            register_ada(&state);
+            let conversation = "conv-inline-wire-home";
+            let native = super::AgyNativeFixture::start(tmp.path(), conversation);
+            let path = route_table_path(state.config.home_override.as_deref()).unwrap();
+            let mut routes = RouteTable::load(Some(&path));
+            routes.upsert_explicit(
+                "ada",
+                VendorRoute::Agy {
+                    conversation_id: conversation.into(),
+                    ls_pid: Some(native.pid()),
+                    ls_address: Some(native.address.clone()),
+                    csrf_token: Some("fixture-token".into()),
+                    agentapi_exe: Some(tmp.path().join(".local/bin/agy")),
+                },
+                fl_exec::stamp::now(),
+            );
+            routes.save(Some(&path)).unwrap();
+            super::route_lookup::scanned_just_now(tmp.path());
+
+            for recipient in ["ada", "@area:ferroloop"] {
+                let (body, costs) = send(&state, recipient);
+                assert_eq!(body["receipts"][0]["status"], "delivered", "{body}");
+                assert_eq!(body["receipts"][0]["attempts"], 1, "{body}");
+                assert_eq!(costs.route_scans, 0);
+            }
+            assert_eq!(
+                std::fs::read_to_string(tmp.path().join(".local/bin/agy.calls")).unwrap(),
+                format!("{conversation}\n{conversation}\n"),
+            );
+        });
+    }
+
     #[test]
     fn hosted_codex_direct_mail_waits_for_wire_during_registration() {
         let tmp = TempDir::new().unwrap();

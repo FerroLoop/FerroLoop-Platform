@@ -6512,7 +6512,17 @@ fn claude_jsonl_line_is_user_turn_with_wire_id(line: &str, wire_id: &str) -> boo
 fn claude_transcript_accepted_receipt(session_id: &str, wire_id: &str) -> bool {
     // Require the bound native UUID. Pane discovery and persona aliases may
     // resolve a different transcript, and rendered capture cannot prove an ACK.
-    resolve_claude_transcript_for_target("", Some(session_id))
+    let session_id = session_id.trim();
+    if std::env::var("FL_WIRE_DISABLE_HOST_DISCOVERY").as_deref() == Ok("1")
+        || !is_valid_transcript_uuid(session_id)
+    {
+        return false;
+    }
+    let Some(home) = crate::runtime_context::vendor_home() else {
+        return false;
+    };
+    project_transcript_candidates(&home, session_id)
+        .find(|candidate| candidate.is_file())
         .and_then(|path| read_file_tail_string(&path, 0))
         .is_some_and(|tail| {
             tail.lines()
@@ -22646,6 +22656,42 @@ exit 1"#,
             &second_line,
             id
         ));
+    }
+
+    #[test]
+    fn claude_exact_receipt_reads_only_the_configured_vendor_home() {
+        let _scrub = SCRUB_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _tmux_lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ambient = TempDir::new().unwrap();
+        let configured = TempDir::new().unwrap();
+        let _home = EnvGuard::set("HOME", ambient.path());
+        let _no_disable = EnvGuard::remove("FL_WIRE_DISABLE_HOST_DISCOVERY");
+        let session = "550e8400-e29b-41d4-a716-446655440100";
+        let scoped_id = "urn:uuid:550e8400-e29b-41d4-a716-446655440101";
+        let ambient_id = "urn:uuid:550e8400-e29b-41d4-a716-446655440102";
+        for (home, wire_id) in [(ambient.path(), ambient_id), (configured.path(), scoped_id)] {
+            let project = home.join(".claude/projects/project");
+            fs::create_dir_all(&project).unwrap();
+            let row = serde_json::json!({
+                "type": "user",
+                "message": { "content": format!("[fl-wire mail/normal] from ferris (id: {wire_id})") },
+            });
+            fs::write(project.join(format!("{session}.jsonl")), format!("{row}\n")).unwrap();
+        }
+
+        assert!(claude_transcript_accepted_receipt(session, ambient_id));
+        {
+            let _home_scope = crate::runtime_context::pin_vendor_home(configured.path());
+            assert!(claude_transcript_accepted_receipt(session, scoped_id));
+            assert!(!claude_transcript_accepted_receipt(session, ambient_id));
+            assert!(!claude_transcript_accepted_receipt(
+                "claude:ferris",
+                scoped_id
+            ));
+            let _disabled = EnvGuard::set("FL_WIRE_DISABLE_HOST_DISCOVERY", Path::new("1"));
+            assert!(!claude_transcript_accepted_receipt(session, scoped_id));
+        }
+        assert!(claude_transcript_accepted_receipt(session, ambient_id));
     }
 
     #[test]

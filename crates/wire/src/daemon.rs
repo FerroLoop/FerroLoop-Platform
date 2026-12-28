@@ -1983,6 +1983,11 @@ where
         let pinned_replay = recovery.is_some();
         let mut route_refresh_failed = false;
         let (updated, attempted, route) = if let Some((entry, target, binding)) = recovery {
+            let _home_scope = self
+                .config
+                .home_override
+                .as_deref()
+                .map(crate::runtime_context::pin_vendor_home);
             let gate_read_failure = std::cell::Cell::new(None);
             let required_receipt_id = report.required_receipt_id.clone();
             let result = dispatch_message_for_recipient_on_recovery_target(
