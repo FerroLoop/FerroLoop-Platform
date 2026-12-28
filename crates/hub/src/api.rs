@@ -16269,74 +16269,76 @@ mod council_guidance_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn antigravity_bulk_and_bridge_keep_uncertain_delivery_on_the_exact_native_lane() {
-        for bridge in [false, true] {
-            let tmp = TempDir::new().unwrap();
-            let state = crate::latency_tests::hub_with_ferris(&tmp, 3);
-            let native = "conv-ferris-1";
-            let exe = tmp.path().join(".local/bin/agy");
-            fs::write(
-                &exe,
-                "#!/bin/sh\nprintf 'attempt\\n' >> \"$0.calls\"\nexit 1\n",
-            )
-            .unwrap();
-            let _native = crate::latency_tests::AgyNativeFixture::start(tmp.path(), native);
-
-            if bridge {
-                let config = tmp.path().join(".config/fl/gate");
-                fs::create_dir_all(&config).unwrap();
+        crate::direct_quota::with_probe_lock(|| {
+            for bridge in [false, true] {
+                let tmp = TempDir::new().unwrap();
+                let state = crate::latency_tests::hub_with_ferris(&tmp, 3);
+                let native = "conv-ferris-1";
+                let exe = tmp.path().join(".local/bin/agy");
                 fs::write(
-                    config.join("bridge-hook.toml"),
-                    format!(
-                        r#"
-id = "bridge-hook"
-title = "Bridge hook"
-base_url = "http://127.0.0.1:1"
-allowed_hosts = ["127.0.0.1"]
-[[bridges]]
-id = "bridge-hook"
-kind = "webhook"
-allowed_user_ids = ["*"]
-default_target = "session:{native}"
-"#
-                    ),
+                    &exe,
+                    "#!/bin/sh\nprintf 'attempt\\n' >> \"$0.calls\"\nexit 1\n",
                 )
                 .unwrap();
-                let response = handle_http_request(
-                    &state,
-                    &HttpRequest::new("POST", "/api/v1/gate/bridges/bridge-hook/webhook")
-                        .with_header("Authorization", "Bearer owner-tok-secret")
-                        .with_json_body(&json!({
-                            "bridge_id": "ignored", "channel_id": "channel", "sender_id": "sender",
-                            "content": "record an uncertain native delivery",
-                        })),
+                let _native = crate::latency_tests::AgyNativeFixture::start(tmp.path(), native);
+
+                if bridge {
+                    let config = tmp.path().join(".config/fl/gate");
+                    fs::create_dir_all(&config).unwrap();
+                    fs::write(
+                        config.join("bridge-hook.toml"),
+                        format!(
+                            r#"
+    id = "bridge-hook"
+    title = "Bridge hook"
+    base_url = "http://127.0.0.1:1"
+    allowed_hosts = ["127.0.0.1"]
+    [[bridges]]
+    id = "bridge-hook"
+    kind = "webhook"
+    allowed_user_ids = ["*"]
+    default_target = "session:{native}"
+    "#
+                        ),
+                    )
+                    .unwrap();
+                    let response = handle_http_request(
+                        &state,
+                        &HttpRequest::new("POST", "/api/v1/gate/bridges/bridge-hook/webhook")
+                            .with_header("Authorization", "Bearer owner-tok-secret")
+                            .with_json_body(&json!({
+                                "bridge_id": "ignored", "channel_id": "channel", "sender_id": "sender",
+                                "content": "record an uncertain native delivery",
+                            })),
+                    );
+                    let body = response.json_value().unwrap();
+                    assert_eq!(response.status, 200, "{body}");
+                    assert_eq!(body["session_id"], native);
+                    assert_eq!(body["delivered"], false);
+                    assert_eq!(body["delivery_unconfirmed"], true);
+                } else {
+                    let targets = crate::discovery::bulk_compact_targets(
+                        &load_discovery_snapshot(&state),
+                        state.route_files(),
+                    );
+                    let observed = targets
+                        .iter()
+                        .find(|(id, _, _)| id == native)
+                        .and_then(|(_, _, registration)| registration.as_ref())
+                        .expect("Bulk Compact selects the exact Antigravity registration");
+                    let error =
+                        compact_session(&state, "owner", native, Some("ferris"), Some(observed))
+                            .unwrap_err();
+                    assert!(error.contains("unconfirmed"), "{error}");
+                }
+                assert_eq!(
+                    fs::read_to_string(exe.with_extension("calls")).unwrap(),
+                    "attempt\n"
                 );
-                let body = response.json_value().unwrap();
-                assert_eq!(response.status, 200, "{body}");
-                assert_eq!(body["session_id"], native);
-                assert_eq!(body["delivered"], false);
-                assert_eq!(body["delivery_unconfirmed"], true);
-            } else {
-                let targets = crate::discovery::bulk_compact_targets(
-                    &load_discovery_snapshot(&state),
-                    state.route_files(),
-                );
-                let observed = targets
-                    .iter()
-                    .find(|(id, _, _)| id == native)
-                    .and_then(|(_, _, registration)| registration.as_ref())
-                    .expect("Bulk Compact selects the exact Antigravity registration");
-                let error =
-                    compact_session(&state, "owner", native, Some("ferris"), Some(observed))
-                        .unwrap_err();
-                assert!(error.contains("unconfirmed"), "{error}");
+                assert!(state.session_in_flight_unconfirmed(native));
+                assert!(!state.session_in_flight_unconfirmed("ferris"));
             }
-            assert_eq!(
-                fs::read_to_string(exe.with_extension("calls")).unwrap(),
-                "attempt\n"
-            );
-            assert!(state.session_in_flight_unconfirmed(native));
-            assert!(!state.session_in_flight_unconfirmed("ferris"));
-        }
+        });
     }
 
     #[test]
@@ -16421,129 +16423,136 @@ default_target = "session:{native}"
     #[cfg(target_os = "linux")]
     #[test]
     fn antigravity_explicit_prompt_repairs_transport_on_selection_and_retry() {
-        use fl_wire::identity::VendorRoute;
+        // Other tests temporarily disable host discovery through the process environment.
+        crate::direct_quota::with_probe_lock(|| {
+            use fl_wire::identity::VendorRoute;
 
-        let tmp = TempDir::new().unwrap();
-        let state = crate::latency_tests::hub_with_ferris(&tmp, 3);
-        let native = "conv-ferris-1";
-        let files = state.route_files();
-        let old_exe = tmp.path().join(".local/bin/agy.15.old");
-        fs::write(
-            &old_exe,
-            b"#!/bin/sh
-",
-        )
-        .unwrap();
-        let local_exe = tmp.path().join(".local/bin/agy");
-        let mut saved = files.load();
-        saved.upsert_explicit(
-            "ferris",
-            VendorRoute::Agy {
-                conversation_id: native.into(),
-                ls_pid: None,
-                ls_address: Some("127.0.0.1:16000".into()),
-                csrf_token: None,
-                agentapi_exe: Some(old_exe),
-            },
-            stamp::now(),
-        );
-        saved.save(Some(&files.primary())).unwrap();
-        let mut native_fixture = crate::latency_tests::AgyNativeFixture::start(tmp.path(), native);
-        let (sessions, routes) =
-            lookup_sessions_with_routes(&load_discovery_snapshot(&state), files);
-        let session = discovered_session_target(&sessions, native).unwrap();
-        let target = crate::PromptQueueTarget::observed(session, native)
-            .unwrap()
-            .with_registration(&routes);
-        let admitted = target.registration.as_ref().unwrap();
-        assert_eq!(admitted.route.route_pid(), Some(native_fixture.pid()));
-        let query = session_route_query(Some("ferris"), native);
-        let mut attempts = 0;
-        let result = dispatch_operator_prompt_route(&state, query, Some(&target), false, |route| {
-            let VendorRoute::Agy {
-                conversation_id,
-                ls_address,
-                csrf_token,
-                agentapi_exe,
-                ..
-            } = route
-            else {
-                panic!("expected Antigravity route");
-            };
-            attempts += 1;
-            assert_eq!(conversation_id, native);
-            assert_eq!(agentapi_exe.as_deref(), Some(local_exe.as_path()));
-            assert_eq!(ls_address.as_deref(), Some(native_fixture.address.as_str()));
-            fl_wire::identity::admit_agy_writable_endpoint(
-                conversation_id,
-                ls_address.as_deref(),
-                csrf_token.as_deref(),
-                "test prompt",
-                Some(tmp.path()),
+            let tmp = TempDir::new().unwrap();
+            let state = crate::latency_tests::hub_with_ferris(&tmp, 3);
+            let native = "conv-ferris-1";
+            let files = state.route_files();
+            let old_exe = tmp.path().join(".local/bin/agy.15.old");
+            fs::write(
+                &old_exe,
+                b"#!/bin/sh
+    ",
             )
-            .expect("the current listener belongs to the exact conversation");
-            match attempts {
-                1 => {
-                    native_fixture.rebind();
-                    Err(PushError::NotConnected(
-                        "old endpoint failed before writing".into(),
-                    ))
-                }
-                2 => Ok(()),
-                _ => panic!("only one pre-write retry is allowed"),
-            }
+            .unwrap();
+            let local_exe = tmp.path().join(".local/bin/agy");
+            let mut saved = files.load();
+            saved.upsert_explicit(
+                "ferris",
+                VendorRoute::Agy {
+                    conversation_id: native.into(),
+                    ls_pid: None,
+                    ls_address: Some("127.0.0.1:16000".into()),
+                    csrf_token: None,
+                    agentapi_exe: Some(old_exe),
+                },
+                stamp::now(),
+            );
+            saved.save(Some(&files.primary())).unwrap();
+            let mut native_fixture =
+                crate::latency_tests::AgyNativeFixture::start(tmp.path(), native);
+            let (sessions, routes) =
+                lookup_sessions_with_routes(&load_discovery_snapshot(&state), files);
+            let session = discovered_session_target(&sessions, native).unwrap();
+            let target = crate::PromptQueueTarget::observed(session, native)
+                .unwrap()
+                .with_registration(&routes);
+            let admitted = target.registration.as_ref().unwrap();
+            assert_eq!(admitted.route.route_pid(), Some(native_fixture.pid()));
+            let query = session_route_query(Some("ferris"), native);
+            let mut attempts = 0;
+            let result =
+                dispatch_operator_prompt_route(&state, query, Some(&target), false, |route| {
+                    let VendorRoute::Agy {
+                        conversation_id,
+                        ls_address,
+                        csrf_token,
+                        agentapi_exe,
+                        ..
+                    } = route
+                    else {
+                        panic!("expected Antigravity route");
+                    };
+                    attempts += 1;
+                    assert_eq!(conversation_id, native);
+                    assert_eq!(agentapi_exe.as_deref(), Some(local_exe.as_path()));
+                    assert_eq!(ls_address.as_deref(), Some(native_fixture.address.as_str()));
+                    fl_wire::identity::admit_agy_writable_endpoint(
+                        conversation_id,
+                        ls_address.as_deref(),
+                        csrf_token.as_deref(),
+                        "test prompt",
+                        Some(tmp.path()),
+                    )
+                    .expect("the current listener belongs to the exact conversation");
+                    match attempts {
+                        1 => {
+                            native_fixture.rebind();
+                            Err(PushError::NotConnected(
+                                "old endpoint failed before writing".into(),
+                            ))
+                        }
+                        2 => Ok(()),
+                        _ => panic!("only one pre-write retry is allowed"),
+                    }
+                });
+            assert_eq!(attempts, 2, "{result:?}");
+            assert!(matches!(result, Ok(Some(Ok(())))), "{result:?}");
+            assert_eq!(
+                files.load().get("ferris").unwrap().route,
+                saved.get("ferris").unwrap().route,
+                "prompt rediscovery and retry must be read-only",
+            );
         });
-        assert_eq!(attempts, 2, "{result:?}");
-        assert!(matches!(result, Ok(Some(Ok(())))), "{result:?}");
-        assert_eq!(
-            files.load().get("ferris").unwrap().route,
-            saved.get("ferris").unwrap().route,
-            "prompt rediscovery and retry must be read-only",
-        );
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn antigravity_prompt_rederives_missing_saved_owner_start_time() {
-        use fl_wire::identity::VendorRoute;
+        crate::direct_quota::with_probe_lock(|| {
+            use fl_wire::identity::VendorRoute;
 
-        let tmp = TempDir::new().unwrap();
-        let state = crate::latency_tests::hub_with_ferris(&tmp, 3);
-        let native = "conv-ferris-1";
-        let fixture = crate::latency_tests::AgyNativeFixture::start(tmp.path(), native);
-        let files = state.route_files();
-        let mut saved = files.load();
-        saved.upsert_explicit(
-            "ferris",
-            VendorRoute::Agy {
-                conversation_id: native.into(),
-                ls_pid: Some(fixture.pid()),
-                ls_address: Some(fixture.address.clone()),
-                csrf_token: Some("fixture-token".into()),
-                agentapi_exe: Some(tmp.path().join(".local/bin/agy")),
-            },
-            stamp::now(),
-        );
-        let entry = saved.entries.get_mut("ferris").unwrap();
-        assert!(entry.pid_start_time.is_some());
-        entry.pid_start_time = None;
-        let saved = entry.clone();
-        let mut table = RouteTable::default();
-        table.entries.insert("ferris".into(), saved.clone());
-        table.save(Some(&files.primary())).unwrap();
+            let tmp = TempDir::new().unwrap();
+            let state = crate::latency_tests::hub_with_ferris(&tmp, 3);
+            let native = "conv-ferris-1";
+            let fixture = crate::latency_tests::AgyNativeFixture::start(tmp.path(), native);
+            let files = state.route_files();
+            let mut saved = files.load();
+            saved.upsert_explicit(
+                "ferris",
+                VendorRoute::Agy {
+                    conversation_id: native.into(),
+                    ls_pid: Some(fixture.pid()),
+                    ls_address: Some(fixture.address.clone()),
+                    csrf_token: Some("fixture-token".into()),
+                    agentapi_exe: Some(tmp.path().join(".local/bin/agy")),
+                },
+                stamp::now(),
+            );
+            let entry = saved.entries.get_mut("ferris").unwrap();
+            assert!(entry.pid_start_time.is_some());
+            entry.pid_start_time = None;
+            let saved = entry.clone();
+            let mut table = RouteTable::default();
+            table.entries.insert("ferris".into(), saved.clone());
+            table.save(Some(&files.primary())).unwrap();
 
-        let mut discovered = files.load();
-        crate::discovery::discover_routes_into(&mut discovered, files.home_override);
-        let observed = discovered.get("ferris").unwrap();
-        assert_eq!(saved.route, observed.route);
-        assert!(observed.pid_start_time.is_some());
-        assert!(
-            with_antigravity_prompt(&state, observed, native, false, false, |route| {
-                assert_eq!(route, &observed.route);
-            })
-            .is_ok()
-        );
-        assert!(files.load().get("ferris").unwrap().pid_start_time.is_none());
+            let mut discovered = files.load();
+            crate::discovery::discover_routes_into(&mut discovered, files.home_override);
+            let observed = discovered.get("ferris").unwrap();
+            assert_eq!(saved.route, observed.route);
+            assert!(observed.pid_start_time.is_some());
+            assert!(
+                with_antigravity_prompt(&state, observed, native, false, false, |route| {
+                    assert_eq!(route, &observed.route);
+                })
+                .is_ok()
+            );
+            assert!(files.load().get("ferris").unwrap().pid_start_time.is_none());
+        });
     }
 
     #[test]
