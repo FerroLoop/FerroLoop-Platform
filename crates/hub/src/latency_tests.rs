@@ -112,11 +112,15 @@ import sys
 lock_path, conversation, executable = sys.argv[1:]
 with open(lock_path, "w") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
+    previous_port = None
     while True:
         with contextlib.closing(socket.socket()) as listener:
             listener.bind(("127.0.0.1", 0))
-            listener.listen()
             port = listener.getsockname()[1]
+            if port == previous_port:
+                continue
+            listener.listen()
+            previous_port = port
             address = f"127.0.0.1:{port}"
             with subprocess.Popen(
                 ["/bin/cat"],
@@ -161,6 +165,10 @@ with open(lock_path, "w") as lock:
         self.output.read_line(&mut self.address).unwrap();
         self.address.truncate(self.address.trim_end().len());
         assert!(self.address.starts_with("127.0.0.1:"), "{}", self.address);
+    }
+
+    pub(crate) fn pid(&self) -> u32 {
+        self.child.id()
     }
 
     pub(crate) fn rebind(&mut self) {

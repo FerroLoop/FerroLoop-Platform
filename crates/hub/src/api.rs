@@ -9779,7 +9779,7 @@ fn with_antigravity_prompt<T>(
                 let saved = exact_antigravity_route(&table, native, Some(&observed.persona))
                     .filter(same_registration)
                     .ok_or_else(refuse)?;
-                refresh_transport || saved.route != observed.route
+                refresh_transport || !saved.same_registration_identity(observed)
             } else {
                 // Exact passive sessions still need fresh identity evidence. A
                 // different saved persona binding cannot authorize rediscovery.
@@ -16498,6 +16498,50 @@ default_target = "session:{native}"
             saved.get("ferris").unwrap().route,
             "prompt rediscovery and retry must be read-only",
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn antigravity_prompt_rederives_missing_saved_owner_start_time() {
+        use fl_wire::identity::VendorRoute;
+
+        let tmp = TempDir::new().unwrap();
+        let state = crate::latency_tests::hub_with_ferris(&tmp, 3);
+        let native = "conv-ferris-1";
+        let fixture = crate::latency_tests::AgyNativeFixture::start(tmp.path(), native);
+        let files = state.route_files();
+        let mut saved = files.load();
+        saved.upsert_explicit(
+            "ferris",
+            VendorRoute::Agy {
+                conversation_id: native.into(),
+                ls_pid: Some(fixture.pid()),
+                ls_address: Some(fixture.address.clone()),
+                csrf_token: Some("fixture-token".into()),
+                agentapi_exe: Some(tmp.path().join(".local/bin/agy")),
+            },
+            stamp::now(),
+        );
+        let entry = saved.entries.get_mut("ferris").unwrap();
+        assert!(entry.pid_start_time.is_some());
+        entry.pid_start_time = None;
+        let saved = entry.clone();
+        let mut table = RouteTable::default();
+        table.entries.insert("ferris".into(), saved.clone());
+        table.save(Some(&files.primary())).unwrap();
+
+        let mut discovered = files.load();
+        crate::discovery::discover_routes_into(&mut discovered, files.home_override);
+        let observed = discovered.get("ferris").unwrap();
+        assert_eq!(saved.route, observed.route);
+        assert!(observed.pid_start_time.is_some());
+        assert!(
+            with_antigravity_prompt(&state, observed, native, false, false, |route| {
+                assert_eq!(route, &observed.route);
+            })
+            .is_ok()
+        );
+        assert!(files.load().get("ferris").unwrap().pid_start_time.is_none());
     }
 
     #[test]
