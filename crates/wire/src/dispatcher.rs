@@ -881,8 +881,9 @@ fn push_webhook_line(socket_path: &Path, mut line: String) -> Result<(), PushErr
 /// Push `msg` to a live Claude Code session.
 ///
 /// Try the session's messaging socket first and fall back to its tmux pane while idle.
-/// A successful peer-socket write is transport handoff only and stays unread. After
-/// possible input, keep the receipt for reconciliation instead of trying another path.
+/// A successful peer-socket write is transport handoff only and stays unread. Terminal
+/// fallback acknowledges receipts only when the bound Claude transcript records the turn.
+/// After possible input, keep unconfirmed receipts for reconciliation instead of retrying.
 fn dispatch_to_claude(
     binding: claude_route::DirectRouteBinding<'_>,
     msg: &WireMessage,
@@ -924,12 +925,23 @@ fn dispatch_to_claude(
             None,
             Some(&progress),
         )
-        .map(|()| DeliveryStatus::Acked)
         .map_err(|detail| {
             if progress.possibly_written() {
                 WirePushError::NativeSubmissionUnconfirmed(detail)
             } else {
                 WirePushError::ClaudeTerminalRefused(detail)
+            }
+        })
+        .and_then(|()| {
+            if queue_guard.is_none()
+                || claude_transcript_accepted_receipt(session_id, msg.id.as_str())
+            {
+                Ok(DeliveryStatus::Acked)
+            } else {
+                Err(WirePushError::NativeSubmissionUnconfirmed(
+                    "Claude terminal submission lacks a matching turn in its native transcript"
+                        .into(),
+                ))
             }
         })
     };
@@ -6499,6 +6511,17 @@ fn claude_jsonl_line_is_user_turn_with_wire_id(line: &str, wire_id: &str) -> boo
     header_line_carries_wire_id(first_line, wire_id)
 }
 
+fn claude_transcript_accepted_receipt(session_id: &str, wire_id: &str) -> bool {
+    // Require the bound native UUID. Pane discovery and persona aliases may
+    // resolve a different transcript, and rendered capture cannot prove an ACK.
+    resolve_claude_transcript_for_target("", Some(session_id))
+        .and_then(|path| read_file_tail_string(&path, 0))
+        .is_some_and(|tail| {
+            tail.lines()
+                .any(|line| claude_jsonl_line_is_user_turn_with_wire_id(line, wire_id))
+        })
+}
+
 struct MuseTranscriptTracker {
     initial: Option<(PathBuf, u64)>,
     claude_initial: Option<(PathBuf, u64)>,
@@ -11268,13 +11291,80 @@ mod tests {
             enable_guard_for_test(&store, &store.list_wire_receipts(&msg.id).unwrap()[0]);
             let rcpt = dispatch_one(route, tmp.path(), &store, &msg);
             drop(refused_fixture);
-            assert_eq!(rcpt.status, DeliveryStatus::Acked, "{case}");
+            assert_eq!(rcpt.status, DeliveryStatus::Pending, "{case}");
+            assert!(rcpt.acked_at.is_none(), "{case}");
+            assert!(store.wire_queue_guarded(&rcpt).unwrap(), "{case}");
             let cmds = fs::read_to_string(&tmux_out).unwrap();
             assert!(cmds.contains("paste-buffer -d -b"), "{case}: {cmds}");
             assert!(cmds.contains("-t %12"), "{case}: {cmds}");
             let pasted = fs::read_to_string(&tmux_stdin).unwrap();
             assert!(pasted.contains("fallback body"), "{case}: {pasted}");
             assert!(pasted.contains("synthetic-sender"), "{case}: {pasted}");
+        }
+    }
+
+    #[test]
+    fn claude_terminal_receipt_requires_native_user_turn_in_exact_session() {
+        const SESSION: &str = "550e8400-e29b-41d4-a716-446655440044";
+        const OTHER_SESSION: &str = "550e8400-e29b-41d4-a716-446655440055";
+
+        let _scrub = SCRUB_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let _tmux_lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let _no_disable = EnvGuard::remove("FL_WIRE_DISABLE_HOST_DISCOVERY");
+        for transcript_session in [SESSION, OTHER_SESSION] {
+            let tmp = TempDir::new().unwrap();
+            let _home = EnvGuard::set("HOME", tmp.path());
+            let (tmux_bin, tmux_out, _) = write_fake_tmux(tmp.path(), true);
+            let _tmux = EnvGuard::set("FL_WIRE_TMUX_BIN", &tmux_bin);
+            let mut route = claude_route_with_record(
+                tmp.path(),
+                tmp.path().join("gone.sock"),
+                "idle",
+                "Wendy:@6.%12",
+            );
+            let VendorRoute::Claude { session_id, .. } = &mut route else {
+                unreachable!();
+            };
+            *session_id = SESSION.into();
+
+            let store = MemStore::default();
+            let msg = claude_fallback_msg(&store, "synthetic-recipient-c");
+            let projects = tmp.path().join(".claude/projects/example");
+            fs::create_dir_all(&projects).unwrap();
+            fs::write(projects.join(format!("{SESSION}.jsonl")), "").unwrap();
+            let transcript = projects.join(format!("{transcript_session}.jsonl"));
+            let user_turn = tmp.path().join("native-turn.jsonl");
+            let turn = serde_json::json!({
+                "type": "user",
+                "message": { "content": format_push_message(&msg) }
+            });
+            fs::write(&user_turn, format!("{turn}\n")).unwrap();
+            let mut script = fs::OpenOptions::new().append(true).open(&tmux_bin).unwrap();
+            writeln!(
+                script,
+                "if [ \"$1\" = \"send-keys\" ] && [ \"$4\" = \"Enter\" ]; then\n  cat '{}' >> '{}'\nfi",
+                user_turn.display(),
+                transcript.display()
+            )
+            .unwrap();
+            drop(script);
+
+            enable_guard_for_test(&store, &store.list_wire_receipts(&msg.id).unwrap()[0]);
+            let receipt = dispatch_one(route, tmp.path(), &store, &msg);
+            let commands = fs::read_to_string(tmux_out).unwrap();
+            assert_eq!(commands.matches("paste-buffer").count(), 1, "{commands}");
+            assert_eq!(commands.matches("send-keys -t %12 Enter").count(), 1);
+            assert_eq!(fs::read_to_string(transcript).unwrap(), format!("{turn}\n"));
+            let expected = if transcript_session == SESSION {
+                DeliveryStatus::Acked
+            } else {
+                DeliveryStatus::Pending
+            };
+            assert_eq!(receipt.status, expected, "{transcript_session}");
+            assert_eq!(
+                receipt.acked_at.is_some(),
+                expected == DeliveryStatus::Acked
+            );
         }
     }
 
@@ -11443,7 +11533,7 @@ mod tests {
             } else {
                 assert_eq!(commands.matches("paste-buffer").count(), 1, "{commands}");
                 assert_eq!(commands.matches("send-keys -t %12 Enter").count(), 1);
-                assert_eq!(receipt.status, DeliveryStatus::Acked);
+                assert_eq!(receipt.status, DeliveryStatus::Pending);
             }
         }
     }
@@ -11518,6 +11608,7 @@ mod tests {
             EnvGuard::set("FL_WIRE_DISABLE_HOST_DISCOVERY", Path::new("1"));
         for (first_input, group) in [
             (FirstInput::NotWritten, false),
+            (FirstInput::NotWritten, true),
             (FirstInput::BothNotWritten, false),
             (FirstInput::NotWrittenThenOpaqueAlternate, false),
             (FirstInput::StaleEpoch, false),
@@ -11792,18 +11883,10 @@ mod tests {
                 .map(|(session, _, input_observed)| (session.as_str(), *input_observed))
                 .collect();
             assert_eq!(receipt.attempts, 1);
-            let unconfirmed = matches!(
-                first_input,
-                FirstInput::NotWrittenThenOpaqueAlternate
-                    | FirstInput::OpaquePayload
-                    | FirstInput::OpaqueRecoveryEnter
-                    | FirstInput::WrittenPayloadThenRefusedEnter
-            );
-            // Successful receipt updates keep the local evidence until prune.
-            assert_eq!(
-                store.wire_queue_guarded(receipt).unwrap(),
-                first_input != FirstInput::BothNotWritten
-            );
+            assert_eq!(receipt.status, DeliveryStatus::Pending);
+            let unconfirmed = first_input != FirstInput::BothNotWritten;
+            assert_eq!(store.wire_queue_guarded(receipt).unwrap(), unconfirmed);
+            assert!(receipt.acked_at.is_none());
             assert_eq!(report.queue_guard_hold.is_some(), unconfirmed);
             assert_eq!(report.route_dispatch_calls, 1);
             if unconfirmed {
@@ -11836,32 +11919,56 @@ mod tests {
                         "fallback must carry the same payload"
                     );
                     assert_eq!(writes[2].1.as_slice(), b"\r");
-                    assert_eq!(receipt.status, DeliveryStatus::Acked);
                 }
                 FirstInput::BothNotWritten => {
                     assert_eq!(trace, [(FIRST, false), (SECOND, false)]);
-                    assert_eq!(receipt.status, DeliveryStatus::Pending);
                 }
                 FirstInput::NotWrittenThenOpaqueAlternate => {
                     assert_eq!(trace, [(FIRST, false), (SECOND, true)]);
                     assert_eq!(writes[0].1, writes[1].1);
-                    assert_eq!(receipt.status, DeliveryStatus::Pending);
                 }
                 FirstInput::OpaquePayload => {
                     assert_eq!(trace, [(FIRST, true)]);
                     assert!(writes[0].1.starts_with(b"\x1b[200~"));
-                    assert_eq!(receipt.status, DeliveryStatus::Pending);
                 }
                 FirstInput::OpaqueRecoveryEnter => {
                     assert_eq!(trace, [(FIRST, true)]);
                     assert_eq!(writes[0].1.as_slice(), b"\r");
-                    assert_eq!(receipt.status, DeliveryStatus::Pending);
                 }
                 FirstInput::WrittenPayloadThenRefusedEnter => {
                     assert_eq!(trace, [(FIRST, true), (FIRST, false)]);
                     assert!(writes[0].1.starts_with(b"\x1b[200~"));
                     assert_eq!(writes[1].1.as_slice(), b"\r");
-                    assert_eq!(receipt.status, DeliveryStatus::Pending);
+                }
+            }
+            if first_input == FirstInput::NotWritten {
+                let unread = store
+                    .list_wire_inbox(&WireFilter {
+                        recipient: Some(receipt.recipient_name.clone()),
+                        unread_only: true,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                assert_eq!(unread.len(), 1);
+                assert_eq!(unread[0].message.id, msg.id);
+                let acked = store
+                    .update_wire_receipt_for_recipient_id(
+                        &msg.id,
+                        &receipt.recipient_id,
+                        DeliveryStatus::Acked,
+                        false,
+                        At::from_unix_millis(40),
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert!(acked.acked_at.is_some());
+                if group {
+                    let receipts = store.list_wire_receipts(&msg.id).unwrap();
+                    let bystander = receipts
+                        .iter()
+                        .find(|r| r.recipient_name == "bystander")
+                        .unwrap();
+                    assert_eq!(bystander.status, DeliveryStatus::Pending);
                 }
             }
         }
@@ -11957,7 +12064,7 @@ mod tests {
 
         enable_guard_for_test(&store, &store.list_wire_receipts(&msg.id).unwrap()[0]);
         let rcpt = dispatch_one(route, tmp.path(), &store, &msg);
-        assert_eq!(rcpt.status, DeliveryStatus::Acked);
+        assert_eq!(rcpt.status, DeliveryStatus::Pending);
         let pasted = fs::read_to_string(&tmux_stdin).unwrap();
         assert!(
             pasted
@@ -12032,7 +12139,7 @@ mod tests {
         // Idle: pasted into the process-tree pane %7, never the recorded %12.
         let tmp = TempDir::new().unwrap();
         let (status, cmds) = run(tmp.path(), &panes, "idle", "Wendy:@6.%12");
-        assert_eq!(status, DeliveryStatus::Acked, "{cmds}");
+        assert_eq!(status, DeliveryStatus::Pending, "{cmds}");
         assert!(cmds.contains("paste-buffer -d -b"), "{cmds}");
         assert!(cmds.contains("-t %7"), "{cmds}");
         assert!(!cmds.contains("-t %12"), "recorded pane used: {cmds}");
