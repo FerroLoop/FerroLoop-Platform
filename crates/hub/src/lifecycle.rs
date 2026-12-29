@@ -2526,6 +2526,8 @@ async fn confirm_startup_workspace_trust(
                     .await?
                     && client.capture_rendered(stream.clone()).await? == screen
                 {
+                    // The Host pins the stream and lease but cannot condition input on the
+                    // screen watermark. Keep the comparison and write adjacent.
                     // A write may be delivered even when its reply is lost. Never retry it.
                     client
                         .write_raw(stream.clone(), grant.lease, vec![b'\r'])
@@ -8058,7 +8060,7 @@ pub fn spin_up<S: AgentRegistry + StateStore + Catalog + MessageStore>(
 }
 
 /// Like [`spin_up`], but releases `store_guard` for the daemon sign-in check and
-/// [`resume_launch_survived`], reopening it through `reopen_store` afterward.
+/// native startup watches, reopening it through `reopen_store` afterward.
 pub fn spin_up_with_store<S, G, F>(
     store_guard: G,
     mut reopen_store: F,
@@ -8158,6 +8160,58 @@ where
         launch_auth,
         SpinUpOrigin::Remodel,
     )
+}
+
+/// Keep the caller's persona fence, but let unrelated workspace operations open the Store
+/// while Antigravity renders its startup dialog.
+fn watch_antigravity_workspace_trust<S, G>(
+    store_guard: G,
+    reopen_store: impl FnOnce() -> Result<G, LifecycleError>,
+    env: &LifecycleEnv<'_>,
+    record: &mut HostedSessionRecord,
+    stream: Option<&fl_host_proto::StreamId>,
+) -> Result<(G, bool), LifecycleError>
+where
+    S: StateStore,
+    G: std::ops::Deref<Target = S>,
+{
+    let Some((stream, cwd)) = stream
+        .zip(record.cwd.as_deref())
+        .filter(|_| record.vendor == ANTIGRAVITY_VENDOR_ID)
+    else {
+        return Ok((store_guard, true));
+    };
+    drop(store_guard);
+    env.runtime
+        .confirm_startup_workspace_trust(stream, &record.session_id, cwd);
+    let still_owned = env.runtime.owns_host_stream(stream, &record.session_id);
+    let guard = reopen_store()?;
+    let changed = || {
+        LifecycleError::Conflict(format!(
+            "hosted session `{}` changed during workspace trust watch",
+            record.session_id
+        ))
+    };
+    let fresh = get_hosted_session_by_id(&*guard, &record.session_id)?.ok_or_else(changed)?;
+    if !fresh.hosted
+        || fresh.session_id != record.session_id
+        || fresh.persona != record.persona
+        || fresh.vendor != record.vendor
+        || fresh.cwd != record.cwd
+        || fresh.project != record.project
+        || fresh.role != record.role
+        || fresh.tmux_target != record.tmux_target
+        || fresh.status != record.status
+        || fresh.hydration_generation != record.hydration_generation
+        || load_hosted_respawn_state(&*guard, &record.session_id)?
+            .exit_evidence
+            .bound_stream(&fresh)
+            != Some(stream)
+    {
+        return Err(changed());
+    }
+    *record = fresh;
+    Ok((guard, still_owned))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8676,10 +8730,8 @@ where
     refresh_decommission_tombstones_dropping(store, env.home_override, &dropped_ids);
 
     let resume_launch_started_ms = now_ms();
-    let mut raw_spawned = has_runtime
-        && v.hosted
-        && env.spawn_runtime
-        && exit_evidence::spawn_and_remember_admitted(
+    let (mut raw_spawned, stream) = if has_runtime && v.hosted && env.spawn_runtime {
+        exit_evidence::spawn_and_remember_admitted(
             store,
             env,
             &mut respawn_state,
@@ -8688,7 +8740,18 @@ where
             config_home.as_ref(),
             by,
             admission,
-        )?;
+        )?
+    } else {
+        (false, None)
+    };
+    let (store_guard, startup_stream_owned) = watch_antigravity_workspace_trust(
+        store_guard,
+        &mut reopen_store,
+        env,
+        &mut record,
+        stream.as_ref(),
+    )?;
+    let store: &S = &store_guard;
     if raw_spawned && let Some(target) = tmux_target.as_deref() {
         apply_startup_prompt_rules(env.runtime, &v.vendor, target);
     }
@@ -8883,7 +8946,7 @@ where
         }
         store
     } else {
-        survived = !launched || launch_survived(env, &unit, &session_id);
+        survived = startup_stream_owned && (!launched || launch_survived(env, &unit, &session_id));
         let new_pid = if raw_spawned && survived {
             env.runtime.recorded_pid(&unit, &session_id)
         } else if will_spawn {
@@ -10934,7 +10997,7 @@ pub fn restart_hosted_session<S: StateStore + AgentRegistry + Catalog + MessageS
 }
 
 /// Like [`restart_hosted_session`], but releases `store_guard` for explicit daemon sign-in
-/// checks and [`resume_launch_survived`], reopening it through `reopen_store` afterward.
+/// checks and native startup watches, reopening it through `reopen_store` afterward.
 pub fn restart_hosted_session_with_store<S, G, F>(
     store_guard: G,
     reopen_store: F,
@@ -11553,11 +11616,12 @@ where
     // an incident. The flag may remain true after dead-session reconciliation.
     let mut restart_runtime_live = adopted_old_session || (should_check_unit && !unit_not_running);
     let resume_launch_started_ms = now_ms();
-    let raw_spawned = record.hosted
+    let (raw_spawned, stream) = if record.hosted
         && !adopted_old_session
         && vendor_has_runtime(&record.vendor)
         && env.spawn_runtime
-        && exit_evidence::spawn_and_remember_admitted(
+    {
+        exit_evidence::spawn_and_remember_admitted(
             store,
             env,
             &mut respawn_state,
@@ -11566,7 +11630,18 @@ where
             config_home.as_ref(),
             by,
             restart_admission,
-        )?;
+        )?
+    } else {
+        (false, None)
+    };
+    let (store_guard, startup_stream_owned) = watch_antigravity_workspace_trust(
+        store_guard,
+        &mut reopen_store,
+        env,
+        &mut record,
+        stream.as_ref(),
+    )?;
+    let store: &S = &store_guard;
     let _reopened_guard;
     let store: &S = if is_claude_resume {
         let resumed_sid = record.vendor_session_id.clone().unwrap_or_default();
@@ -11764,7 +11839,9 @@ where
         }
         store
     } else if raw_spawned {
-        if launch.is_some() && !launch_survived(env, &unit, &record.session_id) {
+        if !startup_stream_owned
+            || launch.is_some() && !launch_survived(env, &unit, &record.session_id)
+        {
             // The command exited at once and took its session with it: nothing to deliver to.
             launch_died = true;
             record.runtime_spawned = false;
@@ -17791,6 +17868,178 @@ mod tests {
                 .iter()
                 .any(|call| call == "send-keys Ada:antigravity Enter")
         );
+    }
+
+    #[test]
+    fn antigravity_workspace_trust_releases_the_store_and_fences_the_launch() {
+        use fl_host_proto::{HostInstance, SessionEpoch, SessionId, StreamId};
+        use std::cell::RefCell;
+
+        struct TrustRuntime<'a> {
+            inner: FakeRuntime,
+            hub: &'a crate::HubState,
+            home: &'a Path,
+            stream: StreamId,
+            supersede: bool,
+            generation: RefCell<Option<String>>,
+        }
+
+        impl std::fmt::Debug for TrustRuntime<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("TrustRuntime").finish_non_exhaustive()
+            }
+        }
+
+        impl SessionRuntime for TrustRuntime<'_> {
+            fn spawn(
+                &self,
+                session: &str,
+                window: &str,
+                cwd: Option<&str>,
+                launch: Option<&LaunchSpec>,
+                hosted_id: &str,
+            ) -> bool {
+                self.inner.spawn(session, window, cwd, launch, hosted_id)
+            }
+
+            fn spawn_with_stream(
+                &self,
+                session: &str,
+                window: &str,
+                cwd: Option<&str>,
+                launch: Option<&LaunchSpec>,
+                hosted_id: &str,
+            ) -> (bool, Option<StreamId>) {
+                let spawned = self.spawn(session, window, cwd, launch, hosted_id);
+                (spawned, spawned.then(|| self.stream.clone()))
+            }
+
+            fn confirm_startup_workspace_trust(
+                &self,
+                stream: &StreamId,
+                hosted_id: &str,
+                cwd: &str,
+            ) {
+                assert_eq!(hosted_id, "antigravity:ada");
+                assert_eq!(Path::new(cwd), self.home);
+                assert_eq!(stream, &self.stream);
+                let store = self
+                    .hub
+                    .try_open_lifecycle_store()
+                    .expect("trust watch must release the Hub Store lock");
+                let mut record = get_hosted_session_by_id(&*store, hosted_id)
+                    .unwrap()
+                    .unwrap();
+                let state = load_hosted_respawn_state(&*store, hosted_id).unwrap();
+                assert_eq!(state.exit_evidence.bound_stream(&record), Some(stream));
+                assert!(matches!(
+                    lock::LifecycleFence::acquire(&self.inner.env(self.home), "ada", "test"),
+                    Err(LifecycleError::Conflict(_))
+                ));
+                if self.supersede {
+                    record.hydration_generation = Some(next_hydration_generation());
+                    persist_hosted_session(&*store, &record, "test").unwrap();
+                }
+                assert!(
+                    self.generation
+                        .replace(record.hydration_generation)
+                        .is_none()
+                );
+            }
+
+            fn owns_host_stream(&self, stream: &StreamId, hosted_id: &str) -> bool {
+                stream == &self.stream && self.owns("Ada", hosted_id)
+            }
+
+            fn kill(&self, unit: &str, hosted_id: &str) -> bool {
+                self.inner.kill(unit, hosted_id)
+            }
+
+            fn exists(&self, unit: &str) -> bool {
+                self.inner.exists(unit)
+            }
+
+            fn owns(&self, unit: &str, hosted_id: &str) -> bool {
+                self.inner.owns(unit, hosted_id)
+            }
+        }
+
+        for restart in [false, true] {
+            for supersede in [false, true] {
+                let home = TempDir::new().unwrap();
+                let cwd = home.path().canonicalize().unwrap();
+                let hub = crate::HubState::new(crate::HubServerConfig {
+                    store_path: cwd.join("fixture.fls"),
+                    repo_root: cwd.clone(),
+                    home_override: Some(cwd.clone()),
+                    ..Default::default()
+                });
+                let runtime = TrustRuntime {
+                    inner: FakeRuntime::default(),
+                    hub: &hub,
+                    home: &cwd,
+                    stream: StreamId {
+                        host: HostInstance::new([1; 16]),
+                        session: SessionId::new("Ada.antigravity").unwrap(),
+                        epoch: SessionEpoch(1),
+                    },
+                    supersede,
+                    generation: RefCell::new(None),
+                };
+                let request = SpinUpRequest {
+                    cwd: Some(cwd.display().to_string()),
+                    ..req("ada", "assistant", "antigravity")
+                };
+                let open = || hub.open_store().map_err(LifecycleError::from);
+                let mut env = runtime.inner.env(&cwd);
+                if restart {
+                    spin_up_with_store(
+                        open().unwrap(),
+                        open,
+                        &env,
+                        &request,
+                        "owner",
+                        Caller::Owner,
+                    )
+                    .unwrap();
+                    runtime.inner.clear();
+                }
+                env.runtime = &runtime;
+                let outcome = if restart {
+                    restart_hosted_session_with_store(
+                        open().unwrap(),
+                        open,
+                        &env,
+                        "antigravity:ada",
+                        "owner",
+                    )
+                    .map(|outcome| outcome.runtime_live)
+                } else {
+                    spin_up_with_store(
+                        open().unwrap(),
+                        open,
+                        &env,
+                        &request,
+                        "owner",
+                        Caller::Owner,
+                    )
+                    .map(|outcome| outcome.runtime_spawned)
+                };
+                let guard = open().unwrap();
+                let record = get_hosted_session_by_id(&*guard, "antigravity:ada")
+                    .unwrap()
+                    .unwrap();
+                assert!(runtime.generation.borrow().is_some());
+                assert_eq!(record.hydration_generation, *runtime.generation.borrow());
+                if supersede {
+                    assert!(matches!(outcome, Err(LifecycleError::Conflict(_))));
+                    assert_eq!(record.restart_count, 0);
+                } else {
+                    assert!(outcome.unwrap());
+                    assert_eq!(record.restart_count, u32::from(restart));
+                }
+            }
+        }
     }
 
     #[test]

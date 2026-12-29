@@ -36,10 +36,12 @@ pub fn workspace_trust_prompt(viewport: &str, cwd: &str) -> WorkspaceTrustPrompt
         .filter(|row| !row.is_empty())
         .collect();
     if rows.iter().any(|row| {
-        strip_dialog_box_prefix(row)
-            .trim_end_matches(['│', '┃'])
-            .trim_end()
-            == "Run this command?"
+        matches!(
+            strip_dialog_box_prefix(row)
+                .trim_end_matches(['│', '┃'])
+                .trim_end(),
+            "Run this command?" | "Allow calling this tool?"
+        )
     }) {
         return LeaveUntouched;
     }
@@ -225,6 +227,9 @@ mod tests {
             format!("{TRUST_VIEWPORT}Run this command?\n> Yes, run command\n"),
             format!("Run this command?\n{TRUST_VIEWPORT}"),
             format!("│ Run this command? │\n{TRUST_VIEWPORT}"),
+            format!(
+                "│ Allow calling this tool? │\n> 1. Yes, allow tool call\n  4. No, deny tool call\n{TRUST_VIEWPORT}"
+            ),
             format!("────────────────────\n> draft\n{TRUST_VIEWPORT}────────────────────\n"),
             format!(
                 "{TRUST_VIEWPORT}────────────────────\n> Type a message\n────────────────────\n"

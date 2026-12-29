@@ -375,6 +375,7 @@ pub(super) fn spawn_and_remember<S: StateStore + AgentRegistry>(
         by,
         NativeSpawnAdmission::RuntimeDefault,
     )
+    .map(|(spawned, _)| spawned)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -387,11 +388,11 @@ pub(super) fn spawn_and_remember_admitted<S: StateStore + AgentRegistry>(
     config: Option<&CheckedVendorConfig>,
     by: &str,
     admission: NativeSpawnAdmission,
-) -> Result<bool, LifecycleError> {
+) -> Result<(bool, Option<StreamId>), LifecycleError> {
     let (session, window) = runtime_names(&record.vendor, &record.persona);
     let launched = if record.supervisor_transfer {
         if admission != NativeSpawnAdmission::NativeVacant {
-            return Ok(false);
+            return Ok((false, None));
         }
         let transfer = state
             .transfer
@@ -416,7 +417,7 @@ pub(super) fn spawn_and_remember_admitted<S: StateStore + AgentRegistry>(
                 // The connection did not identify the admitted Host. No stream was created.
                 transfer.spawn_not_sent();
                 save_hosted_respawn_state(store, &record.session_id, state, by)?;
-                return Ok(false);
+                return Ok((false, None));
             }
         }
     } else {
@@ -472,15 +473,10 @@ pub(super) fn spawn_and_remember_admitted<S: StateStore + AgentRegistry>(
             None
         };
         remember_spawn(store, env, state, record, stream.clone(), startup, by)?;
-        if record.vendor == ANTIGRAVITY_VENDOR_ID
-            && let (Some(stream), Some(cwd)) = (stream.as_ref(), record.cwd.as_deref())
-        {
-            env.runtime
-                .confirm_startup_workspace_trust(stream, &record.session_id, cwd);
-        }
-        launch_versions::remember_launch(store, env, record, stream, leader, config, by);
+        launch_versions::remember_launch(store, env, record, stream.clone(), leader, config, by);
+        return Ok((true, stream));
     }
-    Ok(spawned)
+    Ok((false, None))
 }
 
 pub(super) fn save_counted_exit<S: StateStore>(
