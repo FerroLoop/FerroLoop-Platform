@@ -335,6 +335,7 @@ fn a_claude_model_id_keeps_its_window_tag_through_spin_up_and_restart() {
         assert_eq!(record.model.as_deref(), Some(model));
 
         let second = FakeRuntime::default();
+        super::tests::stage_fresh_assignment(&store, &out.session_id);
         restart_hosted_session(&store, &second.env(home.path()), &out.session_id, "owner").unwrap();
         let restarted = second.launches.borrow()[0].1.clone().unwrap().argv;
         assert_eq!(&restarted[4..6], ["--model", model], "restart {model}");
@@ -804,6 +805,7 @@ fn restart_launches_other_built_in_vendors_with_the_recorded_model() {
         request.model = Some(" Model.v2 ".into());
         let initial = spin_up(&store, &env, &request, "owner", Caller::Owner).unwrap();
         fake.clear();
+        super::tests::stage_fresh_assignment(&store, &initial.session_id);
         let out = restart_hosted_session(&store, &env, &initial.session_id, "owner").unwrap();
         let launches = fake.launches.borrow();
         let spec = launches[1].1.as_ref().expect(vendor);
@@ -2352,6 +2354,7 @@ fn spin_up_and_restart_apply_posture_persist_record_and_emit_bypass_only_on_bypa
 
             // Restart must preserve and re-emit the persisted posture.
             let second = FakeRuntime::default();
+            super::tests::stage_fresh_assignment(&store, &out.session_id);
             let restarted =
                 restart_hosted_session(&store, &second.env(home.path()), &out.session_id, "owner")
                     .unwrap();

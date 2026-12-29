@@ -20,7 +20,9 @@ pub use launch_args::{
 };
 pub use model_facts::{CLAUDE_STOCK_MODELS, ClaudeStockModel};
 pub use screen::PartialPasteMarker;
-pub use session_validation::{is_valid_session_id, validate_session_id, validate_transcript_path};
+pub use session_validation::{
+    is_valid_session_id, validate_resume_uuid, validate_session_id, validate_transcript_path,
+};
 pub use workflow_path::{ClaudeWorkflowPath, claude_workflow_path, is_valid_transcript_uuid};
 
 /// Default Claude executable name, including on Windows.

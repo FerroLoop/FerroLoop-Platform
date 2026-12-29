@@ -1889,6 +1889,18 @@ fn a_teardown_that_fails_after_stopping_the_runtime_restores_it() {
     let fake = FakeRuntime::default();
     let env = fake.env(home.path());
     spin(&store.inner, &env, "felicity", "assistant", "claude");
+    let before = record(&store.inner, "claude:felicity");
+    let sid = before.vendor_session_id.as_deref().unwrap();
+    record_hydration_ack(
+        &store.inner,
+        "felicity",
+        true,
+        before.hydration_generation.as_deref(),
+        Some(&before.session_id),
+    )
+    .unwrap();
+    super::tests::write_claude_transcript(home.path(), false, sid, "claude-opus-5-5", 100, false);
+    let _registration = super::tests::script_registration();
     store.fail_retire.set(true);
 
     let err = faulty_remodel(&store, &env, "claude:felicity", "codex").unwrap_err();
@@ -1910,6 +1922,8 @@ fn a_teardown_that_fails_after_stopping_the_runtime_restores_it() {
     );
     assert!(fake.is_live("Felicity"));
     let rec = record(&store.inner, "claude:felicity");
+    assert_eq!(rec.vendor_session_id, before.vendor_session_id);
+    assert_eq!(rec.hydration_generation, before.hydration_generation);
     assert_eq!(rec.status, STATUS_RUNNING);
     assert!(rec.runtime_spawned);
     assert_eq!(list_hosted_sessions(&store.inner).unwrap().len(), 1);

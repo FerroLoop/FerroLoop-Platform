@@ -1108,6 +1108,7 @@ fn restart_after_a_model_only_switch_relaunches_without_the_stale_effort() {
     // The first window died, so the restart opens a new one.
     fake.live.borrow_mut().clear();
     let before = fake.launches.borrow().len();
+    super::tests::stage_fresh_assignment(&store, "claude:ada");
     restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap();
     let launches = fake.launches.borrow();
     assert_eq!(launches.len(), before + 1, "restart relaunched");

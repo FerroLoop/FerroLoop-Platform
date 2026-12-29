@@ -167,7 +167,14 @@ pub fn prepare_hosted_resume(
     request: &AttachOrResumeRequest,
     permission_args: Vec<String>,
 ) -> Result<VendorLaunchPlan, VendorAdapterError> {
-    let session_id = validate_session_id(&request.vendor_session_id, "prepare_resume")?;
+    ferrohost_claude_terminal::validate_resume_uuid(&request.vendor_session_id)?;
+    let session_id =
+        ferrohost_contracts::interactive::exact_resume_id(request).map_err(|hold| {
+            VendorAdapterError::MissingSessionIdentity {
+                vendor: CLAUDE_BINARY.into(),
+                reason: hold.to_string(),
+            }
+        })?;
     let (model, effort) =
         validate_hosted_config(request.model.as_deref(), request.thinking_effort.as_deref())?;
     let home_dir = request.home_dir.as_deref();
