@@ -12,7 +12,6 @@ import {
   ruleSetFor,
   spinUpVendorOptions,
 } from "../components/SpinUpAgentModal";
-import { clearVendorCaches } from "../hooks/useVendors";
 import type { SpinUpSessionRequest, SpinUpSessionResponse } from "../types/api";
 import { goldenRuleSets, stubGoldenRuleSets } from "./fixtures/ruleSets";
 import { TEST_PROJECTS } from "./fixtures/testAgents";
@@ -88,23 +87,24 @@ async function catalogLoaded() {
 }
 
 describe("spin-up dialog from the Hub's vendor catalog (#635)", () => {
+  const remoteVendors = (googleRemoteControl?: boolean) =>
+    parseVendorsResponse({
+      vendors: [
+        {
+          id: "antigravity",
+          label: "Antigravity",
+          colour: "indigo",
+          capabilities: ["launch"],
+          google_remote_control: googleRemoteControl,
+        },
+      ],
+    }).vendors;
+
   it.each([true, false, undefined])(
     "shows configured Antigravity Remote Control (%s)",
     async (enabled) => {
       const { vendors } = stubGoldenVendors();
-      vendors.mockResolvedValue(
-        parseVendorsResponse({
-          vendors: [
-            {
-              id: "antigravity",
-              label: "Antigravity",
-              colour: "indigo",
-              capabilities: ["launch"],
-              google_remote_control: enabled,
-            },
-          ],
-        }).vendors,
-      );
+      vendors.mockResolvedValue(remoteVendors(enabled));
       renderDialog();
       await catalogLoaded();
       if (enabled === undefined) {
@@ -116,6 +116,33 @@ describe("spin-up dialog from the Hub's vendor catalog (#635)", () => {
       }
     },
   );
+
+  it("reads Remote Control again when reopened and never discloses the earlier value", async () => {
+    const { vendors } = stubGoldenVendors();
+    vendors.mockResolvedValueOnce(remoteVendors(true));
+    const dialog = (isOpen: boolean) => <SpinUpAgentModal isOpen={isOpen} onClose={vi.fn()} />;
+    const { rerender } = render(dialog(true));
+    expect(await screen.findByTestId("spin-up-remote-control")).toHaveTextContent(
+      "Google Remote Control enabled",
+    );
+
+    rerender(dialog(false));
+    let finish!: (vendors: ReturnType<typeof remoteVendors>) => void;
+    vendors.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    rerender(dialog(true));
+    await waitFor(() => expect(vendors).toHaveBeenCalledTimes(2));
+    expect(screen.queryByTestId("spin-up-remote-control")).toBeNull();
+    await act(async () => finish(remoteVendors(false)));
+    expect(await screen.findByTestId("spin-up-remote-control")).toHaveTextContent(
+      "Google Remote Control disabled",
+    );
+
+    rerender(dialog(false));
+    vendors.mockRejectedValueOnce(new Error("Hub paused for restart"));
+    rerender(dialog(true));
+    await screen.findByText("Vendors unavailable: Hub paused for restart");
+    expect(screen.queryByTestId("spin-up-remote-control")).toBeNull();
+  });
 
   it("offers only the vendors whose catalog says they can launch, with the Hub's labels", async () => {
     // The fixture is the Hub's golden list, parsed as the client parses it.
@@ -1010,8 +1037,6 @@ describe("spin-up after the vendor list fails with an earlier list on hand (#635
     const { rerender } = render(dialog(true));
     await catalogLoaded();
     rerender(dialog(false));
-    // The cached list is gone (as after its 5 minutes); the next read fails.
-    clearVendorCaches();
     vendors.mockRejectedValueOnce(new Error("Hub unreachable"));
     rerender(dialog(true));
     fireEvent.change(screen.getByTestId("spin-up-persona-input"), {
