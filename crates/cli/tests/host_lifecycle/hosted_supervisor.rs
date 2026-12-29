@@ -39,7 +39,12 @@ fn shared_codex_supervisor_confirms_initial_and_recovery_launches() {
     std::fs::create_dir(root.join(".git")).unwrap();
     let config = root.join("codex-home");
     let routes = root.join(".cache/agent-bus/routes.json");
-    let bin = root.join("codex");
+    // This installation is available on the caller PATH only. The Host daemon and
+    // the conventional HOME installation do not have it.
+    let bin_dir = root.join("caller-bin");
+    std::fs::create_dir(&bin_dir).unwrap();
+    let bin = bin_dir.join("codex");
+    let caller_path = format!("{}:/usr/bin:/bin", bin_dir.display());
     let argv = root.join("argv");
     std::fs::write(
         &bin,
@@ -82,7 +87,7 @@ fn shared_codex_supervisor_confirms_initial_and_recovery_launches() {
     });
     let command = || {
         let mut cmd = f.command();
-        cmd.env("FL_WIRE_CODEX_BIN", &bin)
+        cmd.env("PATH", &caller_path)
             .env("CODEX_HOME", &config)
             .env("FL_WIRE_ROUTES", &routes);
         cmd
@@ -285,7 +290,7 @@ fn shared_codex_supervisor_confirms_initial_and_recovery_launches() {
             let output = Command::new(std::env::current_exe().unwrap())
                 .env_clear()
                 .env("HOME", root)
-                .env("PATH", "/usr/bin:/bin")
+                .env("PATH", &caller_path)
                 .env("XDG_RUNTIME_DIR", root)
                 .env("FL_HOST_SOCK", f.endpoint.socket_path())
                 .env("FL_WIRE_ROUTES", &routes)

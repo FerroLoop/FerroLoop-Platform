@@ -2719,10 +2719,28 @@ fn spawn_host_session(
     if !host_spawn_slot_is_free(&sessions, &session_id) {
         return (false, None, None);
     }
-    let argv = match launch {
+    let mut argv = match launch {
         Some(spec) if !spec.argv.is_empty() => spec.argv.clone(),
         _ => vec!["/bin/sh".to_string()],
     };
+    // The native Host executes argv[0] directly. Resolve the hosted adapter's implicit
+    // Codex basename on the caller's PATH, leaving its HOME and explicit choices intact.
+    if let Some((vendor, _)) = hosted_id.split_once(':')
+        && vendor == fl_core::permissions::Vendor::Codex.as_str()
+        && let Some(adapter) = lookup_host_vendor_adapter(vendor)
+        && argv[0] == adapter.default_binary()
+        && adapter
+            .binary_env_var()
+            .and_then(|key| std::env::var(key).ok())
+            .is_none_or(|binary| binary.trim().is_empty())
+    {
+        let Some(binary) = std::env::var_os("PATH")
+            .and_then(|path| fl_host_proto::resolve_terminal_executable(&argv[0], &path))
+        else {
+            return (false, None, None);
+        };
+        argv[0] = binary;
+    }
     let cwd_path = cwd
         .filter(|d| Path::new(d).is_dir())
         .map(PathBuf::from)
