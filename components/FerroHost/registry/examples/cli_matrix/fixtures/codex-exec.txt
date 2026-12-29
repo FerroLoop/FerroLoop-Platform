@@ -1,0 +1,4 @@
+Usage: codex exec [OPTIONS] [PROMPT]
+  -C, --cd <DIR>
+      --skip-git-repo-check
+      --json

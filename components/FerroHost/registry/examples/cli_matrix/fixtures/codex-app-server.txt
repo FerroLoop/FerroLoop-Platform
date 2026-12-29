@@ -1,0 +1,5 @@
+Usage: codex app-server [OPTIONS] [COMMAND]
+  daemon
+  proxy
+      --listen <URL>
+      --stdio

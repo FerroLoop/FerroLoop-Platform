@@ -24,3 +24,6 @@ pub use hosted_launch::{
     validate_hosted_config, validate_hosted_config_spec,
 };
 pub use mcp::CodexMcpAdapter;
+
+/// Linux CLI version represented by the registry's help fixtures. This is syntax evidence only.
+pub const CLI_SURFACE_VERSION: &str = "0.180.0";

@@ -13,6 +13,9 @@ pub use ferrohost_antigravity_model_evidence::{agy_cli_model_id, split_agy_think
 pub use ferrohost_antigravity_terminal::{AGY_PROJECT_TRUST_PROMPT, AntigravityTerminalAdapter};
 pub use mcp::AntigravityMcpAdapter;
 
+/// Linux CLI version represented by the registry's help fixtures. This is syntax evidence only.
+pub const CLI_SURFACE_VERSION: &str = "1.6.4";
+
 const AUTO_UPDATE_DISABLED: (&str, &str) = ("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
 
 /// Version and update policy for the native `agy` CLI.

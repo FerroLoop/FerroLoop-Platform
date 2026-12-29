@@ -1,0 +1,17 @@
+Usage of agy:
+  --add-dir
+  --conversation
+  --effort  (none|low|medium|high|xhigh|max)
+  --input-format  (text, stream-json)
+  --mode  (accept-edits, auto, plan)
+  --model
+  --no-server
+  --output-format  (text, json, stream-json)
+  -p
+  --print
+  --prompt-interactive
+  --remote-control
+  --sandbox
+  --server
+  --settings
+  acp
