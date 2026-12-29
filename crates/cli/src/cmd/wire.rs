@@ -504,6 +504,20 @@ fn verify_hosted_session_in_store<S: fl_core::StateStore>(
         if !env_matched {
             continue;
         }
+        // Process ancestry alone cannot confirm an interactive resume. A CLI
+        // that opened a different conversation must not receive the old queue.
+        if canonical_vendor == antigravity_route::VENDOR_ID
+            && let Some(expected) = rec.vendor_session_id.as_deref()
+        {
+            let observed = match proc_ctx {
+                CallerProcessContext::Hook { session_id, .. } => Some(session_id),
+                CallerProcessContext::Register { session_id, .. } => session_id,
+            };
+            if observed != Some(expected) {
+                out.process_mismatch = true;
+                continue;
+            }
+        }
         // Some adapters run tools in an independent process tree.
         if !fl_wire::vendor_adapter::tool_processes_descend_from_cli(&rec.vendor)
             || !cfg!(target_os = "linux")
@@ -4088,6 +4102,42 @@ pub(crate) mod tests {
             "fl agent register --replace must clear retired_personas in decommission sidecar"
         );
     }
+    #[test]
+    fn antigravity_registration_must_confirm_the_expected_conversation() {
+        let store = fl_core::MemStore::default();
+        let generation = fl_hub::lifecycle::next_hydration_generation();
+        let native = "9f17944d-774a-401a-8621-fdc640c17f93";
+        let record = serde_json::from_value(json!({
+            "session_id":"antigravity:ada", "persona":"ada", "project":"ferroloop",
+            "role":"assistant", "vendor":antigravity_route::VENDOR_ID, "node_id":"local",
+            "hosted":true, "status":"running", "restart_policy":"on-failure", "restart_count":1,
+            "hydration_dispatched":true, "hydration_generation":generation,
+            "vendor_session_id":native, "created_at_ms":1, "updated_at_ms":2
+        }))
+        .unwrap();
+        fl_hub::lifecycle::persist_hosted_session(&store, &record, "test").unwrap();
+        for session_id in [
+            None,
+            Some("bba9c457-414d-44e8-a730-796f1155b30e"),
+            Some(native),
+        ] {
+            let result = verify_hosted_session_in_store(
+                &store,
+                antigravity_route::VENDOR_ID,
+                "ada",
+                Some("antigravity:ada"),
+                Some(&generation),
+                CallerProcessContext::Register {
+                    self_pid: std::process::id(),
+                    captured_route_pid: None,
+                    session_id,
+                },
+            );
+            assert_eq!(result.verified, session_id == Some(native));
+            assert_eq!(result.process_mismatch, session_id != Some(native));
+        }
+    }
+
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn hosted_process_without_proc_is_unverified_not_mismatched() {

@@ -48,6 +48,7 @@ use crate::api::{reforge_role_label, synthesize_decommission_prompt};
 pub(crate) mod blockers;
 mod exit_evidence;
 pub(crate) mod external_rebind;
+mod interactive_resume;
 pub use exit_evidence::HostedExitIncident;
 pub use external_rebind::HostedHandback;
 #[cfg(test)]
@@ -1785,6 +1786,13 @@ fn prepare_vendor_launch_spec(
         .map(Path::to_path_buf)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
     let host_adapter = env.host_vendor_adapter(vendor);
+    let resume_id =
+        vendor_session_id.filter(|_| canonical_vendor_id(vendor) == ANTIGRAVITY_VENDOR_ID);
+    if resume_id.is_some() && host_adapter.is_none() {
+        return Err(LifecycleError::Conflict(
+            "native conversation resume adapter unavailable; retry or hand off explicitly".into(),
+        ));
+    }
     if fresh_thread.is_some() && host_adapter.is_none() {
         return Err(LifecycleError::Conflict(
             "native supervisor adapter unavailable".into(),
@@ -1819,10 +1827,26 @@ fn prepare_vendor_launch_spec(
         };
         let plan = match fresh_thread {
             Some(thread) => host_adapter.prepare_bound_launch(&req, thread),
-            None => host_adapter.prepare_launch(&req),
+            None => match resume_id {
+                Some(id) => Ok(interactive_resume::prepare(
+                    env,
+                    req,
+                    id,
+                    host_adapter.as_ref(),
+                )?),
+                None => host_adapter.prepare_launch(&req),
+            },
         };
         match plan {
             Ok(plan) => {
+                let implicit_binary = (canonical_vendor_id(vendor) == ANTIGRAVITY_VENDOR_ID
+                    && plan.binary == host_adapter.default_binary()
+                    && host_adapter
+                        .binary_env_var()
+                        .and_then(std::env::var_os)
+                        .is_none_or(|value| value.is_empty()))
+                .then(|| env.vendor_adapter(vendor))
+                .flatten();
                 let mut spec = LaunchSpec {
                     env: plan.env,
                     argv: plan.argv,
@@ -1836,7 +1860,7 @@ fn prepare_vendor_launch_spec(
                 );
                 return Ok(Some(PreparedVendorLaunch {
                     spec,
-                    implicit_binary: None,
+                    implicit_binary,
                 }));
             }
             Err(fl_core::VendorAdapterError::PermissionRefused { reason, .. }) => {
@@ -1848,6 +1872,7 @@ fn prepare_vendor_launch_spec(
             }
             Err(host_err) => {
                 if fresh_thread.is_some()
+                    || host_adapter.interactive_resume().is_some()
                     || vendor_session_id.is_some()
                     || env.vendor_adapter(vendor).is_none()
                 {
@@ -8452,6 +8477,31 @@ where
         )?);
     }
 
+    let prior_interactive = previous.as_ref().filter(|r| {
+        v.vendor == ANTIGRAVITY_VENDOR_ID
+            && v.hosted
+            && env.spawn_runtime
+            && r.hosted
+            && !is_decommissioned(r)
+            && !recast_staged_in_store
+    });
+    let resume_native = if let Some(old) = prior_interactive {
+        if !old.project.eq_ignore_ascii_case(&v.project)
+            || !old.role.eq_ignore_ascii_case(&v.role)
+            || old.cwd != v.cwd
+        {
+            return Err(LifecycleError::Conflict(
+                "previous assignment differs; hand off the conversation explicitly".into(),
+            ));
+        }
+        if will_spawn {
+            Some(interactive_resume::native_id(old, env.route_files())?)
+        } else {
+            old.vendor_session_id.clone()
+        }
+    } else {
+        None
+    };
     let mut hydration_generation = match &resume_decision {
         Some(ClaudeResumeDecision::ResumeExisting {
             hydration_generation: g,
@@ -8542,7 +8592,11 @@ where
             (fresh_sid, spec)
         }
         None => {
-            let mut sid = (v.vendor == "claude").then(|| uuid::Uuid::now_v7().to_string());
+            let mut sid = if v.vendor == ANTIGRAVITY_VENDOR_ID {
+                resume_native.clone()
+            } else {
+                (v.vendor == "claude").then(|| uuid::Uuid::now_v7().to_string())
+            };
             let spec = if has_runtime && v.hosted && env.spawn_runtime {
                 env.runtime.preflight_spawn(&session_id)?;
                 let options = if origin == SpinUpOrigin::Http {
@@ -8599,6 +8653,13 @@ where
                     sid = previous.as_ref().and_then(|r| r.vendor_session_id.clone());
                     admission = NativeSpawnAdmission::NativeOccupied;
                 }
+                if prior_interactive.is_some() {
+                    admission = if will_spawn {
+                        NativeSpawnAdmission::NativeVacant
+                    } else {
+                        NativeSpawnAdmission::NativeOccupied
+                    };
+                }
                 let prepared = prepare_vendor_launch_spec(
                     env,
                     &v.vendor,
@@ -8608,7 +8669,8 @@ where
                     || Ok(options),
                     &guidance.text,
                     v.cwd.as_deref(),
-                    sid.as_deref(),
+                    sid.as_deref()
+                        .filter(|_| prior_interactive.is_none() || will_spawn),
                     Some(&hydration_generation),
                     allocated_supervisor
                         .as_ref()
@@ -8757,7 +8819,12 @@ where
         supervisor_transfer: scoped_transfer,
         decommission_prepared_at_ms: None,
     };
-    if !scoped_transfer && !will_spawn && !is_claude_resume && existing_gen.is_some() {
+    if prior_interactive.is_none()
+        && !scoped_transfer
+        && !will_spawn
+        && !is_claude_resume
+        && existing_gen.is_some()
+    {
         let _ = store.delete_state_by_key(
             &StateScope::Workspace,
             StateConcern::Runtime,
@@ -8778,7 +8845,10 @@ where
             .keep_live_launch(env.runtime, &record);
     }
     respawn_state.clear_incident();
-    save_cleared_hosted_incident(store, &session_id, &respawn_state, by)?;
+    let pending_resume = prior_interactive.filter(|_| will_spawn);
+    if pending_resume.is_none() {
+        save_cleared_hosted_incident(store, &session_id, &respawn_state, by)?;
+    }
     with_dead_streaks(|streaks| {
         streaks.remove(&(env.home_override.map(Path::to_path_buf), session_id.clone()));
     });
@@ -8802,6 +8872,15 @@ where
     } else {
         (false, None)
     };
+    // Publish the candidate generation before spawn so early registration can be
+    // checked. If Host admitted no child, no new generation ever owned this work.
+    if let Some(prior) = pending_resume {
+        if !raw_spawned {
+            persist_hosted_session(store, prior, by)?;
+            return Err(interactive_resume::slot_unavailable());
+        }
+        save_cleared_hosted_incident(store, &session_id, &respawn_state, by)?;
+    }
     let (store_guard, startup_stream_owned) = watch_antigravity_workspace_trust(
         store_guard,
         &mut reopen_store,
@@ -9025,7 +9104,8 @@ where
             rstate.resume_launched_at_ms = None;
             save_claude_resume_state(store, &session_id, &rstate, by)?;
         }
-        if !scoped_transfer
+        if prior_interactive.is_none()
+            && !scoped_transfer
             && will_spawn
             && !raw_spawned
             && let Some(prev_g) = existing_gen.as_ref()
@@ -9049,6 +9129,15 @@ where
         }
     } else if launched {
         HydrationOutcome::from_launch(survived)
+    } else if let Some(old) = prior_interactive {
+        if will_spawn {
+            HydrationOutcome::from_launch(false)
+        } else {
+            HydrationOutcome {
+                dispatched: old.hydration_dispatched,
+                status: old.hydration_status,
+            }
+        }
     } else if native_supervisor {
         if will_spawn {
             HydrationOutcome::from_launch(false)
@@ -11362,12 +11451,15 @@ where
     if sync_claude_vendor_session_id_from_route(store, env, &mut outgoing) {
         // The verified /clear ID belongs to the old assignment, even during a recast.
         session_history::preserve_recorded(store, &outgoing)?;
-        record.vendor_session_id = outgoing.vendor_session_id;
+        record
+            .vendor_session_id
+            .clone_from(&outgoing.vendor_session_id);
     }
     let before_reservation = respawn_state.clone();
     let native_supervisor =
         record.hosted && env.spawn_runtime && codex_supervisor(&record.vendor, &record.role);
-    if automatic && !native_supervisor {
+    let interactive_restart = antigravity && record.hosted && env.spawn_runtime && !recast_staged;
+    if automatic && !native_supervisor && !interactive_restart {
         reserve_automatic_respawn(&mut respawn_state, now)?;
         save_hosted_respawn_state(store, &record.session_id, &respawn_state, by)?;
     }
@@ -11424,6 +11516,20 @@ where
         && env.spawn_runtime
         && (existing_gen.is_none() || unit_not_running);
 
+    if interactive_restart && will_spawn {
+        if outgoing.cwd != record.cwd
+            || outgoing.project != record.project
+            || outgoing.role != record.role
+        {
+            return Err(LifecycleError::Conflict(
+                "previous assignment differs; hand off the conversation explicitly".into(),
+            ));
+        }
+        record.vendor_session_id =
+            Some(interactive_resume::native_id(&outgoing, env.route_files())?);
+    } else if antigravity && recast_staged {
+        record.vendor_session_id = None;
+    }
     let mut resume_decision: Option<ClaudeResumeDecision> = None;
     if record.vendor == "claude"
         && record.hosted
@@ -11591,7 +11697,13 @@ where
                 && env.spawn_runtime
             {
                 let options = launch_options_for(env, &record.vendor, &record.launch_permission())?;
-                if codex_supervisor(&record.vendor, &record.role) {
+                if interactive_restart {
+                    restart_admission = if will_spawn {
+                        NativeSpawnAdmission::NativeVacant
+                    } else {
+                        NativeSpawnAdmission::NativeOccupied
+                    };
+                } else if codex_supervisor(&record.vendor, &record.role) {
                     restart_admission = NativeSpawnAdmission::NativeOccupied;
                 }
                 prepare_vendor_launch_spec(
@@ -11603,7 +11715,10 @@ where
                     || Ok(options),
                     &guidance.text,
                     record.cwd.as_deref(),
-                    record.vendor_session_id.as_deref(),
+                    record
+                        .vendor_session_id
+                        .as_deref()
+                        .filter(|_| !interactive_restart || will_spawn),
                     Some(&hydration_generation),
                     None,
                 )?
@@ -11618,7 +11733,12 @@ where
         &mut launch,
         config_home.as_ref().map(|config| config.home.as_path()),
     );
-    if !native_supervisor && !will_spawn && !is_claude_resume && existing_gen.is_some() {
+    if !interactive_restart
+        && !native_supervisor
+        && !will_spawn
+        && !is_claude_resume
+        && existing_gen.is_some()
+    {
         let _ = store.delete_state_by_key(
             &StateScope::Workspace,
             StateConcern::Runtime,
@@ -11646,7 +11766,7 @@ where
     {
         record.block = None;
     }
-    if automatic && native_supervisor {
+    if automatic && (native_supervisor || interactive_restart) {
         reserve_automatic_respawn(&mut respawn_state, now)?;
         save_hosted_respawn_state(store, &record.session_id, &respawn_state, by)?;
     }
@@ -11692,6 +11812,11 @@ where
     } else {
         (false, None)
     };
+    if interactive_restart && will_spawn && !raw_spawned {
+        persist_hosted_session(store, &outgoing, by)?;
+        save_hosted_respawn_state(store, &outgoing.session_id, &before_reservation, by)?;
+        return Err(interactive_resume::slot_unavailable());
+    }
     let (store_guard, startup_stream_owned) = watch_antigravity_workspace_trust(
         store_guard,
         &mut reopen_store,
@@ -11926,7 +12051,8 @@ where
         }
         store
     } else {
-        if !native_supervisor
+        if !interactive_restart
+            && !native_supervisor
             && will_spawn
             && let Some(prev_g) = existing_gen.as_ref()
         {
@@ -12029,7 +12155,7 @@ where
         }
     } else if launch_died || launched_with_prompt {
         HydrationOutcome::from_launch(!launch_died)
-    } else if native_supervisor {
+    } else if interactive_restart || native_supervisor {
         if will_spawn {
             HydrationOutcome::from_launch(false)
         } else {
@@ -14593,6 +14719,141 @@ mod tests {
 
     fn strings(args: &[&str]) -> Vec<String> {
         args.iter().map(|a| (*a).to_string()).collect()
+    }
+
+    #[test]
+    fn antigravity_resume_requires_a_route_registered_to_the_exact_old_launch() {
+        let home = TempDir::new().unwrap();
+        let files = RouteFiles::for_home(Some(home.path()));
+        let mut prior = hosted_record(ANTIGRAVITY_VENDOR_ID, "ada", STATUS_STOPPED, false);
+        prior.hydration_generation = Some(next_hydration_generation());
+        let native = "9f17944d-774a-401a-8621-fdc640c17f93";
+        let route = VendorRoute::Agy {
+            conversation_id: native.into(),
+            ls_pid: None,
+            ls_address: None,
+            csrf_token: None,
+            agentapi_exe: None,
+        };
+        let mut routes = RouteTable::default();
+        routes.upsert("ada", route.clone(), At::from_unix_millis(1));
+        routes.save(Some(&files.primary())).unwrap();
+        assert!(interactive_resume::native_id(&prior, files).is_err());
+        for generation in [
+            Some(next_hydration_generation()),
+            prior.hydration_generation.clone(),
+        ] {
+            routes.upsert_explicit_with_meta(
+                "ada",
+                route.clone(),
+                At::from_unix_millis(2),
+                Some(prior.session_id.clone()),
+                generation.clone(),
+                false,
+            );
+            routes.save(Some(&files.primary())).unwrap();
+            let result = interactive_resume::native_id(&prior, files);
+            if generation == prior.hydration_generation {
+                assert_eq!(result.unwrap(), native);
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        prior.vendor_session_id = Some("3cfac33f-d562-4707-8de3-5feeef15bd45".into());
+        assert!(interactive_resume::native_id(&prior, files).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn antigravity_recovery_uses_only_the_bound_conversation_and_selected_release() {
+        use interactive_resume::fixture;
+        for restart in [true, false] {
+            let home = TempDir::new().unwrap();
+            let _adapter = fixture::install(home.path());
+            let bin = home.path().join(".local/bin/agy");
+            std::fs::write(&bin, "#!/bin/sh\necho 1.6.3\n").unwrap();
+            let store = MemStore::default();
+            let fake = FakeRuntime::default();
+            let env = fake.env(home.path());
+            let request = req("ada", "assistant", "antigravity");
+            let first = spin_up(&store, &env, &request, "owner", Caller::Owner).unwrap();
+            let native = fixture::NATIVE_ID;
+            fixture::bind(&store, &first.session_id);
+            fake.live.borrow_mut().clear();
+            let recover = || {
+                if restart {
+                    restart_hosted_session(&store, &env, &first.session_id, "owner").map(|_| ())
+                } else {
+                    spin_up(&store, &env, &request, "owner", Caller::Owner).map(|_| ())
+                }
+            };
+            assert!(matches!(recover(), Err(LifecycleError::Conflict(_))));
+            assert_eq!(fake.launches.borrow().len(), 1);
+            std::fs::write(&bin, "#!/bin/sh\necho 1.6.4\n").unwrap();
+            let before = get_hosted_session_by_id(&store, &first.session_id)
+                .unwrap()
+                .unwrap();
+            fake.fail_windows
+                .borrow_mut()
+                .push(ANTIGRAVITY_VENDOR_ID.into());
+            assert!(matches!(recover(), Err(LifecycleError::Conflict(_))));
+            assert_eq!(
+                get_hosted_session_by_id(&store, &first.session_id)
+                    .unwrap()
+                    .as_ref(),
+                Some(&before)
+            );
+            assert_eq!(fake.launches.borrow().len(), 1);
+            fake.fail_windows.borrow_mut().clear();
+            recover().unwrap();
+            let launches = fake.launches.borrow();
+            assert_eq!(launches.len(), 2);
+            let launch = launches.last().unwrap().1.as_ref().unwrap();
+            assert!(
+                launch
+                    .argv
+                    .windows(2)
+                    .any(|pair| pair == ["--conversation", native])
+            );
+            let after = find_hosted_session(&store, &[&first.session_id])
+                .unwrap()
+                .unwrap();
+            assert_eq!(after.vendor_session_id.as_deref(), Some(native));
+            assert_eq!(after.hydration_status, HydrationStatus::Unconfirmed);
+        }
+    }
+
+    #[test]
+    fn antigravity_resume_never_falls_back_when_exact_adapter_is_missing() {
+        for restart in [true, false] {
+            let home = TempDir::new().unwrap();
+            let store = MemStore::default();
+            let fake = FakeRuntime::default();
+            let env = fake.env(home.path());
+            let request = req("ada", "assistant", "antigravity");
+            let first = spin_up(&store, &env, &request, "owner", Caller::Owner).unwrap();
+            let native = "6e833241-5732-466a-9a2a-6d75f5374911";
+            bind_agy_teardown_test_route(&store, native);
+            fake.live.borrow_mut().clear();
+            let before = find_hosted_session(&store, &[&first.session_id])
+                .unwrap()
+                .unwrap();
+            let result = if restart {
+                restart_hosted_session(&store, &env, &first.session_id, "owner").map(|_| ())
+            } else {
+                spin_up(&store, &env, &request, "owner", Caller::Owner).map(|_| ())
+            };
+            assert!(
+                matches!(result, Err(LifecycleError::Conflict(_))),
+                "{result:?}"
+            );
+            assert_eq!(fake.launches.borrow().len(), 1);
+            let after = find_hosted_session(&store, &[&first.session_id])
+                .unwrap()
+                .unwrap();
+            assert_eq!(after.vendor_session_id.as_deref(), Some(native));
+            assert_eq!(after.hydration_generation, before.hydration_generation);
+        }
     }
 
     #[test]
@@ -18022,7 +18283,10 @@ mod tests {
             }
         }
 
-        for restart in [false, true] {
+        for restart in [false, true]
+            .into_iter()
+            .filter(|restart| !*restart || cfg!(target_os = "linux"))
+        {
             for supersede in [false, true] {
                 let home = TempDir::new().unwrap();
                 let cwd = home.path().canonicalize().unwrap();
@@ -18050,6 +18314,8 @@ mod tests {
                 };
                 let open = || hub.open_store().map_err(LifecycleError::from);
                 let mut env = runtime.inner.env(&cwd);
+                #[cfg(target_os = "linux")]
+                let _adapter = interactive_resume::fixture::install(&cwd);
                 if restart {
                     spin_up_with_store(
                         open().unwrap(),
@@ -18060,6 +18326,8 @@ mod tests {
                         Caller::Owner,
                     )
                     .unwrap();
+                    #[cfg(target_os = "linux")]
+                    interactive_resume::fixture::bind(&*open().unwrap(), "antigravity:ada");
                     runtime.inner.clear();
                 }
                 env.runtime = &runtime;
@@ -23369,7 +23637,7 @@ mod tests {
         ));
         record.cwd = Some(home.display().to_string());
         record.vendor_session_id = Some("4932fd65-2e3c-44b6-bbd9-18fd9c343c0b".into());
-        record.hydration_generation = Some("4932fd65-2e3c-44b6-bbd9-18fd9c343c0c".into());
+        record.hydration_generation = Some(next_hydration_generation());
         record
     }
 
@@ -23450,9 +23718,15 @@ mod tests {
         assert!(runtime.presence_calls.borrow().is_empty());
         assert!(runtime.hosted_exit_lookups.borrow().is_empty());
 
+        #[cfg(target_os = "linux")]
+        let _adapter = interactive_resume::fixture::install(home.path());
         record.launch_permission = None;
         persist_hosted_session(&store, &record, "test").unwrap();
         let restarted = reconcile_and_respawn_hosted_sessions(&store, &env).unwrap();
+        if !cfg!(target_os = "linux") {
+            assert!(restarted.is_empty());
+            return;
+        }
         assert_eq!(restarted.len(), 1);
         assert_eq!(restarted[0].record.session_id, record.session_id);
         assert!(restarted[0].runtime_live);

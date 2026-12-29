@@ -41,6 +41,7 @@ pub mod local_wire_copies {
 
 use std::sync::Arc;
 
+use ferrohost_adapter_antigravity::HostedAntigravityAdapter;
 use ferrohost_adapter_claude::HostedClaudeAdapter;
 use ferrohost_adapter_codex::HostedCodexAdapter;
 use ferrohost_contracts::HostedPermissionFallback;
@@ -75,6 +76,9 @@ fn compile_legacy_host_permissions(
 /// Compose the native hosted adapters with FerroLoop's legacy permission compiler.
 pub fn default_vendor_host_adapter_registry() -> VendorHostAdapterRegistry {
     let registry = VendorHostAdapterRegistry::new();
+    registry.register(Arc::new(HostedAntigravityAdapter::new(
+        |posture, reviewer| compile_legacy_host_permissions(Vendor::Antigravity, posture, reviewer),
+    )));
     registry.register(Arc::new(HostedClaudeAdapter::new(
         CLAUDE_PERMISSION_FALLBACK,
     )));
@@ -137,6 +141,44 @@ mod host_registry_tests {
             auto_approval: None,
             permission_args: None,
         }
+    }
+
+    #[test]
+    fn native_antigravity_launch_and_exact_resume_are_composed() {
+        let registry = default_vendor_host_adapter_registry();
+        let adapter = registry.lookup("antigravity").expect("hosted adapter");
+        let home = tempfile::tempdir().unwrap();
+        let mut request = launch_request(home.path());
+        request.model = Some("gemini-3-pro".into());
+        request.thinking_effort = Some("high".into());
+        request.permission_args = Some(vec!["--mode".into(), "plan".into()]);
+        let plan = adapter.prepare_launch(&request).unwrap();
+        assert_eq!(plan.permission_args, ["--mode", "plan"]);
+        assert_eq!(
+            &plan.argv[1..],
+            [
+                "--mode",
+                "plan",
+                "--model",
+                "gemini-3-pro-high",
+                "--prompt-interactive",
+                "hello"
+            ]
+        );
+        assert!(
+            plan.env
+                .contains(&("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into()))
+        );
+
+        let native = "998c31bd-a70a-4224-b380-38d19042a0bc";
+        let mut resume =
+            AttachOrResumeRequest::new(binding().with_vendor_session_id(native), native);
+        resume.permission_args = Some(vec![]);
+        resume.remote_control = false;
+        let plan = adapter.prepare_resume(&resume).unwrap();
+        assert_eq!(&plan.argv[1..], ["--conversation", native]);
+        resume.vendor_session_id = "998c31bd-a70a-4224-b380-38d19042a0bd".into();
+        assert!(adapter.prepare_resume(&resume).is_err());
     }
 
     #[test]

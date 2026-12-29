@@ -185,6 +185,29 @@ impl TerminalLaunch for AntigravityTerminalAdapter {
         permission_args: Vec<String>,
         remote_control: bool,
     ) -> LaunchSpec {
+        let mut spec = self.launch_options(
+            binary,
+            model,
+            thinking_level,
+            permission_args,
+            remote_control,
+        );
+        spec.argv.push("--prompt-interactive".to_owned());
+        spec.argv.push(positional_prompt_argument(prompt));
+        spec
+    }
+}
+
+impl AntigravityTerminalAdapter {
+    /// The CLI options shared by fresh interactive launch and exact resume.
+    pub fn launch_options(
+        &self,
+        binary: String,
+        model: Option<&str>,
+        thinking_level: Option<&str>,
+        permission_args: Vec<String>,
+        remote_control: bool,
+    ) -> LaunchSpec {
         let mut argv = vec![binary];
         argv.extend(permission_args);
         if remote_control {
@@ -193,8 +216,6 @@ impl TerminalLaunch for AntigravityTerminalAdapter {
         if let Some(model) = terminal_model(model, thinking_level) {
             argv.extend(["--model".to_owned(), model]);
         }
-        argv.push("--prompt-interactive".to_owned());
-        argv.push(positional_prompt_argument(prompt));
         LaunchSpec {
             argv,
             env: Vec::new(),

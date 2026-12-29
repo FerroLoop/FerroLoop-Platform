@@ -802,8 +802,19 @@ fn restart_launches_other_built_in_vendors_with_the_recorded_model() {
         let env = fake.env(home.path());
         let mut request = req("ada", vendor);
         request.model = Some(" Model.v2 ".into());
+        let _adapter = (vendor == ANTIGRAVITY_VENDOR_ID)
+            .then(|| interactive_resume::fixture::install(home.path()));
         let initial = spin_up(&store, &env, &request, "owner", Caller::Owner).unwrap();
         fake.clear();
+        if vendor == ANTIGRAVITY_VENDOR_ID {
+            interactive_resume::fixture::bind(&store, &initial.session_id);
+            if !cfg!(target_os = "linux") {
+                assert!(
+                    restart_hosted_session(&store, &env, &initial.session_id, "owner").is_err()
+                );
+                continue;
+            }
+        }
         let out = restart_hosted_session(&store, &env, &initial.session_id, "owner").unwrap();
         let launches = fake.launches.borrow();
         let spec = launches[1].1.as_ref().expect(vendor);
@@ -813,6 +824,11 @@ fn restart_launches_other_built_in_vendors_with_the_recorded_model() {
                 || bin.to_string(),
                 |value| value.to_string_lossy().into_owned(),
             );
+        let expected_bin = if vendor == ANTIGRAVITY_VENDOR_ID {
+            home.path().join(".local/bin/agy").display().to_string()
+        } else {
+            expected_bin
+        };
         let mut expected = vec![expected_bin];
         expected.extend(flags.into_iter().map(String::from));
         // `agy` only takes effort-suffixed, lowercase ids, so its recorded model gets `-medium`.
@@ -823,10 +839,17 @@ fn restart_launches_other_built_in_vendors_with_the_recorded_model() {
         };
         expected.extend(["--model".into(), model.into()]);
         if vendor == "antigravity" {
+            expected.extend([
+                "--conversation".into(),
+                interactive_resume::fixture::NATIVE_ID.into(),
+            ]);
             expected.push("--prompt-interactive".into());
         }
         expected.push(out.prompt);
         let mut expected_env = launch_env_for_vendor(vendor, "ada", Some(home.path()));
+        if vendor == ANTIGRAVITY_VENDOR_ID {
+            expected_env.insert(0, ("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into()));
+        }
         if vendor == "codex" {
             expected_env.push((
                 "CODEX_HOME".into(),
@@ -2312,6 +2335,8 @@ fn spin_up_and_restart_apply_posture_persist_record_and_emit_bypass_only_on_bypa
             ][..],
         ),
     ] {
+        let _adapter = (vendor == ANTIGRAVITY_VENDOR_ID)
+            .then(|| interactive_resume::fixture::install(home.path()));
         for &posture in supported_postures {
             let store = MemStore::default();
             let fake = FakeRuntime::default();
@@ -2352,11 +2377,34 @@ fn spin_up_and_restart_apply_posture_persist_record_and_emit_bypass_only_on_bypa
 
             // Restart must preserve and re-emit the persisted posture.
             let second = FakeRuntime::default();
+            if vendor == ANTIGRAVITY_VENDOR_ID {
+                interactive_resume::fixture::bind(&store, &out.session_id);
+                if !cfg!(target_os = "linux") {
+                    assert!(
+                        restart_hosted_session(
+                            &store,
+                            &second.env(home.path()),
+                            &out.session_id,
+                            "owner"
+                        )
+                        .is_err()
+                    );
+                    continue;
+                }
+            }
             let restarted =
                 restart_hosted_session(&store, &second.env(home.path()), &out.session_id, "owner")
                     .unwrap();
             assert_eq!(restarted.record.posture, posture);
-            let restart_argv = second.launches.borrow()[0].1.clone().unwrap().argv;
+            let mut restart_argv = second.launches.borrow()[0].1.clone().unwrap().argv;
+            if vendor == ANTIGRAVITY_VENDOR_ID {
+                let i = restart_argv.len() - 4;
+                assert_eq!(
+                    &restart_argv[i..i + 2],
+                    ["--conversation", interactive_resume::fixture::NATIVE_ID]
+                );
+                restart_argv.drain(i..i + 2);
+            }
             assert_eq!(
                 &spun_argv[..spun_argv.len() - 1],
                 &restart_argv[..restart_argv.len() - 1],
