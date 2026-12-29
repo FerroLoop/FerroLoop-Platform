@@ -1469,10 +1469,6 @@ fn conditional_pty_input_stays_fenced_after_slave_reopens() {
         let mut client = AsyncHostClient::connect(&f.endpoint).await.unwrap();
         let (stream, _) = client.spawn_pty_session(request, None).await.unwrap();
         let lease = client.claim_controller(stream.clone()).await.unwrap().lease;
-        let mut events = client
-            .subscribe_reliable(stream.clone(), lease, Some(0))
-            .await
-            .unwrap();
 
         let (screen, revision) = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -1490,19 +1486,29 @@ fn conditional_pty_input_stays_fenced_after_slave_reopens() {
         .expect("the original slave painted the prompt");
 
         std::fs::write(&close_gate, b"1").unwrap();
+        // A reliable output fragment can arrive before EOF. Reopen the slave
+        // only after Host has closed conditional input for this stream.
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let event = events.next_event().await.unwrap();
-                if event.kind == ReliableKind::Line {
-                    // The journal only publishes this unterminated line at EOF.
-                    assert_eq!(event.bytes.as_slice(), b"pty-prompt");
-                    assert!(!event.terminated);
-                    break;
+                match client
+                    .extension_request(Req::CaptureRenderedForInput {
+                        stream: stream.clone(),
+                    })
+                    .await
+                    .unwrap()
+                {
+                    Resp::Refused {
+                        code: Refusal::SessionFenced,
+                    } => break,
+                    Resp::RenderedInputCapture { .. } => {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    response => panic!("unexpected conditional capture response: {response:?}"),
                 }
             }
         })
         .await
-        .expect("the Host observed EOF before reopening the slave");
+        .expect("Host fenced conditional input while the slave was closed");
         std::fs::write(&reopen_gate, b"1").unwrap();
         wait_file(&reopened);
         assert!(
