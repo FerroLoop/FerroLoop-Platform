@@ -1433,6 +1433,125 @@ fn conditional_pty_input_refuses_stale_screen_and_lease_then_writes_once() {
     });
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn conditional_pty_input_stays_fenced_after_slave_reopens() {
+    use fl_host_proto::SendBlock;
+
+    let f = Fixture::new();
+    let close_gate = f.root.path().join("close-slave");
+    let reopen_gate = f.root.path().join("reopen-slave");
+    let reopened = f.root.path().join("slave-reopened");
+    let received = f.root.path().join("received-input");
+    let mut request = spec("pty-reopen", &[]);
+    request.kind = SpawnKind::Pty;
+    request.argv = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        concat!(
+            "terminal=$(tty) || exit 1; trap '' HUP; ",
+            "printf 'pty-prompt'; ",
+            "while [ ! -f \"$1\" ]; do sleep 0.01; done; ",
+            "exec </dev/null >/dev/null 2>&1; ",
+            "while [ ! -f \"$2\" ]; do sleep 0.01; done; ",
+            "exec 3<>\"$terminal\"; : >\"$3\"; ",
+            "IFS= read -r line <&3 && printf '%s\\n' \"$line\" >\"$4.tmp\" && mv \"$4.tmp\" \"$4\"; ",
+            "while :; do sleep 1; done",
+        )
+        .into(),
+        "fixture".into(),
+        close_gate.to_str().unwrap().into(),
+        reopen_gate.to_str().unwrap().into(),
+        reopened.to_str().unwrap().into(),
+        received.to_str().unwrap().into(),
+    ];
+    runtime().block_on(async {
+        let mut client = AsyncHostClient::connect(&f.endpoint).await.unwrap();
+        let (stream, _) = client.spawn_pty_session(request, None).await.unwrap();
+        let lease = client.claim_controller(stream.clone()).await.unwrap().lease;
+        let mut events = client
+            .subscribe_reliable(stream.clone(), lease, Some(0))
+            .await
+            .unwrap();
+
+        let (screen, revision) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (screen, _, revision) = client
+                    .capture_rendered_for_input(stream.clone())
+                    .await
+                    .unwrap();
+                if screen.contents.contains("pty-prompt") {
+                    break (screen, revision);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the original slave painted the prompt");
+
+        std::fs::write(&close_gate, b"1").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = events.next_event().await.unwrap();
+                if event.kind == ReliableKind::Line {
+                    // The journal only publishes this unterminated line at EOF.
+                    assert_eq!(event.bytes.as_slice(), b"pty-prompt");
+                    assert!(!event.terminated);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the Host observed EOF before reopening the slave");
+        std::fs::write(&reopen_gate, b"1").unwrap();
+        wait_file(&reopened);
+        assert!(
+            client
+                .list_sessions()
+                .await
+                .unwrap()
+                .into_iter()
+                .any(|session| {
+                    session.stream == stream && matches!(session.state, ChildState::Running(_))
+                })
+        );
+        assert_eq!(
+            client
+                .write_if_rendered(stream.clone(), lease, revision, b"stale-click\n".to_vec())
+                .await
+                .unwrap(),
+            SendOutcome::NotWritten {
+                reason: SendBlock::SessionFenced
+            }
+        );
+        let capture_refusal = client
+            .extension_request(Req::CaptureRenderedForInput {
+                stream: stream.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            capture_refusal,
+            Resp::Refused {
+                code: Refusal::SessionFenced
+            }
+        );
+        let retained = client.capture_rendered(stream.clone()).await.unwrap();
+        assert_eq!(retained.contents, screen.contents);
+        assert_eq!(retained.output_bytes, screen.output_bytes);
+        assert_eq!(
+            client
+                .write_raw(stream.clone(), lease, b"ordinary\n".to_vec())
+                .await
+                .unwrap(),
+            SendOutcome::Written
+        );
+        wait_file(&received);
+        assert_eq!(std::fs::read_to_string(&received).unwrap(), "ordinary\n");
+        client.kill_session(stream, lease).await.unwrap();
+    });
+}
+
 #[cfg(unix)]
 #[test]
 fn first_class_pty_mode_reports_truthful_kind_delivers_input_and_survives_stalled_observer_flood() {

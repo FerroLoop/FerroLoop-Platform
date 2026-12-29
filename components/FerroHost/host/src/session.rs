@@ -158,12 +158,36 @@ impl Session {
         &self,
         include_cursor_style: bool,
     ) -> Result<crate::projection::ProjectionSnapshot, fl_host_proto::ExtensionRefusal> {
+        self.capture_screen_inner(include_cursor_style, false)
+    }
+
+    pub(crate) fn capture_screen_for_input(
+        &self,
+    ) -> Result<crate::projection::ProjectionSnapshot, fl_host_proto::ExtensionRefusal> {
+        self.capture_screen_inner(true, true)
+    }
+
+    fn capture_screen_inner(
+        &self,
+        include_cursor_style: bool,
+        require_conditional_input: bool,
+    ) -> Result<crate::projection::ProjectionSnapshot, fl_host_proto::ExtensionRefusal> {
         if cfg!(windows) {
             return Err(fl_host_proto::ExtensionRefusal::Unsupported);
         }
-        self.projection
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let projection = self.projection.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(unix)]
+        if require_conditional_input
+            && *self
+                .conditional_input_closed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        {
+            return Err(fl_host_proto::ExtensionRefusal::SessionFenced);
+        }
+        #[cfg(not(unix))]
+        let _ = require_conditional_input;
+        projection
             .as_ref()
             .ok_or_else(|| {
                 if self
@@ -1019,6 +1043,13 @@ pub(crate) fn pump_reliable_stdout_with(
             }
         }
     };
+    #[cfg(unix)]
+    if journal.pty_mode() {
+        // The sole output reader will never publish another screen revision.
+        // Fence input before clearing a final read or notifying the journal.
+        session.fence_conditional_input();
+        session.set_pty_read_pending(false);
+    }
     sink.eof();
     session.finish_stdout(drained && !session.io_stop.load(Ordering::SeqCst));
 }
@@ -1074,11 +1105,7 @@ fn pump_read(
             if project_output {
                 session.set_pty_read_pending(true);
             }
-            let result = file.read(buf);
-            if project_output && !matches!(result, Ok(1..)) {
-                session.set_pty_read_pending(false);
-            }
-            match result {
+            match file.read(buf) {
                 // A drained PTY master on Linux reports EIO when the final
                 // slave closes. Other read errors do not establish EOF.
                 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1094,6 +1121,9 @@ fn pump_read(
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
                     ) =>
                 {
+                    if project_output {
+                        session.set_pty_read_pending(false);
+                    }
                     continue;
                 }
                 result => return result,

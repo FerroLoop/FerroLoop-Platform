@@ -811,9 +811,12 @@ pub(super) async fn extended(
             if !cfg!(unix) {
                 return Err(Refusal::Unsupported);
             }
-            let include_cursor_style = !matches!(request, XReq::CaptureRendered { .. });
             let session = host.authority.rendered_session(conn, stream)?;
-            let snapshot = session.capture_screen(include_cursor_style)?;
+            let snapshot = match request {
+                XReq::CaptureRenderedForInput { .. } => session.capture_screen_for_input(),
+                XReq::CaptureRenderedCursorStyle { .. } => session.capture_screen(true),
+                _ => session.capture_screen(false),
+            }?;
             let screen = fl_host_proto::RenderedScreen {
                 schema: 1,
                 stream: stream.clone(),
