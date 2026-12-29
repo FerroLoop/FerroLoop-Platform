@@ -7,6 +7,10 @@ license.workspace = true
 publish = false
 description = "Vendor adapter contracts for FerroHost; depends on no FerroLoop crate"
 
+[features]
+# Other adapters opt in from their dev-dependencies to reuse the offline scenarios.
+conformance = []
+
 # Keep external dependencies to serde, serde_json, thiserror and semver; the arch check forbids fl-* and
 # ferrohost-* dependencies (fl-core `check_contracts_isolation`).
 [dependencies]
