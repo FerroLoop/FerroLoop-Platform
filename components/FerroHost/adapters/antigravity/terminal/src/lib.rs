@@ -13,6 +13,8 @@ use ferrohost_contracts::{
 /// The text Antigravity prints when launching in an untrusted workspace directory.
 pub const AGY_PROJECT_TRUST_PROMPT: &str = "Do you trust the contents of this project?";
 const TRUST_CONFIRM_HINT: &str = "↑/↓ Navigate · enter Confirm";
+const TRUST_GUIDANCE: &str =
+    "Antigravity CLI requires permission to read, edit, and execute files here.";
 
 /// An observation of the active terminal viewport immediately after launch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +62,18 @@ pub fn workspace_trust_prompt(viewport: &str, cwd: &str) -> WorkspaceTrustPrompt
         return LeaveUntouched;
     }
 
-    let active = [
+    if !rows.contains(&TRUST_CONFIRM_HINT) {
+        return Waiting;
+    }
+    if rows
+        .iter()
+        .filter(|&&row| row == AGY_PROJECT_TRUST_PROMPT)
+        .count()
+        != 1
+    {
+        return LeaveUntouched;
+    }
+    let compact = [
         "Accessing workspace:",
         cwd,
         AGY_PROJECT_TRUST_PROMPT,
@@ -68,15 +81,37 @@ pub fn workspace_trust_prompt(viewport: &str, cwd: &str) -> WorkspaceTrustPrompt
         "No, exit",
         TRUST_CONFIRM_HINT,
     ];
-    if rows.ends_with(&active)
-        && !rows[..rows.len() - active.len()].contains(&AGY_PROJECT_TRUST_PROMPT)
+    let [workspace, directory, title, yes, no, hint] = compact;
+    let with_guidance = [workspace, directory, title, TRUST_GUIDANCE, yes, no, hint];
+    if rows.ends_with(&compact)
+        || rows.split_last().is_some_and(|(footer, preceding)| {
+            preceding.ends_with(&with_guidance) && is_native_status_footer(footer)
+        })
     {
         ConfirmExactWorkspace
-    } else if rows.contains(&TRUST_CONFIRM_HINT) {
-        LeaveUntouched
-    } else {
+    } else if rows.ends_with(&with_guidance) {
+        // The native footer may still be drawing under the completed dialog.
         Waiting
+    } else {
+        LeaveUntouched
     }
+}
+
+fn is_native_status_footer(row: &str) -> bool {
+    let mut fields = row.split(" · ");
+    let (Some(mode), Some(model), Some(effort), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return false;
+    };
+    matches!(mode, "default" | "accept-edits" | "auto" | "plan")
+        && is_effort(effort)
+        && model.len() <= 64
+        && model == model.trim()
+        && model.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && model.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_' | '(' | ')' | '+')
+        })
 }
 
 /// Native launch and startup screen behavior for the interactive `agy` CLI.
@@ -235,6 +270,51 @@ mod tests {
                 "{TRUST_VIEWPORT}────────────────────\n> Type a message\n────────────────────\n"
             ),
             "────────────────────\n> Type a message\n────────────────────\n".to_owned(),
+        ] {
+            assert_eq!(
+                workspace_trust_prompt(&screen, cwd),
+                LeaveUntouched,
+                "{screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn trust_accepts_the_native_guidance_and_status_footer() {
+        use WorkspaceTrustPrompt::{ConfirmExactWorkspace, LeaveUntouched, Waiting};
+
+        let cwd = "/work/exact folder";
+        let native = concat!(
+            "Accessing workspace:\n\n",
+            "/work/exact folder\n\n",
+            "Do you trust the contents of this project?\n\n",
+            "Antigravity CLI requires permission to read, edit, and execute files here.\n\n",
+            "> Yes, I trust this folder\n",
+            "  No, exit\n\n",
+            "↑/↓ Navigate · enter Confirm\n",
+        );
+        let carbon = format!("{native}accept-edits · Gemini Carbon · low\n");
+        let alternate = format!("{native}plan · Claude Sonnet 4.6 (Thinking) · high\n");
+        assert_eq!(workspace_trust_prompt(&carbon, cwd), ConfirmExactWorkspace);
+        assert_eq!(
+            workspace_trust_prompt(&alternate, cwd),
+            ConfirmExactWorkspace
+        );
+        assert_eq!(workspace_trust_prompt(native, cwd), Waiting);
+        assert_eq!(
+            workspace_trust_prompt(&carbon, "/work/exact"),
+            LeaveUntouched
+        );
+
+        for screen in [
+            format!("{native}unknown · Gemini Carbon · low\n"),
+            format!("{native}accept-edits · > Yes, run command · low\n"),
+            format!("{native}accept-edits · Gemini Carbon · unexpected\n"),
+            format!("{native}accept-edits · Gemini Carbon · low · Run command\n"),
+            format!("{carbon}Unexpected permission request\n"),
+            format!("{TRUST_VIEWPORT}accept-edits · Gemini Carbon · low\n"),
+            carbon.replace("execute files here.", "execute files anywhere."),
+            carbon.replace("  No, exit", "  Trust parent folder\n  No, exit"),
         ] {
             assert_eq!(
                 workspace_trust_prompt(&screen, cwd),
