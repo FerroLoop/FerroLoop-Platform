@@ -334,8 +334,13 @@ fn antigravity_remote_control_off_reaches_launch_restart_and_remodel() {
     assert!(!last_argv(&fake).iter().any(|arg| arg == "--remote-control"));
 
     fake.live.borrow_mut().clear();
-    restart_hosted_session(&store, &env, &antigravity.session_id, "owner").unwrap();
-    assert!(!last_argv(&fake).iter().any(|arg| arg == "--remote-control"));
+    #[cfg(target_os = "linux")]
+    {
+        let _adapter = interactive_resume::fixture::install(fx.home.path());
+        interactive_resume::fixture::bind(&store, &antigravity.session_id);
+        restart_hosted_session(&store, &env, &antigravity.session_id, "owner").unwrap();
+        assert!(!last_argv(&fake).iter().any(|arg| arg == "--remote-control"));
+    }
 
     let codex = launch("grace", "codex");
     assert!(

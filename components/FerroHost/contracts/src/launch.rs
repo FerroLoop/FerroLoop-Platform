@@ -346,6 +346,11 @@ pub trait Launch: Adapter {
 /// hosted operation supports fallback. Implementations must override
 /// [`Launch::prepare_launch`] and [`Session::archive`].
 pub trait VendorHostAdapter: Launch + Session {
+    /// Opt in to a version-checked reattachment with new registration instructions.
+    fn interactive_resume(&self) -> Option<&dyn crate::interactive::InteractiveResume> {
+        None
+    }
+
     /// Check a prospective native allocation without creating or retiring a thread.
     fn validate_hosted_thread_options(
         &self,

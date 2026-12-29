@@ -96,6 +96,19 @@ pub fn exact_resume_id(request: &AttachOrResumeRequest) -> Result<&str, Interact
     Ok(id)
 }
 
+/// Attach an interactive terminal to a saved native session and give it a new
+/// generation's registration instructions. The host probes the exact selected
+/// binary before invoking this capability. A refusal must not start a fresh chat.
+pub trait InteractiveResume: Adapter {
+    fn prepare_interactive_resume(
+        &self,
+        request: &AttachOrResumeRequest,
+        initial_prompt: &str,
+        binary: &str,
+        observed_version: Option<&str>,
+    ) -> Result<crate::VendorLaunchPlan, VendorAdapterError>;
+}
+
 /// A caller-assigned delivery ID survives a lost acknowledgement. It is distinct
 /// from the native turn ID that the vendor may assign only after acceptance.
 #[derive(Clone, Copy)]
