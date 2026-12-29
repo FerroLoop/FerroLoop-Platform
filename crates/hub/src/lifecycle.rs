@@ -866,6 +866,18 @@ pub trait SessionRuntime: std::fmt::Debug {
     fn recorded_pid(&self, _unit: &str, _hosted_id: &str) -> Option<u32> {
         None
     }
+    /// Resolve the leader for the precise resume launch. A Host slot is reusable.
+    fn resume_leader_pid(
+        &self,
+        unit: &str,
+        hosted_id: &str,
+        stream: Option<&fl_host_proto::StreamId>,
+    ) -> Option<u32> {
+        if stream.is_some() {
+            return None;
+        }
+        self.recorded_leader_pid(unit, hosted_id)
+    }
     /// PID of the runtime leader, which can differ from the vendor CLI PID.
     fn recorded_leader_pid(&self, _unit: &str, _hosted_id: &str) -> Option<u32> {
         None
@@ -1050,9 +1062,27 @@ fn claude_route_confirmed_for_session(
         && entry.updated_at.unix_millis() >= launch_started_ms
 }
 
+fn pin_resume_process(
+    env: &LifecycleEnv<'_>,
+    unit: &str,
+    stream: Option<&fl_host_proto::StreamId>,
+    record: &mut HostedSessionRecord,
+) {
+    record.runtime_leader_pid = env
+        .runtime
+        .resume_leader_pid(unit, &record.session_id, stream);
+    record.pid = record
+        .runtime_leader_pid
+        .and_then(fl_wire::identity::resolve_vendor_cli_pid);
+    record.pid_start_time = record
+        .pid
+        .and_then(fl_wire::identity::proc_start_time_ticks);
+}
+
 fn live_resume_registered(
     env: &LifecycleEnv<'_>,
     unit: &str,
+    stream: Option<&fl_host_proto::StreamId>,
     record: &HostedSessionRecord,
     launch_started_ms: u64,
 ) -> bool {
@@ -1062,7 +1092,13 @@ fn live_resume_registered(
     let Some(sid) = record.vendor_session_id.as_deref() else {
         return false;
     };
-    env.runtime.recorded_pid(unit, &record.session_id) == Some(pid)
+    let leader = env
+        .runtime
+        .resume_leader_pid(unit, &record.session_id, stream);
+    leader.and_then(fl_wire::identity::resolve_vendor_cli_pid) == Some(pid)
+        && record
+            .runtime_leader_pid
+            .is_none_or(|expected| leader == Some(expected))
         && fl_wire::identity::proc_start_time_ticks(pid) == Some(birth)
         && claude_pid_is_alive(pid)
         && claude_route_confirmed_for_session(
@@ -1074,6 +1110,53 @@ fn live_resume_registered(
             Some((pid, birth)),
             launch_started_ms,
         )
+}
+
+/// Registration observed during the unlocked watch is provisional. The slot, the
+/// Store binding or the route could have changed even with the same native ID.
+fn recheck_resume_launch<S: StateStore>(
+    store: &S,
+    env: &LifecycleEnv<'_>,
+    unit: &str,
+    stream: Option<&fl_host_proto::StreamId>,
+    launched: &HostedSessionRecord,
+    current: &HostedSessionRecord,
+    started: u64,
+) -> Result<bool, LifecycleError> {
+    let respawn = load_hosted_respawn_state(store, &current.session_id)?;
+    Ok(respawn.exit_evidence.bound_stream(current) == stream
+        && current.runtime_spawned
+        && launched.pid == current.pid
+        && launched.pid_start_time == current.pid_start_time
+        && launched.runtime_leader_pid == current.runtime_leader_pid
+        && live_resume_registered(env, unit, stream, current, started))
+}
+
+fn finish_resume_watch<S: StateStore>(
+    store: &S,
+    record: &HostedSessionRecord,
+    started: u64,
+    confirmed: bool,
+    by: &str,
+) -> Result<(), LifecycleError> {
+    let mut state = read_claude_resume_state(store, &record.session_id)?;
+    if state.resume_launched_at_ms != Some(started)
+        || state.resume_unconfirmed_session_id != record.vendor_session_id
+        || state.resume_failed
+    {
+        return Err(pending_resume_error());
+    }
+    state.in_survival_window = false;
+    if confirmed {
+        state.resume_unconfirmed_session_id = None;
+        state.resume_launched_at_ms = None;
+    }
+    save_claude_resume_state(store, &record.session_id, &state, by)?;
+    if confirmed {
+        Ok(())
+    } else {
+        Err(pending_resume_error())
+    }
 }
 
 fn claude_resume_survival_window(env: &LifecycleEnv<'_>) -> Duration {
@@ -1119,6 +1202,7 @@ fn claude_survival_window_active(
 fn resume_launch_survived(
     env: &LifecycleEnv<'_>,
     unit: &str,
+    stream: Option<&fl_host_proto::StreamId>,
     record: &HostedSessionRecord,
     launch_started_ms: u64,
 ) -> (bool, bool) {
@@ -1126,7 +1210,7 @@ fn resume_launch_survived(
     if !env.runtime.owns(unit, hosted_id) || env.runtime.presence(unit) == RuntimePresence::Gone {
         return (false, false);
     }
-    if live_resume_registered(env, unit, record, launch_started_ms) {
+    if live_resume_registered(env, unit, stream, record, launch_started_ms) {
         return (true, true);
     }
 
@@ -1182,7 +1266,7 @@ fn resume_launch_survived(
         {
             return (false, false);
         }
-        if live_resume_registered(env, unit, record, launch_started_ms) {
+        if live_resume_registered(env, unit, stream, record, launch_started_ms) {
             return (true, true);
         }
         if window.is_zero() && post_checks >= LAUNCH_SURVIVAL_CHECKS {
@@ -2161,9 +2245,11 @@ fn confirm_occupied_resume<S: StateStore>(
             Ok(false)
         };
     };
+    let respawn = load_hosted_respawn_state(store, &record.session_id)?;
+    let stream = respawn.exit_evidence.bound_stream(record);
     if pending.is_some() && record.vendor_session_id.as_deref() != pending
         || !env.runtime.owns(unit, &record.session_id)
-        || !live_resume_registered(env, unit, record, started)
+        || !live_resume_registered(env, unit, stream, record, started)
     {
         return Err(pending_resume_error());
     }
@@ -3371,6 +3457,32 @@ impl SessionRuntime for HostRuntime {
         select_host_recorded_pid(&sessions, &wanted)
     }
 
+    fn resume_leader_pid(
+        &self,
+        unit: &str,
+        hosted_id: &str,
+        stream: Option<&fl_host_proto::StreamId>,
+    ) -> Option<u32> {
+        if use_legacy_tmux_fallback() {
+            return TmuxRuntime.resume_leader_pid(unit, hosted_id, stream);
+        }
+        let stream = stream?;
+        if stream.session != exact_host_unit(unit, hosted_id)? {
+            return None;
+        }
+        let mut client = connect_host_client()?;
+        let session = client
+            .list_sessions()
+            .ok()?
+            .into_iter()
+            .find(|s| &s.stream == stream)?;
+        let leader = running_leader_pid(session.state)?;
+        client
+            .check_session_owner(session.stream, hosted_id)
+            .ok()?
+            .then_some(leader)
+    }
+
     fn recorded_leader_pid(&self, unit: &str, hosted_id: &str) -> Option<u32> {
         if use_legacy_tmux_fallback() {
             return TmuxRuntime.recorded_leader_pid(unit, hosted_id);
@@ -4060,6 +4172,24 @@ impl SessionRuntime for FakeRuntime {
             .copied()
             .or_else(|| unit.split_once(':').and_then(|(s, _)| pids.get(s).copied()))
             .and_then(fl_wire::identity::resolve_vendor_cli_pid)
+    }
+
+    fn resume_leader_pid(
+        &self,
+        unit: &str,
+        hosted_id: &str,
+        stream: Option<&fl_host_proto::StreamId>,
+    ) -> Option<u32> {
+        let owned = self.owned_stream.borrow();
+        let fixture = self.hosted_exit_fixture.borrow();
+        if owned
+            .as_ref()
+            .or_else(|| fixture.as_ref().map(|f| &f.stream))
+            != stream
+        {
+            return None;
+        }
+        self.recorded_leader_pid(unit, hosted_id)
     }
 
     fn recorded_leader_pid(&self, unit: &str, _hosted_id: &str) -> Option<u32> {
@@ -8977,9 +9107,7 @@ where
         let resumed_sid = vendor_session_id.clone().unwrap_or_default();
         if raw_spawned {
             record.runtime_spawned = true;
-            let initial_pid = env.runtime.recorded_pid(&unit, &session_id);
-            record.pid = initial_pid;
-            record.pid_start_time = initial_pid.and_then(fl_wire::identity::proc_start_time_ticks);
+            pin_resume_process(env, &unit, stream.as_ref(), &mut record);
             record.updated_at_ms = now_ms();
             persist_hosted_session(store, &record, by)?;
             let mut pre_rstate = read_claude_resume_state(store, &session_id)?;
@@ -8991,7 +9119,13 @@ where
         }
         drop(store_guard);
         let (survived_resume, hook_confirmed) = if raw_spawned {
-            resume_launch_survived(env, &unit, &record, resume_launch_started_ms)
+            resume_launch_survived(
+                env,
+                &unit,
+                stream.as_ref(),
+                &record,
+                resume_launch_started_ms,
+            )
         } else {
             (false, false)
         };
@@ -9024,32 +9158,22 @@ where
                 "hosted session `{session_id}` launch generation changed during survival watch"
             )));
         }
+        let hook_confirmed = hook_confirmed
+            && recheck_resume_launch(
+                store,
+                env,
+                &unit,
+                stream.as_ref(),
+                &record,
+                &fresh_record,
+                resume_launch_started_ms,
+            )?;
         record = fresh_record;
         if raw_spawned && survived_resume {
             survived = true;
             resumed_existing = true;
             record.runtime_spawned = true;
-            if let Some(new_pid) = env.runtime.recorded_pid(&unit, &session_id) {
-                record.pid = Some(new_pid);
-                record.pid_start_time = fl_wire::identity::proc_start_time_ticks(new_pid);
-            }
-            let mut rstate = read_claude_resume_state(store, &session_id)?;
-            rstate.resume_failed = false;
-            rstate.in_survival_window = false;
-            rstate.resume_unconfirmed_session_id = if hook_confirmed {
-                None
-            } else {
-                Some(resumed_sid)
-            };
-            rstate.resume_launched_at_ms = if hook_confirmed {
-                None
-            } else {
-                Some(resume_launch_started_ms)
-            };
-            save_claude_resume_state(store, &session_id, &rstate, by)?;
-            if !hook_confirmed {
-                return Err(pending_resume_error());
-            }
+            finish_resume_watch(store, &record, resume_launch_started_ms, hook_confirmed, by)?;
         } else {
             return failed_claude_resume(
                 store,
@@ -9134,7 +9258,9 @@ where
     record.runtime_spawned = (record.runtime_spawned || spawned) && survived;
     record.hydration_dispatched = hydration.dispatched;
     record.hydration_status = hydration.status;
-    refresh_record_runtime_pid(env, &unit, &mut record);
+    if !resumed_existing {
+        refresh_record_runtime_pid(env, &unit, &mut record);
+    }
     let _ = promote_confirmed_hydration(store, &mut record);
     record.updated_at_ms = now_ms();
     // A runtime may have started: the next discovery must scan the host again.
@@ -10321,13 +10447,12 @@ fn reconcile_dead_hosted_session_fenced<S: StateStore>(
             if let Some(ref unconfirmed_sid) = rstate.resume_unconfirmed_session_id
                 && let Some(launch_started_ms) = rstate.resume_launched_at_ms
                 && record.vendor_session_id.as_ref() == Some(unconfirmed_sid)
-                && claude_route_confirmed_for_session(
+                && let Some(target) = record.tmux_target.as_deref()
+                && live_resume_registered(
                     env,
-                    &record.persona,
-                    &record.session_id,
-                    unconfirmed_sid,
-                    record.hydration_generation.as_deref(),
-                    record.pid.zip(record.pid_start_time),
+                    env.runtime.unit(target),
+                    respawn_state.exit_evidence.bound_stream(&record),
+                    &record,
                     launch_started_ms,
                 )
             {
@@ -11780,9 +11905,7 @@ where
         let resumed_sid = record.vendor_session_id.clone().unwrap_or_default();
         if raw_spawned {
             record.runtime_spawned = true;
-            let initial_pid = env.runtime.recorded_pid(&unit, &record.session_id);
-            record.pid = initial_pid;
-            record.pid_start_time = initial_pid.and_then(fl_wire::identity::proc_start_time_ticks);
+            pin_resume_process(env, &unit, stream.as_ref(), &mut record);
             record.updated_at_ms = now_ms();
             persist_hosted_session(store, &record, by)?;
             let mut pre_rstate = read_claude_resume_state(store, &record.session_id)?;
@@ -11794,7 +11917,13 @@ where
         }
         drop(store_guard);
         let (survived_resume, hook_confirmed) = if raw_spawned {
-            resume_launch_survived(env, &unit, &record, resume_launch_started_ms)
+            resume_launch_survived(
+                env,
+                &unit,
+                stream.as_ref(),
+                &record,
+                resume_launch_started_ms,
+            )
         } else {
             (false, false)
         };
@@ -11829,32 +11958,22 @@ where
                 record.session_id
             )));
         }
+        let hook_confirmed = hook_confirmed
+            && recheck_resume_launch(
+                store,
+                env,
+                &unit,
+                stream.as_ref(),
+                &record,
+                &fresh_record,
+                resume_launch_started_ms,
+            )?;
         record = fresh_record;
         if raw_spawned && survived_resume {
             record.runtime_spawned = true;
             restart_runtime_live = true;
             resumed_existing = true;
-            if let Some(new_pid) = env.runtime.recorded_pid(&unit, &record.session_id) {
-                record.pid = Some(new_pid);
-                record.pid_start_time = fl_wire::identity::proc_start_time_ticks(new_pid);
-            }
-            let mut rstate = read_claude_resume_state(store, &record.session_id)?;
-            rstate.resume_failed = false;
-            rstate.in_survival_window = false;
-            rstate.resume_unconfirmed_session_id = if hook_confirmed {
-                None
-            } else {
-                Some(resumed_sid)
-            };
-            rstate.resume_launched_at_ms = if hook_confirmed {
-                None
-            } else {
-                Some(resume_launch_started_ms)
-            };
-            save_claude_resume_state(store, &record.session_id, &rstate, by)?;
-            if !hook_confirmed {
-                return Err(pending_resume_error());
-            }
+            finish_resume_watch(store, &record, resume_launch_started_ms, hook_confirmed, by)?;
         } else {
             return failed_claude_resume(
                 store,
@@ -12013,7 +12132,9 @@ where
     };
     record.hydration_dispatched = hydration.dispatched;
     record.hydration_status = hydration.status;
-    refresh_record_runtime_pid(env, &unit, &mut record);
+    if !resumed_existing {
+        refresh_record_runtime_pid(env, &unit, &mut record);
+    }
     let _ = promote_confirmed_hydration(store, &mut record);
     // A runtime may have reopened: the next discovery must scan the host again.
     crate::discovery::invalidate_route_discovery_cache();
@@ -24470,6 +24591,161 @@ mod tests {
             host: fl_host_proto::HostInstance::new([1; 16]),
             session: fl_host_proto::SessionId::new("Ada").unwrap(),
             epoch: fl_host_proto::SessionEpoch(1),
+        }
+    }
+
+    #[test]
+    fn resume_proof_rechecks_confirmed_launch_on_store_reopen() {
+        #[derive(Clone, Copy, Debug)]
+        enum Change {
+            None,
+            Stream,
+            Pid,
+            Birth,
+            Registration,
+        }
+        let _registration = script_registration();
+        for spin in [false, true] {
+            for change in [
+                Change::None,
+                Change::Stream,
+                Change::Pid,
+                Change::Birth,
+                Change::Registration,
+            ] {
+                let store = MemStore::default();
+                let home = TempDir::new().unwrap();
+                let fake = FakeRuntime::default();
+                let env = fake.env(home.path());
+                let request = req("ada", "assistant", "claude");
+                let spun = spin_up(&store, &env, &request, "owner", Caller::Owner).unwrap();
+                let id = &spun.session_id;
+                let generation = spun.hydration_generation.as_deref().unwrap();
+                let sid = get_hosted_session_by_id(&store, id)
+                    .unwrap()
+                    .unwrap()
+                    .vendor_session_id
+                    .unwrap();
+                assert!(
+                    record_hydration_ack(&store, "ada", true, Some(generation), Some(id)).unwrap()
+                );
+                write_claude_transcript(home.path(), false, &sid, "claude-opus-5-5", 10_000, false);
+                fake.clear();
+                *fake.owned_stream.borrow_mut() = Some(resume_stream());
+                let mut reopened = false;
+                let reopen = || {
+                    let state = read_claude_resume_state(&store, id)?;
+                    if state.in_survival_window {
+                        assert!(!reopened);
+                        reopened = true;
+                        let mut pinned = get_hosted_session_by_id(&store, id)?.unwrap();
+                        assert!(live_resume_registered(
+                            &env,
+                            "Ada",
+                            Some(&resume_stream()),
+                            &pinned,
+                            state.resume_launched_at_ms.unwrap()
+                        ));
+                        match change {
+                            Change::None => (),
+                            Change::Stream => {
+                                fake.owned_stream.borrow_mut().as_mut().unwrap().epoch.0 += 1
+                            }
+                            Change::Pid => fake.set_unit_pid("Ada", std::process::id() + 1),
+                            Change::Birth => {
+                                pinned.pid_start_time = Some(pinned.pid_start_time.unwrap() + 1);
+                                persist_hosted_session(&store, &pinned, "test")?;
+                            }
+                            Change::Registration => {
+                                std::fs::remove_file(env.route_files().primary()).unwrap()
+                            }
+                        }
+                    }
+                    Ok(&store)
+                };
+                let result = if spin {
+                    spin_up_with_store(&store, reopen, &env, &request, "owner", Caller::Owner)
+                        .map(|_| ())
+                } else {
+                    restart_hosted_session_with_store(&store, reopen, &env, id, "owner").map(|_| ())
+                };
+                assert!(reopened);
+                let state = read_claude_resume_state(&store, id).unwrap();
+                assert!(!state.in_survival_window);
+                if matches!(change, Change::None) {
+                    result.unwrap();
+                    assert!(state.resume_unconfirmed_session_id.is_none());
+                } else {
+                    assert!(
+                        result.unwrap_err().to_string().contains("pending exact"),
+                        "{change:?} spin={spin}"
+                    );
+                    assert_eq!(state.resume_unconfirmed_session_id.as_ref(), Some(&sid));
+                    assert!(fake.is_live("Ada"));
+                    assert_eq!(
+                        get_hosted_session_by_id(&store, id).unwrap().unwrap().pid,
+                        Some(std::process::id())
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resume_proof_rejects_same_conversation_on_a_replacement_stream() {
+        let _registration = script_registration();
+        for spin in [false, true] {
+            let store = MemStore::default();
+            let home = TempDir::new().unwrap();
+            let fake = std::rc::Rc::new(FakeRuntime::default());
+            let env = fake.env(home.path());
+            let request = req("ada", "assistant", "claude");
+            let spun = spin_up(&store, &env, &request, "owner", Caller::Owner).unwrap();
+            let id = &spun.session_id;
+            let generation = spun.hydration_generation.as_deref().unwrap();
+            let sid = get_hosted_session_by_id(&store, id)
+                .unwrap()
+                .unwrap()
+                .vendor_session_id
+                .unwrap();
+            assert!(record_hydration_ack(&store, "ada", true, Some(generation), Some(id)).unwrap());
+            write_claude_transcript(home.path(), false, &sid, "claude-opus-5-5", 10_000, false);
+            fake.clear();
+            *fake.owned_stream.borrow_mut() = Some(resume_stream());
+            let runtime = fake.clone();
+            TEST_CLAUDE_RESUME_WATCH_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    runtime.owned_stream.borrow_mut().as_mut().unwrap().epoch.0 += 1;
+                }));
+            });
+            let result = if spin {
+                spin_up(&store, &env, &request, "owner", Caller::Owner).map(|_| ())
+            } else {
+                restart_hosted_session(&store, &env, id, "owner").map(|_| ())
+            };
+            TEST_CLAUDE_RESUME_WATCH_HOOK.with(|hook| *hook.borrow_mut() = None);
+            assert_eq!(fake.owned_stream.borrow().as_ref().unwrap().epoch.0, 2);
+            assert!(
+                result.is_err(),
+                "replacement must not confirm resume: spin={spin}"
+            );
+            assert!(fake.is_live("Ada"));
+            // A replacement before the first PID lookup must also fail to pin.
+            let mut stale = get_hosted_session_by_id(&store, id).unwrap().unwrap();
+            pin_resume_process(&env, "Ada", Some(&resume_stream()), &mut stale);
+            assert_eq!(
+                (stale.runtime_leader_pid, stale.pid, stale.pid_start_time),
+                (None, None, None)
+            );
+            reconcile_dead_hosted_sessions(&store, &env, "test").unwrap();
+            assert_eq!(
+                read_claude_resume_state(&store, id)
+                    .unwrap()
+                    .resume_unconfirmed_session_id,
+                Some(sid)
+            );
+            let retry = restart_hosted_session(&store, &env, id, "owner").unwrap_err();
+            assert!(retry.to_string().contains("pending exact"));
         }
     }
 
