@@ -9906,6 +9906,53 @@ mod tests {
     }
 
     #[test]
+    fn interrupt_accepts_a_single_explicit_native_route_without_a_pane() {
+        use fl_wire::identity::{RouteTable, VendorRoute};
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let thread = "019df4e5-99d9-727b-926d-5b4c819270b7";
+        let path = state.route_files().primary();
+        let mut routes = RouteTable::load(Some(&path));
+        routes.upsert_explicit(
+            "ada",
+            VendorRoute::codex(thread.into(), None),
+            fl_core::at::At::from_unix_millis(1),
+        );
+        routes.save(Some(&path)).unwrap();
+        let response = call(
+            &state,
+            "POST",
+            &format!("/api/v1/sessions/{thread}/interrupt"),
+            OWNER,
+            &json!({}),
+        );
+        assert_eq!(response.status, 200, "{}", error_text(&response));
+        assert_eq!(response.json_value().unwrap()["method"], "noop-test");
+    }
+
+    #[test]
+    fn interrupt_requires_the_registered_native_launch_and_preserves_unresolved_work() {
+        use fl_wire::identity::VendorRoute;
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let mut body = spin_up_body("ada");
+        body["vendor"] = json!(ferrohost_codex_route_evidence::VENDOR_ID);
+        assert_eq!(spin_up(&state, &body).status, 200);
+        let thread = "019df4e5-99d9-727b-926d-5b4c819270b7";
+        install_route(tmp.path(), "ada", VendorRoute::codex(thread.into(), None));
+        state.mark_session_in_flight_from_turns(thread, &[]);
+        let response = call(
+            &state,
+            "POST",
+            &format!("/api/v1/sessions/{thread}/interrupt"),
+            OWNER,
+            &json!({}),
+        );
+        assert_eq!(response.status, 502, "{}", error_text(&response));
+        assert!(state.is_session_busy_from_turns(thread, &[]));
+    }
+
+    #[test]
     fn interrupt_endpoint_is_502_when_the_route_cannot_be_interrupted() {
         use fl_wire::identity::VendorRoute;
 

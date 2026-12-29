@@ -10475,13 +10475,23 @@ fn handle_post_session_interrupt(
         Err(resp) => return resp,
     };
     let (canonical_id, persona) = resolve_session_target(state, session_id);
-    // Claude and Codex routes carry no tmux target; a hosted session's record names its pane.
+    // Claude routes carry no tmux target; a hosted session's record names its pane.
     // A Claude session the hub does not host falls back to the live pane its key file names.
     let hosted_pane = hosted_record_for(state, &[session_id, &canonical_id], persona.as_deref())
         .and_then(|record| record.tmux_target);
     let env = lifecycle_env(state);
     let interrupted =
         dispatch_to_session_route(state, persona.as_deref(), &canonical_id, |route| {
+            if let Some(binding) = route.codex_binding() {
+                return prompt_delivery::interrupt(
+                    state,
+                    route,
+                    persona.as_deref(),
+                    binding.raw_thread_id(),
+                )
+                .map(|method| (method, route_vendor(route)))
+                .map_err(PushError::Failed);
+            }
             let pane = hosted_pane
                 .clone()
                 .or_else(|| fl_wire::dispatcher::claude_route_live_pane(route));
@@ -10494,11 +10504,13 @@ fn handle_post_session_interrupt(
         Ok(Err(e)) => return HttpResponse::json(502, json!({ "error": e })),
         Err(e) => return HttpResponse::json(404, json!({ "error": e })),
     };
-    // Whatever prompt was in flight is no longer running, so the session stops reading as busy.
-    // Queued prompts stay queued and drain as usual once the session is idle.
-    state.clear_session_in_flight(&canonical_id);
-    if session_id != canonical_id {
-        state.clear_session_in_flight(session_id);
+    // The app-server acknowledges the interrupt request before the turn finishes.
+    // Keep its queue fenced until the normal completion observer proves idle.
+    if method != fl_wire::dispatcher::INTERRUPT_METHOD_NATIVE_TURN {
+        state.clear_session_in_flight(&canonical_id);
+        if session_id != canonical_id {
+            state.clear_session_in_flight(session_id);
+        }
     }
     let data = json!({
         "session_id": canonical_id,

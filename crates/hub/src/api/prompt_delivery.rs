@@ -261,6 +261,82 @@ pub(crate) fn admit_control(state: &HubState) -> Result<WorkspaceControlGuard, R
     workspace_journal::admit_control(state).map_err(Refusal::from_admission_error)
 }
 
+/// Interrupt only the launch that owns the selected native registration. Keep
+/// the lifecycle fence and both route writer locks through acknowledgement.
+/// Release the Store before taking the route locks, as for prompt submission.
+pub(crate) fn interrupt(
+    state: &HubState,
+    route: &VendorRoute,
+    persona: Option<&str>,
+    thread: &str,
+) -> Result<&'static str, String> {
+    use fl_wire::dispatcher::{plan_interrupt, run_interrupt_checked};
+    let invalid =
+        || LifecycleError::Conflict("native interrupt target is unverified or changed".into());
+    let observed = capture(state.route_files(), Some(thread))
+        .map_err(|_| invalid().to_string())?
+        .filter(|entry| {
+            entry.route == *route
+                && entry.explicit
+                && persona.is_none_or(|name| name.eq_ignore_ascii_case(&entry.persona))
+        })
+        .ok_or_else(|| invalid().to_string())?;
+    let env = api::lifecycle_env(state);
+    lifecycle::with_lifecycle_fence(&env, &observed.persona, "interrupt", |env| {
+        let binding = {
+            let store = state.open_store().map_err(|_| invalid())?;
+            if !lifecycle_authorizes(&store, &observed, thread)? {
+                return Err(invalid());
+            }
+            if let Some((id, generation)) = observed.registered_hosted_launch(&observed.persona) {
+                let record = lifecycle::get_hosted_session_record(&*store, id)?
+                    .filter(|record| record.hydration_generation.as_deref() == Some(generation))
+                    .ok_or_else(invalid)?;
+                let target = record
+                    .host_session_id
+                    .or(record.tmux_target)
+                    .ok_or_else(invalid)?;
+                Some(
+                    fl_core::AdapterIdentityBinding::new(
+                        id,
+                        record.restart_count.into(),
+                        target,
+                        record.pid.zip(record.pid_start_time),
+                    )
+                    .with_vendor_session_id(thread),
+                )
+            } else {
+                None
+            }
+        };
+        let _registration = lock_queue_registration(state.route_files(), thread, &observed)
+            .map_err(|_| invalid())?;
+        let tombstones = fl_wire::identity::checked_decommissioned_session_ids(env.home_override)
+            .map_err(|_| invalid())?;
+        if tombstones
+            .iter()
+            .any(|id| thread_key(id) == thread_key(thread))
+        {
+            return Err(invalid());
+        }
+        let plan = plan_interrupt(route, None).map_err(LifecycleError::Conflict)?;
+        if !env.spawn_runtime {
+            return Ok(crate::session_actions::METHOD_NOOP_TEST);
+        }
+        run_interrupt_checked(&plan, binding.as_ref(), env.home_override, || {
+            binding
+                .as_ref()
+                .and_then(|b| b.pid_birth)
+                .is_none_or(|(pid, birth)| {
+                    fl_wire::identity::proc_start_time_ticks(pid) == Some(birth)
+                })
+        })
+        .map_err(LifecycleError::Conflict)?;
+        Ok(plan.method())
+    })
+    .map_err(|e| e.to_string())
+}
+
 pub(crate) fn dispatch(
     state: &HubState,
     observed: &RouteEntry,

@@ -562,7 +562,6 @@ enum RpcStage {
     TurnStart,
     CompactStart,
     TurnSteer,
-    TurnInterrupt,
     ThreadArchive,
 }
 
@@ -578,16 +577,12 @@ impl RpcStage {
             Self::TurnStart => "turn/start",
             Self::CompactStart => "thread/compact/start",
             Self::TurnSteer => "turn/steer",
-            Self::TurnInterrupt => "turn/interrupt",
             Self::ThreadArchive => "thread/archive",
         }
     }
 
     const fn is_mutating_delivery(self) -> bool {
-        matches!(
-            self,
-            Self::TurnStart | Self::CompactStart | Self::TurnSteer | Self::TurnInterrupt
-        )
+        matches!(self, Self::TurnStart | Self::CompactStart | Self::TurnSteer)
     }
 }
 
@@ -1082,42 +1077,19 @@ pub fn interrupt_codex_turn(
     turn_id: Option<&str>,
     timeout: Duration,
 ) -> TurnDeliveryOutcome {
-    if thread_id.trim().is_empty() {
+    use ferrohost_codex_app_server_client::PreparedInterrupt;
+    use ferrohost_contracts::interactive::TurnInterrupt;
+    let Some(turn_id) = turn_id.filter(|id| !id.is_empty() && id.trim() == *id) else {
         return TurnDeliveryOutcome::Rejected {
-            reason: "thread_id must not be empty".into(),
+            reason: "interrupt requires an exact turn ID".into(),
         };
-    }
-    let deadline = Instant::now() + timeout;
-    let mut conn = match Conn::connect_and_initialize(sock, deadline) {
-        Ok(c) => c,
-        Err((_stage, reason)) => return TurnDeliveryOutcome::Rejected { reason },
     };
-    let mut params = json!({ "threadId": thread_id });
-    if let Some(tid) = turn_id.map(str::trim).filter(|s| !s.is_empty()) {
-        params["turnId"] = json!(tid);
+    let binding = ferrohost_contracts::AdapterIdentityBinding::new(thread_id, 0, thread_id, None)
+        .with_vendor_session_id(thread_id);
+    match PreparedInterrupt::observe(sock, &binding, None, timeout, |_| Ok(())) {
+        Err(reason) => TurnDeliveryOutcome::Rejected { reason },
+        Ok(observation) => observation.interrupt(&binding, turn_id, timeout),
     }
-    if let Err(message) = conn.send_json(&json!({
-        "id": 2,
-        "method": "turn/interrupt",
-        "params": params,
-    })) {
-        return TurnDeliveryOutcome::OutcomeUnknown {
-            stage: RpcStage::TurnInterrupt.as_str().to_string(),
-            message,
-        };
-    }
-    let outcome = match conn.await_rpc_result(2, "turn/interrupt", RpcStage::TurnInterrupt) {
-        Ok(_) => TurnDeliveryOutcome::Accepted {
-            turn_id: turn_id.map(str::to_string),
-        },
-        Err((OutcomeClass::Rejected, reason)) => TurnDeliveryOutcome::Rejected { reason },
-        Err((OutcomeClass::Unknown, message)) => TurnDeliveryOutcome::OutcomeUnknown {
-            stage: RpcStage::TurnInterrupt.as_str().to_string(),
-            message,
-        },
-    };
-    let _ = conn.send(OP_CLOSE, &1000u16.to_be_bytes());
-    outcome
 }
 
 /// Archive `thread_id` using the native `thread/archive` JSON-RPC method over the Codex
@@ -3002,6 +2974,49 @@ mod tests {
             "expected OutcomeUnknown after turn/start write, got {outcome:?}"
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn native_interrupt_requires_turn_id_before_connecting() {
+        let outcome = interrupt_codex_turn(Path::new("/absent"), "id", None, CODEX_RPC_TIMEOUT);
+        assert!(
+            matches!(outcome, TurnDeliveryOutcome::Rejected { reason } if reason.contains("turn ID"))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_interrupt_preserves_the_requested_turn() {
+        const ID: &str = "019df4e5-99d9-727b-926d-5b4c819270b7";
+        for turn in ["turn-1", "stale"] {
+            let tmp = TempDir::new().unwrap();
+            let (sock, server) = spawn_fake_server(tmp.path(), move |c| {
+                c.handshake();
+                c.expect_json();
+                c.send_text(r#"{"id":1,"result":{"userAgent":"client/0.180.0"}}"#);
+                c.expect_json();
+                c.expect_json();
+                c.send_text(
+                    &json!({"id":2,"result":{"thread":{"id":ID,"status":{"type":"active"}}}})
+                        .to_string(),
+                );
+                c.expect_json();
+                c.send_text(
+                    r#"{"id":3,"result":{"data":[{"id":"turn-1","status":"inProgress"}]}}"#,
+                );
+                if turn == "turn-1" {
+                    assert_eq!(
+                        c.expect_json()["params"],
+                        json!({"threadId":ID,"turnId":turn})
+                    );
+                    c.send_text(r#"{"id":4,"result":{}}"#);
+                }
+                c.drain_until_eof();
+            });
+            let result = interrupt_codex_turn(&sock, ID, Some(turn), CODEX_RPC_TIMEOUT);
+            assert_eq!(result.is_accepted(), turn == "turn-1");
+            server.join().unwrap();
+        }
     }
 
     #[test]

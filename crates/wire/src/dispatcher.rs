@@ -2562,11 +2562,13 @@ fn require_reforge_prompt(reforge_prompt: Option<&str>) -> Result<&str, String> 
 
 /// Method label of [`InterruptPlan::TmuxKey`].
 pub const INTERRUPT_METHOD_TMUX: &str = "tmux-send-keys";
+/// Method label of [`InterruptPlan::NativeTurn`].
+pub const INTERRUPT_METHOD_NATIVE_TURN: &str = "app-server-turn-interrupt";
 /// Method label of [`InterruptPlan::AgyCancel`].
 pub const INTERRUPT_METHOD_AGY: &str = "agy-cancel-cascade";
 
 /// The one tmux key an interrupt sends. `Escape` stops the turn that is running in every
-/// supported TUI (Claude Code, Codex, Grok and Muse all treat it as "stop generating") and
+/// key-driven TUI (Claude Code, Grok and Muse treat it as "stop generating") and
 /// does nothing harmful to an idle prompt. `C-c` is NOT used: at an idle prompt it clears the
 /// input, and a second one quits Claude Code and Codex, so a stray interrupt could kill the
 /// session. One key per interrupt also avoids the double-`Escape` rewind menu in Claude Code.
@@ -2581,6 +2583,11 @@ pub enum InterruptPlan {
         targets: Vec<String>,
         key: &'static str,
     },
+    /// Ask the shared app-server to interrupt only the latest active turn.
+    NativeTurn {
+        thread_id: String,
+        cwd: Option<PathBuf>,
+    },
     /// Call `CancelCascadeInvocation` on the Antigravity language server.
     AgyCancel {
         conversation_id: String,
@@ -2590,17 +2597,18 @@ pub enum InterruptPlan {
 }
 
 impl InterruptPlan {
-    /// Stable label for the way the interrupt travels (`tmux-send-keys`, `agy-cancel-cascade`).
+    /// Stable label for the way the interrupt travels.
     pub fn method(&self) -> &'static str {
         match self {
             Self::TmuxKey { .. } => INTERRUPT_METHOD_TMUX,
             Self::AgyCancel { .. } => INTERRUPT_METHOD_AGY,
+            Self::NativeTurn { .. } => INTERRUPT_METHOD_NATIVE_TURN,
         }
     }
 }
 
-/// Plan an interrupt for `route`. Claude and Codex routes carry no tmux target, so a caller
-/// that knows the pane the CLI runs in (a hosted session record) passes it as `tmux_fallback`;
+/// Plan an interrupt for `route`. Native app-server routes never fall back to a pane. A caller
+/// that knows the pane Claude runs in (a hosted session record) passes it as `tmux_fallback`;
 /// Grok and Muse try their own pane and target first. A route with no way to interrupt it
 /// (a webhook route, or a tmux vendor with no target at all) is an error.
 pub fn plan_interrupt(
@@ -2623,7 +2631,18 @@ pub fn plan_interrupt(
             tmux_pane,
             ..
         } => muse_route::ordered_terminal_targets(tmux_target.as_deref(), tmux_pane.as_deref()),
-        VendorRoute::Claude { .. } | VendorRoute::Codex { .. } => [None, None],
+        VendorRoute::Claude { .. } => [None, None],
+        VendorRoute::Codex { thread_id, cwd } => {
+            if !uuid::Uuid::parse_str(thread_id)
+                .is_ok_and(|id| id.hyphenated().to_string() == *thread_id)
+            {
+                return Err("interrupt requires a canonical native thread ID".into());
+            }
+            return Ok(InterruptPlan::NativeTurn {
+                thread_id: thread_id.clone(),
+                cwd: cwd.clone(),
+            });
+        }
         VendorRoute::Agy {
             conversation_id,
             ls_address,
@@ -2661,7 +2680,30 @@ pub fn plan_interrupt(
 
 /// Run `plan`: `fl-host`, the real `tmux send-keys`, or the real language-server call.
 pub fn run_interrupt(plan: &InterruptPlan) -> Result<(), String> {
+    run_interrupt_checked(plan, None, None, || true)
+}
+
+/// For a managed native thread, fence the write with the caller's launch
+/// identity and a fresh route check after the read-only app-server preflight.
+pub fn run_interrupt_checked(
+    plan: &InterruptPlan,
+    binding: Option<&ferrohost_contracts::AdapterIdentityBinding>,
+    home_override: Option<&Path>,
+    still_current: impl FnOnce() -> bool,
+) -> Result<(), String> {
     match plan {
+        InterruptPlan::NativeTurn { thread_id, cwd } => {
+            let socket = crate::codex_control::resolve_control_socket_for_home(home_override)
+                .map_err(|error| error.to_string())?
+                .ok_or("app-server control socket unavailable")?;
+            crate::codex_control::interrupt_active_turn(
+                &socket,
+                thread_id,
+                cwd.as_deref(),
+                binding,
+                still_current,
+            )
+        }
         InterruptPlan::TmuxKey { targets, key } => {
             if std::env::var_os("FL_WIRE_TMUX_BIN").is_none()
                 && let Some((mut client, stream)) =
@@ -12979,6 +13021,20 @@ mod tests {
     }
 
     #[test]
+    fn interrupt_resolves_an_exact_native_thread_and_never_falls_back_to_a_key() {
+        let id = "019df4e5-99d9-727b-926d-5b4c819270b7";
+        let valid = VendorRoute::codex(id.into(), Some("/work".into()));
+        for pane in [None, Some("Ada:terminal")] {
+            let plan = plan_interrupt(&valid, pane).unwrap();
+            assert_eq!(plan.method(), "app-server-turn-interrupt");
+            for invalid in ["last", "", "019df4e599d9727b926d5b4c819270b7"] {
+                let bad = VendorRoute::codex(invalid.into(), None);
+                assert!(plan_interrupt(&bad, pane).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn plan_interrupt_picks_targets_per_vendor_and_refuses_unreachable_routes() {
         let grok = VendorRoute::Grok {
             session_id: "gs".into(),
@@ -13714,6 +13770,55 @@ mod tests {
             receipt.inspect_idle("native-thread", &tmp.path().join("rollout.jsonl")),
             CodexExactQueueIdle::Unavailable,
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn interrupt_uses_one_observed_turn_and_holds_on_lost_ack_or_changed_launch() {
+        use crate::codex_control::fake_server;
+        const ID: &str = "019df4e5-99d9-727b-926d-5b4c819270b7";
+        let _lock = CODEX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        for case in 0..3 {
+            let tmp = TempDir::new().unwrap();
+            let (sock, server) = fake_server::spawn(tmp.path(), move |c| {
+                c.handshake();
+                c.expect_json();
+                c.send_text(r#"{"id":1,"result":{"userAgent":"client/0.180.0"}}"#);
+                c.expect_json();
+                c.expect_json();
+                c.send_text(&serde_json::json!({"id":2,"result":{"thread":{"id":ID,"cwd":"/work","status":{"type":"active"}}}}).to_string());
+                c.expect_json();
+                c.send_text(
+                    r#"{"id":3,"result":{"data":[{"id":"turn-1","status":"inProgress"}]}}"#,
+                );
+                if case != 2 {
+                    let request = c.expect_json();
+                    assert_eq!(request["method"], "turn/interrupt");
+                    assert_eq!(
+                        request["params"],
+                        serde_json::json!({"threadId":ID,"turnId":"turn-1"})
+                    );
+                    if case == 1 {
+                        return;
+                    }
+                    c.send_text(r#"{"id":4,"result":{}}"#);
+                }
+                assert!(c.read_client_frame().is_none());
+            });
+            let _sock_env = EnvGuard::set("FL_WIRE_CODEX_CONTROL_SOCK", &sock);
+            let route = VendorRoute::codex(ID.into(), Some("/work".into()));
+            let plan = plan_interrupt(&route, Some("not-a-fallback")).unwrap();
+            let binding =
+                ferrohost_contracts::AdapterIdentityBinding::new("agent", 2, "host", None)
+                    .with_vendor_session_id(ID);
+            let result = run_interrupt_checked(&plan, Some(&binding), None, || case != 2);
+            match case {
+                0 => result.unwrap(),
+                1 => assert!(result.unwrap_err().contains("unconfirmed")),
+                _ => assert!(result.unwrap_err().contains("session changed")),
+            }
+            server.join().unwrap();
+        }
     }
 
     #[test]

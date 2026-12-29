@@ -424,7 +424,8 @@ pub(crate) fn check_config_and_evidence_isolation(
             CODEX_APP_SERVER_PROTOCOL_PACKAGE => to.is_empty(),
             CODEX_APP_SERVER_CLIENT_PACKAGE => matches!(
                 to,
-                "" | "base64"
+                "" | CONTRACTS_PACKAGE
+                    | "base64"
                     | CODEX_APP_SERVER_PROTOCOL_PACKAGE
                     | "libc"
                     | "ring"
@@ -446,7 +447,9 @@ pub(crate) fn check_config_and_evidence_isolation(
             {
                 matches!(from, "fl-hub" | "fl-wire")
             }
-            _ if to == CODEX_APP_SERVER_CLIENT_PACKAGE => from == "fl-wire",
+            _ if to == CODEX_APP_SERVER_CLIENT_PACKAGE => {
+                matches!(from, "fl-wire" | "ferrohost-adapter-codex")
+            }
             _ if to == CODEX_APP_SERVER_PROTOCOL_PACKAGE => {
                 matches!(
                     from,
@@ -513,7 +516,7 @@ pub(crate) fn check_config_and_evidence_isolation(
         } else if component.id == CODEX_APP_SERVER_CLIENT_COMPONENT
             || package == Some(CODEX_APP_SERVER_CLIENT_PACKAGE)
         {
-            Some(&["fl_wire"])
+            Some(&["fl_wire", "ferrohost_adapter_codex"])
         } else if component.id == CODEX_APP_SERVER_PROTOCOL_COMPONENT
             || package == Some(CODEX_APP_SERVER_PROTOCOL_PACKAGE)
         {
@@ -557,7 +560,8 @@ pub(crate) fn check_config_and_evidence_isolation(
         {
             let permits_protocol = component.id == CODEX_APP_SERVER_CLIENT_COMPONENT
                 || package == Some(CODEX_APP_SERVER_CLIENT_PACKAGE);
-            let permits_contracts = is_http_completion
+            let permits_contracts = permits_protocol
+                || is_http_completion
                 || is_antigravity_terminal
                 || matches!(
                     component.id.as_str(),
@@ -1439,6 +1443,34 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn interrupt_transport_is_shared_only_by_the_native_adapter_and_wire() {
+        let dep = |from: &str, to: &str| PackageDep {
+            from_package: from.into(),
+            to_package: to.into(),
+            manifest_path: "Cargo.toml".into(),
+        };
+        let client = CODEX_APP_SERVER_CLIENT_PACKAGE;
+        let component = CODEX_APP_SERVER_CLIENT_COMPONENT;
+        let mut model = good_model();
+        model.edges.extend([
+            edge("fl_wire", component),
+            edge("ferrohost_adapter_codex", component),
+            edge(component, CONTRACTS_COMPONENT),
+        ]);
+        let mut deps = vec![
+            dep("fl-wire", client),
+            dep("ferrohost-adapter-codex", client),
+            dep(client, CONTRACTS_PACKAGE),
+        ];
+        assert!(check_config_and_evidence_isolation(&deps, &model).is_empty());
+        deps.extend([dep("fl-hub", client), dep(client, "fl-wire")]);
+        model
+            .edges
+            .extend([edge("fl_hub", component), edge(component, "fl_wire")]);
+        assert_eq!(check_config_and_evidence_isolation(&deps, &model).len(), 4);
     }
 
     #[test]

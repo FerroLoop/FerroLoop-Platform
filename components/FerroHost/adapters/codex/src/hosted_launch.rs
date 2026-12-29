@@ -4,10 +4,10 @@ use std::time::Duration;
 use ferrohost_codex_terminal::extend_launch_options;
 use ferrohost_contracts::argv::{is_plain_model_id, positional_prompt_argument};
 use ferrohost_contracts::{
-    Adapter, ConfigEffectiveScope, HostedPermissionFallback, Launch, LaunchPrerequisiteRefusal,
-    LaunchSignInIssue, Session, TeardownOutcome, TeardownTarget, VendorAdapterError,
-    VendorConfigSpec, VendorDaemonLaunchEvidence, VendorHostAdapter, VendorLaunchOptions,
-    VendorLaunchPlan, VendorLaunchRequest, resolve_hosted_permission_args,
+    Adapter, AttachOrResumeRequest, ConfigEffectiveScope, HostedPermissionFallback, Launch,
+    LaunchPrerequisiteRefusal, LaunchSignInIssue, Session, TeardownOutcome, TeardownTarget,
+    VendorAdapterError, VendorConfigSpec, VendorDaemonLaunchEvidence, VendorHostAdapter,
+    VendorLaunchOptions, VendorLaunchPlan, VendorLaunchRequest, resolve_hosted_permission_args,
 };
 
 use crate::app_server::{
@@ -80,6 +80,44 @@ impl Launch for HostedCodexAdapter {
             self.permission_fallback,
         )?;
         prepare_hosted_launch(request, permission_args)
+    }
+
+    fn prepare_resume(
+        &self,
+        request: &AttachOrResumeRequest,
+    ) -> Result<VendorLaunchPlan, VendorAdapterError> {
+        let thread =
+            ferrohost_contracts::interactive::exact_resume_id(request).map_err(|reason| {
+                VendorAdapterError::MissingSessionIdentity {
+                    vendor: CODEX_BINARY.into(),
+                    reason: reason.to_string(),
+                }
+            })?;
+        if !crate::startup::valid_thread_id(thread)
+            || !request.remote_control
+            || !matches!(request.control_endpoint.as_deref(), None | Some("unix://"))
+        {
+            return Err(VendorAdapterError::InvalidConfig {
+                vendor: CODEX_BINARY.into(),
+                reason: "resume requires a thread UUID on the shared local app-server".into(),
+            });
+        }
+        self.prepare_bound_launch(
+            &VendorLaunchRequest {
+                binding: request.binding.clone(),
+                persona: request.persona.clone().unwrap_or_default(),
+                model: request.model.clone(),
+                thinking_effort: request.thinking_effort.clone(),
+                initial_prompt: String::new(),
+                cwd: request.cwd.clone(),
+                home_dir: request.home_dir.clone(),
+                remote_control: request.remote_control,
+                posture: request.posture,
+                auto_approval: request.auto_approval,
+                permission_args: request.permission_args.clone(),
+            },
+            thread,
+        )
     }
 }
 
@@ -381,6 +419,55 @@ mod tests {
         }
     }
     use ferrohost_contracts::{AdapterIdentityBinding, Posture};
+
+    #[test]
+    fn native_resume_requires_the_exact_binding_and_never_submits_a_prompt() {
+        use ferrohost_contracts::AttachOrResumeRequest;
+
+        let thread = "019df4e5-99d9-727b-926d-5b4c819270b7";
+        let binding = AdapterIdentityBinding::new("codex:ada", 2, "Ada.codex", None)
+            .with_vendor_session_id(thread);
+        let adapter = HostedCodexAdapter::new(|_, _| panic!("permission args already compiled"));
+        let mut request = AttachOrResumeRequest::new(binding, thread);
+        request.cwd = Some("/work".into());
+        request.model = Some("model".into());
+        request.thinking_effort = Some("high".into());
+        request.permission_args = Some(vec!["-a".into(), "on-request".into()]);
+        let plan = adapter.prepare_resume(&request).unwrap();
+        assert_eq!(plan.cwd, request.cwd);
+        assert_eq!(plan.permission_args, ["-a", "on-request"]);
+        assert_eq!(
+            &plan.argv[1..],
+            [
+                "-a",
+                "on-request",
+                "--remote",
+                "unix://",
+                "--model",
+                "model",
+                "-c",
+                r#"model_reasoning_effort="high""#,
+                "resume",
+                thread
+            ]
+        );
+
+        request.remote_control = false;
+        assert!(adapter.prepare_resume(&request).is_err());
+        request.remote_control = true;
+        request.control_endpoint = Some("unix:///other.sock".into());
+        assert!(adapter.prepare_resume(&request).is_err());
+        request.control_endpoint = None;
+        request.binding.vendor_session_id = None;
+        assert!(adapter.prepare_resume(&request).is_err());
+        for id in ["last", "019df4e5-99d9-727b-926d-5b4c819270b8", ""] {
+            request.binding.vendor_session_id = Some(id.into());
+            assert!(adapter.prepare_resume(&request).is_err());
+        }
+        request.vendor_session_id = "--last".into();
+        request.binding.vendor_session_id = Some("--last".into());
+        assert!(adapter.prepare_resume(&request).is_err());
+    }
 
     #[test]
     fn bound_hosted_launch_uses_compiled_args_without_scoping_the_shared_daemon_to_a_persona() {

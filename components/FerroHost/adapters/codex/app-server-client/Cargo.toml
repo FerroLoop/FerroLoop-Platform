@@ -12,6 +12,7 @@ test-support = []
 
 [target.'cfg(unix)'.dependencies]
 base64.workspace = true
+ferrohost-contracts = { path = "../../../contracts" }
 ferrohost-codex-app-server-protocol = { path = "../app-server-protocol" }
 libc.workspace = true
 ring.workspace = true

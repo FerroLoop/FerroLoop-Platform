@@ -1437,6 +1437,16 @@ to = "ferrohost_codex_permission_syntax"
 label = "shares native permission syntax for hosted launch and verification"
 
 [[edges]]
+from = "ferrohost_adapter_codex"
+to = "ferrohost_codex_app_server_client"
+label = "shares the exact-turn interrupt transport with Wire"
+
+[[edges]]
+from = "ferrohost_codex_app_server_client"
+to = "ferrohost_contracts"
+label = "implements bound interactive interrupt operations"
+
+[[edges]]
 from = "ferrohost_codex_app_server_client"
 to = "ferrohost_codex_app_server_protocol"
 label = "uses native Codex app-server WebSocket framing"

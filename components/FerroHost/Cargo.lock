@@ -170,6 +170,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "ferrohost-adapter-support",
+ "ferrohost-codex-app-server-client",
  "ferrohost-codex-app-server-protocol",
  "ferrohost-codex-mcp-target",
  "ferrohost-codex-model-evidence",
@@ -431,6 +432,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "ferrohost-codex-app-server-protocol",
+ "ferrohost-contracts",
  "libc",
  "ring",
  "semver",
