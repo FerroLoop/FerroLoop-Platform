@@ -1243,7 +1243,7 @@ fn pty_cursor_query_gets_one_report_with_client() {
 #[cfg(unix)]
 #[test]
 fn conditional_pty_input_refuses_stale_screen_and_lease_then_writes_once() {
-    use fl_host_proto::SendBlock;
+    use fl_host_proto::{SendBlock, SignalKind};
 
     let f = Fixture::new();
     let output_gate = f.root.path().join("output-gate");
@@ -1258,7 +1258,7 @@ fn conditional_pty_input_refuses_stale_screen_and_lease_then_writes_once() {
                         "/bin/sh".into(),
                         "-c".into(),
                         concat!(
-                            "stty -echo && printf 'READY\\n'; ",
+                            "trap '' INT; stty -echo && printf 'READY\\n'; ",
                             "while [ ! -f \"$1\" ]; do sleep 0.01; done; printf 'CHANGED\\n'; ",
                             "while IFS= read -r line; do printf 'INPUT:%s\\n' \"$line\"; done",
                         )
@@ -1404,6 +1404,31 @@ fn conditional_pty_input_refuses_stale_screen_and_lease_then_writes_once() {
             assert!(Instant::now() < deadline);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        let (before_interrupt, _, interrupt_revision) = client
+            .capture_rendered_for_input(stream.clone())
+            .await
+            .unwrap();
+        client
+            .signal_session(stream.clone(), lease, SignalKind::Interrupt)
+            .await
+            .unwrap();
+        let after_interrupt = client.capture_rendered(stream.clone()).await.unwrap();
+        assert_eq!(before_interrupt.contents, after_interrupt.contents);
+        assert_eq!(before_interrupt.output_seq, after_interrupt.output_seq);
+        assert_eq!(
+            client
+                .write_if_rendered(
+                    stream.clone(),
+                    lease,
+                    interrupt_revision,
+                    b"stale-interrupt\n".to_vec()
+                )
+                .await
+                .unwrap(),
+            SendOutcome::NotWritten {
+                reason: SendBlock::StaleScreen
+            },
+        );
         client.kill_session(stream, lease).await.unwrap();
     });
 }

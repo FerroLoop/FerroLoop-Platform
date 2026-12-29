@@ -901,6 +901,9 @@ impl WriterHandle {
         }
         drop(state);
         let result = signal_session(&self.session, signal);
+        // A signal may change the vendor prompt without repainting. Invalidate
+        // even captures taken during the supervisor call, regardless of its result.
+        self.session.note_pty_input();
         let _ = job.reply.send(result.map(|()| 0).map_err(ControlError::Io));
     }
 

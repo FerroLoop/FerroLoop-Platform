@@ -207,9 +207,11 @@ impl Session {
         expected: &fl_host_proto::RenderedInputRevision,
         apply: impl FnOnce() -> T,
     ) -> Result<T, fl_host_proto::SendBlock> {
-        self.projection
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let mut projection = self.projection.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cleanup_requested.load(Ordering::SeqCst) {
+            return Err(fl_host_proto::SendBlock::SessionFenced);
+        }
+        projection
             .as_mut()
             .ok_or(fl_host_proto::SendBlock::SessionFenced)?
             .consume_input_revision(expected, apply)
@@ -403,7 +405,13 @@ impl Session {
     }
 
     pub fn request_cleanup(&self) -> Result<(), HostError> {
-        self.cleanup_requested.store(true, Ordering::SeqCst);
+        {
+            // Serialize the PTY cleanup flag with conditional check-and-write.
+            #[cfg(unix)]
+            let _input_fence = (self.mode() == fl_host_proto::SessionMode::Pty)
+                .then(|| self.projection.lock().unwrap_or_else(|e| e.into_inner()));
+            self.cleanup_requested.store(true, Ordering::SeqCst);
+        }
         let mut control = self.control.lock().unwrap_or_else(|err| err.into_inner());
         control.take();
         #[cfg(windows)]
@@ -1443,6 +1451,30 @@ mod tests {
         );
         (session, journal, sink)
     }
+    #[cfg(unix)]
+    #[test]
+    fn requested_pty_cleanup_fences_conditional_input_before_leader_exit() {
+        use fl_host_proto::{RenderedInputRevision, SendBlock};
+
+        let (session, journal, _) = pty_fixture(None);
+        let snapshot = session.capture_screen(false).unwrap();
+        let expected = RenderedInputRevision {
+            stream: journal.stream().clone(),
+            generation: snapshot.generation,
+            output_seq: snapshot.output_seq,
+            input_seq: snapshot.input_seq,
+            rows: snapshot.rows,
+            cols: snapshot.cols,
+        };
+        session.request_cleanup().unwrap();
+        assert!(session.leader_exit().is_none());
+        assert!(session.cleanup_report().is_none());
+        assert_eq!(
+            session.with_input_revision(&expected, || true),
+            Err(SendBlock::SessionFenced),
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn successful_pty_cleanup_releases_projection_without_ack_and_drain_keeps_raw_tail() {
