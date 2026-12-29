@@ -645,6 +645,11 @@ impl RouteEntry {
             && self.hydration_generation.as_deref() == Some(generation)
             && self.route.canonical_vendor() == prior.route.canonical_vendor()
             && self.route.session_identity() == prior.route.session_identity()
+            // A passive refresh of the same conversation in a new process is
+            // not an explicit hook registration for that process.
+            && self.route.route_pid() == prior.route.route_pid()
+            && (self.route.route_pid().is_none()
+                || self.pid_start_time.is_some() && self.pid_start_time == prior.pid_start_time)
         {
             self.registered_hosted_native_id = prior.registered_hosted_native_id.clone();
         }
@@ -16161,6 +16166,43 @@ mod tests {
             elapsed < Duration::from_millis(600),
             "hung tmux probe took {elapsed:?}, expected < 600ms"
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn discovery_of_a_new_process_cannot_reuse_a_prior_hook() {
+        let current = std::process::id();
+        let (parent, _) = proc_ppid_and_start_time(current).unwrap();
+        let route = |pid| VendorRoute::Claude {
+            pid,
+            session_id: "019b5a11-bc52-7000-8000-000000000001".into(),
+            socket_path: "/tmp/ada.sock".into(),
+            key_path: None,
+        };
+        let mut table = RouteTable::default();
+        table.upsert_explicit_with_meta(
+            "ada",
+            route(parent),
+            At::from_unix_millis(1),
+            Some("claude:ada".into()),
+            Some("019b5a11-bc52-7000-8000-000000000002".into()),
+            false,
+        );
+        let registered = |table: &RouteTable| {
+            table
+                .get("ada")
+                .unwrap()
+                .registered_hosted_launch("ada")
+                .is_some()
+        };
+        table.upsert_discovered("ada", route(parent), 2, &At::from_unix_millis(2));
+        assert!(registered(&table), "same process can refresh its route");
+        table.upsert_discovered("ada", route(current), 3, &At::from_unix_millis(3));
+        let entry = table.get("ada").unwrap();
+        assert_eq!(entry.route.route_pid(), Some(current));
+        assert_eq!(entry.pid_start_time, proc_start_time_ticks(current));
+        assert_eq!(entry.updated_at.unix_millis(), 3);
+        assert!(!registered(&table));
     }
 
     #[test]
