@@ -51,6 +51,8 @@ pub struct Session {
     stdout_cv: Condvar,
     stderr: Mutex<Vec<u8>>,
     cleanup_requested: AtomicBool,
+    #[cfg(unix)]
+    conditional_input_closed: Mutex<bool>,
     io_stop: AtomicBool,
     #[cfg(unix)]
     signal_reply: Mutex<(u64, Option<Result<(), String>>)>,
@@ -208,7 +210,13 @@ impl Session {
         apply: impl FnOnce() -> T,
     ) -> Result<T, fl_host_proto::SendBlock> {
         let mut projection = self.projection.lock().unwrap_or_else(|e| e.into_inner());
-        if self.cleanup_requested.load(Ordering::SeqCst) {
+        // A lifecycle observation can arrive while this writer waits for the
+        // projection. Keep its fence through the bounded nonblocking write.
+        let closed = self
+            .conditional_input_closed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *closed {
             return Err(fl_host_proto::SendBlock::SessionFenced);
         }
         projection
@@ -216,6 +224,19 @@ impl Session {
             .ok_or(fl_host_proto::SendBlock::SessionFenced)?
             .consume_input_revision(expected, apply)
     }
+
+    // Lifecycle publishers release this latch before touching the projection,
+    // updating disk state, or notifying downstream owners.
+    #[cfg(unix)]
+    pub(crate) fn fence_conditional_input(&self) {
+        if self.mode() == fl_host_proto::SessionMode::Pty {
+            *self
+                .conditional_input_closed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = true;
+        }
+    }
+
     pub(crate) fn resize_pty(&self, cols: u16, rows: u16) -> Result<u64, ResizeError> {
         #[cfg(unix)]
         {
@@ -369,6 +390,8 @@ impl Session {
             stdout_cv: Condvar::new(),
             stderr: Mutex::new(Vec::new()),
             cleanup_requested: AtomicBool::new(false),
+            #[cfg(unix)]
+            conditional_input_closed: Mutex::new(false),
             io_stop: AtomicBool::new(false),
             #[cfg(unix)]
             signal_reply: Mutex::new((0, None)),
@@ -405,13 +428,9 @@ impl Session {
     }
 
     pub fn request_cleanup(&self) -> Result<(), HostError> {
-        {
-            // Serialize the PTY cleanup flag with conditional check-and-write.
-            #[cfg(unix)]
-            let _input_fence = (self.mode() == fl_host_proto::SessionMode::Pty)
-                .then(|| self.projection.lock().unwrap_or_else(|e| e.into_inner()));
-            self.cleanup_requested.store(true, Ordering::SeqCst);
-        }
+        #[cfg(unix)]
+        self.fence_conditional_input();
+        self.cleanup_requested.store(true, Ordering::SeqCst);
         let mut control = self.control.lock().unwrap_or_else(|err| err.into_inner());
         control.take();
         #[cfg(windows)]
@@ -508,6 +527,8 @@ impl Session {
     }
 
     pub fn note_leader(&self, exit: ChildExit) {
+        #[cfg(unix)]
+        self.fence_conditional_input();
         let fresh = {
             let mut slot = self.leader.lock().unwrap_or_else(|err| err.into_inner());
             if slot.is_none() {
@@ -532,6 +553,8 @@ impl Session {
     }
 
     pub fn note_cleanup(&self, report: CleanupReport) {
+        #[cfg(unix)]
+        self.fence_conditional_input();
         let fresh = {
             let mut slot = self.cleanup.lock().unwrap_or_else(|err| err.into_inner());
             if slot.is_none() {
@@ -1473,6 +1496,63 @@ mod tests {
             session.with_input_revision(&expected, || true),
             Err(SendBlock::SessionFenced),
         );
+    }
+
+    #[cfg(unix)]
+    fn assert_pty_observation_fences_waiting_input(observe: impl FnOnce(&Session)) {
+        use fl_host_proto::{RenderedInputRevision, SendBlock};
+
+        let (session, journal, _) = pty_fixture(None);
+        let snapshot = session.capture_screen(false).unwrap();
+        let expected = RenderedInputRevision {
+            stream: journal.stream().clone(),
+            generation: snapshot.generation,
+            output_seq: snapshot.output_seq,
+            input_seq: snapshot.input_seq,
+            rows: snapshot.rows,
+            cols: snapshot.cols,
+        };
+        let projection = session.projection.lock().unwrap();
+        std::thread::scope(|scope| {
+            let (started, waiting) = std::sync::mpsc::sync_channel(0);
+            let session = &*session;
+            let writer = scope.spawn(move || {
+                // Pass the writer's preliminary lifecycle checks before waiting
+                // for the projection lock that fences the actual write.
+                assert!(session.leader_exit().is_none());
+                assert!(session.cleanup_report().is_none());
+                started.send(()).unwrap();
+                session.with_input_revision(&expected, || true)
+            });
+            waiting.recv().unwrap();
+            observe(session);
+            drop(projection);
+            assert_eq!(writer.join().unwrap(), Err(SendBlock::SessionFenced));
+        });
+        assert_eq!(
+            session.capture_screen(false).unwrap().input_seq,
+            snapshot.input_seq
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn observed_pty_leader_exit_fences_waiting_conditional_input() {
+        assert_pty_observation_fences_waiting_input(|session| {
+            session.note_leader(ChildExit {
+                code: Some(0),
+                signal: None,
+            });
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn observed_pty_cleanup_fences_waiting_conditional_input() {
+        assert_pty_observation_fences_waiting_input(|session| {
+            // Incomplete cleanup intentionally leaves the projection intact.
+            session.note_cleanup(CleanupReport { complete: false });
+        });
     }
 
     #[cfg(unix)]

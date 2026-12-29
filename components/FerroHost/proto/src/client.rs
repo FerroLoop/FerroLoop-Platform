@@ -344,7 +344,9 @@ impl AsyncHostClient {
             | R::Write { stream, .. }
             | R::CaptureRendered { stream }
             | R::CaptureRenderedCursorStyle { stream }
+            | R::CaptureRenderedForInput { stream }
             | R::Resize { stream, .. } => Some(stream.clone()),
+            R::WriteIfRendered { expected, .. } => Some(expected.stream.clone()),
             R::Ack { cursor, .. } => Some(cursor.stream.clone()),
             _ => None,
         };
@@ -2542,6 +2544,8 @@ mod extension_client_tests {
 
     #[tokio::test]
     async fn diagnosed_extension_request_returns_typed_evicted_and_stale_epoch_errors() {
+        use crate::ExtensionRequest as R;
+
         let host = crate::HostInstance::new([0x11; 16]);
         let evicted_stream = crate::StreamId {
             host: host.clone(),
@@ -2553,7 +2557,43 @@ mod extension_client_tests {
             session: SessionId::new("stale-pty").unwrap(),
             epoch: crate::SessionEpoch(3),
         };
-        for (target, expected_evicted) in [(evicted_stream.clone(), true), (stale_stream, false)] {
+        let revision = crate::RenderedInputRevision {
+            stream: stale_stream.clone(),
+            generation: 1,
+            output_seq: 0,
+            input_seq: 0,
+            rows: 24,
+            cols: 80,
+        };
+        let cases = [
+            (
+                R::ClaimController {
+                    stream: evicted_stream.clone(),
+                },
+                evicted_stream.clone(),
+            ),
+            (
+                R::ClaimController {
+                    stream: stale_stream.clone(),
+                },
+                stale_stream.clone(),
+            ),
+            (
+                R::CaptureRenderedForInput {
+                    stream: evicted_stream.clone(),
+                },
+                evicted_stream.clone(),
+            ),
+            (
+                R::WriteIfRendered {
+                    lease: crate::ControllerLease(1),
+                    expected: revision,
+                    bytes: crate::ConditionalPtyInput::new(vec![b'\r']).unwrap(),
+                },
+                stale_stream,
+            ),
+        ];
+        for (request, target) in cases {
             let (left, mut right) = tokio::io::duplex(64 * 1024);
             let mut client = AsyncHostClient {
                 io: ClientIo::Mem(left),
@@ -2647,15 +2687,15 @@ mod extension_client_tests {
                     .unwrap();
             });
             let err = client
-                .claim_controller(target.clone())
+                .diagnosed_extension_request(request)
                 .await
                 .expect_err("must fail with typed epoch error");
-            server.await.unwrap();
-            if expected_evicted {
+            if target == evicted_stream {
                 assert_eq!(err, HostError::PtyEpochEvicted { stream: target });
             } else {
                 assert_eq!(err, HostError::StaleEpoch { stream: target });
             }
+            server.await.unwrap();
         }
     }
 }
