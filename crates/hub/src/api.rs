@@ -94,8 +94,8 @@ use crate::cloud_adapters;
 use crate::discovery::{
     DiscoveredSessionSummary, DiscoveryStoreSnapshot, RouteFiles, TranscriptObservation,
     TranscriptReads, context_usage_from_sessions, discover_sessions_impl, list_git_worktrees,
-    lookup_one_route_session, lookup_one_route_session_with_routes, lookup_sessions,
-    lookup_sessions_with_routes, observe_transcript_from_sessions,
+    lookup_one_route_session, lookup_one_route_session_with_routes, lookup_one_saved_persona_route,
+    lookup_sessions, lookup_sessions_with_routes, observe_transcript_from_sessions,
     read_session_quota_usage_with_reads, read_transcript_from_route_files, read_worktree_diff,
     scan_cargo_architecture_conformance, snapshot_discovery_names, snapshot_discovery_store,
     transcript_observation_from_sessions,
@@ -6109,18 +6109,13 @@ fn handle_dynamic_api_routes(
         let edit = segments.len() == 6 && matches!(method, "PATCH" | "PUT");
         let delete = segments.len() == 6 && method == "DELETE";
         let session_id = percent_decode(segments[3]);
-        // A hosted alias can resolve to a successor between reads. Mutations of an
-        // existing Antigravity item use the native ID returned by its queue.
-        if (send_now || edit || delete)
+        // A hosted alias can resolve to a successor between reads. Editing and
+        // dispatch use the native ID. Deletion can also cancel an exact raw item.
+        if (send_now || edit)
             && fl_wire::identity::parse_hosted_identity(&session_id)
                 .is_ok_and(|(vendor, _)| vendor == ANTIGRAVITY_VENDOR)
         {
-            return operator_prompt_refusal(
-                &session_id,
-                409,
-                "antigravity_queue_native_id_required",
-                "Use the native session_id returned by the prompt or queue response to change this item.",
-            );
+            return antigravity_queue_address_refusal(&session_id);
         }
         let prompt_id = percent_decode(segments[5]);
         if send_now {
@@ -8488,19 +8483,26 @@ fn handle_delete_queued_prompt(
     raw_session_id: &str,
     prompt_id: &str,
 ) -> HttpResponse {
-    let (canonical_id, target_persona, codex_legacy) =
-        resolve_queued_prompt_target(state, raw_session_id);
+    let raw_antigravity = fl_wire::identity::parse_hosted_identity(raw_session_id)
+        .is_ok_and(|(vendor, _)| vendor == ANTIGRAVITY_VENDOR);
+    let (canonical_id, target_persona, codex_legacy) = if raw_antigravity {
+        (raw_session_id.to_owned(), None, None)
+    } else {
+        resolve_queued_prompt_target(state, raw_session_id)
+    };
     let address_legacy = codex_legacy
         .as_deref()
         .filter(|legacy| is_exact_codex_queue_request(&canonical_id, legacy, raw_session_id));
     let queued_item =
         state.find_queued_prompt(&canonical_id, raw_session_id, address_legacy, prompt_id);
+    if raw_antigravity && queued_item.is_none() {
+        return antigravity_queue_address_refusal(raw_session_id);
+    }
     if let Some(refusal) = queued_prompt_refusal(authority, queued_item.as_ref()) {
         return refusal;
     }
     let draft_persona = queue_view_persona(raw_session_id, target_persona.as_deref());
-    let archived = authority
-        .is_owner()
+    let archived = (authority.is_owner() && !raw_antigravity)
         .then(|| {
             state.dismiss_refused_claude_draft(&canonical_id, draft_persona.as_deref(), prompt_id)
         })
@@ -8516,7 +8518,11 @@ fn handle_delete_queued_prompt(
         return HttpResponse::json(404, json!({ "error": "queued prompt not found" }));
     };
 
-    let is_busy = state.is_session_busy_released(&canonical_id);
+    let is_busy = if raw_antigravity {
+        state.is_session_busy_from_turns(&canonical_id, &[])
+    } else {
+        state.is_session_busy_released(&canonical_id)
+    };
     let paired = codex_legacy.as_deref().map(|legacy| {
         codex_queue_read_view(
             state,
@@ -8527,14 +8533,15 @@ fn handle_delete_queued_prompt(
         )
     });
     let is_busy = is_busy || paired.as_ref().is_some_and(|view| view.is_busy);
-    let archived_queue = (paired.is_none() && authority.is_owner()).then(|| {
-        let key = if item.retained_as_draft {
-            &canonical_id
-        } else {
-            &item.session_id
-        };
-        state.session_prompt_queue_view(key, draft_persona.as_deref(), true)
-    });
+    let archived_queue =
+        (paired.is_none() && authority.is_owner() && !raw_antigravity).then(|| {
+            let key = if item.retained_as_draft {
+                &canonical_id
+            } else {
+                &item.session_id
+            };
+            state.session_prompt_queue_view(key, draft_persona.as_deref(), true)
+        });
     let mut event = json!({
         "session_id": canonical_id,
         "persona": item.persona.or(target_persona),
@@ -8723,7 +8730,7 @@ fn handle_post_session_prompt(
     // only an exact published Codex successor can be classified from the effective fallback.
     let home = state.config.home_override.as_deref();
     let hosted_identity = fl_wire::identity::parse_hosted_identity(session_id).ok();
-    let antigravity_hosted_persona = hosted_identity
+    let qualified_antigravity_persona = hosted_identity
         .as_ref()
         .filter(|(vendor, _)| vendor == ANTIGRAVITY_VENDOR)
         .map(|(_, persona)| persona.as_str());
@@ -8909,18 +8916,23 @@ fn handle_post_session_prompt(
         .as_ref()
         .filter(|_| !authority.is_owner())
         .map(|(_, persona)| persona.as_str());
-    let lookup_target = antigravity_hosted_persona
+    let lookup_target = qualified_antigravity_persona
         .or(peer_persona)
         .unwrap_or(session_id);
     let (snap, sessions, one_route, routes) = if claude_binding.is_some() {
         // Transcript lookup can use the pinned native UUID directly. Do not merge
         // passive/legacy route discoveries into this authority path.
         (names, Vec::new(), false, None)
+    } else if let Some(persona) = qualified_antigravity_persona {
+        let Some((session, routes)) =
+            lookup_qualified_antigravity_session(&names, files, persona, !authority.is_owner())
+        else {
+            cleanup_undelivered_attachments();
+            return antigravity_hosted_prompt_refusal(session_id);
+        };
+        (names, vec![session], true, Some(routes))
     } else if let Some((session, routes)) =
         lookup_one_route_session_with_routes(&names, files, lookup_target)
-        && antigravity_hosted_persona.is_none_or(|persona| {
-            antigravity_hosted_session(std::slice::from_ref(&session), &routes, persona).is_some()
-        })
     {
         (names, vec![session], true, Some(routes))
     } else {
@@ -8928,13 +8940,7 @@ fn handle_post_session_prompt(
         let (sessions, routes) = lookup_sessions_with_routes(&snap, files);
         (snap, sessions, false, Some(routes))
     };
-    let observed_target = if let Some(persona) = antigravity_hosted_persona {
-        routes
-            .as_ref()
-            .and_then(|routes| antigravity_hosted_session(&sessions, routes, persona))
-    } else {
-        discovered_session_target(&sessions, lookup_target.trim())
-    };
+    let observed_target = discovered_session_target(&sessions, lookup_target.trim());
     let antigravity_target = observed_target
         .and_then(|session| crate::PromptQueueTarget::observed(session, session_id))
         .map(|target| match &routes {
@@ -8942,14 +8948,14 @@ fn handle_post_session_prompt(
             None => target,
         })
         .or_else(|| {
-            if observed_target.is_some() || antigravity_hosted_persona.is_some() {
+            if observed_target.is_some() || qualified_antigravity_persona.is_some() {
                 return None;
             }
             // Keep the earlier exact selection when a queued alias briefly
             // disappears from discovery. Dispatch must prove it is current.
             state.prompt_queue_target(session_id).ok().flatten()
         });
-    let antigravity_hosted_binding = if antigravity_hosted_persona.is_some() {
+    let qualified_antigravity_binding = if qualified_antigravity_persona.is_some() {
         let Some(binding) = antigravity_target
             .as_ref()
             .and_then(|target| target.registration.as_deref())
@@ -9105,7 +9111,7 @@ fn handle_post_session_prompt(
                 )
             })
     };
-    let unqualified_activity = antigravity_hosted_binding.is_none().then(activity);
+    let unqualified_activity = qualified_antigravity_binding.is_none().then(activity);
 
     let input = crate::DirectPromptInput {
         claude_terminal: claude_binding.is_some(),
@@ -9127,20 +9133,20 @@ fn handle_post_session_prompt(
     let admit = || {
         state.admit_direct_prompt_with_codex_alias(
             &canonical_session_id,
-            antigravity_hosted_persona.unwrap_or(session_id),
+            qualified_antigravity_persona.unwrap_or(session_id),
             codex_legacy,
             payload.send_now,
             unqualified_activity.unwrap_or_else(activity),
             input.clone(),
         )
     };
-    // A busy prompt may only enqueue while its hosted registration is current.
-    let decision = if let Some(binding) = antigravity_hosted_binding {
+    // A busy qualified prompt may only enqueue while its registration is current.
+    let decision = if let Some(binding) = qualified_antigravity_binding {
         match with_current_antigravity_prompt_route(
             state,
             binding,
             &canonical_session_id,
-            false,
+            AntigravityRouteCheck::ExactSaved,
             |_| Ok(admit()),
         ) {
             Ok(decision) => decision,
@@ -9274,7 +9280,7 @@ fn handle_post_session_prompt(
             cleanup_undelivered_attachments();
         }
         Err(OperatorPromptError::Push(PushError::NotConnected(_)))
-            if claude_binding.is_some() || antigravity_hosted_binding.is_some() =>
+            if claude_binding.is_some() || qualified_antigravity_binding.is_some() =>
         {
             cleanup_undelivered_attachments();
         }
@@ -9343,7 +9349,7 @@ fn handle_post_session_prompt(
             "persona": target_persona,
             "status": "sent",
             "queued": false,
-            "is_busy": antigravity_hosted_binding.is_none() || delivery_res.is_ok()
+            "is_busy": qualified_antigravity_binding.is_none() || delivery_res.is_ok()
                 || state.is_session_busy_released(event_session),
             "accepted_at": accepted_at,
             "prompt_id": uuid::Uuid::now_v7().to_string(),
@@ -9360,7 +9366,7 @@ fn handle_post_session_prompt(
     let rejected = operator_prompt_rejected(&data);
     let legacy_not_connected =
         claude_binding.is_none() && data["delivery_stage"] == "not_connected";
-    if (antigravity_hosted_binding.is_some() && delivery_res.is_err())
+    if (qualified_antigravity_binding.is_some() && delivery_res.is_err())
         || (rejected && !legacy_not_connected)
         || matches!(
             delivery_res,
@@ -9783,23 +9789,27 @@ fn refuse_held_antigravity_prompt(
 
 const ANTIGRAVITY_REGISTRATION_UNVERIFIED: &str = "antigravity_registration_unverified";
 
-fn antigravity_hosted_session<'a>(
-    sessions: &'a [DiscoveredSessionSummary],
-    routes: &RouteTable,
+fn lookup_qualified_antigravity_session(
+    snap: &DiscoveryStoreSnapshot,
+    files: RouteFiles<'_>,
     persona: &str,
-) -> Option<&'a DiscoveredSessionSummary> {
+    allow_external: bool,
+) -> Option<(DiscoveredSessionSummary, RouteTable)> {
+    let (session, routes) = lookup_one_saved_persona_route(snap, files, persona)?;
     let entry = routes.get(persona)?;
-    let (hosted_id, _) = entry.registered_hosted_launch(persona)?;
-    if hosted_id != format!("{ANTIGRAVITY_VENDOR}:{persona}") {
-        return None;
-    }
-    let (_, native) = entry.route.session_identity()?;
-    sessions.iter().find(|session| {
-        session.source == "route"
-            && session.adapter == ANTIGRAVITY_VENDOR
-            && session.persona.as_deref() == Some(persona)
-            && session.id == native
-    })
+    let hosted = entry
+        .registered_hosted_launch(persona)
+        .is_some_and(|(id, _)| id == format!("{ANTIGRAVITY_VENDOR}:{persona}"));
+    let external = allow_external
+        && entry.explicit
+        && entry.hosted_id.is_none()
+        && entry.hydration_generation.is_none()
+        && entry.registered_hosted_native_id.is_none();
+    ((hosted || external)
+        && session.adapter == ANTIGRAVITY_VENDOR
+        && session.persona.as_deref() == Some(persona)
+        && exact_antigravity_route(&routes, &session.id, Some(persona)).is_some())
+    .then_some((session, routes))
 }
 
 fn antigravity_hosted_prompt_refusal(session_id: &str) -> HttpResponse {
@@ -9811,30 +9821,79 @@ fn antigravity_hosted_prompt_refusal(session_id: &str) -> HttpResponse {
     )
 }
 
+fn antigravity_queue_address_refusal(session_id: &str) -> HttpResponse {
+    operator_prompt_refusal(
+        session_id,
+        409,
+        "antigravity_queue_native_id_required",
+        "Use the native session_id returned by the prompt or queue response to change this item.",
+    )
+}
+
 fn antigravity_hosted_queue(state: &HubState, session_id: &str, persona: &str) -> HttpResponse {
-    let (sessions, routes) =
-        lookup_sessions_with_routes(&load_discovery_snapshot(state), state.route_files());
-    let Some(session) = antigravity_hosted_session(&sessions, &routes, persona) else {
+    // Prepare can leave a pending handshake under the raw alias with no running
+    // registration. Show that exact queue for cancellation without draining it.
+    let raw_queue = state.session_queue(session_id);
+    if !raw_queue.is_empty() {
+        return antigravity_queue_response(
+            state,
+            session_id,
+            raw_queue,
+            state.is_session_busy_from_turns(session_id, &[]),
+            state.session_in_flight_unconfirmed(session_id),
+        );
+    }
+
+    let snap = load_discovery_snapshot(state);
+    let files = state.route_files();
+    let Some((session, routes)) =
+        lookup_qualified_antigravity_session(&snap, files, persona, false)
+    else {
         return antigravity_hosted_prompt_refusal(session_id);
     };
     let Some(observed) = routes.get(persona) else {
         return antigravity_hosted_prompt_refusal(session_id);
     };
     let native = &session.id;
-    let queue = with_current_antigravity_prompt_route(state, observed, native, false, |_| {
-        Ok((
-            state.session_queue(native),
-            state.is_session_busy_released(native),
-            state.session_in_flight_unconfirmed(native),
-        ))
-    });
+    // Load the exact transcript outside the route writer lock. Lifecycle
+    // teardown takes that lock while already holding the workspace Store guard.
+    let observation = transcript_observation_from_sessions(
+        native,
+        std::slice::from_ref(&session),
+        &snap,
+        files.home_override,
+        &mut TranscriptReads::default(),
+    );
+    let queue = with_current_antigravity_prompt_route(
+        state,
+        observed,
+        native,
+        AntigravityRouteCheck::ExactSaved,
+        |_| {
+            Ok((
+                state.session_queue(native),
+                state.is_session_busy_from_observation(native, observation.as_deref()),
+                state.session_in_flight_unconfirmed(native),
+            ))
+        },
+    );
     let Ok((queue, is_busy, in_flight_unconfirmed)) = queue else {
         return antigravity_hosted_prompt_refusal(session_id);
     };
+    antigravity_queue_response(state, native, queue, is_busy, in_flight_unconfirmed)
+}
+
+fn antigravity_queue_response(
+    state: &HubState,
+    session_id: &str,
+    queue: Vec<QueuedOperatorPrompt>,
+    is_busy: bool,
+    in_flight_unconfirmed: bool,
+) -> HttpResponse {
     HttpResponse::json(
         200,
         json!({
-            "session_id": native,
+            "session_id": session_id,
             "is_busy": is_busy,
             "in_flight_unconfirmed": in_flight_unconfirmed,
             "queue": queue,
@@ -9850,16 +9909,24 @@ fn antigravity_prompt_target_refused() -> OperatorPromptError {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AntigravityRouteCheck {
+    ExactSaved,
+    Discovered,
+    RefreshTransport,
+}
+
 fn with_current_antigravity_prompt_route<T>(
     state: &HubState,
     observed: &RouteEntry,
     native: &str,
-    refresh_transport: bool,
+    check: AntigravityRouteCheck,
     use_route: impl FnOnce(&fl_wire::identity::VendorRoute) -> Result<T, OperatorPromptError>,
 ) -> Result<T, OperatorPromptError> {
     use fl_wire::identity::VendorRoute;
 
     let refuse = antigravity_prompt_target_refused;
+    let refresh_transport = check == AntigravityRouteCheck::RefreshTransport;
     let VendorRoute::Agy {
         conversation_id,
         agentapi_exe,
@@ -9903,11 +9970,18 @@ fn with_current_antigravity_prompt_route<T>(
                 let saved = exact_antigravity_route(&table, native, Some(&observed.persona))
                     .filter(same_registration)
                     .ok_or_else(refuse)?;
-                refresh_transport || !saved.same_registration_identity(observed)
+                if check == AntigravityRouteCheck::ExactSaved {
+                    if !saved.same_registration_identity(observed) {
+                        return Err(refuse());
+                    }
+                    false
+                } else {
+                    refresh_transport || !saved.same_registration_identity(observed)
+                }
             } else {
                 // Exact passive sessions still need fresh identity evidence. A
                 // different saved persona binding cannot authorize rediscovery.
-                if table.get(&observed.persona).is_some_and(|entry| {
+                if check == AntigravityRouteCheck::ExactSaved || table.get(&observed.persona).is_some_and(|entry| {
                     entry.explicit || !entry.route.matches_session_id(native)
                 }) {
                     return Err(refuse());
@@ -9956,7 +10030,12 @@ fn with_antigravity_prompt<T>(
     refresh_transport: bool,
     send: impl FnOnce(&fl_wire::identity::VendorRoute) -> T,
 ) -> Result<T, OperatorPromptError> {
-    with_current_antigravity_prompt_route(state, observed, native, refresh_transport, |route| {
+    let check = if refresh_transport {
+        AntigravityRouteCheck::RefreshTransport
+    } else {
+        AntigravityRouteCheck::Discovered
+    };
+    with_current_antigravity_prompt_route(state, observed, native, check, |route| {
         // Hold the same exact-native claim as reset and queue dispatch. The
         // lifecycle fence stays held even for bridge and bulk callers.
         refuse_held_antigravity_prompt(state, route)?;
@@ -16884,6 +16963,7 @@ default_target = "session:{native}"
 
     const HOSTED_AGY_ALIAS: &str = "antigravity:ferris";
     const HOSTED_AGY_NATIVE: &str = "conv-ferris-1";
+    const HOSTED_AGY_GENERATION: &str = "generation-one";
 
     fn hosted_agy_prompt_routes(state: &HubState, generation: &str) -> RouteTable {
         use fl_wire::identity::VendorRoute;
@@ -16916,19 +16996,22 @@ default_target = "session:{native}"
 
     fn hosted_agy_prompt_fixture(tmp: &TempDir) -> HubState {
         let state = crate::latency_tests::hub_with_ferris(tmp, 3);
-        let generation = "generation-one";
-        hosted_agy_prompt_routes(&state, generation);
+        hosted_agy_prompt_routes(&state, HOSTED_AGY_GENERATION);
+        save_hosted_agy_prompt_record(&state);
+        state
+    }
+
+    fn save_hosted_agy_prompt_record(state: &HubState) {
         let active: lifecycle::HostedSessionRecord = serde_json::from_value(json!({
             "session_id": HOSTED_AGY_ALIAS, "persona": "ferris", "project": "one",
             "role": "assistant", "vendor": ANTIGRAVITY_VENDOR, "node_id": "fixture",
             "hosted": true, "status": lifecycle::STATUS_RUNNING, "restart_policy": "manual",
             "restart_count": 0, "hydration_dispatched": true, "created_at_ms": 1,
-            "updated_at_ms": 1, "hydration_generation": generation,
+            "updated_at_ms": 1, "hydration_generation": HOSTED_AGY_GENERATION,
             "vendor_session_id": HOSTED_AGY_NATIVE,
         }))
         .unwrap();
         lifecycle::persist_hosted_session(&*state.open_store().unwrap(), &active, "test").unwrap();
-        state
     }
 
     fn post_agy_prompt(state: &HubState, target: &str, prompt: &str, token: &str) -> HttpResponse {
@@ -16961,11 +17044,18 @@ default_target = "session:{native}"
             ids.push(body["prompt_id"].clone());
         }
 
-        let response = handle_http_request(
-            &state,
-            &HttpRequest::new("GET", format!("/api/v1/sessions/{HOSTED_AGY_ALIAS}/queue"))
-                .with_header("Authorization", "Bearer owner-tok-secret"),
+        let (response, costs) = crate::discovery::cost_counters::measure(|| {
+            handle_http_request(
+                &state,
+                &HttpRequest::new("GET", format!("/api/v1/sessions/{HOSTED_AGY_ALIAS}/queue"))
+                    .with_header("Authorization", "Bearer owner-tok-secret"),
+            )
+        });
+        assert_eq!(
+            costs.store_opens, 1,
+            "one Store snapshot before the route fence"
         );
+        assert_eq!(costs.route_scans, 0);
         let body = response.json_value().unwrap();
         assert_eq!(response.status, 200, "{body}");
         assert_eq!(body["session_id"], HOSTED_AGY_NATIVE, "{body}");
@@ -16984,6 +17074,188 @@ default_target = "session:{native}"
             queue[3].intended_vendor.as_deref(),
             Some(ANTIGRAVITY_VENDOR)
         );
+        assert!(state.session_queue(HOSTED_AGY_ALIAS).is_empty());
+        assert!(!tmp.path().join(".local/bin/agy.calls").exists());
+    }
+
+    #[test]
+    fn antigravity_hosted_alias_reads_wire_registration_before_discovery_expires() {
+        const CHILD: &str = "FL_TEST_AGY_ALIAS_WARM_DISCOVERY";
+        let tmp = TempDir::new().unwrap();
+        if std::env::var_os(CHILD).is_none() {
+            // Keep the shared cache and default home/runtime isolated from other tests.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "api::council_guidance_tests::antigravity_hosted_alias_reads_wire_registration_before_discovery_expires",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env(CHILD, "1")
+                .env("HOME", tmp.path())
+                .env("TMPDIR", tmp.path())
+                .env("XDG_RUNTIME_DIR", tmp.path())
+                .env("FL_HOST_SOCK", tmp.path().join("host.sock"))
+                .env("FL_WIRE_DISABLE_HOST_DISCOVERY", "1")
+                .output()
+                .unwrap();
+            let output_text = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && output_text.contains("1 passed"),
+                "{output_text}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let socket = PathBuf::from(std::env::var_os("FL_HOST_SOCK").unwrap());
+        let _host = fl_host_proto::register_hub_test_host_fixture(&socket).unwrap();
+        let mut state = hosted_agy_prompt_fixture(&tmp);
+        let primary = state.route_files().primary();
+        let registered = state.route_files().load();
+        state.wire_routes_path = Some(primary.clone());
+        state.config.home_override = None;
+        RouteTable::default().save(Some(&primary)).unwrap();
+        let files = state.route_files();
+        let cached_discovery = || crate::discovery::discovered_route_table(files);
+        assert!(cached_discovery().get("ferris").is_none());
+        let request =
+            |prompt| post_agy_prompt(&state, HOSTED_AGY_ALIAS, prompt, "Bearer owner-tok-secret");
+        assert_eq!(request("too soon").status, 409);
+
+        // An independent Wire update publishes registration without invalidating Hub.
+        registered.save(Some(&primary)).unwrap();
+        assert!(
+            cached_discovery().get("ferris").is_none(),
+            "empty scan is still cached"
+        );
+        state.mark_session_in_flight_from_turns(HOSTED_AGY_NATIVE, &[]);
+        let response = request("registered now");
+        let body = response.json_value().unwrap();
+        assert_eq!(response.status, 200, "{body}");
+        assert_eq!(body["queued"], true, "{body}");
+        assert_eq!(body["session_id"], HOSTED_AGY_NATIVE, "{body}");
+
+        let response = handle_http_request(
+            &state,
+            &HttpRequest::new("GET", format!("/api/v1/sessions/{HOSTED_AGY_ALIAS}/queue"))
+                .with_header("Authorization", "Bearer owner-tok-secret"),
+        );
+        let queue = response.json_value().unwrap();
+        assert_eq!(response.status, 200, "{queue}");
+        assert_eq!(queue["session_id"], HOSTED_AGY_NATIVE, "{queue}");
+        assert_eq!(queue["queue"][0]["id"], body["prompt_id"], "{queue}");
+    }
+
+    #[test]
+    fn antigravity_qualified_peer_preserves_only_the_exact_external_route() {
+        let tmp = TempDir::new().unwrap();
+        let state = crate::latency_tests::hub_with_ferris(&tmp, 3);
+        let primary = state.route_files().primary();
+        let mut routes = hosted_agy_prompt_routes(&state, HOSTED_AGY_GENERATION);
+        let entry = routes.entries.get_mut("ferris").unwrap();
+        entry.hosted_id = None;
+        entry.hydration_generation = None;
+        entry.registered_hosted_native_id = None;
+        routes.save(Some(&primary)).unwrap();
+        state.mark_session_in_flight_released(HOSTED_AGY_NATIVE);
+        let owner = post_agy_prompt(
+            &state,
+            HOSTED_AGY_ALIAS,
+            "needs a hosted launch",
+            "Bearer owner-tok-secret",
+        );
+        assert_eq!(owner.status, 409);
+
+        let peer =
+            |message| post_agy_prompt(&state, HOSTED_AGY_ALIAS, message, "Bearer peer-tok-secret");
+        let queued = peer("external peer");
+        let body = queued.json_value().unwrap();
+        assert_eq!(queued.status, 200, "{body}");
+        assert_eq!(body["queued"], true, "{body}");
+        assert_eq!(body["session_id"], HOSTED_AGY_NATIVE, "{body}");
+        let queue = state.session_queue(HOSTED_AGY_NATIVE);
+        assert_eq!(queue[0].by, "fiona");
+        assert_eq!(
+            queue[0].intended_vendor.as_deref(),
+            Some(ANTIGRAVITY_VENDOR)
+        );
+
+        let entry = routes.entries.get_mut("ferris").unwrap();
+        entry.explicit = false;
+        routes.save(Some(&primary)).unwrap();
+        assert_eq!(peer("no inferred route").status, 409);
+
+        let entry = routes.entries.get_mut("ferris").unwrap();
+        entry.explicit = true;
+        let agy_route = entry.route.clone();
+        entry.route = fl_wire::identity::VendorRoute::Codex {
+            thread_id: "different-vendor".into(),
+            cwd: None,
+        };
+        routes.save(Some(&primary)).unwrap();
+        assert_eq!(peer("no vendor switch").status, 409);
+
+        routes.entries.get_mut("ferris").unwrap().route = agy_route;
+        routes.save(Some(&primary)).unwrap();
+        save_hosted_agy_prompt_record(&state);
+        assert_eq!(peer("no conflicting hosted launch").status, 409);
+        assert_eq!(state.session_queue(HOSTED_AGY_NATIVE).len(), 1);
+        assert!(state.session_queue(HOSTED_AGY_ALIAS).is_empty());
+        assert!(!tmp.path().join(".local/bin/agy.calls").exists());
+    }
+
+    #[test]
+    fn antigravity_hosted_alias_recovers_exact_prepare_queue_item() {
+        let tmp = TempDir::new().unwrap();
+        let state = hosted_agy_prompt_fixture(&tmp);
+        let owner = "Bearer owner-tok-secret";
+        let request = |method, target: &str, token| {
+            HttpRequest::new(
+                method,
+                format!("/api/v1/sessions/{HOSTED_AGY_ALIAS}/{target}"),
+            )
+            .with_header("Authorization", token)
+        };
+        let prepare = handle_http_request(
+            &state,
+            &request("POST", "decommission", owner).with_json_body(&json!({"mode": "prepare"})),
+        );
+        let body = prepare.json_value().unwrap();
+        assert_eq!(prepare.status, 200, "{body}");
+        assert_eq!(body["status"], "decommissioning", "{body}");
+        assert_eq!(body["handshake_dispatched"], false, "{body}");
+        let pending = state.session_queue(HOSTED_AGY_ALIAS);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(body["prompt"], pending[0].prompt);
+
+        let view = handle_http_request(&state, &request("GET", "queue", owner));
+        let body = view.json_value().unwrap();
+        assert_eq!(view.status, 200, "{body}");
+        assert_eq!(body["session_id"], HOSTED_AGY_ALIAS, "{body}");
+        assert_eq!(body["queue"][0]["id"], pending[0].id, "{body}");
+
+        let item = format!("queue/{}", pending[0].id);
+        let peer =
+            request("DELETE", &item, "Bearer peer-tok-secret").with_header("X-Fl-Agent", "fiona");
+        assert_eq!(handle_http_request(&state, &peer).status, 403);
+        let send = request("POST", &format!("{item}/send-now"), owner);
+        assert_eq!(handle_http_request(&state, &send).status, 409);
+        assert_eq!(
+            handle_http_request(&state, &request("PATCH", &item, owner)).status,
+            409
+        );
+        assert_eq!(
+            post_agy_prompt(&state, HOSTED_AGY_ALIAS, "no new admission", owner).status,
+            409
+        );
+
+        let cancel = handle_http_request(&state, &request("DELETE", &item, owner));
+        let body = cancel.json_value().unwrap();
+        assert_eq!(cancel.status, 200, "{body}");
+        assert_eq!(body["session_id"], HOSTED_AGY_ALIAS, "{body}");
+        assert_eq!(body["status"], "cancelled", "{body}");
+        assert_eq!(body["prompt_id"], pending[0].id, "{body}");
         assert!(state.session_queue(HOSTED_AGY_ALIAS).is_empty());
         assert!(!tmp.path().join(".local/bin/agy.calls").exists());
     }
