@@ -7,12 +7,30 @@ and the gaps we know of. It combines two reviews done on 2026-11-10:
 - a code review of `origin/main` at `8b632756`;
 - a runtime review on `ai-lab-0` with `agy` 1.5.3 (daemon), 1.5.4 and 1.5.5.
 
-Line references are at `8b632756`. Claims marked *(inferred)* were not observed directly.
-Everything else was either read in the code or observed on the host.
+The November observations and line references use `8b632756`. Claims marked *(inferred)*
+were not observed directly.
 
-## Summary
+## Hosted startup today
 
-| Topic | What is true today |
+In FerroDeck, the Spin Up dialog reports whether the Hub enables Google's Remote Control for
+Antigravity. Set `FL_ANTIGRAVITY_REMOTE_CONTROL=0` in the Hub service environment and restart
+the Hub to omit `--remote-control` on new launches and relaunches. With the override unset,
+Antigravity inherits the global `FL_WIRE_REMOTE_CONTROL` setting. A disabled global setting
+also disables Antigravity Remote Control. FerroDeck can still deliver ordinary prompts to
+an explicitly registered hosted Antigravity conversation. See
+[Remote Control settings](../permissions.md#antigravity-remote-control) for the full configuration.
+
+During startup, FerroLoop can confirm the native workspace trust prompt when the prompt
+names the launch directory and the exact Host stream still owns it. Handle command and MCP
+permission requests through the native approval prompt. An ordinary prompt to the hosted
+alias waits for explicit registration for the current hydration generation. If FerroDeck
+reports that registration is unverified, check the native startup prompt and wait for the
+session to finish registering before sending again. Google's mobile client and its account
+pairing are independent of FerroDeck.
+
+## November review summary
+
+| Topic | Behavior observed in the November review |
 | --- | --- |
 | Launch | `agy <posture flags> --remote-control [--model <base>-<low/medium/high>] --prompt-interactive "<hydration prompt>"` in an fl-host PTY. There is no resume flag. |
 | Language server | Every `agy` process runs **one language server inside its own process**, on two random loopback ports (gRPC and HTTP). There is no shared server. |
@@ -117,10 +135,11 @@ Code: `lifecycle.rs:5550-6080`; adapter `vendor_adapter.rs:928-1016`.
 2. **argv.**
    - The binary is `FL_WIRE_AGY_BIN`, else `~/.local/bin/agy`, else `agy` on `PATH`.
    - The posture flags are below.
-   - `--remote-control`.
+   - `--remote-control` when enabled by the [Remote Control settings](../permissions.md#antigravity-remote-control).
    - `--model <base>-<effort>` when a model is set. The effort is low, medium or high, and defaults to medium.
    - `--prompt-interactive "<hydration prompt>"`.
-3. **Trust prompt.** The hub watches the PTY for the trust prompt ("Do you trust the contents of this project?") and answers Enter. The prompt still runs after that, and the folder is added to `trustedWorkspaces`.
+3. **Trust prompt.** The Hub uses the exact Host stream and launch directory to confirm the
+   native workspace trust dialog. Antigravity saves the directory in `trustedWorkspaces`.
 4. **Hydration.** Following the hydration prompt, the agent runs `fl wire register <Name> --replace` in a tool command. That captures the route from the `ANTIGRAVITY_*` variables (`identity.rs:4865-4876`) and confirms hydration.
 
 | Posture | `agy` flags |
