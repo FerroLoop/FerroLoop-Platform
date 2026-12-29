@@ -430,6 +430,15 @@ pub(super) fn teardown<S: AgentRegistry + StateStore>(
             state.transfer = Some(transfer.clone());
             save_hosted_respawn_state(store, &record.session_id, &state, by)?;
         }
+        // A saved stop receipt proves only that the allocated epoch is gone.
+        // On retry the same slot may already have a successor.
+        if env.spawn_runtime && env.runtime.separate_vendor_units() {
+            env.runtime.stop_transfer_stream(
+                transfer.host_instance.as_ref(),
+                None,
+                &record.session_id,
+            )?;
+        }
         runtime_stopped = transfer.stream.is_some();
         if transfer.cleanup != CleanupProgress::ThreadArchived {
             transfer.archive_thread(env)?;
