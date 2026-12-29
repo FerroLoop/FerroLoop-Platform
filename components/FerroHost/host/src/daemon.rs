@@ -544,6 +544,7 @@ pub(super) async fn extended(
                 | fl_host_proto::PTY_FEATURE
                 | fl_host_proto::RENDERED_PTY_FEATURE
                 | fl_host_proto::RENDERED_CURSOR_STYLE_FEATURE
+                | fl_host_proto::CONDITIONAL_PTY_INPUT_FEATURE
                 | fl_host_proto::HOST_STATUS_FEATURE
                 | fl_host_proto::SESSION_OWNER_FEATURE
                 | fl_host_proto::WRITABLE_SESSION_OWNER_FEATURE
@@ -782,13 +783,40 @@ pub(super) async fn extended(
             };
             Ok(XResp::Input { outcome })
         }
-        XReq::CaptureRendered { ref stream } | XReq::CaptureRenderedCursorStyle { ref stream } => {
+        XReq::WriteIfRendered {
+            lease,
+            expected,
+            bytes,
+        } => {
             if !cfg!(unix) {
                 return Err(Refusal::Unsupported);
             }
-            let include_cursor_style = matches!(request, XReq::CaptureRenderedCursorStyle { .. });
+            let (writer, writer_lease) = host.authority.mutation(conn, &expected.stream, lease)?;
+            let outcome = match writer.write_if_rendered(
+                conn,
+                (lease, writer_lease),
+                expected,
+                bytes,
+                &host.authority,
+                &host.reliable_budget,
+            )? {
+                Ok(rx) => rx.await.map_err(|_| Refusal::Io)?,
+                Err(outcome) => outcome,
+            };
+            Ok(XResp::Input { outcome })
+        }
+        XReq::CaptureRendered { ref stream }
+        | XReq::CaptureRenderedCursorStyle { ref stream }
+        | XReq::CaptureRenderedForInput { ref stream } => {
+            if !cfg!(unix) {
+                return Err(Refusal::Unsupported);
+            }
             let session = host.authority.rendered_session(conn, stream)?;
-            let snapshot = session.capture_screen(include_cursor_style)?;
+            let snapshot = match request {
+                XReq::CaptureRenderedForInput { .. } => session.capture_screen_for_input(),
+                XReq::CaptureRenderedCursorStyle { .. } => session.capture_screen(true),
+                _ => session.capture_screen(false),
+            }?;
             let screen = fl_host_proto::RenderedScreen {
                 schema: 1,
                 stream: stream.clone(),
@@ -803,13 +831,17 @@ pub(super) async fn extended(
             };
             screen.validate().map_err(|_| Refusal::ResourceLimit)?;
             *snapshot_reservation = Some(snapshot._reservation);
-            if include_cursor_style {
-                Ok(XResp::RenderedCursorStyleCapture {
+            match request {
+                XReq::CaptureRenderedForInput { .. } => Ok(XResp::RenderedInputCapture {
                     screen,
                     dim_suffix_line: snapshot.dim_suffix_line,
-                })
-            } else {
-                Ok(XResp::RenderedCapture { screen })
+                    input_seq: snapshot.input_seq,
+                }),
+                XReq::CaptureRenderedCursorStyle { .. } => Ok(XResp::RenderedCursorStyleCapture {
+                    screen,
+                    dim_suffix_line: snapshot.dim_suffix_line,
+                }),
+                _ => Ok(XResp::RenderedCapture { screen }),
             }
         }
         XReq::Resize {
@@ -1336,6 +1368,7 @@ fn admit_extension(
         | XReq::HostedExitEvidence { hosted_id, .. } => hosted_id.capacity() + 64,
         XReq::SendLine { line, .. } => line.capacity() + 64,
         XReq::Write { bytes, .. } => bytes.as_slice().len() + 64,
+        XReq::WriteIfRendered { bytes, .. } => bytes.as_slice().len() + 64,
         _ => 64,
     };
     let response = match request {
@@ -1355,9 +1388,9 @@ fn admit_extension(
             8192 + fl_host_proto::MAX_RECENT_PTY_EVICTIONS
                 * (std::mem::size_of::<fl_host_proto::StreamId>() + 64 + 4 * 256)
         }
-        XReq::CaptureRendered { .. } | XReq::CaptureRenderedCursorStyle { .. } => {
-            2 * fl_host_proto::MAX_FRAME_PAYLOAD + 5 + 4096
-        }
+        XReq::CaptureRendered { .. }
+        | XReq::CaptureRenderedCursorStyle { .. }
+        | XReq::CaptureRenderedForInput { .. } => 2 * fl_host_proto::MAX_FRAME_PAYLOAD + 5 + 4096,
         XReq::ListSessions => list_response_storage_bound().ok_or(Refusal::ResourceLimit)?,
         XReq::CaptureOutput { max_bytes, .. } => {
             (*max_bytes as usize).min(fl_host_proto::MAX_RAW_INPUT) + 4096

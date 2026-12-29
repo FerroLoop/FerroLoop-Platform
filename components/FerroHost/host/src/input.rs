@@ -14,8 +14,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use fl_host_proto::{
-    ControllerLease, STDIN_QUEUE_BYTES, STDIN_QUEUE_FRAMES, STDIN_WRITE_TIMEOUT, SendBlock,
-    SendOutcome, SignalKind,
+    ControllerLease, ExtensionRefusal as Refusal, RenderedInputRevision, STDIN_QUEUE_BYTES,
+    STDIN_QUEUE_FRAMES, STDIN_WRITE_TIMEOUT, SendBlock, SendOutcome, SignalKind,
 };
 use tokio::sync::oneshot;
 
@@ -91,15 +91,25 @@ struct DataJob {
 enum InputBytes {
     Legacy(Vec<u8>),
     Reliable(crate::reliable::ChargedBytes),
+    Conditional(crate::reliable::ChargedBytes, Box<ConditionalWrite>),
 }
 impl std::ops::Deref for InputBytes {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         match self {
             Self::Legacy(bytes) => bytes,
-            Self::Reliable(bytes) => bytes.as_slice(),
+            Self::Reliable(bytes) | Self::Conditional(bytes, _) => bytes.as_slice(),
         }
     }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+struct ConditionalWrite {
+    authority: std::sync::Weak<crate::authority::AuthorityRegistry>,
+    lease: ControllerLease,
+    expected: RenderedInputRevision,
+    deadline: Instant,
+    _metadata: crate::slice_budget::Reservation,
 }
 
 struct ResizeControl {
@@ -333,6 +343,53 @@ impl WriterHandle {
         bytes.as_mut_slice().copy_from_slice(&raw);
         drop(raw);
         Ok(self.enqueue_data(conn, epoch, lease, InputBytes::Reliable(bytes)))
+    }
+
+    pub(crate) fn write_if_rendered(
+        &self,
+        conn: fl_host_proto::ConnId,
+        leases: (ControllerLease, ControllerLease),
+        expected: RenderedInputRevision,
+        raw: fl_host_proto::ConditionalPtyInput,
+        authority: &Arc<crate::authority::AuthorityRegistry>,
+        budget: &Arc<crate::slice_budget::SliceBudget>,
+    ) -> Result<Result<oneshot::Receiver<SendOutcome>, SendOutcome>, Refusal> {
+        if !cfg!(unix) {
+            return Err(Refusal::Unsupported);
+        }
+        if self.mode() != fl_host_proto::SessionMode::Pty {
+            return Err(Refusal::WrongMode);
+        }
+        let len = raw.as_slice().len();
+        if len == 0 {
+            return Ok(Err(SendOutcome::NotWritten {
+                reason: SendBlock::Io,
+            }));
+        }
+        use crate::slice_budget::{ChargeKind, reserve};
+        let reservation = reserve(budget, ChargeKind::Metadata, len)?;
+        let mut bytes = reservation.allocate_bytes(len)?;
+        bytes.as_mut_slice().copy_from_slice(raw.as_slice());
+        drop(raw);
+        let metadata = reserve(
+            budget,
+            ChargeKind::Metadata,
+            std::mem::size_of::<ConditionalWrite>() + 64,
+        )?;
+        let epoch = expected.stream.epoch.0;
+        let guard = ConditionalWrite {
+            authority: Arc::downgrade(authority),
+            lease: leases.0,
+            expected,
+            deadline: Instant::now() + STDIN_WRITE_TIMEOUT,
+            _metadata: metadata,
+        };
+        Ok(self.enqueue_data(
+            conn.0,
+            epoch,
+            leases.1,
+            InputBytes::Conditional(bytes, Box::new(guard)),
+        ))
     }
 
     fn enqueue_data(
@@ -703,7 +760,10 @@ impl WriterHandle {
         let mut written = 0;
         while written < report.len() {
             match write_some(&mut file, &report.as_bytes()[written..], deadline) {
-                WriteStep::Wrote(count) if count > 0 => written += count,
+                WriteStep::Wrote(count) if count > 0 => {
+                    written += count;
+                    self.session.note_pty_input();
+                }
                 _ => break,
             }
         }
@@ -841,6 +901,9 @@ impl WriterHandle {
         }
         drop(state);
         let result = signal_session(&self.session, signal);
+        // A signal may change the vendor prompt without repainting. Invalidate
+        // even captures taken during the supervisor call, regardless of its result.
+        self.session.note_pty_input();
         let _ = job.reply.send(result.map(|()| 0).map_err(ControlError::Io));
     }
 
@@ -901,7 +964,11 @@ impl WriterHandle {
             self.reply_refused(job, reason);
             return;
         }
-        self.pause_before_first(job.conn);
+        let conditional = match &job.bytes {
+            InputBytes::Conditional(_, guard) => Some(guard.as_ref()),
+            _ => None,
+        };
+        self.pause_before_first(job.conn, conditional.map(|guard| guard.deadline));
         if self.lock().stop {
             self.finish_active(0);
             self.reply_refused(job, SendBlock::Io);
@@ -910,6 +977,12 @@ impl WriterHandle {
         if let Some(reason) = self.send_block(&job) {
             self.finish_active(0);
             self.reply_refused(job, reason);
+            return;
+        }
+        if let Some(guard) = conditional {
+            let outcome = self.run_conditional_write(&job, guard);
+            self.finish_active(0);
+            let _ = job.reply.send(outcome);
             return;
         }
         let deadline = Instant::now() + STDIN_WRITE_TIMEOUT;
@@ -980,7 +1053,12 @@ impl WriterHandle {
                     });
                     return;
                 }
-                WriteStep::Wrote(n) => written = written.saturating_add(n),
+                WriteStep::Wrote(n) => {
+                    written = written.saturating_add(n);
+                    if n > 0 {
+                        self.session.note_pty_input();
+                    }
+                }
                 WriteStep::Closed => {
                     self.abandon(job, written, SendBlock::Io);
                     return;
@@ -1009,6 +1087,67 @@ impl WriterHandle {
             }
             Pause::Preempt => {
                 self.abandon(job, written, SendBlock::Io);
+            }
+        }
+    }
+
+    fn run_conditional_write(&self, job: &DataJob, guard: &ConditionalWrite) -> SendOutcome {
+        #[cfg(unix)]
+        {
+            let attempt = || {
+                let authority = guard.authority.upgrade().ok_or(Refusal::SessionFenced)?;
+                authority.with_mutation_fence(
+                    fl_host_proto::ConnId(job.conn),
+                    &guard.expected.stream,
+                    guard.lease,
+                    || {
+                        let mut state = self.lock();
+                        // The registry lock keeps this exact controller current. The
+                        // writer lock covers revocation and the one nonblocking write.
+                        if state.stop || state.fenced || self.session.leader_exit().is_some() {
+                            return Err(Refusal::SessionFenced);
+                        }
+                        if job.reply.is_closed() || state.revoked.contains(&job.conn) {
+                            return Err(Refusal::WrongConnection);
+                        }
+                        if job.lease != state.lease
+                            || state.owner != job.conn
+                            || state
+                                .control
+                                .iter()
+                                .any(|ctrl| matches!(ctrl.kind, CtrlKind::Claim))
+                        {
+                            return Err(Refusal::StaleLease);
+                        }
+                        let file = state.stdin.as_mut().ok_or(Refusal::SessionFenced)?;
+                        let outcome = self
+                            .session
+                            .with_input_revision(&guard.expected, || {
+                                write_pty_once(file, &job.bytes, guard.deadline)
+                            })
+                            .unwrap_or_else(|reason| SendOutcome::NotWritten { reason });
+                        if matches!(outcome, SendOutcome::Ambiguous { .. }) {
+                            self.fence_locked(&mut state);
+                        }
+                        Ok(outcome)
+                    },
+                )
+            };
+            attempt().unwrap_or_else(|refusal| SendOutcome::NotWritten {
+                reason: match refusal {
+                    Refusal::WrongConnection => SendBlock::WrongConnection,
+                    Refusal::StaleLease => SendBlock::StaleLease,
+                    Refusal::StaleEpoch | Refusal::WrongInstance => SendBlock::StaleEpoch,
+                    Refusal::SessionFenced => SendBlock::SessionFenced,
+                    _ => SendBlock::Io,
+                },
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (job, guard);
+            SendOutcome::NotWritten {
+                reason: SendBlock::Io,
             }
         }
     }
@@ -1047,7 +1186,7 @@ impl WriterHandle {
             || state.fenced
     }
 
-    fn pause_before_first(&self, conn: u64) {
+    fn pause_before_first(&self, conn: u64, deadline: Option<Instant>) {
         loop {
             if self.preempt(conn) || self.lock().stop {
                 return;
@@ -1055,9 +1194,9 @@ impl WriterHandle {
             let Some(dir) = self.barrier.as_ref() else {
                 return;
             };
-            match poll_barrier(dir, "before-first", None) {
-                Barrier::Cleared => return,
-                Barrier::Pulsed | Barrier::Waiting | Barrier::Expired => {
+            match poll_barrier(dir, "before-first", deadline) {
+                Barrier::Cleared | Barrier::Expired => return,
+                Barrier::Pulsed | Barrier::Waiting => {
                     thread::sleep(Duration::from_millis(5));
                 }
             }
@@ -1184,6 +1323,42 @@ enum WriteStep {
     Uncertain,
     Closed,
     Err,
+}
+
+#[cfg(unix)]
+fn write_pty_once(file: &mut File, bytes: &[u8], deadline: Instant) -> SendOutcome {
+    let refused = |reason| SendOutcome::NotWritten { reason };
+    let fd = file.as_raw_fd();
+    // Never wait under the authority or projection locks. Check the real
+    // descriptor because a failed nonblocking setup must fail closed here.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || flags & libc::O_NONBLOCK == 0 {
+        return refused(SendBlock::Io);
+    }
+    let mut pending = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    match unsafe { libc::poll(&mut pending, 1, 0) } {
+        0 => {}
+        _ if pending.revents & libc::POLLIN != 0 => return refused(SendBlock::StaleScreen),
+        _ => return refused(SendBlock::Io),
+    }
+    if Instant::now() >= deadline {
+        return refused(SendBlock::Timeout);
+    }
+    // Terminal output can still arrive after poll. This is a condition on
+    // what Host observed, not an atomic comparison inside the vendor CLI.
+    match file.write(bytes) {
+        Ok(len) if len == bytes.len() => SendOutcome::Written,
+        Ok(0) => refused(SendBlock::Io),
+        Ok(_) => SendOutcome::Ambiguous {
+            reason: SendBlock::Io,
+        },
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => refused(SendBlock::Busy),
+        Err(_) => refused(SendBlock::Io),
+    }
 }
 
 fn write_some(file: &mut File, buf: &[u8], deadline: Instant) -> WriteStep {

@@ -408,6 +408,7 @@ pub struct HostedChild {
 pub enum SendBlock {
     StaleEpoch,
     StaleLease,
+    StaleScreen,
     WrongConnection,
     QueueFull,
     SessionFenced,

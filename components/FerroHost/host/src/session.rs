@@ -51,6 +51,8 @@ pub struct Session {
     stdout_cv: Condvar,
     stderr: Mutex<Vec<u8>>,
     cleanup_requested: AtomicBool,
+    #[cfg(unix)]
+    conditional_input_closed: Mutex<bool>,
     io_stop: AtomicBool,
     #[cfg(unix)]
     signal_reply: Mutex<(u64, Option<Result<(), String>>)>,
@@ -156,12 +158,36 @@ impl Session {
         &self,
         include_cursor_style: bool,
     ) -> Result<crate::projection::ProjectionSnapshot, fl_host_proto::ExtensionRefusal> {
+        self.capture_screen_inner(include_cursor_style, false)
+    }
+
+    pub(crate) fn capture_screen_for_input(
+        &self,
+    ) -> Result<crate::projection::ProjectionSnapshot, fl_host_proto::ExtensionRefusal> {
+        self.capture_screen_inner(true, true)
+    }
+
+    fn capture_screen_inner(
+        &self,
+        include_cursor_style: bool,
+        require_conditional_input: bool,
+    ) -> Result<crate::projection::ProjectionSnapshot, fl_host_proto::ExtensionRefusal> {
         if cfg!(windows) {
             return Err(fl_host_proto::ExtensionRefusal::Unsupported);
         }
-        self.projection
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let projection = self.projection.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(unix)]
+        if require_conditional_input
+            && *self
+                .conditional_input_closed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        {
+            return Err(fl_host_proto::ExtensionRefusal::SessionFenced);
+        }
+        #[cfg(not(unix))]
+        let _ = require_conditional_input;
+        projection
             .as_ref()
             .ok_or_else(|| {
                 if self
@@ -176,6 +202,65 @@ impl Session {
             })?
             .snapshot(include_cursor_style)
     }
+
+    #[cfg(unix)]
+    fn set_pty_read_pending(&self, pending: bool) {
+        if let Some(projection) = self
+            .projection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            projection.set_read_pending(pending);
+        }
+    }
+
+    pub(crate) fn note_pty_input(&self) {
+        if self.mode() == fl_host_proto::SessionMode::Pty
+            && let Some(projection) = self
+                .projection
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+        {
+            projection.note_input();
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn with_input_revision<T>(
+        &self,
+        expected: &fl_host_proto::RenderedInputRevision,
+        apply: impl FnOnce() -> T,
+    ) -> Result<T, fl_host_proto::SendBlock> {
+        let mut projection = self.projection.lock().unwrap_or_else(|e| e.into_inner());
+        // A lifecycle observation can arrive while this writer waits for the
+        // projection. Keep its fence through the bounded nonblocking write.
+        let closed = self
+            .conditional_input_closed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *closed {
+            return Err(fl_host_proto::SendBlock::SessionFenced);
+        }
+        projection
+            .as_mut()
+            .ok_or(fl_host_proto::SendBlock::SessionFenced)?
+            .consume_input_revision(expected, apply)
+    }
+
+    // Lifecycle publishers release this latch before touching the projection,
+    // updating disk state, or notifying downstream owners.
+    #[cfg(unix)]
+    pub(crate) fn fence_conditional_input(&self) {
+        if self.mode() == fl_host_proto::SessionMode::Pty {
+            *self
+                .conditional_input_closed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = true;
+        }
+    }
+
     pub(crate) fn resize_pty(&self, cols: u16, rows: u16) -> Result<u64, ResizeError> {
         #[cfg(unix)]
         {
@@ -329,6 +414,8 @@ impl Session {
             stdout_cv: Condvar::new(),
             stderr: Mutex::new(Vec::new()),
             cleanup_requested: AtomicBool::new(false),
+            #[cfg(unix)]
+            conditional_input_closed: Mutex::new(false),
             io_stop: AtomicBool::new(false),
             #[cfg(unix)]
             signal_reply: Mutex::new((0, None)),
@@ -365,6 +452,8 @@ impl Session {
     }
 
     pub fn request_cleanup(&self) -> Result<(), HostError> {
+        #[cfg(unix)]
+        self.fence_conditional_input();
         self.cleanup_requested.store(true, Ordering::SeqCst);
         let mut control = self.control.lock().unwrap_or_else(|err| err.into_inner());
         control.take();
@@ -462,6 +551,8 @@ impl Session {
     }
 
     pub fn note_leader(&self, exit: ChildExit) {
+        #[cfg(unix)]
+        self.fence_conditional_input();
         let fresh = {
             let mut slot = self.leader.lock().unwrap_or_else(|err| err.into_inner());
             if slot.is_none() {
@@ -486,6 +577,8 @@ impl Session {
     }
 
     pub fn note_cleanup(&self, report: CleanupReport) {
+        #[cfg(unix)]
+        self.fence_conditional_input();
         let fresh = {
             let mut slot = self.cleanup.lock().unwrap_or_else(|err| err.into_inner());
             if slot.is_none() {
@@ -828,7 +921,7 @@ pub fn pump_stdout(mut file: File, session: std::sync::Arc<Session>) {
     if session.sink().is_none() {
         let mut buf = [0u8; 8192];
         loop {
-            match pump_read(&mut file, &mut buf, &session) {
+            match pump_read(&mut file, &mut buf, &session, false) {
                 Ok(0) => {
                     session.stdout_eof();
                     break;
@@ -874,7 +967,7 @@ pub fn pump_stdout(mut file: File, session: std::sync::Arc<Session>) {
         }
         session.set_stalled(false);
         let n = room.min(buf.len());
-        match pump_read(&mut file, &mut buf[..n], &session) {
+        match pump_read(&mut file, &mut buf[..n], &session, false) {
             Ok(0) => {
                 sink.eof();
                 session.stdout_eof();
@@ -906,7 +999,7 @@ fn pump_reliable_stdout(
     journal: &crate::reliable::ReliableJournal,
 ) {
     pump_reliable_stdout_with(session, sink, journal, |buffer| {
-        pump_read(file, buffer, session)
+        pump_read(file, buffer, session, journal.pty_mode())
     });
 }
 pub(crate) fn pump_reliable_stdout_with(
@@ -950,6 +1043,13 @@ pub(crate) fn pump_reliable_stdout_with(
             }
         }
     };
+    #[cfg(unix)]
+    if journal.pty_mode() {
+        // The sole output reader will never publish another screen revision.
+        // Fence input before clearing a final read or notifying the journal.
+        session.fence_conditional_input();
+        session.set_pty_read_pending(false);
+    }
     sink.eof();
     session.finish_stdout(drained && !session.io_stop.load(Ordering::SeqCst));
 }
@@ -957,7 +1057,7 @@ pub(crate) fn pump_reliable_stdout_with(
 pub fn pump_stderr(mut file: File, session: std::sync::Arc<Session>) {
     let mut buf = [0u8; 8192];
     loop {
-        match pump_read(&mut file, &mut buf, &session) {
+        match pump_read(&mut file, &mut buf, &session, false) {
             Ok(0) | Err(_) => break,
             Ok(n) => session.push_stderr(&buf[..n]),
         }
@@ -966,7 +1066,12 @@ pub fn pump_stderr(mut file: File, session: std::sync::Arc<Session>) {
 
 // One reader owns each pipe. Unix reads are nonblocking; Windows reads never ask
 // for more than PeekNamedPipe observed, so a surviving writer cannot hold a read.
-fn pump_read(file: &mut File, buf: &mut [u8], session: &Session) -> std::io::Result<usize> {
+fn pump_read(
+    file: &mut File,
+    buf: &mut [u8],
+    session: &Session,
+    project_output: bool,
+) -> std::io::Result<usize> {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -995,6 +1100,11 @@ fn pump_read(file: &mut File, buf: &mut [u8], session: &Session) -> std::io::Res
                 }
                 return Err(err);
             }
+            // The projection rejects a guarded write during the gap between
+            // draining the kernel's readable bytes and publishing them.
+            if project_output {
+                session.set_pty_read_pending(true);
+            }
             match file.read(buf) {
                 // A drained PTY master on Linux reports EIO when the final
                 // slave closes. Other read errors do not establish EOF.
@@ -1011,6 +1121,9 @@ fn pump_read(file: &mut File, buf: &mut [u8], session: &Session) -> std::io::Res
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
                     ) =>
                 {
+                    if project_output {
+                        session.set_pty_read_pending(false);
+                    }
                     continue;
                 }
                 result => return result,
@@ -1019,6 +1132,7 @@ fn pump_read(file: &mut File, buf: &mut [u8], session: &Session) -> std::io::Res
     }
     #[cfg(windows)]
     {
+        let _ = project_output;
         use std::os::windows::io::AsRawHandle;
         let raw = file.as_raw_handle();
         let started = Instant::now();
@@ -1056,7 +1170,7 @@ fn pump_read(file: &mut File, buf: &mut [u8], session: &Session) -> std::io::Res
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = session;
+        let _ = (session, project_output);
         file.read(buf)
     }
 }
@@ -1390,6 +1504,87 @@ mod tests {
         );
         (session, journal, sink)
     }
+    #[cfg(unix)]
+    #[test]
+    fn requested_pty_cleanup_fences_conditional_input_before_leader_exit() {
+        use fl_host_proto::{RenderedInputRevision, SendBlock};
+
+        let (session, journal, _) = pty_fixture(None);
+        let snapshot = session.capture_screen(false).unwrap();
+        let expected = RenderedInputRevision {
+            stream: journal.stream().clone(),
+            generation: snapshot.generation,
+            output_seq: snapshot.output_seq,
+            input_seq: snapshot.input_seq,
+            rows: snapshot.rows,
+            cols: snapshot.cols,
+        };
+        session.request_cleanup().unwrap();
+        assert!(session.leader_exit().is_none());
+        assert!(session.cleanup_report().is_none());
+        assert_eq!(
+            session.with_input_revision(&expected, || true),
+            Err(SendBlock::SessionFenced),
+        );
+    }
+
+    #[cfg(unix)]
+    fn assert_pty_observation_fences_waiting_input(observe: impl FnOnce(&Session)) {
+        use fl_host_proto::{RenderedInputRevision, SendBlock};
+
+        let (session, journal, _) = pty_fixture(None);
+        let snapshot = session.capture_screen(false).unwrap();
+        let expected = RenderedInputRevision {
+            stream: journal.stream().clone(),
+            generation: snapshot.generation,
+            output_seq: snapshot.output_seq,
+            input_seq: snapshot.input_seq,
+            rows: snapshot.rows,
+            cols: snapshot.cols,
+        };
+        let projection = session.projection.lock().unwrap();
+        std::thread::scope(|scope| {
+            let (started, waiting) = std::sync::mpsc::sync_channel(0);
+            let session = &*session;
+            let writer = scope.spawn(move || {
+                // Pass the writer's preliminary lifecycle checks before waiting
+                // for the projection lock that fences the actual write.
+                assert!(session.leader_exit().is_none());
+                assert!(session.cleanup_report().is_none());
+                started.send(()).unwrap();
+                session.with_input_revision(&expected, || true)
+            });
+            waiting.recv().unwrap();
+            observe(session);
+            drop(projection);
+            assert_eq!(writer.join().unwrap(), Err(SendBlock::SessionFenced));
+        });
+        assert_eq!(
+            session.capture_screen(false).unwrap().input_seq,
+            snapshot.input_seq
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn observed_pty_leader_exit_fences_waiting_conditional_input() {
+        assert_pty_observation_fences_waiting_input(|session| {
+            session.note_leader(ChildExit {
+                code: Some(0),
+                signal: None,
+            });
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn observed_pty_cleanup_fences_waiting_conditional_input() {
+        assert_pty_observation_fences_waiting_input(|session| {
+            // Incomplete cleanup intentionally leaves the projection intact.
+            session.note_cleanup(CleanupReport { complete: false });
+        });
+    }
+
     #[cfg(unix)]
     #[test]
     fn successful_pty_cleanup_releases_projection_without_ack_and_drain_keeps_raw_tail() {

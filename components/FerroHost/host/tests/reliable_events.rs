@@ -1242,6 +1242,324 @@ fn pty_cursor_query_gets_one_report_with_client() {
 
 #[cfg(unix)]
 #[test]
+fn conditional_pty_input_refuses_stale_screen_and_lease_then_writes_once() {
+    use fl_host_proto::{SendBlock, SignalKind};
+
+    let f = Fixture::new();
+    let output_gate = f.root.path().join("output-gate");
+    runtime().block_on(async {
+        let mut client = AsyncHostClient::connect(&f.endpoint).await.unwrap();
+        let (stream, _) = client
+            .spawn_pty_session(
+                SpawnSpec {
+                    session: SessionId::new("pty-conditional-input").unwrap(),
+                    kind: SpawnKind::Pty,
+                    argv: vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        concat!(
+                            "trap '' INT; stty -echo && printf 'READY\\n'; ",
+                            "while [ ! -f \"$1\" ]; do sleep 0.01; done; printf 'CHANGED\\n'; ",
+                            "while IFS= read -r line; do printf 'INPUT:%s\\n' \"$line\"; done",
+                        )
+                        .into(),
+                        "fixture".into(),
+                        output_gate.to_str().unwrap().into(),
+                    ],
+                    cwd: std::env::temp_dir(),
+                    env: Default::default(),
+                    env_allow: Default::default(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let lease = client.claim_controller(stream.clone()).await.unwrap().lease;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let initial = loop {
+            let (screen, _, revision) = client
+                .capture_rendered_for_input(stream.clone())
+                .await
+                .unwrap();
+            if screen.contents.contains("READY") {
+                break revision;
+            }
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        client
+            .resize_session(stream.clone(), lease, 90, 25)
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .write_if_rendered(stream.clone(), lease, initial, b"stale-size\n".to_vec())
+                .await
+                .unwrap(),
+            SendOutcome::NotWritten {
+                reason: SendBlock::StaleScreen
+            }
+        );
+        let (_, _, current) = client
+            .capture_rendered_for_input(stream.clone())
+            .await
+            .unwrap();
+        std::fs::write(output_gate, b"1").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let refreshed = loop {
+            let (screen, _, revision) = client
+                .capture_rendered_for_input(stream.clone())
+                .await
+                .unwrap();
+            if screen.contents.contains("CHANGED") {
+                break revision;
+            }
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(
+            client
+                .write_if_rendered(stream.clone(), lease, current, b"stale-output\n".to_vec())
+                .await
+                .unwrap(),
+            SendOutcome::NotWritten {
+                reason: SendBlock::StaleScreen
+            },
+        );
+        let mut successor = AsyncHostClient::connect(&f.endpoint).await.unwrap();
+        let next_lease = successor
+            .claim_controller(stream.clone())
+            .await
+            .unwrap()
+            .lease;
+        assert!(
+            client
+                .write_if_rendered(
+                    stream.clone(),
+                    lease,
+                    refreshed.clone(),
+                    b"stale-lease\n".to_vec(),
+                )
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("StaleLease")
+        );
+        client = successor;
+        let lease = next_lease;
+        assert_eq!(
+            client
+                .write_if_rendered(stream.clone(), lease, refreshed.clone(), b"once\n".to_vec())
+                .await
+                .unwrap(),
+            SendOutcome::Written
+        );
+        assert_eq!(
+            client
+                .write_if_rendered(stream.clone(), lease, refreshed, b"duplicate\n".to_vec())
+                .await
+                .unwrap(),
+            SendOutcome::NotWritten {
+                reason: SendBlock::StaleScreen
+            }
+        );
+        let (_, _, before_plain_input) = client
+            .capture_rendered_for_input(stream.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .write_raw(stream.clone(), lease, b"plain-".to_vec())
+                .await
+                .unwrap(),
+            SendOutcome::Written,
+        );
+        assert_eq!(
+            client
+                .write_if_rendered(
+                    stream.clone(),
+                    lease,
+                    before_plain_input,
+                    b"stale-input\n".to_vec()
+                )
+                .await
+                .unwrap(),
+            SendOutcome::NotWritten {
+                reason: SendBlock::StaleScreen
+            },
+        );
+        client
+            .send_line(stream.clone(), lease, "barrier".into())
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let screen = client.capture_rendered(stream.clone()).await.unwrap();
+            if screen.contents.contains("INPUT:plain-barrier") {
+                assert_eq!(screen.contents.matches("INPUT:once").count(), 1);
+                assert!(!screen.contents.contains("stale-"));
+                assert!(!screen.contents.contains("duplicate"));
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (before_interrupt, _, interrupt_revision) = client
+            .capture_rendered_for_input(stream.clone())
+            .await
+            .unwrap();
+        client
+            .signal_session(stream.clone(), lease, SignalKind::Interrupt)
+            .await
+            .unwrap();
+        let after_interrupt = client.capture_rendered(stream.clone()).await.unwrap();
+        assert_eq!(before_interrupt.contents, after_interrupt.contents);
+        assert_eq!(before_interrupt.output_seq, after_interrupt.output_seq);
+        assert_eq!(
+            client
+                .write_if_rendered(
+                    stream.clone(),
+                    lease,
+                    interrupt_revision,
+                    b"stale-interrupt\n".to_vec()
+                )
+                .await
+                .unwrap(),
+            SendOutcome::NotWritten {
+                reason: SendBlock::StaleScreen
+            },
+        );
+        client.kill_session(stream, lease).await.unwrap();
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn conditional_pty_input_stays_fenced_after_slave_reopens() {
+    use fl_host_proto::SendBlock;
+
+    let f = Fixture::new();
+    let close_gate = f.root.path().join("close-slave");
+    let reopen_gate = f.root.path().join("reopen-slave");
+    let reopened = f.root.path().join("slave-reopened");
+    let received = f.root.path().join("received-input");
+    let mut request = spec("pty-reopen", &[]);
+    request.kind = SpawnKind::Pty;
+    request.argv = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        concat!(
+            "terminal=$(tty) || exit 1; trap '' HUP; ",
+            "printf 'pty-prompt'; ",
+            "while [ ! -f \"$1\" ]; do sleep 0.01; done; ",
+            "exec </dev/null >/dev/null 2>&1; ",
+            "while [ ! -f \"$2\" ]; do sleep 0.01; done; ",
+            "exec 3<>\"$terminal\"; : >\"$3\"; ",
+            "IFS= read -r line <&3 && printf '%s\\n' \"$line\" >\"$4.tmp\" && mv \"$4.tmp\" \"$4\"; ",
+            "while :; do sleep 1; done",
+        )
+        .into(),
+        "fixture".into(),
+        close_gate.to_str().unwrap().into(),
+        reopen_gate.to_str().unwrap().into(),
+        reopened.to_str().unwrap().into(),
+        received.to_str().unwrap().into(),
+    ];
+    runtime().block_on(async {
+        let mut client = AsyncHostClient::connect(&f.endpoint).await.unwrap();
+        let (stream, _) = client.spawn_pty_session(request, None).await.unwrap();
+        let lease = client.claim_controller(stream.clone()).await.unwrap().lease;
+
+        let (screen, revision) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (screen, _, revision) = client
+                    .capture_rendered_for_input(stream.clone())
+                    .await
+                    .unwrap();
+                if screen.contents.contains("pty-prompt") {
+                    break (screen, revision);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the original slave painted the prompt");
+
+        std::fs::write(&close_gate, b"1").unwrap();
+        // A reliable output fragment can arrive before EOF. Reopen the slave
+        // only after Host has closed conditional input for this stream.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match client
+                    .extension_request(Req::CaptureRenderedForInput {
+                        stream: stream.clone(),
+                    })
+                    .await
+                    .unwrap()
+                {
+                    Resp::Refused {
+                        code: Refusal::SessionFenced,
+                    } => break,
+                    Resp::RenderedInputCapture { .. } => {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    response => panic!("unexpected conditional capture response: {response:?}"),
+                }
+            }
+        })
+        .await
+        .expect("Host fenced conditional input while the slave was closed");
+        std::fs::write(&reopen_gate, b"1").unwrap();
+        wait_file(&reopened);
+        assert!(
+            client
+                .list_sessions()
+                .await
+                .unwrap()
+                .into_iter()
+                .any(|session| {
+                    session.stream == stream && matches!(session.state, ChildState::Running(_))
+                })
+        );
+        assert_eq!(
+            client
+                .write_if_rendered(stream.clone(), lease, revision, b"stale-click\n".to_vec())
+                .await
+                .unwrap(),
+            SendOutcome::NotWritten {
+                reason: SendBlock::SessionFenced
+            }
+        );
+        let capture_refusal = client
+            .extension_request(Req::CaptureRenderedForInput {
+                stream: stream.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            capture_refusal,
+            Resp::Refused {
+                code: Refusal::SessionFenced
+            }
+        );
+        let retained = client.capture_rendered(stream.clone()).await.unwrap();
+        assert_eq!(retained.contents, screen.contents);
+        assert_eq!(retained.output_bytes, screen.output_bytes);
+        assert_eq!(
+            client
+                .write_raw(stream.clone(), lease, b"ordinary\n".to_vec())
+                .await
+                .unwrap(),
+            SendOutcome::Written
+        );
+        wait_file(&received);
+        assert_eq!(std::fs::read_to_string(&received).unwrap(), "ordinary\n");
+        client.kill_session(stream, lease).await.unwrap();
+    });
+}
+
+#[cfg(unix)]
+#[test]
 fn first_class_pty_mode_reports_truthful_kind_delivers_input_and_survives_stalled_observer_flood() {
     let f = Fixture::new();
     let mut rpc = f.rpc();

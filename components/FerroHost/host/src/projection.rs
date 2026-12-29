@@ -1,6 +1,8 @@
 //! Bounded, persistent PTY projection. The session mutex orders updates and resize.
 use crate::slice_budget::{ChargeKind, Reservation, SliceBudget, reserve};
 use fl_host_proto::{ExtensionRefusal, HostError, PtyOptions};
+#[cfg(unix)]
+use fl_host_proto::{RenderedInputRevision, SendBlock};
 use std::num::NonZeroU16;
 use std::sync::Arc;
 
@@ -20,6 +22,7 @@ pub(crate) struct ProjectionSnapshot {
     pub generation: u64,
     pub output_seq: u64,
     pub output_bytes: u64,
+    pub input_seq: u64,
     pub dim_suffix_line: Option<u16>,
     // The response owner may move this permit alongside contents, keeping it
     // alive through serialization and write. It must separately admit JSON.
@@ -60,6 +63,8 @@ pub(crate) struct Projection {
     generation: u64,
     output_seq: u64,
     output_bytes: u64,
+    input_seq: u64,
+    read_pending: bool,
 }
 
 // Pinned vt100 cells are 32 bytes and never allocate content. Each row owns a
@@ -106,9 +111,12 @@ impl Projection {
             generation: 0,
             output_seq: 0,
             output_bytes: 0,
+            input_seq: 0,
+            read_pending: false,
         })
     }
     pub(crate) fn process(&mut self, bytes: &[u8]) -> CursorReports {
+        self.read_pending = false;
         let mut reports = CursorReports::default();
         if bytes.is_empty() {
             return reports;
@@ -125,6 +133,36 @@ impl Projection {
     }
     pub(crate) fn set_output_seq(&mut self, seq: u64) {
         self.output_seq = self.output_seq.max(seq);
+    }
+    #[cfg(unix)]
+    pub(crate) fn set_read_pending(&mut self, pending: bool) {
+        self.read_pending = pending;
+    }
+
+    pub(crate) fn note_input(&mut self) {
+        self.input_seq = self.input_seq.saturating_add(1);
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn consume_input_revision<T>(
+        &mut self,
+        expected: &RenderedInputRevision,
+        apply: impl FnOnce() -> T,
+    ) -> Result<T, SendBlock> {
+        let (rows, cols) = self.parser.screen().size();
+        if self.read_pending
+            || self.generation == u64::MAX
+            || self.input_seq == u64::MAX
+            || self.generation != expected.generation
+            || self.output_seq != expected.output_seq
+            || self.input_seq != expected.input_seq
+            || rows.get() != expected.rows
+            || cols.get() != expected.cols
+        {
+            return Err(SendBlock::StaleScreen);
+        }
+        self.note_input();
+        Ok(apply())
     }
     pub(crate) fn snapshot(
         &self,
@@ -162,6 +200,7 @@ impl Projection {
             generation: self.generation,
             output_seq: self.output_seq,
             output_bytes: self.output_bytes,
+            input_seq: self.input_seq,
             dim_suffix_line,
             _reservation: reservation,
         })
@@ -377,6 +416,41 @@ mod tests {
     use super::*;
     fn projection() -> Projection {
         Projection::new(SliceBudget::new(), PtyOptions::default()).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn conditional_input_refuses_output_between_kernel_read_and_projection() {
+        let mut p = projection();
+        let snapshot = p.snapshot(false).unwrap();
+        let mut expected = RenderedInputRevision {
+            stream: fl_host_proto::StreamId {
+                host: fl_host_proto::HostInstance::new([0; 16]),
+                session: fl_host_proto::SessionId::new("projection").unwrap(),
+                epoch: fl_host_proto::SessionEpoch(1),
+            },
+            generation: snapshot.generation,
+            output_seq: snapshot.output_seq,
+            input_seq: snapshot.input_seq,
+            rows: snapshot.rows,
+            cols: snapshot.cols,
+        };
+        p.set_read_pending(true);
+        assert_eq!(
+            p.consume_input_revision(&expected, || panic!("output is awaiting projection")),
+            Err::<(), _>(SendBlock::StaleScreen)
+        );
+        p.process(b"newer screen");
+        assert_eq!(
+            p.consume_input_revision(&expected, || panic!("projection changed")),
+            Err::<(), _>(SendBlock::StaleScreen)
+        );
+        expected.generation = p.generation;
+        assert_eq!(p.consume_input_revision(&expected, || 1), Ok(1));
+        assert_eq!(
+            p.consume_input_revision(&expected, || panic!("revision was consumed")),
+            Err::<(), _>(SendBlock::StaleScreen)
+        );
     }
     #[test]
     fn default_projection_capacity_admits_all_sessions_and_releases_charges() {
