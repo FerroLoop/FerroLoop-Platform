@@ -28,6 +28,9 @@ pub const HOSTED_EXIT_EVIDENCE_FEATURE: u64 = 64;
 pub const RENDERED_CURSOR_STYLE_FEATURE: u64 = 128;
 /// Opt-in, read-only check for a running, writable, owned stream.
 pub const WRITABLE_SESSION_OWNER_FEATURE: u64 = 256;
+/// Opt-in single-write PTY input conditional on a fresh rendered capture.
+pub const CONDITIONAL_PTY_INPUT_FEATURE: u64 = 512;
+pub const MAX_CONDITIONAL_PTY_INPUT: usize = 64;
 pub const MAX_HOSTED_EXIT_TAIL_BYTES: usize = 4 * 1024;
 pub const MAX_HOSTED_EXIT_TAIL_LINES: usize = 40;
 // The tail may double under JSON escaping. The validated StreamId, integers
@@ -219,7 +222,29 @@ pub struct RenderedScreen {
     pub output_seq: u64,
     pub output_bytes: u64,
 }
+/// A Host-observed screen and input watermark for one exact PTY stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenderedInputRevision {
+    pub stream: StreamId,
+    pub generation: u64,
+    pub output_seq: u64,
+    pub input_seq: u64,
+    pub rows: u16,
+    pub cols: u16,
+}
 impl RenderedScreen {
+    pub(crate) fn input_revision(&self, input_seq: u64) -> RenderedInputRevision {
+        RenderedInputRevision {
+            stream: self.stream.clone(),
+            generation: self.generation,
+            output_seq: self.output_seq,
+            input_seq,
+            rows: self.rows,
+            cols: self.cols,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), HostError> {
         if self.schema != 1 {
             return Err(HostError::Protocol("unsupported rendered schema".into()));
@@ -455,6 +480,7 @@ macro_rules! bounded_bytes {
 }
 bounded_bytes!(BoundedBytes, MAX_EXTENSION_PART);
 bounded_bytes!(RawInput, MAX_RAW_INPUT);
+bounded_bytes!(ConditionalPtyInput, MAX_CONDITIONAL_PTY_INPUT);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -521,6 +547,11 @@ pub enum ExtensionRequest {
         lease: ControllerLease,
         bytes: RawInput,
     },
+    WriteIfRendered {
+        lease: ControllerLease,
+        expected: RenderedInputRevision,
+        bytes: ConditionalPtyInput,
+    },
     CaptureOutput {
         session: SessionId,
         max_bytes: u32,
@@ -529,6 +560,9 @@ pub enum ExtensionRequest {
         stream: StreamId,
     },
     CaptureRenderedCursorStyle {
+        stream: StreamId,
+    },
+    CaptureRenderedForInput {
         stream: StreamId,
     },
     Resize {
@@ -577,6 +611,9 @@ impl ExtensionRequest {
             }
             Self::Write { bytes, .. } if bytes.as_slice().len() > MAX_RAW_INPUT => {
                 return Err(HostError::EventTooLarge);
+            }
+            Self::WriteIfRendered { expected, .. } => {
+                validate_pty_geometry(expected.cols, expected.rows)?;
             }
             Self::CaptureOutput { max_bytes, .. } if *max_bytes as usize > MAX_RAW_INPUT => {
                 return Err(HostError::EventTooLarge);
@@ -821,6 +858,11 @@ pub enum ExtensionResponse {
         /// all of its visible non-whitespace text from the cursor onward is dim.
         dim_suffix_line: Option<u16>,
     },
+    RenderedInputCapture {
+        screen: RenderedScreen,
+        dim_suffix_line: Option<u16>,
+        input_seq: u64,
+    },
     Resized {
         cols: u16,
         rows: u16,
@@ -862,6 +904,11 @@ impl ExtensionResponse {
             Self::RenderedCursorStyleCapture {
                 screen,
                 dim_suffix_line,
+            }
+            | Self::RenderedInputCapture {
+                screen,
+                dim_suffix_line,
+                ..
             } => {
                 screen.validate()?;
                 if dim_suffix_line.is_some_and(|line| line > screen.cursor_row) {

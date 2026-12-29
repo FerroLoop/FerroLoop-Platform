@@ -1365,6 +1365,9 @@ fn unix_status_log(
             protocol::SupervisorMsg::SignalResult { id, error } => session.note_signal(id, error),
             protocol::SupervisorMsg::Leader { code, signal } => {
                 let exit = ChildExit { code, signal };
+                // Observe the exit before persisting it, while preserving the
+                // ordering of disk publication and lifecycle notifications.
+                session.fence_conditional_input();
                 host.mark_leader(session.session.as_str(), &exit);
                 session.note_leader(exit);
             }
@@ -1387,6 +1390,7 @@ fn unix_status_log(
                 }
             }
             protocol::SupervisorMsg::Cleanup { complete } => {
+                session.fence_conditional_input();
                 if complete {
                     host.retire(session.session.as_str());
                 } else {
@@ -1399,6 +1403,7 @@ fn unix_status_log(
         }
     }
     if session.cleanup_report().is_none() {
+        session.fence_conditional_input();
         host.alert("cleanup unresolved");
         session.note_cleanup(CleanupReport { complete: false });
     }

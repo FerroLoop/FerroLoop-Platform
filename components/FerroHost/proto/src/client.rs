@@ -344,7 +344,9 @@ impl AsyncHostClient {
             | R::Write { stream, .. }
             | R::CaptureRendered { stream }
             | R::CaptureRenderedCursorStyle { stream }
+            | R::CaptureRenderedForInput { stream }
             | R::Resize { stream, .. } => Some(stream.clone()),
+            R::WriteIfRendered { expected, .. } => Some(expected.stream.clone()),
             R::Ack { cursor, .. } => Some(cursor.stream.clone()),
             _ => None,
         };
@@ -713,6 +715,38 @@ impl AsyncHostClient {
         }
     }
 
+    /// Attempt one bounded kernel write against the specified PTY capture.
+    /// `Written` confirms the kernel accepted the bytes, not the vendor action.
+    /// An error may be a lost response. Never retry it as an unconditional write.
+    pub async fn write_if_rendered(
+        &mut self,
+        stream: crate::StreamId,
+        lease: crate::ControllerLease,
+        expected: crate::RenderedInputRevision,
+        bytes: Vec<u8>,
+    ) -> Result<crate::SendOutcome, HostError> {
+        self.require_conditional_pty_input().await?;
+        if expected.stream != stream {
+            return Ok(crate::SendOutcome::NotWritten {
+                reason: crate::SendBlock::StaleScreen,
+            });
+        }
+        let bytes = crate::ConditionalPtyInput::new(bytes)?;
+        match self
+            .diagnosed_extension_request(crate::ExtensionRequest::WriteIfRendered {
+                lease,
+                expected,
+                bytes,
+            })
+            .await?
+        {
+            crate::ExtensionResponse::Input { outcome } => Ok(outcome),
+            other => Err(HostError::Protocol(format!(
+                "conditional input refused: {other:?}"
+            ))),
+        }
+    }
+
     pub async fn signal_session(
         &mut self,
         stream: crate::StreamId,
@@ -780,6 +814,53 @@ impl AsyncHostClient {
             Err(HostError::Unsupported {
                 subject: "rendered PTY",
             })
+        }
+    }
+
+    async fn require_conditional_pty_input(&mut self) -> Result<(), HostError> {
+        if self.extension_features().await? & crate::CONDITIONAL_PTY_INPUT_FEATURE != 0 {
+            Ok(())
+        } else {
+            Err(HostError::Unsupported {
+                subject: "conditional PTY input",
+            })
+        }
+    }
+
+    pub async fn capture_rendered_for_input(
+        &mut self,
+        stream: crate::StreamId,
+    ) -> Result<
+        (
+            crate::RenderedScreen,
+            Option<u16>,
+            crate::RenderedInputRevision,
+        ),
+        HostError,
+    > {
+        self.require_conditional_pty_input().await?;
+        match self
+            .diagnosed_extension_request(crate::ExtensionRequest::CaptureRenderedForInput {
+                stream: stream.clone(),
+            })
+            .await?
+        {
+            crate::ExtensionResponse::RenderedInputCapture {
+                screen,
+                dim_suffix_line,
+                input_seq,
+            } => {
+                if screen.stream != stream {
+                    return Err(HostError::Protocol(
+                        "conditional capture stream mismatch".into(),
+                    ));
+                }
+                let revision = screen.input_revision(input_seq);
+                Ok((screen, dim_suffix_line, revision))
+            }
+            other => Err(HostError::Protocol(format!(
+                "conditional capture refused or mismatched: {other:?}"
+            ))),
         }
     }
 
@@ -1094,6 +1175,18 @@ impl BlockingHostClient {
             .block_on(self.inner.write_raw(stream, lease, bytes))
     }
 
+    /// Blocking counterpart of `AsyncHostClient::write_if_rendered`.
+    pub fn write_if_rendered(
+        &mut self,
+        stream: crate::StreamId,
+        lease: crate::ControllerLease,
+        expected: crate::RenderedInputRevision,
+        bytes: Vec<u8>,
+    ) -> Result<crate::SendOutcome, HostError> {
+        self.runtime
+            .block_on(self.inner.write_if_rendered(stream, lease, expected, bytes))
+    }
+
     pub fn signal_session(
         &mut self,
         stream: crate::StreamId,
@@ -1118,6 +1211,22 @@ impl BlockingHostClient {
         stream: crate::StreamId,
     ) -> Result<crate::RenderedScreen, HostError> {
         self.runtime.block_on(self.inner.capture_rendered(stream))
+    }
+
+    /// Blocking counterpart of `AsyncHostClient::capture_rendered_for_input`.
+    pub fn capture_rendered_for_input(
+        &mut self,
+        stream: crate::StreamId,
+    ) -> Result<
+        (
+            crate::RenderedScreen,
+            Option<u16>,
+            crate::RenderedInputRevision,
+        ),
+        HostError,
+    > {
+        self.runtime
+            .block_on(self.inner.capture_rendered_for_input(stream))
     }
 
     /// Blocking counterpart of `AsyncHostClient::capture_rendered_cursor_style`.
@@ -1873,6 +1982,29 @@ mod tests {
                         .await,
                     Err(HostError::Unsupported { .. })
                 ));
+                let revision = crate::RenderedInputRevision {
+                    stream: stream.clone(),
+                    generation: 0,
+                    output_seq: 0,
+                    input_seq: 0,
+                    rows: 24,
+                    cols: 80,
+                };
+                assert!(matches!(
+                    client.capture_rendered_for_input(stream.clone()).await,
+                    Err(HostError::Unsupported { .. })
+                ));
+                assert!(matches!(
+                    client
+                        .write_if_rendered(
+                            stream.clone(),
+                            crate::ControllerLease(1),
+                            revision,
+                            vec![b'\n']
+                        )
+                        .await,
+                    Err(HostError::Unsupported { .. })
+                ));
                 assert!(matches!(
                     client
                         .check_writable_session_owner(stream, "claude:old",)
@@ -2412,6 +2544,8 @@ mod extension_client_tests {
 
     #[tokio::test]
     async fn diagnosed_extension_request_returns_typed_evicted_and_stale_epoch_errors() {
+        use crate::ExtensionRequest as R;
+
         let host = crate::HostInstance::new([0x11; 16]);
         let evicted_stream = crate::StreamId {
             host: host.clone(),
@@ -2423,7 +2557,43 @@ mod extension_client_tests {
             session: SessionId::new("stale-pty").unwrap(),
             epoch: crate::SessionEpoch(3),
         };
-        for (target, expected_evicted) in [(evicted_stream.clone(), true), (stale_stream, false)] {
+        let revision = crate::RenderedInputRevision {
+            stream: stale_stream.clone(),
+            generation: 1,
+            output_seq: 0,
+            input_seq: 0,
+            rows: 24,
+            cols: 80,
+        };
+        let cases = [
+            (
+                R::ClaimController {
+                    stream: evicted_stream.clone(),
+                },
+                evicted_stream.clone(),
+            ),
+            (
+                R::ClaimController {
+                    stream: stale_stream.clone(),
+                },
+                stale_stream.clone(),
+            ),
+            (
+                R::CaptureRenderedForInput {
+                    stream: evicted_stream.clone(),
+                },
+                evicted_stream.clone(),
+            ),
+            (
+                R::WriteIfRendered {
+                    lease: crate::ControllerLease(1),
+                    expected: revision,
+                    bytes: crate::ConditionalPtyInput::new(vec![b'\r']).unwrap(),
+                },
+                stale_stream,
+            ),
+        ];
+        for (request, target) in cases {
             let (left, mut right) = tokio::io::duplex(64 * 1024);
             let mut client = AsyncHostClient {
                 io: ClientIo::Mem(left),
@@ -2517,15 +2687,15 @@ mod extension_client_tests {
                     .unwrap();
             });
             let err = client
-                .claim_controller(target.clone())
+                .diagnosed_extension_request(request)
                 .await
                 .expect_err("must fail with typed epoch error");
-            server.await.unwrap();
-            if expected_evicted {
+            if target == evicted_stream {
                 assert_eq!(err, HostError::PtyEpochEvicted { stream: target });
             } else {
                 assert_eq!(err, HostError::StaleEpoch { stream: target });
             }
+            server.await.unwrap();
         }
     }
 }
