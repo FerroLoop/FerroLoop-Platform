@@ -266,6 +266,7 @@ dependencies = [
  "ferrohost-contracts",
  "ferrohost-grok-attempt",
  "ferrohost-muse-attempt",
+ "libc",
 ]
 
 [[package]]

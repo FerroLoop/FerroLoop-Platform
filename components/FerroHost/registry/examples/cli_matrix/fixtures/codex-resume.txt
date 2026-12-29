@@ -1,0 +1,3 @@
+Usage: codex resume [OPTIONS] [SESSION_ID] [PROMPT]
+      --remote <ADDR>
+  -m, --model <MODEL>

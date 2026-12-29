@@ -1,0 +1,35 @@
+source	scope	vendor	binary	baseline	observed	command	capability	status	missing
+installed	version_help_only	antigravity	agy	1.6.4	1.6.4	--help	launch	matched	-
+installed	version_help_only	antigravity	agy	1.6.4	1.6.4	--help	effort	matched	-
+installed	version_help_only	antigravity	agy	1.6.4	1.6.4	--help	permissions	matched	-
+installed	version_help_only	antigravity	agy	1.6.4	1.6.4	--help	resume	matched	-
+installed	version_help_only	antigravity	agy	1.6.4	1.6.4	--help	remote_control	matched	-
+installed	version_help_only	antigravity	agy	1.6.4	1.6.4	--help	server_selection	matched	-
+installed	version_help_only	antigravity	agy	1.6.4	1.6.4	--help	attempt	matched	-
+installed	version_help_only	antigravity	agy	1.6.4	1.6.4	--help	stream	matched	-
+installed	version_help_only	antigravity	agy	1.6.4	1.6.4	--help	acp_command	matched	-
+installed	version_help_only	antigravity	agy	1.6.4	1.6.4	help acp	acp_stdio	matched	-
+installed	version_help_only	antigravity	agy	1.6.4	1.6.4	help acp	acp_worker	matched	-
+installed	version_help_only	codex	codex	0.180.0	0.180.0	--help	launch	matched	-
+installed	version_help_only	codex	codex	0.180.0	0.180.0	--help	permissions	matched	-
+installed	version_help_only	codex	codex	0.180.0	0.180.0	--help	approve_for_me	matched	-
+installed	version_help_only	codex	codex	0.180.0	0.180.0	--help	search	matched	-
+installed	version_help_only	codex	codex	0.180.0	0.180.0	--help	remote_control	matched	-
+installed	version_help_only	codex	codex	0.180.0	0.180.0	--help	resume_command	matched	-
+installed	version_help_only	codex	codex	0.180.0	0.180.0	--help	queue_command	matched	-
+installed	version_help_only	codex	codex	0.180.0	0.180.0	--help	attempt_command	matched	-
+installed	version_help_only	codex	codex	0.180.0	0.180.0	resume --help	resume	matched	-
+installed	version_help_only	codex	codex	0.180.0	0.180.0	resume --help	remote_resume	matched	-
+installed	version_help_only	codex	codex	0.180.0	0.180.0	queue --help	deliver_queue	matched	-
+installed	version_help_only	codex	codex	0.180.0	0.180.0	queue --help	queue_resume	matched	-
+installed	version_help_only	codex	codex	0.180.0	0.180.0	queue --help	queue_remote	matched	-
+installed	version_help_only	codex	codex	0.180.0	0.180.0	app-server --help	app_server	matched	-
+installed	version_help_only	codex	codex	0.180.0	0.180.0	app-server --help	app_server_daemon	matched	-
+installed	version_help_only	codex	codex	0.180.0	0.180.0	exec --help	attempt	matched	-
+installed	version_help_only	claude	claude	2.1.358	2.1.358	--help	launch	matched	-
+installed	version_help_only	claude	claude	2.1.358	2.1.358	--help	effort	matched	-
+installed	version_help_only	claude	claude	2.1.358	2.1.358	--help	permissions	matched	-
+installed	version_help_only	claude	claude	2.1.358	2.1.358	--help	resume	matched	-
+installed	version_help_only	claude	claude	2.1.358	2.1.358	--help	remote_control	matched	-
+installed	version_help_only	claude	claude	2.1.358	2.1.358	--help	attempt	matched	-
+installed	version_help_only	claude	claude	2.1.358	2.1.358	--help	stream	matched	-
