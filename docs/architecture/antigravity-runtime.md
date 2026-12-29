@@ -22,11 +22,12 @@ an explicitly registered hosted Antigravity conversation. See
 
 During startup, FerroLoop can confirm the native workspace trust prompt when the prompt
 names the launch directory and the exact Host stream still owns it. Handle command and MCP
-permission requests through the native approval prompt. An ordinary prompt to the hosted
-alias waits for explicit registration for the current hydration generation. If FerroDeck
-reports that registration is unverified, check the native startup prompt and wait for the
-session to finish registering before sending again. Google's mobile client and its account
-pairing are independent of FerroDeck.
+permission requests through the native approval prompt. The Hub refuses ordinary prompts
+to the hosted alias with HTTP 409 before queueing until it verifies explicit registration
+for the current hydration generation. If FerroDeck reports that registration is unverified,
+check for a pending permission request in the native startup prompt, then submit the message
+again after registration completes. Google's mobile client and its account pairing are
+independent of FerroDeck.
 
 ## November review summary
 
