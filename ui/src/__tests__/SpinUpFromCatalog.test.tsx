@@ -88,6 +88,35 @@ async function catalogLoaded() {
 }
 
 describe("spin-up dialog from the Hub's vendor catalog (#635)", () => {
+  it.each([true, false, undefined])(
+    "shows configured Antigravity Remote Control (%s)",
+    async (enabled) => {
+      const { vendors } = stubGoldenVendors();
+      vendors.mockResolvedValue(
+        parseVendorsResponse({
+          vendors: [
+            {
+              id: "antigravity",
+              label: "Antigravity",
+              colour: "indigo",
+              capabilities: ["launch"],
+              google_remote_control: enabled,
+            },
+          ],
+        }).vendors,
+      );
+      renderDialog();
+      await catalogLoaded();
+      if (enabled === undefined) {
+        expect(screen.queryByTestId("spin-up-remote-control")).toBeNull();
+      } else {
+        expect(screen.getByTestId("spin-up-remote-control")).toHaveTextContent(
+          enabled ? "Google Remote Control enabled" : "Google Remote Control disabled",
+        );
+      }
+    },
+  );
+
   it("offers only the vendors whose catalog says they can launch, with the Hub's labels", async () => {
     // The fixture is the Hub's golden list, parsed as the client parses it.
     expect(goldenLaunchVendors()).toEqual(JSON.parse(GOLDEN_LAUNCH_VENDORS).vendors);

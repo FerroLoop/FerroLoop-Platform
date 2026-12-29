@@ -1023,6 +1023,9 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
   const vendorList = useVendors(apiClient, isOpen);
   const vendorOptions = spinUpVendorOptions(vendorList.vendors);
   const vendor = resolveSpinUpVendor(vendorOptions, vendorChoice);
+  const googleRemoteControl = vendorList.vendors.find(
+    (candidate) => candidate.id === vendor,
+  )?.google_remote_control;
   // Without a preview of how the vendor compiles a policy, spin-up sends the posture alone.
   const permissionPreviewKnown = hasPermissionPreview(vendor);
   const vendorCatalog = useVendorCatalog(isOpen && vendor ? vendor : null, apiClient);
@@ -1732,6 +1735,16 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
               </>
             )}
           </div>
+          {!vendorList.loading &&
+            !vendorList.error &&
+            googleRemoteControl !== undefined && (
+              <div
+                data-testid="spin-up-remote-control"
+                style={{ fontSize: "11px", color: "var(--text-muted)" }}
+              >
+                Google Remote Control {googleRemoteControl ? "enabled" : "disabled"} for this launch.
+              </div>
+            )}
 
           <div>
             <label

@@ -2544,6 +2544,8 @@ export interface VendorSummary {
   label: string;
   colour: ColourToken;
   capabilities: VendorCapability[];
+  /** The Hub's Google Remote Control setting for future Antigravity launches. */
+  google_remote_control?: boolean;
 }
 
 export interface VendorsResponse {
