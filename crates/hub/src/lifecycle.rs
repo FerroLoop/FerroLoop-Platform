@@ -759,6 +759,27 @@ pub trait SessionRuntime: std::fmt::Debug {
         }
     }
 
+    /// A false receipt proves no child was created. None means the request
+    /// may have succeeded, so a caller cannot safely restore the old launch.
+    fn spawn_bound_resume(
+        &self,
+        session: &str,
+        window: &str,
+        cwd: Option<&str>,
+        launch: Option<&LaunchSpec>,
+        hosted_id: &str,
+    ) -> Option<(bool, Option<fl_host_proto::StreamId>, Option<u32>)> {
+        let outcome = self.spawn_with_admission(
+            session,
+            window,
+            cwd,
+            launch,
+            hosted_id,
+            NativeSpawnAdmission::NativeVacant,
+        );
+        outcome.0.then_some(outcome)
+    }
+
     /// Use the admitted Host on the spawn connection. None proves no spawn was sent.
     fn spawn_on_supervisor_host(
         &self,
@@ -2714,13 +2735,13 @@ fn spawn_host_session(
     cwd: Option<&str>,
     launch: Option<&LaunchSpec>,
     hosted_id: &str,
-) -> (bool, Option<fl_host_proto::StreamId>, Option<u32>) {
+) -> Option<(bool, Option<fl_host_proto::StreamId>, Option<u32>)> {
     let session = session.trim();
     let window = window.trim();
     if session.is_empty()
         || (session == MUSE_SESSION && (window.is_empty() || hosted_id.trim().is_empty()))
     {
-        return (false, None, None);
+        return Some((false, None, None));
     }
     // Ownership must be verifiable before a child is created: an older host cannot
     // satisfy the survival check or safely clean up the newly launched runtime.
@@ -2728,10 +2749,10 @@ fn spawn_host_session(
         || hosted_id.len() > fl_host_proto::MAX_HOSTED_OWNER_BYTES
         || !client.supports_session_owner().unwrap_or(false)
     {
-        return (false, None, None);
+        return Some((false, None, None));
     }
     let Ok(sessions) = client.list_sessions() else {
-        return (false, None, None);
+        return Some((false, None, None));
     };
     let raw_id = if window.is_empty() {
         session.to_string()
@@ -2739,10 +2760,10 @@ fn spawn_host_session(
         format!("{session}.{window}")
     };
     let Ok(session_id) = fl_host_proto::SessionId::new(&raw_id) else {
-        return (false, None, None);
+        return Some((false, None, None));
     };
     if !host_spawn_slot_is_free(&sessions, &session_id) {
-        return (false, None, None);
+        return Some((false, None, None));
     }
     let mut argv = match launch {
         Some(spec) if !spec.argv.is_empty() => spec.argv.clone(),
@@ -2762,7 +2783,7 @@ fn spawn_host_session(
         let Some(binary) = std::env::var_os("PATH")
             .and_then(|path| fl_host_proto::resolve_terminal_executable(&argv[0], &path))
         else {
-            return (false, None, None);
+            return Some((false, None, None));
         };
         argv[0] = binary;
     }
@@ -2782,11 +2803,10 @@ fn spawn_host_session(
         env,
         env_allow,
     };
-    if let Ok((id, child)) = client.spawn_terminal_session(spec, use_pty_mode) {
-        (true, Some(id), running_leader_pid(child))
-    } else {
-        (false, None, None)
-    }
+    // From this point on a transport failure cannot prove the child was
+    // refused. An older bool-only caller still receives its legacy result.
+    let (id, child) = client.spawn_terminal_session(spec, use_pty_mode).ok()?;
+    Some((true, Some(id), running_leader_pid(child)))
 }
 
 impl SessionRuntime for HostRuntime {
@@ -3001,8 +3021,20 @@ impl SessionRuntime for HostRuntime {
         if admission == NativeSpawnAdmission::LegacyTmux {
             return (false, None, None);
         }
+        self.spawn_bound_resume(session, window, cwd, launch, hosted_id)
+            .unwrap_or((false, None, None))
+    }
+
+    fn spawn_bound_resume(
+        &self,
+        session: &str,
+        window: &str,
+        cwd: Option<&str>,
+        launch: Option<&LaunchSpec>,
+        hosted_id: &str,
+    ) -> Option<(bool, Option<fl_host_proto::StreamId>, Option<u32>)> {
         let Some(mut client) = connect_host_client() else {
-            return (false, None, None);
+            return Some((false, None, None));
         };
         spawn_host_session(&mut client, session, window, cwd, launch, hosted_id)
     }
@@ -3021,14 +3053,10 @@ impl SessionRuntime for HostRuntime {
         if &current != host {
             return None;
         }
-        Some(spawn_host_session(
-            &mut client,
-            session,
-            window,
-            cwd,
-            launch,
-            hosted_id,
-        ))
+        Some(
+            spawn_host_session(&mut client, session, window, cwd, launch, hosted_id)
+                .unwrap_or((false, None, None)),
+        )
     }
 
     fn rollback_host_spawn(&self, stream: &fl_host_proto::StreamId, _unit: &str, hosted_id: &str) {
@@ -3547,6 +3575,8 @@ pub(crate) struct FakeRuntime {
     hosted_exit_inventory: std::cell::RefCell<Option<fl_host_proto::SessionSummary>>,
     hosted_exit_lookups: std::cell::RefCell<Vec<(fl_host_proto::StreamId, String)>>,
     hosted_exit_pending_epoch: std::cell::Cell<Option<fl_host_proto::SessionEpoch>>,
+    writable_stream: std::cell::RefCell<Option<(fl_host_proto::StreamId, String)>>,
+    lose_spawn_reply: std::cell::Cell<bool>,
     /// The [`HOSTED_MARK`] of each window of the shared session that has one, by `muse:<window>`.
     /// A window opened by anyone but a spawn has none. Whatever removes a window removes its
     /// mark ([`Self::close_window`]).
@@ -3829,6 +3859,9 @@ impl SessionRuntime for FakeRuntime {
         if !self.spawn(session, window, cwd, launch, hosted_id) {
             return (false, None);
         }
+        if let Some((stream, _)) = self.writable_stream.borrow().as_ref() {
+            return (true, Some(stream.clone()));
+        }
         let stream = self
             .hosted_exit_fixture
             .borrow_mut()
@@ -3838,6 +3871,29 @@ impl SessionRuntime for FakeRuntime {
                 fixture.stream.clone()
             });
         (true, stream)
+    }
+
+    fn spawn_bound_resume(
+        &self,
+        session: &str,
+        window: &str,
+        cwd: Option<&str>,
+        launch: Option<&LaunchSpec>,
+        hosted_id: &str,
+    ) -> Option<(bool, Option<fl_host_proto::StreamId>, Option<u32>)> {
+        let outcome = self.spawn_with_launch_identity(session, window, cwd, launch, hosted_id);
+        (!self.lose_spawn_reply.get()).then_some(outcome)
+    }
+
+    fn owns_host_stream(&self, stream: &fl_host_proto::StreamId, hosted_id: &str) -> bool {
+        self.owns_writable_host_stream(stream, hosted_id)
+    }
+
+    fn owns_writable_host_stream(&self, stream: &fl_host_proto::StreamId, hosted_id: &str) -> bool {
+        self.writable_stream
+            .borrow()
+            .as_ref()
+            .is_some_and(|(live, owner)| live == stream && owner == hosted_id)
     }
 
     fn hosted_exit_evidence(
@@ -8371,6 +8427,9 @@ where
     }
     let mut respawn_state = HostedRespawnState::default();
     if let Some(record) = &previous {
+        if !recast_staged_in_store && !is_decommissioned(record) {
+            interactive_resume::check_outcome(record)?;
+        }
         let active_transfer = record.supervisor_transfer && !is_decommissioned(record);
         if active_transfer
             && (record.status == STATUS_DECOMMISSIONING
@@ -8494,11 +8553,11 @@ where
                 "previous assignment differs; hand off the conversation explicitly".into(),
             ));
         }
-        if will_spawn {
-            Some(interactive_resume::native_id(old, env.route_files())?)
+        Some(if will_spawn {
+            interactive_resume::native_id(old, env.route_files())?
         } else {
-            old.vendor_session_id.clone()
-        }
+            interactive_resume::occupied(env, &respawn_state, old)?
+        })
     } else {
         None
     };
@@ -9166,6 +9225,9 @@ where
     record.hydration_dispatched = hydration.dispatched;
     record.hydration_status = hydration.status;
     refresh_record_runtime_pid(env, &unit, &mut record);
+    if prior_interactive.is_some() && !will_spawn {
+        interactive_resume::occupied(env, &respawn_state, &record)?;
+    }
     let _ = promote_confirmed_hydration(store, &mut record);
     record.updated_at_ms = now_ms();
     // A runtime may have started: the next discovery must scan the host again.
@@ -11317,6 +11379,9 @@ where
     // Refuse those records before updating recovery or preserving the outgoing native history.
     let antigravity = canonical_vendor_id(&record.vendor) == ANTIGRAVITY_VENDOR_ID;
     if antigravity {
+        if current_recast_assignment(store, &record.persona)?.is_none() {
+            interactive_resume::check_outcome(&record)?;
+        }
         validate_saved_restart_permission(env, &record)?;
     }
     if automatic {
@@ -11516,7 +11581,7 @@ where
         && env.spawn_runtime
         && (existing_gen.is_none() || unit_not_running);
 
-    if interactive_restart && will_spawn {
+    if interactive_restart {
         if outgoing.cwd != record.cwd
             || outgoing.project != record.project
             || outgoing.role != record.role
@@ -11525,8 +11590,11 @@ where
                 "previous assignment differs; hand off the conversation explicitly".into(),
             ));
         }
-        record.vendor_session_id =
-            Some(interactive_resume::native_id(&outgoing, env.route_files())?);
+        record.vendor_session_id = Some(if will_spawn {
+            interactive_resume::native_id(&outgoing, env.route_files())?
+        } else {
+            interactive_resume::occupied(env, &respawn_state, &outgoing)?
+        });
     } else if antigravity && recast_staged {
         record.vendor_session_id = None;
     }
@@ -12170,6 +12238,9 @@ where
     record.hydration_dispatched = hydration.dispatched;
     record.hydration_status = hydration.status;
     refresh_record_runtime_pid(env, &unit, &mut record);
+    if interactive_restart && !will_spawn {
+        interactive_resume::occupied(env, &respawn_state, &record)?;
+    }
     let _ = promote_confirmed_hydration(store, &mut record);
     // A runtime may have reopened: the next discovery must scan the host again.
     crate::discovery::invalidate_route_discovery_cache();
@@ -14759,8 +14830,158 @@ mod tests {
                 assert!(result.is_err());
             }
         }
+        let primary = home.path().join("verified.json");
+        routes.save(Some(&primary)).unwrap();
+        for (owner, generation) in [
+            (prior.session_id.clone(), Some(next_hydration_generation())),
+            (
+                format!("{}:other", ANTIGRAVITY_VENDOR_ID),
+                prior.hydration_generation.clone(),
+            ),
+            (prior.session_id.clone(), None),
+        ] {
+            let mut conflicting = RouteTable::default();
+            conflicting.upsert_explicit_with_meta(
+                "ada",
+                route.clone(),
+                At::from_unix_millis(3),
+                Some(owner),
+                generation,
+                false,
+            );
+            conflicting.save(Some(&files.primary())).unwrap();
+            prior.vendor_session_id = None;
+            assert!(
+                interactive_resume::saved_identity(&prior, [primary.clone(), files.primary()])
+                    .is_err()
+            );
+            prior.vendor_session_id = Some(native.into());
+            assert!(interactive_resume::native_id(&prior, files).is_err());
+        }
+        routes.save(Some(&files.primary())).unwrap();
         prior.vendor_session_id = Some("3cfac33f-d562-4707-8de3-5feeef15bd45".into());
         assert!(interactive_resume::native_id(&prior, files).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn antigravity_occupied_reuse_requires_the_registered_conversation_and_original_stream() {
+        use fl_host_proto::{HostInstance, SessionEpoch, SessionId, StreamId};
+        use interactive_resume::fixture;
+        for restart in [false, true] {
+            let home = TempDir::new().unwrap();
+            let _adapter = fixture::install(home.path());
+            let store = MemStore::default();
+            let fake = FakeRuntime::default();
+            let env = fake.env(home.path());
+            let request = req("ada", "assistant", "antigravity");
+            let target = hosted_tmux_target(ANTIGRAVITY_VENDOR_ID, "ada");
+            let stream = StreamId {
+                host: HostInstance::new([1; 16]),
+                session: SessionId::new(&host_session_id_for_target(Some(&target)).unwrap())
+                    .unwrap(),
+                epoch: SessionEpoch(1),
+            };
+            let original = (stream, format!("{}:ada", ANTIGRAVITY_VENDOR_ID));
+            fake.writable_stream.replace(Some(original.clone()));
+            let first = spin_up(&store, &env, &request, "owner", Caller::Owner).unwrap();
+            fixture::bind(&store, &first.session_id);
+            let before = get_hosted_session_by_id(&store, &first.session_id)
+                .unwrap()
+                .unwrap();
+            let recover = || {
+                if restart {
+                    restart_hosted_session(&store, &env, &first.session_id, "owner").map(|_| ())
+                } else {
+                    spin_up(&store, &env, &request, "owner", Caller::Owner).map(|_| ())
+                }
+            };
+            assert!(
+                matches!(recover(), Err(LifecycleError::Conflict(_))),
+                "missing route"
+            );
+            let mut routes = RouteTable::default();
+            routes.upsert_explicit_with_meta(
+                "ada",
+                VendorRoute::Agy {
+                    conversation_id: fixture::NATIVE_ID.into(),
+                    ls_pid: None,
+                    ls_address: None,
+                    csrf_token: None,
+                    agentapi_exe: None,
+                },
+                At::from_unix_millis(1),
+                Some(before.session_id.clone()),
+                before.hydration_generation.clone(),
+                false,
+            );
+            routes.save(Some(&env.route_files().primary())).unwrap();
+            let mut replacement = original.clone();
+            replacement.0.epoch = SessionEpoch(2);
+            fake.writable_stream.replace(Some(replacement));
+            assert!(
+                matches!(recover(), Err(LifecycleError::Conflict(_))),
+                "replacement epoch"
+            );
+            assert_eq!(
+                get_hosted_session_by_id(&store, &first.session_id)
+                    .unwrap()
+                    .unwrap(),
+                before
+            );
+            fake.writable_stream.replace(Some(original));
+            recover().unwrap();
+            let after = get_hosted_session_by_id(&store, &first.session_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(after.hydration_generation, before.hydration_generation);
+            assert_eq!(after.vendor_session_id, before.vendor_session_id);
+            assert_eq!(fake.launches.borrow().len(), 1);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn antigravity_lost_spawn_reply_preserves_the_candidate_and_holds_retries() {
+        use interactive_resume::fixture;
+        for restart in [false, true] {
+            let home = TempDir::new().unwrap();
+            let _adapter = fixture::install(home.path());
+            let store = MemStore::default();
+            let fake = FakeRuntime::default();
+            let env = fake.env(home.path());
+            let request = req("ada", "assistant", "antigravity");
+            let first = spin_up(&store, &env, &request, "owner", Caller::Owner).unwrap();
+            fixture::bind(&store, &first.session_id);
+            let saved = || {
+                get_hosted_session_by_id(&store, &first.session_id)
+                    .unwrap()
+                    .unwrap()
+            };
+            let before = saved();
+            fake.live.borrow_mut().clear();
+            fake.lose_spawn_reply.set(true);
+            let recover = || {
+                if restart {
+                    restart_hosted_session(&store, &env, &first.session_id, "owner").map(|_| ())
+                } else {
+                    spin_up(&store, &env, &request, "owner", Caller::Owner).map(|_| ())
+                }
+            };
+            assert!(matches!(recover(), Err(LifecycleError::Conflict(_))));
+            let held = saved();
+            assert_ne!(held.hydration_generation, before.hydration_generation);
+            assert_eq!(held.vendor_session_id, before.vendor_session_id);
+            assert!(!held.runtime_spawned);
+            assert_eq!(held.status, STATUS_STOPPED);
+            assert_eq!(held.hydration_status, HydrationStatus::Unconfirmed);
+            fake.lose_spawn_reply.set(false);
+            assert!(matches!(recover(), Err(LifecycleError::Conflict(_))));
+            fake.live.borrow_mut().clear();
+            assert!(matches!(recover(), Err(LifecycleError::Conflict(_))));
+            assert_eq!(saved(), held);
+            assert_eq!(fake.launches.borrow().len(), 2);
+        }
     }
 
     #[cfg(target_os = "linux")]

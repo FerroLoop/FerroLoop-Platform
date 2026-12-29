@@ -15,17 +15,86 @@ pub(super) fn slot_unavailable() -> LifecycleError {
     )
 }
 
+const REPLY_UNKNOWN: &str = "resume_reply_unknown";
+const UNKNOWN_DETAIL: &str = "Host did not confirm the conversation launch. Verify its stream and explicitly hand off the session before retrying";
+
+pub(super) fn check_outcome(record: &HostedSessionRecord) -> Result<(), LifecycleError> {
+    if record.stop_reason.as_deref() == Some(REPLY_UNKNOWN) {
+        return Err(LifecycleError::Conflict(UNKNOWN_DETAIL.into()));
+    }
+    Ok(())
+}
+
+/// A request may have created a child before the reply was lost. Keep its
+/// candidate generation and exclude it from automatic retry and name-based reuse.
+pub(super) fn unknown_outcome<T>(
+    store: &impl StateStore,
+    record: &HostedSessionRecord,
+    by: &str,
+) -> Result<T, LifecycleError> {
+    let mut held = record.clone();
+    held.status = STATUS_STOPPED.into();
+    held.stop_reason = Some(REPLY_UNKNOWN.into());
+    held.launch_prerequisite_detail = Some(UNKNOWN_DETAIL.into());
+    held.runtime_spawned = false;
+    held.hydration_dispatched = false;
+    held.hydration_status = HydrationStatus::Unconfirmed;
+    held.updated_at_ms = now_ms();
+    persist_hosted_session(store, &held, by)?;
+    Err(LifecycleError::Conflict(UNKNOWN_DETAIL.into()))
+}
+
+pub(super) fn occupied(
+    env: &LifecycleEnv<'_>,
+    state: &HostedRespawnState,
+    record: &HostedSessionRecord,
+) -> Result<String, LifecycleError> {
+    let (native, registered) = saved_identity(record, env.route_files().cleanup_paths())?;
+    if !registered {
+        return Err(hold(
+            "occupied slot has no current conversation registration",
+        ));
+    }
+    let target = hosted_tmux_target(&record.vendor, &record.persona);
+    let expected = host_session_id_for_target(Some(&target));
+    if !record.runtime_spawned
+        || record.tmux_target.as_deref() != Some(&target)
+        || !state
+            .exit_evidence
+            .bound_stream(record)
+            .is_some_and(|stream| {
+                Some(stream.session.as_str()) == expected.as_deref()
+                    && env
+                        .runtime
+                        .owns_writable_host_stream(stream, &record.session_id)
+            })
+    {
+        return Err(hold(
+            "occupied slot does not match the original writable Host stream",
+        ));
+    }
+    Ok(native)
+}
+
 pub(super) fn native_id(
     record: &HostedSessionRecord,
     files: RouteFiles<'_>,
 ) -> Result<String, LifecycleError> {
+    saved_identity(record, files.cleanup_paths()).map(|(id, _)| id)
+}
+
+pub(super) fn saved_identity(
+    record: &HostedSessionRecord,
+    paths: impl IntoIterator<Item = PathBuf>,
+) -> Result<(String, bool), LifecycleError> {
     let generation = record
         .hydration_generation
         .as_deref()
         .filter(|g| is_valid_hydration_generation(g))
         .ok_or_else(|| hold("missing launch generation"))?;
     let mut selected = record.vendor_session_id.clone();
-    for path in files.cleanup_paths() {
+    let mut registered = false;
+    for path in paths {
         match path.symlink_metadata() {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -42,20 +111,19 @@ pub(super) fn native_id(
         let Some((_, id)) = entry.route.session_identity() else {
             return Err(hold("missing native ID"));
         };
-        if let Some(saved) = selected.as_deref() {
-            if saved != id {
-                return Err(hold("saved route and session disagree"));
-            }
-        } else if entry.registered_hosted_launch(&record.persona)
-            != Some((&record.session_id, generation))
+        if entry.registered_hosted_launch(&record.persona) != Some((&record.session_id, generation))
         {
             return Err(hold("route is not registered to this launch"));
-        } else {
-            selected = Some(id.to_owned());
         }
+        if selected.as_deref().is_some_and(|saved| saved != id) {
+            return Err(hold("saved route and session disagree"));
+        }
+        registered = true;
+        selected = Some(id.to_owned());
     }
     selected
         .filter(|id| uuid::Uuid::parse_str(id).is_ok_and(|u| !u.is_nil() && u.to_string() == *id))
+        .map(|id| (id, registered))
         .ok_or_else(|| hold("missing native conversation UUID"))
 }
 

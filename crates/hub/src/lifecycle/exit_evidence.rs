@@ -420,6 +420,20 @@ pub(super) fn spawn_and_remember_admitted<S: StateStore + AgentRegistry>(
                 return Ok((false, None));
             }
         }
+    } else if record.vendor == ANTIGRAVITY_VENDOR_ID
+        && admission == NativeSpawnAdmission::NativeVacant
+        && record.vendor_session_id.is_some()
+    {
+        let Some(receipt) = env.runtime.spawn_bound_resume(
+            &session,
+            &window,
+            record.cwd.as_deref(),
+            launch,
+            &record.session_id,
+        ) else {
+            return interactive_resume::unknown_outcome(store, record, by);
+        };
+        receipt
     } else {
         env.runtime.spawn_with_admission(
             &session,
