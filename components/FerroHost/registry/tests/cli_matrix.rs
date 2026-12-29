@@ -5,9 +5,40 @@
 mod installed;
 
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 use ferrohost_adapter_antigravity::AntigravityVersionAdapter;
 use ferrohost_adapter_codex::CodexVersionAdapter;
+
+#[test]
+fn exiting_launcher_does_not_let_a_trickling_writer_extend_the_deadline() {
+    let start = Instant::now();
+    let result = installed::sample_with_timeout(
+        &AntigravityVersionAdapter,
+        Path::new("/bin/sh"),
+        &[
+            "-c",
+            "(for i in 1 2 3 4 5 6 7 8; do echo tick >&2; sleep 0.1; done) & exit 0",
+        ],
+        Duration::from_millis(200),
+    );
+    assert_eq!(result, Err("timeout"));
+    assert!(start.elapsed() < Duration::from_millis(700));
+}
+
+#[test]
+fn closing_the_stream_does_not_remove_the_exit_deadline() {
+    let start = Instant::now();
+    let result = installed::sample_with_timeout(
+        &AntigravityVersionAdapter,
+        Path::new("/bin/sh"),
+        &["-c", "exec 2>&-; exec sleep 2"],
+        Duration::from_millis(200),
+    );
+    assert_eq!(result, Err("timeout"));
+    assert!(start.elapsed() < Duration::from_secs(1));
+}
 
 #[test]
 fn missing_binary_is_distinct_from_failed_probe() {

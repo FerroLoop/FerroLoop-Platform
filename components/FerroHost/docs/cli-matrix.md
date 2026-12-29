@@ -15,8 +15,9 @@ match, 1 on drift or an unavailable probe, and 2 for invalid arguments.
 
 The installed check selects each Doctor's binary name from absolute directories on `PATH`.
 It uses the adapter's update policy, a disposable home, an empty working directory apart
-from scratch space, closed stdin, GNU `/usr/bin/timeout` (five seconds per command) and a
-128 KiB output limit. It requests only version and help. A version mismatch skips that
+from scratch space, closed stdin, a five-second deadline for each command and a
+128 KiB output limit. The deadline includes output capture and process exit. It requests
+only version and help. A version mismatch skips that
 vendor's help commands. A changed flag affects the rows that depend on it. Additional
 options and prose changes outside the selected markers are ignored.
 

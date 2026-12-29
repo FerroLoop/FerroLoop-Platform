@@ -7,6 +7,13 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[[example]]
+name = "cli_matrix"
+test = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc.workspace = true
+
 [dependencies]
 ferrohost-adapter-antigravity = { path = "../adapters/antigravity" }
 ferrohost-adapter-claude = { path = "../adapters/claude" }
