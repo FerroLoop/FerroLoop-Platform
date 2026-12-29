@@ -3928,6 +3928,7 @@ fn host_build_identity_is_opt_in() {
         | fl_host_proto::PTY_FEATURE
         | fl_host_proto::RENDERED_PTY_FEATURE
         | fl_host_proto::RENDERED_CURSOR_STYLE_FEATURE
+        | fl_host_proto::CONDITIONAL_PTY_INPUT_FEATURE
         | fl_host_proto::HOSTED_EXIT_EVIDENCE_FEATURE;
     assert_eq!(features, expected);
     let request = serde_json::from_str(r#"{"op":"host_status"}"#).unwrap();

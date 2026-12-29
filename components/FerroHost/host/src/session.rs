@@ -176,6 +176,44 @@ impl Session {
             })?
             .snapshot(include_cursor_style)
     }
+
+    #[cfg(unix)]
+    fn set_pty_read_pending(&self, pending: bool) {
+        if let Some(projection) = self
+            .projection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            projection.set_read_pending(pending);
+        }
+    }
+
+    pub(crate) fn note_pty_input(&self) {
+        if self.mode() == fl_host_proto::SessionMode::Pty
+            && let Some(projection) = self
+                .projection
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+        {
+            projection.note_input();
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn with_input_revision<T>(
+        &self,
+        expected: &fl_host_proto::RenderedInputRevision,
+        apply: impl FnOnce() -> T,
+    ) -> Result<T, fl_host_proto::SendBlock> {
+        self.projection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .ok_or(fl_host_proto::SendBlock::SessionFenced)?
+            .consume_input_revision(expected, apply)
+    }
     pub(crate) fn resize_pty(&self, cols: u16, rows: u16) -> Result<u64, ResizeError> {
         #[cfg(unix)]
         {
@@ -828,7 +866,7 @@ pub fn pump_stdout(mut file: File, session: std::sync::Arc<Session>) {
     if session.sink().is_none() {
         let mut buf = [0u8; 8192];
         loop {
-            match pump_read(&mut file, &mut buf, &session) {
+            match pump_read(&mut file, &mut buf, &session, false) {
                 Ok(0) => {
                     session.stdout_eof();
                     break;
@@ -874,7 +912,7 @@ pub fn pump_stdout(mut file: File, session: std::sync::Arc<Session>) {
         }
         session.set_stalled(false);
         let n = room.min(buf.len());
-        match pump_read(&mut file, &mut buf[..n], &session) {
+        match pump_read(&mut file, &mut buf[..n], &session, false) {
             Ok(0) => {
                 sink.eof();
                 session.stdout_eof();
@@ -906,7 +944,7 @@ fn pump_reliable_stdout(
     journal: &crate::reliable::ReliableJournal,
 ) {
     pump_reliable_stdout_with(session, sink, journal, |buffer| {
-        pump_read(file, buffer, session)
+        pump_read(file, buffer, session, journal.pty_mode())
     });
 }
 pub(crate) fn pump_reliable_stdout_with(
@@ -957,7 +995,7 @@ pub(crate) fn pump_reliable_stdout_with(
 pub fn pump_stderr(mut file: File, session: std::sync::Arc<Session>) {
     let mut buf = [0u8; 8192];
     loop {
-        match pump_read(&mut file, &mut buf, &session) {
+        match pump_read(&mut file, &mut buf, &session, false) {
             Ok(0) | Err(_) => break,
             Ok(n) => session.push_stderr(&buf[..n]),
         }
@@ -966,7 +1004,12 @@ pub fn pump_stderr(mut file: File, session: std::sync::Arc<Session>) {
 
 // One reader owns each pipe. Unix reads are nonblocking; Windows reads never ask
 // for more than PeekNamedPipe observed, so a surviving writer cannot hold a read.
-fn pump_read(file: &mut File, buf: &mut [u8], session: &Session) -> std::io::Result<usize> {
+fn pump_read(
+    file: &mut File,
+    buf: &mut [u8],
+    session: &Session,
+    project_output: bool,
+) -> std::io::Result<usize> {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -995,7 +1038,16 @@ fn pump_read(file: &mut File, buf: &mut [u8], session: &Session) -> std::io::Res
                 }
                 return Err(err);
             }
-            match file.read(buf) {
+            // The projection rejects a guarded write during the gap between
+            // draining the kernel's readable bytes and publishing them.
+            if project_output {
+                session.set_pty_read_pending(true);
+            }
+            let result = file.read(buf);
+            if project_output && !matches!(result, Ok(1..)) {
+                session.set_pty_read_pending(false);
+            }
+            match result {
                 // A drained PTY master on Linux reports EIO when the final
                 // slave closes. Other read errors do not establish EOF.
                 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1019,6 +1071,7 @@ fn pump_read(file: &mut File, buf: &mut [u8], session: &Session) -> std::io::Res
     }
     #[cfg(windows)]
     {
+        let _ = project_output;
         use std::os::windows::io::AsRawHandle;
         let raw = file.as_raw_handle();
         let started = Instant::now();
@@ -1056,7 +1109,7 @@ fn pump_read(file: &mut File, buf: &mut [u8], session: &Session) -> std::io::Res
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = session;
+        let _ = (session, project_output);
         file.read(buf)
     }
 }
