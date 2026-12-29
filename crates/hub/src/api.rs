@@ -9086,6 +9086,8 @@ fn handle_post_session_prompt(
         });
     let codex_legacy = codex_legacy_key.as_deref();
     // `send_now` bypasses the transcript busy gate. Its dispatch can still take a Codex cursor.
+    let observation_started_at = (qualified_antigravity_binding.is_some() && !payload.send_now)
+        .then(|| state.begin_qualified_antigravity_observation());
     let transcript = (!payload.send_now).then(|| {
         if retained_target.is_some() {
             TranscriptObservation::Unavailable
@@ -9108,6 +9110,7 @@ fn handle_post_session_prompt(
                     transcript,
                     codex_rollout,
                     codex_legacy,
+                    observation_started_at,
                 )
             })
     };
@@ -9342,6 +9345,23 @@ fn handle_post_session_prompt(
     let event_session = pair
         .as_ref()
         .map_or(canonical_session_id.as_str(), |(native, _)| native);
+    let is_busy = if qualified_antigravity_binding.is_some() && delivery_res.is_err() {
+        let observation_started_at = state.begin_qualified_antigravity_observation();
+        let observation = transcript_observation_from_sessions(
+            event_session,
+            &sessions,
+            &snap,
+            home,
+            &mut TranscriptReads::default(),
+        );
+        state.is_qualified_antigravity_session_busy(
+            event_session,
+            observation.as_deref(),
+            observation_started_at,
+        )
+    } else {
+        true
+    };
 
     let mut data = with_operator_delivery(
         json!({
@@ -9349,8 +9369,7 @@ fn handle_post_session_prompt(
             "persona": target_persona,
             "status": "sent",
             "queued": false,
-            "is_busy": qualified_antigravity_binding.is_none() || delivery_res.is_ok()
-                || state.is_session_busy_released(event_session),
+            "is_busy": is_busy,
             "accepted_at": accepted_at,
             "prompt_id": uuid::Uuid::now_v7().to_string(),
             "in_flight_unconfirmed": in_flight_unconfirmed,
@@ -9835,11 +9854,16 @@ fn antigravity_hosted_queue(state: &HubState, session_id: &str, persona: &str) -
     // registration. Show that exact queue for cancellation without draining it.
     let raw_queue = state.session_queue(session_id);
     if !raw_queue.is_empty() {
+        let observation_started_at = state.begin_qualified_antigravity_observation();
         return antigravity_queue_response(
             state,
             session_id,
             raw_queue,
-            state.is_session_busy_from_turns(session_id, &[]),
+            state.is_qualified_antigravity_session_busy(
+                session_id,
+                Some(&[]),
+                observation_started_at,
+            ),
             state.session_in_flight_unconfirmed(session_id),
         );
     }
@@ -9857,6 +9881,7 @@ fn antigravity_hosted_queue(state: &HubState, session_id: &str, persona: &str) -
     let native = &session.id;
     // Load the exact transcript outside the route writer lock. Lifecycle
     // teardown takes that lock while already holding the workspace Store guard.
+    let observation_started_at = state.begin_qualified_antigravity_observation();
     let observation = transcript_observation_from_sessions(
         native,
         std::slice::from_ref(&session),
@@ -9872,7 +9897,11 @@ fn antigravity_hosted_queue(state: &HubState, session_id: &str, persona: &str) -
         |_| {
             Ok((
                 state.session_queue(native),
-                state.is_session_busy_from_observation(native, observation.as_deref()),
+                state.is_qualified_antigravity_session_busy(
+                    native,
+                    observation.as_deref(),
+                    observation_started_at,
+                ),
                 state.session_in_flight_unconfirmed(native),
             ))
         },
@@ -15382,6 +15411,7 @@ mod council_guidance_tests {
     use crate::HubServerConfig;
     use fl_core::agent::RegisterAgentArgs;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
     use tempfile::TempDir;
 
     #[test]
@@ -17022,6 +17052,125 @@ default_target = "session:{native}"
                 .with_header("X-Fl-Agent", "fiona")
                 .with_json_body(&json!({"prompt": prompt})),
         )
+    }
+
+    fn get_hosted_agy_queue(state: &HubState) -> HttpResponse {
+        handle_http_request(
+            state,
+            &HttpRequest::new("GET", format!("/api/v1/sessions/{HOSTED_AGY_ALIAS}/queue"))
+                .with_header("Authorization", "Bearer owner-tok-secret"),
+        )
+    }
+
+    fn agy_busy_baseline() -> Vec<crate::TranscriptTurn> {
+        (0..4)
+            .map(|index| crate::TranscriptTurn {
+                index,
+                role: "user".into(),
+                content: "in progress".into(),
+                thinking: None,
+                tool_calls: Vec::new(),
+                created_at: None,
+            })
+            .collect()
+    }
+
+    fn record_test_agy_dispatch(state: &HubState, unconfirmed: bool) {
+        if unconfirmed {
+            state.mark_antigravity_delivery_unconfirmed(
+                HOSTED_AGY_NATIVE,
+                crate::UnconfirmedOrigin::Direct,
+            );
+        } else {
+            state.mark_session_in_flight_from_turns(HOSTED_AGY_NATIVE, &agy_busy_baseline());
+        }
+    }
+
+    #[test]
+    fn antigravity_hosted_alias_queue_cannot_reconcile_a_later_dispatch() {
+        for unconfirmed in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let state = Arc::new(hosted_agy_prompt_fixture(&tmp));
+            let concurrent = Arc::clone(&state);
+            crate::discovery::after_next_transcript_read(move || {
+                record_test_agy_dispatch(&concurrent, unconfirmed);
+            });
+
+            let response = get_hosted_agy_queue(&state);
+            let body = response.json_value().unwrap();
+            assert_eq!(response.status, 200, "{body}");
+            assert_eq!(body["is_busy"], true, "{body}");
+            assert_eq!(body["in_flight_unconfirmed"], unconfirmed, "{body}");
+            {
+                let queues = state.prompt_queues.lock().unwrap();
+                let flight = &queues.in_flight[HOSTED_AGY_NATIVE];
+                assert_eq!(flight.baseline_turn_count, (!unconfirmed).then_some(4));
+                assert_eq!(flight.baseline_busy, !unconfirmed);
+            }
+
+            if unconfirmed {
+                let body = get_hosted_agy_queue(&state).json_value().unwrap();
+                assert_eq!(body["is_busy"], true, "{body}");
+                assert_eq!(body["in_flight_unconfirmed"], true, "{body}");
+                let queues = state.prompt_queues.lock().unwrap();
+                assert_eq!(
+                    queues.in_flight[HOSTED_AGY_NATIVE].baseline_turn_count,
+                    Some(3)
+                );
+            }
+            crate::latency_tests::write_ferris_transcript(tmp.path(), 5);
+            let body = get_hosted_agy_queue(&state).json_value().unwrap();
+            assert_eq!(body["is_busy"], false, "{body}");
+            assert_eq!(body["in_flight_unconfirmed"], false, "{body}");
+        }
+    }
+
+    #[test]
+    fn antigravity_hosted_alias_prompt_cannot_reconcile_a_later_dispatch() {
+        for unconfirmed in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let state = Arc::new(hosted_agy_prompt_fixture(&tmp));
+            let concurrent = Arc::clone(&state);
+            before_next_prompt_admission(move || {
+                record_test_agy_dispatch(&concurrent, unconfirmed);
+            });
+
+            let response = post_agy_prompt(
+                &state,
+                HOSTED_AGY_ALIAS,
+                "wait for the newer dispatch",
+                "Bearer owner-tok-secret",
+            );
+            let body = response.json_value().unwrap();
+            assert_eq!(response.status, 200, "{body}");
+            assert_eq!(body["queued"], true, "{body}");
+            assert_eq!(body["session_id"], HOSTED_AGY_NATIVE, "{body}");
+            let queues = state.prompt_queues.lock().unwrap();
+            let flight = &queues.in_flight[HOSTED_AGY_NATIVE];
+            assert_eq!(flight.baseline_turn_count, (!unconfirmed).then_some(4));
+            assert_eq!(flight.baseline_busy, !unconfirmed);
+        }
+    }
+
+    #[test]
+    fn antigravity_hosted_alias_queue_cannot_replace_a_new_baseline_on_the_same_flight() {
+        let tmp = TempDir::new().unwrap();
+        let state = Arc::new(hosted_agy_prompt_fixture(&tmp));
+        record_test_agy_dispatch(&state, true);
+        let concurrent = Arc::clone(&state);
+        crate::discovery::after_next_transcript_read(move || {
+            assert!(concurrent.is_session_busy_from_turns(HOSTED_AGY_NATIVE, &agy_busy_baseline()));
+        });
+
+        let response = get_hosted_agy_queue(&state);
+        let body = response.json_value().unwrap();
+        assert_eq!(response.status, 200, "{body}");
+        assert_eq!(body["is_busy"], true, "{body}");
+        assert_eq!(body["in_flight_unconfirmed"], true, "{body}");
+        let queues = state.prompt_queues.lock().unwrap();
+        let flight = &queues.in_flight[HOSTED_AGY_NATIVE];
+        assert_eq!(flight.baseline_turn_count, Some(4));
+        assert!(flight.baseline_busy);
     }
 
     #[test]
