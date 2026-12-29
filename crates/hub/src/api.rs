@@ -6514,6 +6514,8 @@ fn dispatch_to_session_route<T>(
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static BEFORE_INTERRUPT_DISPATCH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
     static BEFORE_PROMPT_CODEX_CAPTURE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
     static BEFORE_PROMPT_ADMISSION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -10474,31 +10476,63 @@ fn handle_post_session_interrupt(
         Ok(reason) => reason,
         Err(resp) => return resp,
     };
-    let (canonical_id, persona) = resolve_session_target(state, session_id);
-    // Claude and Codex routes carry no tmux target; a hosted session's record names its pane.
-    // A Claude session the hub does not host falls back to the live pane its key file names.
-    let hosted_pane = hosted_record_for(state, &[session_id, &canonical_id], persona.as_deref())
-        .and_then(|record| record.tmux_target);
-    let env = lifecycle_env(state);
-    let interrupted =
+    // Resolve the native ID and the registration from one snapshot. A second
+    // persona lookup may already name a successor in the same Host slot.
+    let snapshot = load_discovery_snapshot(state);
+    let (sessions, routes) = lookup_sessions_with_routes(&snapshot, state.route_files());
+    let selected = discovered_session_target(&sessions, session_id.trim());
+    let (canonical_id, persona) = resolve_session_target_in(&sessions, session_id);
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_INTERRUPT_DISPATCH.with(|hook| hook.borrow_mut().take()) {
+        hook();
+    }
+    let interrupted = if selected.is_some_and(|s| s.adapter == codex_route::VENDOR_ID) {
+        let Some(registration) = selected
+            .filter(|s| s.source == "route")
+            .and_then(|s| routes.get(s.persona.as_deref()?))
+        else {
+            return HttpResponse::json(
+                502,
+                json!({"error": "native interrupt registration unavailable"}),
+            );
+        };
+        Ok(
+            prompt_delivery::interrupt(state, registration, &canonical_id)
+                .map(|method| (method, route_vendor(&registration.route))),
+        )
+    } else {
+        // Claude routes carry no tmux target; a hosted session's record names its pane.
+        // A Claude session the hub does not host falls back to the live pane its key file names.
+        let hosted_pane =
+            hosted_record_for(state, &[session_id, &canonical_id], persona.as_deref())
+                .and_then(|record| record.tmux_target);
+        let env = lifecycle_env(state);
         dispatch_to_session_route(state, persona.as_deref(), &canonical_id, |route| {
+            if route.codex_binding().is_some() {
+                return Err(PushError::Failed(
+                    "native interrupt registration changed".into(),
+                ));
+            }
             let pane = hosted_pane
                 .clone()
                 .or_else(|| fl_wire::dispatcher::claude_route_live_pane(route));
             session_actions::interrupt_route(&env, route, pane.as_deref())
                 .map(|method| (method, route_vendor(route)))
                 .map_err(PushError::Failed)
-        });
+        })
+    };
     let (method, vendor) = match interrupted {
         Ok(Ok(done)) => done,
         Ok(Err(e)) => return HttpResponse::json(502, json!({ "error": e })),
         Err(e) => return HttpResponse::json(404, json!({ "error": e })),
     };
-    // Whatever prompt was in flight is no longer running, so the session stops reading as busy.
-    // Queued prompts stay queued and drain as usual once the session is idle.
-    state.clear_session_in_flight(&canonical_id);
-    if session_id != canonical_id {
-        state.clear_session_in_flight(session_id);
+    // The app-server acknowledges the interrupt request before the turn finishes.
+    // Keep its queue fenced until the normal completion observer proves idle.
+    if method != fl_wire::dispatcher::INTERRUPT_METHOD_NATIVE_TURN {
+        state.clear_session_in_flight(&canonical_id);
+        if session_id != canonical_id {
+            state.clear_session_in_flight(session_id);
+        }
     }
     let data = json!({
         "session_id": canonical_id,

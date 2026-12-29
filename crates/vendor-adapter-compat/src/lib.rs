@@ -290,13 +290,25 @@ mod host_registry_tests {
             ["--injected"]
         );
         assert_eq!(CALLS.swap(0, Ordering::Relaxed), 1);
-        assert_eq!(
+        assert!(matches!(
             codex.prepare_resume(&resume),
-            Err(VendorAdapterError::Unsupported {
-                vendor: "codex".into(),
-                operation: "prepare_resume".into(),
-                reason: "vendor `codex` does not support CLI resume launch plans".into(),
-            }),
+            Err(VendorAdapterError::MissingSessionIdentity { .. })
+        ));
+        assert_eq!(CALLS.swap(0, Ordering::Relaxed), 0);
+        let thread = "019df4e5-99d9-727b-926d-5b4c819270b7";
+        let mut resume =
+            AttachOrResumeRequest::new(binding().with_vendor_session_id(thread), thread);
+        resume.posture = Posture::Bypass;
+        resume.auto_approval = Some(AutoApproval::AskHuman);
+        assert_eq!(
+            codex.prepare_resume(&resume).unwrap().permission_args,
+            ["--injected"]
+        );
+        assert_eq!(CALLS.swap(0, Ordering::Relaxed), 1);
+        resume.permission_args = Some(vec![]);
+        assert_eq!(
+            codex.prepare_resume(&resume).unwrap(),
+            CodexHostAdapter::new().prepare_resume(&resume).unwrap()
         );
         assert_eq!(CALLS.swap(0, Ordering::Relaxed), 0);
     }

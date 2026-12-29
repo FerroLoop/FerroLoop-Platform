@@ -148,6 +148,13 @@ impl Launch for CodexHostAdapter {
     ) -> Result<VendorLaunchPlan, VendorAdapterError> {
         self.native().prepare_launch(request)
     }
+
+    fn prepare_resume(
+        &self,
+        request: &ferrohost_contracts::AttachOrResumeRequest,
+    ) -> Result<VendorLaunchPlan, VendorAdapterError> {
+        self.native().prepare_resume(request)
+    }
 }
 
 impl VendorHostAdapter for CodexHostAdapter {

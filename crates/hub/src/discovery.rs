@@ -6055,13 +6055,14 @@ mod tests {
     }
 
     #[test]
-    fn codex_app_server_client_depends_only_on_native_protocol_and_support_libraries() {
+    fn codex_app_server_client_depends_only_on_native_protocol_contracts_and_support_libraries() {
         const CLIENT: &str = fl_core::install::CODEX_APP_SERVER_CLIENT_PACKAGE;
         assert_isolated_evidence_leaf(
             CLIENT,
             &[
                 "base64",
                 fl_core::install::CODEX_APP_SERVER_PROTOCOL_PACKAGE,
+                "ferrohost-contracts",
                 "libc",
                 "ring",
                 "semver",
@@ -6071,7 +6072,7 @@ mod tests {
                 "tempfile",
             ],
         );
-        assert_native_leaf_ingress(CLIENT, &["fl-wire"], "fl-hub");
+        assert_native_leaf_ingress(CLIENT, &["fl-wire", "ferrohost-adapter-codex"], "fl-hub");
     }
 
     fn assert_native_leaf_ingress(package: &str, permitted: &[&str], forbidden_consumer: &str) {

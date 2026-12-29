@@ -356,6 +356,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "ferrohost-codex-app-server-protocol",
+ "ferrohost-contracts",
  "libc",
  "ring",
  "semver",

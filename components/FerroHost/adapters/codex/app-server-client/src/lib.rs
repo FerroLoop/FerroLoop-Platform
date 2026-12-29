@@ -30,6 +30,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 mod exact_prompt;
+mod interrupt;
+pub use interrupt::PreparedInterrupt;
 mod unique_json;
 pub use exact_prompt::{
     CodexExactPromptAck, CodexExactPromptError, CodexExactPromptIntent, CodexQueueAddRefusal,
