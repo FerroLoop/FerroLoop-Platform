@@ -23,6 +23,7 @@ mod doctor;
 mod error;
 pub mod http_completion;
 mod identity;
+pub mod interactive;
 mod launch;
 mod mcp;
 mod mcp_target;

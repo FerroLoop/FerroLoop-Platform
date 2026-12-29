@@ -1,0 +1,234 @@
+//! Independently composable operations on one hosted vendor conversation.
+//!
+//! Adapters own their qualification tables, native ID syntax and protocol. The host
+//! records the selected binding and observed executable version. A hold preserves
+//! that choice until the operation can be verified or the owner changes it.
+
+use std::time::Duration;
+
+use crate::{
+    Adapter, AdapterIdentityBinding, AdapterReadiness, AttachOrResumeRequest, TurnDeliveryOutcome,
+    VendorAdapterError, valid_release_version,
+};
+
+#[cfg(any(test, feature = "conformance"))]
+pub mod conformance;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InteractiveOperation {
+    Launch,
+    Resume,
+    Observe,
+    Deliver,
+    Reconcile,
+    Interrupt,
+    DecidePermission,
+}
+
+/// One adapter's tested operations for an exact CLI release. A version or help
+/// probe alone does not establish that an operation works.
+pub struct Qualification {
+    pub version: &'static str,
+    pub operations: &'static [InteractiveOperation],
+}
+
+/// The caller must hold the requested operation. A hold never authorizes
+/// another transport, a fresh conversation, or an automatic resend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum InteractiveHold {
+    #[error("adapter does not support {0:?}")]
+    Unsupported(InteractiveOperation),
+    #[error("CLI version is unknown or unqualified for {0:?}")]
+    UnqualifiedVersion(InteractiveOperation),
+    #[error("missing or invalid session or request identity")]
+    MissingIdentity,
+    #[error("requested session differs from the bound session")]
+    IdentityMismatch,
+    #[error("permission request does not match an outstanding decision")]
+    StalePermission,
+}
+
+/// Check the requested operation independently. An adapter may qualify a
+/// different subset of operations on each version.
+pub fn require_operation(
+    qualifications: &[Qualification],
+    operation: InteractiveOperation,
+    observed_version: Option<&str>,
+) -> Result<(), InteractiveHold> {
+    let observed = observed_version.and_then(valid_release_version);
+    let mut hold = InteractiveHold::Unsupported(operation);
+    for entry in qualifications {
+        if entry.operations.contains(&operation) {
+            if observed == Some(entry.version) {
+                return Ok(());
+            }
+            hold = InteractiveHold::UnqualifiedVersion(operation);
+        }
+    }
+    Err(hold)
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.trim() == id && !id.chars().any(char::is_control)
+}
+
+fn native_id(binding: &AdapterIdentityBinding) -> Result<&str, InteractiveHold> {
+    if !valid_id(&binding.agent_id) || !valid_id(&binding.host_session) {
+        return Err(InteractiveHold::MissingIdentity);
+    }
+    binding
+        .vendor_session_id
+        .as_deref()
+        .filter(|id| valid_id(id))
+        .ok_or(InteractiveHold::MissingIdentity)
+}
+
+/// Check identity before building a resume plan. The adapter must still validate
+/// its native syntax and confirm the same conversation after attaching.
+pub fn exact_resume_id(request: &AttachOrResumeRequest) -> Result<&str, InteractiveHold> {
+    let id = native_id(&request.binding)?;
+    if !valid_id(&request.vendor_session_id) {
+        return Err(InteractiveHold::MissingIdentity);
+    }
+    if id != request.vendor_session_id {
+        return Err(InteractiveHold::IdentityMismatch);
+    }
+    Ok(id)
+}
+
+/// A caller-assigned delivery ID survives a lost acknowledgement. It is distinct
+/// from the native turn ID that the vendor may assign only after acceptance.
+#[derive(Clone, Copy)]
+pub struct TurnRequest<'a> {
+    binding: &'a AdapterIdentityBinding,
+    request_id: &'a str,
+}
+
+impl<'a> TurnRequest<'a> {
+    pub fn new(
+        binding: &'a AdapterIdentityBinding,
+        request_id: &'a str,
+    ) -> Result<Self, InteractiveHold> {
+        native_id(binding)?;
+        if !valid_id(request_id) {
+            return Err(InteractiveHold::MissingIdentity);
+        }
+        Ok(Self {
+            binding,
+            request_id,
+        })
+    }
+
+    pub fn binding(self) -> &'a AdapterIdentityBinding {
+        self.binding
+    }
+
+    pub fn request_id(self) -> &'a str {
+        self.request_id
+    }
+}
+
+/// Read the bound conversation without starting or resuming it. Every port must
+/// respect the supplied time budget and recheck the binding at the point of use.
+pub trait SessionObserver: Adapter {
+    fn observe(
+        &self,
+        binding: &AdapterIdentityBinding,
+        timeout: Duration,
+    ) -> Result<AdapterReadiness, VendorAdapterError>;
+}
+
+/// Submit once. A timeout after a possible write is `OutcomeUnknown`.
+pub trait TurnDelivery: Adapter {
+    fn deliver(
+        &self,
+        request: TurnRequest<'_>,
+        text: &str,
+        timeout: Duration,
+    ) -> TurnDeliveryOutcome;
+}
+
+/// Inspect the original request without submitting input. Missing, stale or
+/// inconclusive evidence leaves the outcome unknown. Only proof that no write
+/// happened permits a rejection.
+pub trait TurnReconciliation: Adapter {
+    fn reconcile(&self, request: TurnRequest<'_>, timeout: Duration) -> TurnDeliveryOutcome;
+}
+
+/// Interrupt only the specified active native turn. Reject a stale or missing
+/// turn ID before sending any input.
+pub trait TurnInterrupt: Adapter {
+    fn interrupt(
+        &self,
+        binding: &AdapterIdentityBinding,
+        turn_id: &str,
+        timeout: Duration,
+    ) -> TurnDeliveryOutcome;
+}
+
+/// A request observed on the bound session. Its vendor request ID is scoped to
+/// the turn and the full host generation, including process birth evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionRequest {
+    pub binding: AdapterIdentityBinding,
+    pub turn_id: String,
+    pub request_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionDecision {
+    AllowOnce,
+    Deny,
+}
+
+/// Keep one instance per open request. The controller owns persistence and
+/// deduplication of vendor events across restarts and reconnects.
+pub struct PendingPermission(Option<PermissionRequest>);
+
+impl PendingPermission {
+    pub fn new(request: PermissionRequest) -> Result<Self, InteractiveHold> {
+        native_id(&request.binding)?;
+        if !valid_id(&request.turn_id) || !valid_id(&request.request_id) {
+            return Err(InteractiveHold::MissingIdentity);
+        }
+        Ok(Self(Some(request)))
+    }
+
+    /// Consume the pending request before transport I/O. A late, mismatched
+    /// or duplicate decision cannot consume a different pending request.
+    pub fn decide(
+        &mut self,
+        request: &PermissionRequest,
+        decision: PermissionDecision,
+    ) -> Result<PermissionResponse, InteractiveHold> {
+        self.0
+            .take_if(|pending| pending == request)
+            .map(|request| PermissionResponse { request, decision })
+            .ok_or(InteractiveHold::StalePermission)
+    }
+}
+
+/// Only a matching pending request can produce this single-use response.
+pub struct PermissionResponse {
+    request: PermissionRequest,
+    decision: PermissionDecision,
+}
+
+impl PermissionResponse {
+    pub fn request(&self) -> &PermissionRequest {
+        &self.request
+    }
+
+    pub fn decision(&self) -> PermissionDecision {
+        self.decision
+    }
+}
+
+/// Send one correlated response. Check the request is still pending on this
+/// connection. A lost reply leaves its outcome unknown.
+pub trait PermissionResponder: Adapter {
+    fn respond(&self, response: PermissionResponse, timeout: Duration) -> TurnDeliveryOutcome;
+}
+
+#[cfg(test)]
+mod tests;
