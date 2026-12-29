@@ -431,6 +431,61 @@ describe("SpinUpAgentModal", () => {
     unmount();
   });
 
+  it("refreshes the open Spin Up notice after pairing and discards the previous session's response", async () => {
+    const authority = { tier: "owner", login: "operator" };
+    const vendors = (enabled: boolean) =>
+      Response.json({ vendors: [{ id: "antigravity", google_remote_control: enabled }] });
+    let finishOldLookup!: (response: Response) => void;
+    const oldLookup = new Promise<Response>((resolve) => { finishOldLookup = resolve; });
+    const vendorSignals: Array<AbortSignal | null | undefined> = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      switch (String(input)) {
+        case "/api/v1/auth/session":
+          return Response.json({ authenticated: true, authority });
+        case "/api/v1/auth/pair":
+          return Response.json({ authenticated: true, authority, session_token: "new-session" });
+        case "/api/v1/vendors":
+          vendorSignals.push(init?.signal);
+          return new Headers(init?.headers).get("Authorization") === "Bearer old-session"
+            ? oldLookup
+            : vendors(false);
+        default:
+          return Response.json({});
+      }
+    };
+    const apiClient = new HubApiClient({ fetchImpl, storageKey: "spin-up-pair-token" });
+    apiClient.setToken("old-session");
+    const wsStub = {
+      setToken: vi.fn(),
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      onStatusChange: () => () => {},
+      subscribe: () => () => {},
+    } as unknown as HubWsClient;
+    const { unmount } = render(<App apiClient={apiClient} wsClient={wsStub} />);
+
+    try {
+      await waitFor(() => expect(screen.getByTestId("authority-status-btn")).toHaveTextContent("operator"));
+      fireEvent.click(screen.getByTestId("spin-up-agent-btn"));
+      fireEvent.change(screen.getByTestId("spin-up-vendor-select"), { target: { value: "antigravity" } });
+      expect(vendorSignals).toHaveLength(1);
+
+      fireEvent.click(screen.getByTestId("authority-status-btn"));
+      fireEvent.change(screen.getByLabelText("Owner / Peer Bearer Token"), { target: { value: "new-session" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save Token" }));
+
+      expect(await screen.findByTestId("spin-up-remote-control")).toHaveTextContent("Remote Control disabled");
+      expect(vendorSignals).toHaveLength(2);
+      expect(vendorSignals[0]?.aborted).toBe(true);
+
+      await act(async () => finishOldLookup(vendors(true)));
+      expect(screen.getByTestId("spin-up-remote-control")).toHaveTextContent("Remote Control disabled");
+    } finally {
+      unmount();
+      apiClient.setToken(null);
+    }
+  });
+
   it("re-fetches /api/v1/sessions on window focus, visibilitychange, and agent switch so vendor CLI model changes update RosterSidebar immediately", async () => {
     let currentModel = "claude-opus-5-5";
     let sessionsFetchCount = 0;

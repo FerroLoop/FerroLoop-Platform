@@ -6,6 +6,7 @@ import {
 } from "./ChatPane";
 import type {
   EnrolledNode,
+  HubAuthority,
   SpinUpSessionRequest,
   SpinUpSessionResponse,
 } from "../types/api";
@@ -50,6 +51,8 @@ export interface SpinUpAgentModalProps {
   onSpinUp?: (req: SpinUpSessionRequest) => Promise<SpinUpSessionResponse>;
   onSpunUp?: (res: SpinUpSessionResponse) => void;
   apiClient?: HubApiClient;
+  /** Session authority from App, refreshed when the client changes credentials. */
+  authSession?: HubAuthority | null;
 }
 
 export function resolveSpinUpProject(rawProject?: string | null): string {
@@ -527,6 +530,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
   onSpinUp,
   onSpunUp,
   apiClient,
+  authSession,
 }) => {
   const [persona, setPersona] = useState("");
   const [project, setProject] = useState<string>(() =>
@@ -562,15 +566,18 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
     if (!isOpen || !apiClient) return;
 
     const controller = new AbortController();
+    const token = apiClient.getToken();
     void apiClient.getAntigravityRemoteControl(controller.signal)
       .then((setting) => {
-        if (!controller.signal.aborted) setGoogleRemoteControl(setting);
+        if (!controller.signal.aborted && apiClient.getToken() === token) {
+          setGoogleRemoteControl(setting);
+        }
       })
       .catch(() => {
         // A failed vendor lookup leaves the setting unknown.
       });
     return () => controller.abort();
-  }, [isOpen, apiClient]);
+  }, [isOpen, apiClient, authSession]);
 
   useEffect(() => {
     if (isOpen) {
