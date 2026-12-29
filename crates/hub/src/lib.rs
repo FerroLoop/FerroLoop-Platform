@@ -237,6 +237,8 @@ struct InFlightPrompt {
     /// Queue aliases associated with this specific unwound dispatch, if any.
     unwind_queue_keys: Option<(String, String)>,
     dispatched_at_ms: i64,
+    /// Transcript samples started before this evidence existed cannot reconcile it.
+    evidence_updated_at: Instant,
     /// Doctor evidence carried by the fence. Queued sends have their own rows.
     direct_unconfirmed: Option<DirectUnconfirmedObservation>,
 }
@@ -266,6 +268,7 @@ impl InFlightPrompt {
         }
         self.unknown_overridden = true;
         self.unwind_queue_keys = None;
+        self.evidence_updated_at = Instant::now();
         if unconfirmed_origin == Some(UnconfirmedOrigin::Direct) {
             self.direct_unconfirmed
                 .get_or_insert_with(DirectUnconfirmedObservation::new);
@@ -678,6 +681,7 @@ impl Drop for SessionDispatchGuard<'_> {
                         unwind_queue_keys: has_queue_evidence
                             .then(|| (self.canonical.clone(), self.raw.clone())),
                         dispatched_at_ms: stamp::now().unix_millis() as i64,
+                        evidence_updated_at: Instant::now(),
                         direct_unconfirmed: self
                             .prompt_id
                             .is_none()
@@ -2689,11 +2693,33 @@ impl HubState {
         self.is_session_busy_for_prompt(session_id, observation, codex_rollout, None)
     }
 
+    /// Order the start of the read against flight changes, then release the queue before I/O.
+    pub(crate) fn begin_qualified_antigravity_observation(&self) -> Instant {
+        let _queues = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        Instant::now()
+    }
+
+    pub(crate) fn is_qualified_antigravity_session_busy(
+        &self,
+        session_id: &str,
+        observation: Option<&[TranscriptTurn]>,
+        observation_started_at: Instant,
+    ) -> bool {
+        self.is_canonical_session_busy(
+            session_id,
+            observation,
+            None,
+            Some(observation_started_at),
+            || None,
+        )
+    }
+
     fn is_canonical_session_busy(
         &self,
         session_id: &str,
         observation: Option<&[TranscriptTurn]>,
         codex_rollout: Option<&str>,
+        observation_started_at: Option<Instant>,
         native_queue_busy: impl FnOnce() -> Option<bool>,
     ) -> bool {
         let Some(turns) = observation else {
@@ -2702,6 +2728,16 @@ impl HubState {
         let transcript_busy = is_transcript_busy(turns);
         let now_ms = stamp::now().unix_millis() as i64;
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        let dispatching = guard.active_queue_sends.contains(session_id);
+        if observation_started_at.is_some_and(|started_at| {
+            dispatching
+                || guard
+                    .in_flight
+                    .get(session_id)
+                    .is_some_and(|flight| started_at <= flight.evidence_updated_at)
+        }) {
+            return true;
+        }
         if let Some(completion) = guard
             .in_flight
             .get(session_id)
@@ -2728,7 +2764,6 @@ impl HubState {
             }
             return guard.in_flight.contains_key(session_id);
         }
-        let dispatching = guard.active_queue_sends.contains(session_id);
         let in_flight_active = if let Some(in_flight) = guard.in_flight.get_mut(session_id) {
             if dispatching || in_flight.unknown_overridden {
                 // Transcript changes while another dispatch is underway cannot prove
@@ -2756,6 +2791,7 @@ impl HubState {
                 in_flight.baseline_turn_count = Some(turns.len());
                 in_flight.baseline_busy = transcript_busy;
                 in_flight.dispatched_at_ms = now_ms;
+                in_flight.evidence_updated_at = Instant::now();
                 true
             }
         } else {
@@ -2786,6 +2822,7 @@ impl HubState {
             observation,
             codex_rollout,
             codex_legacy,
+            None,
             || codex_rollout.and_then(|path| prompt_completion::queue_busy(path, session_id)),
         )
     }
@@ -2796,6 +2833,7 @@ impl HubState {
         observation: &discovery::TranscriptObservation,
         codex_rollout: Option<&str>,
         codex_legacy: Option<&str>,
+        observation_started_at: Option<Instant>,
     ) -> DirectPromptActivity {
         use discovery::TranscriptObservation;
 
@@ -2815,6 +2853,7 @@ impl HubState {
             turns,
             codex_rollout,
             codex_legacy,
+            observation_started_at,
             native_queue_busy,
         ) {
             return DirectPromptActivity::Idle;
@@ -2837,10 +2876,16 @@ impl HubState {
         observation: Option<&[TranscriptTurn]>,
         codex_rollout: Option<&str>,
         codex_legacy: Option<&str>,
+        observation_started_at: Option<Instant>,
         native_queue_busy: impl FnOnce() -> Option<bool>,
     ) -> bool {
-        if self.is_canonical_session_busy(session_id, observation, codex_rollout, native_queue_busy)
-        {
+        if self.is_canonical_session_busy(
+            session_id,
+            observation,
+            codex_rollout,
+            observation_started_at,
+            native_queue_busy,
+        ) {
             return true;
         }
         let Some(legacy) = codex_legacy else {
@@ -3023,6 +3068,7 @@ impl HubState {
                         && flight.require_observed_completion)
                 {
                     flight.unknown_overridden = true;
+                    flight.evidence_updated_at = Instant::now();
                     return;
                 }
             }
@@ -3039,6 +3085,7 @@ impl HubState {
                 unknown_overridden,
                 unwind_queue_keys: None,
                 dispatched_at_ms: now_ms,
+                evidence_updated_at: Instant::now(),
                 direct_unconfirmed: direct_unconfirmed.or_else(|| {
                     (unconfirmed_origin == Some(UnconfirmedOrigin::Direct))
                         .then(DirectUnconfirmedObservation::new)
@@ -3059,6 +3106,7 @@ impl HubState {
         {
             // An explicit override may be accepted while a previous write remains unknown.
             flight.unknown_overridden = true;
+            flight.evidence_updated_at = Instant::now();
             return;
         }
         if let Some(earlier) = guard
@@ -3083,6 +3131,7 @@ impl HubState {
                 unknown_overridden: false,
                 unwind_queue_keys: None,
                 dispatched_at_ms: stamp::now().unix_millis() as i64,
+                evidence_updated_at: Instant::now(),
                 direct_unconfirmed: None,
             },
         );
@@ -3105,6 +3154,7 @@ impl HubState {
             && !flight.unknown_overridden
         {
             flight.unwind_queue_keys = Some((canonical.to_string(), raw.to_string()));
+            flight.evidence_updated_at = Instant::now();
         }
     }
 

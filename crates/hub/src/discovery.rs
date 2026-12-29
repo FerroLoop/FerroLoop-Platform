@@ -1147,6 +1147,25 @@ pub(crate) fn lookup_one_route_session_with_routes(
     Some((session, routes))
 }
 
+/// Qualified operator requests start from the current saved route. Wire can publish
+/// registration between requests without invalidating Hub's discovery cache.
+pub(crate) fn lookup_one_saved_persona_route(
+    snap: &DiscoveryStoreSnapshot,
+    files: RouteFiles<'_>,
+    persona: &str,
+) -> Option<(DiscoveredSessionSummary, RouteTable)> {
+    let primary = files.primary();
+    let routes = match RouteTable::read_writer_file(&primary).ok()? {
+        Some(table) => table,
+        None => RouteTable::read_writer_file(&files.durable_fallback(&primary)?).ok()??,
+    };
+    let session =
+        discover_sessions_from_routes(snap, files.home_override, false, &routes, Some(persona))
+            .into_iter()
+            .find(|session| session.source == "route")?;
+    Some((session, routes))
+}
+
 fn discover_sessions_from_routes(
     snap: &DiscoveryStoreSnapshot,
     home_override: Option<&Path>,
