@@ -110,6 +110,9 @@ jobs:
       - name: cargo test --workspace
         run: cargo test --locked --workspace
 
+      - name: Check workspace dependencies and file ownership
+        run: cargo run --locked -p fl-cli --bin fl -- arch check --path .fl/architecture.toml
+
       - name: Verify FerroHost workspace
         run: |
           cargo clippy --manifest-path components/FerroHost/Cargo.toml --locked --workspace --all-targets -- -D warnings
