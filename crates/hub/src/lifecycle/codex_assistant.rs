@@ -1,0 +1,158 @@
+//! Repeated requests for an existing native assistant must never start a second
+//! conversation. A Wire registration can arrive after Hub records the Host launch.
+
+use super::*;
+use ferrohost_codex_route_evidence::VENDOR_ID;
+
+pub(super) fn native(env: &LifecycleEnv<'_>, vendor: &str, role: &str) -> bool {
+    vendor == VENDOR_ID && role == "assistant" && env.runtime.separate_vendor_units()
+}
+
+/// A CLI which exited before startup can still use normal launch backoff.
+/// Once a native ID or startup has been observed, a fresh launch would lose work.
+pub(super) fn needs_recovery(
+    env: &LifecycleEnv<'_>,
+    record: &HostedSessionRecord,
+    state: &HostedRespawnState,
+) -> Result<bool, LifecycleError> {
+    if !record.hosted
+        || is_decommissioned(record)
+        || record.vendor != VENDOR_ID
+        || record.role != "assistant"
+        || (!env.runtime.separate_vendor_units()
+            && record.vendor_session_id.is_none()
+            && state.exit_evidence.is_empty())
+    {
+        return Ok(false);
+    }
+    let target = hosted_tmux_target(VENDOR_ID, &record.persona);
+    if record.vendor_session_id.is_some()
+        || record.hydration_status == HydrationStatus::Confirmed
+        || record.hydration_dispatched
+        || (record.status == STATUS_RUNNING && record.runtime_spawned)
+        || (env.spawn_runtime && env.runtime.exists(env.runtime.unit(&target)))
+    {
+        return Ok(true);
+    }
+    let table = RouteTable::load_for_write(Some(&env.route_files().primary()))
+        .map_err(|err| LifecycleError::Store(err.to_string()))?;
+    Ok(table
+        .get(&record.persona)
+        .is_some_and(|entry| entry.hosted_id.as_deref() == Some(&record.session_id)))
+}
+
+pub(super) fn hold() -> LifecycleError {
+    LifecycleError::Conflict(
+        "cannot verify the original writable Codex assistant launch and registration. Recover the original session or explicitly decommission it before a fresh start".into(),
+    )
+}
+
+/// A repeat spin-up cannot apply different settings to an already running CLI.
+pub(super) fn check_request(
+    record: &HostedSessionRecord,
+    request: &ValidSpinUp,
+) -> Result<(), LifecycleError> {
+    if !request.hosted
+        || request.persona != record.persona
+        || request.vendor != record.vendor
+        || !request.project.eq_ignore_ascii_case(&record.project)
+        || request.role != record.role
+        || request.cwd != record.cwd
+        || request.node_id != record.node_id
+        || request.model != record.model
+        || request.thinking_level != record.thinking_level
+        || request.context_window != record.context_window
+        || request.permission != record.launch_permission()
+    {
+        return Err(LifecycleError::Conflict(
+            "the requested settings differ from the existing Codex assistant launch".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Called under the persona fence, after any Store reopen. Keep the authoritative
+/// registration stable through the ownership check and publication. A stopped
+/// launch lacks proof that a new CLI would connect to the original daemon.
+pub(super) fn reattach<S: StateStore + AgentRegistry>(
+    store: &S,
+    env: &LifecycleEnv<'_>,
+    record: &HostedSessionRecord,
+    state: &HostedRespawnState,
+    by: &str,
+    restart: bool,
+) -> Result<HostedSessionRecord, LifecycleError> {
+    let session_id = &record.session_id;
+    let generation = record
+        .hydration_generation
+        .as_deref()
+        .filter(|g| is_valid_hydration_generation(g))
+        .ok_or_else(hold)?;
+    let stream = state.exit_evidence.bound_stream(record).ok_or_else(hold)?;
+    let target = hosted_tmux_target(VENDOR_ID, &record.persona);
+    if !env.spawn_runtime
+        || record.status != STATUS_RUNNING
+        || !record.runtime_spawned
+        || *session_id != format!("{VENDOR_ID}:{}", record.persona)
+        || record.tmux_target.as_deref() != Some(&target)
+        || record.host_session_id.as_deref() != Some(stream.session.as_str())
+        || exact_host_unit(&target, session_id).as_ref() != Some(&stream.session)
+    {
+        return Err(hold());
+    }
+
+    let files = env.route_files();
+    let primary = files.primary();
+    let (_locks, table) = RouteTable::lock_authoritative_snapshot(
+        &primary,
+        files.durable_fallback(&primary).as_deref(),
+        Instant::now() + Duration::from_secs(2),
+    )
+    .map_err(|err| LifecycleError::Store(err.to_string()))?;
+    let entry = table.get(&record.persona).ok_or_else(hold)?;
+    let binding = entry.route.codex_binding().ok_or_else(hold)?;
+    let thread = binding.raw_thread_id();
+    if entry.registered_hosted_launch(&record.persona) != Some((session_id, generation))
+        || thread.len() != 36
+        || !uuid::Uuid::parse_str(thread).is_ok_and(|id| !id.is_nil())
+        || record
+            .vendor_session_id
+            .as_deref()
+            .is_some_and(|id| id != thread)
+        || record
+            .tombstone_ids
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(thread))
+        || binding
+            .cwd()
+            .is_some_and(|cwd| Some(cwd) != record.cwd.as_deref().map(Path::new))
+        || !env.runtime.owns_writable_host_stream(stream, session_id)
+    {
+        return Err(hold());
+    }
+    let agent = store.agent_by_name(&record.persona)?.ok_or_else(hold)?;
+    if agent.status != AgentStatus::Active
+        || agent.name_key != record.persona
+        || agent.role != AgentRole::Assistant
+        || !agent.project.eq_ignore_ascii_case(&record.project)
+        || get_hosted_session_by_id(store, session_id)?.as_ref() != Some(record)
+        || load_hosted_respawn_state(store, session_id)?
+            .exit_evidence
+            .bound_stream(record)
+            != Some(stream)
+    {
+        return Err(hold());
+    }
+
+    let mut current = record.clone();
+    current.vendor_session_id = Some(thread.into());
+    if restart {
+        current.restart_count += 1;
+    }
+    current.updated_at_ms = now_ms();
+    persist_hosted_session(store, &current, by)?;
+    with_dead_streaks(|streaks| {
+        streaks.remove(&(env.home_override.map(Path::to_path_buf), session_id.clone()));
+    });
+    Ok(current)
+}

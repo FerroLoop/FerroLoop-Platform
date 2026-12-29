@@ -46,6 +46,7 @@ use serde::{Deserialize, Serialize};
 use crate::api::{reforge_role_label, synthesize_decommission_prompt};
 
 pub(crate) mod blockers;
+mod codex_assistant;
 mod exit_evidence;
 pub(crate) mod external_rebind;
 pub use exit_evidence::HostedExitIncident;
@@ -8408,6 +8409,49 @@ where
         && env.spawn_runtime
         && (existing_gen.is_none() || unit_not_running);
 
+    if origin != SpinUpOrigin::Remodel {
+        if let Some(record) = previous.as_ref()
+            && !(recast_staged_in_store
+                && (!record.project.eq_ignore_ascii_case(&v.project) || record.role != v.role))
+            && codex_assistant::needs_recovery(env, record, &respawn_state)?
+        {
+            check_registration(store, &v, OwnAgent::AsIs, policy)?;
+            codex_assistant::check_request(record, &v)?;
+            let current = codex_assistant::reattach(store, env, record, &respawn_state, by, false)?;
+            return Ok(SpinUpResponse {
+                warnings,
+                runtime_spawned: false,
+                session_id,
+                persona: current.persona,
+                project: current.project,
+                role: current.role,
+                vendor: current.vendor,
+                model: current.model,
+                thinking_level: current.thinking_level,
+                node_id: current.node_id,
+                hosted: current.hosted,
+                status: current.status,
+                tmux_target: current.tmux_target,
+                host_session_id: current.host_session_id,
+                hydration_dispatched: current.hydration_dispatched,
+                hydration_status: current.hydration_status,
+                hydration_generation: current.hydration_generation,
+                prompt: None,
+                context_window: current.context_window,
+                posture: current.posture,
+                permission_receipts: v.permission_receipts,
+            });
+        }
+        if v.hosted
+            && env.spawn_runtime
+            && codex_assistant::native(env, &v.vendor, &v.role)
+            && !recast_staged_in_store
+            && env.runtime.exists(&unit)
+        {
+            return Err(codex_assistant::hold());
+        }
+    }
+
     if let Some(outgoing) = &previous {
         session_history::preserve_outgoing(store, outgoing, env.route_files())?;
     }
@@ -11359,6 +11403,34 @@ where
             return Err(err);
         }
     };
+    let recasting_assistant = recast_staged
+        && codex_assistant::native(env, &outgoing.vendor, &outgoing.role)
+        && (!outgoing.project.eq_ignore_ascii_case(&record.project)
+            || outgoing.role != record.role);
+    if !recasting_assistant && codex_assistant::needs_recovery(env, &outgoing, &respawn_state)? {
+        if automatic {
+            let detail = codex_assistant::hold().to_string();
+            save_unavailable_prerequisite(
+                store,
+                &mut record,
+                &mut respawn_state,
+                by,
+                now,
+                &detail,
+            )?;
+            return Err(LifecycleError::PrerequisiteUnavailable {
+                code: "assistant_recovery_required".into(),
+                detail,
+            });
+        }
+        let record = codex_assistant::reattach(store, env, &outgoing, &respawn_state, by, true)?;
+        return Ok(RestartResponse {
+            record,
+            prompt: String::new(),
+            warnings,
+            runtime_live: true,
+        });
+    }
     if sync_claude_vendor_session_id_from_route(store, env, &mut outgoing) {
         // The verified /clear ID belongs to the old assignment, even during a recast.
         session_history::preserve_recorded(store, &outgoing)?;
@@ -11424,6 +11496,11 @@ where
         && env.spawn_runtime
         && (existing_gen.is_none() || unit_not_running);
 
+    if recasting_assistant && will_spawn {
+        // The old registration was preserved in the outgoing history. The new
+        // assignment must establish its own generation-bound native identity.
+        record.vendor_session_id = None;
+    }
     let mut resume_decision: Option<ClaudeResumeDecision> = None;
     if record.vendor == "claude"
         && record.hosted
@@ -26153,6 +26230,8 @@ mod tests {
             );
         }
     }
+
+    mod codex_recovery;
 
     fn register_codex_usage_route(
         table: &mut RouteTable,
