@@ -9931,6 +9931,150 @@ mod tests {
     }
 
     #[test]
+    fn interrupt_cannot_follow_a_persona_to_another_thread_or_vendor() {
+        use fl_wire::identity::{RouteTable, VendorRoute};
+        let thread = "019df4e5-99d9-727b-926d-5b4c819270b7";
+        for replacement in [
+            VendorRoute::codex("019df4e5-99d9-727b-926d-5b4c819270b8".into(), None),
+            VendorRoute::Agy {
+                conversation_id: "conv-next".into(),
+                ls_pid: None,
+                ls_address: None,
+                csrf_token: None,
+                agentapi_exe: None,
+            },
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            let path = state.route_files().primary();
+            let mut routes = RouteTable::load(Some(&path));
+            routes.upsert_explicit(
+                "ada",
+                VendorRoute::codex(thread.into(), None),
+                fl_core::at::At::from_unix_millis(1),
+            );
+            routes.save(Some(&path)).unwrap();
+            api::BEFORE_INTERRUPT_DISPATCH.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    routes.upsert_explicit(
+                        "ada",
+                        replacement,
+                        fl_core::at::At::from_unix_millis(2),
+                    );
+                    routes.save(Some(&path)).unwrap();
+                }));
+            });
+            state.mark_session_in_flight_from_turns(thread, &[]);
+            let mut frames = state.subscribe();
+            let response = call(
+                &state,
+                "POST",
+                "/api/v1/sessions/ada/interrupt",
+                OWNER,
+                &json!({}),
+            );
+            assert_eq!(response.status, 502, "{}", error_text(&response));
+            assert!(state.is_session_busy_from_turns(thread, &[]));
+            assert!(frames.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn interrupt_must_not_downgrade_a_selected_generation_to_an_external_route() {
+        use fl_wire::identity::{RouteTable, VendorRoute};
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let path = state.route_files().primary();
+        let thread = "019df4e5-99d9-727b-926d-5b4c819270b7";
+        let mut routes = RouteTable::default();
+        let route = VendorRoute::codex(thread.into(), None);
+        routes.upsert_explicit_with_meta(
+            "ada",
+            route.clone(),
+            fl_core::at::At::from_unix_millis(1),
+            Some(format!("{}:ada", route.canonical_vendor())),
+            Some(uuid::Uuid::now_v7().to_string()),
+            false,
+        );
+        assert!(
+            routes
+                .get("ada")
+                .unwrap()
+                .registered_hosted_launch("ada")
+                .is_some()
+        );
+        routes.save(Some(&path)).unwrap();
+        api::BEFORE_INTERRUPT_DISPATCH.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let mut replacement = RouteTable::default();
+                replacement.upsert_explicit("ada", route, fl_core::at::At::from_unix_millis(2));
+                replacement.save(Some(&path)).unwrap();
+            }));
+        });
+        let response = call(
+            &state,
+            "POST",
+            &format!("/api/v1/sessions/{thread}/interrupt"),
+            OWNER,
+            &json!({}),
+        );
+        assert_eq!(response.status, 502, "{}", error_text(&response));
+    }
+
+    #[test]
+    fn interrupt_rejects_a_hosted_registration_without_live_launch_proof() {
+        use fl_wire::identity::{RouteTable, VendorRoute};
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let mut body = spin_up_body("ada");
+        body["vendor"] = json!(ferrohost_codex_route_evidence::VENDOR_ID);
+        let response = spin_up(&state, &body);
+        assert_eq!(response.status, 200);
+        let hosted = response.json_value().unwrap()["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let thread = "019df4e5-99d9-727b-926d-5b4c819270b7";
+        let generation = uuid::Uuid::now_v7().to_string();
+        {
+            let store = state.open_store().unwrap();
+            let mut record = lifecycle::get_hosted_session_record(&*store, &hosted)
+                .unwrap()
+                .unwrap();
+            record.hydration_generation = Some(generation.clone());
+            record.vendor_session_id = Some(thread.into());
+            record.runtime_spawned = true;
+            lifecycle::persist_hosted_session(&*store, &record, "owner").unwrap();
+        }
+        let path = state.route_files().primary();
+        let mut routes = RouteTable::load(Some(&path));
+        routes.upsert_explicit_with_meta(
+            "ada",
+            VendorRoute::codex(thread.into(), None),
+            fl_core::at::At::from_unix_millis(1),
+            Some(hosted),
+            Some(generation),
+            false,
+        );
+        assert!(
+            routes
+                .get("ada")
+                .unwrap()
+                .registered_hosted_launch("ada")
+                .is_some()
+        );
+        routes.save(Some(&path)).unwrap();
+        let response = call(
+            &state,
+            "POST",
+            "/api/v1/sessions/ada/interrupt",
+            OWNER,
+            &json!({}),
+        );
+        assert_eq!(response.status, 502, "{}", error_text(&response));
+    }
+
+    #[test]
     fn interrupt_requires_the_registered_native_launch_and_preserves_unresolved_work() {
         use fl_wire::identity::VendorRoute;
         let tmp = TempDir::new().unwrap();

@@ -261,55 +261,74 @@ pub(crate) fn admit_control(state: &HubState) -> Result<WorkspaceControlGuard, R
     workspace_journal::admit_control(state).map_err(Refusal::from_admission_error)
 }
 
+struct HostedInterrupt {
+    binding: fl_core::AdapterIdentityBinding,
+    stream: fl_host_proto::StreamId,
+}
+
+impl HostedInterrupt {
+    fn current(&self, owns: impl FnOnce(&fl_host_proto::StreamId, &str) -> bool) -> bool {
+        self.binding.pid_birth.is_some_and(|(pid, birth)| {
+            fl_wire::identity::proc_start_time_ticks(pid) == Some(birth)
+        }) && owns(&self.stream, &self.binding.agent_id)
+    }
+}
+
 /// Interrupt only the launch that owns the selected native registration. Keep
 /// the lifecycle fence and both route writer locks through acknowledgement.
 /// Release the Store before taking the route locks, as for prompt submission.
 pub(crate) fn interrupt(
     state: &HubState,
-    route: &VendorRoute,
-    persona: Option<&str>,
+    observed: &RouteEntry,
     thread: &str,
 ) -> Result<&'static str, String> {
     use fl_wire::dispatcher::{plan_interrupt, run_interrupt_checked};
     let invalid =
         || LifecycleError::Conflict("native interrupt target is unverified or changed".into());
-    let observed = capture(state.route_files(), Some(thread))
-        .map_err(|_| invalid().to_string())?
-        .filter(|entry| {
-            entry.route == *route
-                && entry.explicit
-                && persona.is_none_or(|name| name.eq_ignore_ascii_case(&entry.persona))
-        })
-        .ok_or_else(|| invalid().to_string())?;
+    let route = &observed.route;
+    if !observed.explicit
+        || !route
+            .codex_binding()
+            .is_some_and(|binding| binding.raw_thread_id() == thread)
+    {
+        return Err(invalid().to_string());
+    }
     let env = api::lifecycle_env(state);
     lifecycle::with_lifecycle_fence(&env, &observed.persona, "interrupt", |env| {
-        let binding = {
+        let hosted = {
             let store = state.open_store().map_err(|_| invalid())?;
-            if !lifecycle_authorizes(&store, &observed, thread)? {
+            if !lifecycle_authorizes(&store, observed, thread)? {
                 return Err(invalid());
             }
             if let Some((id, generation)) = observed.registered_hosted_launch(&observed.persona) {
                 let record = lifecycle::get_hosted_session_record(&*store, id)?
                     .filter(|record| record.hydration_generation.as_deref() == Some(generation))
                     .ok_or_else(invalid)?;
-                let target = record
-                    .host_session_id
-                    .or(record.tmux_target)
+                let recovery = lifecycle::load_hosted_respawn_state(&*store, id)?;
+                let stream = recovery
+                    .exit_evidence
+                    .bound_stream(&record)
+                    .filter(|stream| {
+                        record.runtime_spawned
+                            && record.host_session_id.as_deref() == Some(stream.session.as_str())
+                    })
                     .ok_or_else(invalid)?;
-                Some(
-                    fl_core::AdapterIdentityBinding::new(
+                let birth = record.pid.zip(record.pid_start_time).ok_or_else(invalid)?;
+                Some(HostedInterrupt {
+                    stream: stream.clone(),
+                    binding: fl_core::AdapterIdentityBinding::new(
                         id,
                         record.restart_count.into(),
-                        target,
-                        record.pid.zip(record.pid_start_time),
+                        stream.session.as_str(),
+                        Some(birth),
                     )
                     .with_vendor_session_id(thread),
-                )
+                })
             } else {
                 None
             }
         };
-        let _registration = lock_queue_registration(state.route_files(), thread, &observed)
+        let _registration = lock_queue_registration(state.route_files(), thread, observed)
             .map_err(|_| invalid())?;
         let tombstones = fl_wire::identity::checked_decommissioned_session_ids(env.home_override)
             .map_err(|_| invalid())?;
@@ -323,14 +342,18 @@ pub(crate) fn interrupt(
         if !env.spawn_runtime {
             return Ok(crate::session_actions::METHOD_NOOP_TEST);
         }
-        run_interrupt_checked(&plan, binding.as_ref(), env.home_override, || {
-            binding
-                .as_ref()
-                .and_then(|b| b.pid_birth)
-                .is_none_or(|(pid, birth)| {
-                    fl_wire::identity::proc_start_time_ticks(pid) == Some(birth)
+        run_interrupt_checked(
+            &plan,
+            hosted.as_ref().map(|target| &target.binding),
+            env.home_override,
+            || {
+                hosted.as_ref().is_none_or(|target| {
+                    target.current(|stream, owner| {
+                        env.runtime.owns_writable_host_stream(stream, owner)
+                    })
                 })
-        })
+            },
+        )
         .map_err(LifecycleError::Conflict)?;
         Ok(plan.method())
     })
@@ -493,4 +516,46 @@ fn can_settle(result: &Result<Delivery, OperatorPromptError>) -> bool {
             | OperatorPromptError::CodexSteerNotLoaded { .. }
             | OperatorPromptError::Steer(CodexSteerError::Refused { .. }))
     )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod interrupt_tests {
+    use super::*;
+    use fl_host_proto::{HostInstance, SessionEpoch, SessionId, StreamId};
+
+    #[test]
+    fn interrupt_requires_the_original_writable_stream_even_with_a_live_pid() {
+        let pid = std::process::id();
+        let birth = fl_wire::identity::proc_start_time_ticks(pid).unwrap();
+        let stream = StreamId {
+            host: HostInstance::new([3; 16]),
+            session: SessionId::new("Ada").unwrap(),
+            epoch: SessionEpoch(4),
+        };
+        let mut selected = HostedInterrupt {
+            binding: fl_core::AdapterIdentityBinding::new("owner", 1, "Ada", Some((pid, birth))),
+            stream: stream.clone(),
+        };
+        let mut writes = 0;
+        for live in [
+            StreamId {
+                epoch: SessionEpoch(5),
+                ..stream.clone()
+            },
+            StreamId {
+                host: HostInstance::new([4; 16]),
+                ..stream.clone()
+            },
+        ] {
+            if selected.current(|requested, owner| requested == &live && owner == "owner") {
+                writes += 1;
+            }
+        }
+        assert_eq!(writes, 0);
+        assert!(selected.current(|requested, owner| requested == &stream && owner == "owner"));
+        selected.binding.pid_birth = None;
+        assert!(!selected.current(|_, _| true));
+        selected.binding.pid_birth = Some((pid, birth + 1));
+        assert!(!selected.current(|_, _| true));
+    }
 }

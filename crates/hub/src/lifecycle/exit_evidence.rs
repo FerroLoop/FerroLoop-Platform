@@ -179,7 +179,7 @@ impl HostedExitIncident {
         Some((&launch.stream, launch.startup.as_ref()?))
     }
 
-    pub(super) fn bound_stream(&self, record: &HostedSessionRecord) -> Option<&StreamId> {
+    pub(crate) fn bound_stream(&self, record: &HostedSessionRecord) -> Option<&StreamId> {
         self.matching_launch(record).map(|launch| &launch.stream)
     }
 
