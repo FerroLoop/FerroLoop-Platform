@@ -6,17 +6,113 @@ use ferrohost_antigravity_model_evidence::{
 use ferrohost_antigravity_route_evidence::{AGY_BINARY, VENDOR_ID};
 use ferrohost_contracts::argv::{is_plain_model_id, positional_prompt_argument};
 use ferrohost_contracts::{
-    Adapter, ComposerGeometry, Launch, LaunchSpec, Screen, StartupPromptRule, TerminalLaunch,
+    Adapter, ComposerGeometry, Launch, LaunchSpec, Screen, TerminalLaunch, is_horizontal_rule_line,
+    strip_dialog_box_prefix,
 };
 
 /// The text Antigravity prints when launching in an untrusted workspace directory.
 pub const AGY_PROJECT_TRUST_PROMPT: &str = "Do you trust the contents of this project?";
+const TRUST_CONFIRM_HINT: &str = "↑/↓ Navigate · enter Confirm";
+const TRUST_GUIDANCE: &str =
+    "Antigravity CLI requires permission to read, edit, and execute files here.";
 
-static STARTUP_PROMPT_RULES: [StartupPromptRule; 1] = [StartupPromptRule {
-    match_text: AGY_PROJECT_TRUST_PROMPT,
-    response_keys: "Enter",
-    warn_on_miss: false,
-}];
+/// An observation of the active terminal viewport immediately after launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceTrustPrompt {
+    /// The CLI may still be drawing its initial screen.
+    Waiting,
+    /// The only selected consent is for the exact launch directory.
+    ConfirmExactWorkspace,
+    /// A composer, command dialog, or ambiguous trust decision is present.
+    LeaveUntouched,
+}
+
+/// Classify the native workspace-trust dialog from the current rendered viewport.
+/// The caller must separately prove ownership of the exact terminal stream.
+pub fn workspace_trust_prompt(viewport: &str, cwd: &str) -> WorkspaceTrustPrompt {
+    use WorkspaceTrustPrompt::{ConfirmExactWorkspace, LeaveUntouched, Waiting};
+
+    let rows: Vec<_> = viewport
+        .lines()
+        .map(str::trim)
+        .filter(|row| !row.is_empty())
+        .collect();
+    if rows.iter().any(|row| {
+        matches!(
+            strip_dialog_box_prefix(row)
+                .trim_end_matches(['│', '┃'])
+                .trim_end(),
+            "Run this command?" | "Allow calling this tool?"
+        )
+    }) {
+        return LeaveUntouched;
+    }
+
+    // A ruled composer can contain arbitrary draft text, including a pasted menu.
+    let mut rules = rows
+        .iter()
+        .enumerate()
+        .rev()
+        .filter_map(|(index, row)| is_horizontal_rule_line(row).then_some(index));
+    if let (Some(bottom), Some(top)) = (rules.next(), rules.next())
+        && rows[top + 1..bottom]
+            .first()
+            .is_some_and(|row| strip_dialog_box_prefix(row).starts_with(['>', '❯', '›']))
+    {
+        return LeaveUntouched;
+    }
+
+    if !rows.contains(&TRUST_CONFIRM_HINT) {
+        return Waiting;
+    }
+    if rows
+        .iter()
+        .filter(|&&row| row == AGY_PROJECT_TRUST_PROMPT)
+        .count()
+        != 1
+    {
+        return LeaveUntouched;
+    }
+    let compact = [
+        "Accessing workspace:",
+        cwd,
+        AGY_PROJECT_TRUST_PROMPT,
+        "> Yes, I trust this folder",
+        "No, exit",
+        TRUST_CONFIRM_HINT,
+    ];
+    let [workspace, directory, title, yes, no, hint] = compact;
+    let with_guidance = [workspace, directory, title, TRUST_GUIDANCE, yes, no, hint];
+    if rows.ends_with(&compact)
+        || rows.split_last().is_some_and(|(footer, preceding)| {
+            preceding.ends_with(&with_guidance) && is_native_status_footer(footer)
+        })
+    {
+        ConfirmExactWorkspace
+    } else if rows.ends_with(&with_guidance) {
+        // The native footer may still be drawing under the completed dialog.
+        Waiting
+    } else {
+        LeaveUntouched
+    }
+}
+
+fn is_native_status_footer(row: &str) -> bool {
+    let mut fields = row.split(" · ");
+    let (Some(mode), Some(model), Some(effort), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return false;
+    };
+    matches!(mode, "default" | "accept-edits" | "auto" | "plan")
+        && is_effort(effort)
+        && model.len() <= 64
+        && model == model.trim()
+        && model.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && model.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_' | '(' | ')' | '+')
+        })
+}
 
 /// Native launch and startup screen behavior for the interactive `agy` CLI.
 #[derive(Debug, Clone, Copy, Default)]
@@ -61,11 +157,7 @@ impl Launch for AntigravityTerminalAdapter {
     }
 }
 
-impl Screen for AntigravityTerminalAdapter {
-    fn startup_prompt_rules(&self) -> &[StartupPromptRule] {
-        &STARTUP_PROMPT_RULES
-    }
-}
+impl Screen for AntigravityTerminalAdapter {}
 
 impl TerminalLaunch for AntigravityTerminalAdapter {
     fn binary_env_var(&self) -> Option<&str> {
@@ -121,21 +213,115 @@ mod tests {
     use super::*;
 
     #[test]
-    fn terminal_capability_exposes_the_native_binary_remote_mode_and_startup_rule() {
+    fn terminal_capability_exposes_the_native_binary_and_remote_mode() {
         let adapter: &dyn TerminalLaunch = &AntigravityTerminalAdapter;
         assert_eq!(adapter.vendor_id(), "antigravity");
         assert_eq!(adapter.default_binary(), "agy");
         assert_eq!(adapter.binary_env_var(), Some("FL_WIRE_AGY_BIN"));
         assert!(adapter.supports_remote_control());
         assert_eq!(adapter.remote_control_args(), ["--remote-control"]);
+        assert!(adapter.startup_prompt_rules().is_empty());
+    }
+
+    const TRUST_VIEWPORT: &str = concat!(
+        "Accessing workspace:\n",
+        "/work/exact folder\n",
+        "Do you trust the contents of this project?\n\n",
+        "> Yes, I trust this folder\n",
+        "  No, exit\n",
+        "↑/↓ Navigate · enter Confirm\n",
+    );
+
+    #[test]
+    fn trust_requires_a_complete_focused_dialog_for_the_exact_directory() {
+        use WorkspaceTrustPrompt::{ConfirmExactWorkspace, LeaveUntouched, Waiting};
+
+        let cwd = "/work/exact folder";
         assert_eq!(
-            adapter.startup_prompt_rules(),
-            &[StartupPromptRule {
-                match_text: "Do you trust the contents of this project?",
-                response_keys: "Enter",
-                warn_on_miss: false,
-            }]
+            workspace_trust_prompt(TRUST_VIEWPORT, cwd),
+            ConfirmExactWorkspace
         );
+        assert_eq!(workspace_trust_prompt("", cwd), Waiting);
+        assert_eq!(workspace_trust_prompt("Accessing workspace:", cwd), Waiting);
+        assert_eq!(
+            workspace_trust_prompt(TRUST_VIEWPORT, "/work/exact"),
+            LeaveUntouched
+        );
+        for screen in [
+            TRUST_VIEWPORT.replace("> Yes, I trust this folder", "  Yes, I trust this folder"),
+            TRUST_VIEWPORT.replace(
+                "> Yes, I trust this folder\n  No, exit",
+                "  Yes, I trust this folder\n> No, exit",
+            ),
+            TRUST_VIEWPORT.replace("  No, exit", "  Trust parent folder\n  No, exit"),
+            TRUST_VIEWPORT.replace(
+                "> Yes, I trust this folder",
+                "> Yes, I trust the parent folder",
+            ),
+            format!("{TRUST_VIEWPORT}{TRUST_VIEWPORT}"),
+            format!("{TRUST_VIEWPORT}Run this command?\n> Yes, run command\n"),
+            format!("Run this command?\n{TRUST_VIEWPORT}"),
+            format!("│ Run this command? │\n{TRUST_VIEWPORT}"),
+            format!(
+                "│ Allow calling this tool? │\n> 1. Yes, allow tool call\n  4. No, deny tool call\n{TRUST_VIEWPORT}"
+            ),
+            format!("────────────────────\n> draft\n{TRUST_VIEWPORT}────────────────────\n"),
+            format!(
+                "{TRUST_VIEWPORT}────────────────────\n> Type a message\n────────────────────\n"
+            ),
+            "────────────────────\n> Type a message\n────────────────────\n".to_owned(),
+        ] {
+            assert_eq!(
+                workspace_trust_prompt(&screen, cwd),
+                LeaveUntouched,
+                "{screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn trust_accepts_the_native_guidance_and_status_footer() {
+        use WorkspaceTrustPrompt::{ConfirmExactWorkspace, LeaveUntouched, Waiting};
+
+        let cwd = "/work/exact folder";
+        let native = concat!(
+            "Accessing workspace:\n\n",
+            "/work/exact folder\n\n",
+            "Do you trust the contents of this project?\n\n",
+            "Antigravity CLI requires permission to read, edit, and execute files here.\n\n",
+            "> Yes, I trust this folder\n",
+            "  No, exit\n\n",
+            "↑/↓ Navigate · enter Confirm\n",
+        );
+        let carbon = format!("{native}accept-edits · Gemini Carbon · low\n");
+        let alternate = format!("{native}plan · Claude Sonnet 4.6 (Thinking) · high\n");
+        assert_eq!(workspace_trust_prompt(&carbon, cwd), ConfirmExactWorkspace);
+        assert_eq!(
+            workspace_trust_prompt(&alternate, cwd),
+            ConfirmExactWorkspace
+        );
+        assert_eq!(workspace_trust_prompt(native, cwd), Waiting);
+        assert_eq!(
+            workspace_trust_prompt(&carbon, "/work/exact"),
+            LeaveUntouched
+        );
+
+        for screen in [
+            format!("{native}unknown · Gemini Carbon · low\n"),
+            format!("{native}accept-edits · > Yes, run command · low\n"),
+            format!("{native}accept-edits · Gemini Carbon · unexpected\n"),
+            format!("{native}accept-edits · Gemini Carbon · low · Run command\n"),
+            format!("{carbon}Unexpected permission request\n"),
+            format!("{TRUST_VIEWPORT}accept-edits · Gemini Carbon · low\n"),
+            carbon.replace("execute files here.", "execute files anywhere."),
+            carbon.replace("  No, exit", "  Trust parent folder\n  No, exit"),
+        ] {
+            assert_eq!(
+                workspace_trust_prompt(&screen, cwd),
+                LeaveUntouched,
+                "{screen}"
+            );
+        }
     }
 
     #[test]
