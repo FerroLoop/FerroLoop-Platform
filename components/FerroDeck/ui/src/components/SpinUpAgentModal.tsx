@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useLayoutEffect, useState } from "react";
 import { HubApiClient } from "../api/client";
 import {
   formatModelOptionLabel,
@@ -555,6 +555,22 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
     );
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [googleRemoteControl, setGoogleRemoteControl] = useState<boolean>();
+
+  useLayoutEffect(() => {
+    setGoogleRemoteControl(undefined);
+    if (!isOpen || !apiClient) return;
+
+    const controller = new AbortController();
+    void apiClient.getAntigravityRemoteControl(controller.signal)
+      .then((setting) => {
+        if (!controller.signal.aborted) setGoogleRemoteControl(setting);
+      })
+      .catch(() => {
+        // A failed vendor lookup leaves the setting unknown.
+      });
+    return () => controller.abort();
+  }, [isOpen, apiClient]);
 
   useEffect(() => {
     if (isOpen) {
@@ -843,6 +859,14 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                   </option>
                 ))}
               </select>
+              {vendor === "antigravity" && googleRemoteControl !== undefined && (
+                <div
+                  data-testid="spin-up-remote-control"
+                  style={{ marginTop: "4px", fontSize: "11px", color: "var(--text-muted)" }}
+                >
+                  Hub reports Google Remote Control {googleRemoteControl ? "enabled" : "disabled"}.
+                </div>
+              )}
             </div>
 
             <div>
