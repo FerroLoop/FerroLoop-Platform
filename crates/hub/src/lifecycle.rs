@@ -735,6 +735,15 @@ pub trait SessionRuntime: std::fmt::Debug {
         let _ = self.kill(unit, hosted_id);
     }
 
+    /// Inspect only the newly spawned owned stream for exact-directory trust consent.
+    fn confirm_startup_workspace_trust(
+        &self,
+        _stream: &fl_host_proto::StreamId,
+        _hosted_id: &str,
+        _cwd: &str,
+    ) {
+    }
+
     /// Identify the Host before a native launch has acquired a stream.
     fn native_host_instance(&self) -> Option<fl_host_proto::HostInstance> {
         None
@@ -2485,6 +2494,49 @@ fn query_host_exit(
     })
 }
 
+async fn confirm_startup_workspace_trust(
+    endpoint: &fl_host_proto::HostEndpoint,
+    stream: &fl_host_proto::StreamId,
+    hosted_id: &str,
+    cwd: &str,
+) -> Result<(), fl_host_proto::HostError> {
+    use fl_wire::vendor_adapter::{WorkspaceTrustPrompt, workspace_trust_prompt};
+
+    let mut client = fl_host_proto::AsyncHostClient::connect(endpoint).await?;
+    if !client
+        .check_session_owner(stream.clone(), hosted_id)
+        .await?
+    {
+        return Ok(());
+    }
+    loop {
+        let screen = client.capture_rendered(stream.clone()).await?;
+        if screen.stream != *stream {
+            return Ok(());
+        }
+        match workspace_trust_prompt(&screen.contents, cwd) {
+            WorkspaceTrustPrompt::Waiting => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            WorkspaceTrustPrompt::LeaveUntouched => return Ok(()),
+            WorkspaceTrustPrompt::ConfirmExactWorkspace => {
+                let grant = client.claim_controller(stream.clone()).await?;
+                if client
+                    .check_session_owner(stream.clone(), hosted_id)
+                    .await?
+                    && client.capture_rendered(stream.clone()).await? == screen
+                {
+                    // A write may be delivered even when its reply is lost. Never retry it.
+                    client
+                        .write_raw(stream.clone(), grant.lease, vec![b'\r'])
+                        .await?;
+                }
+                return Ok(());
+            }
+        }
+    }
+}
+
 fn exact_host_unit(unit: &str, hosted_id: &str) -> Option<fl_host_proto::SessionId> {
     let target = if unit.contains(':') || unit.contains('.') {
         unit.to_owned()
@@ -2653,6 +2705,34 @@ fn spawn_host_session(
 }
 
 impl SessionRuntime for HostRuntime {
+    fn confirm_startup_workspace_trust(
+        &self,
+        stream: &fl_host_proto::StreamId,
+        hosted_id: &str,
+        cwd: &str,
+    ) {
+        let Ok(endpoint) =
+            lock::pinned_endpoint().map_or_else(fl_host_proto::HostEndpoint::discover, Ok)
+        else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return;
+        };
+        // Allow a fresh installation to render its dialog. An already usable composer or an
+        // unrelated permission decision ends the wait as soon as it is observed.
+        let _ = runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(4),
+                confirm_startup_workspace_trust(&endpoint, stream, hosted_id, cwd),
+            )
+            .await
+        });
+    }
+
     fn preflight_spawn(&self, hosted_id: &str) -> Result<(), LifecycleError> {
         if use_legacy_tmux_fallback() {
             return Ok(());
@@ -17687,7 +17767,7 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_spin_up_accepts_the_project_trust_prompt() {
+    fn antigravity_spin_up_does_not_use_the_generic_substring_responder() {
         let store = MemStore::default();
         let home = TempDir::new().unwrap();
         let fake = FakeRuntime::default();
@@ -17705,7 +17785,8 @@ mod tests {
         )
         .unwrap();
         assert!(
-            fake.calls
+            !fake
+                .calls
                 .borrow()
                 .iter()
                 .any(|call| call == "send-keys Ada:antigravity Enter")

@@ -13,7 +13,9 @@ pub use fl_core::vendor_adapter::{
 // The launch and screen data types live in `ferrohost-contracts`. These re-exports keep the old
 // paths.
 pub use ferrohost_antigravity_model_evidence::{agy_cli_model_id, split_agy_thinking_suffix};
-pub use ferrohost_antigravity_terminal::AGY_PROJECT_TRUST_PROMPT;
+pub use ferrohost_antigravity_terminal::{
+    AGY_PROJECT_TRUST_PROMPT, WorkspaceTrustPrompt, workspace_trust_prompt,
+};
 pub use ferrohost_claude_terminal::{
     CLAUDE_AUTO_MODE_PROMPT, CLAUDE_AUTO_MODE_RULE, normalize_plain_model,
     plain_terminal_effort as plain_thinking_level, split_window_tag,
@@ -814,11 +816,7 @@ impl VendorCliAdapter for AntigravityCliAdapter {
 
 impl Session for AntigravityCliAdapter {}
 
-impl Screen for AntigravityCliAdapter {
-    fn startup_prompt_rules(&self) -> &[StartupPromptRule] {
-        AntigravityTerminalAdapter.startup_prompt_rules()
-    }
-}
+impl Screen for AntigravityCliAdapter {}
 
 /// Wire compatibility facade over the native FerroHost Grok terminal adapter.
 #[derive(Debug, Clone, Copy, Default)]
@@ -2199,13 +2197,7 @@ mod tests {
                 "Hello"
             ]
         );
-        assert_eq!(agy.startup_prompt_rules().len(), 1);
-        assert_eq!(
-            agy.startup_prompt_rules()[0].match_text,
-            AGY_PROJECT_TRUST_PROMPT
-        );
-        assert_eq!(agy.startup_prompt_rules()[0].response_keys, "Enter");
-        assert!(!agy.startup_prompt_rules()[0].warn_on_miss);
+        assert!(agy.startup_prompt_rules().is_empty());
         for alias in [
             "argon-4.0",
             "argon-4.0-medium",

@@ -349,12 +349,20 @@ fn antigravity_terminal_launch_uses_native_flags_and_wire_environment() {
     let binary = root.join("custom agy");
     std::fs::write(
         &binary,
-        r#"#!/bin/sh
+        r#"#!/bin/bash
 printf '%s\000' "$@" > agy.argv
 printf '%s\n' "$AGENT_PERSONA" "$FL_HOSTED_ID" "$AGENT_HYDRATION_GENERATION" > agy.env
-printf '%s\n' 'Do you trust the contents of this project?'
+sleep 2.5
+printf '%s\n' 'Accessing workspace:' "$(pwd -P)" 'Do you trust the contents of this project?' \
+    '> Yes, I trust this folder' '  No, exit' '↑/↓ Navigate · enter Confirm'
 IFS= read -r answer
 printf '%s\n' "$answer" > agy.trust
+printf '%s\n' 'Run this command?' '> 1. Yes, run command' '  4. No, cancel'
+if IFS= read -r -t 0.3 answer; then
+    printf '%s\n' 'unexpected input' > agy.command-result
+else
+    printf '%s\n' 'untouched' > agy.command-result
+fi
 exec /bin/cat
 "#,
     )
@@ -439,6 +447,76 @@ exec /bin/cat
         std::thread::sleep(Duration::from_millis(10));
     };
     assert_eq!(trust, "\n");
+    wait_for_fixture_outcome(&root.join("agy.command-result"), "untouched\n");
+}
+
+#[test]
+fn antigravity_startup_ignores_stale_trust_when_a_command_dialog_is_active() {
+    let f = Fixture::new();
+    let root = f.root.path();
+    let binary = root.join("custom agy");
+    std::fs::write(
+        &binary,
+        r#"#!/bin/bash
+printf '%s\n' 'Accessing workspace:' "$(pwd -P)" 'Do you trust the contents of this project?' \
+    '> Yes, I trust this folder' '  No, exit' '↑/↓ Navigate · enter Confirm' \
+    'Run this command?' '> 1. Yes, run command' '  4. No, cancel'
+if IFS= read -r -t 4.25 answer; then
+    printf '%s\n' 'unexpected input' > agy.command-result
+else
+    printf '%s\n' 'untouched' > agy.command-result
+fi
+exec /bin/cat
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let started = f
+        .command()
+        .env("FL_WIRE_AGY_BIN", &binary)
+        .args([
+            "agent",
+            "spin-up",
+            "ada",
+            "--project",
+            "FerroLoop",
+            "--role",
+            "assistant",
+            "--vendor",
+            "antigravity",
+            "--posture",
+            "plan",
+            "--by",
+            "owner",
+            "--cwd",
+        ])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    wait_for_fixture_outcome(&root.join("agy.command-result"), "untouched\n");
+}
+
+fn wait_for_fixture_outcome(path: &Path, expected: &str) {
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        if let Ok(outcome) = std::fs::read_to_string(path)
+            && !outcome.is_empty()
+        {
+            assert_eq!(outcome, expected, "{}", path.display());
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "fixture did not report an outcome: {}",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]

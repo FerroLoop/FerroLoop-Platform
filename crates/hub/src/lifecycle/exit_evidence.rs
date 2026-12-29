@@ -472,6 +472,12 @@ pub(super) fn spawn_and_remember_admitted<S: StateStore + AgentRegistry>(
             None
         };
         remember_spawn(store, env, state, record, stream.clone(), startup, by)?;
+        if record.vendor == ANTIGRAVITY_VENDOR_ID
+            && let (Some(stream), Some(cwd)) = (stream.as_ref(), record.cwd.as_deref())
+        {
+            env.runtime
+                .confirm_startup_workspace_trust(stream, &record.session_id, cwd);
+        }
         launch_versions::remember_launch(store, env, record, stream, leader, config, by);
     }
     Ok(spawned)
