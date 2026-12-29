@@ -290,6 +290,72 @@ fn count(args: &[String], token: &str) -> usize {
     args.iter().filter(|a| *a == token).count()
 }
 
+#[test]
+fn antigravity_remote_control_inherits_and_respects_the_global_switch() {
+    for (global, antigravity, expected) in [
+        (true, None, true),
+        (true, Some(true), true),
+        (true, Some(false), false),
+        (false, None, false),
+        (false, Some(true), false),
+        (false, Some(false), false),
+    ] {
+        let _remote = TestRemoteControl::set(global);
+        let _antigravity = TestAntigravityRemoteControl::set(antigravity);
+        for id in ["antigravity", "AGY"] {
+            assert_eq!(remote_control_for_vendor(id), expected);
+        }
+        for id in ["codex", "claude", "muse", "grok"] {
+            assert_eq!(remote_control_for_vendor(id), global);
+        }
+    }
+}
+
+#[test]
+fn antigravity_remote_control_off_reaches_launch_restart_and_remodel() {
+    let fx = Fixture::new();
+    let _remote = TestRemoteControl::set(true);
+    let _antigravity = TestAntigravityRemoteControl::set(Some(false));
+    let _registries = Registries::install(true);
+    let store = MemStore::default();
+    let fake = FakeRuntime::default();
+    let env = fake.env(fx.home.path());
+    let launch = |persona, vendor| {
+        spin_up(&store, &env, &req(persona, vendor), "owner", Caller::Owner).unwrap()
+    };
+
+    let antigravity = {
+        let _inherited = TestAntigravityRemoteControl::set(None);
+        let outcome = launch("ada", "antigravity");
+        assert_eq!(count(&last_argv(&fake), "--remote-control"), 1);
+        outcome
+    };
+    launch("ada-lovelace", "antigravity");
+    assert!(!last_argv(&fake).iter().any(|arg| arg == "--remote-control"));
+
+    fake.live.borrow_mut().clear();
+    restart_hosted_session(&store, &env, &antigravity.session_id, "owner").unwrap();
+    assert!(!last_argv(&fake).iter().any(|arg| arg == "--remote-control"));
+
+    let codex = launch("grace", "codex");
+    assert!(
+        last_argv(&fake)
+            .windows(2)
+            .any(|pair| pair == ["--remote", "unix://"])
+    );
+
+    let remodeled = remodel_to(
+        &store,
+        &env,
+        &codex.session_id,
+        "antigravity",
+        Caller::Owner,
+    )
+    .unwrap();
+    assert_eq!(remodeled.session_id, "antigravity:grace");
+    assert!(!last_argv(&fake).iter().any(|arg| arg == "--remote-control"));
+}
+
 /// The launch arguments of `argv` that are not a permission: each vendor's fixed arguments,
 /// whatever the permission. Flags that take a value, and flags that take none.
 const FIXED_VALUED: [&str; 10] = [

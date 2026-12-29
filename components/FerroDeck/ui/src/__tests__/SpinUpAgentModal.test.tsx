@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import { HubApiClient } from "../lib/api";
@@ -91,6 +91,58 @@ describe("SpinUpAgentModal", () => {
     rerender(<SpinUpAgentModal isOpen onClose={onClose} />);
 
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("refreshes Google's Remote Control setting when Spin Up reopens", async () => {
+    const vendors = (enabled: boolean) =>
+      Response.json({ vendors: [{ id: "antigravity", google_remote_control: enabled }] });
+    let finishRefresh!: (response: Response) => void;
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(vendors(true))
+      .mockImplementationOnce(() => new Promise((resolve) => { finishRefresh = resolve; }));
+    const apiClient = new HubApiClient({ fetchImpl, storageKey: "spin-up-remote-control-token" });
+    apiClient.setToken("test-owner-token");
+    const props = { onClose: vi.fn(), apiClient };
+
+    try {
+      const { rerender } = render(<SpinUpAgentModal isOpen {...props} />);
+      fireEvent.change(screen.getByTestId("spin-up-vendor-select"), { target: { value: "antigravity" } });
+      expect(await screen.findByTestId("spin-up-remote-control")).toHaveTextContent("Remote Control enabled");
+      expect(fetchImpl.mock.calls[0][0]).toBe("/api/v1/vendors");
+      expect(new Headers(fetchImpl.mock.calls[0][1]?.headers).get("Authorization")).toBe("Bearer test-owner-token");
+
+      rerender(<SpinUpAgentModal isOpen={false} {...props} />);
+      rerender(<SpinUpAgentModal isOpen {...props} />);
+      expect(screen.queryByTestId("spin-up-remote-control")).not.toBeInTheDocument();
+
+      await act(async () => finishRefresh(vendors(false)));
+      expect(await screen.findByTestId("spin-up-remote-control")).toHaveTextContent("Remote Control disabled");
+      fireEvent.change(screen.getByTestId("spin-up-vendor-select"), { target: { value: "codex" } });
+      expect(screen.queryByTestId("spin-up-remote-control")).not.toBeInTheDocument();
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+    } finally {
+      apiClient.setToken(null);
+    }
+  });
+
+  it.each([
+    ["Hub request fails", () => new Response(null, { status: 503 })],
+    ["older Hub omits the setting", () => Response.json({ vendors: [{ id: "antigravity" }] })],
+  ])("hides the earlier Remote Control answer when the %s", async (_description, response) => {
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ vendors: [{ id: "antigravity", google_remote_control: true }] }));
+    const props = { onClose: vi.fn(), apiClient: new HubApiClient({ fetchImpl }) };
+    const { rerender } = render(<SpinUpAgentModal isOpen {...props} />);
+    fireEvent.change(screen.getByTestId("spin-up-vendor-select"), { target: { value: "antigravity" } });
+    expect(await screen.findByTestId("spin-up-remote-control")).toHaveTextContent("Remote Control enabled");
+
+    await act(async () => {
+      fetchImpl.mockResolvedValueOnce(response());
+      rerender(<SpinUpAgentModal isOpen={false} {...props} />);
+    });
+    await act(async () => rerender(<SpinUpAgentModal isOpen {...props} />));
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(screen.queryByTestId("spin-up-remote-control")).not.toBeInTheDocument();
   });
 
   it("offers the three real Muse 1.4.14 model IDs and labels when muse vendor is selected", () => {
@@ -377,6 +429,61 @@ describe("SpinUpAgentModal", () => {
     });
 
     unmount();
+  });
+
+  it("refreshes the open Spin Up notice after pairing and discards the previous session's response", async () => {
+    const authority = { tier: "owner", login: "operator" };
+    const vendors = (enabled: boolean) =>
+      Response.json({ vendors: [{ id: "antigravity", google_remote_control: enabled }] });
+    let finishOldLookup!: (response: Response) => void;
+    const oldLookup = new Promise<Response>((resolve) => { finishOldLookup = resolve; });
+    const vendorSignals: Array<AbortSignal | null | undefined> = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      switch (String(input)) {
+        case "/api/v1/auth/session":
+          return Response.json({ authenticated: true, authority });
+        case "/api/v1/auth/pair":
+          return Response.json({ authenticated: true, authority, session_token: "new-session" });
+        case "/api/v1/vendors":
+          vendorSignals.push(init?.signal);
+          return new Headers(init?.headers).get("Authorization") === "Bearer old-session"
+            ? oldLookup
+            : vendors(false);
+        default:
+          return Response.json({});
+      }
+    };
+    const apiClient = new HubApiClient({ fetchImpl, storageKey: "spin-up-pair-token" });
+    apiClient.setToken("old-session");
+    const wsStub = {
+      setToken: vi.fn(),
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      onStatusChange: () => () => {},
+      subscribe: () => () => {},
+    } as unknown as HubWsClient;
+    const { unmount } = render(<App apiClient={apiClient} wsClient={wsStub} />);
+
+    try {
+      await waitFor(() => expect(screen.getByTestId("authority-status-btn")).toHaveTextContent("operator"));
+      fireEvent.click(screen.getByTestId("spin-up-agent-btn"));
+      fireEvent.change(screen.getByTestId("spin-up-vendor-select"), { target: { value: "antigravity" } });
+      expect(vendorSignals).toHaveLength(1);
+
+      fireEvent.click(screen.getByTestId("authority-status-btn"));
+      fireEvent.change(screen.getByLabelText("Owner / Peer Bearer Token"), { target: { value: "new-session" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save Token" }));
+
+      expect(await screen.findByTestId("spin-up-remote-control")).toHaveTextContent("Remote Control disabled");
+      expect(vendorSignals).toHaveLength(2);
+      expect(vendorSignals[0]?.aborted).toBe(true);
+
+      await act(async () => finishOldLookup(vendors(true)));
+      expect(screen.getByTestId("spin-up-remote-control")).toHaveTextContent("Remote Control disabled");
+    } finally {
+      unmount();
+      apiClient.setToken(null);
+    }
   });
 
   it("re-fetches /api/v1/sessions on window focus, visibilitychange, and agent switch so vendor CLI model changes update RosterSidebar immediately", async () => {

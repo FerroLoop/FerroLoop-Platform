@@ -917,6 +917,18 @@ export class HubApiClient {
     });
   }
 
+  public async getAntigravityRemoteControl(
+    signal?: AbortSignal,
+  ): Promise<boolean | undefined> {
+    const { vendors } = await this.request<{
+      vendors?: { id?: unknown; google_remote_control?: unknown }[];
+    }>("/api/v1/vendors", { cache: "no-store", signal });
+    const setting = Array.isArray(vendors)
+      ? vendors.find((vendor) => vendor?.id === "antigravity")?.google_remote_control
+      : undefined;
+    return typeof setting === "boolean" ? setting : undefined;
+  }
+
   public async decommissionSession(
     sessionId: string,
     mode: DecommissionMode,

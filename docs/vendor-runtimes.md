@@ -48,6 +48,8 @@ registries that hold the `id`, in this order: `catalog` (always), `doctor` (the 
 registry) and `launch` (the host or CLI adapter registry). When the adapter of a vendor
 panics while it gives its label and colour, the list does not show that vendor, and the Hub
 writes the panic to its log.
+The Antigravity entry also includes an optional `google_remote_control` boolean with the Hub's
+effective startup setting.
 
 `GET /api/v1/vendors/{id}/catalog` returns the `VendorCatalog` JSON (`models`,
 `models_source`, `permission_modes`, `permission_presets` and `permission_source`) and three

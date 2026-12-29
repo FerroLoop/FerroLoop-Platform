@@ -357,6 +357,21 @@ enforced: writes inside the server's roots run without a prompt. The compiler re
 A hosted Codex restart starts a fresh thread, so this covers every hosted Codex launch;
 FerroLoop's thread resume is Claude-only today.
 
+### Antigravity Remote Control
+
+Set `FL_ANTIGRAVITY_REMOTE_CONTROL=0` in the Hub service environment to omit Google's
+`--remote-control` flag from hosted Antigravity launches. New launches and relaunches use the
+setting after the Hub restarts. The same environment variable applies to direct CLI launch
+commands when set in their environment. FerroDeck stays available for hosted Antigravity sessions.
+The Spin Up dialog shows the Hub's setting under the vendor picker.
+
+When the override is unset, Antigravity inherits `FL_WIRE_REMOTE_CONTROL`, which defaults to on.
+Either variable treats `0`, `false`, `off` and `no` as disabled, regardless of letter case.
+Disabling the global setting disables Remote Control for all vendors. The Antigravity override
+does not change Codex's use of the shared app-server or the permissions chosen for a session.
+
+### Launch request
+
 `POST /api/v1/sessions/spin-up` takes one of:
 
 * `posture` alone (or nothing): the posture axes, as before.

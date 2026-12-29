@@ -361,8 +361,8 @@ impl<'a> LifecycleEnv<'a> {
         fl_wire::vendor_adapter::HostVendorAdapterRegistry::global().lookup(vendor)
     }
 
-    /// Adapter-layer launch options (including `remote_control`, enabled by default unless
-    /// `FL_WIRE_REMOTE_CONTROL=0` or `false`, and default `Posture::Auto`).
+    /// Vendor-independent launch options, with the global remote-control setting and default
+    /// `Posture::Auto`. Use [Self::vendor_launch_options_for_vendor] for a known vendor.
     pub fn vendor_launch_options(&self) -> fl_wire::vendor_adapter::VendorLaunchOptions {
         self.vendor_launch_options_for(fl_core::permissions::Posture::Auto)
     }
@@ -398,22 +398,23 @@ impl<'a> LifecycleEnv<'a> {
     }
 
     /// Adapter-layer launch options for a specific `vendor` and permission `posture`, including
-    /// the configured per-vendor [`fl_core::permissions::AutoApproval`] choice.
+    /// its effective remote control and [`fl_core::permissions::AutoApproval`] choices.
     pub fn vendor_launch_options_for_vendor(
         &self,
         vendor: &str,
         posture: fl_core::permissions::Posture,
     ) -> fl_wire::vendor_adapter::VendorLaunchOptions {
-        let mut opts = self.vendor_launch_options_for(posture);
-        opts.auto_approval = self.auto_approval_for(vendor);
-        opts
+        VendorLaunchOptions {
+            remote_control: remote_control_for_vendor(vendor),
+            posture,
+            auto_approval: self.auto_approval_for(vendor),
+            permission_args: None,
+        }
     }
 }
 
-/// Whether launches run under remote control ([`fl_wire::vendor_adapter::VendorLaunchOptions::remote_control`]):
-/// on unless `FL_WIRE_REMOTE_CONTROL` is `0`, `false`, `off` or `no`. A Codex launch under remote
-/// control is a `codex --remote unix://` client of the shared app-server, and the permission
-/// compile must know it (#697), so every launch compile reads the same switch.
+/// Global launch default and master switch. On unless `FL_WIRE_REMOTE_CONTROL` is `0`, `false`,
+/// `off` or `no`. A Codex launch under remote control uses the shared app-server (#697).
 pub(crate) fn remote_control_enabled() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_REMOTE_CONTROL.with(std::cell::Cell::get) {
@@ -422,11 +423,33 @@ pub(crate) fn remote_control_enabled() -> bool {
     parse_remote_control_env(std::env::var("FL_WIRE_REMOTE_CONTROL").ok().as_deref())
 }
 
+/// Antigravity can opt out independently. An unset override inherits the global setting.
+pub(crate) fn remote_control_for_vendor(vendor: &str) -> bool {
+    remote_control_enabled()
+        && (canonical_vendor_id(vendor) != ANTIGRAVITY_VENDOR_ID
+            || antigravity_remote_control_enabled())
+}
+
+fn antigravity_remote_control_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ANTIGRAVITY_REMOTE_CONTROL.with(std::cell::Cell::get) {
+        return on.unwrap_or(true);
+    }
+    parse_remote_control_env(
+        std::env::var("FL_ANTIGRAVITY_REMOTE_CONTROL")
+            .ok()
+            .as_deref(),
+    )
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's [`remote_control_enabled`] answer on this thread, so a test does not depend on
     /// the host's `FL_WIRE_REMOTE_CONTROL` ([`TestRemoteControl`]).
     static TEST_REMOTE_CONTROL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Outer `None` reads the actual environment. Inner `None` simulates an unset variable.
+    static TEST_ANTIGRAVITY_REMOTE_CONTROL: std::cell::Cell<Option<Option<bool>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Sets [`remote_control_enabled`] on this thread until dropped (tests only).
@@ -444,6 +467,23 @@ impl TestRemoteControl {
 impl Drop for TestRemoteControl {
     fn drop(&mut self) {
         TEST_REMOTE_CONTROL.with(|slot| slot.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestAntigravityRemoteControl(Option<Option<bool>>);
+
+#[cfg(test)]
+impl TestAntigravityRemoteControl {
+    pub(crate) fn set(on: Option<bool>) -> Self {
+        Self(TEST_ANTIGRAVITY_REMOTE_CONTROL.replace(Some(on)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestAntigravityRemoteControl {
+    fn drop(&mut self) {
+        TEST_ANTIGRAVITY_REMOTE_CONTROL.set(self.0);
     }
 }
 
@@ -4567,7 +4607,7 @@ impl SpinUpRequest {
                 &vendor,
                 &permission,
                 None,
-                remote_control_enabled(),
+                remote_control_for_vendor(&vendor),
             )
             .map_err(|msg| {
                 LifecycleError::Invalid(format!("{}: {msg}", permission_field(&permission)))

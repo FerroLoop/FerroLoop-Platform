@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useLayoutEffect, useState } from "react";
 import { HubApiClient } from "../api/client";
 import {
   formatModelOptionLabel,
@@ -6,6 +6,7 @@ import {
 } from "./ChatPane";
 import type {
   EnrolledNode,
+  HubAuthority,
   SpinUpSessionRequest,
   SpinUpSessionResponse,
 } from "../types/api";
@@ -50,6 +51,8 @@ export interface SpinUpAgentModalProps {
   onSpinUp?: (req: SpinUpSessionRequest) => Promise<SpinUpSessionResponse>;
   onSpunUp?: (res: SpinUpSessionResponse) => void;
   apiClient?: HubApiClient;
+  /** Session authority from App, refreshed when the client changes credentials. */
+  authSession?: HubAuthority | null;
 }
 
 export function resolveSpinUpProject(rawProject?: string | null): string {
@@ -527,6 +530,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
   onSpinUp,
   onSpunUp,
   apiClient,
+  authSession,
 }) => {
   const [persona, setPersona] = useState("");
   const [project, setProject] = useState<string>(() =>
@@ -555,6 +559,25 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
     );
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [googleRemoteControl, setGoogleRemoteControl] = useState<boolean>();
+
+  useLayoutEffect(() => {
+    setGoogleRemoteControl(undefined);
+    if (!isOpen || !apiClient) return;
+
+    const controller = new AbortController();
+    const token = apiClient.getToken();
+    void apiClient.getAntigravityRemoteControl(controller.signal)
+      .then((setting) => {
+        if (!controller.signal.aborted && apiClient.getToken() === token) {
+          setGoogleRemoteControl(setting);
+        }
+      })
+      .catch(() => {
+        // A failed vendor lookup leaves the setting unknown.
+      });
+    return () => controller.abort();
+  }, [isOpen, apiClient, authSession]);
 
   useEffect(() => {
     if (isOpen) {
@@ -843,6 +866,14 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                   </option>
                 ))}
               </select>
+              {vendor === "antigravity" && googleRemoteControl !== undefined && (
+                <div
+                  data-testid="spin-up-remote-control"
+                  style={{ marginTop: "4px", fontSize: "11px", color: "var(--text-muted)" }}
+                >
+                  Hub reports Google Remote Control {googleRemoteControl ? "enabled" : "disabled"}.
+                </div>
+              )}
             </div>
 
             <div>

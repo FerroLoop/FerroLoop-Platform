@@ -2,8 +2,8 @@
 //! the [`Catalog`] contract (#635, FerroHost phase 2).
 //!
 //! The vendors are the adapters in the [`CatalogRegistry`] that the composition root (`fl-cli`)
-//! installs with [`set_global_catalog_adapters`]. This module knows no vendor by name: a vendor
-//! is an opaque id plus the answers of its adapter.
+//! installs with [`set_global_catalog_adapters`]. Vendor model and permission choices come from
+//! the adapter.
 //!
 //! # `GET /api/v1/vendors`
 //!
@@ -11,6 +11,8 @@
 //! computes `capabilities` from the registries that hold the id, in this order: `catalog`
 //! (always), `doctor` (the version registry) and `launch` (the host or CLI adapter registry).
 //! When an adapter's `descriptor()` panics, the list leaves that vendor out and the Hub logs it.
+//! The optional Antigravity `google_remote_control` boolean reports the Hub's setting for future
+//! launches.
 //!
 //! # `GET /api/v1/vendors/{id}/catalog[?refresh=1]`
 //!
@@ -67,6 +69,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use ferrohost_antigravity_route_evidence::VENDOR_ID as ANTIGRAVITY_VENDOR_ID;
 use fl_core::VendorAdapterError;
 use fl_core::vendor_adapter::{
     Catalog, CatalogContext, CatalogError, CatalogRegistry, CatalogSource, MAX_ID_BYTES,
@@ -240,12 +243,17 @@ fn list_body(
             if has_launch(&id) {
                 capabilities.push("launch");
             }
-            Some(json!({
+            let mut entry = json!({
                 "id": id,
                 "label": descriptor.label,
                 "colour": descriptor.colour,
                 "capabilities": capabilities,
-            }))
+            });
+            if id == ANTIGRAVITY_VENDOR_ID {
+                entry["google_remote_control"] =
+                    json!(crate::lifecycle::remote_control_for_vendor(&id));
+            }
+            Some(entry)
         })
         .collect();
     json!({ "vendors": vendors })

@@ -249,6 +249,7 @@ describe("SpinUpAgentModal", () => {
       target: { value: "felix" },
     });
     fireEvent.change(seededNodeSelect, { target: { value: "worker-mac-1" } });
+    await waitForSpinUpCatalog();
     fireEvent.click(screen.getByTestId("spin-up-submit-btn"));
 
     await waitFor(() => {
@@ -1751,6 +1752,7 @@ describe("SpinUpAgentModal", () => {
     fireEvent.change(screen.getByTestId("spin-up-persona-input"), {
       target: { value: "sonya" },
     });
+    await waitForSpinUpCatalog();
     fireEvent.click(screen.getByTestId("spin-up-submit-btn"));
     expect(await screen.findByRole("alert")).toHaveTextContent(
       /select a project/i,

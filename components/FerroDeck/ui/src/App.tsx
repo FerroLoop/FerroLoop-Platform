@@ -1674,6 +1674,8 @@ export const App: React.FC<AppProps> = ({
 
   const handleLogout = async () => {
     loggedOutRef.current = true;
+    setSpinUpModalOpen(false);
+    setSpinUpInitialProject(null);
     await apiClient.logout().catch(() => {});
     setAuthority(null);
     wsClient.setToken(null);
@@ -2617,6 +2619,7 @@ export const App: React.FC<AppProps> = ({
         nodes={nodes}
         onSpinUp={handleSpinUpSession}
         apiClient={apiClient}
+        authSession={authority}
       />
 
       <SettingsModal

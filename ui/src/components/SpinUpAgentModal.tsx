@@ -1020,9 +1020,12 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
   // An effort or window choice belongs to one vendor and model; another one drops it.
   const [effortChoice, setEffortChoice] = useState<{ key: string; value: string } | null>(null);
   const [windowChoice, setWindowChoice] = useState<{ key: string; value: number } | null>(null);
-  const vendorList = useVendors(apiClient, isOpen);
+  const vendorList = useVendors(apiClient, isOpen, { refreshOnOpen: true });
   const vendorOptions = spinUpVendorOptions(vendorList.vendors);
   const vendor = resolveSpinUpVendor(vendorOptions, vendorChoice);
+  const googleRemoteControl = vendorList.vendors.find(
+    (candidate) => candidate.id === vendor,
+  )?.google_remote_control;
   // Without a preview of how the vendor compiles a policy, spin-up sends the posture alone.
   const permissionPreviewKnown = hasPermissionPreview(vendor);
   const vendorCatalog = useVendorCatalog(isOpen && vendor ? vendor : null, apiClient);
@@ -1732,6 +1735,16 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
               </>
             )}
           </div>
+          {!vendorList.loading &&
+            !vendorList.error &&
+            googleRemoteControl !== undefined && (
+              <div
+                data-testid="spin-up-remote-control"
+                style={{ fontSize: "11px", color: "var(--text-muted)" }}
+              >
+                Hub reports Google Remote Control {googleRemoteControl ? "enabled" : "disabled"}.
+              </div>
+            )}
 
           <div>
             <label

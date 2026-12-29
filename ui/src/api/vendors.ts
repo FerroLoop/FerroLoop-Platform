@@ -193,6 +193,9 @@ export function parseVendorsResponse(raw: unknown): VendorsResponse {
       capabilities: c
         .list(v.capabilities, `${at}.capabilities`)
         .map((cap, j) => c.string(cap, `${at}.capabilities[${j}]`)),
+      ...(v.google_remote_control === undefined
+        ? {}
+        : { google_remote_control: c.flag(v.google_remote_control, `${at}.google_remote_control`) }),
     };
   });
   return { vendors };

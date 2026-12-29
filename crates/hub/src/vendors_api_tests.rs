@@ -302,6 +302,26 @@ fn list_is_empty_without_catalog_adapters() {
 }
 
 #[test]
+fn list_reports_effective_antigravity_remote_control() {
+    let tmp = TempDir::new().unwrap();
+    let state = hub(&tmp);
+    let _installed = install(&[
+        fake("antigravity", |_, _| Err(transport_error())),
+        fake("codex", |_, _| Err(transport_error())),
+    ]);
+    let _global = crate::lifecycle::TestRemoteControl::set(true);
+    for enabled in [false, true] {
+        let _antigravity = crate::lifecycle::TestAntigravityRemoteControl::set(Some(enabled));
+        let (status, body) = get(&state, "/api/v1/vendors", OWNER);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["vendors"][0]["id"], "antigravity");
+        assert_eq!(body["vendors"][0]["google_remote_control"], enabled);
+        assert_eq!(body["vendors"][1]["id"], "codex");
+        assert!(body["vendors"][1].get("google_remote_control").is_none());
+    }
+}
+
+#[test]
 fn capabilities_come_from_the_registries_that_hold_the_id() {
     let mut registry = CatalogRegistry::default();
     for id in ["aurelith", "quillfast", "zephyrine"] {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { HubApiClient, HubApiError, subscribeToTokenChanges } from "../api/client";
 import { canonicalVendorId } from "../api/vendors";
 import type { VendorCatalogResponse, VendorSummary } from "../types/api";
@@ -155,9 +155,14 @@ interface LoadState<T> {
 
 /**
  * The vendors the Hub serves catalogs for, in the Hub's order. While `enabled` is false the hook
- * starts no request (a closed dialog); it still shows a fresh cached list.
+ * starts no request (a closed dialog); it still shows a fresh cached list. A consumer displaying
+ * launch settings can revalidate on open so that it sees changes after a Hub restart.
  */
-export function useVendors(apiClient?: HubApiClient, enabled = true) {
+export function useVendors(
+  apiClient?: HubApiClient,
+  enabled = true,
+  { refreshOnOpen = false }: { refreshOnOpen?: boolean } = {},
+) {
   const client = useMemo(() => apiClient ?? new HubApiClient(), [apiClient]);
   const key = listKey(client, usePrincipal(client));
   const [state, setState] = useState<LoadState<VendorSummary[]>>(() => {
@@ -204,15 +209,16 @@ export function useVendors(apiClient?: HubApiClient, enabled = true) {
     [client, key],
   );
 
-  useEffect(() => {
+  // Mark the list as loading before paint so a reopened dialog cannot briefly show stale settings.
+  useLayoutEffect(() => {
     if (!enabled) return;
     activeKey.current = key;
-    void run(false);
+    void run(refreshOnOpen);
     return () => {
       ++session.current;
       activeKey.current = null;
     };
-  }, [run, key, enabled]);
+  }, [run, key, enabled, refreshOnOpen]);
 
   const reload = useCallback(
     (): Promise<void> => (activeKey.current === key ? run(true) : Promise.resolve()),
