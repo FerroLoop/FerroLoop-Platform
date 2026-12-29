@@ -136,9 +136,13 @@ paths = ["crates/vendor-adapter-compat/**"]
 id = "ferrohost_adapter_registry"
 title = "FerroHost Adapter Registry"
 kind = "crate"
-description = "Stock native terminal, MCP renderer and attempt dialect factories"
+description = "Stock native terminal, MCP renderer and attempt dialect factories, and the CLI compatibility matrix"
 package = "ferrohost-adapter-registry"
-paths = ["components/FerroHost/registry/**"]
+paths = [
+    "components/FerroHost/registry/**",
+    "components/FerroHost/docs/cli-matrix.md",
+    "components/FerroHost/docs/cli-matrix.tsv",
+]
 
 [[components]]
 id = "ferrohost_adapter_antigravity"
