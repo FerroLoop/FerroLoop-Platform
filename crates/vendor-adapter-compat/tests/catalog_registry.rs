@@ -643,7 +643,12 @@ fn antigravity_built_in_requires_an_effort_except_for_the_medium_only_model() {
             assert_eq!(effort_ids(model), ["medium"]);
             assert!(!model.effort_required);
         } else {
-            assert_eq!(effort_ids(model), ["low", "medium", "high"], "{}", model.id);
+            assert_eq!(
+                effort_ids(model),
+                ["low", "medium", "high", "xhigh"],
+                "{}",
+                model.id
+            );
             assert!(model.effort_required, "{}", model.id);
         }
     }
@@ -658,6 +663,35 @@ fn antigravity_built_in_requires_an_effort_except_for_the_medium_only_model() {
     );
     let home = tempfile::tempdir().unwrap();
     assert_eq!(catalog_in("antigravity", home.path()).unwrap(), catalog);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bin = home.path().join(".local/bin/agy");
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        fs::write(
+            &bin,
+            "#!/bin/sh\n\
+             test \"$1\" = --no-server -a \"$2\" = models || exit 2\n\
+             printf 'gemini-helium-xhigh\\tGemini Helium (XHigh)\\n'\n\
+             printf 'gemini-helium-medium\\tGemini Helium (Medium)\\n'\n\
+             printf 'gemini-pro-orchestrator-neon\\tOrchestrator (Neon)\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let live = catalog_in("antigravity", home.path()).unwrap();
+        assert_eq!(live.models_source.source, CatalogSource::Live);
+        assert_eq!(
+            ids(&live),
+            ["gemini-helium", "gemini-pro-orchestrator-neon"]
+        );
+        assert_eq!(effort_ids(&live.models[0]), ["medium", "xhigh"]);
+        assert!(live.models[1].efforts.is_empty());
+        assert_eq!(postures(&live), postures(&catalog));
+        assert_eq!(live.permission_presets, catalog.permission_presets);
+    }
 }
 
 #[test]

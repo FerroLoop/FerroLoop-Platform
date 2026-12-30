@@ -419,17 +419,16 @@ exec /bin/cat
     let argv = std::fs::read_to_string(root.join("agy.argv")).unwrap();
     let argv: Vec<_> = argv.split_terminator('\0').collect();
     assert_eq!(
-        &argv[..6],
+        &argv[..5],
         [
             "--mode",
             "plan",
-            "--remote-control",
             "--model",
             "gemini-4-argon-high",
             "--prompt-interactive"
         ],
     );
-    assert_eq!(argv[6..], [response["prompt"].as_str().unwrap()]);
+    assert_eq!(argv[5..], [response["prompt"].as_str().unwrap()]);
     let env = std::fs::read_to_string(root.join("agy.env")).unwrap();
     assert_eq!(
         env.lines().collect::<Vec<_>>(),

@@ -13,10 +13,12 @@ were not observed directly.
 ## Hosted startup today
 
 In FerroDeck, the Spin Up dialog reports whether the Hub enables Google's Remote Control for
-Antigravity. Set `FL_ANTIGRAVITY_REMOTE_CONTROL=0` in the Hub service environment and restart
-the Hub to omit `--remote-control` on new launches and relaunches. With the override unset,
-Antigravity inherits the global `FL_WIRE_REMOTE_CONTROL` setting. A disabled global setting
-also disables Antigravity Remote Control. FerroDeck can still deliver ordinary prompts to
+Antigravity. Google's `--remote-control` flag is disabled by default for hosted Antigravity
+launches. Set `FL_ANTIGRAVITY_REMOTE_CONTROL=1` in the Hub service environment (while global
+`FL_WIRE_REMOTE_CONTROL` is enabled) and restart the Hub to opt in for bound resumes; fresh
+hosted launches carrying `--prompt-interactive` omit `--remote-control` so startup hydration
+cannot race conversation creation. A disabled global setting (`FL_WIRE_REMOTE_CONTROL=0`)
+disables Remote Control for all vendors. FerroDeck can still deliver ordinary prompts to
 an explicitly registered hosted Antigravity conversation. See
 [Remote Control settings](../permissions.md#antigravity-remote-control) for the full configuration.
 

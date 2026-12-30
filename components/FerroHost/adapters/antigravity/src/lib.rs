@@ -1,6 +1,7 @@
 //! Antigravity's native model catalog, terminal launch and CLI version policy.
 
 mod catalog;
+mod cli_models;
 mod hosted_launch;
 mod mcp;
 

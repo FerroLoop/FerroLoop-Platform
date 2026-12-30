@@ -767,3 +767,64 @@ fn agy_steps_responses_parse_under_steps_and_trajectory_steps() {
     assert!(parse_agy_generator_model(r#"{"steps":[]}"#).is_none());
     assert!(parse_agy_generator_model("{}").is_none());
 }
+
+#[test]
+fn agy_xhigh_and_unsuffixed_models_preserve_native_ids_and_parse_settings_changes() {
+    assert!(is_effort("xhigh"));
+    assert_eq!(
+        split_agy_thinking_suffix("gemini-helium-xhigh"),
+        ("gemini-helium".to_owned(), Some("xhigh".to_owned()))
+    );
+    assert_eq!(
+        agy_cli_model_id("gemini-helium-xhigh", None),
+        "gemini-helium-xhigh"
+    );
+    assert_eq!(
+        agy_cli_model_id("gemini-helium", Some("XHIGH")),
+        "gemini-helium-xhigh"
+    );
+    assert_eq!(
+        agy_cli_model_id("gemini-pro-orchestrator-neon", None),
+        "gemini-pro-orchestrator-neon"
+    );
+    assert_eq!(
+        agy_cli_model_id("gemini-pro-orchestrator", Some("high")),
+        "gemini-pro-orchestrator"
+    );
+    assert!(has_double_thinking_suffix("gemini-helium-xhigh-medium"));
+    assert!(has_double_thinking_suffix("gemini-4-neon-high-low"));
+    assert!(!has_double_thinking_suffix("gemini-helium-xhigh"));
+    assert!(!has_double_thinking_suffix("gemini-pro-orchestrator-neon"));
+
+    let xhigh_notice = "<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini Helium (XHigh).\n</USER_SETTINGS_CHANGE>";
+    assert_eq!(
+        parse_settings_notice(xhigh_notice).as_deref(),
+        Some("gemini-helium-xhigh")
+    );
+    let orchestrator_notice = "<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from Gemini Neon (XHigh) to Orchestrator (Neon).\n</USER_SETTINGS_CHANGE>";
+    assert_eq!(
+        parse_settings_notice(orchestrator_notice).as_deref(),
+        Some("gemini-pro-orchestrator-neon")
+    );
+    let carbon_orch = "<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Orchestrator (Carbon).\n</USER_SETTINGS_CHANGE>";
+    assert_eq!(
+        parse_settings_notice(carbon_orch).as_deref(),
+        Some("gemini-pro-orchestrator")
+    );
+
+    let config = parse_model_config(
+        r#"{
+            "clientModelConfigs": [
+                {"label":"Gemini Helium (XHigh)","modelId":"gemini-helium-xhigh","modelOrAlias":{"model":"MODEL_PLACEHOLDER_M501"}},
+                {"label":"Orchestrator (Neon)","modelId":"gemini-pro-orchestrator-neon","modelOrAlias":{"model":"MODEL_PLACEHOLDER_M502"}}
+            ]
+        }"#,
+    )
+    .expect("config parses");
+    let helium = resolve_agy_model_info(&config, Some("MODEL_PLACEHOLDER_M501"));
+    assert_eq!(helium.model.as_deref(), Some("gemini-helium"));
+    assert_eq!(helium.thinking_level.as_deref(), Some("xhigh"));
+    let orch = resolve_agy_model_info(&config, Some("Orchestrator (Neon)"));
+    assert_eq!(orch.model.as_deref(), Some("gemini-pro-orchestrator-neon"));
+    assert_eq!(orch.thinking_level, None);
+}

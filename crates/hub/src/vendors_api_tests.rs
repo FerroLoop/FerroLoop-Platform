@@ -676,7 +676,7 @@ fn a_panicking_adapter_is_a_failure_and_frees_the_flight() {
 }
 
 #[test]
-fn context_deadline_is_the_request_wait() {
+fn context_deadline_is_the_call_deadline() {
     let clock = Clock::new();
     let cache = Arc::new(CatalogCache::with_wait(Duration::from_secs(5)));
     let remaining = Arc::new(Mutex::new(None));
@@ -687,7 +687,10 @@ fn context_deadline_is_the_request_wait() {
     });
     cache.serve(vendor, inputs(), clock.at(0), false).unwrap();
     let remaining = remaining.lock().unwrap().unwrap();
-    assert!(remaining > Duration::ZERO && remaining <= Duration::from_secs(5));
+    assert!(
+        remaining > Duration::from_secs(5) && remaining <= CALL_DEADLINE,
+        "expected remaining within (5s, CALL_DEADLINE={CALL_DEADLINE:?}], got {remaining:?}"
+    );
 }
 
 #[test]
@@ -1633,4 +1636,40 @@ fn a_failed_re_read_of_a_live_permission_list_shows_at_once() {
     assert_eq!(model_of(&served), "good");
     assert!(served.stale);
     assert_eq!(served.failure.unwrap().kind, "transport");
+}
+
+#[test]
+fn background_call_deadline_exceeds_request_wait_for_live_cli_discovery() {
+    let clock = Clock::new();
+    let observed_budget = Arc::new(Mutex::new(None));
+    let capture = Arc::clone(&observed_budget);
+    let observed = clock.wall;
+    let vendor = fake("antigravity", move |_, cx| {
+        let remaining = cx.deadline.saturating_duration_since(Instant::now());
+        *capture.lock().unwrap() = Some(remaining);
+        std::thread::sleep(Duration::from_millis(60));
+        Ok(catalog(
+            "gemini-helium",
+            live(observed, Duration::from_secs(900)),
+        ))
+    });
+    let cache = Arc::new(CatalogCache::with_wait(Duration::from_millis(20)));
+    let first = cache
+        .serve(vendor.clone(), inputs(), clock.at(0), false)
+        .unwrap();
+    assert_eq!(model_of(&first), "built-in-model");
+    assert!(first.stale);
+    assert!(cache.wait_idle("antigravity", Duration::from_secs(5)));
+
+    let budget = observed_budget.lock().unwrap().expect("adapter called");
+    assert!(
+        budget > REQUEST_WAIT,
+        "background adapter deadline should exceed REQUEST_WAIT, got {budget:?}"
+    );
+    let second = cache
+        .serve(vendor.clone(), inputs(), clock.at(1), false)
+        .unwrap();
+    assert_eq!(model_of(&second), "gemini-helium");
+    assert!(!second.stale);
+    assert_eq!(second.failure, None);
 }

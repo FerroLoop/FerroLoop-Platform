@@ -1,9 +1,11 @@
 use ferrohost_antigravity_model_evidence::{DEFAULT_EFFORT, EFFORTS, MEDIUM_ONLY_MODEL};
 use ferrohost_contracts::{
-    Adapter, AdapterDescriptor, Catalog, CatalogPermissionMetadata, ColourToken, EffortOption,
-    ModelOption, PermissionAxis, Posture, Provenance, SandboxChoice, TailoredPermissionPreset,
-    TailoredPresetNote, VendorCatalog,
+    Adapter, AdapterDescriptor, Catalog, CatalogContext, CatalogPermissionMetadata, ColourToken,
+    EffortOption, ModelOption, PermissionAxis, Posture, Provenance, SandboxChoice,
+    TailoredPermissionPreset, TailoredPresetNote, VendorAdapterError, VendorCatalog,
 };
+
+use crate::cli_models::{query_cli_models, resolve_binary_from_context};
 
 const BUILT_IN_MODELS: [&str; 5] = [
     "gemini-4-argon",
@@ -78,6 +80,22 @@ impl Catalog for AntigravityCatalogAdapter {
             permission_source: Provenance::built_in(),
         }
     }
+
+    fn catalog(&self, cx: &CatalogContext<'_>) -> Result<VendorCatalog, VendorAdapterError> {
+        let Some(binary) = resolve_binary_from_context(cx) else {
+            return Ok(self.built_in());
+        };
+        let discovered = query_cli_models(&binary, cx.home, cx.deadline)
+            .map_err(|error| error.into_catalog_error())?;
+        let catalog = discovered.to_vendor_catalog();
+        catalog
+            .validate()
+            .map_err(|_| VendorAdapterError::Protocol {
+                vendor: self.vendor_id().to_owned(),
+                reason: "antigravity CLI model list gave an invalid catalog".to_owned(),
+            })?;
+        Ok(catalog)
+    }
 }
 
 fn built_in_model(id: &str) -> ModelOption {
@@ -149,6 +167,7 @@ mod tests {
                     ("low", Some("Low")),
                     ("medium", Some("Medium")),
                     ("high", Some("High")),
+                    ("xhigh", Some("Extra high")),
                 ]
             };
             assert_eq!(
@@ -170,15 +189,72 @@ mod tests {
     }
 
     #[test]
-    fn catalog_returns_the_built_in_answer_without_vendor_access() {
+    fn catalog_returns_the_built_in_answer_when_no_cli_is_present() {
         let adapter = AntigravityCatalogAdapter;
         let context = CatalogContext::new(
             Some(Path::new("unused-vendor-home")),
-            &|_| panic!("the built-in catalog does not read the environment"),
-            Instant::now(),
+            &|_| None,
+            Instant::now() + std::time::Duration::from_secs(2),
         );
         assert!(!adapter.reads_vendor_files());
         assert_eq!(adapter.catalog(&context).unwrap(), adapter.built_in());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn catalog_discovers_live_models_including_xhigh_and_unsuffixed_orchestrators() {
+        use ferrohost_contracts::CatalogSource;
+        use std::ffi::OsString;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let dir = crate::cli_models::TestDir::new("catalog");
+        let script = dir.path().join("agy");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             test \"$1\" = --no-server -a \"$2\" = models || exit 2\n\
+             printf 'gemini-helium-xhigh\\tGemini Helium (XHigh)\\n'\n\
+             printf 'gemini-helium-high\\tGemini Helium (High)\\n'\n\
+             printf 'gemini-4-carbon-low\\tGemini Carbon (Low)\\n'\n\
+             printf 'gemini-pro-orchestrator-neon\\tOrchestrator (Neon)\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let adapter = AntigravityCatalogAdapter;
+        let env =
+            |key: &str| (key == "FL_WIRE_AGY_BIN").then(|| OsString::from(script.as_os_str()));
+        let context = CatalogContext::new(
+            Some(dir.path()),
+            &env,
+            Instant::now() + Duration::from_secs(5),
+        );
+        let catalog = adapter.catalog(&context).unwrap();
+        assert_eq!(catalog.models_source.source, CatalogSource::Live);
+        assert_eq!(
+            catalog
+                .models
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "gemini-helium",
+                "gemini-4-carbon",
+                "gemini-pro-orchestrator-neon"
+            ]
+        );
+        assert_eq!(
+            catalog.models[0]
+                .efforts
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            ["high", "xhigh"]
+        );
+        assert!(catalog.models[2].efforts.is_empty());
+        assert!(!catalog.models[2].effort_required);
+        assert_eq!(catalog.models[2].default_effort, None);
     }
 
     #[test]
@@ -188,6 +264,18 @@ mod tests {
             ("  \t", Some("low"), ""),
             ("  Gemini-4-Argon-Low  ", None, "gemini-4-argon-low"),
             ("argon-4.0-low", Some(" HIGH "), "gemini-4-argon-high"),
+            ("gemini-helium-xhigh", None, "gemini-helium-xhigh"),
+            ("gemini-helium", Some("XHIGH"), "gemini-helium-xhigh"),
+            (
+                "gemini-pro-orchestrator-neon",
+                None,
+                "gemini-pro-orchestrator-neon",
+            ),
+            (
+                "gemini-pro-orchestrator",
+                Some("high"),
+                "gemini-pro-orchestrator",
+            ),
             ("gemini-4.0-argon", Some("unknown"), "gemini-4-argon-medium"),
             (
                 "gemini-3.8-flash-low",
@@ -206,10 +294,16 @@ mod tests {
     fn thinking_suffix_parsing_preserves_unknown_and_empty_bases() {
         let cases = [
             ("gemini-4-argon-high", "gemini-4-argon", Some("high")),
+            ("gemini-helium-xhigh", "gemini-helium", Some("xhigh")),
             (
                 "gemini-3.8-flash-medium",
                 "gemini-3.8-flash",
                 Some("medium"),
+            ),
+            (
+                "gemini-pro-orchestrator-neon",
+                "gemini-pro-orchestrator-neon",
+                None,
             ),
             ("future-model-low", "future-model", Some("low")),
             ("future-model", "future-model", None),
