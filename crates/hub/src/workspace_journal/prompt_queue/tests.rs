@@ -266,3 +266,41 @@ fn competing_writer_or_duplicate_image_cannot_replace_accepted_work() {
     assert!(!invalid.queue_available());
     assert!(invalid.session_queue("native").is_empty());
 }
+
+#[test]
+fn stale_and_failed_recovery_never_publish_an_empty_queue() {
+    use crate::{HttpRequest, handle_http_request};
+    let dir = TempDir::new().unwrap();
+    let new_hub = || crate::tests::test_hub_state_at(&dir, dir.path(), dir.path());
+    let active = new_hub();
+    let stale = new_hub();
+    enqueue(&active, "native", "one");
+    let unavailable = new_hub();
+    let logs = dir
+        .path()
+        .join(".gemini/antigravity-cli/brain/native/.system_generated/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(logs.join("transcript.jsonl"), concat!(
+        r#"{"step_index":0,"type":"USER_INPUT","content":"hello","created_at":"2026-10-27T16:00:00Z"}"#,
+        "\n",
+    )).unwrap();
+    for state in [&stale, &unavailable] {
+        let get = |path: &str| {
+            handle_http_request(
+                state,
+                &HttpRequest::new("GET", path)
+                    .with_header("Authorization", "Bearer owner-tok-secret"),
+            )
+        };
+        assert_eq!(get("/api/v1/sessions/native/queue").status, 503);
+        assert_eq!(get("/api/v1/doctor/prompt-queue").status, 503);
+        for (session, expected) in [("native", 200), ("missing", 503)] {
+            let response = get(&format!("/api/v1/sessions/{session}/transcript"));
+            let body = response.json_value().unwrap();
+            assert_eq!(response.status, expected, "{body}");
+            for field in ["queue", "queue_epoch", "in_flight_unconfirmed", "is_busy"] {
+                assert!(body.get(field).is_none(), "{field}: {body}");
+            }
+        }
+    }
+}

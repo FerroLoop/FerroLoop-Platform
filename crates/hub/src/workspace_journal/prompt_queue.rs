@@ -222,7 +222,7 @@ impl PromptQueueState {
     }
 
     pub(crate) fn queue_available(&self) -> bool {
-        !self.journal.failed
+        !self.journal.failed && self.journal.current_writer()
     }
 
     /// The caller holds the queue mutex through publication. Once a write fails,

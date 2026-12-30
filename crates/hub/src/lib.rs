@@ -2077,7 +2077,7 @@ impl HubState {
         codex_queue_verified: bool,
     ) -> Option<DirectPromptDecision<'a>> {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.queue_available() || !guard.journal.current_writer() {
+        if !guard.queue_available() {
             return Some(DirectPromptDecision::QueueRefused(
                 DirectQueueRefusal::Unavailable,
             ));
@@ -2639,59 +2639,97 @@ impl HubState {
 
     /// Clearing a session cannot erase an in-progress or uncertain delivery.
     pub fn clear_session_prompt_queue(&self, session_key: &str) {
-        self.clear_session_prompt_queue_entries(session_key, true);
+        self.clear_session_prompt_queue_entries(&BTreeSet::from([session_key]), true);
     }
 
     /// Remodel invalidates bound Claude drafts by original persona and admission.
     pub(crate) fn clear_legacy_session_prompt_queue(&self, session_key: &str) {
-        self.clear_session_prompt_queue_entries(session_key, false);
+        self.clear_session_prompt_queue_entries(&BTreeSet::from([session_key]), false);
     }
 
-    fn clear_session_prompt_queue_entries(&self, session_key: &str, include_bound_claude: bool) {
-        let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        let had_queue = guard.queues.contains_key(session_key);
-        if include_bound_claude
-            && let Some(reservation) = guard.direct_park_reservations.get_mut(session_key)
-        {
-            reservation.invalidated = true;
+    /// Native rewind must retain pending prompts until it succeeds. Before the
+    /// call, prove we can still write the unchanged image under the reset claim.
+    fn preflight_queue_clear(&self, keys: &BTreeSet<&str>) -> bool {
+        let Ok(mut guard) = self.prompt_queues.lock() else {
+            return false;
+        };
+        guard.queue_available()
+            && (!keys.iter().any(|key| guard.queues.contains_key(*key)) || guard.checkpoint())
+    }
+
+    /// A reset can address the same session by several names. Commit all affected
+    /// queues together before invalidating any process-local state or notifying Deck.
+    fn clear_session_prompt_queue_entries(
+        &self,
+        keys: &BTreeSet<&str>,
+        include_bound_claude: bool,
+    ) -> bool {
+        let Ok(mut guard) = self.prompt_queues.lock() else {
+            return false;
+        };
+        if !guard.queue_available() {
+            return false;
         }
-        if let Some(queue) = guard.queues.get_mut(session_key) {
-            let mut invalidated = Vec::new();
-            queue.retain_mut(|item| {
-                if item.claude_binding.is_some() {
-                    if include_bound_claude && item.invalidate_claude_target() {
-                        invalidated.push(item.id.clone());
+        let originals: Vec<_> = keys
+            .iter()
+            .filter_map(|&key| guard.queues.get(key).map(|items| (key, items.clone())))
+            .collect();
+        let mut archived = Vec::new();
+        let mut invalidated = Vec::new();
+        let probes = guard.composer_hold_probes.clone();
+        for &(key, _) in &originals {
+            if let Some(queue) = guard.queues.get_mut(key) {
+                queue.retain_mut(|item| {
+                    if item.claude_binding.is_some() {
+                        if include_bound_claude && item.invalidate_claude_target() {
+                            invalidated.push(item.id.clone());
+                        }
+                        return true;
                     }
-                    return true;
-                }
-                if item.delivery_state == QueuedDeliveryState::Pending {
-                    invalidated.push(item.id.clone());
-                    return false;
-                }
-                true
-            });
-            if queue.is_empty() {
-                guard.queues.remove(session_key);
+                    if item.delivery_state == QueuedDeliveryState::Pending {
+                        invalidated.push(item.id.clone());
+                        return false;
+                    }
+                    true
+                });
             }
-            for id in invalidated {
-                guard.composer_hold_probes.remove(&id);
+            if guard.archive_refused_claude_drafts(key) {
+                archived.push(key);
             }
         }
-        let archived = guard.archive_refused_claude_drafts(session_key);
-        if had_queue {
-            guard.checkpoint();
+        if !originals.is_empty() && !guard.checkpoint() {
+            for (key, items) in originals {
+                for item in &items {
+                    guard.refused_claude_drafts.remove(&item.id);
+                }
+                guard.queues.insert(key.to_owned(), items);
+            }
+            guard.composer_hold_probes = probes;
+            return false;
         }
-        if archived {
-            self.broadcast_queue_invalidation(session_key, None);
+        for id in invalidated {
+            guard.composer_hold_probes.remove(&id);
         }
-        if include_bound_claude
-            || !guard
-                .in_flight
-                .get(session_key)
-                .is_some_and(|flight| flight.require_observed_completion)
-        {
-            guard.in_flight.remove(session_key);
+        for &key in keys {
+            if include_bound_claude
+                && let Some(reservation) = guard.direct_park_reservations.get_mut(key)
+            {
+                reservation.invalidated = true;
+            }
+            if include_bound_claude
+                || !guard
+                    .in_flight
+                    .get(key)
+                    .is_some_and(|flight| flight.require_observed_completion)
+            {
+                guard.in_flight.remove(key);
+            }
         }
+        drop(guard);
+        for key in archived {
+            self.broadcast_queue_invalidation(key, None);
+        }
+        true
     }
 
     pub fn remove_queued_prompt(
