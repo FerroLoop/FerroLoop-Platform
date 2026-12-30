@@ -75,6 +75,7 @@ impl Drop for CleanEnv {
 }
 
 fn hub(tmp: &TempDir, with_ui: bool) -> HubState {
+    crate::tests::private_workspace(tmp);
     let ui = tmp.path().join("ui");
     fs::create_dir_all(&ui).unwrap();
     HubState::new(HubServerConfig {

@@ -20,6 +20,7 @@ const OWNER: &str = "Bearer owner-tok-secret";
 /// A hub whose home is `tmp`: one Antigravity session for `ferris` with `turns` turns, and a
 /// store with two projects and three attempts.
 pub(crate) fn hub_with_ferris(tmp: &TempDir, turns: usize) -> HubState {
+    crate::tests::private_workspace(tmp);
     let state = HubState::new(HubServerConfig {
         listen: "127.0.0.1:0".into(),
         store_path: tmp.path().join("store.redb"),

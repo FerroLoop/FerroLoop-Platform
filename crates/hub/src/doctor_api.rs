@@ -220,6 +220,9 @@ pub(crate) fn handle_prompt_queue(state: &HubState, authority: &HubAuthority) ->
     let Ok(guard) = state.prompt_queues.lock() else {
         return HttpResponse::json(503, json!({ "error": "prompt queue evidence unavailable" }));
     };
+    if !guard.queue_available() {
+        return HttpResponse::json(503, json!({ "error": "prompt queue evidence unavailable" }));
+    }
     let now = Instant::now();
     let age_ms = |since| u64::try_from(now.checked_duration_since(since)?.as_millis()).ok();
     let queue: Vec<_> = guard

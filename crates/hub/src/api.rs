@@ -5916,6 +5916,18 @@ fn handle_dynamic_api_routes(
                         state.session_in_flight_unconfirmed(&canonical_id),
                     )
                 };
+                // A stale Hub can still serve transcript text, but cannot
+                // attest to an empty FIFO or a completed submission.
+                let attach_queue = |body: &mut Value| {
+                    if state.queue_available() {
+                        body["is_busy"] = json!(is_busy);
+                        body["in_flight_unconfirmed"] = json!(in_flight_unconfirmed);
+                        body["queue"] = json!(queue);
+                        body["queue_epoch"] = json!(state.queue_epoch);
+                    } else {
+                        body["queue_unavailable"] = json!(true);
+                    }
+                };
                 let all_turns = match all_observation {
                     TranscriptObservation::Observed(turns) => turns,
                     unavailable => {
@@ -5924,17 +5936,12 @@ fn handle_dynamic_api_routes(
                             TranscriptObservation::NoSource => "source_not_available",
                             TranscriptObservation::Observed(_) => unreachable!(),
                         };
-                        return HttpResponse::json(
-                            503,
-                            json!({
-                                "code": "transcript_unavailable",
-                                "reason": reason,
-                                "is_busy": is_busy,
-                                "in_flight_unconfirmed": in_flight_unconfirmed,
-                                "queue": queue,
-                                "queue_epoch": state.queue_epoch,
-                            }),
-                        );
+                        let mut body = json!({
+                            "code": "transcript_unavailable",
+                            "reason": reason,
+                        });
+                        attach_queue(&mut body);
+                        return HttpResponse::json(503, body);
                     }
                 };
                 let total_turns = all_turns.len();
@@ -5969,13 +5976,10 @@ fn handle_dynamic_api_routes(
                     "session_id": session_id,
                     "turns": turns,
                     "total_turns": total_turns,
-                    "is_busy": is_busy,
-                    "in_flight_unconfirmed": in_flight_unconfirmed,
-                    "queue": queue,
-                    "queue_epoch": state.queue_epoch,
                     "context_usage": context_usage,
                     "quota_usage": quota_usage,
                 });
+                attach_queue(&mut body);
                 if let Some(resolved_session_id) = resolved_session_id {
                     body["resolved_session_id"] = json!(resolved_session_id);
                 }
@@ -5990,6 +5994,9 @@ fn handle_dynamic_api_routes(
                 return HttpResponse::json(200, body);
             }
             ("GET", "queue") => {
+                if !state.queue_available() {
+                    return queue_unavailable(&session_id);
+                }
                 if let Ok((vendor, persona)) = fl_wire::identity::parse_hosted_identity(&session_id)
                     && vendor == ANTIGRAVITY_VENDOR
                 {
@@ -6024,6 +6031,9 @@ fn handle_dynamic_api_routes(
                         &legacy,
                         draft_persona.as_deref(),
                     );
+                    if !state.queue_available() {
+                        return queue_unavailable(&session_id);
+                    }
                     return HttpResponse::json(
                         200,
                         json!({
@@ -6049,6 +6059,9 @@ fn handle_dynamic_api_routes(
                     authority.is_owner(),
                 );
                 let is_busy = state.is_session_busy_released(&canonical_id);
+                if !state.queue_available() {
+                    return queue_unavailable(&session_id);
+                }
                 return HttpResponse::json(
                     200,
                     json!({
@@ -7755,6 +7768,9 @@ pub fn drain_ready_session_queues(state: &HubState) {
 }
 
 fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
+    if !state.queue_available() {
+        return;
+    }
     let keys = state.queued_session_keys();
     if keys.is_empty() {
         return;
@@ -7770,6 +7786,12 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
         // Keep the discovered path across the dispatch: if the file disappears before
         // the post-send observation, it is unknown rather than a new empty transcript.
         let head = state.session_queue(&session_id).into_iter().next();
+        if head
+            .as_ref()
+            .is_some_and(crate::QueuedOperatorPrompt::is_recovered)
+        {
+            continue;
+        }
         if head
             .as_ref()
             .and_then(|item| item.intended_codex_thread_id.as_deref())
@@ -8015,6 +8037,15 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                 Some(&mut claim),
             );
             let completed_queue = complete_operator_queue_item(state, &item, &delivery_res, true);
+            if !state.queue_available() {
+                // Drop the unfinished claim with its uncertainty intact.
+                state.broadcast(
+                    "session",
+                    "queue_updated",
+                    json!({"session_id": item.session_id}),
+                );
+                return;
+            }
             #[cfg(test)]
             AFTER_QUEUE_FINISH.with(|hook| {
                 if let Some(f) = hook.borrow_mut().take() {
@@ -8238,6 +8269,9 @@ fn handle_post_queued_prompt_send_now(
         false,
     );
     let Some((item, mut claim)) = claimed else {
+        if !state.queue_available() {
+            return queue_unavailable(&canonical_id);
+        }
         let draft_persona = queue_view_persona(raw_session_id, target_persona.as_deref());
         if authority.is_owner()
             && state
@@ -8310,6 +8344,18 @@ fn handle_post_queued_prompt_send_now(
             | OperatorPromptError::Steer(CodexSteerError::Refused { .. }))
     ) || matches!(&delivery_res, Err(OperatorPromptError::Push(PushError::NotConnected(message) | PushError::Failed(message))) if message.contains("re-register and resubmit"));
     let completed_queue = complete_operator_queue_item(state, &item, &delivery_res, false);
+    if !state.queue_available() {
+        return HttpResponse::json(
+            503,
+            json!({
+                "session_id": canonical_id,
+                "prompt_id": item.id,
+                "error": "Queue settlement failed. Check the original conversation before taking action.",
+                "code": "queue_settlement_unconfirmed",
+                "delivery_unconfirmed": true,
+            }),
+        );
+    }
     // Owner Send Now can renew the bounded retry budget of an exact held target.
     if !refused && state.is_composer_held_prompt(&queue_key, prompt_id) {
         state.reset_composer_hold_probe(prompt_id, stamp::now().unix_millis() as i64);
@@ -8453,6 +8499,9 @@ fn handle_patch_queued_prompt(
         return oversized_queued_prompt_refusal(&canonical_id);
     };
     let Some((item, queue)) = updated else {
+        if !state.queue_available() {
+            return queue_unavailable(&canonical_id);
+        }
         return HttpResponse::json(404, json!({ "error": "queued prompt not found" }));
     };
 
@@ -8522,6 +8571,9 @@ fn handle_delete_queued_prompt(
             .map(|(item, queue)| (item, Some(queue)))
     });
     let Some((item, queue)) = removed else {
+        if !state.queue_available() {
+            return queue_unavailable(&canonical_id);
+        }
         return HttpResponse::json(404, json!({ "error": "queued prompt not found" }));
     };
 
@@ -8587,8 +8639,18 @@ fn handle_delete_queued_prompt(
     HttpResponse::json(200, response)
 }
 
+fn queue_unavailable(session: &str) -> HttpResponse {
+    operator_prompt_refusal(
+        session,
+        503,
+        "queue_unavailable",
+        "Prompt queue storage is unavailable. Check the original conversation and restore the queue before retrying.",
+    )
+}
+
 fn direct_prompt_queue_refusal(session: &str, error: crate::DirectQueueRefusal) -> HttpResponse {
     match error {
+        crate::DirectQueueRefusal::Unavailable => queue_unavailable(session),
         crate::DirectQueueRefusal::PromptTooLarge => oversized_queued_prompt_refusal(session),
         crate::DirectQueueRefusal::Codex(refusal) => {
             operator_prompt_refusal(session, 409, refusal.code(), &refusal.to_string())
@@ -9259,9 +9321,15 @@ fn handle_post_session_prompt(
             cleanup_undelivered_attachments();
             return oversized_queued_prompt_refusal(&canonical_session_id);
         }
-        let (item, queue) = claim.park_claude_prompt(input, reason.clone(), stream.clone());
+        let parked = claim.park_claude_prompt(input, reason.clone(), stream.clone());
         claim.finish();
-        return operator_prompt_queued(state, &item, &queue, None);
+        return match parked {
+            Ok((item, queue)) => operator_prompt_queued(state, &item, &queue, None),
+            Err(error) => {
+                cleanup_undelivered_attachments();
+                direct_prompt_queue_refusal(&canonical_session_id, error)
+            }
+        };
     }
     let codex_tracked = codex_evidence.handle_prompt_flight(
         state,
@@ -9735,12 +9803,24 @@ fn reset_target_refused() -> (u16, Value) {
     )
 }
 
-fn clear_reset_queue_state(state: &HubState, keys: impl IntoIterator<Item = impl AsRef<str>>) {
-    for key in keys {
-        let key = key.as_ref();
-        state.clear_session_prompt_queue(key);
+fn reset_queue_unavailable() -> (u16, Value) {
+    (
+        503,
+        json!({
+            "code": "queue_unavailable",
+            "error": "Restore the operator queue before resetting this session.",
+        }),
+    )
+}
+
+fn clear_reset_queue_state(state: &HubState, keys: &BTreeSet<&str>) -> Result<(), (u16, Value)> {
+    if !state.clear_session_prompt_queue_entries(keys, true) {
+        return Err(reset_queue_unavailable());
+    }
+    for &key in keys {
         state.clear_session_model_override(key);
     }
+    Ok(())
 }
 
 fn persisted_antigravity_reset_hold(
@@ -9926,6 +10006,9 @@ fn antigravity_queue_response(
     is_busy: bool,
     in_flight_unconfirmed: bool,
 ) -> HttpResponse {
+    if !state.queue_available() {
+        return queue_unavailable(session_id);
+    }
     HttpResponse::json(
         200,
         json!({
@@ -10209,6 +10292,11 @@ fn dispatch_antigravity_reset(
                             }),
                         ),
                     })?;
+            let keys = BTreeSet::from(keys);
+            if !state.preflight_queue_clear(&keys) {
+                claim.finish(None);
+                return Err(reset_queue_unavailable());
+            }
             // The route lock fences registration while the write-ahead hold commits.
             // A process exit at any later boundary leaves a conservative hold.
             let persisted = state.try_open_lifecycle_store().and_then(|store| {
@@ -10242,8 +10330,14 @@ fn dispatch_antigravity_reset(
                 Ok(())
                     | Err(SessionResetError::TranscriptRepair(_)
                         | SessionResetError::ReforgeAfterReset(_))
-            ) {
-                clear_reset_queue_state(state, BTreeSet::from(keys));
+            ) && clear_reset_queue_state(state, &keys).is_err()
+            {
+                // Native rewind has already committed. Retain the durable
+                // write-ahead hold until the queue can be reconciled.
+                claim.finish(Some(AntigravityResetHold::Unconfirmed));
+                return Ok(Err(HubResetError::EvidenceUnconfirmed {
+                    reset_confirmed: true,
+                }));
             }
             let finalized = state
                 .open_store()
@@ -10347,6 +10441,11 @@ fn reset_session_with_prompt(
     let reset = if let Some(observed) = &antigravity_registration {
         dispatch_antigravity_reset(state, observed, canonical_id, raw_session_id, dispatch)?
     } else {
+        let mut keys = BTreeSet::from_iter(
+            [Some(canonical_id), Some(raw_session_id), persona]
+                .into_iter()
+                .flatten(),
+        );
         let reset_claim = if let fl_wire::identity::VendorRoute::Claude { session_id, .. } = &route
         {
             let Some(claim) = state.claim_claude_clear(session_id, raw_session_id) else {
@@ -10357,19 +10456,17 @@ fn reset_session_with_prompt(
                     }),
                 ));
             };
-            state.clear_session_prompt_queue(session_id);
+            keys.insert(session_id.as_str());
             Some(claim)
         } else {
             None
         };
-        clear_reset_queue_state(
-            state,
-            BTreeSet::from_iter(
-                [Some(canonical_id), Some(raw_session_id), persona]
-                    .into_iter()
-                    .flatten(),
-            ),
-        );
+        if let Err(error) = clear_reset_queue_state(state, &keys) {
+            if let Some(claim) = reset_claim {
+                claim.finish();
+            }
+            return Err(error);
+        }
         let result = dispatch();
         if let Some(claim) = reset_claim {
             claim.finish();
@@ -16067,6 +16164,64 @@ mod council_guidance_tests {
     }
 
     #[test]
+    fn failed_queue_clear_prevents_reset_and_preserves_aliases_across_restart() {
+        use fl_wire::identity::{RouteTable, VendorRoute};
+        let tmp = TempDir::new().unwrap();
+        let new_hub = || crate::tests::test_hub_state_at(&tmp, tmp.path(), tmp.path());
+        let state = new_hub();
+        let sock = tmp.path().join("webhook.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut routes = RouteTable::default();
+        routes.upsert(
+            "ada",
+            VendorRoute::Webhook { socket_path: sock },
+            stamp::now(),
+        );
+        routes.save(Some(&state.route_files().primary())).unwrap();
+        let keys = ["webhook-ada", "raw", "ada"];
+        let ids = keys.map(|key| {
+            state.set_session_model_override(
+                key,
+                session_actions::ModelOverride::new("keep".into(), None),
+            );
+            state
+                .enqueue_session_prompt(
+                    key,
+                    Some("ada".into()),
+                    key.into(),
+                    key.into(),
+                    "owner".into(),
+                    vec![],
+                )
+                .0
+                .id
+        });
+        let blocker = tmp.path().join("store.fls.operator-queue/write.tmp");
+        fs::create_dir(&blocker).unwrap();
+        let error =
+            reset_session(&state, "owner", keys[1], keys[0], Some(keys[2]), "clear").unwrap_err();
+        assert_eq!(error.0, 503);
+        assert_eq!(error.1["code"], "queue_unavailable");
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        for (key, id) in keys.into_iter().zip(&ids) {
+            assert_eq!(&state.session_queue(key)[0].id, id);
+            assert!(state.session_model_override(key).is_some());
+        }
+        drop(state);
+        fs::remove_dir(&blocker).unwrap();
+        let restarted = new_hub();
+        for (key, id) in keys.into_iter().zip(&ids) {
+            let row = restarted.session_queue(key).pop().unwrap();
+            assert_eq!(&row.id, id);
+            assert!(row.retained_as_draft);
+        }
+    }
+
+    #[test]
     fn unsupported_clear_refuses_before_queue_model_or_route_mutation() {
         use fl_wire::identity::{RouteTable, VendorRoute};
         let tmp = TempDir::new().unwrap();
@@ -16489,6 +16644,7 @@ mod council_guidance_tests {
         ];
         for (code, confirmed, expected_hold, result) in cases {
             let tmp = TempDir::new().unwrap();
+            crate::tests::private_workspace(&tmp);
             let config = || HubServerConfig {
                 store_path: tmp.path().join("store.redb"),
                 repo_root: tmp.path().into(),
@@ -17317,6 +17473,7 @@ default_target = "session:{native}"
     fn antigravity_hosted_alias_reads_wire_registration_before_discovery_expires() {
         const CHILD: &str = "FL_TEST_AGY_ALIAS_WARM_DISCOVERY";
         let tmp = TempDir::new().unwrap();
+        crate::tests::private_workspace(&tmp);
         if std::env::var_os(CHILD).is_none() {
             // Keep the shared cache and default home/runtime isolated from other tests.
             let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -17765,6 +17922,7 @@ default_target = "session:{native}"
         use fl_wire::identity::{RouteTable, VendorRoute};
 
         let tmp = TempDir::new().unwrap();
+        crate::tests::private_workspace(&tmp);
         let state = HubState::new(HubServerConfig {
             store_path: tmp.path().join("store.redb"),
             repo_root: tmp.path().into(),
@@ -19578,6 +19736,7 @@ mod claude_registration_binding_tests {
         ClaudeRegistrationBinding,
     ) {
         let tmp = tempfile::tempdir().unwrap();
+        crate::tests::private_workspace(&tmp);
         let path = tmp.path().join("routes.json");
         let pid = std::process::id();
         let entry = RouteEntry {
