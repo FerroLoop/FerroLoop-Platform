@@ -10826,6 +10826,12 @@ pub(crate) fn authorize_teardown<S: AgentRegistry + StateStore>(
     if let Some(record) = target.hosted.as_ref().filter(|r| r.supervisor_transfer) {
         return supervisor_transfer::authorize(store, env, record, caller);
     }
+    if env.spawn_runtime
+        && env.runtime.separate_vendor_units()
+        && let Some(record) = &target.hosted
+    {
+        NativeTeardown::verify_assignment(store, record)?;
+    }
     let policy = caller.registry_policy();
     if matches!(policy, AgentRegistrationPolicy::MemberOnly)
         && let Some(agent) = store.agent_by_name(&target.persona)?
@@ -11090,7 +11096,10 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
                     &record,
                     target,
                     files,
-                    presence.as_ref().map(|p| p.conversation_id()),
+                    presence
+                        .as_ref()
+                        .map(|p| p.conversation_id())
+                        .or_else(|| native.as_ref()?.pinned_id()),
                 )?
             } else {
                 None

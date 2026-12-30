@@ -110,7 +110,7 @@ pub fn recover_endpoint(
     None
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PresenceOwner {
     pid: u32,
     start_time: u64,

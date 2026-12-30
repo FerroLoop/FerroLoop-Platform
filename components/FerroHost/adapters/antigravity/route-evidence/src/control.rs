@@ -9,7 +9,7 @@ pub use crate::linux_owner::{NativeEndpointOwner, recover_endpoint};
 
 /// Local evidence for retiring a pending conversation. This does not establish
 /// registration or provide a control endpoint.
-#[derive(PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TeardownPresence {
     home: PathBuf,
     conversation_id: String,

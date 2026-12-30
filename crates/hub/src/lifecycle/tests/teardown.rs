@@ -10,6 +10,8 @@ struct NativeRuntime {
     host: HostInstance,
     current: RefCell<Option<StreamId>>,
     writable: Cell<bool>,
+    fail_before_stop: Cell<bool>,
+    leader_checks_left: Cell<Option<usize>>,
     interrupt_after_stop: Cell<bool>,
     replace_after_stop: bool,
     stopped: RefCell<Vec<StreamId>>,
@@ -29,6 +31,9 @@ impl SessionRuntime for NativeRuntime {
         id == self.owner && self.writable.get() && self.current.borrow().as_ref() == Some(stream)
     }
     fn resume_leader_pid(&self, _: &str, id: &str, stream: Option<&StreamId>) -> Option<u32> {
+        if let Some(left) = self.leader_checks_left.get() {
+            self.leader_checks_left.set(Some(left.checked_sub(1)?));
+        }
         self.owns_writable_host_stream(stream?, id)
             .then(std::process::id)
     }
@@ -50,6 +55,9 @@ impl SessionRuntime for NativeRuntime {
                 .ok_or_else(pending);
         };
         assert!(self.owns_writable_host_stream(stream, id));
+        if self.fail_before_stop.replace(false) {
+            return Err(pending());
+        }
         self.stopped.borrow_mut().push(stream.clone());
         self.current
             .replace(self.replace_after_stop.then(|| StreamId {
@@ -135,6 +143,8 @@ fn run_teardown(scenario: Scenario) {
         current: RefCell::new(Some(current.clone())),
         writable: Cell::new(!matches!(scenario, Scenario::Unwritable)),
         replace_after_stop: matches!(scenario, Scenario::ReplacedDuringStop),
+        fail_before_stop: Cell::new(false),
+        leader_checks_left: Cell::new(None),
         interrupt_after_stop: Cell::new(matches!(scenario, Scenario::Interrupted)),
         stopped: RefCell::new(Vec::new()),
     };
@@ -245,7 +255,7 @@ const CODEX: &str = ferrohost_codex_route_evidence::VENDOR_ID;
 fn save_stream(store: &MemStore, record: &HostedSessionRecord, stream: &StreamId) {
     let state = HostedRespawnState {
         exit_evidence: serde_json::from_value(serde_json::json!({
-            "launch": {"stream": stream, "generation": "original", "attempt": "Baseline"}
+            "launch": {"stream": stream, "generation": record.hydration_generation, "attempt": "Baseline"}
         }))
         .unwrap(),
         ..Default::default()
@@ -274,6 +284,8 @@ fn native_fixture(
         current: RefCell::new(Some(stream)),
         writable: Cell::new(true),
         replace_after_stop: false,
+        fail_before_stop: Cell::new(false),
+        leader_checks_left: Cell::new(None),
         interrupt_after_stop: Cell::new(false),
         stopped: RefCell::new(Vec::new()),
     };
@@ -285,8 +297,14 @@ mod pending {
     use super::*;
     use ferrohost_antigravity_route_evidence::{VENDOR_ID, compact_transcript_path};
 
+    const GENERATION: &str = "018c263a-cd8b-7890-8a64-000000000001";
+    // These fixtures share a real PID and mutate the kernel lock inventory.
+    static PRESENCE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn fixture(store: &MemStore, home: &Path) -> (HostedSessionRecord, NativeRuntime, PathBuf) {
         let (mut record, runtime) = native_fixture(store, VENDOR_ID, false);
+        record.hydration_generation = Some(GENERATION.into());
+        save_stream(store, &record, runtime.current.borrow().as_ref().unwrap());
         record.pid = Some(std::process::id());
         record.pid_start_time = fl_wire::identity::proc_start_time_ticks(std::process::id());
         persist_hosted_session(store, &record, "owner").unwrap();
@@ -309,6 +327,7 @@ mod pending {
 
     #[test]
     fn teardown_pending_inference_pins_only_the_owned_conversation_across_retry() {
+        let _fixture = PRESENCE.lock().unwrap_or_else(|err| err.into_inner());
         for interrupted in [false, true] {
             let store = MemStore::default();
             let home = TempDir::new().unwrap();
@@ -318,6 +337,9 @@ mod pending {
                 runtime: &runtime,
                 ..fake.env(home.path())
             };
+            if !interrupted {
+                register(&store, "ada", "ferroloop", AgentRole::Assistant);
+            }
             let lock = hold_agy_teardown_test_presence(home.path(), NATIVE_ID);
             let history = compact_transcript_path(home.path(), NATIVE_ID);
             std::fs::create_dir_all(history.parent().unwrap()).unwrap();
@@ -355,6 +377,7 @@ mod pending {
 
     #[test]
     fn teardown_pending_inference_rechecks_the_lock_before_persisting_or_stopping() {
+        let _fixture = PRESENCE.lock().unwrap_or_else(|err| err.into_inner());
         let store = MemStore::default();
         let home = TempDir::new().unwrap();
         let (record, runtime, path) = fixture(&store, home.path());
@@ -400,7 +423,166 @@ mod pending {
     }
 
     #[test]
+    fn teardown_pending_inference_retries_only_the_original_live_lock() {
+        let _fixture = PRESENCE.lock().unwrap_or_else(|err| err.into_inner());
+        for case in [
+            "unchanged",
+            "vacant",
+            "vacant after partial write",
+            "lost",
+            "replaced",
+            "switched",
+            "route removed",
+            "recast",
+        ] {
+            let store = MemStore::default();
+            let home = TempDir::new().unwrap();
+            let (record, runtime, path) = fixture(&store, home.path());
+            let fake = FakeRuntime::default();
+            let env = LifecycleEnv {
+                runtime: &runtime,
+                ..fake.env(home.path())
+            };
+            let original = hold_agy_teardown_test_presence(home.path(), NATIVE_ID);
+            let teardown = || {
+                let target = SessionTarget::resolve(&store, &record.session_id, None).unwrap();
+                teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {})
+            };
+            runtime.fail_before_stop.set(true);
+            assert!(matches!(teardown(), Err(LifecycleError::Conflict(_))));
+            assert_eq!(
+                hosted_status(&store, &record.session_id),
+                STATUS_DECOMMISSIONING
+            );
+            assert!(runtime.stopped.borrow().is_empty());
+            assert!(RouteTable::load(Some(&path)).get("ada").is_some());
+            let _new_lock = match case {
+                "lost" => {
+                    drop(original);
+                    None
+                }
+                "replaced" => {
+                    let lock = ferrohost_antigravity_route_evidence::control::presence_lock_path(
+                        home.path(),
+                        NATIVE_ID,
+                    )
+                    .unwrap();
+                    std::fs::remove_file(lock).unwrap();
+                    Some(hold_agy_teardown_test_presence(home.path(), NATIVE_ID))
+                }
+                "switched" => {
+                    drop(original);
+                    Some(hold_agy_teardown_test_presence(home.path(), OTHER_ID))
+                }
+                "vacant" | "vacant after partial write" => {
+                    // Recreate loss of the record update after saving the launch proof.
+                    if case == "vacant after partial write" {
+                        persist_hosted_session(&store, &record, "owner").unwrap();
+                    }
+                    drop(original);
+                    runtime.current.replace(None);
+                    None
+                }
+                "route removed" => {
+                    std::fs::remove_file(&path).unwrap();
+                    None
+                }
+                "recast" => {
+                    register(&store, "ada", "elsewhere", AgentRole::Assistant);
+                    None
+                }
+                _ => None,
+            };
+            let route_before = std::fs::read(&path).ok();
+            let result = teardown();
+            if matches!(case, "unchanged" | "vacant" | "vacant after partial write") {
+                assert_eq!(result.unwrap().runtime_stopped, case == "unchanged");
+                assert_eq!(
+                    hosted_status(&store, &record.session_id),
+                    STATUS_DECOMMISSIONED
+                );
+                continue;
+            }
+            assert!(
+                matches!(result, Err(LifecycleError::Conflict(_))),
+                "{case}: {result:?}"
+            );
+            assert!(runtime.stopped.borrow().is_empty());
+            assert!(runtime.current.borrow().is_some());
+            assert_eq!(std::fs::read(&path).ok(), route_before);
+            assert_eq!(
+                hosted_status(&store, &record.session_id),
+                STATUS_DECOMMISSIONING
+            );
+        }
+    }
+
+    #[test]
+    fn teardown_pending_inference_rechecks_after_durable_write() {
+        let _fixture = PRESENCE.lock().unwrap_or_else(|err| err.into_inner());
+        let store = MemStore::default();
+        let home = TempDir::new().unwrap();
+        let (record, runtime, path) = fixture(&store, home.path());
+        let fake = FakeRuntime::default();
+        let env = LifecycleEnv {
+            runtime: &runtime,
+            ..fake.env(home.path())
+        };
+        let _lock = hold_agy_teardown_test_presence(home.path(), NATIVE_ID);
+        // The leader is present at capture and immediately before the durable write.
+        runtime.leader_checks_left.set(Some(2));
+        let target = SessionTarget::resolve(&store, &record.session_id, None).unwrap();
+        let result = teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {
+            panic!("cleared a live queue")
+        });
+        assert!(
+            matches!(result, Err(LifecycleError::Conflict(_))),
+            "{result:?}"
+        );
+        assert_eq!(
+            hosted_status(&store, &record.session_id),
+            STATUS_DECOMMISSIONING
+        );
+        assert!(runtime.stopped.borrow().is_empty());
+        assert!(RouteTable::load(Some(&path)).get("ada").is_some());
+    }
+
+    #[test]
+    fn teardown_pending_inference_rejects_changed_assignment() {
+        let _fixture = PRESENCE.lock().unwrap_or_else(|err| err.into_inner());
+        for (project, role) in [
+            ("elsewhere", AgentRole::Assistant),
+            ("ferroloop", AgentRole::Lead),
+        ] {
+            let store = MemStore::default();
+            let home = TempDir::new().unwrap();
+            let (record, runtime, path) = fixture(&store, home.path());
+            let fake = FakeRuntime::default();
+            let env = LifecycleEnv {
+                runtime: &runtime,
+                ..fake.env(home.path())
+            };
+            let _lock = hold_agy_teardown_test_presence(home.path(), NATIVE_ID);
+            register(&store, "ada", project, role);
+            let before = store.agent_by_name("ada").unwrap().unwrap();
+            let target = SessionTarget::resolve(&store, &record.session_id, None).unwrap();
+            let result = teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {
+                panic!("cleared a recast queue")
+            });
+            assert!(
+                matches!(result, Err(LifecycleError::Conflict(_))),
+                "{result:?}"
+            );
+            assert!(runtime.stopped.borrow().is_empty());
+            assert!(RouteTable::load(Some(&path)).get("ada").is_some());
+            assert_eq!(store.agent_by_name("ada").unwrap().unwrap(), before);
+            assert_eq!(hosted_status(&store, &record.session_id), STATUS_RUNNING);
+        }
+    }
+
+    #[test]
     fn teardown_pending_inference_rejects_unproven_or_replaced_owners() {
+        let _fixture = PRESENCE.lock().unwrap_or_else(|err| err.into_inner());
         for case in [
             "missing",
             "foreign",
@@ -411,6 +593,8 @@ mod pending {
             "missing birth",
             "route pid",
             "generation",
+            "malformed generation",
+            "wrong UUID version",
             "explicit",
             "epoch",
             "unwritable",
@@ -445,6 +629,17 @@ mod pending {
                         unreachable!()
                     };
                     *ls_pid = Some(std::process::id() + 1);
+                }
+                "malformed generation" | "wrong UUID version" => {
+                    record.hydration_generation = Some(
+                        if case == "malformed generation" {
+                            "original"
+                        } else {
+                            NATIVE_ID
+                        }
+                        .into(),
+                    );
+                    save_stream(&store, &record, runtime.current.borrow().as_ref().unwrap());
                 }
                 "generation" => {
                     table.entries.get_mut("ada").unwrap().hydration_generation =
