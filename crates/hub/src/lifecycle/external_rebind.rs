@@ -2743,10 +2743,34 @@ mod tests {
         fixture
     }
 
+    fn bind_second_project(fixture: &Fixture, workspace: &Path) {
+        let root = workspace.join("other");
+        fs::create_dir(&root).unwrap();
+        let store = fixture.hub.open_store().unwrap();
+        let mut area = AreaRecord::new(
+            "other",
+            Some(root.display().to_string()),
+            "Other",
+            stamp::now(),
+            "fixture",
+        )
+        .unwrap();
+        area.parent = Some("umbrella".into());
+        store.upsert_area(area).unwrap();
+        let config = crate::project_init::user_config_path(Some(&fixture.home)).unwrap();
+        let mut entries = fs::read_to_string(&config).unwrap();
+        entries.push_str(&format!(
+            "[[project]]\nname = 'other'\nroot = '{}'\n",
+            root.display()
+        ));
+        crate::project_init::write_atomic(&config, &entries).unwrap();
+    }
+
     #[test]
     fn external_rebind_virtual_workspace_requires_an_owner_and_exact_workspace_proof() {
         for headless in [true, false] {
             let mut fixture = umbrella_fixture(AgentRole::LabManager);
+            bind_second_project(&fixture, &fixture.workspace);
             if !headless {
                 fixture.hub.config.repo_root = fixture.workspace.join("FixtureProject");
             }
@@ -2840,26 +2864,7 @@ mod tests {
             |fixture| {
                 let foreign = fixture._temp.path().join("foreign");
                 fs::create_dir_all(foreign.join("Notes")).unwrap();
-                let root = foreign.join("other");
-                fs::create_dir(&root).unwrap();
-                let store = fixture.hub.open_store().unwrap();
-                let mut area = AreaRecord::new(
-                    "other",
-                    Some(root.display().to_string()),
-                    "Other",
-                    stamp::now(),
-                    "fixture",
-                )
-                .unwrap();
-                area.parent = Some("umbrella".into());
-                store.upsert_area(area).unwrap();
-                let config = crate::project_init::user_config_path(Some(&fixture.home)).unwrap();
-                let mut entries = fs::read_to_string(&config).unwrap();
-                entries.push_str(&format!(
-                    "[[project]]\nname = 'other'\nroot = '{}'\n",
-                    root.display()
-                ));
-                crate::project_init::write_atomic(&config, &entries).unwrap();
+                bind_second_project(fixture, &foreign);
             },
             |fixture| write_named_binding(&fixture.home, &fixture.workspace.join("Notes")),
         ];
