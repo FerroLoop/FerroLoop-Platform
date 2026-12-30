@@ -1,5 +1,6 @@
 //! Native teardown operates on a single recorded launch, including across Prepare and retries.
 use super::*;
+use ferrohost_antigravity_route_evidence::control::TeardownPresence;
 use fl_host_proto::StreamId;
 use fl_wire::identity::RouteEntry;
 
@@ -161,14 +162,75 @@ impl NativeTeardown {
                 })
     }
 
+    fn leader(&self, runtime: &dyn SessionRuntime, record: &HostedSessionRecord) -> Option<u32> {
+        let unit = runtime.unit(record.tmux_target.as_deref()?);
+        runtime.resume_leader_pid(unit, &self.hosted_id, Some(self.stream.as_ref()?))
+    }
+
+    /// A passive route is only a candidate. The live, generation-bound Host
+    /// leader must independently own this single conversation before cleanup.
+    fn pending_presence(
+        &self,
+        env: &LifecycleEnv<'_>,
+        record: &HostedSessionRecord,
+        all_hosted: &[HostedSessionRecord],
+        entry: &RouteEntry,
+    ) -> Option<TeardownPresence> {
+        let VendorRoute::Agy {
+            conversation_id,
+            ls_pid,
+            ..
+        } = &entry.route
+        else {
+            return None;
+        };
+        let (pid, birth) = record.pid.zip(record.pid_start_time)?;
+        if !record.runtime_spawned
+            || record.session_id != self.hosted_id
+            || record.vendor_session_id.is_some()
+            || self.generation.as_deref()?.is_empty()
+            || entry.explicit
+            || entry.registered_hosted_native_id.is_some()
+            || entry.external_rebind_from.is_some()
+            || !session_history::native_uuid(conversation_id)
+            || ls_pid.is_some_and(|claimed| claimed != pid)
+            || entry.pid_start_time.is_some_and(|claimed| claimed != birth)
+            || record
+                .runtime_leader_pid
+                .is_some_and(|leader| leader != pid)
+            || self.leader(env.runtime, record) != Some(pid)
+            || all_hosted.iter().any(|other| {
+                other.session_id != record.session_id
+                    && !is_decommissioned(other)
+                    && (record_native_id(other) == Some(conversation_id)
+                        || other.pid.zip(other.pid_start_time) == Some((pid, birth)))
+            })
+        {
+            return None;
+        }
+        let home = env
+            .home_override
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
+        TeardownPresence::capture(&home, conversation_id, pid, birth)
+    }
+
     pub(super) fn verify_routes(
         &self,
+        env: &LifecycleEnv<'_>,
         record: &HostedSessionRecord,
+        all_hosted: &[HostedSessionRecord],
         files: &[LockedRouteFile],
         route_ids: &[&str],
-    ) -> Result<(), LifecycleError> {
+    ) -> Result<Option<TeardownPresence>, LifecycleError> {
         let entries = || files.iter().flat_map(|file| &file.table.entries);
         let mut conversation = record_native_id(record);
+        let mut presence = None;
+        let changed = || {
+            LifecycleError::Conflict(
+                "the saved route belongs to a different launch; keep it and retry teardown".into(),
+            )
+        };
         for (key, entry) in entries() {
             if !Self::route_for_persona(record, key, entry) {
                 continue;
@@ -190,11 +252,17 @@ impl NativeTeardown {
                 && record_native_id(record).is_none()
                 && route_id.is_some()
                 && !self.owns_registration(&record.persona, entry);
-            if owner_changed || conversation_changed || unbound_route {
-                return Err(LifecycleError::Conflict(
-                    "the saved route belongs to a different launch; keep it and retry teardown"
-                        .into(),
-                ));
+            if owner_changed || conversation_changed {
+                return Err(changed());
+            }
+            if unbound_route {
+                let proof = self
+                    .pending_presence(env, record, all_hosted, entry)
+                    .ok_or_else(changed)?;
+                if presence.as_ref().is_some_and(|previous| previous != &proof) {
+                    return Err(changed());
+                }
+                presence = Some(proof);
             }
         }
         // Both Hub and Wire tombstones apply to a native ID across all personas.
@@ -213,7 +281,7 @@ impl NativeTeardown {
                 "another route shares the selected conversation; keep both routes and retry teardown".into()
             ));
         }
-        Ok(())
+        Ok(presence)
     }
 
     fn check(&self, runtime: &dyn SessionRuntime) -> Result<bool, LifecycleError> {
@@ -245,9 +313,17 @@ impl NativeTeardown {
         store: &S,
         owner: &HostedSessionRecord,
         native_id: Option<&str>,
+        presence: Option<&TeardownPresence>,
         by: &str,
     ) -> Result<bool, LifecycleError> {
         let running = self.check(runtime)?;
+        if let Some(proof) = presence
+            && (!running || !proof.is_current(self.leader(runtime, owner)))
+        {
+            return Err(LifecycleError::Conflict(
+                "the pending conversation changed before teardown; keep its route and retry".into(),
+            ));
+        }
         // A timeout can arrive after Host accepted the stop. Keep the exact binding
         // and inhibit automatic restart until an operator can retry cleanup.
         if !is_decommissioned(owner) {

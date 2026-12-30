@@ -10234,12 +10234,13 @@ fn record_native_id(record: &HostedSessionRecord) -> Option<&str> {
         .filter(|id| is_native_session_id(id) && !id.eq_ignore_ascii_case(&record.persona))
 }
 
-/// Resolve one archive identity from the request and recorded binding. A hosted alias without
-/// a recorded native ID requires explicit registration from its exact launch generation.
+/// Resolve a single retirement identity. A pending alias needs independent
+/// proof from its live launch if it has no exact registration yet.
 fn agy_teardown_id(
     record: &HostedSessionRecord,
     target: &SessionTarget,
     files: &[LockedRouteFile],
+    pending_id: Option<&str>,
 ) -> Result<Option<String>, LifecycleError> {
     let entries = || {
         files
@@ -10252,6 +10253,9 @@ fn agy_teardown_id(
     };
     let mut ids = Vec::new();
     if let Some(id) = record_native_id(record) {
+        push_tombstone(&mut ids, id);
+    }
+    if let Some(id) = pending_id {
         push_tombstone(&mut ids, id);
     }
     for id in [&target.raw_id, &target.discovered_id] {
@@ -11076,8 +11080,18 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
     let (selected_routes, native_id, surviving_agy_route, native_stop) = edit_saved_routes(
         env.route_files(),
         |files| {
+            let presence = if let Some(plan) = &native {
+                plan.verify_routes(env, &record, &all_hosted, files, route_ids)?
+            } else {
+                None
+            };
             let agy_cascade = if antigravity {
-                agy_teardown_id(&record, target, files)?
+                agy_teardown_id(
+                    &record,
+                    target,
+                    files,
+                    presence.as_ref().map(|p| p.conversation_id()),
+                )?
             } else {
                 None
             };
@@ -11089,9 +11103,6 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
                         && agy_cascade.as_deref() != Some(conversation_id.as_str()))
                     })
                 });
-            if let Some(plan) = &native {
-                plan.verify_routes(&record, files, route_ids)?;
-            }
             if native.is_some()
                 && (surviving_agy_route
                     || (antigravity && agy_cascade.is_none() && !is_decommissioned(&record)))
@@ -11175,7 +11186,14 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
                         .iter()
                         .find(|r| r.session_id == runtime_owner_id)
                         .unwrap_or(&record);
-                    plan.stop(env.runtime, store, owner, native_id.as_deref(), by)
+                    plan.stop(
+                        env.runtime,
+                        store,
+                        owner,
+                        native_id.as_deref(),
+                        presence.as_ref(),
+                        by,
+                    )
                 })
                 .transpose()?;
             Ok((selected_routes, native_id, surviving_agy_route, native_stop))

@@ -28,6 +28,10 @@ impl SessionRuntime for NativeRuntime {
     fn owns_writable_host_stream(&self, stream: &StreamId, id: &str) -> bool {
         id == self.owner && self.writable.get() && self.current.borrow().as_ref() == Some(stream)
     }
+    fn resume_leader_pid(&self, _: &str, id: &str, stream: Option<&StreamId>) -> Option<u32> {
+        self.owns_writable_host_stream(stream?, id)
+            .then(std::process::id)
+    }
     fn stop_transfer_stream(
         &self,
         host: Option<&HostInstance>,
@@ -274,6 +278,209 @@ fn native_fixture(
         stopped: RefCell::new(Vec::new()),
     };
     (record, runtime)
+}
+
+#[cfg(target_os = "linux")]
+mod pending {
+    use super::*;
+    use ferrohost_antigravity_route_evidence::{VENDOR_ID, compact_transcript_path};
+
+    fn fixture(store: &MemStore, home: &Path) -> (HostedSessionRecord, NativeRuntime, PathBuf) {
+        let (mut record, runtime) = native_fixture(store, VENDOR_ID, false);
+        record.pid = Some(std::process::id());
+        record.pid_start_time = fl_wire::identity::proc_start_time_ticks(std::process::id());
+        persist_hosted_session(store, &record, "owner").unwrap();
+        let path = home.join(".cache/agent-bus/routes.json");
+        let mut table = RouteTable::default();
+        table.upsert(
+            "ada",
+            VendorRoute::Agy {
+                conversation_id: NATIVE_ID.into(),
+                ls_pid: None,
+                ls_address: None,
+                csrf_token: None,
+                agentapi_exe: None,
+            },
+            At::from_unix_millis(10),
+        );
+        table.save(Some(&path)).unwrap();
+        (record, runtime, path)
+    }
+
+    #[test]
+    fn teardown_pending_inference_pins_only_the_owned_conversation_across_retry() {
+        for interrupted in [false, true] {
+            let store = MemStore::default();
+            let home = TempDir::new().unwrap();
+            let (record, runtime, path) = fixture(&store, home.path());
+            let fake = FakeRuntime::default();
+            let env = LifecycleEnv {
+                runtime: &runtime,
+                ..fake.env(home.path())
+            };
+            let lock = hold_agy_teardown_test_presence(home.path(), NATIVE_ID);
+            let history = compact_transcript_path(home.path(), NATIVE_ID);
+            std::fs::create_dir_all(history.parent().unwrap()).unwrap();
+            std::fs::write(&history, "preserve").unwrap();
+            let target = SessionTarget::resolve(&store, &record.session_id, None).unwrap();
+            TEST_DECOMMISSIONED_SAVE_FAILURE.set(interrupted);
+            let result = teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {});
+            drop(lock);
+            if interrupted {
+                assert!(
+                    matches!(result, Err(LifecycleError::Store(_))),
+                    "{result:?}"
+                );
+                assert!(RouteTable::load(Some(&path)).get("ada").is_none());
+                let pending = get_hosted_session_by_id(&store, &record.session_id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(pending.status, STATUS_DECOMMISSIONING);
+                assert_eq!(pending.vendor_session_id.as_deref(), Some(NATIVE_ID));
+                let retry = SessionTarget::resolve(&store, &record.session_id, None).unwrap();
+                teardown_session(&store, &env, &retry, "owner", Caller::Owner, |_| {}).unwrap();
+            } else {
+                assert!(result.unwrap().runtime_stopped);
+            }
+            assert_eq!(runtime.stopped.borrow().len(), 1);
+            assert!(RouteTable::load(Some(&path)).get("ada").is_none());
+            assert_eq!(std::fs::read_to_string(history).unwrap(), "preserve");
+            let retired = get_hosted_session_by_id(&store, &record.session_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(retired.tombstone_ids, [NATIVE_ID]);
+            assert_eq!(retired.status, STATUS_DECOMMISSIONED);
+        }
+    }
+
+    #[test]
+    fn teardown_pending_inference_rechecks_the_lock_before_persisting_or_stopping() {
+        let store = MemStore::default();
+        let home = TempDir::new().unwrap();
+        let (record, runtime, path) = fixture(&store, home.path());
+        let fake = FakeRuntime::default();
+        let env = LifecycleEnv {
+            runtime: &runtime,
+            ..fake.env(home.path())
+        };
+        let _original = hold_agy_teardown_test_presence(home.path(), NATIVE_ID);
+        let target = SessionTarget::resolve(&store, &record.session_id, None).unwrap();
+        let plan = preflight_teardown_runtime(&store, &env, &target, Caller::Owner).unwrap();
+        let native = plan.native.unwrap();
+        let result = edit_saved_routes(env.route_files(), |files| {
+            let presence = native
+                .verify_routes(&env, &record, &plan.all_hosted, files, &[])?
+                .unwrap();
+            // Same PID, birth, UUID and stream, but a different lock inode.
+            let original = ferrohost_antigravity_route_evidence::control::presence_lock_path(
+                home.path(),
+                NATIVE_ID,
+            )
+            .unwrap();
+            std::fs::remove_file(original).unwrap();
+            let _replacement = hold_agy_teardown_test_presence(home.path(), NATIVE_ID);
+            native.stop(
+                &runtime,
+                &store,
+                &record,
+                Some(NATIVE_ID),
+                Some(&presence),
+                "owner",
+            )
+        });
+        assert!(matches!(result, Err(LifecycleError::Conflict(_))));
+        assert!(runtime.stopped.borrow().is_empty());
+        assert!(RouteTable::load(Some(&path)).get("ada").is_some());
+        assert_eq!(
+            get_hosted_session_by_id(&store, &record.session_id)
+                .unwrap()
+                .unwrap(),
+            record
+        );
+    }
+
+    #[test]
+    fn teardown_pending_inference_rejects_unproven_or_replaced_owners() {
+        for case in [
+            "missing",
+            "foreign",
+            "ambiguous",
+            "shared",
+            "birth",
+            "pid",
+            "missing birth",
+            "route pid",
+            "generation",
+            "explicit",
+            "epoch",
+            "unwritable",
+            "other record",
+        ] {
+            let store = MemStore::default();
+            let home = TempDir::new().unwrap();
+            let (mut record, runtime, path) = fixture(&store, home.path());
+            let fake = FakeRuntime::default();
+            let env = LifecycleEnv {
+                runtime: &runtime,
+                ..fake.env(home.path())
+            };
+            let _presence = (case != "missing" && case != "foreign")
+                .then(|| hold_agy_teardown_test_presence(home.path(), NATIVE_ID));
+            let _other = matches!(case, "ambiguous" | "foreign")
+                .then(|| hold_agy_teardown_test_presence(home.path(), OTHER_ID));
+            let mut table = RouteTable::load(Some(&path));
+            match case {
+                "shared" => {
+                    let mut entry = table.get("ada").unwrap().clone();
+                    entry.persona = "bea".into();
+                    table.entries.insert("bea".into(), entry);
+                }
+                "birth" => record.pid_start_time = Some(1),
+                "pid" => record.pid = Some(std::process::id() + 1),
+                "missing birth" => record.pid_start_time = None,
+                "route pid" => {
+                    let VendorRoute::Agy { ls_pid, .. } =
+                        &mut table.entries.get_mut("ada").unwrap().route
+                    else {
+                        unreachable!()
+                    };
+                    *ls_pid = Some(std::process::id() + 1);
+                }
+                "generation" => {
+                    table.entries.get_mut("ada").unwrap().hydration_generation =
+                        Some("other".into())
+                }
+                "explicit" => table.entries.get_mut("ada").unwrap().explicit = true,
+                "epoch" => runtime.current.borrow_mut().as_mut().unwrap().epoch = SessionEpoch(8),
+                "unwritable" => runtime.writable.set(false),
+                "other record" => {
+                    let mut other = hosted_record(VENDOR_ID, "bea", STATUS_RUNNING, true);
+                    other.vendor_session_id = Some(NATIVE_ID.into());
+                    persist_hosted_session(&store, &other, "owner").unwrap();
+                }
+                _ => {}
+            }
+            persist_hosted_session(&store, &record, "owner").unwrap();
+            table.save(Some(&path)).unwrap();
+            let before = std::fs::read(&path).unwrap();
+            let target = SessionTarget::resolve(&store, &record.session_id, None).unwrap();
+            let result = teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {
+                panic!("cleared queue for {case}")
+            });
+            assert!(
+                matches!(result, Err(LifecycleError::Conflict(_))),
+                "{case}: {result:?}"
+            );
+            assert!(runtime.stopped.borrow().is_empty());
+            assert_eq!(std::fs::read(path).unwrap(), before);
+            assert_eq!(
+                get_hosted_session_by_id(&store, &record.session_id)
+                    .unwrap()
+                    .unwrap(),
+                record
+            );
+        }
+    }
 }
 
 #[test]
