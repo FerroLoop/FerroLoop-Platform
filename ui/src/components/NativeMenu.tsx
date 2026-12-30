@@ -117,8 +117,12 @@ export function NativeMenu({ target, apiClient }: Props) {
       setStatus(receipt);
     } catch (error) {
       if (signal.aborted) return;
-      const changed = error instanceof HubApiError && error.status === 409;
-      setStatus(receipt + (changed ? stale : action && !receipt ? unknown : "Live terminal unavailable. Refresh to try again."));
+      if (error instanceof HubApiError && error.status === 409) {
+        setStatus(receipt + (error.message.includes("no supported CLI version evidence")
+          ? "Terminal navigation requires a supported CLI version for this launch." : stale));
+      } else {
+        setStatus(receipt + (action && !receipt ? unknown : "Live terminal unavailable. Refresh to try again."));
+      }
     } finally {
       if (!signal.aborted) {
         inFlight.current = null;

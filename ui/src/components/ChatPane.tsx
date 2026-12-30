@@ -39,6 +39,8 @@ import {
 } from "../lib/transcriptReadGuard";
 import { formatTimestamp, useActiveTimeZone } from "../lib/datetime";
 import {
+  FILE_ONLY_PROMPT,
+  matchesQueuedPrompt,
   parkedPromptDraftScope,
   readParkedPromptDrafts,
   sameParkedPrompt,
@@ -1651,9 +1653,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     if (!draft.recovery || recoverableDrafts.some((item) => sameParkedPrompt(item, draft))) continue;
     // A durable pending or unconfirmed row is still actionable in the queue.
     const beforeRestart = draft.recovery === "hub_restarted" && queueEpochEvidence === draft.epoch;
-    if (!beforeRestart && effectiveQueue.some((item) => item.delivery_state !== "refused" && sameParkedPrompt(draft, {
-      id: item.id, sessionId: item.session_id, text: item.prompt, files: item.attachments ?? [],
-    }))) continue;
+    if (!beforeRestart && effectiveQueue.some((item) =>
+      item.delivery_state !== "refused" && matchesQueuedPrompt(draft, item))) continue;
     recoverableDrafts.push(draft);
   }
   const waitingDrafts = parkedDrafts.filter((draft) => !draft.recovery);
@@ -2766,9 +2767,19 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       }
       if (draft.recovery === "session_replaced" || draft.recovery === "refused") {
         try {
+          // A staged browser copy may survive a lost DELETE reply. Its ID alone
+          // cannot authorize removing a different edit, even on the old session.
+          const matchesRefusal = (row: QueuedOperatorPrompt) =>
+            row.delivery_state === "refused" && matchesQueuedPrompt(draft, row);
+          let shouldCancel = draft.retainedByHub === true;
+          if (!shouldCancel && !observedQueue.some((row) => row.id === draft.id && !matchesRefusal(row))) {
+            const current = await apiClient.getSessionQueue(draft.sessionId);
+            if (!accepts() || (restore && !composerAvailable())) return;
+            shouldCancel = current.session_id === draft.sessionId && current.queue.some(matchesRefusal);
+          }
           if (draft.retainedByHub && onCancelQueued) {
             await onCancelQueued(draft.id);
-          } else {
+          } else if (shouldCancel) {
             const target = draft.retainedByHub ? targetSessionOrAgent : draft.sessionId;
             const response = await apiClient.cancelQueuedPrompt(target, draft.id);
             if (accepts() && !onCancelQueued && target === targetSessionOrAgent) {
@@ -2810,9 +2821,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     const item = effectiveQueue.find((row) => row.id === promptId);
     if (!item) return;
     for (const draft of readParkedPromptDrafts(recoveryScope)) {
-      if (!sameParkedPrompt(draft, {
-        id: item.id, sessionId: item.session_id, text: item.prompt, files: item.attachments ?? [],
-      })) continue;
+      if (!matchesQueuedPrompt(draft, item)) continue;
       if (edited === undefined) writeParkedPromptDraft(recoveryScope, draft, true);
       else writeParkedPromptDraft(recoveryScope, { ...draft, text: edited, queuedText: edited });
     }
@@ -2996,7 +3005,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     const sameSubmissionAuth = () => submittedAuthEpoch === getAuthEpochRef.current?.() &&
       owner.authEpoch === ownerRef.current.authEpoch && submittedToken === apiClient?.getToken();
     const submittedDraft = { promptText, attachments: [...attachments] };
-    const content = trimmedPrompt || "Attached file(s).";
+    const content = trimmedPrompt || FILE_ONLY_PROMPT;
     const backUpSubmission = (scope: string, recovery: "submission_refused" | "submission_unconfirmed") => {
       writeParkedPromptDraft(scope, {
         id: globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${++submissionDraftSequence}`,
@@ -4407,6 +4416,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                     ? "Delivery unconfirmed. Check the session and queue before resending."
                     : "The original session refused this queued prompt. Its draft is available to restore."}</div>
             <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={draft.text}>{draft.text || "Attached files"}</div>
+            <div style={{ overflowWrap: "anywhere" }}>
+              {(draft.files.length ? draft.files : draft.attachments ?? []).map((file) => file.name).join(", ")}
+            </div>
             <button type="button" className="fd-btn" disabled={(!sessionId && draft.epoch !== "local") || recovering || Boolean(promptText || attachments.length) || submitting}
               onClick={() => void handleRecoverParkedPrompt(draft, true)}>
               Restore draft

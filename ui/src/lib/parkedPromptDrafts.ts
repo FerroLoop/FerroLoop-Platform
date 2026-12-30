@@ -1,4 +1,4 @@
-import type { PromptAttachment, SavedPromptAttachment } from "../types/api";
+import type { PromptAttachment, QueuedOperatorPrompt, SavedPromptAttachment } from "../types/api";
 
 export interface ParkedPromptDraft {
   id: string;
@@ -20,9 +20,21 @@ export interface ParkedPromptDraft {
 // Queue IDs survive a Hub restart. An epoch identifies an observation, not a
 // different copy of the draft. The browser can also have an independent edit.
 type DraftContents = Pick<ParkedPromptDraft, "id" | "sessionId" | "text" | "files">;
+export const FILE_ONLY_PROMPT = "Attached file(s).";
+
+function comparableText(draft: DraftContents): string {
+  return draft.text.trim() || (draft.files.length ? FILE_ONLY_PROMPT : "");
+}
+
+export function matchesQueuedPrompt(draft: DraftContents, row: QueuedOperatorPrompt): boolean {
+  return sameParkedPrompt(draft, {
+    id: row.id, sessionId: row.session_id, text: row.prompt, files: row.attachments ?? [],
+  });
+}
+
 export function sameParkedPrompt(left: DraftContents, right: DraftContents): boolean {
   return left.id === right.id && left.sessionId === right.sessionId &&
-    left.text.trim() === right.text.trim() && left.files.length === right.files.length &&
+    comparableText(left) === comparableText(right) && left.files.length === right.files.length &&
     left.files.every((file, index) => {
       const other = right.files[index];
       return file.name === other.name && file.media_type === other.media_type && file.url === other.url;

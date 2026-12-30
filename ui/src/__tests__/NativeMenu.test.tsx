@@ -1,5 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { HubApiError } from "../api/client";
 import { NativeMenu } from "../components/NativeMenu";
 
 const target = { session_id: "antigravity:ada", generation: "first" };
@@ -61,6 +62,18 @@ describe("Native terminal review", () => {
     expect(await screen.findByText(label)).toBeVisible();
     expect(screen.queryByRole("button", { name: "Move up" })).toBeNull();
     expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["This launch has no supported CLI version evidence for terminal navigation.", /supported CLI version/],
+    ["The hosted launch or terminal view changed. Refresh the terminal.", /changed or expired/],
+  ] as const)("explains why terminal navigation is unavailable for a 409 response of %s", async (message, expected) => {
+    const request = vi.fn().mockRejectedValue(new HubApiError(409, message));
+    render(<NativeMenu target={target} apiClient={{ request }} />);
+    open();
+    expect(await screen.findByText(expected)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Confirm selection" })).toBeNull();
+    expect(request).toHaveBeenCalledTimes(1);
   });
 
   it("expires an idle screen and requires an explicit refresh", async () => {
