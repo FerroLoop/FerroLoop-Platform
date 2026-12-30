@@ -72,7 +72,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use ferrohost_antigravity_route_evidence as antigravity_route;
+use ferrohost_claude_route_evidence as claude_route;
 use ferrohost_codex_route_evidence as codex_route;
+use ferrohost_muse_route_evidence as muse_route;
 use fl_core::pr_policy::{DEFAULT_OWNER_LOGIN, ReviewerApps};
 use fl_core::store::StoreError;
 use fl_exec::stamp;
@@ -173,6 +176,14 @@ pub struct QueuedOperatorPrompt {
     pub(crate) admitted_current: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) intended_vendor: Option<String>,
+    /// `true` only when this prompt was admitted against a live empty-id Grok, Muse, or
+    /// HostCli route whose discovery ID is `{vendor}-{persona}`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) empty_id_placeholder: bool,
+    /// `true` when this prompt was admitted against a concrete native session ID (even if
+    /// the native ID happens to equal the persona or `{vendor}-{persona}`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) pinned_native_session: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persona: Option<String>,
     pub prompt: String,
@@ -320,6 +331,10 @@ pub(crate) struct PromptQueueTarget {
 }
 
 impl PromptQueueTarget {
+    pub(crate) fn adapter(&self) -> &str {
+        &self.adapter
+    }
+
     pub(crate) fn observed(session: &DiscoveredSessionSummary, raw: &str) -> Option<Self> {
         // Only passive Antigravity invalidation needs this retained ownership binding.
         if session.adapter != "antigravity" {
@@ -764,6 +779,8 @@ pub(crate) struct DirectPromptInput {
     pub claude_terminal: bool,
     pub claude_binding: Option<fl_wire::vendor_adapter::ClaudeRegistrationBinding>,
     pub intended_vendor: Option<String>,
+    pub empty_id_placeholder: bool,
+    pub pinned_native_session: bool,
     pub intended_codex_thread_id: Option<String>,
     pub codex_registration: Option<Arc<fl_wire::identity::RouteEntry>>,
     pub persona: Option<String>,
@@ -802,6 +819,37 @@ pub(crate) enum DirectQueueRefusal {
 }
 
 impl QueuedOperatorPrompt {
+    pub(crate) fn item_adapter(&self) -> Option<&str> {
+        if self.claude_terminal || self.claude_binding.is_some() {
+            return Some(claude_route::VENDOR_ID);
+        }
+        if self.codex_registration.is_some() || self.intended_codex_thread_id.is_some() {
+            return Some(codex_route::VENDOR_ID);
+        }
+        if self.antigravity_target.is_some() {
+            return Some(antigravity_route::VENDOR_ID);
+        }
+        if let Some(vendor) = self.intended_vendor.as_deref() {
+            let canonical = fl_wire::identity::canonical_vendor_id(vendor);
+            if !canonical.is_empty() {
+                return Some(canonical);
+            }
+        }
+        if fl_wire::identity::parse_hosted_identity(&self.session_id).is_ok() {
+            let trimmed = self.session_id.trim();
+            if let Some((vendor_raw, _)) = trimmed.split_once(':') {
+                return Some(fl_wire::identity::canonical_vendor_id(vendor_raw));
+            }
+            if let Some((first_raw, second_raw)) = trimmed.split_once('.') {
+                if first_raw.trim().eq_ignore_ascii_case(muse_route::VENDOR_ID) {
+                    return Some(muse_route::VENDOR_ID);
+                }
+                return Some(fl_wire::identity::canonical_vendor_id(second_raw));
+            }
+        }
+        None
+    }
+
     fn is_recovered(&self) -> bool {
         !self.admitted_current
             && matches!(
@@ -1096,6 +1144,8 @@ impl PromptQueueState {
             claude_invalidated: false,
             admitted_current: true,
             intended_vendor: input.intended_vendor,
+            empty_id_placeholder: input.empty_id_placeholder,
+            pinned_native_session: input.pinned_native_session,
             persona: input.persona,
             prompt: input.prompt,
             effective_body: input.effective_body,
@@ -1114,6 +1164,47 @@ impl PromptQueueState {
             retries_exhausted: false,
         }
     }
+}
+
+pub(crate) fn item_matches_adapter(
+    item: &QueuedOperatorPrompt,
+    expected_adapter: Option<&str>,
+) -> bool {
+    let Some(expected) = expected_adapter.map(fl_wire::identity::canonical_vendor_id) else {
+        return true;
+    };
+    item.item_adapter()
+        .is_none_or(|actual| actual.eq_ignore_ascii_case(expected))
+}
+
+pub(crate) fn item_matches_queue_request(
+    item: &QueuedOperatorPrompt,
+    requested: &str,
+    resolved_adapter: Option<&str>,
+    requested_is_persona: bool,
+) -> bool {
+    if let Ok((vendor, _)) = fl_wire::identity::parse_hosted_identity(requested) {
+        return item_matches_adapter(item, Some(&vendor));
+    }
+    let trimmed = requested.trim();
+    if trimmed
+        .strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)
+        .is_some_and(|native| uuid::Uuid::parse_str(native).is_ok())
+    {
+        return item_matches_adapter(item, Some(codex_route::VENDOR_ID));
+    }
+    if requested_is_persona {
+        if item.session_id.eq_ignore_ascii_case(trimmed)
+            || item
+                .persona
+                .as_deref()
+                .is_some_and(|persona| persona.eq_ignore_ascii_case(trimmed))
+        {
+            return true;
+        }
+        return item_matches_adapter(item, resolved_adapter);
+    }
+    true
 }
 
 /// Multiplexed WebSocket frame envelope on `/ws/v1` and `/api/v1/stream` (spec §4.1).
@@ -1635,6 +1726,7 @@ impl HubState {
             .into_iter()
             .filter_map(|key| guard.queues.get(key))
             .flatten()
+            .filter(|item| item_matches_adapter(item, Some(codex_route::VENDOR_ID)))
             .cloned()
             .collect();
         queue.sort_by_key(|item| item.admission_seq);
@@ -1673,6 +1765,8 @@ impl HubState {
         canonical: &str,
         requested: &str,
         codex_legacy: Option<&str>,
+        resolved_adapter: Option<&str>,
+        requested_is_persona: bool,
         prompt_id: &str,
     ) -> Option<QueuedOperatorPrompt> {
         let guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
@@ -1681,7 +1775,15 @@ impl HubState {
             .flatten()
             .filter_map(|key| guard.queues.get(key))
             .flatten()
-            .find(|item| item.id == prompt_id)
+            .find(|item| {
+                item.id == prompt_id
+                    && item_matches_queue_request(
+                        item,
+                        requested,
+                        resolved_adapter,
+                        requested_is_persona,
+                    )
+            })
             .cloned()
     }
 
@@ -1691,9 +1793,37 @@ impl HubState {
         persona: Option<&str>,
         include_refused_drafts: bool,
     ) -> Vec<QueuedOperatorPrompt> {
+        self.session_prompt_queue_view_for_request(
+            session_key,
+            session_key,
+            persona,
+            include_refused_drafts,
+            None,
+            false,
+        )
+    }
+
+    pub(crate) fn session_prompt_queue_view_for_request(
+        &self,
+        session_key: &str,
+        requested: &str,
+        persona: Option<&str>,
+        include_refused_drafts: bool,
+        resolved_adapter: Option<&str>,
+        requested_is_persona: bool,
+    ) -> Vec<QueuedOperatorPrompt> {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         guard.expire_refused_claude_drafts(Instant::now());
-        let mut queue = guard.queues.get(session_key).cloned().unwrap_or_default();
+        let mut queue: Vec<_> = guard
+            .queues
+            .get(session_key)
+            .into_iter()
+            .flatten()
+            .filter(|item| {
+                item_matches_queue_request(item, requested, resolved_adapter, requested_is_persona)
+            })
+            .cloned()
+            .collect();
         if include_refused_drafts {
             queue.extend(Self::matching_refused_claude_drafts(
                 &guard,
@@ -1835,6 +1965,13 @@ impl HubState {
         if !guard.has_room(session_key) || effective_body.len() > MAX_QUEUED_PROMPT_BYTES {
             return None;
         }
+        let selected_route_entry = observed_route
+            .as_ref()
+            .and_then(|(session, routes)| routes.get(session.persona.as_deref()?));
+        let empty_id_placeholder = selected_route_entry
+            .is_some_and(|entry| lifecycle::is_empty_id_placeholder_route(&entry.route));
+        let pinned_native_session = !empty_id_placeholder
+            && selected_route_entry.is_some_and(|entry| entry.route.session_identity().is_some());
         let admission = guard.enqueue(
             session_key,
             DirectPromptInput {
@@ -1848,6 +1985,8 @@ impl HubState {
                     && fl_wire::dispatcher::is_owner_sender(&by),
                 claude_binding: None,
                 intended_vendor: None,
+                empty_id_placeholder,
+                pinned_native_session,
                 persona,
                 prompt,
                 effective_body,
@@ -2172,14 +2311,16 @@ impl HubState {
         } else {
             DirectPromptActivity::Idle
         };
-        self.admit_direct_prompt_with_codex_alias(canonical, raw, None, force, activity, input)
+        self.admit_direct_prompt_with_codex_alias(canonical, raw, None, &[], force, activity, input)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn admit_direct_prompt_with_codex_alias<'a>(
         &'a self,
         canonical: &str,
         raw: &str,
         codex_legacy: Option<&str>,
+        sibling_keys: &[&str],
         force: bool,
         activity: DirectPromptActivity,
         input: DirectPromptInput,
@@ -2188,6 +2329,7 @@ impl HubState {
             canonical,
             raw,
             codex_legacy,
+            sibling_keys,
             force,
             activity,
             &input,
@@ -2214,8 +2356,17 @@ impl HubState {
                 return DirectPromptDecision::QueueRefused(DirectQueueRefusal::Codex(error));
             }
         };
-        self.try_admit_direct_prompt(canonical, raw, codex_legacy, force, activity, &input, true)
-            .expect("route checked for Codex queue admission")
+        self.try_admit_direct_prompt(
+            canonical,
+            raw,
+            codex_legacy,
+            sibling_keys,
+            force,
+            activity,
+            &input,
+            true,
+        )
+        .expect("route checked for Codex queue admission")
     }
 
     /// Return None when queue insertion needs an authoritative route snapshot.
@@ -2225,6 +2376,7 @@ impl HubState {
         canonical: &str,
         raw: &str,
         codex_legacy: Option<&str>,
+        sibling_keys: &[&str],
         force: bool,
         activity: DirectPromptActivity,
         input: &DirectPromptInput,
@@ -2269,31 +2421,34 @@ impl HubState {
             return Some(DirectPromptDecision::FencedAlias(target.session_id.clone()));
         }
         let keys = [Some(canonical), Some(raw), codex_legacy];
-        let active = keys
-            .into_iter()
-            .flatten()
-            .any(|key| guard.active_queue_sends.contains(key));
+        let mut all_keys: Vec<&str> = keys.into_iter().flatten().collect();
+        for key in sibling_keys {
+            if !all_keys.contains(key) {
+                all_keys.push(key);
+            }
+        }
+        let active = all_keys
+            .iter()
+            .any(|key| guard.active_queue_sends.contains(*key));
         if (force && active)
             || guard.active_claude_clears.contains(canonical)
-            || keys.into_iter().flatten().any(|key| {
-                guard.active_antigravity_resets.contains(key)
-                    || guard.antigravity_reset_holds.contains_key(key)
+            || all_keys.iter().any(|key| {
+                guard.active_antigravity_resets.contains(*key)
+                    || guard.antigravity_reset_holds.contains_key(*key)
             })
         {
             return Some(DirectPromptDecision::DispatchBusy);
         }
         if !force {
-            let prior_queue_or_claim = active
-                || keys
-                    .into_iter()
-                    .flatten()
-                    .any(|key| guard.queue_head(key).is_some());
-            let flights = keys.map(|key| key.and_then(|key| guard.in_flight.get(key)));
-            if prior_queue_or_claim
-                || activity != DirectPromptActivity::Idle
-                || flights.iter().any(Option::is_some)
+            let prior_queue_or_claim =
+                active || all_keys.iter().any(|key| guard.queue_head(key).is_some());
+            let flights: Vec<_> = all_keys
+                .iter()
+                .filter_map(|key| guard.in_flight.get(*key))
+                .collect();
+            if prior_queue_or_claim || activity != DirectPromptActivity::Idle || !flights.is_empty()
             {
-                let uncertain_flight = flights.into_iter().flatten().any(|flight| {
+                let uncertain_flight = flights.into_iter().any(|flight| {
                     flight.unknown_overridden
                         || (flight.require_observed_completion && flight.codex_completion.is_none())
                 });
@@ -3329,11 +3484,19 @@ impl HubState {
     /// Open the store, snapshot attempt rows, drop the guard, then read the transcript.
     /// A failed open still reads vendor files against an empty attempt snapshot.
     pub fn is_session_busy_released(&self, session_id: &str) -> bool {
+        self.is_session_busy_released_for_adapter(session_id, None)
+    }
+
+    pub(crate) fn is_session_busy_released_for_adapter(
+        &self,
+        session_id: &str,
+        expected_adapter: Option<&str>,
+    ) -> bool {
         let snap = match self.open_store() {
             Ok(store) => discovery::snapshot_discovery_store(&store),
             Err(_) => discovery::DiscoveryStoreSnapshot::default(),
         };
-        self.is_session_busy_from_snapshot(session_id, &snap)
+        self.is_session_busy_from_snapshot_for_adapter(session_id, expected_adapter, &snap)
     }
 
     fn is_session_busy_from_snapshot(
@@ -3341,20 +3504,33 @@ impl HubState {
         session_id: &str,
         snap: &discovery::DiscoveryStoreSnapshot,
     ) -> bool {
+        self.is_session_busy_from_snapshot_for_adapter(session_id, None, snap)
+    }
+
+    fn is_session_busy_from_snapshot_for_adapter(
+        &self,
+        session_id: &str,
+        expected_adapter: Option<&str>,
+        snap: &discovery::DiscoveryStoreSnapshot,
+    ) -> bool {
         let home = self.config.home_override.as_deref();
         let sessions = discovery::lookup_sessions(snap, self.route_files());
-        let turns = discovery::transcript_observation_from_sessions(
+        let turns = discovery::transcript_observation_for_adapter_from_sessions(
             session_id,
+            expected_adapter,
             &sessions,
             snap,
             home,
             &mut discovery::TranscriptReads::default(),
         );
-        self.is_session_busy_from_transcript(
-            session_id,
-            turns.as_deref(),
-            discovery::codex_rollout_path(session_id, &sessions),
-        )
+        let codex_rollout = expected_adapter
+            .is_none_or(|adapter| {
+                fl_wire::identity::canonical_vendor_id(adapter)
+                    .eq_ignore_ascii_case(codex_route::VENDOR_ID)
+            })
+            .then(|| discovery::codex_rollout_path(session_id, &sessions))
+            .flatten();
+        self.is_session_busy_from_transcript(session_id, turns.as_deref(), codex_rollout)
     }
 
     pub fn mark_session_in_flight(&self, store: &AnyStore, session_key: &str) {
@@ -3999,6 +4175,8 @@ mod tests {
                     claude_terminal: false,
                     claude_binding: None,
                     intended_vendor: None,
+                    empty_id_placeholder: false,
+                    pinned_native_session: false,
                     queue_target: None,
                     intended_codex_thread_id: None,
                     codex_registration: None,
@@ -4025,6 +4203,8 @@ mod tests {
                 claude_terminal: false,
                 claude_binding: None,
                 intended_vendor: None,
+                empty_id_placeholder: false,
+                pinned_native_session: false,
                 queue_target: None,
                 intended_codex_thread_id: None,
                 codex_registration: None,
@@ -4777,6 +4957,8 @@ mod tests {
                 intended_codex_thread_id: None,
                 codex_registration: None,
                 intended_vendor: None,
+                empty_id_placeholder: false,
+                pinned_native_session: false,
                 persona: Some("ada".into()),
                 prompt: "message".into(),
                 effective_body: "x".repeat(4 * 1024 * 1024),
@@ -13888,13 +14070,19 @@ mod tests {
                 .sum::<usize>()
         };
 
-        for (raw, path_segment, expected_queue, expects_codex_pin) in [
-            ("codex-Native", "codex-Native", Some("Native"), true),
-            ("codex-", "codex-", Some(""), true),
-            (" codex-Native ", "%20codex-Native%20", None, true),
-            ("codex-Native ", "codex-Native%20", Some("Native "), true),
-            ("Codex-Native", "Codex-Native", None, false),
-            ("codex:Native", "codex%3ANative", None, false),
+        for (raw, path_segment, expected_queue, expects_codex_pin, expects_unresolved_hosted) in [
+            ("codex-Native", "codex-Native", Some("Native"), true, false),
+            ("codex-", "codex-", Some(""), true, false),
+            (" codex-Native ", "%20codex-Native%20", None, true, false),
+            (
+                "codex-Native ",
+                "codex-Native%20",
+                Some("Native "),
+                true,
+                false,
+            ),
+            ("Codex-Native", "Codex-Native", None, false, false),
+            ("codex:Native", "codex%3ANative", None, false, true),
         ] {
             let (queued, _) = state.enqueue_session_prompt(
                 raw,
@@ -13928,6 +14116,18 @@ mod tests {
                     body["refusal_reason"], "target_unverified",
                     "{path_segment:?}"
                 );
+                assert_eq!(total_queued(), queue_len, "{path_segment:?}");
+            } else if expects_unresolved_hosted {
+                assert_eq!(response.status, 200, "{path_segment:?}: {body}");
+                assert_eq!(
+                    body["status"], "delivery_failed",
+                    "{path_segment:?}: {body}"
+                );
+                assert_eq!(
+                    body["delivery_stage"], "not_connected",
+                    "{path_segment:?}: {body}"
+                );
+                assert_eq!(body["queued"], false, "{path_segment:?}: {body}");
                 assert_eq!(total_queued(), queue_len, "{path_segment:?}");
             } else {
                 assert_eq!(response.status, 200, "{path_segment:?}: {body}");

@@ -5436,7 +5436,8 @@ fn review_766_empty_id_grok_muse_hostcli_delivery_and_isolation() {
         //    both while empty-id and after first transcript arrives on the same vendor, while
         //    returning None after a cross-vendor swap.
         save_route(&hub, (case.make_route)(&hub, ""), case.hosted_id);
-        let query = api::session_route_query(Some(case.persona), case.placeholder_id);
+        let query =
+            api::prompt_session_route_query(Some(case.persona), case.placeholder_id, false, true);
         assert_eq!(
             query.session_id,
             Some(case.placeholder_id),
@@ -5461,6 +5462,13 @@ fn review_766_empty_id_grok_muse_hostcli_delivery_and_isolation() {
         assert!(
             crate::lifecycle::find_route(hub.route_files(), query).is_some(),
             "{}: same-vendor first transcript must remain findable via placeholder",
+            case.label
+        );
+        let strict_query =
+            api::prompt_session_route_query(Some(case.persona), case.placeholder_id, true, false);
+        assert!(
+            crate::lifecycle::find_route(hub.route_files(), strict_query).is_none(),
+            "{}: concrete pinned placeholder-shaped ID must not match replacement session",
             case.label
         );
         save_route(&hub, (case.make_wrong_vendor_route)(&hub), None);
@@ -6357,6 +6365,438 @@ fn review_766_held_update_count() {
     .unwrap();
 
     // Once the lifecycle fence releases, the held prompt recovers immediately on drain.
+    let _stub = api::stub_queued_delivery_success();
+    api::reset_queued_delivery_calls();
+    api::drain_ready_session_queues(&hub);
+    assert_eq!(api::queued_delivery_calls(), 1);
+    assert!(hub.session_queue(THREAD).is_empty());
+}
+
+#[test]
+fn extra_766_concrete_name() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let set_route = |h: &HubState, id: &str| {
+        let path = h.route_files().primary();
+        let mut table = RouteTable::load(Some(&path));
+        table.upsert_explicit_with_meta(
+            "spark",
+            VendorRoute::Grok {
+                session_id: id.into(),
+                cwd: h.config.home_override.clone(),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            stamp::now(),
+            Some("grok:spark".into()),
+            None,
+            false,
+        );
+        table.save(Some(&path)).unwrap();
+    };
+    set_route(&hub, "grok-spark");
+    hub.mark_session_in_flight_from_turns("grok-spark", &[]);
+    let result = post(&hub, "grok:spark", false, false);
+    assert_eq!(result["queued"], true, "{result}");
+    assert_eq!(hub.session_queue("grok-spark").len(), 1);
+    let _stub = api::stub_queued_delivery_success();
+    api::reset_queued_delivery_calls();
+    let next = hub.clone();
+    api::before_next_prompt_dispatch(move || set_route(&next, "native-second"));
+    let item = result["queue"][0]["id"].as_str().unwrap();
+    let response = handle_http_request(
+        &hub,
+        &HttpRequest::new(
+            "POST",
+            format!("/api/v1/sessions/grok:spark/queue/{item}/send-now"),
+        )
+        .with_header("Authorization", format!("Bearer {OWNER}"))
+        .with_json_body(&json!({})),
+    )
+    .json_value()
+    .unwrap();
+    assert_eq!(response["delivery_stage"], "refused", "{response}");
+    assert_eq!(response["refusal_reason"], "session_replaced", "{response}");
+    assert_eq!(api::queued_delivery_calls(), 0);
+}
+
+#[test]
+fn extra_766_bare_name() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let set_route = |h: &HubState, id: &str| {
+        let path = h.route_files().primary();
+        let mut table = RouteTable::load(Some(&path));
+        table.upsert_explicit_with_meta(
+            "spark",
+            VendorRoute::Grok {
+                session_id: id.into(),
+                cwd: h.config.home_override.clone(),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            stamp::now(),
+            Some("grok:spark".into()),
+            None,
+            false,
+        );
+        table.save(Some(&path)).unwrap();
+    };
+    set_route(&hub, "spark");
+    hub.mark_session_in_flight_from_turns("spark", &[]);
+    let result = post(&hub, "grok:spark", false, false);
+    assert_eq!(result["queued"], true, "{result}");
+    assert_eq!(hub.session_queue("spark").len(), 1);
+    let _stub = api::stub_queued_delivery_success();
+    api::reset_queued_delivery_calls();
+    let next = hub.clone();
+    api::before_next_prompt_dispatch(move || set_route(&next, "native-second"));
+    let item = result["queue"][0]["id"].as_str().unwrap();
+    let response = handle_http_request(
+        &hub,
+        &HttpRequest::new(
+            "POST",
+            format!("/api/v1/sessions/grok:spark/queue/{item}/send-now"),
+        )
+        .with_header("Authorization", format!("Bearer {OWNER}"))
+        .with_json_body(&json!({})),
+    )
+    .json_value()
+    .unwrap();
+    assert_eq!(response["delivery_stage"], "refused", "{response}");
+    assert_eq!(response["refusal_reason"], "session_replaced", "{response}");
+    assert_eq!(api::queued_delivery_calls(), 0);
+}
+
+#[test]
+fn extra_766_collision() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let path = hub.route_files().primary();
+    let mut table = RouteTable::load(Some(&path));
+    table.upsert_explicit_with_meta(
+        "spark",
+        VendorRoute::Grok {
+            session_id: THREAD.into(),
+            cwd: hub.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("grok:spark".into()),
+        None,
+        false,
+    );
+    table.upsert_explicit_with_meta(
+        "lyra",
+        VendorRoute::Muse {
+            session_id: THREAD.into(),
+            cwd: hub.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("muse:lyra".into()),
+        None,
+        false,
+    );
+    table.save(Some(&path)).unwrap();
+    hub.mark_session_in_flight_from_turns(THREAD, &[]);
+    let result = post(&hub, "grok:spark", false, false);
+    assert_eq!(result["queued"], true, "{result}");
+    let item = result["queue"][0]["id"].as_str().unwrap().to_owned();
+
+    // Foreign adapter GET /queue and GET /transcript must not expose Grok's row.
+    let response = handle_http_request(
+        &hub,
+        &HttpRequest::new("GET", "/api/v1/sessions/muse:lyra/queue")
+            .with_header("Authorization", format!("Bearer {OWNER}")),
+    )
+    .json_value()
+    .unwrap();
+    assert_ne!(response["queue"][0]["id"], item);
+    assert!(
+        response["queue"].as_array().unwrap().is_empty(),
+        "{response}"
+    );
+
+    let transcript = handle_http_request(
+        &hub,
+        &HttpRequest::new("GET", "/api/v1/sessions/muse:lyra/transcript")
+            .with_header("Authorization", format!("Bearer {OWNER}")),
+    )
+    .json_value()
+    .unwrap();
+    assert!(
+        transcript["queue"].as_array().unwrap().is_empty(),
+        "{transcript}"
+    );
+
+    // Foreign adapter PATCH, Send Now, and DELETE must fail with 404 and leave Grok's row intact.
+    let patch = handle_http_request(
+        &hub,
+        &HttpRequest::new("PATCH", format!("/api/v1/sessions/muse:lyra/queue/{item}"))
+            .with_header("Authorization", format!("Bearer {OWNER}"))
+            .with_json_body(&json!({"prompt": "foreign edit"})),
+    );
+    assert_eq!(patch.status, 404, "{:?}", patch.json_value());
+
+    let _stub = api::stub_queued_delivery_success();
+    api::reset_queued_delivery_calls();
+    let send_now = handle_http_request(
+        &hub,
+        &HttpRequest::new(
+            "POST",
+            format!("/api/v1/sessions/muse:lyra/queue/{item}/send-now"),
+        )
+        .with_header("Authorization", format!("Bearer {OWNER}"))
+        .with_json_body(&json!({})),
+    );
+    assert_eq!(send_now.status, 404, "{:?}", send_now.json_value());
+    assert_eq!(api::queued_delivery_calls(), 0);
+
+    let delete = handle_http_request(
+        &hub,
+        &HttpRequest::new("DELETE", format!("/api/v1/sessions/muse:lyra/queue/{item}"))
+            .with_header("Authorization", format!("Bearer {OWNER}")),
+    );
+    assert_eq!(delete.status, 404, "{:?}", delete.json_value());
+
+    // Grok's row is still untouched, and grok:spark can read, edit, and delete its own row.
+    let grok_queue = handle_http_request(
+        &hub,
+        &HttpRequest::new("GET", "/api/v1/sessions/grok:spark/queue")
+            .with_header("Authorization", format!("Bearer {OWNER}")),
+    )
+    .json_value()
+    .unwrap();
+    assert_eq!(grok_queue["queue"].as_array().unwrap().len(), 1);
+    assert_eq!(grok_queue["queue"][0]["id"], item);
+    assert_ne!(grok_queue["queue"][0]["prompt"], "foreign edit");
+
+    let grok_patch = handle_http_request(
+        &hub,
+        &HttpRequest::new("PATCH", format!("/api/v1/sessions/grok:spark/queue/{item}"))
+            .with_header("Authorization", format!("Bearer {OWNER}"))
+            .with_json_body(&json!({"prompt": "grok edit"})),
+    );
+    assert_eq!(grok_patch.status, 200, "{:?}", grok_patch.json_value());
+    assert_eq!(
+        grok_patch.json_value().unwrap()["queued_prompt"]["prompt"],
+        "grok edit"
+    );
+
+    let grok_delete = handle_http_request(
+        &hub,
+        &HttpRequest::new(
+            "DELETE",
+            format!("/api/v1/sessions/grok:spark/queue/{item}"),
+        )
+        .with_header("Authorization", format!("Bearer {OWNER}")),
+    );
+    assert_eq!(grok_delete.status, 200, "{:?}", grok_delete.json_value());
+    assert!(hub.session_queue(THREAD).is_empty());
+}
+
+#[test]
+fn extra_766_existing_raw() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    hub.enqueue_session_prompt(
+        "grok:absent",
+        Some("absent".into()),
+        "older".into(),
+        "older".into(),
+        "owner".into(),
+        vec![],
+    );
+    let result = post(&hub, "grok:absent", false, true);
+    assert_eq!(result["queued"], false, "{result}");
+    assert_eq!(result["status"], "delivery_failed", "{result}");
+    assert_eq!(result["delivery_stage"], "not_connected", "{result}");
+
+    // Rejected request's attachment must be cleaned up from disk.
+    let attachments_dir = hub.config.store_path.parent().unwrap().join("attachments");
+    if attachments_dir.exists() {
+        let remaining: Vec<_> = fs::read_dir(&attachments_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "rejected request attachment must be deleted: {remaining:?}"
+        );
+    }
+
+    // Existing raw row must remain untouched.
+    let existing = hub.session_queue("grok:absent");
+    assert_eq!(existing.len(), 1);
+    assert_eq!(existing[0].prompt, "older");
+}
+
+#[test]
+fn extra_766_native_fifo() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    install_route(&hub, THREAD, Uuid::now_v7());
+    let (raw, _) = hub.enqueue_session_prompt(
+        "codex:seat",
+        Some("seat".into()),
+        "older".into(),
+        "older".into(),
+        "owner".into(),
+        vec![],
+    );
+    assert!(raw.codex_registration.is_some());
+    let (_socket, listener) = queue_listener(&tmp);
+    let server = std::thread::spawn(move || {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            if let Ok((stream, _)) = listener.accept() {
+                serve_queue_add_stream(stream, THREAD, |params| {
+                    Some(crate::tests::codex_queue_add_ack(params))
+                });
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    });
+    let result = post(&hub, THREAD, false, false);
+    let delivered = server.join().unwrap();
+    assert!(!delivered);
+    assert_eq!(result["queued"], true, "{result}");
+    assert_eq!(hub.session_queue("codex:seat").len(), 1);
+    assert_eq!(hub.session_queue(THREAD).len(), 1);
+
+    // Draining delivers the older `codex:seat` row first, keeping the newer `THREAD` row queued.
+    let _stub = api::stub_queued_delivery_success();
+    api::reset_queued_delivery_calls();
+    api::drain_ready_session_queues(&hub);
+    assert_eq!(api::queued_delivery_calls(), 1);
+    assert!(hub.session_queue("codex:seat").is_empty());
+    assert_eq!(hub.session_queue(THREAD).len(), 1);
+}
+
+fn extra_install_grok(hub: &HubState) {
+    let path = hub.route_files().primary();
+    let mut table = RouteTable::load(Some(&path));
+    table.upsert_explicit_with_meta(
+        "spark",
+        VendorRoute::Grok {
+            session_id: THREAD.into(),
+            cwd: hub.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("grok:spark".into()),
+        None,
+        false,
+    );
+    table.save(Some(&path)).unwrap();
+}
+
+#[test]
+fn extra_766_native_vendor_swap() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    extra_install_grok(&hub);
+    let _stub = api::stub_direct_delivery_success();
+    api::reset_direct_delivery_calls();
+    let next = hub.clone();
+    api::before_next_prompt_dispatch(move || {
+        let path = next.route_files().primary();
+        let mut table = RouteTable::load(Some(&path));
+        table.upsert_explicit_with_meta(
+            "spark",
+            VendorRoute::Muse {
+                session_id: THREAD.into(),
+                cwd: next.config.home_override.clone(),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            stamp::now(),
+            Some("muse:spark".into()),
+            None,
+            false,
+        );
+        table.save(Some(&path)).unwrap();
+    });
+    let result = post(&hub, THREAD, false, false);
+    assert_eq!(result["delivery_stage"], "refused", "{result}");
+    assert_eq!(result["refusal_reason"], "target_unverified", "{result}");
+    assert!(
+        result["delivery_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("requested vendor")),
+        "{result}"
+    );
+    assert_eq!(api::direct_delivery_calls(), 0);
+}
+
+#[test]
+fn extra_766_foreign_completion() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    extra_install_grok(&hub);
+    hub.mark_session_in_flight_from_turns(THREAD, &[]);
+    assert!(hub.has_in_flight_session(THREAD));
+    let claude_dir = tmp.path().join(".claude/projects/fixture");
+    fs::create_dir_all(&claude_dir).unwrap();
+    let foreign_msg =
+        json!({"type":"assistant","message":{"role":"assistant","content":"unrelated answer"}});
+    fs::write(
+        claude_dir.join(format!("{THREAD}.jsonl")),
+        format!("{foreign_msg}\n"),
+    )
+    .unwrap();
+    let response = handle_http_request(
+        &hub,
+        &HttpRequest::new("GET", "/api/v1/sessions/grok:spark/queue")
+            .with_header("Authorization", format!("Bearer {OWNER}")),
+    );
+    assert_eq!(response.status, 200);
+    let body = response.json_value().unwrap();
+    assert_eq!(body["is_busy"], true, "{body}");
+    assert!(hub.has_in_flight_session(THREAD));
+}
+
+#[test]
+fn extra_766_false_claude() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    install_route(&hub, THREAD, Uuid::now_v7());
+    let (row, _) = hub.enqueue_session_prompt(
+        THREAD,
+        Some("seat".into()),
+        "older".into(),
+        "older".into(),
+        "owner".into(),
+        vec![],
+    );
+    assert!(row.codex_registration.is_some());
+    let path = hub.route_files().primary();
+    let mut table = RouteTable::load(Some(&path));
+    table.upsert(
+        "other-claude",
+        VendorRoute::Claude {
+            pid: 0,
+            session_id: THREAD.into(),
+            socket_path: tmp.path().join("other-claude.sock"),
+            key_path: None,
+        },
+        stamp::now(),
+    );
+    table.save(Some(&path)).unwrap();
     let _stub = api::stub_queued_delivery_success();
     api::reset_queued_delivery_calls();
     api::drain_ready_session_queues(&hub);

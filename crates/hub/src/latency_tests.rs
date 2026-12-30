@@ -1247,6 +1247,8 @@ fn replacement_admission_checks_queue_created_after_its_discovery() {
         claude_terminal: false,
         claude_binding: None,
         intended_vendor: None,
+        empty_id_placeholder: false,
+        pinned_native_session: false,
         queue_target: crate::PromptQueueTarget::observed(session, "ferris"),
         intended_codex_thread_id: None,
         codex_registration: None,
@@ -1535,6 +1537,8 @@ fn retained_alias_is_ambiguous_until_its_original_queue_and_flight_are_gone() {
                 claude_terminal: false,
                 claude_binding: None,
                 intended_vendor: None,
+                empty_id_placeholder: false,
+                pinned_native_session: false,
                 queue_target: crate::PromptQueueTarget::observed(session, "ferris"),
                 intended_codex_thread_id: None,
                 codex_registration: None,
@@ -2153,6 +2157,8 @@ mod route_lookup {
             persona: Some(persona),
             fallback_session_id: persona,
             session_id: None,
+            allow_empty_id_placeholder: false,
+            preferred_vendor: None,
         }
     }
 
@@ -2186,6 +2192,8 @@ mod route_lookup {
             persona: Some("ada"),
             fallback_session_id: "conv-ada",
             session_id: Some("conv-ada"),
+            allow_empty_id_placeholder: false,
+            preferred_vendor: None,
         };
         let (found, costs) =
             measure(|| lookup_route(RouteFiles::for_home(Some(home.path())), query));
@@ -2203,6 +2211,8 @@ mod route_lookup {
             persona: Some("bob"),
             fallback_session_id: "webhook-bob",
             session_id: Some("webhook-bob"),
+            allow_empty_id_placeholder: false,
+            preferred_vendor: None,
         };
         let (found, costs) =
             measure(|| lookup_route(RouteFiles::for_home(Some(home.path())), query));
@@ -2223,6 +2233,8 @@ mod route_lookup {
             persona: Some("ada"),
             fallback_session_id: "new-sid",
             session_id: Some("new-sid"),
+            allow_empty_id_placeholder: false,
+            preferred_vendor: None,
         };
         let (found, costs) =
             measure(|| lookup_route(RouteFiles::for_home(Some(home.path())), query));
@@ -2299,6 +2311,8 @@ mod route_lookup {
                     persona: None,
                     fallback_session_id: "conv-x",
                     session_id: None,
+                    allow_empty_id_placeholder: false,
+                    preferred_vendor: None,
                 },
             )
         });

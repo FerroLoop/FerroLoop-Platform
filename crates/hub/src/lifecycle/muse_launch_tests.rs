@@ -1185,9 +1185,18 @@ fn a_muse_route_without_a_session_id_matches_no_session_id() {
     };
     for raw in ["", " ", "muse-", "muse-ada", "muse:ada", "ada"] {
         assert!(!route.matches_session_id(raw), "matched `{raw}`");
-        assert!(!route_serves_session(&route, None, raw), "serves `{raw}`");
+        assert!(
+            !route_serves_session(&route, None, raw, true),
+            "serves `{raw}`"
+        );
     }
-    assert!(route_serves_session(&route, Some("Ada"), "muse-ada"));
+    assert!(route_serves_session(&route, Some("Ada"), "muse-ada", true));
+    assert!(!route_serves_session(
+        &route,
+        Some("Ada"),
+        "muse-ada",
+        false
+    ));
     for raw in [
         "",
         " ",
@@ -1198,7 +1207,7 @@ fn a_muse_route_without_a_session_id_matches_no_session_id() {
         "ada",
     ] {
         assert!(
-            !route_serves_session(&route, Some("Ada"), raw),
+            !route_serves_session(&route, Some("Ada"), raw, true),
             "persona-matched serves `{raw}`"
         );
     }
@@ -1222,9 +1231,18 @@ fn a_grok_route_without_a_session_id_matches_no_session_id() {
     };
     for raw in ["", " ", "grok-", "grok-ada", "ada"] {
         assert!(!route.matches_session_id(raw), "matched `{raw}`");
-        assert!(!route_serves_session(&route, None, raw), "serves `{raw}`");
+        assert!(
+            !route_serves_session(&route, None, raw, true),
+            "serves `{raw}`"
+        );
     }
-    assert!(route_serves_session(&route, Some("Ada"), "grok-ada"));
+    assert!(route_serves_session(&route, Some("Ada"), "grok-ada", true));
+    assert!(!route_serves_session(
+        &route,
+        Some("Ada"),
+        "grok-ada",
+        false
+    ));
     for raw in [
         "",
         " ",
@@ -1235,7 +1253,7 @@ fn a_grok_route_without_a_session_id_matches_no_session_id() {
         "ada",
     ] {
         assert!(
-            !route_serves_session(&route, Some("Ada"), raw),
+            !route_serves_session(&route, Some("Ada"), raw, true),
             "persona-matched serves `{raw}`"
         );
     }
