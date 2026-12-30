@@ -14,6 +14,7 @@ pub mod hosted_recovery_notice;
 pub mod hosted_socket_hook;
 pub mod identity;
 pub mod peer;
+pub mod recipient_backlog;
 mod registration_evidence;
 pub mod runtime_context;
 pub mod scanner;
