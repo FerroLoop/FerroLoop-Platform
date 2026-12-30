@@ -2184,4 +2184,145 @@ describe("transient busy prompt holds", () => {
       );
     },
   );
+
+  it.each([
+    ["lost reply", "transient-busy"],
+    ["explicit unconfirmed", "refusal"],
+  ] as const)(
+    "preserves the direct Codex Send Now unconfirmed warning when it fails (%s) after a newer queued Send Now fails on the same client and the queued guard retires on %s",
+    async (directOutcome, retirementPoll) => {
+      const slug = `${directOutcome.replace(/\s+/g, "-")}-${retirementPoll}`;
+      const target = `r3-direct-before-queued-${slug}`;
+      const item = queuedPrompt({
+        id: `r3-dbq-${slug}`,
+        session_id: target,
+        hold_reason: "workspace_busy",
+        delivery_state: "pending",
+      });
+      const directAttempt = deferred<PromptResponse>();
+      const queuedAttempt = deferred<PromptResponse>();
+      const followupDirect = deferred<PromptResponse>();
+      const client = new HubApiClient({ fetchImpl: async () => new Response("{}") });
+      const sendDirect = vi
+        .fn()
+        .mockReturnValueOnce(directAttempt.promise)
+        .mockReturnValueOnce(followupDirect.promise);
+      const sendQueued = vi.fn().mockReturnValueOnce(queuedAttempt.promise);
+      const props = {
+        agentName: "ferris",
+        adapter: "codex" as const,
+        sessionId: target,
+        turns: [] as never[],
+        isBusy: false,
+        queue: [item],
+        queueObservationStartedSeq: allocateQueueTimelineSeq(),
+        queueObservationCurrent: true,
+        apiClient: client,
+        authority: { tier: "owner", login: "owner" } as const,
+        onSendPrompt: sendDirect,
+        onSendQueuedNow: sendQueued,
+        onCancelQueued: vi.fn(),
+      };
+
+      const view = render(<ChatPane {...props} />);
+      const toggle = screen.getByTestId("always-send-now-toggle") as HTMLInputElement;
+      if (!toggle.checked) fireEvent.click(toggle);
+
+      // 1. Direct Codex Send Now starts first (lower attemptSeq) and stays in flight.
+      fireEvent.change(screen.getByLabelText("Message"), {
+        target: { value: "Direct send while queued item is held" },
+      });
+      fireEvent.click(screen.getByTestId("send-prompt-btn"));
+      expect(sendDirect).toHaveBeenCalledTimes(1);
+      expect(sendDirect.mock.calls[0][1]).toMatchObject({ send_now: true });
+
+      // 2. Queued Send Now starts second (higher attemptSeq) on the same client and fails first.
+      fireEvent.click(screen.getByTestId(`queued-send-now-${item.id}`));
+      expect(sendQueued).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        queuedAttempt.reject(new TypeError("queued reply lost"));
+        await queuedAttempt.promise.catch(() => {});
+      });
+
+      expect(screen.getByTestId(`queued-send-now-${item.id}`)).toBeDisabled();
+      expect(screen.getByText(/Delivery unconfirmed/)).toBeInTheDocument();
+      const queuedReceipt = sessionDeliveryReceipts.get(target);
+      expect(queuedReceipt?.unconfirmedPromptId).toBe(item.id);
+      const queuedAttemptSeq = queuedReceipt?.attemptSeq ?? 0;
+      const queuedRecordedAtSeq = queuedReceipt?.recordedAtSeq ?? 0;
+
+      // 3. The earlier direct Codex Send Now fails unconfirmed afterward.
+      await act(async () => {
+        if (directOutcome === "lost reply") {
+          directAttempt.reject(new TypeError("direct reply lost"));
+          await directAttempt.promise.catch(() => {});
+        } else {
+          directAttempt.resolve({
+            session_id: target,
+            status: "queued",
+            queued: false,
+            delivered: false,
+            delivery_stage: "unconfirmed",
+          });
+          await directAttempt.promise;
+        }
+      });
+
+      const mergedReceipt = sessionDeliveryReceipts.get(target);
+      expect(mergedReceipt?.stage).toBe("unconfirmed");
+      expect(mergedReceipt?.unconfirmedPromptId).toBeUndefined();
+      expect(mergedReceipt?.attemptSeq).toBe(queuedAttemptSeq);
+      expect(mergedReceipt?.recordedAtSeq).toBeGreaterThan(queuedRecordedAtSeq);
+      expect(screen.getByText(/Delivery unconfirmed/)).toBeInTheDocument();
+      expect(screen.getByTestId(`queued-send-now-${item.id}`)).toBeDisabled();
+
+      // 4. Retiring the queued prompt's guard on a fresh poll must NOT erase the direct warning.
+      const freshQueue: QueuedOperatorPrompt[] =
+        retirementPoll === "transient-busy"
+          ? [{ ...item, delivery_state: "pending", hold_reason: "workspace_busy" }]
+          : [{ ...item, delivery_state: "refused", hold_reason: "workspace_busy" }];
+      view.rerender(
+        <ChatPane
+          {...props}
+          queue={freshQueue}
+          queueObservationStartedSeq={allocateQueueTimelineSeq()}
+          queueObservationCurrent
+        />,
+      );
+
+      if (retirementPoll === "transient-busy") {
+        expect(screen.getByTestId(`queued-send-now-${item.id}`)).toBeEnabled();
+        expect(screen.getByTestId(`queued-hold-reason-${item.id}`)).toHaveTextContent(
+          /the delivery journal is busy/,
+        );
+      } else {
+        expect(within(screen.getByTestId(`queued-prompt-item-${item.id}`)).getByRole("status"))
+          .toHaveTextContent("Delivery refused. Remove this item before submitting a new prompt.");
+        expect(screen.getByTestId(`queued-send-now-${item.id}`)).toBeDisabled();
+      }
+      expect(screen.getByText(/Delivery unconfirmed/)).toBeInTheDocument();
+      expect(sessionDeliveryReceipts.get(target)?.stage).toBe("unconfirmed");
+      expect(sessionDeliveryReceipts.get(target)?.unconfirmedPromptId).toBeUndefined();
+
+      // 5. A later successful send started after the failure clears the warning cleanly.
+      fireEvent.change(screen.getByLabelText("Message"), {
+        target: { value: "Follow-up direct send after recovery" },
+      });
+      fireEvent.click(screen.getByTestId("send-prompt-btn"));
+      expect(sendDirect).toHaveBeenCalledTimes(2);
+      await act(async () => {
+        followupDirect.resolve({
+          session_id: target,
+          status: "sent",
+          queued: false,
+          delivered: true,
+          delivery_stage: "vendor_queued",
+        });
+        await followupDirect.promise;
+      });
+
+      expect(screen.queryByText(/Delivery unconfirmed/)).toBeNull();
+      expect(screen.getByText("Submitted to Codex queue.")).toBeInTheDocument();
+    },
+  );
 });

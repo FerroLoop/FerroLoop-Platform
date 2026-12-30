@@ -1378,6 +1378,11 @@ function isKnownPromptRefusal(error: unknown): boolean {
   return error instanceof HubApiError &&
     [400, 401, 403, 404, 409, 413, 415].includes(error.status);
 }
+function maxDefinedSeq(a?: number, b?: number): number | undefined {
+  if (a === undefined) return b;
+  if (b === undefined) return a;
+  return Math.max(a, b);
+}
 function recordPromptDelivery(
   target: string,
   response?: PromptResponse,
@@ -1391,12 +1396,18 @@ function recordPromptDelivery(
   const promptId = diagnosticScope && !response?.queued ? response?.prompt_id : undefined;
   const existing = sessionDeliveryReceipts.get(target);
   const isUnconfirmed = response?.delivery_stage === "unconfirmed";
+  const promoteQueuedToNonQueuedUnconfirmed = isUnconfirmed &&
+    !unconfirmedPromptId &&
+    existing?.stage === "unconfirmed" &&
+    existing.apiClient === client &&
+    Boolean(existing.unconfirmedPromptId);
   if (
     existing &&
     attemptSeq !== undefined &&
     existing.attemptSeq !== undefined &&
     attemptSeq < existing.attemptSeq &&
-    (!isUnconfirmed || existing.stage === "unconfirmed" || existing.apiClient !== client)
+    (!isUnconfirmed || existing.stage === "unconfirmed" || existing.apiClient !== client) &&
+    !promoteQueuedToNonQueuedUnconfirmed
   ) {
     return false;
   }
@@ -1425,16 +1436,24 @@ function recordPromptDelivery(
   const effectiveUnconfirmedPromptId =
     isUnconfirmed && !preserveNonQueuedUnconfirmed
       ? unconfirmedPromptId : undefined;
-  const recordedAtSeq = isUnconfirmed
+  const sameClientUnconfirmedMerge =
+    promoteQueuedToNonQueuedUnconfirmed || preserveNonQueuedUnconfirmed;
+  const incomingRecordedAtSeq = isUnconfirmed
     ? (recordedAtSeqOverride ?? allocateQueueTimelineSeq())
     : undefined;
+  const recordedAtSeq = sameClientUnconfirmedMerge
+    ? maxDefinedSeq(existing?.recordedAtSeq, incomingRecordedAtSeq)
+    : incomingRecordedAtSeq;
+  const effectiveAttemptSeq = isUnconfirmed && existing && existing.apiClient === client
+    ? maxDefinedSeq(existing.attemptSeq, attemptSeq)
+    : attemptSeq;
   if (text || promptId) sessionDeliveryReceipts.set(target, {
     stage: response?.delivery_stage,
     text: text ?? "",
     ...(promptId ? { promptId, diagnosticScope } : {}),
     ...(effectiveUnconfirmedPromptId ? { unconfirmedPromptId: effectiveUnconfirmedPromptId } : {}),
     ...(recordedAtSeq !== undefined ? { recordedAtSeq } : {}),
-    ...(attemptSeq !== undefined ? { attemptSeq } : {}),
+    ...(effectiveAttemptSeq !== undefined ? { attemptSeq: effectiveAttemptSeq } : {}),
     ...(client !== undefined ? { apiClient: client } : {}),
   });
   else sessionDeliveryReceipts.delete(target);
