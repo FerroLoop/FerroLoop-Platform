@@ -77,10 +77,9 @@ impl NativeTeardown {
         store: &S,
         record: &HostedSessionRecord,
     ) -> Result<(), LifecycleError> {
-        if record.runtime_spawned
-            && record
-                .vendor
-                .eq_ignore_ascii_case(ferrohost_antigravity_route_evidence::VENDOR_ID)
+        // Completed cleanup clears runtime_spawned, but a retry of that
+        // hosted record still cannot retire a new assignment.
+        if (record.hosted || record.runtime_spawned)
             && let Some(agent) = store.agent_by_name(&record.persona)?
             && agent.status == AgentStatus::Active
             && (!agent.project.eq_ignore_ascii_case(&record.project)
