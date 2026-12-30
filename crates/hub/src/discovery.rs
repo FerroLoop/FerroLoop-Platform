@@ -1165,23 +1165,38 @@ pub(crate) fn lookup_one_route_session_with_routes(
     let hosted_query = fl_wire::identity::parse_hosted_identity(requested)
         .ok()
         .filter(|(vendor, _)| vendor != agy_route::VENDOR_ID);
-    let persona = ordered.into_iter().find_map(|(persona, entry)| {
+    let mut matched_concrete: Option<String> = None;
+    let mut matched_placeholder: Option<String> = None;
+    for (persona, entry) in ordered {
         if !entry.explicit && snap.retired_names.contains(&persona.to_ascii_lowercase()) {
-            return None;
+            continue;
         }
         let id = route_session_id(persona, &entry.route);
         let adapter = fl_wire::identity::canonical_vendor_id(entry.route.canonical_vendor());
-        (seen.insert((adapter, id.clone()))
-            && (id == requested
-                || persona == requested
-                || hosted_query
-                    .as_ref()
-                    .is_some_and(|(vendor, target_persona)| {
-                        entry.route.canonical_vendor().eq_ignore_ascii_case(vendor)
-                            && persona.eq_ignore_ascii_case(target_persona)
-                    })))
-        .then(|| persona.clone())
-    })?;
+        let is_placeholder = crate::lifecycle::is_empty_id_placeholder_route(&entry.route);
+        if !seen.insert((adapter, id.clone(), is_placeholder)) {
+            continue;
+        }
+        let matches = id == requested
+            || persona == requested
+            || hosted_query
+                .as_ref()
+                .is_some_and(|(vendor, target_persona)| {
+                    entry.route.canonical_vendor().eq_ignore_ascii_case(vendor)
+                        && persona.eq_ignore_ascii_case(target_persona)
+                });
+        if !matches {
+            continue;
+        }
+        if !is_placeholder {
+            matched_concrete = Some(persona.clone());
+            break;
+        }
+        if matched_placeholder.is_none() {
+            matched_placeholder = Some(persona.clone());
+        }
+    }
+    let persona = matched_concrete.or(matched_placeholder)?;
     let session =
         discover_sessions_from_routes(snap, files.home_override, false, &routes, Some(&persona))
             .into_iter()
@@ -1342,6 +1357,7 @@ fn discover_sessions_from_routes(
 ) -> Vec<DiscoveredSessionSummary> {
     let mut out = Vec::new();
     let mut agy_endpoints: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
+    let mut seen_route_ids = BTreeSet::new();
     let mut seen_ids = BTreeSet::new();
 
     let home = home_override
@@ -1486,9 +1502,11 @@ fn discover_sessions_from_routes(
         };
 
         let canonical_adapter = fl_wire::identity::canonical_vendor_id(adapter);
-        if seen_ids.insert((canonical_adapter, raw_id.clone())) {
-            out.push(DiscoveredSessionSummary {
-                id: raw_id,
+        let is_placeholder = crate::lifecycle::is_empty_id_placeholder_route(&entry.route);
+        if seen_route_ids.insert((canonical_adapter, raw_id.clone(), is_placeholder)) {
+            seen_ids.insert((canonical_adapter, raw_id.clone()));
+            let summary = DiscoveredSessionSummary {
+                id: raw_id.clone(),
                 source: "route".to_string(),
                 adapter: adapter.to_string(),
                 persona: Some(persona.clone()),
@@ -1510,7 +1528,19 @@ fn discover_sessions_from_routes(
                 context_usage: None,
                 execution_mode: None,
                 model_is_default: false,
-            });
+            };
+            if !is_placeholder
+                && let Some(pos) = out.iter().position(|existing: &DiscoveredSessionSummary| {
+                    existing.source == "route"
+                        && existing.id == raw_id
+                        && fl_wire::identity::canonical_vendor_id(&existing.adapter)
+                            .eq_ignore_ascii_case(canonical_adapter)
+                })
+            {
+                out.insert(pos, summary);
+            } else {
+                out.push(summary);
+            }
         }
     }
 

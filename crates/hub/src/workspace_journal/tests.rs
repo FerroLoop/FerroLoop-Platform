@@ -12359,6 +12359,12 @@ fn timing_766_concrete_pinned_row_and_recovered_row_do_not_deadlock_other_destin
     //    route ("grok-spark") and queues two rows before the earlier row becomes a recovered
     //    refused row pinned to "native-first" and the newer row pins to OTHER.
     set_routes("", false);
+    hub.mark_session_in_flight_from_observation_for_adapter_with_origin(
+        "grok-spark",
+        Some(&[]),
+        Some("grok"),
+        crate::FlightOrigin::placeholder(Some("spark".into())),
+    );
     let spark_recovered = post(&hub, "grok:spark", false, false);
     assert_eq!(spark_recovered["queued"], true, "{spark_recovered}");
     let recovered_id = spark_recovered["prompt_id"].as_str().unwrap().to_owned();
@@ -12366,6 +12372,13 @@ fn timing_766_concrete_pinned_row_and_recovered_row_do_not_deadlock_other_destin
     let spark_other = post(&hub, "grok:spark", false, false);
     assert_eq!(spark_other["queued"], true, "{spark_other}");
     let other_id = spark_other["prompt_id"].as_str().unwrap().to_owned();
+    hub.clear_session_in_flight_for_adapter_in_lane(
+        "grok-spark",
+        Some("grok"),
+        crate::FlightLane::Placeholder,
+        Some("spark"),
+        false,
+    );
     {
         let mut guard = hub.prompt_queues.lock().unwrap();
         let row = guard
@@ -14229,6 +14242,898 @@ fn jarvis_766_promote_into_occupied_placeholder_before_ada_gets_native_id_and_in
                 .get_in_lane("muse-lyra", Some("muse"), crate::FlightLane::Placeholder)
                 .is_none(),
             "Lyra's fresh placeholder flight must be cleared by NEW_LYRA's idle transcript"
+        );
+    }
+}
+
+#[test]
+fn jarvis_766_empty_id_transition_to_same_spelled_concrete_native_id_keeps_busy_and_clears() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let register = |id: &str| {
+        let path = hub.route_files().primary();
+        let mut table = RouteTable::load(Some(&path));
+        table.upsert_explicit_with_meta(
+            "ada",
+            VendorRoute::Muse {
+                session_id: id.into(),
+                cwd: hub.config.home_override.clone(),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            stamp::now(),
+            Some("muse:ada".into()),
+            None,
+            false,
+        );
+        table.save(Some(&path)).unwrap();
+        crate::discovery::invalidate_route_discovery_cache();
+    };
+    let get_queue = || {
+        let r = handle_http_request(
+            &hub,
+            &extra_owner_req("GET", "/api/v1/sessions/muse:ada/queue"),
+        );
+        assert_eq!(r.status, 200, "{:?}", r.json_value());
+        r.json_value().unwrap()
+    };
+
+    // 1) Ada registers empty-ID "" and delivers a direct prompt (Placeholder on "muse-ada").
+    let _d = api::stub_direct_delivery_success();
+    api::reset_direct_delivery_calls();
+    register("");
+    let first = post(&hub, "muse:ada", false, false);
+    assert_eq!(first["delivered"], true, "{first}");
+    assert_eq!(api::direct_delivery_calls(), 1);
+
+    // 2) Ada transitions to a concrete native ID literally spelled "muse-ada".
+    //    GET /muse:ada/queue must stay busy and pin the placeholder to "muse-ada".
+    register("muse-ada");
+    let q_busy = get_queue();
+    assert_eq!(q_busy["session_id"], "muse-ada", "{q_busy}");
+    assert_eq!(q_busy["is_busy"], true, "{q_busy}");
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        let ph = guard
+            .in_flight
+            .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Placeholder)
+            .expect("Ada's placeholder flight must remain active until muse-ada completes");
+        assert_eq!(ph.origin.owner_persona(), Some("ada"));
+        assert_eq!(ph.origin.placeholder_first_native(), Some("muse-ada"));
+    }
+
+    // 3) Ordinary POST /muse:ada and POST /muse-ada must BOTH queue (zero concurrent writes).
+    let q1 = post(&hub, "muse:ada", false, false);
+    assert_eq!(q1["queued"], true, "{q1}");
+    let q2 = post(&hub, "muse-ada", false, false);
+    assert_eq!(q2["queued"], true, "{q2}");
+    assert_eq!(api::direct_delivery_calls(), 1);
+
+    // 4) Drain must stay held until "muse-ada" writes an idle transcript.
+    {
+        let _q = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(
+            api::queued_delivery_calls(),
+            0,
+            "drain must stay held while same-spelled concrete muse-ada is still busy"
+        );
+    }
+
+    // 5) Write idle transcript for "muse-ada" -> placeholder clears and q1 drains.
+    extra_write_idle_muse_transcript(tmp.path(), "muse-ada");
+    crate::discovery::invalidate_route_discovery_cache();
+    {
+        let _q = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(
+            api::queued_delivery_calls(),
+            1,
+            "idle transcript for muse-ada must clear placeholder and drain q1"
+        );
+    }
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        assert!(
+            guard
+                .in_flight
+                .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Placeholder)
+                .is_none(),
+            "placeholders[(\"muse-ada\", Some(\"muse\"))] must be cleared after completion"
+        );
+        assert!(
+            guard
+                .in_flight
+                .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Concrete)
+                .is_some(),
+            "drained q1 must record Concrete flight on muse-ada"
+        );
+    }
+
+    // 6) Complete q1's flight (delete q2, advance transcript to 4 idle turns), then re-register "".
+    //    Cleared placeholder must NOT resurrect.
+    let q2_id = q2["prompt_id"].as_str().unwrap();
+    let del = handle_http_request(
+        &hub,
+        &extra_owner_req(
+            "DELETE",
+            &format!("/api/v1/sessions/muse:ada/queue/{q2_id}"),
+        ),
+    );
+    assert_eq!(del.status, 200, "{:?}", del.json_value());
+    let tpath = ferrohost_muse_route_evidence::default_transcript_path(tmp.path(), "muse-ada");
+    fs::write(
+        &tpath,
+        concat!(
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"q1\"}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"a1\"}}\n",
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"q2\"}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"a2\"}}\n",
+        ),
+    )
+    .unwrap();
+    crate::discovery::invalidate_route_discovery_cache();
+    let q_done = get_queue();
+    assert_eq!(q_done["is_busy"], false, "{q_done}");
+    register("");
+    let q_reempty = get_queue();
+    assert_eq!(
+        q_reempty["is_busy"], false,
+        "re-registering empty-ID must not resurrect cleared placeholder: {q_reempty}"
+    );
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        assert!(guard.in_flight.is_empty());
+    }
+
+    // 7) Concrete Send Now while same-persona Placeholder exists on ("muse-ada", Some("muse"))
+    //    promotes/merges the placeholder cleanly into Concrete with no orphaned placeholder left.
+    let send1 = post(&hub, "muse:ada", false, false);
+    assert_eq!(send1["delivered"], true, "{send1}");
+    register("muse-ada");
+    let send_now = post(&hub, "muse:ada", true, false);
+    assert_eq!(send_now["delivered"], true, "{send_now}");
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        assert!(
+            guard
+                .in_flight
+                .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Placeholder)
+                .is_none(),
+            "concrete dispatch on same-spelled muse-ada must promote/merge same-persona placeholder"
+        );
+        let concrete = guard
+            .in_flight
+            .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Concrete)
+            .expect("Concrete lane must hold the merged flight");
+        assert_eq!(concrete.origin.owner_persona(), Some("ada"));
+    }
+
+    // 8) Placeholder-reuse promotion when first_native literally equals the placeholder key
+    //    ("muse-ada"): Ada sends on "", registers "muse-ada" (pins first_native = Some("muse-ada")),
+    //    re-registers "", and runs Send Now on muse:ada -> earlier pinned flight promotes into
+    //    Concrete("muse-ada") while the fresh Send Now occupies Placeholder("muse-ada").
+    hub.clear_session_in_flight("muse-ada");
+    fs::remove_file(&tpath).unwrap();
+    register("");
+    let p_first = post(&hub, "muse:ada", false, false);
+    assert_eq!(p_first["delivered"], true, "{p_first}");
+    register("muse-ada");
+    let q_pin = get_queue();
+    assert_eq!(q_pin["is_busy"], true, "{q_pin}");
+    register("");
+    let p_reuse = post(&hub, "muse:ada", true, false);
+    assert_eq!(p_reuse["delivered"], true, "{p_reuse}");
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        let promoted = guard
+            .in_flight
+            .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Concrete)
+            .expect("pinned same-spelled placeholder must promote into Concrete lane on reuse");
+        assert!(promoted.origin.is_concrete());
+        assert_eq!(promoted.origin.owner_persona(), Some("ada"));
+        let fresh = guard
+            .in_flight
+            .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Placeholder)
+            .expect("fresh empty-ID Send Now must occupy Placeholder lane");
+        assert!(fresh.origin.is_placeholder());
+        assert_eq!(fresh.origin.owner_persona(), Some("ada"));
+        assert_eq!(fresh.origin.placeholder_first_native(), None);
+    }
+}
+
+#[test]
+fn jarvis_766_unconfirmed_association_and_delete_stay_isolated_across_lanes_on_colliding_key() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let register = |name: &str, id: &str| {
+        let path = hub.route_files().primary();
+        let mut table = RouteTable::load(Some(&path));
+        table.upsert_explicit_with_meta(
+            name,
+            VendorRoute::Muse {
+                session_id: id.into(),
+                cwd: hub.config.home_override.clone(),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            stamp::now(),
+            Some(format!("muse:{name}")),
+            None,
+            false,
+        );
+        table.save(Some(&path)).unwrap();
+        crate::discovery::invalidate_route_discovery_cache();
+    };
+
+    register("lyra", "muse-ada");
+    register("ada", "");
+
+    // 1) Lyra has a direct unconfirmed Concrete flight on ("muse-ada", Some("muse")) while Ada's
+    //    Placeholder lane is empty; Ada has an Unconfirmed queued placeholder item on "muse-ada".
+    hub.mark_observed_prompt_dispatch(
+        "muse-ada",
+        Some("muse"),
+        None,
+        crate::ObservedPromptDispatch::Generic,
+        Some(crate::UnconfirmedOrigin::Direct),
+        crate::FlightOrigin::concrete(Some("lyra".into())),
+    );
+    let ada_prompt_id = {
+        hub.mark_session_in_flight_from_observation_for_adapter_with_origin(
+            "muse-ada",
+            Some(&[]),
+            Some("muse"),
+            crate::FlightOrigin::placeholder(Some("ada".into())),
+        );
+        let q = post(&hub, "muse:ada", false, false);
+        assert_eq!(q["queued"], true, "{q}");
+        let id = q["prompt_id"].as_str().unwrap().to_owned();
+        let mut guard = hub.prompt_queues.lock().unwrap();
+        guard.in_flight.remove_exact_key(&(
+            "muse-ada".into(),
+            Some("muse".into()),
+            crate::FlightLane::Placeholder,
+        ));
+        let row = guard
+            .queues
+            .get_mut("muse-ada")
+            .unwrap()
+            .iter_mut()
+            .find(|r| r.id == id)
+            .unwrap();
+        row.delivery_state = crate::QueuedDeliveryState::Unconfirmed;
+        assert!(guard.checkpoint());
+        id
+    };
+
+    // Associating Ada's unconfirmed item must NEVER fall back across lanes to stamp Lyra's
+    // Concrete flight (neither via in_lane nor via the 4-arg wrapper).
+    hub.associate_unconfirmed_queue_for_adapter_in_lane(
+        "muse-ada",
+        "muse-ada",
+        &ada_prompt_id,
+        Some("muse"),
+        crate::FlightLane::Placeholder,
+        Some("ada"),
+    );
+    hub.associate_unconfirmed_queue_for_adapter(
+        "muse-ada",
+        "muse-ada",
+        &ada_prompt_id,
+        Some("muse"),
+    );
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        let lyra_flight = guard
+            .in_flight
+            .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Concrete)
+            .expect("Lyra's direct unconfirmed concrete flight must exist");
+        assert!(
+            lyra_flight.unwind_queue_keys.is_none(),
+            "Ada's placeholder item must NEVER stamp unwind_queue_keys onto Lyra's concrete flight"
+        );
+    }
+
+    // Deleting Ada's unconfirmed item must preserve Lyra's Concrete flight.
+    let del_ada = hub.remove_queued_prompt("muse-ada", &ada_prompt_id);
+    assert!(del_ada.is_some());
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        assert!(
+            guard
+                .in_flight
+                .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Concrete)
+                .is_some(),
+            "deleting Ada's item must preserve Lyra's concrete flight"
+        );
+    }
+
+    // Even in the SAME lane, a direct_unconfirmed Concrete flight for Lyra must NEVER be stamped
+    // by Lyra's queued Unconfirmed item.
+    let lyra_q = post(&hub, "muse:lyra", false, false);
+    assert_eq!(lyra_q["queued"], true, "{lyra_q}");
+    let lyra_prompt_id = lyra_q["prompt_id"].as_str().unwrap().to_owned();
+    {
+        let mut guard = hub.prompt_queues.lock().unwrap();
+        let row = guard
+            .queues
+            .get_mut("muse-ada")
+            .unwrap()
+            .iter_mut()
+            .find(|r| r.id == lyra_prompt_id)
+            .unwrap();
+        row.delivery_state = crate::QueuedDeliveryState::Unconfirmed;
+        assert!(guard.checkpoint());
+    }
+    hub.associate_unconfirmed_queue_for_adapter_in_lane(
+        "muse-ada",
+        "muse-ada",
+        &lyra_prompt_id,
+        Some("muse"),
+        crate::FlightLane::Concrete,
+        Some("lyra"),
+    );
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        let lyra_flight = guard
+            .in_flight
+            .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Concrete)
+            .unwrap();
+        assert!(
+            lyra_flight.unwind_queue_keys.is_none(),
+            "direct_unconfirmed flight must never be hijacked by queued association"
+        );
+    }
+
+    // 2) Coexisting queued-unconfirmed unwind fences on BOTH lanes on "muse-ada":
+    //    deleting Ada's item clears ONLY Ada's Placeholder fence (not stalled by Lyra's
+    //    still-unconfirmed concrete item, and never clearing Lyra's Concrete fence).
+    hub.clear_session_in_flight("muse-ada");
+    hub.mark_session_in_flight_from_observation_for_adapter_with_origin(
+        "muse-ada",
+        None,
+        Some("muse"),
+        crate::FlightOrigin::concrete(Some("lyra".into())),
+    );
+    hub.mark_session_in_flight_from_observation_for_adapter_with_origin(
+        "muse-ada",
+        None,
+        Some("muse"),
+        crate::FlightOrigin::placeholder(Some("ada".into())),
+    );
+    let ada_q2 = post(&hub, "muse:ada", false, false);
+    assert_eq!(ada_q2["queued"], true, "{ada_q2}");
+    let ada_id2 = ada_q2["prompt_id"].as_str().unwrap().to_owned();
+    {
+        let mut guard = hub.prompt_queues.lock().unwrap();
+        let row = guard
+            .queues
+            .get_mut("muse-ada")
+            .unwrap()
+            .iter_mut()
+            .find(|r| r.id == ada_id2)
+            .unwrap();
+        row.delivery_state = crate::QueuedDeliveryState::Unconfirmed;
+        assert!(guard.checkpoint());
+    }
+    hub.associate_unconfirmed_queue_for_adapter_in_lane(
+        "muse-ada",
+        "muse-ada",
+        &lyra_prompt_id,
+        Some("muse"),
+        crate::FlightLane::Concrete,
+        Some("lyra"),
+    );
+    hub.associate_unconfirmed_queue_for_adapter_in_lane(
+        "muse-ada",
+        "muse-ada",
+        &ada_id2,
+        Some("muse"),
+        crate::FlightLane::Placeholder,
+        Some("ada"),
+    );
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        assert!(
+            guard
+                .in_flight
+                .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Concrete)
+                .unwrap()
+                .unwind_queue_keys
+                .is_some()
+        );
+        assert!(
+            guard
+                .in_flight
+                .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Placeholder)
+                .unwrap()
+                .unwind_queue_keys
+                .is_some()
+        );
+    }
+
+    assert!(hub.remove_queued_prompt("muse-ada", &ada_id2).is_some());
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        assert!(
+            guard
+                .in_flight
+                .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Placeholder)
+                .is_none(),
+            "deleting Ada's unconfirmed item must clear Ada's placeholder unwind fence despite Lyra's unconfirmed concrete row"
+        );
+        assert!(
+            guard
+                .in_flight
+                .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Concrete)
+                .is_some(),
+            "deleting Ada's unconfirmed item must NEVER clear Lyra's concrete unwind fence"
+        );
+    }
+
+    assert!(
+        hub.remove_queued_prompt("muse-ada", &lyra_prompt_id)
+            .is_some()
+    );
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        assert!(
+            guard
+                .in_flight
+                .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Concrete)
+                .is_none(),
+            "deleting Lyra's unconfirmed item must clear Lyra's concrete unwind fence"
+        );
+    }
+}
+
+#[test]
+fn jarvis_766_persona_less_concrete_item_on_colliding_placeholder_key_drains_without_deadlock() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let path = hub.route_files().primary();
+    let mut table = RouteTable::default();
+    table.upsert_explicit_with_meta(
+        "ada",
+        VendorRoute::Muse {
+            session_id: String::new(),
+            cwd: hub.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("muse:ada".into()),
+        None,
+        false,
+    );
+    table.save(Some(&path)).unwrap();
+    crate::discovery::invalidate_route_discovery_cache();
+
+    // Ada holds a busy empty-ID placeholder flight + queued placeholder row on "muse-ada".
+    hub.mark_session_in_flight_from_observation_for_adapter_with_origin(
+        "muse-ada",
+        Some(&[]),
+        Some("muse"),
+        crate::FlightOrigin::placeholder(Some("ada".into())),
+    );
+    let ada_queued = post(&hub, "muse:ada", false, false);
+    assert_eq!(ada_queued["queued"], true, "{ada_queued}");
+
+    // Concrete "muse-ada" is idle on disk, with two persona-less pinned concrete items queued
+    // directly on "muse-ada" (behind Ada's placeholder item on the same physical queue key).
+    extra_write_idle_muse_transcript(tmp.path(), "muse-ada");
+    let enqueue_persona_less_concrete = |body: &str| {
+        let mut guard = hub.prompt_queues.lock().unwrap();
+        let (item, _) = guard
+            .enqueue_direct_prompt(
+                "muse-ada",
+                crate::DirectPromptInput {
+                    queue_target: None,
+                    claude_terminal: false,
+                    claude_binding: None,
+                    intended_vendor: Some("muse".into()),
+                    empty_id_placeholder: false,
+                    pinned_native_session: true,
+                    intended_codex_thread_id: None,
+                    codex_registration: None,
+                    persona: None,
+                    prompt: body.into(),
+                    effective_body: body.into(),
+                    by: "owner".into(),
+                    attachments: vec![],
+                },
+                None,
+                None,
+            )
+            .ok()
+            .expect("enqueue persona-less concrete item");
+        item.id
+    };
+    let concrete_id1 = enqueue_persona_less_concrete("concrete payload 1");
+    let concrete_id2 = enqueue_persona_less_concrete("concrete payload 2");
+
+    // 1) PATCH on the persona-less pinned concrete item must check Concrete lane (is_busy == false),
+    //    NOT misclassify it as Ada's busy Placeholder lane.
+    let patch_resp = handle_http_request(
+        &hub,
+        &extra_owner_req(
+            "PATCH",
+            &format!("/api/v1/sessions/muse-ada/queue/{concrete_id1}"),
+        )
+        .with_json_body(&json!({"prompt": "concrete payload 1 edited"})),
+    );
+    assert_eq!(patch_resp.status, 200, "{:?}", patch_resp.json_value());
+    let patch_json = patch_resp.json_value().unwrap();
+    assert_eq!(
+        patch_json["is_busy"], false,
+        "PATCH on persona-less pinned concrete item must observe idle Concrete lane: {patch_json}"
+    );
+
+    // 2) DELETE on the second persona-less pinned concrete item must ALSO check Concrete lane
+    //    (is_busy == false), not Ada's busy Placeholder lane.
+    let del_resp = handle_http_request(
+        &hub,
+        &extra_owner_req(
+            "DELETE",
+            &format!("/api/v1/sessions/muse-ada/queue/{concrete_id2}"),
+        ),
+    );
+    assert_eq!(del_resp.status, 200, "{:?}", del_resp.json_value());
+    let del_json = del_resp.json_value().unwrap();
+    assert_eq!(
+        del_json["is_busy"], false,
+        "DELETE on persona-less pinned concrete item must observe idle Concrete lane: {del_json}"
+    );
+
+    // 3) Drain must NOT misclassify concrete_id1 as Ada's busy empty-ID placeholder even when
+    //    only Ada's empty-ID route exists during drain's busy check (bringing the concrete
+    //    "muse-ada" route online once claimed proves claim succeeded without deadlock and delivers).
+    let hub_reg = hub.clone();
+    api::before_next_prompt_dispatch(move || {
+        let route_path = hub_reg.route_files().primary();
+        let mut table = RouteTable::load(Some(&route_path));
+        table.upsert_explicit_with_meta(
+            "lyra",
+            VendorRoute::Muse {
+                session_id: "muse-ada".into(),
+                cwd: hub_reg.config.home_override.clone(),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            stamp::now(),
+            Some("muse:lyra".into()),
+            None,
+            false,
+        );
+        table.save(Some(&route_path)).unwrap();
+        crate::discovery::invalidate_route_discovery_cache();
+    });
+    {
+        let _q = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(
+            api::queued_delivery_calls(),
+            1,
+            "persona-less pinned concrete item on muse-ada must drain while Ada holds empty-ID"
+        );
+    }
+    let remaining = hub.session_queue("muse-ada");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, ada_queued["prompt_id"].as_str().unwrap());
+    assert!(remaining[0].empty_id_placeholder);
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        assert!(
+            guard
+                .in_flight
+                .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Placeholder)
+                .is_some(),
+            "Ada's placeholder flight must remain active"
+        );
+    }
+}
+
+#[test]
+fn jarvis_766_empty_id_transcript_endpoint_never_returns_colliding_concrete_disk_transcript() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let register = |name: &str, id: &str| {
+        let path = hub.route_files().primary();
+        let mut table = RouteTable::load(Some(&path));
+        table.upsert_explicit_with_meta(
+            name,
+            VendorRoute::Muse {
+                session_id: id.into(),
+                cwd: hub.config.home_override.clone(),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            stamp::now(),
+            Some(format!("muse:{name}")),
+            None,
+            false,
+        );
+        table.save(Some(&path)).unwrap();
+        crate::discovery::invalidate_route_discovery_cache();
+    };
+
+    register("lyra", "muse-ada");
+    register("ada", "");
+
+    // Write Lyra's concrete "muse-ada" disk transcript with both turns (trailing user -> busy)
+    // and model_completed context_usage.
+    let tpath = ferrohost_muse_route_evidence::default_transcript_path(tmp.path(), "muse-ada");
+    fs::create_dir_all(tpath.parent().unwrap()).unwrap();
+    fs::write(
+        &tpath,
+        concat!(
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"lyra secret turn\"}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"lyra reply\"}}\n",
+            "{\"payload\":{\"event\":{\"kind\":\"model_completed\",\"usage\":{\"input_tokens\":70,\"output_tokens\":5}}}}\n",
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"lyra active turn\"}}\n",
+        ),
+    )
+    .unwrap();
+    crate::discovery::invalidate_route_discovery_cache();
+
+    // 1) Empty-ID GET /muse:ada/transcript must NOT return Lyra's colliding disk transcript,
+    //    context_usage, or busy state.
+    let ada_resp = handle_http_request(
+        &hub,
+        &extra_owner_req("GET", "/api/v1/sessions/muse:ada/transcript"),
+    );
+    assert_eq!(ada_resp.status, 503, "{:?}", ada_resp.json_value());
+    let ada_json = ada_resp.json_value().unwrap();
+    assert_eq!(ada_json["code"], "transcript_unavailable", "{ada_json}");
+    assert_eq!(ada_json["reason"], "source_not_available", "{ada_json}");
+    assert!(
+        ada_json.get("turns").is_none(),
+        "empty-ID transcript must not leak colliding concrete turns: {ada_json}"
+    );
+    assert!(
+        ada_json.get("context_usage").is_none(),
+        "empty-ID transcript must not leak colliding concrete context_usage: {ada_json}"
+    );
+    assert_eq!(
+        ada_json["is_busy"], false,
+        "empty-ID transcript must not inherit colliding concrete disk busy state: {ada_json}"
+    );
+
+    // 2) Non-vacuous control: concrete GET /muse:lyra/transcript returns Lyra's turns,
+    //    context_usage (75 tokens), and busy state.
+    let lyra_resp = handle_http_request(
+        &hub,
+        &extra_owner_req("GET", "/api/v1/sessions/muse:lyra/transcript"),
+    );
+    assert_eq!(lyra_resp.status, 200, "{:?}", lyra_resp.json_value());
+    let lyra_json = lyra_resp.json_value().unwrap();
+    assert_eq!(lyra_json["total_turns"], 3, "{lyra_json}");
+    assert_eq!(lyra_json["context_usage"]["used_tokens"], 75, "{lyra_json}");
+    assert_eq!(lyra_json["is_busy"], true, "{lyra_json}");
+
+    // 3) Recovered Unconfirmed items stay isolated across lanes in in_flight_unconfirmed.
+    let lyra_q = post(&hub, "muse:lyra", false, false);
+    assert_eq!(lyra_q["queued"], true, "{lyra_q}");
+    let lyra_id = lyra_q["prompt_id"].as_str().unwrap().to_owned();
+    {
+        let mut guard = hub.prompt_queues.lock().unwrap();
+        let row = guard
+            .queues
+            .get_mut("muse-ada")
+            .unwrap()
+            .iter_mut()
+            .find(|r| r.id == lyra_id)
+            .unwrap();
+        row.delivery_state = crate::QueuedDeliveryState::Unconfirmed;
+        row.admitted_current = false;
+        assert!(guard.checkpoint());
+    }
+    assert!(
+        !hub.session_in_flight_unconfirmed_for_adapter_in_lane(
+            "muse-ada",
+            Some("muse"),
+            crate::FlightLane::Placeholder,
+            Some("ada"),
+        ),
+        "Lyra's recovered concrete Unconfirmed row must not poison Ada's Placeholder in_flight_unconfirmed"
+    );
+    assert!(
+        hub.session_in_flight_unconfirmed_for_adapter_in_lane(
+            "muse-ada",
+            Some("muse"),
+            crate::FlightLane::Concrete,
+            Some("lyra"),
+        ),
+        "Lyra's recovered concrete Unconfirmed row must remain visible in Concrete lane"
+    );
+}
+
+#[test]
+fn jarvis_766_colliding_key_queue_isolation_interrupt_and_empty_reset_preserve_other_lane() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let register = |name: &str, id: &str| {
+        let path = hub.route_files().primary();
+        let mut table = RouteTable::load(Some(&path));
+        table.upsert_explicit_with_meta(
+            name,
+            VendorRoute::Muse {
+                session_id: id.into(),
+                cwd: hub.config.home_override.clone(),
+                tmux_target: Some(format!("{name}:muse")),
+                tmux_pane: Some("%9".into()),
+            },
+            stamp::now(),
+            Some(format!("muse:{name}")),
+            None,
+            false,
+        );
+        table.save(Some(&path)).unwrap();
+        crate::discovery::invalidate_route_discovery_cache();
+    };
+
+    register("lyra", "muse-ada");
+    register("ada", "");
+    extra_write_idle_muse_transcript(tmp.path(), "muse-ada");
+    let _d = api::stub_direct_delivery_success();
+    api::reset_direct_delivery_calls();
+
+    // 1) Ada has a busy placeholder flight + placeholder row in queues["muse-ada"].
+    //    Idle concrete POST /muse:lyra must dispatch immediately (NOT queue behind Ada's row).
+    hub.mark_session_in_flight_from_observation_for_adapter_with_origin(
+        "muse-ada",
+        Some(&[]),
+        Some("muse"),
+        crate::FlightOrigin::placeholder(Some("ada".into())),
+    );
+    let ada_queued = post(&hub, "muse:ada", false, false);
+    assert_eq!(ada_queued["queued"], true, "{ada_queued}");
+    let lyra_direct = post(&hub, "muse:lyra", false, false);
+    assert_eq!(lyra_direct["queued"], false, "{lyra_direct}");
+    assert_eq!(lyra_direct["delivered"], true, "{lyra_direct}");
+    assert_eq!(api::direct_delivery_calls(), 1);
+
+    // 2) Reverse: clear Ada's placeholder row & flight so Ada is idle while Lyra has a busy
+    //    Concrete flight + concrete row in queues["muse-ada"]. Idle empty-ID POST /muse:ada
+    //    must dispatch immediately (NOT queue behind Lyra's row).
+    assert!(
+        hub.remove_queued_prompt("muse-ada", ada_queued["prompt_id"].as_str().unwrap())
+            .is_some()
+    );
+    hub.clear_session_in_flight_for_adapter_in_lane(
+        "muse-ada",
+        Some("muse"),
+        crate::FlightLane::Placeholder,
+        Some("ada"),
+        false,
+    );
+    let lyra_queued = post(&hub, "muse:lyra", false, false);
+    assert_eq!(lyra_queued["queued"], true, "{lyra_queued}");
+    let ada_direct = post(&hub, "muse:ada", false, false);
+    assert_eq!(ada_direct["queued"], false, "{ada_direct}");
+    assert_eq!(ada_direct["delivered"], true, "{ada_direct}");
+    assert_eq!(api::direct_delivery_calls(), 2);
+
+    // 3) Interrupt isolation: interrupting Ada's empty-ID muse:ada clears ONLY Ada's Placeholder
+    //    flight and preserves Lyra's Concrete flight; interrupting Lyra's concrete muse:lyra
+    //    clears ONLY Lyra's Concrete flight and preserves Ada's Placeholder flight.
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        assert!(
+            guard
+                .in_flight
+                .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Concrete)
+                .is_some()
+        );
+        assert!(
+            guard
+                .in_flight
+                .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Placeholder)
+                .is_some()
+        );
+    }
+    let int_ada = handle_http_request(
+        &hub,
+        &extra_owner_req("POST", "/api/v1/sessions/muse:ada/interrupt").with_json_body(&json!({})),
+    );
+    assert_eq!(int_ada.status, 200, "{:?}", int_ada.json_value());
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        assert!(
+            guard
+                .in_flight
+                .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Placeholder)
+                .is_none(),
+            "interrupting Ada's empty-ID route must clear Ada's Placeholder flight"
+        );
+        assert!(
+            guard
+                .in_flight
+                .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Concrete)
+                .is_some(),
+            "interrupting Ada's empty-ID route must preserve Lyra's Concrete flight on muse-ada"
+        );
+    }
+
+    hub.mark_session_in_flight_from_observation_for_adapter_with_origin(
+        "muse-ada",
+        Some(&[]),
+        Some("muse"),
+        crate::FlightOrigin::placeholder(Some("ada".into())),
+    );
+    let int_lyra = handle_http_request(
+        &hub,
+        &extra_owner_req("POST", "/api/v1/sessions/muse:lyra/interrupt").with_json_body(&json!({})),
+    );
+    assert_eq!(int_lyra.status, 200, "{:?}", int_lyra.json_value());
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        assert!(
+            guard
+                .in_flight
+                .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Concrete)
+                .is_none(),
+            "interrupting Lyra's concrete route must clear Lyra's Concrete flight"
+        );
+        assert!(
+            guard
+                .in_flight
+                .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Placeholder)
+                .is_some(),
+            "interrupting Lyra's concrete route must preserve Ada's Placeholder flight on muse-ada"
+        );
+    }
+
+    // 4) Empty-ID reset isolation: with Lyra's route absent and an UNOWNED Concrete flight
+    //    (owner_persona: None) on ("muse-ada", Some("muse")), resetting Ada's empty-ID route
+    //    (placeholder_sweep_only = allow_empty_id_placeholder = true) must clear ONLY Ada's
+    //    Placeholder flight and preserve the unowned Concrete flight.
+    {
+        let path = hub.route_files().primary();
+        let mut table = RouteTable::load(Some(&path));
+        table.entries.remove("lyra");
+        table.save(Some(&path)).unwrap();
+        crate::discovery::invalidate_route_discovery_cache();
+    }
+    hub.mark_session_in_flight_from_observation_for_adapter_with_origin(
+        "muse-ada",
+        Some(&[]),
+        Some("muse"),
+        crate::FlightOrigin::concrete(None),
+    );
+    let reset_keys = std::collections::BTreeSet::from(["muse-ada", "muse:ada", "ada"]);
+    api::clear_reset_queue_state_with_scope_for_test(
+        &hub,
+        &reset_keys,
+        Some("muse"),
+        Some("ada"),
+        true,
+    )
+    .unwrap();
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        assert!(
+            guard
+                .in_flight
+                .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Placeholder)
+                .is_none(),
+            "resetting Ada's empty-ID route must clear Ada's Placeholder flight"
+        );
+        assert!(
+            guard
+                .in_flight
+                .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Concrete)
+                .is_some(),
+            "resetting Ada's empty-ID route must preserve an unowned Concrete flight on muse-ada"
         );
     }
 }
