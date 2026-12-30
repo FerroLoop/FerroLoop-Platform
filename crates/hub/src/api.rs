@@ -6555,25 +6555,57 @@ fn is_bare_persona_session_id(persona: Option<&str>, session_id: &str) -> bool {
     persona.is_some_and(|p| p.eq_ignore_ascii_case(trimmed))
 }
 
-fn concrete_non_alias_session_id(persona: Option<&str>, session_id: &str) -> bool {
+fn is_valid_host_cli_vendor_slug(prefix: &str) -> bool {
+    !prefix.is_empty() && !prefix.ends_with('-') && fl_core::state::validate_slug(prefix).is_ok()
+}
+
+/// Recognize a persona-matched `{vendor}-{persona}` placeholder synthesized by
+/// `discovery::route_session_id` for a live route without a transcript session ID yet,
+/// returning its vendor prefix.
+fn empty_id_discovery_placeholder_vendor<'a>(
+    persona: Option<&str>,
+    session_id: &'a str,
+) -> Option<&'a str> {
+    let persona = persona?.trim();
+    let trimmed = session_id.trim();
+    if persona.is_empty() {
+        return None;
+    }
+    let split_at = trimmed.len().checked_sub(persona.len() + 1)?;
+    if split_at == 0 || !trimmed.is_char_boundary(split_at) {
+        return None;
+    }
+    let (prefix, rest) = trimmed.split_at(split_at);
+    let suffix = rest.strip_prefix('-')?;
+    if !suffix.eq_ignore_ascii_case(persona) {
+        return None;
+    }
+    let is_known_hosted =
+        fl_wire::identity::parse_hosted_identity(&format!("{prefix}:{persona}")).is_ok();
+    let is_host_cli = is_valid_host_cli_vendor_slug(prefix)
+        && fl_wire::identity::normalize_persona(persona).is_some();
+    (is_known_hosted || is_host_cli).then_some(prefix)
+}
+
+pub(crate) fn concrete_non_alias_session_id(persona: Option<&str>, session_id: &str) -> bool {
     let trimmed = session_id.trim();
     !trimmed.is_empty()
         && !is_bare_persona_session_id(persona, trimmed)
         && fl_wire::identity::parse_hosted_identity(trimmed).is_err()
+        && empty_id_discovery_placeholder_vendor(persona, trimmed).is_none()
 }
 
 /// The route lookup for a session a request resolved: `canonical_id` is the id discovery gave
 /// the session (or the raw id when discovery found none), so a saved route that names another
 /// vendor session is stale and the host is scanned again.
-fn session_route_query<'a>(
+pub(crate) fn session_route_query<'a>(
     persona: Option<&'a str>,
     canonical_id: &'a str,
 ) -> crate::lifecycle::RouteQuery<'a> {
-    let bare_persona = is_bare_persona_session_id(persona, canonical_id);
     crate::lifecycle::RouteQuery {
         persona,
         fallback_session_id: canonical_id,
-        session_id: (!bare_persona).then_some(canonical_id),
+        session_id: concrete_non_alias_session_id(persona, canonical_id).then_some(canonical_id),
     }
 }
 
@@ -6659,6 +6691,33 @@ impl Drop for StubQueuedDelivery {
 pub(crate) fn stub_queued_delivery_success() -> StubQueuedDelivery {
     QUEUED_TEST_DELIVERY.with(|flag| flag.set(true));
     StubQueuedDelivery
+}
+#[cfg(test)]
+thread_local! {
+    static DIRECT_TEST_DELIVERY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DIRECT_DELIVERY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+pub(crate) struct StubDirectDelivery;
+#[cfg(test)]
+impl Drop for StubDirectDelivery {
+    fn drop(&mut self) {
+        DIRECT_TEST_DELIVERY.with(|flag| flag.set(false));
+    }
+}
+#[cfg(test)]
+pub(crate) fn stub_direct_delivery_success() -> StubDirectDelivery {
+    DIRECT_TEST_DELIVERY.with(|flag| flag.set(true));
+    DIRECT_DELIVERY_CALLS.with(|c| c.set(0));
+    StubDirectDelivery
+}
+#[cfg(test)]
+pub(crate) fn direct_delivery_calls() -> usize {
+    DIRECT_DELIVERY_CALLS.with(|c| c.get())
+}
+#[cfg(test)]
+pub(crate) fn reset_direct_delivery_calls() {
+    DIRECT_DELIVERY_CALLS.with(|c| c.set(0));
 }
 #[cfg(test)]
 thread_local! {
@@ -7357,7 +7416,18 @@ fn dispatch_operator_prompt_with_intent_for_session(
                 terminal_error = Some(error);
                 return Err(PushError::Failed(message));
             }
-            let vendor_check = require_intended_vendor(route, intended_vendor);
+            let placeholder_vendor_mismatch = intended_vendor.is_none()
+                && !crate::lifecycle::route_serves_session(route, session_id)
+                && empty_id_discovery_placeholder_vendor(persona, session_id).is_some_and(
+                    |prefix| {
+                        route.canonical_vendor() != fl_wire::identity::canonical_vendor_id(prefix)
+                    },
+                );
+            let vendor_check = if placeholder_vendor_mismatch {
+                Err(OperatorPromptError::VendorMismatch)
+            } else {
+                require_intended_vendor(route, intended_vendor)
+            };
             // Owners and the observer can rescan for the exact thread before
             // applying the vendor fence. An authenticated peer request must
             // refuse a different vendor immediately.
@@ -7509,6 +7579,14 @@ fn dispatch_operator_prompt_with_intent_for_session(
                     }
                 }
             } else {
+                #[cfg(test)]
+                if !queued && DIRECT_TEST_DELIVERY.with(|flag| flag.get()) {
+                    DIRECT_DELIVERY_CALLS.with(|c| c.set(c.get() + 1));
+                    Ok((OperatorPromptOutcome::TransportAccepted, None))
+                } else {
+                    push_operator_prompt_with_receipt(route, sender_name, body, intent)
+                }
+                #[cfg(not(test))]
                 push_operator_prompt_with_receipt(route, sender_name, body, intent)
             };
             delivery
@@ -9607,13 +9685,30 @@ fn handle_post_session_prompt(
         None => None,
     };
     let intent = operator_prompt_intent(authority, payload.send_now);
-    let intended_vendor = intended_vendor.or_else(|| {
-        (intent == OperatorPromptIntent::Ordinary
-            && observed_target.is_some_and(|session| {
-                session.id == canonical_session_id && session.adapter == codex_route::VENDOR_ID
-            }))
-        .then(|| codex_route::VENDOR_ID.to_owned())
-    });
+    let intended_vendor = intended_vendor
+        .or_else(|| {
+            (intent == OperatorPromptIntent::Ordinary
+                && observed_target.is_some_and(|session| {
+                    session.id == canonical_session_id && session.adapter == codex_route::VENDOR_ID
+                }))
+            .then(|| codex_route::VENDOR_ID.to_owned())
+        })
+        .or_else(|| {
+            observed_target
+                .filter(|session| {
+                    session.id == canonical_session_id
+                        && empty_id_discovery_placeholder_vendor(
+                            target_persona.as_deref(),
+                            &canonical_session_id,
+                        )
+                        .is_some_and(|prefix| {
+                            fl_wire::identity::canonical_vendor_id(prefix).eq_ignore_ascii_case(
+                                fl_wire::identity::canonical_vendor_id(&session.adapter),
+                            )
+                        })
+                })
+                .map(|session| fl_wire::identity::canonical_vendor_id(&session.adapter).to_owned())
+        });
     #[cfg(test)]
     if let Some(hook) = BEFORE_PROMPT_CODEX_CAPTURE.with(|hook| hook.borrow_mut().take()) {
         hook();

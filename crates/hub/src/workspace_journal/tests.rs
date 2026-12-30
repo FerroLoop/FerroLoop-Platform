@@ -5230,6 +5230,471 @@ fn review_766_rescan_muse() {
 }
 
 #[test]
+fn review_766_placeholder_classification_and_route_query() {
+    for (persona, id) in [
+        (Some("spark"), "grok-spark"),
+        (Some("Spark"), "grok-spark"),
+        (Some("lyra"), "muse-lyra"),
+        (Some("nova"), "lemonade-nova"),
+        (Some("nova"), "ollama-nova"),
+        (Some("nova"), "host_cli-nova"),
+        (Some("nova"), "custom_cli-nova"),
+        (Some("code-reviewer"), "my-cli-code-reviewer"),
+        (Some("spark"), "spark"),
+        (Some("spark"), "grok:spark"),
+        (Some("spark"), ""),
+    ] {
+        assert!(
+            !api::concrete_non_alias_session_id(persona, id),
+            "expected non-concrete for persona={persona:?} id={id:?}"
+        );
+        let query = api::session_route_query(persona, id);
+        assert_eq!(
+            query.session_id, None,
+            "expected session_id=None for persona={persona:?} id={id:?}"
+        );
+    }
+
+    for (persona, id) in [
+        (Some("spark"), "grok-native-42"),
+        (Some("spark"), "native-first"),
+        (Some("lyra"), "muse-native-1"),
+        (Some("ada"), "codex-019d7533-1234-7000-8000-000000000001"),
+        (Some("spark"), "grok-spark-2"),
+        (None, "grok-spark"),
+        (Some("other"), "grok-spark"),
+        (Some("spark"), "grok--spark"),
+        (Some("spark"), "123-spark"),
+    ] {
+        assert!(
+            api::concrete_non_alias_session_id(persona, id),
+            "expected concrete for persona={persona:?} id={id:?}"
+        );
+        let query = api::session_route_query(persona, id);
+        assert_eq!(
+            query.session_id,
+            Some(id),
+            "expected pinned session_id for persona={persona:?} id={id:?}"
+        );
+    }
+}
+
+#[test]
+fn review_766_empty_id_grok_muse_hostcli_delivery_and_isolation() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    struct Case {
+        label: &'static str,
+        persona: &'static str,
+        placeholder_id: &'static str,
+        request_target: &'static str,
+        hosted_id: Option<&'static str>,
+        make_route: fn(&HubState, &str) -> VendorRoute,
+        make_wrong_vendor_route: fn(&HubState) -> VendorRoute,
+    }
+
+    let cases = [
+        Case {
+            label: "grok hosted",
+            persona: "spark",
+            placeholder_id: "grok-spark",
+            request_target: "grok:spark",
+            hosted_id: Some("grok:spark"),
+            make_route: |h, id| VendorRoute::Grok {
+                session_id: id.into(),
+                cwd: h.config.home_override.clone(),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            make_wrong_vendor_route: |h| VendorRoute::Muse {
+                session_id: "muse-other-1".into(),
+                cwd: h.config.home_override.clone(),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+        },
+        Case {
+            label: "grok placeholder target",
+            persona: "spark",
+            placeholder_id: "grok-spark",
+            request_target: "grok-spark",
+            hosted_id: Some("grok:spark"),
+            make_route: |h, id| VendorRoute::Grok {
+                session_id: id.into(),
+                cwd: h.config.home_override.clone(),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            make_wrong_vendor_route: |h| VendorRoute::Muse {
+                session_id: String::new(),
+                cwd: h.config.home_override.clone(),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+        },
+        Case {
+            label: "muse hosted",
+            persona: "lyra",
+            placeholder_id: "muse-lyra",
+            request_target: "muse:lyra",
+            hosted_id: Some("muse:lyra"),
+            make_route: |h, id| VendorRoute::Muse {
+                session_id: id.into(),
+                cwd: h.config.home_override.clone(),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            make_wrong_vendor_route: |h| VendorRoute::Grok {
+                session_id: "grok-other-1".into(),
+                cwd: h.config.home_override.clone(),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+        },
+        Case {
+            label: "host_cli builtin vendor",
+            persona: "nova",
+            placeholder_id: "lemonade-nova",
+            request_target: "lemonade:nova",
+            hosted_id: Some("lemonade:nova"),
+            make_route: |h, id| VendorRoute::HostCli {
+                vendor: "lemonade".into(),
+                session_id: id.into(),
+                cwd: h.config.home_override.clone(),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            make_wrong_vendor_route: |h| VendorRoute::Grok {
+                session_id: "grok-other-2".into(),
+                cwd: h.config.home_override.clone(),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+        },
+        Case {
+            label: "host_cli custom vendor",
+            persona: "vega",
+            placeholder_id: "custom_cli-vega",
+            request_target: "custom_cli-vega",
+            hosted_id: None,
+            make_route: |h, id| VendorRoute::HostCli {
+                vendor: "custom_cli".into(),
+                session_id: id.into(),
+                cwd: h.config.home_override.clone(),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            make_wrong_vendor_route: |h| VendorRoute::HostCli {
+                vendor: "other_cli".into(),
+                session_id: String::new(),
+                cwd: h.config.home_override.clone(),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+        },
+    ];
+
+    let _direct_stub = api::stub_direct_delivery_success();
+    let _queued_stub = api::stub_queued_delivery_success();
+
+    for case in cases {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        let save_route = |h: &HubState, route: VendorRoute, hosted: Option<&str>| {
+            let path = h.route_files().primary();
+            let mut table = RouteTable::load(Some(&path));
+            table.upsert_explicit_with_meta(
+                case.persona,
+                route,
+                stamp::now(),
+                hosted.map(str::to_owned),
+                None,
+                false,
+            );
+            table.save(Some(&path)).unwrap();
+        };
+
+        // 1. Live empty-session_id route resolves via find_route / rescan (used by
+        //    composer probes, interrupt, /compact, and dispatch).
+        save_route(&hub, (case.make_route)(&hub, ""), case.hosted_id);
+        let query = api::session_route_query(Some(case.persona), case.placeholder_id);
+        assert_eq!(query.session_id, None, "{}", case.label);
+        assert!(
+            crate::lifecycle::find_route(hub.route_files(), query).is_some(),
+            "{}: empty-id route must be findable",
+            case.label
+        );
+        assert!(
+            crate::lifecycle::rescan_route(hub.route_files(), query).is_some(),
+            "{}: empty-id route must survive rescan",
+            case.label
+        );
+
+        // 2. Direct dispatch succeeds while the route still has an empty session_id.
+        api::reset_direct_delivery_calls();
+        let direct = post(&hub, case.request_target, false, false);
+        assert_eq!(direct["delivered"], true, "{}: {direct}", case.label);
+        assert_eq!(api::direct_delivery_calls(), 1, "{}", case.label);
+
+        // 3. Direct dispatch succeeds when the first transcript ID appears between
+        //    discovery and dispatch.
+        hub.clear_session_in_flight(case.placeholder_id);
+        api::reset_direct_delivery_calls();
+        let next = hub.clone();
+        let make_route = case.make_route;
+        let persona = case.persona;
+        let hosted_id = case.hosted_id;
+        api::before_next_prompt_dispatch(move || {
+            let path = next.route_files().primary();
+            let mut table = RouteTable::load(Some(&path));
+            table.upsert_explicit_with_meta(
+                persona,
+                make_route(&next, "first-transcript-1"),
+                stamp::now(),
+                hosted_id.map(str::to_owned),
+                None,
+                false,
+            );
+            table.save(Some(&path)).unwrap();
+        });
+        let upgraded_direct = post(&hub, case.request_target, false, false);
+        assert_eq!(
+            upgraded_direct["delivered"], true,
+            "{}: {upgraded_direct}",
+            case.label
+        );
+        assert_eq!(api::direct_delivery_calls(), 1, "{}", case.label);
+
+        // 4. Queued Send Now succeeds on live empty-id route AND when first transcript arrives
+        //    between enqueue and Send Now.
+        save_route(&hub, (case.make_route)(&hub, ""), case.hosted_id);
+        hub.mark_session_in_flight_from_turns(case.placeholder_id, &[]);
+        let queued = post(&hub, case.request_target, false, false);
+        assert_eq!(queued["queued"], true, "{}: {queued}", case.label);
+        assert_eq!(
+            hub.session_queue(case.placeholder_id).len(),
+            1,
+            "{}",
+            case.label
+        );
+        let item_id = queued["queue"][0]["id"].as_str().unwrap().to_owned();
+        api::reset_queued_delivery_calls();
+        let send_now = handle_http_request(
+            &hub,
+            &HttpRequest::new(
+                "POST",
+                format!(
+                    "/api/v1/sessions/{}/queue/{item_id}/send-now",
+                    case.request_target
+                ),
+            )
+            .with_header("Authorization", format!("Bearer {OWNER}"))
+            .with_json_body(&json!({})),
+        )
+        .json_value()
+        .unwrap();
+        assert_eq!(send_now["delivered"], true, "{}: {send_now}", case.label);
+        assert_eq!(api::queued_delivery_calls(), 1, "{}", case.label);
+
+        hub.mark_session_in_flight_from_turns(case.placeholder_id, &[]);
+        let queued_upgrade = post(&hub, case.request_target, false, false);
+        assert_eq!(
+            queued_upgrade["queued"], true,
+            "{}: {queued_upgrade}",
+            case.label
+        );
+        let upgrade_item_id = queued_upgrade["queue"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        api::reset_queued_delivery_calls();
+        let next = hub.clone();
+        api::before_next_prompt_dispatch(move || {
+            let path = next.route_files().primary();
+            let mut table = RouteTable::load(Some(&path));
+            table.upsert_explicit_with_meta(
+                persona,
+                make_route(&next, "first-transcript-send-now"),
+                stamp::now(),
+                hosted_id.map(str::to_owned),
+                None,
+                false,
+            );
+            table.save(Some(&path)).unwrap();
+        });
+        let send_now_upgraded = handle_http_request(
+            &hub,
+            &HttpRequest::new(
+                "POST",
+                format!(
+                    "/api/v1/sessions/{}/queue/{upgrade_item_id}/send-now",
+                    case.request_target
+                ),
+            )
+            .with_header("Authorization", format!("Bearer {OWNER}"))
+            .with_json_body(&json!({})),
+        )
+        .json_value()
+        .unwrap();
+        assert_eq!(
+            send_now_upgraded["delivered"], true,
+            "{}: {send_now_upgraded}",
+            case.label
+        );
+        assert_eq!(api::queued_delivery_calls(), 1, "{}", case.label);
+
+        // 5. Automatic drain_ready_session_queues succeeds when first transcript arrives
+        //    between enqueue and drain.
+        save_route(&hub, (case.make_route)(&hub, ""), case.hosted_id);
+        hub.mark_session_in_flight_from_turns(case.placeholder_id, &[]);
+        let queued_for_drain = post(&hub, case.request_target, false, false);
+        assert_eq!(
+            queued_for_drain["queued"], true,
+            "{}: {queued_for_drain}",
+            case.label
+        );
+        save_route(
+            &hub,
+            (case.make_route)(&hub, "first-transcript-2"),
+            case.hosted_id,
+        );
+        hub.clear_session_in_flight(case.placeholder_id);
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(api::queued_delivery_calls(), 1, "{}", case.label);
+        assert!(
+            hub.session_queue(case.placeholder_id).is_empty(),
+            "{}: drained item should complete",
+            case.label
+        );
+
+        // 6. Cross-vendor replacement between discovery and dispatch is STILL refused
+        //    with VendorMismatch (0 delivery calls), on both direct and queued drain.
+        save_route(&hub, (case.make_route)(&hub, ""), case.hosted_id);
+        hub.clear_session_in_flight(case.placeholder_id);
+        api::reset_direct_delivery_calls();
+        let next = hub.clone();
+        let make_wrong = case.make_wrong_vendor_route;
+        api::before_next_prompt_dispatch(move || {
+            let path = next.route_files().primary();
+            let mut table = RouteTable::load(Some(&path));
+            table.upsert_explicit_with_meta(
+                persona,
+                make_wrong(&next),
+                stamp::now(),
+                None,
+                None,
+                false,
+            );
+            table.save(Some(&path)).unwrap();
+        });
+        let wrong_direct = post(&hub, case.request_target, false, false);
+        assert_eq!(api::direct_delivery_calls(), 0, "{}", case.label);
+        assert_eq!(
+            wrong_direct["delivery_stage"], "refused",
+            "{}: {wrong_direct}",
+            case.label
+        );
+        assert_eq!(
+            wrong_direct["delivery_error"], "resolved route does not match the requested vendor",
+            "{}: {wrong_direct}",
+            case.label
+        );
+
+        save_route(&hub, (case.make_route)(&hub, ""), case.hosted_id);
+        hub.mark_session_in_flight_from_turns(case.placeholder_id, &[]);
+        let queued_cross = post(&hub, case.request_target, false, false);
+        assert_eq!(
+            queued_cross["queued"], true,
+            "{}: {queued_cross}",
+            case.label
+        );
+        save_route(&hub, (case.make_wrong_vendor_route)(&hub), None);
+        hub.clear_session_in_flight(case.placeholder_id);
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(api::queued_delivery_calls(), 0, "{}", case.label);
+        let after_cross = hub.session_queue(case.placeholder_id);
+        assert_eq!(after_cross.len(), 1, "{}", case.label);
+        assert_eq!(
+            after_cross[0].delivery_state,
+            crate::QueuedDeliveryState::Refused,
+            "{}",
+            case.label
+        );
+        assert_eq!(
+            after_cross[0].delivery_error.as_deref(),
+            Some("resolved route does not match the requested vendor"),
+            "{}",
+            case.label
+        );
+
+        // 7. Same-vendor concrete native-session replacement (native-first -> native-second)
+        //    is STILL strictly refused with SessionReplaced (0 delivery calls).
+        save_route(
+            &hub,
+            (case.make_route)(&hub, "native-first"),
+            case.hosted_id,
+        );
+        let concrete_target = case.hosted_id.unwrap_or("native-first");
+        hub.mark_session_in_flight_from_turns("native-first", &[]);
+        let queued_concrete = post(&hub, concrete_target, false, false);
+        assert_eq!(
+            queued_concrete["queued"], true,
+            "{}: {queued_concrete}",
+            case.label
+        );
+        let concrete_item = queued_concrete["queue"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        api::reset_queued_delivery_calls();
+        let next = hub.clone();
+        api::before_next_prompt_dispatch(move || {
+            let path = next.route_files().primary();
+            let mut table = RouteTable::load(Some(&path));
+            table.upsert_explicit_with_meta(
+                persona,
+                make_route(&next, "native-second"),
+                stamp::now(),
+                hosted_id.map(str::to_owned),
+                None,
+                false,
+            );
+            table.save(Some(&path)).unwrap();
+        });
+        let replaced = handle_http_request(
+            &hub,
+            &HttpRequest::new(
+                "POST",
+                format!("/api/v1/sessions/{concrete_target}/queue/{concrete_item}/send-now"),
+            )
+            .with_header("Authorization", format!("Bearer {OWNER}"))
+            .with_json_body(&json!({})),
+        )
+        .json_value()
+        .unwrap();
+        assert_eq!(api::queued_delivery_calls(), 0, "{}", case.label);
+        assert_eq!(
+            replaced["delivery_stage"], "refused",
+            "{}: {replaced}",
+            case.label
+        );
+        assert_eq!(
+            replaced["refusal_reason"], "session_replaced",
+            "{}: {replaced}",
+            case.label
+        );
+        assert_eq!(
+            hub.session_queue("native-first")[0].delivery_state,
+            crate::QueuedDeliveryState::Refused,
+            "{}",
+            case.label
+        );
+    }
+}
+
+#[test]
 fn review_766_concurrent_unresolved_alias() {
     let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = private_dir();
