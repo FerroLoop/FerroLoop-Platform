@@ -1390,8 +1390,19 @@ fn host_list_reports_standalone_launch_and_restart_versions_from_the_workspace_s
         &workspace_store,
         started["hydration_generation"].as_str().unwrap(),
     );
+    // Host retains completed epochs in its inventory. Require exactly one
+    // running stream for Ada at each step, regardless of inventory order.
+    let live_stream = || {
+        let sessions = f.rpc().list_sessions().unwrap();
+        let mut running = sessions.into_iter().filter(|s| {
+            s.stream.session.as_str() == "Ada.claude" && matches!(s.state, ChildState::Running(_))
+        });
+        let stream = running.next().expect("missing live Ada stream").stream;
+        assert!(running.next().is_none(), "duplicate live Ada stream");
+        stream
+    };
     let mut rpc = f.rpc();
-    let stream = rpc.list_sessions().unwrap().remove(0).stream;
+    let stream = live_stream();
     let grant = rpc.claim_controller(stream.clone()).unwrap();
     rpc.kill_session(stream.clone(), grant.lease).unwrap();
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -1423,13 +1434,10 @@ fn host_list_reports_standalone_launch_and_restart_versions_from_the_workspace_s
         "{warnings}"
     );
     wait_for_fixture_outcome(&root.join("hook_status"), "0");
-    let replacement = f.rpc().list_sessions().unwrap().remove(0).stream;
+    let replacement = live_stream();
     assert_ne!(replacement, stream);
     let (restart, retry_stderr) = run(f.command_without_db(), &args);
-    assert_eq!(
-        f.rpc().list_sessions().unwrap().remove(0).stream,
-        replacement
-    );
+    assert_eq!(live_stream(), replacement);
     assert!(!retry_stderr.contains("version changed"));
     assert_eq!(restart["runtime_live"], true);
     let store = fl_store::open_store(&workspace_store).unwrap();
