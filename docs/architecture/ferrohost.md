@@ -79,8 +79,10 @@ engine without a CLI, query the engine's supported interface.
 * **Make gaps visible.** If direct discovery is unavailable, prefer a vendor-maintained
   cache or a last successful result for the same configuration. Identify the source and
   freshness of each list. If a built-in fallback is necessary, document which settings
-  need it, why, and how the adapter tracks CLI releases and vendor rollouts. Never present
-  fallback data as live or infer permission grants from it.
+  need it and why. Adapter maintainers must check official CLI release notes and vendor
+  rollout announcements on each CLI upgrade and periodically between releases. When
+  supported choices change, they must update the fallback and its versioned fixtures.
+  Never present fallback data as live or infer permission grants from it.
 
 [Vendor runtimes](../vendor-runtimes.md#vendor-catalogs) describes current implementation
 coverage. A built-in list there can still need migration to meet this requirement.
