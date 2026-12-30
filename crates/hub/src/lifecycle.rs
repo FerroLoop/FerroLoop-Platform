@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use ferrohost_antigravity_connect_rpc::control::delete_trajectory;
 use ferrohost_antigravity_route_evidence::VENDOR_ID as ANTIGRAVITY_VENDOR_ID;
 use ferrohost_codex_config_syntax as codex_config;
 use ferrohost_muse_route_evidence::{
@@ -56,6 +55,9 @@ pub use external_rebind::HostedHandback;
 mod fence_tests;
 pub(crate) mod launch_versions;
 mod lock;
+mod native_teardown;
+use native_teardown::NativeTeardown;
+pub(crate) use native_teardown::ensure_teardown_selection;
 mod recovery;
 pub(crate) mod session_history;
 mod supervisor_transfer;
@@ -1607,6 +1609,7 @@ thread_local! {
     static TEST_RESPAWN_SAVE_FAILURE_SESSION: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static TEST_RECOVERY_ATTACHMENT_FAILURE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
     static TEST_RESPAWN_SAVE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_DECOMMISSIONED_SAVE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TEST_RUNNING_RECORD_SAVE_FAILURE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     static TEST_CLEAN_EXIT_RECORD_SAVE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TEST_CODEX_HOME: std::cell::RefCell<Option<Option<std::ffi::OsString>>> = const { std::cell::RefCell::new(None) };
@@ -3266,10 +3269,11 @@ impl SessionRuntime for HostRuntime {
             .map(|stream| &stream.host)
             .or(instance)
             .ok_or_else(pending)?;
-        if native_host_capabilities(&mut client)
-            .map(|(host, _)| host)
-            .as_ref()
-            != Some(expected_host)
+        if instance.is_some_and(|expected| expected != expected_host)
+            || native_host_capabilities(&mut client)
+                .map(|(host, _)| host)
+                .as_ref()
+                != Some(expected_host)
         {
             return Err(pending());
         }
@@ -3292,7 +3296,7 @@ impl SessionRuntime for HostRuntime {
             ChildState::CleanupComplete(_) => return Ok(()),
             ChildState::Running(_) => {
                 if !client
-                    .check_session_owner(stream.clone(), hosted_id)
+                    .check_writable_session_owner(stream.clone(), hosted_id)
                     .map_err(|_| pending())?
                 {
                     return Err(pending());
@@ -6193,6 +6197,12 @@ pub fn persist_hosted_session<S: StateStore>(
     record: &HostedSessionRecord,
     by: &str,
 ) -> Result<(), LifecycleError> {
+    #[cfg(test)]
+    if is_decommissioned(record) && TEST_DECOMMISSIONED_SAVE_FAILURE.replace(false) {
+        return Err(LifecycleError::Store(
+            "injected final record failure".into(),
+        ));
+    }
     #[cfg(test)]
     if record.status.eq_ignore_ascii_case(STATUS_RUNNING)
         && TEST_RUNNING_RECORD_SAVE_FAILURE.with(|fail| {
@@ -9608,9 +9618,28 @@ pub struct SessionTarget {
     /// `session_id`; queues and routes may be keyed by it.
     pub discovered_id: String,
     pub hosted: Option<HostedSessionRecord>,
+    /// Captured before waiting for the lifecycle fence. A resume can reuse the
+    /// hydration generation and conversation while changing the Host epoch.
+    selected_stream: Option<fl_host_proto::StreamId>,
 }
 
 impl SessionTarget {
+    pub(crate) fn from_hosted<S: StateStore>(
+        store: &S,
+        raw_id: &str,
+        discovered_id: String,
+        record: HostedSessionRecord,
+    ) -> Result<Self, LifecycleError> {
+        Ok(Self {
+            raw_id: raw_id.trim().to_string(),
+            session_id: record.session_id.clone(),
+            persona: record.persona.clone(),
+            discovered_id,
+            selected_stream: native_teardown::selected_stream(store, &record)?,
+            hosted: Some(record),
+        })
+    }
+
     /// `discovered` is the caller's `(canonical id, persona)` for `raw_id`, when it has one.
     pub fn resolve<S: StateStore>(
         store: &S,
@@ -9632,13 +9661,7 @@ impl SessionTarget {
         }
         let hosted = find_hosted_session(store, &keys)?;
         Ok(match hosted {
-            Some(rec) => Self {
-                raw_id: raw.to_string(),
-                session_id: rec.session_id.clone(),
-                persona: rec.persona.clone(),
-                discovered_id: disc_id,
-                hosted: Some(rec),
-            },
+            Some(rec) => Self::from_hosted(store, raw, disc_id, rec)?,
             None => {
                 // Reject a guess no agent can have, before anything looks it up or acts on it.
                 if validate_slug(&persona_guess).is_err() {
@@ -9651,6 +9674,7 @@ impl SessionTarget {
                     session_id: disc_id.clone(),
                     persona: persona_guess,
                     discovered_id: disc_id,
+                    selected_stream: None,
                     hosted: None,
                 }
             }
@@ -9828,6 +9852,7 @@ fn adopted_target(target: &SessionTarget) -> SessionTarget {
     SessionTarget {
         session_id,
         hosted: None,
+        selected_stream: None,
         ..target.clone()
     }
 }
@@ -9897,6 +9922,19 @@ fn prepare_decommission_fenced<S: AgentRegistry + StateStore>(
     {
         session_history::preserve_outgoing(store, record, env.route_files())?;
     }
+    let now = now_ms();
+    let mut prepared_at = now;
+    if let Some(record) = target.hosted.as_ref().filter(|r| !r.supervisor_transfer) {
+        if record.status == STATUS_DECOMMISSIONING && record.hydration_generation.is_none() {
+            // A repeated Prepare must keep the original binding, including after a restart.
+            prepared_at = record.decommission_prepared_at_ms.unwrap_or(now);
+        } else if record.hydration_generation.is_some() {
+            let mut state = load_hosted_respawn_state(store, &record.session_id)?;
+            if state.exit_evidence.prepare_teardown(record, now) {
+                save_hosted_respawn_state(store, &record.session_id, &state, by)?;
+            }
+        }
+    }
     let handshake_dispatched =
         if let Some(record) = target.hosted.as_ref().filter(|r| r.supervisor_transfer) {
             supervisor_transfer::prepare_handshake(store, env, record, by, &prompt)?
@@ -9904,7 +9942,6 @@ fn prepare_decommission_fenced<S: AgentRegistry + StateStore>(
             deliver_prompt(env, &target.persona, &target.session_id, by, &prompt).dispatched
         };
 
-    let now = now_ms();
     let mut record = record_for_target(store, target)?;
     if record.vendor == "unknown"
         && let Some(vendor) = infer_vendor_from_routes(env.route_files(), &record, target)
@@ -9916,7 +9953,7 @@ fn prepare_decommission_fenced<S: AgentRegistry + StateStore>(
     if !record.supervisor_transfer {
         record.hydration_generation = None;
     }
-    record.decommission_prepared_at_ms = Some(now);
+    record.decommission_prepared_at_ms = Some(prepared_at);
     record.updated_at_ms = now;
     persist_hosted_session(store, &record, by)?;
 
@@ -10066,10 +10103,9 @@ fn is_same_vendor_sibling(a: &HostedSessionRecord, b: &HostedSessionRecord) -> b
         && a.persona.eq_ignore_ascii_case(&b.persona)
         && a.vendor != "unknown"
         && b.vendor.eq_ignore_ascii_case(&a.vendor)
-        && (!a.vendor.eq_ignore_ascii_case("antigravity")
-            || agy_record_native_id(a)
-                .zip(agy_record_native_id(b))
-                .is_some_and(|(left, right)| left == right))
+        && record_native_id(a)
+            .zip(record_native_id(b))
+            .is_some_and(|(left, right)| left == right)
 }
 
 fn infer_vendor_from_hosted_siblings<S: StateStore>(
@@ -10093,9 +10129,8 @@ fn infer_vendor_from_hosted_siblings<S: StateStore>(
 /// The other live hosted records whose runtime is `record`'s runtime unit ([`runtime_unit`]).
 /// The tmux session name is the capitalised persona, so `claude:ada` and `codex:ada` share
 /// session `Ada`; killing it would end the other, still-live session. A Muse window is its own
-/// unit: another persona's window in the shared `muse` session is not a sharer. Same-vendor
-/// sibling records of the same persona (such as `codex:ada` alongside an adopted `<uuid>` record)
-/// represent the same session rather than a second vendor.
+/// unit: another persona's window in the shared `muse` session is not a sharer. A second
+/// record for this persona is an alias only when its vendor and native identity also match.
 fn runtime_sharers<S: StateStore>(
     store: &S,
     runtime: &dyn SessionRuntime,
@@ -10187,87 +10222,7 @@ fn push_tombstone(ids: &mut Vec<String>, id: &str) {
     ids.push(id.to_string());
 }
 
-const AGY_DELETE_CASCADE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Issue `POST /exa.language_server_pb.LanguageServerService/DeleteCascadeTrajectory` with
-/// `{"cascadeId": "<cascade_id>"}` against the Antigravity session's loopback language server.
-#[cfg(test)]
-fn post_agy_delete_cascade_trajectory(
-    ls_address: &str,
-    csrf_token: Option<&str>,
-    cascade_id: &str,
-) -> Result<(), String> {
-    post_agy_delete_cascade_trajectory_with_timeout(
-        ls_address,
-        csrf_token,
-        cascade_id,
-        AGY_DELETE_CASCADE_TIMEOUT,
-    )
-}
-
-/// Exercise the low-level RPC in loopback fixtures.
-#[cfg(test)]
-fn post_agy_delete_cascade_trajectory_with_timeout(
-    ls_address: &str,
-    csrf_token: Option<&str>,
-    cascade_id: &str,
-    timeout: std::time::Duration,
-) -> Result<(), String> {
-    let Some(port) = fl_wire::identity::agy_ls_port(ls_address) else {
-        return Err("non-loopback language-server address".to_string());
-    };
-    delete_trajectory(port, csrf_token, cascade_id, timeout, |_| Ok(()))
-}
-
-/// Best-effort native archive before teardown stops the exact conversation's runtime.
-fn delete_agy_cascade_trajectory(
-    files: RouteFiles<'_>,
-    record: &HostedSessionRecord,
-    routes: &[VendorRoute],
-    cascade_id: &str,
-) {
-    let endpoint = routes.iter().find_map(|route| {
-        let VendorRoute::Agy {
-            conversation_id,
-            ls_address,
-            csrf_token,
-            ..
-        } = route
-        else {
-            return None;
-        };
-        if conversation_id != cascade_id {
-            return None;
-        }
-        fl_wire::identity::admit_agy_writable_endpoint(
-            cascade_id,
-            ls_address.as_deref(),
-            csrf_token.as_deref(),
-            "delete",
-            files.home_override,
-        )
-        .ok()
-    });
-    let result = match endpoint {
-        Some(endpoint) => delete_trajectory(
-            endpoint.port(),
-            Some(endpoint.token()),
-            cascade_id,
-            AGY_DELETE_CASCADE_TIMEOUT,
-            |target| endpoint.check_target(target),
-        ),
-        None => Err("exact language-server owner unavailable".into()),
-    };
-    if let Err(reason) = result {
-        eprintln!(
-            "fl-hub: Antigravity DeleteCascadeTrajectory failed for session `{}` \
-             (cascade `{cascade_id}`): {reason}; continuing teardown",
-            record.session_id,
-        );
-    }
-}
-
-fn agy_record_native_id(record: &HostedSessionRecord) -> Option<&str> {
+fn record_native_id(record: &HostedSessionRecord) -> Option<&str> {
     record
         .vendor_session_id
         .as_deref()
@@ -10293,7 +10248,7 @@ fn agy_teardown_id(
             })
     };
     let mut ids = Vec::new();
-    if let Some(id) = agy_record_native_id(record) {
+    if let Some(id) = record_native_id(record) {
         push_tombstone(&mut ids, id);
     }
     for id in [&target.raw_id, &target.discovered_id] {
@@ -10897,6 +10852,7 @@ struct TeardownRuntimePlan {
     all_hosted: Vec<HostedSessionRecord>,
     same_vendor_siblings: Vec<HostedSessionRecord>,
     runtime_owner_id: String,
+    native: Option<NativeTeardown>,
     sharing: Vec<HostedSessionRecord>,
     shared_runtime: bool,
     persona_still_running: bool,
@@ -10947,7 +10903,23 @@ fn preflight_teardown_runtime<S: AgentRegistry + StateStore>(
             && other.status.eq_ignore_ascii_case(STATUS_RUNNING)
             && !is_same_vendor_sibling(&record, other)
     });
-    if env.spawn_runtime && !shared_runtime {
+    let native = if env.spawn_runtime
+        && env.runtime.separate_vendor_units()
+        && vendor_has_runtime(&record.vendor)
+    {
+        Some(NativeTeardown::preflight(
+            store,
+            env,
+            &mut record,
+            &runtime_owner_id,
+            &all_hosted,
+            !sharing.is_empty(),
+            target.selected_stream.as_ref(),
+        )?)
+    } else {
+        None
+    };
+    if env.spawn_runtime && !shared_runtime && native.is_none() {
         if record.runtime_spawned {
             if let Some(target) = &record.tmux_target {
                 env.runtime
@@ -10970,6 +10942,7 @@ fn preflight_teardown_runtime<S: AgentRegistry + StateStore>(
         all_hosted,
         same_vendor_siblings,
         runtime_owner_id,
+        native,
         sharing,
         shared_runtime,
         persona_still_running,
@@ -11023,7 +10996,11 @@ pub(crate) fn teardown_session_with_queue_cleanup<S: AgentRegistry + StateStore>
     cleanup_queue: impl FnMut(TeardownQueueCleanup<'_>),
 ) -> Result<DecommissionResponse, LifecycleError> {
     with_lifecycle_fence(env, &target.persona, "teardown", |env| {
-        let target = reload_lifecycle_target_policy(store, target, true)?;
+        let selected = target;
+        let target = reload_lifecycle_target_policy(store, selected, true)?;
+        if env.spawn_runtime && env.runtime.separate_vendor_units() {
+            ensure_teardown_selection(store, selected, &target)?;
+        }
         teardown_session_fenced(store, env, &target, by, caller, cleanup_queue)
     })
 }
@@ -11053,6 +11030,7 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
         all_hosted,
         same_vendor_siblings,
         runtime_owner_id,
+        native,
         sharing,
         shared_runtime,
         persona_still_running,
@@ -11092,8 +11070,9 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
     let antigravity = record
         .vendor
         .eq_ignore_ascii_case(ferrohost_antigravity_route_evidence::VENDOR_ID);
-    let (selected_routes, agy_cascade, surviving_agy_route) =
-        edit_saved_routes(env.route_files(), |files| {
+    let (selected_routes, native_id, surviving_agy_route, native_stop) = edit_saved_routes(
+        env.route_files(),
+        |files| {
             let agy_cascade = if antigravity {
                 agy_teardown_id(&record, target, files)?
             } else {
@@ -11107,6 +11086,17 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
                         && agy_cascade.as_deref() != Some(conversation_id.as_str()))
                     })
                 });
+            if let Some(plan) = &native {
+                plan.verify_routes(&record, files, route_ids)?;
+            }
+            if native.is_some()
+                && (surviving_agy_route
+                    || (antigravity && agy_cascade.is_none() && !is_decommissioned(&record)))
+            {
+                return Err(LifecycleError::Conflict(
+                    "cannot confirm the selected native conversation; keep its route and retry teardown".into()
+                ));
+            }
             if !persona_still_running
                 && !surviving_agy_route
                 && let Some(agent) = active_agent
@@ -11118,21 +11108,32 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
             }
             let mut selected_routes = Vec::new();
             for file in files {
-                let matches = |key: &str, route: &VendorRoute| {
+                let matches = |key: &str, entry: &fl_wire::identity::RouteEntry| {
+                    let route = &entry.route;
+                    if native.is_some() && !NativeTeardown::route_for_persona(&record, key, entry) {
+                        return false;
+                    }
                     if antigravity {
                         return matches!(route, VendorRoute::Agy { conversation_id, .. }
                         if agy_cascade.as_deref() == Some(conversation_id.as_str()));
                     }
                     route_matches_removal(key, route, route_personas, route_ids)
+                        || (bound.is_none()
+                            && native.as_ref().is_some_and(|plan| {
+                                record_native_id(&record).map_or_else(
+                                    || plan.owns_registration(&record.persona, entry),
+                                    |id| route.matches_session_id(id),
+                                )
+                            }))
                 };
-                // Other vendors still use their existing lifecycle route selection.
-                if !antigravity {
+                // Legacy runtime teardown may also select a route by its native alias.
+                if native.is_none() && !antigravity {
                     selected_routes.extend(route_for_teardown(&file.table, &record, target));
                 }
                 for (key, entry) in &file.table.entries {
-                    if matches(key, &entry.route) {
+                    if matches(key, entry) {
                         session_history::preserve_route_owner(store, &all_hosted, entry)?;
-                        if antigravity {
+                        if native.is_some() || antigravity {
                             selected_routes.push(entry.route.clone());
                         }
                     } else if !antigravity && key.eq_ignore_ascii_case(&record.persona) {
@@ -11141,9 +11142,7 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
                     }
                 }
                 let before = file.table.entries.len();
-                file.table
-                    .entries
-                    .retain(|key, entry| !matches(key, &entry.route));
+                file.table.entries.retain(|key, entry| !matches(key, entry));
                 file.changed = file.table.entries.len() != before;
             }
             if shared_runtime {
@@ -11155,11 +11154,36 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
                     persist_hosted_session(store, &other, by)?;
                 }
             }
-            Ok((selected_routes, agy_cascade, surviving_agy_route))
-        })?;
+            // Keep the route writer locks until the exact child has stopped. A failed
+            // stop leaves the saved routes and their queued work available for retry.
+            // Verification above requires all native snapshots to agree. Persist that
+            // identity in both the pending and final records, even on route-only launches.
+            let native_id = agy_cascade.or_else(|| {
+                native.as_ref()?;
+                selected_routes.iter().find_map(|route| {
+                    let (_, id) = route.session_identity()?;
+                    is_native_session_id(id).then(|| id.to_owned())
+                })
+            });
+            let native_stop = native
+                .as_ref()
+                .map(|plan| {
+                    let owner = all_hosted
+                        .iter()
+                        .find(|r| r.session_id == runtime_owner_id)
+                        .unwrap_or(&record);
+                    plan.stop(env.runtime, store, owner, native_id.as_deref(), by)
+                })
+                .transpose()?;
+            Ok((selected_routes, native_id, surviving_agy_route, native_stop))
+        },
+    )?;
     let persona_still_running = persona_still_running || surviving_agy_route;
+    if native.is_some() && native_id.is_some() {
+        record.vendor_session_id.clone_from(&native_id);
+    }
     let mut tombstone_ids = if antigravity {
-        agy_cascade.iter().cloned().collect()
+        native_id.iter().cloned().collect()
     } else {
         teardown_route_ids(&record, target, &selected_routes)
     };
@@ -11179,52 +11203,6 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
     }
     record.runtime_spawned &= !shared_runtime;
 
-    cleanup_queue(TeardownQueueCleanup::Started {
-        vendor: &record.vendor,
-        persona: &record.persona,
-    });
-    if surviving_agy_route {
-        if let Some(cascade_id) = agy_cascade.as_deref() {
-            cleanup_queue(TeardownQueueCleanup::Key(cascade_id));
-        }
-    } else {
-        for key in target.keys() {
-            if persona_still_running && key.eq_ignore_ascii_case(&target.persona) {
-                continue;
-            }
-            cleanup_queue(TeardownQueueCleanup::Key(key));
-        }
-    }
-    if let Some(cascade_id) = agy_cascade.as_deref() {
-        delete_agy_cascade_trajectory(env.route_files(), &record, &selected_routes, cascade_id);
-    }
-    if (env.spawn_runtime || env.home_override.is_some())
-        && let Some(adapter) = env.host_vendor_adapter(&record.vendor)
-    {
-        let home_dir = env
-            .home_override
-            .map(Path::to_path_buf)
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
-        let host_session = record.tmux_target.as_deref().unwrap_or(&record.session_id);
-        let binding =
-            fl_core::AdapterIdentityBinding::new(record.session_id.clone(), 1, host_session, None);
-        let endpoint = bound
-            .as_ref()
-            .and_then(|b| b.daemon.current_endpoint())
-            .and_then(|e| e.socket.to_str())
-            .map(str::to_owned);
-        for tid in &tombstone_ids {
-            if bound.is_some() && endpoint.is_none() {
-                continue;
-            }
-            let _ = adapter.archive(&fl_core::TeardownTarget {
-                binding: binding.clone(),
-                vendor_session_id: Some(tid.clone()),
-                control_endpoint: endpoint.clone(),
-                home_dir: home_dir.clone(),
-            });
-        }
-    }
     // `true` only for a runtime this call stopped. A runtime still shared, or none at all
     // (runtime calls are off), is not reported as stopped. A runtime this lifecycle started
     // is stopped with `kill` (a Muse window only when it carries our mark), then pruned as
@@ -11237,7 +11215,10 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
     // when this runtime proves ownership; foreign or unverifiable units stay up.
     // An HTTP API vendor has no tmux unit, so its teardown never stops one.
     let mut restore_source = None;
-    let runtime_stopped = if surviving_agy_route {
+    let runtime_stopped = if let Some(stopped) = native_stop {
+        record.runtime_spawned = false;
+        stopped
+    } else if surviving_agy_route {
         // Ownership of the persona's runtime alias cannot distinguish native conversations.
         // The retained route may still use that unit, so leave it and its restore entry intact.
         false
@@ -11319,6 +11300,56 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
     }
     // The native conversation id is tombstoned above. Conversation files stay.
     refresh_decommission_tombstones(store, env.home_override);
+
+    // The generic archive API does not bind the call to a native Host epoch.
+    // Native sessions retain vendor history in place. Supervisor transfers
+    // use their own pinned endpoint and durable reversible archive receipt.
+    if native.is_none()
+        && !antigravity
+        && (env.spawn_runtime || env.home_override.is_some())
+        && let Some(adapter) = env.host_vendor_adapter(&record.vendor)
+    {
+        let home_dir = env
+            .home_override
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+        let host_session = record.tmux_target.as_deref().unwrap_or(&record.session_id);
+        let binding =
+            fl_core::AdapterIdentityBinding::new(record.session_id.clone(), 1, host_session, None);
+        let endpoint = bound
+            .as_ref()
+            .and_then(|b| b.daemon.current_endpoint())
+            .and_then(|e| e.socket.to_str())
+            .map(str::to_owned);
+        for tid in &record.tombstone_ids {
+            if bound.is_some() && endpoint.is_none() {
+                continue;
+            }
+            let _ = adapter.archive(&fl_core::TeardownTarget {
+                binding: binding.clone(),
+                vendor_session_id: Some(tid.clone()),
+                control_endpoint: endpoint.clone(),
+                home_dir: home_dir.clone(),
+            });
+        }
+    }
+
+    cleanup_queue(TeardownQueueCleanup::Started {
+        vendor: &record.vendor,
+        persona: &record.persona,
+    });
+    if surviving_agy_route {
+        if let Some(cascade_id) = native_id.as_deref() {
+            cleanup_queue(TeardownQueueCleanup::Key(cascade_id));
+        }
+    } else {
+        for key in target.keys() {
+            if persona_still_running && key.eq_ignore_ascii_case(&target.persona) {
+                continue;
+            }
+            cleanup_queue(TeardownQueueCleanup::Key(key));
+        }
+    }
 
     Ok(DecommissionResponse {
         session_id: record.session_id,
@@ -14475,6 +14506,7 @@ pub(crate) mod handback_lifecycle_tests;
 
 #[cfg(test)]
 mod tests {
+    mod teardown;
     use super::*;
     use fl_core::MemStore;
     use fl_core::at::At;
@@ -17316,12 +17348,15 @@ mod tests {
                     })
                     .unwrap();
                 let before = get_hosted_session_by_id(&store, "claude:ada").unwrap();
+                // Select before fault injection so the test exercises the fenced
+                // reload even though selection itself now reads launch evidence.
+                let target =
+                    teardown.then(|| SessionTarget::resolve(&store, "claude:ada", None).unwrap());
                 if read_error {
                     TEST_RESPAWN_LOAD_FAILURE_SESSION
                         .with(|v| *v.borrow_mut() = Some("claude:ada".into()));
                 }
-                let result = if teardown {
-                    let target = SessionTarget::resolve(&store, "claude:ada", None).unwrap();
+                let result = if let Some(target) = target {
                     teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {})
                         .map(|_| ())
                 } else {
@@ -18926,6 +18961,7 @@ mod tests {
             persona: "ada".into(),
             discovered_id: "legacy-ada".into(),
             hosted: None,
+            selected_stream: None,
         };
         let unknown = hosted_record("unknown", "ada", STATUS_RUNNING, true);
         for (fixture, raw_vendor, matching, rejected) in cases {
@@ -20368,6 +20404,7 @@ mod tests {
             persona: "ada".into(),
             discovered_id: "claude:ada".into(),
             hosted: None,
+            selected_stream: None,
         };
         assert_eq!(target.keys(), vec!["claude:ada", "ada"]);
     }
@@ -20405,6 +20442,7 @@ mod tests {
             persona: "bad name".into(),
             discovered_id: "claude:Bad Name".into(),
             hosted: None,
+            selected_stream: None,
         };
         let mut cleared = Vec::new();
         let err = teardown_session(&store, &env, &target, "owner", Caller::Owner, |k| {
@@ -21103,9 +21141,10 @@ mod tests {
         let mut original = get_hosted_session_by_id(&store, "codex:fiona")
             .unwrap()
             .unwrap();
+        let native_id = "019d8f34-89cd-7e43-8a66-31f3b49788b7";
+        original.vendor_session_id = Some(native_id.into());
         original.launch_prerequisite_detail = Some("stale socket detail".into());
         persist_hosted_session(&store, &original, "owner").unwrap();
-        let native_id = "019d8f34-89cd-7e43-8a66-31f3b49788b7";
         let mut routes = RouteTable::default();
         routes.upsert(
             "fiona",
@@ -21328,28 +21367,7 @@ mod tests {
             csrf_token: Some("fixture-token".into()),
             agentapi_exe: None,
         };
-        let predecessor_route = route(&predecessor_server, predecessor_id);
         let successor_route = route(&successor_server, successor_id);
-        for candidate in [&predecessor_route, &successor_route] {
-            if let VendorRoute::Agy {
-                conversation_id,
-                ls_address,
-                csrf_token,
-                ..
-            } = candidate
-            {
-                assert!(
-                    fl_wire::identity::admit_agy_writable_endpoint(
-                        conversation_id,
-                        ls_address.as_deref(),
-                        csrf_token.as_deref(),
-                        "delete",
-                        Some(home.path()),
-                    )
-                    .is_ok()
-                );
-            }
-        }
         let mut routes = RouteTable::default();
         routes.upsert("ada", successor_route.clone(), At::from_unix_millis(10));
         let rpath = home.path().join(".cache/agent-bus/routes.json");
@@ -21403,18 +21421,11 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn teardown_of_agy_route_issues_delete_cascade_trajectory_against_language_server() {
-        use std::io::{Read, Write};
+    fn teardown_of_agy_route_preserves_native_history() {
         use std::net::TcpListener;
-        use std::sync::{Arc, Mutex};
-
         let store = MemStore::default();
         let home = TempDir::new().unwrap();
-        let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
-        let fake = FakeRuntime {
-            shared_events: Some(Arc::clone(&events)),
-            ..FakeRuntime::default()
-        };
+        let fake = FakeRuntime::default();
         let fake_env = fake.env(home.path());
         spin_up(
             &store,
@@ -21428,59 +21439,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let _native_lock = hold_agy_teardown_test_presence(home.path(), "conv-ada-cascade-159");
         let ls_addr = listener.local_addr().unwrap().to_string();
-        let captured_req = Arc::new(Mutex::new(String::new()));
-        let captured_srv = Arc::clone(&captured_req);
-        let events_srv = Arc::clone(&events);
         listener.set_nonblocking(true).unwrap();
-        let server_handle = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(3);
-            let mut stream = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(Instant::now() < deadline, "missing native archive request");
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(err) => panic!("cannot accept native archive request: {err}"),
-                }
-            };
-            {
-                let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(1500)));
-                let mut buf = [0u8; 4096];
-                let mut raw = Vec::new();
-                loop {
-                    match stream.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            raw.extend_from_slice(&buf[..n]);
-                            if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                                let headers = String::from_utf8_lossy(&raw[..hdr_end]);
-                                let content_len = headers
-                                    .lines()
-                                    .find_map(|line| {
-                                        let (k, v) = line.split_once(':')?;
-                                        k.trim()
-                                            .eq_ignore_ascii_case("content-length")
-                                            .then(|| v.trim().parse::<usize>().ok())
-                                            .flatten()
-                                    })
-                                    .unwrap_or(0);
-                                if raw.len() >= hdr_end + 4 + content_len {
-                                    break;
-                                }
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-                events_srv.lock().unwrap().push("delete_rpc");
-                *captured_srv.lock().unwrap() = String::from_utf8_lossy(&raw).to_string();
-                let _ = stream.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-                );
-            }
-        });
-
         let mut routes = RouteTable::default();
         let hosted = find_hosted_session(&store, &["antigravity:ada"])
             .unwrap()
@@ -21509,398 +21468,46 @@ mod tests {
         assert_eq!(out.status, "decommissioned");
         assert!(out.runtime_stopped);
         assert!(out.restore_source.is_some());
-        server_handle.join().unwrap();
         assert_eq!(
-            *events.lock().unwrap(),
-            vec!["delete_rpc", "runtime_kill"],
-            "DeleteCascadeTrajectory RPC must run before the runtime process is killed"
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
         );
-
-        let raw_http = captured_req.lock().unwrap().clone();
-        assert!(
-            raw_http.starts_with(
-                "POST /exa.language_server_pb.LanguageServerService/DeleteCascadeTrajectory HTTP/1.1"
-            ),
-            "expected DeleteCascadeTrajectory POST, got: {raw_http:?}"
-        );
-        let lower_http = raw_http.to_ascii_lowercase();
-        assert!(lower_http.contains("connect-protocol-version: 1"));
-        assert!(lower_http.contains("content-type: application/json"));
-        assert!(
-            lower_http.contains("x-codeium-csrf-token: csrf-secret-159"),
-            "expected CSRF token header in request: {raw_http:?}"
-        );
-        let body = raw_http
-            .split_once("\r\n\r\n")
-            .map(|(_, b)| b)
-            .unwrap_or("");
-        let parsed: serde_json::Value = serde_json::from_str(body).expect("JSON request body");
-        assert_eq!(
-            parsed.get("cascadeId").and_then(|v| v.as_str()),
-            Some("conv-ada-cascade-159")
-        );
-    }
-
-    #[test]
-    fn agy_delete_cascade_rpc_preserves_status_and_optional_csrf() {
-        use std::io::{BufRead, BufReader, Read, Write};
-        use std::net::TcpListener;
-        use std::time::{Duration, Instant};
-
-        let redirect = TcpListener::bind("127.0.0.1:0").unwrap();
-        redirect.set_nonblocking(true).unwrap();
-        let redirect_addr = redirect.local_addr().unwrap();
-        let cases = [
-            (
-                "202 Accepted",
-                Some("  fixture-token \t"),
-                Some("fixture-token"),
-                Ok(()),
-            ),
-            ("204 No Content", Some(" \t "), None, Ok(())),
-            ("307 Temporary Redirect", None, None, Err("HTTP 307")),
-            ("409 Conflict", None, None, Err("HTTP 409")),
-        ];
-
-        for (status, csrf, expected_csrf, expected_result) in cases {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = listener.local_addr().unwrap().to_string();
-            listener.set_nonblocking(true).unwrap();
-            let server = std::thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(3);
-                let mut stream = loop {
-                    match listener.accept() {
-                        Ok((stream, _)) => break stream,
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            assert!(Instant::now() < deadline, "missing teardown request");
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(error) => panic!("failed to accept teardown request: {error}"),
-                    }
-                };
-                stream.set_nonblocking(false).unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(1)))
-                    .unwrap();
-                let mut request = BufReader::new(&mut stream);
-                let mut line = String::new();
-                request.read_line(&mut line).unwrap();
-                assert_eq!(
-                    line,
-                    "POST /exa.language_server_pb.LanguageServerService/DeleteCascadeTrajectory HTTP/1.1\r\n"
-                );
-                let mut headers = std::collections::BTreeMap::new();
-                loop {
-                    line.clear();
-                    assert_ne!(
-                        request.read_line(&mut line).unwrap(),
-                        0,
-                        "incomplete headers"
-                    );
-                    if line == "\r\n" {
-                        break;
-                    }
-                    let (name, value) = line.split_once(':').unwrap();
-                    headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
-                }
-                assert_eq!(headers["content-type"], "application/json");
-                assert_eq!(headers["connect-protocol-version"], "1");
-                assert_eq!(
-                    headers.get("x-codeium-csrf-token").map(String::as_str),
-                    expected_csrf
-                );
-                let mut body = vec![0; headers["content-length"].parse().unwrap()];
-                request.read_exact(&mut body).unwrap();
-                assert_eq!(body, br#"{"cascadeId":"cascade-\"fixture\""}"#);
-
-                // A successful response does not require a readable body.
-                let body_length = if status.starts_with("202") { 10 } else { 0 };
-                write!(
-                    stream,
-                    "HTTP/1.1 {status}\r\nContent-Length: {body_length}\r\nLocation: http://{redirect_addr}/other\r\nConnection: close\r\n\r\n"
-                )
-                .unwrap();
-            });
-
-            let result = post_agy_delete_cascade_trajectory(&address, csrf, "cascade-\"fixture\"");
-            server.join().unwrap();
-            assert_eq!(result, expected_result.map_err(str::to_owned));
-            assert_eq!(
-                redirect.accept().unwrap_err().kind(),
-                std::io::ErrorKind::WouldBlock,
-                "teardown must not follow redirects"
-            );
-        }
-    }
-
-    #[test]
-    fn teardown_of_agy_route_logs_and_continues_when_language_server_is_missing_or_unreachable() {
-        let store = MemStore::default();
-        let home = TempDir::new().unwrap();
-        let env = env(&home);
-        spin_up(
-            &store,
-            &env,
-            &req("ada", "assistant", "antigravity"),
-            "owner",
-            Caller::Owner,
-        )
-        .unwrap();
-
-        let dead_addr = "127.0.0.1:1".to_string();
-
-        let err =
-            post_agy_delete_cascade_trajectory(&dead_addr, Some("csrf-dead"), "conv-ada-dead-159")
-                .expect_err("unreachable language server must return error for logging");
-        assert!(!err.is_empty());
-
-        let mut routes = RouteTable::default();
-        routes.upsert(
-            "ada",
-            VendorRoute::Agy {
-                conversation_id: "conv-ada-dead-159".into(),
-                ls_pid: None,
-                ls_address: Some(dead_addr),
-                csrf_token: Some("csrf-dead".into()),
-                agentapi_exe: None,
-            },
-            At::from_unix_millis(10),
-        );
-        let rpath = home.path().join(".cache/agent-bus/routes.json");
-        routes.save(Some(&rpath)).unwrap();
-
-        bind_agy_teardown_test_route(&store, "conv-ada-dead-159");
-        let target = SessionTarget::resolve(&store, "antigravity:ada", None).unwrap();
-        let out = teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {}).unwrap();
-        assert_eq!(out.status, "decommissioned");
         assert!(RouteTable::load(Some(&rpath)).get("ada").is_none());
-        let tombstones = fl_wire::identity::load_decommissioned_session_ids(Some(home.path()));
-        assert!(tombstones.contains("conv-ada-dead-159"));
-    }
-
-    #[test]
-    fn teardown_of_antigravity_session_delete_cascade_trajectory_refuses_non_loopback_addresses() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
-
-        for bad_addr in [
-            "10.0.0.5:1234".to_string(),
-            format!("10.0.0.5:{port}"),
-            "https://127.0.0.1:1234".to_string(),
-            format!("https://127.0.0.1:{port}"),
-            "https://localhost:1234".to_string(),
-            format!("https://localhost:{port}"),
-        ] {
-            let err = post_agy_delete_cascade_trajectory(
-                &bad_addr,
-                Some("csrf-secret-159"),
-                "conv-ada-non-loopback-159",
-            )
-            .expect_err("non-loopback or scheme-prefixed address must be refused");
-            assert!(
-                err.contains("non-loopback language-server address"),
-                "unexpected error for {bad_addr:?}: {err:?}"
-            );
-            assert!(
-                listener.accept().is_err(),
-                "no TCP request should be sent for {bad_addr:?}"
-            );
-        }
-
-        let store = MemStore::default();
-        let home = TempDir::new().unwrap();
-        let env = env(&home);
-        spin_up(
-            &store,
-            &env,
-            &req("ada", "assistant", "antigravity"),
-            "owner",
-            Caller::Owner,
-        )
-        .unwrap();
-
-        let mut routes = RouteTable::default();
-        routes.upsert(
-            "ada",
-            VendorRoute::Agy {
-                conversation_id: "conv-ada-non-loopback-159".into(),
-                ls_pid: None,
-                ls_address: Some(format!("https://127.0.0.1:{port}")),
-                csrf_token: Some("csrf-secret-159".into()),
-                agentapi_exe: None,
-            },
-            At::from_unix_millis(10),
-        );
-        let rpath = home.path().join(".cache/agent-bus/routes.json");
-        routes.save(Some(&rpath)).unwrap();
-
-        bind_agy_teardown_test_route(&store, "conv-ada-non-loopback-159");
-        let target = SessionTarget::resolve(&store, "antigravity:ada", None).unwrap();
-        let out = teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {}).unwrap();
-        assert_eq!(out.status, "decommissioned");
-        assert!(
-            listener.accept().is_err(),
-            "teardown must not dial non-loopback or scheme-prefixed LS address"
-        );
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn teardown_of_antigravity_session_bounds_delete_cascade_trajectory_loop_when_ls_stalls() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
+    fn unmanaged_antigravity_teardown_leaves_native_conversation_intact() {
         let store = MemStore::default();
         let home = TempDir::new().unwrap();
         let env = env(&home);
-        spin_up(
-            &store,
-            &env,
-            &req("ada", "assistant", "antigravity"),
-            "owner",
-            Caller::Owner,
-        )
-        .unwrap();
-
-        let mut rec = find_hosted_session(&store, &["antigravity:ada"])
-            .unwrap()
-            .unwrap();
-        rec.tombstone_ids = vec![
-            "conv-ada-stall-2".into(),
-            "conv-ada-stall-3".into(),
-            "conv-ada-stall-4".into(),
-        ];
-        persist_hosted_session(&store, &rec, "owner").unwrap();
-
+        let id = "conv-ada-unmanaged";
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let _native_lock = hold_agy_teardown_test_presence(home.path(), "conv-ada-stall-1");
         listener.set_nonblocking(true).unwrap();
-        let ls_addr = listener.local_addr().unwrap().to_string();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_srv = Arc::clone(&stop);
-        let accepted = Arc::new(AtomicUsize::new(0));
-        let accepted_srv = Arc::clone(&accepted);
-        let server_handle = std::thread::spawn(move || {
-            let mut held_streams = Vec::new();
-            while !stop_srv.load(Ordering::Relaxed) {
-                if let Ok((stream, _)) = listener.accept() {
-                    accepted_srv.fetch_add(1, Ordering::Relaxed);
-                    held_streams.push(stream);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-        });
-
+        let _presence = hold_agy_teardown_test_presence(home.path(), id);
         let mut routes = RouteTable::default();
         routes.upsert(
             "ada",
             VendorRoute::Agy {
-                conversation_id: "conv-ada-stall-1".into(),
+                conversation_id: id.into(),
                 ls_pid: None,
-                ls_address: Some(ls_addr),
-                csrf_token: Some("csrf-stall-159".into()),
+                ls_address: Some(listener.local_addr().unwrap().to_string()),
+                csrf_token: Some("fixture".into()),
                 agentapi_exe: None,
             },
             At::from_unix_millis(10),
         );
         let rpath = home.path().join(".cache/agent-bus/routes.json");
         routes.save(Some(&rpath)).unwrap();
-
-        bind_agy_teardown_test_route(&store, "conv-ada-stall-1");
-        let target = SessionTarget::resolve(&store, "antigravity:ada", None).unwrap();
-        let started = std::time::Instant::now();
-        let out = teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {}).unwrap();
-        let elapsed = started.elapsed();
-        stop.store(true, Ordering::Relaxed);
-        server_handle.join().unwrap();
-
-        assert_eq!(out.status, "decommissioned");
-        assert!(
-            elapsed < std::time::Duration::from_millis(3500),
-            "expected stalled LS teardown within 3.5s overall deadline, took {elapsed:?}"
-        );
+        let target =
+            SessionTarget::resolve(&store, id, Some((id.into(), Some("ada".into())))).unwrap();
+        assert!(target.hosted.is_none());
+        teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {}).unwrap();
+        assert!(RouteTable::load(Some(&rpath)).get("ada").is_none());
         assert_eq!(
-            accepted.load(Ordering::Relaxed),
-            1,
-            "loop must stop after the first stalled transport timeout"
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
         );
-    }
-
-    #[test]
-    fn teardown_of_agy_route_with_home_override_ignores_env_language_server() {
-        struct RestoreAgyEnv {
-            addr: Option<std::ffi::OsString>,
-            csrf: Option<std::ffi::OsString>,
-        }
-        impl Drop for RestoreAgyEnv {
-            fn drop(&mut self) {
-                // SAFETY: caller holds `with_probe_lock`.
-                unsafe {
-                    match &self.addr {
-                        Some(v) => std::env::set_var("ANTIGRAVITY_LS_ADDRESS", v),
-                        None => std::env::remove_var("ANTIGRAVITY_LS_ADDRESS"),
-                    }
-                    match &self.csrf {
-                        Some(v) => std::env::set_var("ANTIGRAVITY_CSRF_TOKEN", v),
-                        None => std::env::remove_var("ANTIGRAVITY_CSRF_TOKEN"),
-                    }
-                }
-            }
-        }
-
-        crate::direct_quota::with_probe_lock(|| {
-            let _restore = RestoreAgyEnv {
-                addr: std::env::var_os("ANTIGRAVITY_LS_ADDRESS"),
-                csrf: std::env::var_os("ANTIGRAVITY_CSRF_TOKEN"),
-            };
-
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let env_addr = listener.local_addr().unwrap().to_string();
-            // SAFETY: serialized by `with_probe_lock` and restored on drop.
-            unsafe {
-                std::env::set_var("ANTIGRAVITY_LS_ADDRESS", &env_addr);
-                std::env::set_var("ANTIGRAVITY_CSRF_TOKEN", "csrf-env-159");
-            }
-
-            let store = MemStore::default();
-            let home = TempDir::new().unwrap();
-            let env = env(&home);
-            spin_up(
-                &store,
-                &env,
-                &req("ada", "assistant", "antigravity"),
-                "owner",
-                Caller::Owner,
-            )
-            .unwrap();
-
-            let mut routes = RouteTable::default();
-            routes.upsert(
-                "ada",
-                VendorRoute::Agy {
-                    conversation_id: "conv-ada-no-addr-159".into(),
-                    ls_pid: None,
-                    ls_address: None,
-                    csrf_token: None,
-                    agentapi_exe: None,
-                },
-                At::from_unix_millis(10),
-            );
-            let rpath = home.path().join(".cache/agent-bus/routes.json");
-            routes.save(Some(&rpath)).unwrap();
-
-            bind_agy_teardown_test_route(&store, "conv-ada-no-addr-159");
-            let target = SessionTarget::resolve(&store, "antigravity:ada", None).unwrap();
-            let out =
-                teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {}).unwrap();
-            assert_eq!(out.status, "decommissioned");
-            assert!(
-                listener.accept().is_err(),
-                "home_override must not fall back to ANTIGRAVITY_LS_ADDRESS"
-            );
-        });
     }
 
     #[test]

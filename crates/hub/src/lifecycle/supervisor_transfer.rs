@@ -11,6 +11,10 @@ pub struct SupervisorTransfer {
     pub(super) stream: Option<fl_host_proto::StreamId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host_instance: Option<fl_host_proto::HostInstance>,
+    /// Positive evidence of a pre-spawn refusal. A missing stream alone can
+    /// also mean that the process stopped before persisting a launch receipt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    spawn_not_sent: bool,
     #[serde(default)]
     cleanup: CleanupProgress,
     incumbent: Option<fl_core::AgentId>,
@@ -82,6 +86,7 @@ impl SupervisorTransfer {
             assignment,
             stream: None,
             host_instance: Some(thread.host),
+            spawn_not_sent: false,
             cleanup: CleanupProgress::Pending,
         })
     }
@@ -113,6 +118,7 @@ impl SupervisorTransfer {
     }
 
     pub(super) fn spawn_not_sent(&mut self) {
+        self.spawn_not_sent = true;
         self.cleanup = CleanupProgress::RuntimeStopped;
     }
 
@@ -429,6 +435,19 @@ pub(super) fn teardown<S: AgentRegistry + StateStore>(
             transfer.cleanup = CleanupProgress::RuntimeStopped;
             state.transfer = Some(transfer.clone());
             save_hosted_respawn_state(store, &record.session_id, &state, by)?;
+        }
+        // A saved stop receipt proves only that the allocated epoch is gone.
+        // On retry the same slot may already have a successor.
+        if env.spawn_runtime && env.runtime.separate_vendor_units() {
+            // If the admitted Host disappeared before spawn, cleanup only owns
+            // the reserved thread. Still require a vacant slot on the current Host.
+            let host = if transfer.spawn_not_sent && transfer.stream.is_none() {
+                env.runtime.native_host_instance()
+            } else {
+                transfer.host_instance.clone()
+            };
+            env.runtime
+                .stop_transfer_stream(host.as_ref(), None, &record.session_id)?;
         }
         runtime_stopped = transfer.stream.is_some();
         if transfer.cleanup != CleanupProgress::ThreadArchived {

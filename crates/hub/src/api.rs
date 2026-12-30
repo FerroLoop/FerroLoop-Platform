@@ -4756,8 +4756,8 @@ fn session_worktree_scope(state: &HubState, cwd: Option<&str>) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Best-effort archive of a session's artifacts before its teardown removes the worktree. Never
-/// fails the teardown: problems are logged and skipped.
+/// Copy session artifacts after lifecycle cleanup succeeds. This path leaves the source
+/// worktree in place. Failures are logged and do not change the teardown result.
 fn archive_session_artifacts(
     state: &HubState,
     target: &SessionTarget,
@@ -11473,17 +11473,20 @@ fn lifecycle_candidate(
     state: &HubState,
     session_id: &str,
 ) -> Result<SessionTarget, LifecycleError> {
-    let (saved, snap) = {
+    let snap = {
         let store = state.try_open_lifecycle_store()?;
-        let saved = lifecycle::find_hosted_session(&*store, &[session_id])?;
+        if let Some(record) = lifecycle::find_hosted_session(&*store, &[session_id])? {
+            // Capture the stream while the selected record is still under the same guard.
+            return SessionTarget::from_hosted(
+                &*store,
+                session_id,
+                record.session_id.clone(),
+                record,
+            );
+        }
         // Unmanaged discovery must reuse this nonblocking read, never reopen through
         // the generic blocking discovery helper after another operation can take the store.
-        let snap = if saved.is_none() {
-            snapshot_discovery_store(&store)
-        } else {
-            DiscoveryStoreSnapshot::default()
-        };
-        (saved, snap)
+        snapshot_discovery_store(&store)
     };
     #[cfg(test)]
     AFTER_LIFECYCLE_CANDIDATE_READ.with_borrow_mut(|hook| {
@@ -11491,9 +11494,7 @@ fn lifecycle_candidate(
             f();
         }
     });
-    let discovered = saved
-        .map(|record| (record.session_id, Some(record.persona)))
-        .unwrap_or_else(|| resolve_session_target_from_snapshot(state, &snap, session_id));
+    let discovered = resolve_session_target_from_snapshot(state, &snap, session_id);
     let store = state.try_open_lifecycle_store()?;
     SessionTarget::resolve(&*store, session_id, Some(discovered))
 }
@@ -11575,6 +11576,7 @@ fn handle_post_session_decommission(
         Err(e) => return lifecycle_error_response(&e),
     };
     let persona = target.persona.clone();
+    let selected = target;
     let by = authority.actor_name();
     let env = lifecycle_env(state);
     match lifecycle::with_lifecycle_fence(&env, &persona, "decommission", |env| {
@@ -11616,24 +11618,18 @@ fn handle_post_session_decommission(
             &target,
             mode == DecommissionMode::Teardown,
         )?;
+        if mode == DecommissionMode::Teardown
+            && env.spawn_runtime
+            && env.runtime.separate_vendor_units()
+        {
+            lifecycle::ensure_teardown_selection(&*store, &selected, &target)?;
+        }
         Ok((|| {
             let result = match mode {
                 DecommissionMode::Prepare => {
                     lifecycle::prepare_decommission(&*store, env, &target, by, caller)
                 }
                 DecommissionMode::Teardown => {
-                    // Keep the session's artifacts before the teardown lets its worktree go. Asking the
-                    // teardown's own gate first means a refused caller archives nothing. Best effort:
-                    // archive_session_artifacts logs and swallows its failures, so the teardown and its
-                    // status never depend on it.
-                    if lifecycle::authorize_teardown(&*store, env, &target, caller).is_ok() {
-                        archive_session_artifacts(
-                            state,
-                            &target,
-                            &discovered_id,
-                            artifact_candidates,
-                        );
-                    }
                     let watermark = state.queued_prompt_admission_watermark();
                     lifecycle::teardown_session_with_queue_cleanup(
                         &*store,
@@ -11661,6 +11657,11 @@ fn handle_post_session_decommission(
                 Ok(out) => out,
                 Err(e) => return lifecycle_error_response(&e),
             };
+            // Discovery captured the candidates before cleanup. Publish copies only
+            // after teardown has verified and released the selected launch.
+            if mode == DecommissionMode::Teardown {
+                archive_session_artifacts(state, &target, &discovered_id, artifact_candidates);
+            }
             let mut data = serde_json::to_value(&out).unwrap_or_default();
             if let (DecommissionMode::Prepare, false, Some(prompt)) =
                 (mode, out.handshake_dispatched, out.prompt.as_ref())

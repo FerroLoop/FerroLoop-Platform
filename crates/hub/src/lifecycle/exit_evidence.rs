@@ -19,6 +19,8 @@ struct HostedLaunch {
     stream: StreamId,
     generation: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    prepared_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     startup: Option<CodexStartupBinding>,
     attempt: LaunchAttempt,
 }
@@ -139,6 +141,32 @@ impl HostedExitIncident {
         self.launch.as_ref().filter(|launch| {
             record.hydration_generation.as_deref() == Some(launch.generation.as_str())
         })
+    }
+
+    // Prepare invalidates hydration immediately. Bind that transition to the
+    // exact outgoing launch without making ordinary recovery eligible again.
+    pub(super) fn prepare_teardown(&mut self, record: &HostedSessionRecord, at: u64) -> bool {
+        if self.matching_launch(record).is_none() {
+            return false;
+        }
+        self.launch.as_mut().expect("matched launch").prepared_at_ms = Some(at);
+        true
+    }
+
+    pub(super) fn prepared_generation(&self, record: &HostedSessionRecord) -> Option<&str> {
+        let at = record.decommission_prepared_at_ms?;
+        let launch = self.launch.as_ref()?;
+        (record.status == STATUS_DECOMMISSIONING
+            && record.hydration_generation.is_none()
+            && launch.prepared_at_ms == Some(at))
+        .then_some(launch.generation.as_str())
+    }
+
+    pub(super) fn teardown_stream(&self, record: &HostedSessionRecord) -> Option<&StreamId> {
+        if self.prepared_generation(record).is_some() {
+            return self.launch.as_ref().map(|launch| &launch.stream);
+        }
+        self.bound_stream(record)
     }
 
     pub(super) fn startup(
@@ -516,6 +544,7 @@ fn remember_spawn<S: StateStore>(
     state.exit_evidence.launch = Some(HostedLaunch {
         stream: stream.clone(),
         generation: generation.clone(),
+        prepared_at_ms: None,
         attempt,
         startup,
     });

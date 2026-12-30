@@ -1119,6 +1119,7 @@ mod tests {
                         persona: PERSONA.into(),
                         discovered_id: id.into(),
                         hosted: None,
+                        selected_stream: None,
                     },
                 )
                 .unwrap()
@@ -1164,6 +1165,7 @@ mod tests {
                     persona: PERSONA.into(),
                     discovered_id: id.clone(),
                     hosted: None,
+                    selected_stream: None,
                 },
             )
             .unwrap();

@@ -16405,6 +16405,32 @@ default_target = "connector:parity:get_thing"
     }
 
     #[test]
+    fn failed_teardown_keeps_artifacts_private_until_retry() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let wt = tmp.path().join("wt-ada");
+        fs::create_dir_all(&wt).unwrap();
+        let report = wt.join("report.md");
+        fs::write(&report, "original").unwrap();
+        let mut body = spin_up_body("ada");
+        teardown_body(&mut body, &wt);
+        assert_eq!(spin_up(&state, &body).status, 200);
+        seed_artifact(&tmp, &report, "claude:ada");
+        // A failed route read occurs after authorization and candidate discovery.
+        let route = tmp.path().join(".cache/agent-bus/routes.json");
+        fs::create_dir_all(route.parent().unwrap()).unwrap();
+        fs::write(&route, "{").unwrap();
+        let torn = decommission_as(&state, OWNER, "claude%3Aada", "teardown");
+        assert!(torn.status >= 400, "unexpected status {}", torn.status);
+        assert!(managed_files(&tmp).is_empty());
+        assert_eq!(fs::read_to_string(&report).unwrap(), "original");
+        fs::remove_file(&route).unwrap();
+        let torn = decommission_as(&state, OWNER, "claude%3Aada", "teardown");
+        assert_eq!(torn.status, 200, "{}", error_text(&torn));
+        assert_eq!(managed_files(&tmp).len(), 1);
+    }
+
+    #[test]
     fn a_refused_peer_teardown_archives_nothing() {
         use fl_core::agent::{AgentRole, RegisterAgentArgs};
         use fl_core::store::AgentRegistry;
