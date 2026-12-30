@@ -184,6 +184,11 @@ pub struct QueuedOperatorPrompt {
     /// the native ID happens to equal the persona or `{vendor}-{persona}`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) pinned_native_session: bool,
+    /// Concrete native session ID pinned after an empty-id placeholder first observed
+    /// a live concrete route. Kept separate from `session_id` (the physical queue key)
+    /// so queue lookups remain stable across drains and restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pinned_native_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persona: Option<String>,
     pub prompt: String,
@@ -604,6 +609,47 @@ impl ScopedInFlightMap {
     ) {
         self.0
             .retain(|(key, _), flight| key != session_key || keep(flight));
+    }
+
+    fn retain_for_session_adapter(
+        &mut self,
+        session_key: &str,
+        expected_adapter: Option<&str>,
+        allow_unscoped: bool,
+        mut keep: impl FnMut(&InFlightPrompt) -> bool,
+    ) {
+        let scope = canonical_adapter_scope(expected_adapter);
+        self.0.retain(|(key, stored), flight| {
+            if key != session_key {
+                return true;
+            }
+            let matches_adapter = match (scope.as_deref(), stored.as_deref()) {
+                (None, _) => true,
+                (Some(want), Some(actual)) => actual.eq_ignore_ascii_case(want),
+                (Some(_), None) => allow_unscoped,
+            };
+            !matches_adapter || keep(flight)
+        });
+    }
+
+    fn retain_for_session_excluding_adapter(
+        &mut self,
+        session_key: &str,
+        protected_adapter: &str,
+        mut keep: impl FnMut(&InFlightPrompt) -> bool,
+    ) {
+        self.0.retain(|(key, stored), flight| {
+            if key != session_key {
+                return true;
+            }
+            if stored
+                .as_deref()
+                .is_some_and(|actual| actual.eq_ignore_ascii_case(protected_adapter))
+            {
+                return true;
+            }
+            keep(flight)
+        });
     }
 
     fn resolve_mutable_key(
@@ -1143,6 +1189,12 @@ impl QueuedOperatorPrompt {
         self.admission_seq
     }
 
+    pub(crate) fn pinned_target_session_id(&self) -> &str {
+        self.pinned_native_id
+            .as_deref()
+            .unwrap_or(self.session_id.as_str())
+    }
+
     pub(crate) fn item_adapter(&self) -> Option<&str> {
         if self.claude_terminal || self.claude_binding.is_some() {
             return Some(claude_route::VENDOR_ID);
@@ -1499,6 +1551,7 @@ impl PromptQueueState {
             intended_vendor: input.intended_vendor,
             empty_id_placeholder: input.empty_id_placeholder,
             pinned_native_session: input.pinned_native_session,
+            pinned_native_id: None,
             persona: input.persona,
             prompt: input.prompt,
             effective_body: input.effective_body,
@@ -2129,24 +2182,43 @@ impl HubState {
         guard.queues.get(session_key).cloned().unwrap_or_default()
     }
 
+    #[cfg(test)]
     pub(crate) fn codex_queue_view(&self, canonical: &str, legacy: &str) -> CodexQueueView {
-        self.codex_queue_projection(canonical, legacy, false, None, None)
+        self.codex_queue_projection(canonical, legacy, false, false, None, None)
+    }
+
+    pub(crate) fn codex_queue_view_for_collision(
+        &self,
+        canonical: &str,
+        legacy: &str,
+        has_collision: bool,
+    ) -> CodexQueueView {
+        self.codex_queue_projection(canonical, legacy, has_collision, false, None, None)
     }
 
     pub(crate) fn codex_queue_view_with_drafts(
         &self,
         canonical: &str,
         legacy: &str,
+        has_collision: bool,
         draft_persona: Option<&str>,
         draft_adapter: Option<&str>,
     ) -> CodexQueueView {
-        self.codex_queue_projection(canonical, legacy, true, draft_persona, draft_adapter)
+        self.codex_queue_projection(
+            canonical,
+            legacy,
+            has_collision,
+            true,
+            draft_persona,
+            draft_adapter,
+        )
     }
 
     fn codex_queue_projection(
         &self,
         canonical: &str,
         legacy: &str,
+        has_collision: bool,
         include_refused_drafts: bool,
         draft_persona: Option<&str>,
         draft_adapter: Option<&str>,
@@ -2154,11 +2226,28 @@ impl HubState {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         let keys = [canonical, legacy];
         let codex_scope = Some(codex_route::VENDOR_ID);
+        let multi_adapter_queue = keys.into_iter().any(|key| {
+            guard.queues.get(key).is_some_and(|items| {
+                let mut first_adapter: Option<&str> = None;
+                for item in items {
+                    if let Some(adapter) = item.item_adapter() {
+                        match first_adapter {
+                            None => first_adapter = Some(adapter),
+                            Some(first) if !first.eq_ignore_ascii_case(adapter) => return true,
+                            _ => {}
+                        }
+                    }
+                }
+                first_adapter
+                    .is_some_and(|first| !first.eq_ignore_ascii_case(codex_route::VENDOR_ID))
+            })
+        });
+        let allow_unscoped = !has_collision && !multi_adapter_queue;
         let mut queue: Vec<_> = keys
             .into_iter()
             .filter_map(|key| guard.queues.get(key))
             .flatten()
-            .filter(|item| item_matches_adapter(item, codex_scope))
+            .filter(|item| item_matches_adapter_with_unscoped(item, codex_scope, allow_unscoped))
             .cloned()
             .collect();
         queue.sort_by_key(|item| item.admission_seq);
@@ -2239,6 +2328,24 @@ impl HubState {
             .filter_map(|key| guard.queues.get(key))
             .flatten()
             .any(|item| item.id == prompt_id && item.item_adapter().is_none())
+    }
+
+    pub(crate) fn find_unscoped_queued_prompt(
+        &self,
+        canonical: &str,
+        prompt_id: &str,
+    ) -> Option<QueuedOperatorPrompt> {
+        let guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .queues
+            .get(canonical)?
+            .iter()
+            .find(|item| {
+                item.session_id == canonical
+                    && item.id == prompt_id
+                    && item.item_adapter().is_none()
+            })
+            .cloned()
     }
 
     #[cfg(test)]
@@ -3619,14 +3726,79 @@ impl HubState {
         );
     }
 
+    /// Durably pin an empty-id placeholder item to the first concrete native session ID
+    /// observed during dispatch so subsequent drains or Send Now attempts never retarget
+    /// to a replacement native session.
+    pub(crate) fn pin_placeholder_to_native_session(
+        &self,
+        session_key: &str,
+        prompt_id: &str,
+        native_id: &str,
+    ) -> bool {
+        let native_id = native_id.trim();
+        if native_id.is_empty() {
+            return false;
+        }
+        let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(queue) = guard.queues.get_mut(session_key) else {
+            return false;
+        };
+        let Some(item) = queue.iter_mut().find(|q| {
+            q.id == prompt_id
+                && q.delivery_state == QueuedDeliveryState::Pending
+                && q.empty_id_placeholder
+        }) else {
+            return false;
+        };
+        let previous = item.clone();
+        item.empty_id_placeholder = false;
+        item.pinned_native_session = true;
+        item.pinned_native_id = Some(native_id.to_owned());
+        if !guard.checkpoint() {
+            if let Some(row) = guard
+                .queues
+                .get_mut(session_key)
+                .and_then(|queue| queue.iter_mut().find(|q| q.id == prompt_id))
+            {
+                *row = previous;
+            }
+            return false;
+        }
+        true
+    }
+
     /// Clearing a session cannot erase an in-progress or uncertain delivery.
     pub fn clear_session_prompt_queue(&self, session_key: &str) {
-        self.clear_session_prompt_queue_entries(&BTreeSet::from([session_key]), true);
+        self.clear_session_prompt_queue_entries_for_adapter(
+            &BTreeSet::from([session_key]),
+            true,
+            None,
+        );
+    }
+
+    pub(crate) fn clear_session_prompt_queue_for_adapter(
+        &self,
+        session_key: &str,
+        scoped_adapter: Option<&str>,
+    ) {
+        self.clear_session_prompt_queue_entries_for_adapter(
+            &BTreeSet::from([session_key]),
+            true,
+            scoped_adapter,
+        );
     }
 
     /// Remodel invalidates bound Claude drafts by original persona and admission.
-    pub(crate) fn clear_legacy_session_prompt_queue(&self, session_key: &str) {
-        self.clear_session_prompt_queue_entries(&BTreeSet::from([session_key]), false);
+    pub(crate) fn clear_legacy_session_prompt_queue_for_adapter(
+        &self,
+        session_key: &str,
+        scoped_adapter: Option<&str>,
+    ) {
+        self.clear_session_prompt_queue_entries_for_adapter(
+            &BTreeSet::from([session_key]),
+            false,
+            scoped_adapter,
+        );
     }
 
     /// Native rewind must retain pending prompts until it succeeds. Before the
@@ -3641,16 +3813,59 @@ impl HubState {
 
     /// A reset can address the same session by several names. Commit all affected
     /// queues together before invalidating any process-local state or notifying Deck.
+    ///
+    /// When `scoped_adapter` is `Some(adapter)`, clearing is restricted strictly to
+    /// that adapter (leaving foreign adapters untouched, and leaving unscoped rows/flights
+    /// untouched on colliding keys). Saved routes are loaded before locking so there is
+    /// no lock-drop TOCTOU.
+    pub(crate) fn clear_session_prompt_queue_entries_for_adapter(
+        &self,
+        keys: &BTreeSet<&str>,
+        include_bound_claude: bool,
+        scoped_adapter: Option<&str>,
+    ) -> bool {
+        let canonical_scope = scoped_adapter
+            .map(fl_wire::identity::canonical_vendor_id)
+            .filter(|adapter| !adapter.is_empty());
+        let saved_routes = canonical_scope.is_some().then(|| self.route_files().load());
+        self.clear_session_prompt_queue_entries_inner(
+            keys,
+            include_bound_claude,
+            saved_routes.as_ref(),
+            |_, _| canonical_scope,
+        )
+    }
+
+    /// Compatibility wrapper retaining the 2-arg signature for Antigravity reset tests:
+    /// loads `saved_routes` once before acquiring the lock (zero lock-drop TOCTOU) and
+    /// scopes to Antigravity only for keys owned by `active_antigravity_resets`.
+    #[cfg(test)]
     fn clear_session_prompt_queue_entries(
         &self,
         keys: &BTreeSet<&str>,
         include_bound_claude: bool,
     ) -> bool {
-        let has_active_agy_reset = self.prompt_queues.lock().is_ok_and(|guard| {
-            keys.iter()
-                .any(|key| guard.active_antigravity_resets.contains(*key))
-        });
-        let saved_routes = has_active_agy_reset.then(|| self.route_files().load());
+        let saved_routes = self.route_files().load();
+        self.clear_session_prompt_queue_entries_inner(
+            keys,
+            include_bound_claude,
+            Some(&saved_routes),
+            |guard, key| {
+                guard
+                    .active_antigravity_resets
+                    .contains(key)
+                    .then_some(antigravity_route::VENDOR_ID)
+            },
+        )
+    }
+
+    fn clear_session_prompt_queue_entries_inner<'a>(
+        &self,
+        keys: &BTreeSet<&str>,
+        include_bound_claude: bool,
+        saved_routes: Option<&fl_wire::identity::RouteTable>,
+        resolve_scope: impl Fn(&PromptQueueState, &str) -> Option<&'a str>,
+    ) -> bool {
         let empty_snap = discovery::DiscoveryStoreSnapshot::default();
         let Ok(mut guard) = self.prompt_queues.lock() else {
             return false;
@@ -3665,40 +3880,49 @@ impl HubState {
         if !originals.is_empty() && !guard.begin_clear() {
             return false;
         }
-        let key_collides_for_agy = |key: &str, items: Option<&[QueuedOperatorPrompt]>| {
-            saved_routes.as_ref().is_some_and(|routes| {
+        let key_collides_for_adapter = |guard: &PromptQueueState, key: &str, adapter: &str| {
+            saved_routes.is_some_and(|routes| {
                 discovery::routes_have_multi_adapter_id_collision(routes, &empty_snap, key)
-            }) || items.is_some_and(|queue| {
+            }) || guard.queues.get(key).is_some_and(|queue| {
                 queue.iter().any(|item| {
-                    item.item_adapter().is_some_and(|adapter| {
-                        !adapter.eq_ignore_ascii_case(antigravity_route::VENDOR_ID)
-                    })
+                    item.item_adapter()
+                        .is_some_and(|actual| !actual.eq_ignore_ascii_case(adapter))
                 })
-            })
+            }) || guard.in_flight.iter().any(|((flight_key, stored), _)| {
+                flight_key == key
+                    && stored
+                        .as_deref()
+                        .is_some_and(|actual| !actual.eq_ignore_ascii_case(adapter))
+            }) || (!adapter.eq_ignore_ascii_case(antigravity_route::VENDOR_ID)
+                && guard.active_antigravity_resets.contains(key))
         };
+        let key_scopes: BTreeMap<&str, (Option<&'a str>, bool)> = keys
+            .iter()
+            .map(|&key| {
+                let scope = resolve_scope(&guard, key);
+                let collides =
+                    scope.is_some_and(|adapter| key_collides_for_adapter(&guard, key, adapter));
+                (key, (scope, collides))
+            })
+            .collect();
         let mut archived = Vec::new();
         let mut invalidated = Vec::new();
         let probes = guard.composer_hold_probes.clone();
         for &(key, _) in &originals {
-            let agy_scoped = guard.active_antigravity_resets.contains(key);
-            let agy_collides =
-                agy_scoped && key_collides_for_agy(key, guard.queues.get(key).map(Vec::as_slice));
+            let (scope, collides) = key_scopes[key];
+            let protect_active_agy =
+                scope.is_none() && guard.active_antigravity_resets.contains(key);
             if let Some(queue) = guard.queues.get_mut(key) {
                 queue.retain_mut(|item| {
-                    if agy_scoped {
-                        let owned_by_agy = match item.item_adapter() {
-                            Some(adapter) => {
-                                adapter.eq_ignore_ascii_case(antigravity_route::VENDOR_ID)
-                            }
-                            None => !agy_collides,
-                        };
-                        if !owned_by_agy {
+                    if let Some(adapter) = scope {
+                        if !item_matches_adapter_with_unscoped(item, Some(adapter), !collides) {
                             return true;
                         }
-                        if item.delivery_state == QueuedDeliveryState::Pending {
-                            invalidated.push(item.id.clone());
-                            return false;
-                        }
+                    } else if protect_active_agy
+                        && item.item_adapter().is_some_and(|actual| {
+                            actual.eq_ignore_ascii_case(antigravity_route::VENDOR_ID)
+                        })
+                    {
                         return true;
                     }
                     if item.claude_binding.is_some() {
@@ -3714,12 +3938,12 @@ impl HubState {
                     true
                 });
             }
-            if agy_scoped {
-                if guard.queues.get(key).is_some_and(Vec::is_empty) {
-                    guard.queues.remove(key);
+            if scope.is_none_or(|adapter| adapter.eq_ignore_ascii_case(claude_route::VENDOR_ID)) {
+                if guard.archive_refused_claude_drafts(key) {
+                    archived.push(key);
                 }
-            } else if guard.archive_refused_claude_drafts(key) {
-                archived.push(key);
+            } else if guard.queues.get(key).is_some_and(Vec::is_empty) {
+                guard.queues.remove(key);
             }
         }
         if !originals.is_empty() && !guard.finish_clear() {
@@ -3736,15 +3960,26 @@ impl HubState {
             guard.composer_hold_probes.remove(&id);
         }
         for &key in keys {
-            let agy_scoped = guard.active_antigravity_resets.contains(key);
-            if agy_scoped {
-                let agy_collides =
-                    key_collides_for_agy(key, guard.queues.get(key).map(Vec::as_slice));
-                guard
-                    .in_flight
-                    .remove_for(key, Some(antigravity_route::VENDOR_ID));
-                if !agy_collides {
-                    guard.in_flight.remove_exact(&(key.to_owned(), None));
+            let (scope, collides) = key_scopes[key];
+            if let Some(adapter) = scope {
+                if include_bound_claude
+                    && adapter.eq_ignore_ascii_case(claude_route::VENDOR_ID)
+                    && let Some(reservation) = guard.direct_park_reservations.get_mut(key)
+                {
+                    reservation.invalidated = true;
+                }
+                if include_bound_claude {
+                    guard.in_flight.remove_for(key, Some(adapter));
+                    if !collides {
+                        guard.in_flight.remove_exact(&(key.to_owned(), None));
+                    }
+                } else {
+                    guard.in_flight.retain_for_session_adapter(
+                        key,
+                        Some(adapter),
+                        !collides,
+                        |flight| flight.require_observed_completion,
+                    );
                 }
                 continue;
             }
@@ -3753,7 +3988,14 @@ impl HubState {
             {
                 reservation.invalidated = true;
             }
-            if include_bound_claude {
+            let protect_active_agy = guard.active_antigravity_resets.contains(key);
+            if protect_active_agy {
+                guard.in_flight.retain_for_session_excluding_adapter(
+                    key,
+                    antigravity_route::VENDOR_ID,
+                    |flight| !include_bound_claude && flight.require_observed_completion,
+                );
+            } else if include_bound_claude {
                 guard.in_flight.remove_for(key, None);
             } else {
                 guard

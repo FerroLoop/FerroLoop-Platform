@@ -7772,11 +7772,15 @@ pub(crate) enum RouteScan {
 }
 
 impl RouteScan {
-    fn rescan(self, files: RouteFiles<'_>, query: RouteQuery<'_>) -> Option<VendorRoute> {
-        let scanned = match self {
+    fn scan_table(self, files: RouteFiles<'_>) -> RouteTable {
+        match self {
             Self::Persist => crate::discovery::scan_and_save_route_table(files),
             Self::ReadOnly => crate::discovery::scan_route_table(files),
-        };
+        }
+    }
+
+    fn rescan(self, files: RouteFiles<'_>, query: RouteQuery<'_>) -> Option<VendorRoute> {
+        let scanned = self.scan_table(files);
         route_in(
             &scanned,
             query.persona,
@@ -7891,18 +7895,56 @@ pub(crate) fn dispatch_with_rediscovery_typed<T>(
     dispatch_with_route_scan(files, query, RouteScan::Persist, send)
 }
 
+pub(crate) struct ObservedRouteDispatch<T> {
+    pub(crate) result: Option<Result<T, PushError>>,
+    pub(crate) observed_saved_native: Option<String>,
+}
+
+pub(crate) fn dispatch_with_rediscovery_observing<T>(
+    files: RouteFiles<'_>,
+    query: RouteQuery<'_>,
+    send: impl FnMut(&VendorRoute) -> Result<T, PushError>,
+) -> ObservedRouteDispatch<T> {
+    let (result, observed_saved_native) =
+        dispatch_with_route_scan_inner(files, query, RouteScan::Persist, send);
+    ObservedRouteDispatch {
+        result,
+        observed_saved_native,
+    }
+}
+
 pub(crate) fn dispatch_with_route_scan<T>(
     files: RouteFiles<'_>,
     query: RouteQuery<'_>,
     scan: RouteScan,
-    mut send: impl FnMut(&VendorRoute) -> Result<T, PushError>,
+    send: impl FnMut(&VendorRoute) -> Result<T, PushError>,
 ) -> Option<Result<T, PushError>> {
+    dispatch_with_route_scan_inner(files, query, scan, send).0
+}
+
+fn dispatch_with_route_scan_inner<T>(
+    files: RouteFiles<'_>,
+    query: RouteQuery<'_>,
+    scan: RouteScan,
+    mut send: impl FnMut(&VendorRoute) -> Result<T, PushError>,
+) -> (Option<Result<T, PushError>>, Option<String>) {
     let rescan = || scan.rescan(files, query);
-    let (route, from_saved) = match lookup_route_with_scan(files, query, scan)? {
+    let Some(lookup) = lookup_route_with_scan(files, query, scan) else {
+        return (None, None);
+    };
+    let (route, from_saved, observed_saved) = match lookup {
         RouteLookup::Saved(saved) if undeliverable(&saved).is_some() => {
-            let rescan_query = if query.allow_empty_id_placeholder
+            let observed_saved = if query.allow_empty_id_placeholder
                 && let Some((_, native_id)) = saved.session_identity()
+                && query
+                    .preferred_vendor
+                    .is_none_or(|vendor| saved.canonical_vendor().eq_ignore_ascii_case(vendor))
             {
+                Some(native_id.to_owned())
+            } else {
+                None
+            };
+            let rescan_query = if let Some(native_id) = observed_saved.as_deref() {
                 RouteQuery {
                     session_id: Some(native_id),
                     allow_empty_id_placeholder: false,
@@ -7911,12 +7953,40 @@ pub(crate) fn dispatch_with_route_scan<T>(
             } else {
                 query
             };
-            (scan.rescan(files, rescan_query).unwrap_or(saved), false)
+            let scanned_table = scan.scan_table(files);
+            let scanned_route = route_in(
+                &scanned_table,
+                rescan_query.persona,
+                rescan_query.fallback_session_id,
+                rescan_query.preferred_vendor,
+            );
+            match scanned_route {
+                Some(fresh)
+                    if rescan_query.session_id.is_none_or(|id| {
+                        route_serves_session(
+                            &fresh,
+                            rescan_query.persona,
+                            id,
+                            rescan_query.allow_empty_id_placeholder,
+                        )
+                    }) =>
+                {
+                    (fresh, false, observed_saved)
+                }
+                Some(other)
+                    if rescan_query.session_id.is_some()
+                        && saved.session_identity().is_some()
+                        && other.session_identity().is_some() =>
+                {
+                    return (None, observed_saved);
+                }
+                _ => (saved, false, observed_saved),
+            }
         }
-        RouteLookup::Saved(saved) => (saved, true),
-        RouteLookup::Scanned(scanned) => (scanned, false),
+        RouteLookup::Saved(saved) => (saved, true, None),
+        RouteLookup::Scanned(scanned) => (scanned, false, None),
     };
-    Some(match send(&route) {
+    let result = match send(&route) {
         Err(PushError::NotConnected(refused)) if from_saved => {
             match rescan().filter(|fresh| *fresh != route) {
                 Some(fresh) => send(&fresh),
@@ -7924,7 +7994,8 @@ pub(crate) fn dispatch_with_route_scan<T>(
             }
         }
         sent => sent,
-    })
+    };
+    (Some(result), observed_saved)
 }
 
 pub(crate) fn dispatch_with_rediscovery<T>(

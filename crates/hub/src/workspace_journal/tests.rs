@@ -8766,3 +8766,577 @@ fn r3_766_placeholder_pins_first_native_on_not_connected_rescan() {
         Some("session_replaced")
     );
 }
+
+#[test]
+fn r3_766_concurrent_non_agy_clear_preserves_agy_during_reset() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    r3_install_agy_grok(&hub, &tmp);
+
+    // Insert pending Antigravity, Claude, and Grok rows on colliding bare UUID THREAD
+    // along with separate in-flight markers for Antigravity and Claude.
+    let (agy_id, claude_id, grok_id) = {
+        let mut guard = hub.prompt_queues.lock().unwrap();
+        let mut push_vendor = |vendor: &str, persona: &str, body: &str| {
+            let seq = guard.next_admission_seq();
+            let input = crate::DirectPromptInput {
+                queue_target: None,
+                claude_terminal: false,
+                claude_binding: None,
+                intended_vendor: Some(vendor.into()),
+                empty_id_placeholder: false,
+                pinned_native_session: false,
+                intended_codex_thread_id: None,
+                codex_registration: None,
+                persona: Some(persona.into()),
+                prompt: body.into(),
+                effective_body: body.into(),
+                by: "owner".into(),
+                attachments: vec![],
+            };
+            let item = guard.make_item(THREAD, input, seq);
+            let id = item.id.clone();
+            guard.queues.entry(THREAD.into()).or_default().push(item);
+            id
+        };
+        (
+            push_vendor("antigravity", "ada", "pre-commit agy prompt"),
+            push_vendor("claude", "spark", "claude prompt"),
+            push_vendor("grok", "spark", "grok prompt"),
+        )
+    };
+    hub.mark_session_in_flight_from_turns_for_adapter(THREAD, &[], Some("antigravity"));
+    hub.mark_session_in_flight_from_turns_for_adapter(THREAD, &[], Some("claude"));
+
+    // Start an Antigravity reset RPC (pre-commit: active_antigravity_resets owns THREAD).
+    let Ok(reset) = hub.claim_antigravity_reset(THREAD, ["ada"]) else {
+        panic!("antigravity reset claim should succeed");
+    };
+
+    // A concurrent Claude clear on THREAD must clear ONLY Claude's row and flight,
+    // leaving Antigravity's pre-commit pending row/flight and Grok's row intact.
+    let claude_keys = std::collections::BTreeSet::from([THREAD, "spark"]);
+    assert!(
+        hub.clear_session_prompt_queue_entries_for_adapter(&claude_keys, true, Some("claude"),)
+    );
+    let remaining_ids: Vec<_> = hub
+        .session_queue(THREAD)
+        .into_iter()
+        .map(|item| item.id)
+        .collect();
+    assert!(
+        remaining_ids.contains(&agy_id),
+        "Claude clear must not delete Antigravity's pre-commit pending row: {remaining_ids:?}"
+    );
+    assert!(
+        remaining_ids.contains(&grok_id),
+        "Claude clear must not delete Grok's pending row: {remaining_ids:?}"
+    );
+    assert!(
+        !remaining_ids.contains(&claude_id),
+        "Claude clear must delete Claude's own pending row: {remaining_ids:?}"
+    );
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        assert!(
+            guard
+                .in_flight
+                .get_exact(&(THREAD.to_owned(), Some("antigravity".to_owned())))
+                .is_some(),
+            "Claude clear must not remove Antigravity's in-flight marker"
+        );
+        assert!(
+            guard
+                .in_flight
+                .get_exact(&(THREAD.to_owned(), Some("claude".to_owned())))
+                .is_none(),
+            "Claude clear must remove Claude's own in-flight marker"
+        );
+    }
+
+    // Even an unscoped clear (scoped_adapter = None) while an Antigravity reset is active
+    // must NOT delete Antigravity's pre-commit pending row or flight.
+    assert!(hub.clear_session_prompt_queue_entries_for_adapter(&claude_keys, true, None));
+    let after_unscoped: Vec<_> = hub
+        .session_queue(THREAD)
+        .into_iter()
+        .map(|item| item.id)
+        .collect();
+    assert_eq!(after_unscoped, vec![agy_id.clone()]);
+    assert!(
+        hub.prompt_queues
+            .lock()
+            .unwrap()
+            .in_flight
+            .get_exact(&(THREAD.to_owned(), Some("antigravity".to_owned())))
+            .is_some()
+    );
+
+    // Committing Antigravity's own clear with Some("antigravity") clears Antigravity's row/flight.
+    let agy_keys = std::collections::BTreeSet::from([THREAD, "ada"]);
+    assert!(hub.clear_session_prompt_queue_entries_for_adapter(
+        &agy_keys,
+        true,
+        Some("antigravity"),
+    ));
+    reset.finish(None);
+    assert!(hub.session_queue(THREAD).is_empty());
+    assert!(
+        hub.prompt_queues
+            .lock()
+            .unwrap()
+            .in_flight
+            .get_exact(&(THREAD.to_owned(), Some("antigravity".to_owned())))
+            .is_none()
+    );
+}
+
+#[test]
+fn r3_766_unscoped_delete_recovery_on_colliding_uuid() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    const PEER: &str = "peer-tok-secret";
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    extra_install_grok_and_muse_collision(&hub);
+
+    // Put an unscoped row at index 0 of THREAD, followed by a scoped Grok row.
+    let unscoped_id = {
+        let mut guard = hub.prompt_queues.lock().unwrap();
+        let seq = guard.next_admission_seq();
+        let input = crate::DirectPromptInput {
+            queue_target: None,
+            claude_terminal: false,
+            claude_binding: None,
+            intended_vendor: None,
+            empty_id_placeholder: false,
+            pinned_native_session: false,
+            intended_codex_thread_id: None,
+            codex_registration: None,
+            persona: None,
+            prompt: "stuck unscoped row".into(),
+            effective_body: "stuck unscoped row".into(),
+            by: "owner".into(),
+            attachments: vec![],
+        };
+        let item = guard.make_item(THREAD, input, seq);
+        assert!(item.item_adapter().is_none());
+        let id = item.id.clone();
+        guard.queues.entry(THREAD.into()).or_default().push(item);
+        id
+    };
+    hub.mark_session_in_flight_from_turns_for_adapter(THREAD, &[], Some("grok"));
+    let grok_queued = post(&hub, "grok:spark", false, false);
+    assert_eq!(grok_queued["queued"], true, "{grok_queued}");
+    let grok_id = grok_queued["queued_prompt"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Qualified aliases and scoped bare-UUID deletes MUST still refuse with 409.
+    for path in [
+        format!("/api/v1/sessions/muse:lyra/queue/{unscoped_id}"),
+        format!("/api/v1/sessions/grok:spark/queue/{unscoped_id}"),
+        format!("/api/v1/sessions/{THREAD}/queue/{grok_id}"),
+    ] {
+        let resp = handle_http_request(&hub, &extra_owner_req("DELETE", &path));
+        assert_eq!(resp.status, 409, "path={path}: {:?}", resp.json_value());
+    }
+
+    // Non-owner peer cannot delete an owner-queued unscoped row on the bare UUID (403).
+    let peer_del = handle_http_request(
+        &hub,
+        &HttpRequest::new(
+            "DELETE",
+            format!("/api/v1/sessions/{THREAD}/queue/{unscoped_id}"),
+        )
+        .with_header("Authorization", format!("Bearer {PEER}")),
+    );
+    assert_eq!(peer_del.status, 403, "{:?}", peer_del.json_value());
+
+    // Owner DELETE on the bare colliding UUID succeeds (200) for the exact unscoped row,
+    // leaving Grok's scoped row intact and unsticking both co-resident adapters.
+    let ok_del = handle_http_request(
+        &hub,
+        &extra_owner_req(
+            "DELETE",
+            &format!("/api/v1/sessions/{THREAD}/queue/{unscoped_id}"),
+        ),
+    );
+    assert_eq!(ok_del.status, 200, "{:?}", ok_del.json_value());
+    let remaining = hub.session_queue(THREAD);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, grok_id);
+
+    // Grok's flight was preserved by the ambiguous delete; clearing it lets Grok drain cleanly
+    // and Muse deliver directly (both co-resident adapters are unstuck).
+    assert!(hub.has_in_flight_session(THREAD));
+    hub.clear_session_in_flight(THREAD);
+    {
+        let _qstub = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(api::queued_delivery_calls(), 1);
+        assert!(hub.session_queue(THREAD).is_empty());
+    }
+    {
+        let _dstub = api::stub_direct_delivery_success();
+        api::reset_direct_delivery_calls();
+        let muse_post = post(&hub, "muse:lyra", false, false);
+        assert_eq!(muse_post["delivered"], true, "{muse_post}");
+        assert_eq!(api::direct_delivery_calls(), 1);
+    }
+
+    // Colliding bare persona ("lyra") still refuses DELETE with 409 for scoped rows.
+    let path = hub.route_files().primary();
+    let mut table = RouteTable::default();
+    table.upsert_explicit_with_meta(
+        "spark",
+        VendorRoute::Grok {
+            session_id: "lyra".into(),
+            cwd: hub.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("grok:spark".into()),
+        None,
+        false,
+    );
+    table.upsert_explicit_with_meta(
+        "lyra",
+        VendorRoute::Muse {
+            session_id: "lyra".into(),
+            cwd: hub.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("muse:lyra".into()),
+        None,
+        false,
+    );
+    table.save(Some(&path)).unwrap();
+    hub.mark_session_in_flight_from_turns_for_adapter("lyra", &[], Some("grok"));
+    let lyra_grok = post(&hub, "grok:spark", false, false);
+    assert_eq!(lyra_grok["queued"], true, "{lyra_grok}");
+    let lyra_grok_id = lyra_grok["queued_prompt"]["id"].as_str().unwrap();
+    let lyra_del = handle_http_request(
+        &hub,
+        &extra_owner_req(
+            "DELETE",
+            &format!("/api/v1/sessions/lyra/queue/{lyra_grok_id}"),
+        ),
+    );
+    assert_eq!(lyra_del.status, 409, "{:?}", lyra_del.json_value());
+}
+
+#[test]
+fn r3_766_placeholder_pins_first_native_across_drains_after_undeliverable_rescan() {
+    struct EnvRestore(Option<std::ffi::OsString>);
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            // SAFETY: serialized by TMUX_ENV_LOCK in this test.
+            unsafe {
+                match self.0.as_ref() {
+                    Some(val) => std::env::set_var("FL_WIRE_TMUX_BIN", val),
+                    None => std::env::remove_var("FL_WIRE_TMUX_BIN"),
+                }
+            }
+        }
+    }
+
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = EnvRestore(std::env::var_os("FL_WIRE_TMUX_BIN"));
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    r3_grok(&hub, "");
+    hub.mark_session_in_flight_from_turns_for_adapter("grok-spark", &[], Some("grok"));
+    let first = post(&hub, "grok:spark", false, false);
+    assert_eq!(first["queued"], true, "{first}");
+    assert!(hub.session_queue("grok-spark")[0].empty_id_placeholder);
+    hub.clear_session_in_flight("grok-spark");
+
+    // Part A: Saved "native-first" route has a dead tmux pane (undeliverable(&saved) is Some)
+    // and rescan returns no replacement (empty rescan), falling back to send(&saved) which
+    // returns NotConnected. The placeholder item must durably pin "native-first" so a later
+    // drain after "native-second" arrives refuses with SessionReplaced and 0 writes.
+    let failing_tmux = tmp.path().join("failing-tmux.sh");
+    fs::write(&failing_tmux, "#!/bin/sh\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&failing_tmux, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // SAFETY: serialized by TMUX_ENV_LOCK in this test.
+    unsafe {
+        std::env::set_var("FL_WIRE_TMUX_BIN", &failing_tmux);
+    }
+    let dead_first = VendorRoute::Grok {
+        session_id: "native-first".into(),
+        cwd: hub.config.home_override.clone(),
+        tmux_target: Some("fl-missing-pane-r3-766".into()),
+        tmux_pane: None,
+    };
+    assert!(
+        crate::lifecycle::undeliverable(&dead_first).is_some(),
+        "fixture route must exercise undeliverable(&saved)"
+    );
+    let route_path = hub.route_files().primary();
+    let mut table = RouteTable::default();
+    table.upsert_explicit_with_meta(
+        "spark",
+        dead_first,
+        stamp::now(),
+        Some("grok:spark".into()),
+        None,
+        false,
+    );
+    table.save(Some(&route_path)).unwrap();
+    crate::discovery::note_route_file_scan(hub.route_files(), std::time::Instant::now());
+
+    api::refuse_next_prompt_push(|| {});
+    {
+        let _stub = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(api::queued_delivery_calls(), 0);
+    }
+    let after_first_drain = hub.session_queue("grok-spark");
+    assert_eq!(after_first_drain.len(), 1);
+    assert_eq!(
+        after_first_drain[0].delivery_state,
+        crate::QueuedDeliveryState::Pending
+    );
+    assert!(
+        !after_first_drain[0].empty_id_placeholder,
+        "placeholder flag must clear once native-first is durably pinned"
+    );
+    assert!(after_first_drain[0].pinned_native_session);
+    assert_eq!(
+        after_first_drain[0].pinned_native_id.as_deref(),
+        Some("native-first")
+    );
+
+    // Now "native-second" arrives for spark. Subsequent drain on the live hub MUST refuse with
+    // SessionReplaced and deliver 0 writes to "native-second".
+    r3_grok(&hub, "native-second");
+    crate::discovery::note_route_file_scan(hub.route_files(), std::time::Instant::now());
+    {
+        let _stub = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(
+            api::queued_delivery_calls(),
+            0,
+            "second drain must NOT deliver pinned native-first prompt to native-second"
+        );
+    }
+    let after_second_drain = hub.session_queue("grok-spark");
+    assert_eq!(after_second_drain.len(), 1);
+    assert_eq!(
+        after_second_drain[0].delivery_state,
+        crate::QueuedDeliveryState::Refused
+    );
+    assert_eq!(
+        after_second_drain[0].refusal_reason.as_deref(),
+        Some("session_replaced")
+    );
+
+    // Durability check across restart from the queue journal.
+    drop(hub);
+    let restarted = state(&tmp);
+    let persisted = restarted.session_queue("grok-spark");
+    assert_eq!(persisted.len(), 1);
+    assert!(!persisted[0].empty_id_placeholder);
+    assert!(persisted[0].pinned_native_session);
+    assert_eq!(
+        persisted[0].pinned_native_id.as_deref(),
+        Some("native-first")
+    );
+
+    // Part B: When undeliverable(&saved) triggers a rescan that immediately finds
+    // "native-second" replacing "native-first", refuse immediately with SessionReplaced (0 writes).
+    let tmp_b = private_dir();
+    let hub_b = state(&tmp_b);
+    r3_grok(&hub_b, "");
+    hub_b.mark_session_in_flight_from_turns_for_adapter("grok-spark", &[], Some("grok"));
+    let second = post(&hub_b, "grok:spark", false, false);
+    assert_eq!(second["queued"], true, "{second}");
+    hub_b.clear_session_in_flight("grok-spark");
+
+    let route_path_b = hub_b.route_files().primary();
+    let dead_first_b = VendorRoute::Grok {
+        session_id: "native-first".into(),
+        cwd: hub_b.config.home_override.clone(),
+        tmux_target: Some("fl-missing-pane-b".into()),
+        tmux_pane: None,
+    };
+    let mut table_b = RouteTable::default();
+    table_b.upsert_explicit_with_meta(
+        "spark",
+        dead_first_b,
+        stamp::now(),
+        Some("grok:spark".into()),
+        None,
+        false,
+    );
+    table_b.save(Some(&route_path_b)).unwrap();
+    let mut replaced_table = RouteTable::default();
+    replaced_table.upsert_explicit_with_meta(
+        "spark",
+        VendorRoute::Grok {
+            session_id: "native-second".into(),
+            cwd: hub_b.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("grok:spark".into()),
+        None,
+        false,
+    );
+    let replaced_path = tmp_b.path().join("replaced-routes.json");
+    replaced_table.save(Some(&replaced_path)).unwrap();
+
+    // Fake tmux binary that swaps routes.json to native-second and exits 1 (pane gone),
+    // so undeliverable(&saved) is Some(PaneGone) and the ensuing rescan immediately sees
+    // native-second.
+    let fake_tmux = tmp_b.path().join("fake-tmux.sh");
+    fs::write(
+        &fake_tmux,
+        format!(
+            "#!/bin/sh\ncp '{}' '{}'\nexit 1\n",
+            replaced_path.display(),
+            route_path_b.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_tmux, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // SAFETY: serialized by TMUX_ENV_LOCK in this test.
+    unsafe {
+        std::env::set_var("FL_WIRE_TMUX_BIN", &fake_tmux);
+    }
+    crate::discovery::note_route_file_scan(hub_b.route_files(), std::time::Instant::now());
+    {
+        let _stub = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub_b);
+        assert_eq!(
+            api::queued_delivery_calls(),
+            0,
+            "undeliverable rescan seeing native-second must refuse with 0 writes"
+        );
+    }
+    let remaining_b = hub_b.session_queue("grok-spark");
+    assert_eq!(remaining_b.len(), 1);
+    assert_eq!(
+        remaining_b[0].delivery_state,
+        crate::QueuedDeliveryState::Refused
+    );
+    assert_eq!(
+        remaining_b[0].refusal_reason.as_deref(),
+        Some("session_replaced")
+    );
+}
+
+#[test]
+fn r3_766_codex_collision_hides_unscoped_row() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    install_route(&hub, THREAD, Uuid::now_v7());
+    extra_install_grok(&hub);
+
+    // Write a valid Codex rollout so GET /codex:seat/transcript returns 200.
+    let codex_sessions = tmp.path().join(".codex/sessions/2026/12/07");
+    fs::create_dir_all(&codex_sessions).unwrap();
+    let rollout = codex_sessions.join(format!("rollout-2026-12-07T01-00-00-{THREAD}.jsonl"));
+    let meta = json!({"type":"session_meta","payload":{"id":THREAD,"cwd":tmp.path()}});
+    let turn =
+        crate::prompt_completion::test_turn(&stamp::now().to_string(), "done", "codex_answer");
+    let transcript = std::iter::once(&meta)
+        .chain(turn.iter())
+        .map(|row| format!("{row}\n"))
+        .collect::<String>();
+    fs::write(&rollout, transcript).unwrap();
+
+    // Insert an ambiguous unscoped row on the colliding Codex + Grok UUID.
+    let unscoped_id = {
+        let mut guard = hub.prompt_queues.lock().unwrap();
+        let seq = guard.next_admission_seq();
+        let input = crate::DirectPromptInput {
+            queue_target: None,
+            claude_terminal: false,
+            claude_binding: None,
+            intended_vendor: None,
+            empty_id_placeholder: false,
+            pinned_native_session: false,
+            intended_codex_thread_id: None,
+            codex_registration: None,
+            persona: None,
+            prompt: "ambiguous unscoped codex/grok row".into(),
+            effective_body: "ambiguous unscoped codex/grok row".into(),
+            by: "owner".into(),
+            attachments: vec![],
+        };
+        let item = guard.make_item(THREAD, input, seq);
+        assert!(item.item_adapter().is_none());
+        let id = item.id.clone();
+        guard.queues.entry(THREAD.into()).or_default().push(item);
+        id
+    };
+
+    // GET /codex:seat/queue and GET /codex:seat/transcript must hide the unscoped row.
+    let queue_resp = handle_http_request(
+        &hub,
+        &extra_owner_req("GET", "/api/v1/sessions/codex:seat/queue"),
+    );
+    assert_eq!(queue_resp.status, 200, "{:?}", queue_resp.json_value());
+    assert_eq!(
+        queue_resp.json_value().unwrap()["queue"],
+        json!([]),
+        "GET /codex:seat/queue must hide ambiguous unscoped row on colliding UUID"
+    );
+
+    let transcript_resp = handle_http_request(
+        &hub,
+        &extra_owner_req("GET", "/api/v1/sessions/codex:seat/transcript"),
+    );
+    assert_eq!(
+        transcript_resp.status,
+        200,
+        "{:?}",
+        transcript_resp.json_value()
+    );
+    assert_eq!(
+        transcript_resp.json_value().unwrap()["queue"],
+        json!([]),
+        "GET /codex:seat/transcript must hide ambiguous unscoped row on colliding UUID"
+    );
+
+    // Qualified DELETE /codex:seat/queue/{unscoped_id} refuses with 409,
+    // while bare UUID DELETE /{THREAD}/queue/{unscoped_id} succeeds (200) to recover.
+    let qual_del = handle_http_request(
+        &hub,
+        &extra_owner_req(
+            "DELETE",
+            &format!("/api/v1/sessions/codex:seat/queue/{unscoped_id}"),
+        ),
+    );
+    assert_eq!(qual_del.status, 409, "{:?}", qual_del.json_value());
+
+    let recover_del = handle_http_request(
+        &hub,
+        &extra_owner_req(
+            "DELETE",
+            &format!("/api/v1/sessions/{THREAD}/queue/{unscoped_id}"),
+        ),
+    );
+    assert_eq!(recover_del.status, 200, "{:?}", recover_del.json_value());
+    assert!(hub.session_queue(THREAD).is_empty());
+}
