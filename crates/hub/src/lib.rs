@@ -1093,6 +1093,7 @@ pub struct HubState {
     /// gate path, built lazily on first use (see [`GateGovernorStoreCache`]).
     pub(crate) gate_governor_store: GateGovernorStoreCache,
     pub(crate) hosted_blocker_evidence: Arc<lifecycle::blockers::PromptExitEvidence>,
+    native_menu_views: Arc<api::native_menu::Views>,
     /// The last vendor catalog answers and the running adapter calls (see [`vendors_api`]).
     pub(crate) vendor_catalogs: Arc<vendors_api::CatalogCache>,
 }
@@ -1312,6 +1313,7 @@ impl HubState {
             wire_routes_path: None,
             gate_governor_store: GateGovernorStoreCache::default(),
             hosted_blocker_evidence: Arc::default(),
+            native_menu_views: Arc::default(),
             vendor_catalogs: Arc::default(),
         }
     }

@@ -122,6 +122,10 @@ impl Launch for HostedCodexAdapter {
 }
 
 impl VendorHostAdapter for HostedCodexAdapter {
+    fn native_menu_cli_version(&self) -> Option<&'static str> {
+        Some(crate::CLI_SURFACE_VERSION)
+    }
+
     fn validate_hosted_thread_options(
         &self,
         endpoint: &VendorDaemonLaunchEvidence,

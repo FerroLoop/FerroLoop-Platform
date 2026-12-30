@@ -1,5 +1,6 @@
 //! Versioned `/api/v1/*` JSON REST API and static `FerroDeck` asset / SPA serving (spec §2.3, §3).
 
+pub(crate) mod native_menu;
 pub(crate) mod prompt_delivery;
 
 use std::cell::Cell;
@@ -6086,6 +6087,10 @@ fn handle_dynamic_api_routes(
 
     // /api/v1/hosted-sessions/:id/{restart,recovery-evidence}
     if let ["api", "v1", "hosted-sessions", id, action] = segments.as_slice() {
+        if *action == "native-menu" && matches!(method, "GET" | "POST") {
+            return native_menu::handle(state, authority, &percent_decode(id), req)
+                .with_header("Cache-Control", "no-store");
+        }
         match (method, *action) {
             ("POST", "restart") => {
                 return handle_post_hosted_session_restart(state, authority, &percent_decode(id));
@@ -15321,6 +15326,52 @@ mod tests {
             Some(json!("exhausted"))
         );
         assert_eq!(owner, peer);
+    }
+
+    #[test]
+    fn native_menu_requires_owner_and_exact_generation_before_host_access() {
+        let (_tmp, state) = roles_test_state();
+        let path = "/api/v1/hosted-sessions/codex%3Aada/native-menu";
+        for method in ["GET", "POST"] {
+            let request = HttpRequest::new(method, path);
+            assert_eq!(handle_http_request(&state, &request).status, 401);
+            let peer = request
+                .clone()
+                .with_header("authorization", "Bearer peer-test-tok")
+                .with_header("x-fl-agent", "owner");
+            let response = handle_http_request(&state, &peer);
+            assert_eq!(response.status, 403);
+            assert!(
+                response
+                    .headers
+                    .contains(&("Cache-Control".into(), "no-store".into()))
+            );
+            let owner = request.with_header("authorization", "Bearer owner-test-tok");
+            assert_eq!(handle_http_request(&state, &owner).status, 400);
+        }
+        let generation = lifecycle::next_hydration_generation();
+        let read = HttpRequest::new("GET", format!("{path}?generation={generation}"))
+            .with_header("authorization", "Bearer owner-test-tok");
+        assert_eq!(handle_http_request(&state, &read).status, 409);
+        let post =
+            HttpRequest::new("POST", path).with_header("authorization", "Bearer owner-test-tok");
+        let mut body =
+            json!({"generation": generation, "view_id": uuid::Uuid::now_v7(), "action":"confirm"});
+        assert_eq!(
+            handle_http_request(&state, &post.clone().with_json_body(&body)).status,
+            409
+        );
+        body["action"] = json!("yes_to_all");
+        assert_eq!(
+            handle_http_request(&state, &post.clone().with_json_body(&body)).status,
+            400
+        );
+        body["action"] = json!("confirm");
+        body["bytes"] = json!([13]);
+        assert_eq!(
+            handle_http_request(&state, &post.with_json_body(&body)).status,
+            400
+        );
     }
 
     #[test]

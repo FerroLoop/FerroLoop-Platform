@@ -8328,6 +8328,22 @@ pub(crate) fn lifecycle_runtime_unpinned() -> bool {
     lock::pinned_endpoint().is_none()
 }
 
+/// Only expose the endpoint pinned by the active lifecycle fence. A hosted
+/// operator action must never rediscover a different socket by name.
+pub(crate) fn pinned_host_endpoint() -> Option<fl_host_proto::HostEndpoint> {
+    lock::pinned_endpoint()
+}
+
+pub(crate) fn canonical_host_slot(
+    record: &HostedSessionRecord,
+) -> Option<fl_host_proto::SessionId> {
+    let target = hosted_tmux_target(&record.vendor, &record.persona);
+    if record.tmux_target.as_deref() != Some(target.as_str()) {
+        return None;
+    }
+    exact_host_unit(&target, &record.session_id)
+}
+
 pub(crate) fn with_lifecycle_fences<T>(
     env: &LifecycleEnv<'_>,
     personas: &[String],
