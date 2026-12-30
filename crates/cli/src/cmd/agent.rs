@@ -1978,7 +1978,7 @@ mod tests {
     }
 
     #[test]
-    fn composed_vendor_host_adapters_contains_codex_and_claude() {
+    fn composed_vendor_host_adapters_contains_codex_claude_and_antigravity() {
         let reg = composed_vendor_host_adapters();
         let codex = reg.lookup("codex").expect("codex host adapter composed");
         assert_eq!(codex.vendor_id(), "codex");
@@ -1987,8 +1987,14 @@ mod tests {
         assert_eq!(claude.vendor_id(), "claude");
         assert_eq!(claude.default_binary(), "claude");
 
-        // The composed registry holds only claude and codex: every other vendor id known to
-        // the workspace (built-in vendor descriptors, wire identity ids and aliases) is absent.
+        let agy = reg
+            .lookup("antigravity")
+            .expect("Antigravity host adapter composed");
+        assert_eq!(agy.vendor_id(), "antigravity");
+        assert_eq!(agy.default_binary(), "agy");
+
+        // The composed registry holds these three hosted adapters. Other vendor IDs known to
+        // the workspace (built-in vendor descriptors, Wire identity IDs and aliases) are absent.
         let mut others: Vec<String> = [
             "antigravity",
             "agy",
@@ -2015,7 +2021,7 @@ mod tests {
                 .map(|v| v.id),
         );
         for id in others {
-            if id == "claude" || id == "codex" {
+            if matches!(id.as_str(), "claude" | "codex" | "antigravity") {
                 continue;
             }
             assert!(

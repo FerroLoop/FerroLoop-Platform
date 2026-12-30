@@ -416,8 +416,10 @@ mod tests {
         assert_eq!(&plan.argv[1..], ["Hydrate"]);
         assert!(plan.permission_args.is_empty());
 
-        let mut resume =
-            AttachOrResumeRequest::new(sample_binding(), "550e8400-e29b-41d4-a716-446655440000");
+        let mut resume = AttachOrResumeRequest::new(
+            sample_binding().with_vendor_session_id("550e8400-e29b-41d4-a716-446655440000"),
+            "550e8400-e29b-41d4-a716-446655440000",
+        );
         resume.posture = fl_core::permissions::Posture::Bypass;
         resume.permission_args = Some(args.clone());
         let plan = adapter.prepare_resume(&resume).unwrap();
@@ -455,7 +457,25 @@ mod tests {
         );
 
         let uuid = "019d8f34-89cd-7e43-8a66-31f3b49788b7";
-        let mut valid_req = AttachOrResumeRequest::new(sample_binding(), uuid);
+        for (binding, requested) in [
+            (sample_binding(), uuid),
+            (
+                sample_binding().with_vendor_session_id("550e8400-e29b-41d4-a716-446655440000"),
+                uuid,
+            ),
+            (
+                sample_binding().with_vendor_session_id("session-title"),
+                "session-title",
+            ),
+        ] {
+            let request = AttachOrResumeRequest::new(binding, requested);
+            assert!(
+                adapter.prepare_resume(&request).is_err(),
+                "accepted {request:?}"
+            );
+        }
+        let mut valid_req =
+            AttachOrResumeRequest::new(sample_binding().with_vendor_session_id(uuid), uuid);
         valid_req.persona = Some("kayla".into());
         valid_req.model = Some("claude-sonnet-4-5[200k]".into());
         valid_req.thinking_effort = Some("max".into());

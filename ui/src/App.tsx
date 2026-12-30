@@ -11,7 +11,7 @@ import { HubWsClient } from "./api/ws";
 import { clearParkedPromptDrafts } from "./lib/parkedPromptDrafts";
 import { createTranscriptReadGuard, isObservedTranscriptTurns, isTransientTranscriptReadError, type TranscriptReadOwner, type TranscriptReadTicket } from "./lib/transcriptReadGuard";
 import { ArtifactPreviewPane } from "./components/ArtifactPreviewPane";
-import { ChatPane, canonicalAdapter, coalesceTurnsWithToolOutputs } from "./components/ChatPane";
+import { ChatPane, canonicalAdapter, coalesceTurnsWithToolOutputs, isAntigravityAdapter } from "./components/ChatPane";
 import { ContextHeader, RightPanelHeader } from "./components/ContextHeader";
 import { GitPrPane } from "./components/GitPrPane";
 import {
@@ -2660,6 +2660,16 @@ export const App: React.FC<AppProps> = ({
   const hostedVendorVersions = versionRecord
     ? versionRecord.vendor_versions ?? null
     : activeHostedSession && matchesVersionSession(activeHostedSession) ? null : undefined;
+  // The hosted record exists before discovery assigns a native session ID. Once
+  // a route has an explicit launch binding it must agree, even if an ID was reused.
+  const terminalTarget = authority?.tier === "owner" && versionRecord?.hosted === true &&
+    versionRecord.status === "running" && versionRecord.hydration_generation &&
+    versionRecord.session_id === canonicalAdapter(versionRecord.vendor) + ":" + activeAgentKey &&
+    (versionRecord.vendor === CODEX_ADAPTER || isAntigravityAdapter(versionRecord.vendor)) &&
+    (!versionLaunch || (versionLaunch.session_id === versionRecord.session_id &&
+      versionLaunch.hydration_generation === versionRecord.hydration_generation))
+    ? { session_id: versionRecord.session_id, generation: versionRecord.hydration_generation }
+    : undefined;
   const activeVersionChanged = Boolean(versionRecord?.vendor_versions?.changes.length);
   // Flag only the record that the Chat version row shows: the selected session's launch
   // for the active persona, and the preferred hosted record for each other persona.
@@ -4005,6 +4015,7 @@ export const App: React.FC<AppProps> = ({
       hydrationDispatched={activeHydrationDispatched}
       hydrationWarnings={activeHydrationWarnings}
       hostedVendorVersions={hostedVendorVersions}
+      terminalTarget={terminalTarget}
       sessionId={activeSession?.id ?? activeSpunUp?.sessionId ?? null}
       turns={transcriptTurns}
       transcriptRefreshState={transcriptRefreshState}

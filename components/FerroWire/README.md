@@ -6,7 +6,7 @@
 
 **Durable agent-to-agent messaging: lasting agent IRIs, case-insensitive addresses, per-agent mailboxes with delivery receipts, a local Unix-socket daemon, a WebSocket/TLS peer relay, and native push delivery to five coding-agent CLIs.**
 
-FerroWire is an independent sub-product of the [FerroLoop](https://github.com/FerroLoop/Agent-Orchestration-Platform) suite. It is the transport half of agent messaging: `fl-wire` holds the daemon, the peer protocol, the route table and the push dispatcher. The message model (`fl_core::ferrowire`) and the storage traits (`fl_core::store::{MessageStore, AgentRegistry}`) live in `fl-core`, with a durable `RedbStore` backend in `fl-store`. Both are local path dependencies on `crates/core` and `crates/store` in the platform checkout.
+The standalone `fl-wire` package is the library entry point for [FerroLoop Platform](https://github.com/FerroLoop/Agent-Orchestration-Platform) messaging. It uses the [same implementation](../../crates/wire) as the CLI and hub for delivery, identity, daemon, and peer transport. Use a platform checkout that includes `crates/` and `components/FerroHost/`. The message model and storage traits live in `fl-core`, with durable backends in `fl-store`.
 
 ## Why it exists
 
@@ -40,7 +40,7 @@ A coding agent that is busy, restarted or on another machine still has to receiv
 
 ### Local Unix-socket daemon
 
-- One daemon per host listens on a Unix domain socket: `$XDG_RUNTIME_DIR/fl-wire.sock`, falling back to `~/.cache/fl/wire.sock`.
+- One daemon per host listens on a Unix domain socket. The default path uses an absolute `$XDG_RUNTIME_DIR`, then a verified `/run/user/<uid>` on Unix, then the user's cache directory. Set `socket_path` and `routes_path` explicitly to pin both locations.
 - The protocol is newline-delimited JSON. Requests: `send`, `read`, `ack`, `register_route`, `subscribe`, `status`, `shutdown`. Requests are capped at 2 MiB.
 - `subscribe` streams events for one recipient or one correlation ID, which is how a caller waits for a reply.
 - `LocalClient` is a small blocking client for the same socket.
@@ -64,7 +64,7 @@ The dispatcher keeps a route table (persona → live vendor session) and pushes 
 | Muse | `muse` — session ID; pastes into a live tmux pane, else runs `muse exec` headless |
 | Grok | `grok` — session ID; pastes into a live tmux pane, else runs `grok -p` headless |
 
-A `webhook` route exists for deterministic tests that need to capture pushes without a vendor binary. A failed push is counted and retried up to 5 deliveries, then left in the mailbox. Headless turns get a 15-minute ceiling by default (`FL_WIRE_HEADLESS_TIMEOUT_SECS` overrides it). The dispatcher can also plan and run an interrupt (tmux send-keys or an Antigravity cascade cancel) and clear or re-forge a session.
+A `webhook` route exists for deterministic tests that need to capture pushes without a vendor binary. The shared dispatcher skips delivered, acknowledged and expired receipts. A pending receipt is eligible only while it is below the attempt limit and the delivery guards allow a push. Headless turns get a 15-minute ceiling by default (`FL_WIRE_HEADLESS_TIMEOUT_SECS` overrides it). The dispatcher can also plan and run an interrupt (tmux send-keys or an Antigravity cascade cancel) and clear or re-forge a session.
 
 ### `agent-msg` compatibility
 
@@ -85,7 +85,7 @@ If you use `fl_store::RedbStore`, use `crates/store` from that same checkout so 
 use std::sync::Arc;
 use fl_wire::daemon::{DaemonConfig, default_socket_path, spawn_daemon};
 
-// `store` is any type that implements `MessageStore + AgentRegistry`,
+// `store` implements `MessageStore + AgentRegistry + StateStore + Send + Sync + 'static`,
 // for example `fl_store::RedbStore`.
 let config = DaemonConfig {
     node_id: "node-a".into(),
@@ -108,6 +108,15 @@ println!("listening on {}", handle.socket_path().display());
 | `ws` | RFC 6455 framing, client and server upgrade, `ws://` and `wss://` |
 | `identity` | persona resolution, `VendorRoute`, `RouteTable`, passive route discovery |
 | `dispatcher` | push delivery per vendor, retry bound, interrupt and session reset |
+
+## Standalone 0.2 compatibility
+
+The standalone package and the underlying platform package have distinct versions so both local packages can appear in one Cargo lockfile. Continue to import `fl_wire` from the path above. The full platform API is also available under `fl_wire::platform`.
+
+- `LocalRequest::Status` and `LocalRequest::RegisterRoute { persona, route }` retain their original forms. These requests omit queue inspection, replacement and explicit registration. The existing `DEFAULT_LOCAL_CONNECT_TIMEOUT` remains 50 ms. Prefer `DEFAULT_LOCAL_RPC_TIMEOUT` for calls that wait on remote storage.
+- The standalone `peer::PeerFrame` retains the original constructors. A frame without a delivery proof supplies no evidence for automatic direct delivery. Use `platform::peer::PeerFrame` to retain such proofs when forwarding upgraded frames.
+- Existing flat and wrapped route files are supported. In Rust, build a table with `RouteTable::default()` and `upsert` instead of struct literals. The shared table, route entries and daemon status retain additional registration and delivery metadata. Update exhaustive matches for additional `VendorRoute` and `LocalResponse` variants.
+- Custom stores used with `spawn_daemon` or `dispatch_message_for_store` must also implement `StateStore` so the shared dispatcher can check pending native operations. The platform stores already implement it.
 
 ## Verification
 

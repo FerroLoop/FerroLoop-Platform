@@ -1,0 +1,21 @@
+Usage: claude [options] [command] [prompt]
+  --add-dir <directories...>
+  --allowedTools, --allowed-tools <tools...>
+  --disallowedTools, --disallowed-tools <tools...>
+  --effort <level>
+                                        (low, medium, high, xhigh, max)
+  --input-format <format>
+                                        (choices: "text", "stream-json")
+  --max-budget-usd <amount>
+  --model <model>
+  -n, --name <name>
+  --output-format <format>
+                                        (choices: "text", "json", "stream-json")
+  --permission-mode <mode>
+                                        (choices: "acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan")
+  -p, --print
+  --remote-control [name]
+  -r, --resume [value]
+  --session-id <uuid>
+  --settings <file-or-json>
+  --verbose

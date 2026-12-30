@@ -381,6 +381,39 @@ pub struct CodexRouteQueueStatus {
     pub queue: CodexQueueInspection,
 }
 
+pub(crate) fn interrupt_active_turn(
+    socket: &Path,
+    thread_id: &str,
+    cwd: Option<&Path>,
+    binding: Option<&ferrohost_contracts::AdapterIdentityBinding>,
+    still_current: impl FnOnce() -> bool,
+) -> Result<(), String> {
+    use ferrohost_contracts::{
+        AdapterIdentityBinding, TurnDeliveryOutcome, interactive::TurnInterrupt,
+    };
+    // A direct route is scoped to the native thread itself, with no hosted epoch.
+    let direct;
+    let binding = match binding {
+        Some(b) if b.vendor_session_id.as_deref() == Some(thread_id) => b,
+        Some(_) => return Err("native thread does not match the hosted binding".into()),
+        None => {
+            direct = AdapterIdentityBinding::new(thread_id, 0, thread_id, None)
+                .with_vendor_session_id(thread_id);
+            &direct
+        }
+    };
+    let observation =
+        client::PreparedInterrupt::observe(socket, binding, cwd, STEER_TIMEOUT, check_socket)?;
+    if !still_current() {
+        return Err("session changed during interrupt preflight".into());
+    }
+    match observation.interrupt(binding, observation.turn_id(), STEER_TIMEOUT) {
+        TurnDeliveryOutcome::Accepted { .. } => Ok(()),
+        TurnDeliveryOutcome::Rejected { reason } => Err(reason),
+        TurnDeliveryOutcome::OutcomeUnknown { message, .. } => Err(message),
+    }
+}
+
 pub(crate) fn compact_thread(
     sock: &Path,
     thread_id: &str,

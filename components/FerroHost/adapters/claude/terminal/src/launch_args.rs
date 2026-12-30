@@ -165,8 +165,8 @@ pub fn build_terminal_args(
             session_id,
             persona,
         } => {
-            let session_id = validate_session_id(session_id, "prepare_resume")
-                .map_err(|error| error.to_string())?;
+            let session_id =
+                crate::validate_resume_uuid(session_id).map_err(|error| error.to_string())?;
             let model = normalize_strict_model(model)?;
             let effort = normalize_strict_effort(effort)?;
             Ok(render_args(

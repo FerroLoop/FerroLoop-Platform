@@ -22,3 +22,6 @@ pub use hosted_launch::{
 };
 pub use mcp::ClaudeMcpAdapter;
 pub use session::ClaudeSessionAdapter;
+
+/// Linux CLI version represented by the registry's help fixtures. This is syntax evidence only.
+pub const CLI_SURFACE_VERSION: &str = "2.1.358";

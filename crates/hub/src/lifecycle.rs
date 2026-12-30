@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use ferrohost_antigravity_connect_rpc::control::delete_trajectory;
 use ferrohost_antigravity_route_evidence::VENDOR_ID as ANTIGRAVITY_VENDOR_ID;
 use ferrohost_codex_config_syntax as codex_config;
 use ferrohost_muse_route_evidence::{
@@ -45,15 +44,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::{reforge_role_label, synthesize_decommission_prompt};
 
+mod assistant_reattach;
 pub(crate) mod blockers;
 mod exit_evidence;
 pub(crate) mod external_rebind;
+mod interactive_resume;
+#[cfg(all(test, target_os = "linux"))]
+mod native_trust_tests;
 pub use exit_evidence::HostedExitIncident;
 pub use external_rebind::HostedHandback;
 #[cfg(test)]
 mod fence_tests;
 pub(crate) mod launch_versions;
 mod lock;
+mod native_teardown;
+use native_teardown::NativeTeardown;
+pub(crate) use native_teardown::ensure_teardown_selection;
 mod recovery;
 pub(crate) mod session_history;
 mod supervisor_transfer;
@@ -133,6 +139,7 @@ pub const STATUS_DECOMMISSIONED: &str = "decommissioned";
 /// Not decommissioned: the agent stays, and nothing is tombstoned or killed.
 pub const STATUS_STOPPED: &str = "stopped";
 
+pub const STOP_REASON_CONTINUITY_HELD: &str = "continuity_held";
 pub const STOP_REASON_RUNTIME_GONE: &str = "runtime_gone";
 pub const STOP_REASON_CLEAN_EXIT: &str = "clean_exit";
 pub const STOP_REASON_STARTUP_BLOCKED: &str = "startup_blocked";
@@ -758,6 +765,27 @@ pub trait SessionRuntime: std::fmt::Debug {
         }
     }
 
+    /// A false receipt proves no child was created. None means the request
+    /// may have succeeded, so a caller cannot safely restore the old launch.
+    fn spawn_bound_resume(
+        &self,
+        session: &str,
+        window: &str,
+        cwd: Option<&str>,
+        launch: Option<&LaunchSpec>,
+        hosted_id: &str,
+    ) -> Option<(bool, Option<fl_host_proto::StreamId>, Option<u32>)> {
+        let outcome = self.spawn_with_admission(
+            session,
+            window,
+            cwd,
+            launch,
+            hosted_id,
+            NativeSpawnAdmission::NativeVacant,
+        );
+        outcome.0.then_some(outcome)
+    }
+
     /// Use the admitted Host on the spawn connection. None proves no spawn was sent.
     fn spawn_on_supervisor_host(
         &self,
@@ -864,6 +892,18 @@ pub trait SessionRuntime: std::fmt::Debug {
     /// Root OS PID recorded by the runtime for `unit` (when known).
     fn recorded_pid(&self, _unit: &str, _hosted_id: &str) -> Option<u32> {
         None
+    }
+    /// Resolve the leader for the precise resume launch. A Host slot is reusable.
+    fn resume_leader_pid(
+        &self,
+        unit: &str,
+        hosted_id: &str,
+        stream: Option<&fl_host_proto::StreamId>,
+    ) -> Option<u32> {
+        if stream.is_some() {
+            return None;
+        }
+        self.recorded_leader_pid(unit, hosted_id)
     }
     /// PID of the runtime leader, which can differ from the vendor CLI PID.
     fn recorded_leader_pid(&self, _unit: &str, _hosted_id: &str) -> Option<u32> {
@@ -1020,93 +1060,130 @@ fn route_entry_matches_unit_provenance(
     true
 }
 
-/// `true` when `persona`'s saved Claude route in the selected route files confirms
-/// a live `SessionStart:resume` registration for `vendor_session_id` at or after
-/// `launch_started_ms` belonging to `(hosted_id, hydration_generation)`.
-fn claude_resume_route_registered(
-    env: &LifecycleEnv<'_>,
-    persona: &str,
-    hosted_id: &str,
-    vendor_session_id: &str,
-    hydration_generation: &str,
-    launch_started_ms: u64,
-) -> bool {
-    if vendor_session_id.trim().is_empty() {
-        return false;
-    }
-    for path in env.route_files().cleanup_paths() {
-        if !path.is_file() {
-            continue;
-        }
-        let table = RouteTable::load(Some(&path));
-        let Some(entry) = table.get(persona) else {
-            continue;
-        };
-        let VendorRoute::Claude {
-            pid, session_id, ..
-        } = &entry.route
-        else {
-            continue;
-        };
-        if session_id.trim() != vendor_session_id.trim() {
-            continue;
-        }
-        if entry.updated_at.unix_millis() < launch_started_ms {
-            continue;
-        }
-        if *pid == 0 || !claude_pid_is_alive(*pid) {
-            continue;
-        }
-        if !route_entry_matches_unit_provenance(entry, hosted_id, Some(hydration_generation)) {
-            continue;
-        }
-        return true;
-    }
-    false
-}
-
-/// `true` when a saved Claude route for `persona` matches `vendor_session_id`, was registered at or
-/// after `launch_started_ms`, and proves provenance for `(hosted_id, hydration_generation, runtime_pid)`
-/// (even if the process later exited).
+/// A discovery refresh cannot prove a hook ran for this process. Check the
+/// explicit registration and process incarnation captured at launch. Historical
+/// evidence remains usable after the process exits, but cannot prove liveness.
 fn claude_route_confirmed_for_session(
     env: &LifecycleEnv<'_>,
     persona: &str,
     hosted_id: &str,
     vendor_session_id: &str,
     hydration_generation: Option<&str>,
-    runtime_pid: Option<u32>,
+    runtime_pid: Option<(u32, u64)>,
     launch_started_ms: u64,
 ) -> bool {
-    if vendor_session_id.trim().is_empty() {
+    let (Some((pid, birth)), Some(generation)) = (runtime_pid, hydration_generation) else {
+        return false;
+    };
+    if pid == 0 || vendor_session_id.is_empty() || launch_started_ms == 0 {
         return false;
     }
-    for path in env.route_files().cleanup_paths() {
-        if !path.is_file() {
-            continue;
-        }
-        let table = RouteTable::load(Some(&path));
-        let Some(entry) = table.get(persona) else {
-            continue;
-        };
-        let VendorRoute::Claude {
-            pid, session_id, ..
-        } = &entry.route
-        else {
-            continue;
-        };
-        if session_id.trim() != vendor_session_id.trim() {
-            continue;
-        }
-        if entry.updated_at.unix_millis() < launch_started_ms {
-            continue;
-        }
-        let meta_ok = route_entry_matches_unit_provenance(entry, hosted_id, hydration_generation);
-        let pid_ok = *pid > 0 && runtime_pid.is_none_or(|rp| rp == *pid);
-        if meta_ok && pid_ok {
-            return true;
-        }
+    let table = env.route_files().load();
+    let Some(entry) = table.get(persona) else {
+        return false;
+    };
+    matches!(&entry.route, VendorRoute::Claude { pid: route_pid, session_id, .. }
+        if *route_pid == pid && session_id == vendor_session_id)
+        && entry.registered_hosted_launch(persona) == Some((hosted_id, generation))
+        && entry.pid_start_time == Some(birth)
+        && entry.updated_at.unix_millis() >= launch_started_ms
+}
+
+fn pin_resume_process(
+    env: &LifecycleEnv<'_>,
+    unit: &str,
+    stream: Option<&fl_host_proto::StreamId>,
+    record: &mut HostedSessionRecord,
+) {
+    record.runtime_leader_pid = env
+        .runtime
+        .resume_leader_pid(unit, &record.session_id, stream);
+    record.pid = record
+        .runtime_leader_pid
+        .and_then(fl_wire::identity::resolve_vendor_cli_pid);
+    record.pid_start_time = record
+        .pid
+        .and_then(fl_wire::identity::proc_start_time_ticks);
+}
+
+fn live_resume_registered(
+    env: &LifecycleEnv<'_>,
+    unit: &str,
+    stream: Option<&fl_host_proto::StreamId>,
+    record: &HostedSessionRecord,
+    launch_started_ms: u64,
+) -> bool {
+    let Some((pid, birth)) = record.pid.zip(record.pid_start_time) else {
+        return false;
+    };
+    let Some(sid) = record.vendor_session_id.as_deref() else {
+        return false;
+    };
+    let leader = env
+        .runtime
+        .resume_leader_pid(unit, &record.session_id, stream);
+    leader.and_then(fl_wire::identity::resolve_vendor_cli_pid) == Some(pid)
+        && record
+            .runtime_leader_pid
+            .is_none_or(|expected| leader == Some(expected))
+        && fl_wire::identity::proc_start_time_ticks(pid) == Some(birth)
+        && claude_pid_is_alive(pid)
+        && claude_route_confirmed_for_session(
+            env,
+            &record.persona,
+            &record.session_id,
+            sid,
+            record.hydration_generation.as_deref(),
+            Some((pid, birth)),
+            launch_started_ms,
+        )
+}
+
+/// Registration observed during the unlocked watch is provisional. The slot, the
+/// Store binding or the route could have changed even with the same native ID.
+fn recheck_resume_launch<S: StateStore>(
+    store: &S,
+    env: &LifecycleEnv<'_>,
+    unit: &str,
+    stream: Option<&fl_host_proto::StreamId>,
+    launched: &HostedSessionRecord,
+    current: &HostedSessionRecord,
+    started: u64,
+) -> Result<bool, LifecycleError> {
+    let respawn = load_hosted_respawn_state(store, &current.session_id)?;
+    Ok(respawn.exit_evidence.bound_stream(current) == stream
+        && current.runtime_spawned
+        && launched.pid == current.pid
+        && launched.pid_start_time == current.pid_start_time
+        && launched.runtime_leader_pid == current.runtime_leader_pid
+        && live_resume_registered(env, unit, stream, current, started))
+}
+
+fn finish_resume_watch<S: StateStore>(
+    store: &S,
+    record: &HostedSessionRecord,
+    started: u64,
+    confirmed: bool,
+    by: &str,
+) -> Result<(), LifecycleError> {
+    let mut state = read_claude_resume_state(store, &record.session_id)?;
+    if state.resume_launched_at_ms != Some(started)
+        || state.resume_unconfirmed_session_id != record.vendor_session_id
+        || state.resume_failed
+    {
+        return Err(pending_resume_error());
     }
-    false
+    state.in_survival_window = false;
+    if confirmed {
+        state.resume_unconfirmed_session_id = None;
+        state.resume_launched_at_ms = None;
+    }
+    save_claude_resume_state(store, &record.session_id, &state, by)?;
+    if confirmed {
+        Ok(())
+    } else {
+        Err(pending_resume_error())
+    }
 }
 
 fn claude_resume_survival_window(env: &LifecycleEnv<'_>) -> Duration {
@@ -1148,27 +1225,19 @@ fn claude_survival_window_active(
 /// across [`CLAUDE_RESUME_SURVIVAL_WINDOW`] (or returns `(true, true)` early once the resumed
 /// session's `SessionStart:resume` hook registers its live Claude route) so a `--resume` process
 /// that exits after `t=0` (e.g. `"No conversation found"` at `t=1s`) is caught and triggers the
-/// fresh-launch fallback.
+/// continuity hold.
 fn resume_launch_survived(
     env: &LifecycleEnv<'_>,
     unit: &str,
-    hosted_id: &str,
-    persona: &str,
-    vendor_session_id: &str,
-    hydration_generation: &str,
+    stream: Option<&fl_host_proto::StreamId>,
+    record: &HostedSessionRecord,
     launch_started_ms: u64,
 ) -> (bool, bool) {
+    let hosted_id = record.session_id.as_str();
     if !env.runtime.owns(unit, hosted_id) || env.runtime.presence(unit) == RuntimePresence::Gone {
         return (false, false);
     }
-    if claude_resume_route_registered(
-        env,
-        persona,
-        hosted_id,
-        vendor_session_id,
-        hydration_generation,
-        launch_started_ms,
-    ) {
+    if live_resume_registered(env, unit, stream, record, launch_started_ms) {
         return (true, true);
     }
 
@@ -1179,6 +1248,14 @@ fn resume_launch_survived(
         }
     });
 
+    #[cfg(test)]
+    tests::register_scripted_resume(
+        env,
+        hosted_id,
+        &record.persona,
+        record.vendor_session_id.as_deref().unwrap_or_default(),
+        record.hydration_generation.as_deref().unwrap_or_default(),
+    );
     #[cfg(test)]
     let settle = env.runtime.settle_delay();
     #[cfg(test)]
@@ -1216,14 +1293,7 @@ fn resume_launch_survived(
         {
             return (false, false);
         }
-        if claude_resume_route_registered(
-            env,
-            persona,
-            hosted_id,
-            vendor_session_id,
-            hydration_generation,
-            launch_started_ms,
-        ) {
+        if live_resume_registered(env, unit, stream, record, launch_started_ms) {
             return (true, true);
         }
         if window.is_zero() && post_checks >= LAUNCH_SURVIVAL_CHECKS {
@@ -1541,6 +1611,7 @@ thread_local! {
     static TEST_RESPAWN_SAVE_FAILURE_SESSION: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static TEST_RECOVERY_ATTACHMENT_FAILURE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
     static TEST_RESPAWN_SAVE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_DECOMMISSIONED_SAVE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TEST_RUNNING_RECORD_SAVE_FAILURE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     static TEST_CLEAN_EXIT_RECORD_SAVE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TEST_CODEX_HOME: std::cell::RefCell<Option<Option<std::ffi::OsString>>> = const { std::cell::RefCell::new(None) };
@@ -1785,6 +1856,13 @@ fn prepare_vendor_launch_spec(
         .map(Path::to_path_buf)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
     let host_adapter = env.host_vendor_adapter(vendor);
+    let resume_id =
+        vendor_session_id.filter(|_| canonical_vendor_id(vendor) == ANTIGRAVITY_VENDOR_ID);
+    if resume_id.is_some() && host_adapter.is_none() {
+        return Err(LifecycleError::Conflict(
+            "native conversation resume adapter unavailable; retry or hand off explicitly".into(),
+        ));
+    }
     if fresh_thread.is_some() && host_adapter.is_none() {
         return Err(LifecycleError::Conflict(
             "native supervisor adapter unavailable".into(),
@@ -1819,10 +1897,26 @@ fn prepare_vendor_launch_spec(
         };
         let plan = match fresh_thread {
             Some(thread) => host_adapter.prepare_bound_launch(&req, thread),
-            None => host_adapter.prepare_launch(&req),
+            None => match resume_id {
+                Some(id) => Ok(interactive_resume::prepare(
+                    env,
+                    req,
+                    id,
+                    host_adapter.as_ref(),
+                )?),
+                None => host_adapter.prepare_launch(&req),
+            },
         };
         match plan {
             Ok(plan) => {
+                let implicit_binary = (canonical_vendor_id(vendor) == ANTIGRAVITY_VENDOR_ID
+                    && plan.binary == host_adapter.default_binary()
+                    && host_adapter
+                        .binary_env_var()
+                        .and_then(std::env::var_os)
+                        .is_none_or(|value| value.is_empty()))
+                .then(|| env.vendor_adapter(vendor))
+                .flatten();
                 let mut spec = LaunchSpec {
                     env: plan.env,
                     argv: plan.argv,
@@ -1836,7 +1930,7 @@ fn prepare_vendor_launch_spec(
                 );
                 return Ok(Some(PreparedVendorLaunch {
                     spec,
-                    implicit_binary: None,
+                    implicit_binary,
                 }));
             }
             Err(fl_core::VendorAdapterError::PermissionRefused { reason, .. }) => {
@@ -1848,6 +1942,7 @@ fn prepare_vendor_launch_spec(
             }
             Err(host_err) => {
                 if fresh_thread.is_some()
+                    || host_adapter.interactive_resume().is_some()
                     || vendor_session_id.is_some()
                     || env.vendor_adapter(vendor).is_none()
                 {
@@ -2074,11 +2169,18 @@ fn estimate_claude_post_compaction_context(
 /// the route's PID is dead (`*pid > 0 && !claude_pid_is_alive(*pid)`), and provenance matches this
 /// hosted session (`(hosted_id, hydration_generation)` on the route entry or `record.pid == pid`).
 fn sync_claude_vendor_session_id_from_route<S: StateStore>(
-    _store: &S,
+    store: &S,
     env: &LifecycleEnv<'_>,
     record: &mut HostedSessionRecord,
 ) -> bool {
     if record.vendor != "claude" {
+        return false;
+    }
+    // An unverified registration is not evidence of a deliberate /clear.
+    let Ok(state) = read_claude_resume_state(store, &record.session_id) else {
+        return false;
+    };
+    if state.resume_failed || state.resume_unconfirmed_session_id.is_some() {
         return false;
     }
     let target = record
@@ -2154,26 +2256,126 @@ enum ClaudeResumeDecision {
         hydration_generation: String,
         launch: Option<LaunchSpec>,
     },
-    FreshLaunch {
-        reason_code: &'static str,
-        detail: String,
-    },
+    Recast,
 }
 
-fn push_claude_resume_fallback_notice(
-    env: &LifecycleEnv<'_>,
-    persona: &str,
-    warnings: &mut Vec<String>,
-    reason_code: &str,
-    detail: &str,
-) {
-    let notice = format!(
-        "claude:{persona} resume fallback ({reason_code}): {detail}; launching fresh session"
+/// Keep the original binding and its hydration receipt. A continuity hold is not
+/// eligible for automatic restart. A manual retry rechecks the same transcript.
+fn hold_claude_resume<S: StateStore, T>(
+    reason: &str,
+    detail: String,
+    store: &S,
+    record: &mut HostedSessionRecord,
+    by: &str,
+) -> Result<T, LifecycleError> {
+    let message = format!(
+        "Resume held ({reason}). Restore the original conversation and retry, or explicitly recast the agent. {detail}"
     );
-    if env.log_hydration_warnings {
-        eprintln!("hub: warning ({persona} / claude:{persona}): {notice}");
+    record.status = STATUS_STOPPED.into();
+    record.stop_reason = Some(STOP_REASON_CONTINUITY_HELD.into());
+    record.launch_prerequisite_detail = Some(bounded_prerequisite_detail(&message));
+    record.updated_at_ms = now_ms();
+    persist_hosted_session(store, record, by)?;
+    Err(LifecycleError::Conflict(message))
+}
+
+/// An occupied seat may be waiting for its resume hook. Never clear its
+/// pending marker, deliver fresh guidance or rotate its ID on a retry.
+fn confirm_occupied_resume<S: StateStore>(
+    store: &S,
+    env: &LifecycleEnv<'_>,
+    record: &HostedSessionRecord,
+    unit: &str,
+    by: &str,
+) -> Result<bool, LifecycleError> {
+    let mut state = read_claude_resume_state(store, &record.session_id)?;
+    let pending = state.resume_unconfirmed_session_id.as_deref();
+    let Some(started) = state.resume_launched_at_ms else {
+        return if pending.is_some() {
+            Err(pending_resume_error())
+        } else {
+            Ok(false)
+        };
+    };
+    let respawn = load_hosted_respawn_state(store, &record.session_id)?;
+    let stream = respawn.exit_evidence.bound_stream(record);
+    if pending.is_some() && record.vendor_session_id.as_deref() != pending
+        || !env.runtime.owns(unit, &record.session_id)
+        || !live_resume_registered(env, unit, stream, record, started)
+    {
+        return Err(pending_resume_error());
     }
-    warnings.push(notice);
+    // Keep the launch timestamp until this late-confirmed runtime exits. A
+    // second retry or a sweep racing the first retry must also just reattach.
+    if pending.is_some() {
+        state.resume_unconfirmed_session_id = None;
+        state.in_survival_window = false;
+        save_claude_resume_state(store, &record.session_id, &state, by)?;
+    }
+    Ok(true)
+}
+
+// During the unlocked survival watch the Host slot may already have been
+// reassigned. Only the exact stream returned by this spawn can be rolled back.
+fn rollback_resume_launch(
+    env: &LifecycleEnv<'_>,
+    stream: Option<&fl_host_proto::StreamId>,
+    hosted_id: &str,
+) {
+    if let Some(stream) = stream
+        && let Err(error) = env
+            .runtime
+            .stop_transfer_stream(None, Some(stream), hosted_id)
+    {
+        eprintln!("hub: warning ({hosted_id}): could not verify resume cleanup: {error}");
+    }
+}
+
+fn pending_resume_error() -> LifecycleError {
+    LifecycleError::Conflict(
+        "Resume pending exact native registration. Check the terminal before retrying or initiating a handoff.".into(),
+    )
+}
+
+fn failed_claude_resume<S: StateStore, T>(
+    store: &S,
+    env: &LifecycleEnv<'_>,
+    record: &mut HostedSessionRecord,
+    state: &mut HostedRespawnState,
+    spawned: bool,
+    by: &str,
+) -> Result<T, LifecycleError> {
+    if spawned {
+        let evidence = state.exit_evidence.capture(env.runtime, record);
+        exit_evidence::save_counted_exit(
+            store,
+            record,
+            state,
+            evidence,
+            current_respawn_clock_ms(),
+            by,
+        )?;
+    }
+    save_claude_resume_state(
+        store,
+        &record.session_id,
+        &ClaudeResumeState {
+            resume_failed: true,
+            ..Default::default()
+        },
+        by,
+    )?;
+    record.runtime_spawned = false;
+    record.pid = None;
+    record.pid_start_time = None;
+    record.runtime_leader_pid = None;
+    hold_claude_resume(
+        "resume_launch_did_not_survive",
+        "The native process did not confirm the requested conversation.".into(),
+        store,
+        record,
+        by,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2182,13 +2384,17 @@ fn evaluate_claude_resume_eligibility<S: StateStore>(
     env: &LifecycleEnv<'_>,
     record: &mut HostedSessionRecord,
     recast_staged: bool,
+    by: &str,
     effective_model: Option<&str>,
     effective_thinking_level: Option<&str>,
     effective_context_window: Option<u64>,
     permission: &fl_core::permissions::LaunchPermission,
     cwd: Option<&str>,
 ) -> Result<ClaudeResumeDecision, LifecycleError> {
-    let mut resume_state = load_claude_resume_state(store, &record.session_id);
+    if recast_staged {
+        return Ok(ClaudeResumeDecision::Recast);
+    }
+    let mut resume_state = read_claude_resume_state(store, &record.session_id)?;
     let launch_started_ms = resume_state
         .resume_launched_at_ms
         .unwrap_or(record.updated_at_ms);
@@ -2202,65 +2408,46 @@ fn evaluate_claude_resume_eligibility<S: StateStore>(
                 &record.session_id,
                 unconfirmed_sid,
                 record.hydration_generation.as_deref(),
-                record.pid,
+                record.pid.zip(record.pid_start_time),
                 launch_started_ms,
             )
         });
-    if resume_state.resume_failed || unconfirmed_died {
-        let failed_sid = resume_state
-            .resume_unconfirmed_session_id
-            .take()
-            .or_else(|| record.vendor_session_id.clone())
-            .unwrap_or_default();
-        resume_state.resume_failed = false;
-        resume_state.resume_launched_at_ms = None;
-        save_claude_resume_state(store, &record.session_id, &resume_state, "hub")?;
-        if !failed_sid.is_empty() {
-            push_tombstone(&mut record.tombstone_ids, &failed_sid);
-        }
-        return Ok(ClaudeResumeDecision::FreshLaunch {
-            reason_code: "resume_launch_did_not_survive",
-            detail: format!(
-                "previous --resume `{failed_sid}` for `{}` exited before route confirmation",
-                record.persona
-            ),
-        });
+    if by == AUTO_RESPAWN_ACTOR && (resume_state.resume_failed || unconfirmed_died) {
+        return hold_claude_resume(
+            "resume_launch_did_not_survive",
+            "The previous resume exited before route confirmation.".into(),
+            store,
+            record,
+            by,
+        );
     }
-    if resume_state.resume_unconfirmed_session_id.is_some()
-        || resume_state.resume_launched_at_ms.is_some()
-    {
+    if !unconfirmed_died && resume_state.resume_unconfirmed_session_id.is_some() {
         resume_state.resume_unconfirmed_session_id = None;
         resume_state.resume_launched_at_ms = None;
-        save_claude_resume_state(store, &record.session_id, &resume_state, "hub")?;
+        save_claude_resume_state(store, &record.session_id, &resume_state, by)?;
     }
-
-    if recast_staged {
-        return Ok(ClaudeResumeDecision::FreshLaunch {
-            reason_code: "recast_guidance_staged",
-            detail: format!(
-                "recast assignment staged (recast_staged) for `{}`",
-                record.persona
-            ),
-        });
-    }
-    let _ = promote_confirmed_hydration(store, record);
+    promote_confirmed_hydration(store, record)?;
     let Some(existing_gen) = record
         .hydration_generation
         .clone()
         .filter(|g| is_valid_hydration_generation(g))
         .filter(|_| record.hydration_status == HydrationStatus::Confirmed)
     else {
-        return Ok(ClaudeResumeDecision::FreshLaunch {
-            reason_code: "unconfirmed_hydration",
-            detail: format!("hydration status is `{}`", record.hydration_status),
-        });
+        return hold_claude_resume(
+            "unconfirmed_hydration",
+            format!("hydration status is `{}`", record.hydration_status),
+            store,
+            record,
+            by,
+        );
     };
     let Some(sid) = record
         .vendor_session_id
         .as_deref()
-        .map(str::trim)
         .filter(|s| {
             is_native_session_id(s)
+                && uuid::Uuid::try_parse(s)
+                    .is_ok_and(|id| id.hyphenated().to_string().eq_ignore_ascii_case(s))
                 && !record
                     .tombstone_ids
                     .iter()
@@ -2268,42 +2455,54 @@ fn evaluate_claude_resume_eligibility<S: StateStore>(
         })
         .map(str::to_string)
     else {
-        return Ok(ClaudeResumeDecision::FreshLaunch {
-            reason_code: "missing_or_tombstoned_session_id",
-            detail: "vendor_session_id is missing, invalid, or tombstoned".to_string(),
-        });
+        return hold_claude_resume(
+            "missing_or_tombstoned_session_id",
+            "vendor_session_id is missing, invalid, or tombstoned".to_string(),
+            store,
+            record,
+            by,
+        );
     };
     let Some(transcript_path) = find_active_claude_transcript_path(env, &sid) else {
-        return Ok(ClaudeResumeDecision::FreshLaunch {
-            reason_code: "missing_or_archived_transcript",
-            detail: format!(
+        return hold_claude_resume(
+            "missing_or_archived_transcript",
+            format!(
                 "missing_transcript: no active transcript found for session `{sid}` under ~/.claude/projects/"
             ),
-        });
+            store,
+            record,
+            by,
+        );
     };
     if let Ok(meta) = std::fs::metadata(&transcript_path)
         && meta.len() > fl_core::vendor_adapter::MAX_CLAUDE_TRANSCRIPT_READ_BYTES
     {
-        return Ok(ClaudeResumeDecision::FreshLaunch {
-            reason_code: "transcript_too_large",
-            detail: format!(
+        return hold_claude_resume(
+            "transcript_too_large",
+            format!(
                 "transcript `{}` size ({} bytes) exceeds cap ({} bytes)",
                 transcript_path.display(),
                 meta.len(),
                 fl_core::vendor_adapter::MAX_CLAUDE_TRANSCRIPT_READ_BYTES
             ),
-        });
+            store,
+            record,
+            by,
+        );
     }
     let ctx = match estimate_claude_post_compaction_context(env, &transcript_path) {
         Ok(ctx) if ctx.turn_count > 0 => ctx,
         Ok(_) => {
-            return Ok(ClaudeResumeDecision::FreshLaunch {
-                reason_code: "empty_or_unparseable_transcript",
-                detail: format!(
+            return hold_claude_resume(
+                "empty_or_unparseable_transcript",
+                format!(
                     "transcript `{}` has 0 normalized turns",
                     transcript_path.display()
                 ),
-            });
+                store,
+                record,
+                by,
+            );
         }
         Err(err) => {
             let reason_code = if err.to_string().contains("exceeds maximum size") {
@@ -2311,13 +2510,16 @@ fn evaluate_claude_resume_eligibility<S: StateStore>(
             } else {
                 "empty_or_unparseable_transcript"
             };
-            return Ok(ClaudeResumeDecision::FreshLaunch {
+            return hold_claude_resume(
                 reason_code,
-                detail: format!(
+                format!(
                     "transcript parse failed for `{}`: {err}",
                     transcript_path.display()
                 ),
-            });
+                store,
+                record,
+                by,
+            );
         }
     };
     if let (Some(transcript_model), Some(target_model)) =
@@ -2334,12 +2536,15 @@ fn evaluate_claude_resume_eligibility<S: StateStore>(
             Some(transcript_model),
         );
         if target_window < transcript_window {
-            return Ok(ClaudeResumeDecision::FreshLaunch {
-                reason_code: "model_context_window_shrunk",
-                detail: format!(
+            return hold_claude_resume(
+                "model_context_window_shrunk",
+                format!(
                     "target model `{target_model}` window ({target_window}) is smaller than transcript model `{transcript_model}` window ({transcript_window})"
                 ),
-            });
+                store,
+                record,
+                by,
+            );
         }
     }
     let raw_max_ceiling = std::env::var("FL_CLAUDE_MAX_RESUME_ACTIVE_TOKENS").ok();
@@ -2363,24 +2568,30 @@ fn evaluate_claude_resume_eligibility<S: StateStore>(
     let cap = crate::context_window::claude_resume_active_token_cap(window_tokens, max_ceiling);
     if let Some(active_tokens) = ctx.active_context_tokens {
         if active_tokens > cap {
-            return Ok(ClaudeResumeDecision::FreshLaunch {
-                reason_code: "context_over_cap",
-                detail: format!(
+            return hold_claude_resume(
+                "context_over_cap",
+                format!(
                     "active_context_tokens_exceeded: post-compaction active_context_tokens ({active_tokens}) exceeds cap ({cap}) for window ({window_tokens})"
                 ),
-            });
+                store,
+                record,
+                by,
+            );
         }
     } else if ctx.post_compact_conversational_bytes
         > crate::context_window::MAX_CLAUDE_RESUME_POST_COMPACT_CONVERSATIONAL_BYTES
     {
-        return Ok(ClaudeResumeDecision::FreshLaunch {
-            reason_code: "context_over_cap",
-            detail: format!(
+        return hold_claude_resume(
+            "context_over_cap",
+            format!(
                 "active_context_tokens_exceeded: post-compaction conversational bytes ({}) exceeds cap ({})",
                 ctx.post_compact_conversational_bytes,
                 crate::context_window::MAX_CLAUDE_RESUME_POST_COMPACT_CONVERSATIONAL_BYTES
             ),
-        });
+            store,
+            record,
+            by,
+        );
     }
     let launch = resume_spec_for_with_session(
         env,
@@ -2393,6 +2604,15 @@ fn evaluate_claude_resume_eligibility<S: StateStore>(
         &sid,
         Some(&existing_gen),
     )?;
+    if launch.is_none() {
+        return hold_claude_resume(
+            "resume_unavailable",
+            "No installed adapter can resume this session.".into(),
+            store,
+            record,
+            by,
+        );
+    }
     match repair_claude_transcript_tail(env, &transcript_path) {
         Ok(truncated_bytes) => {
             if truncated_bytes > 0 && env.log_hydration_warnings {
@@ -2405,13 +2625,16 @@ fn evaluate_claude_resume_eligibility<S: StateStore>(
             }
         }
         Err(err) => {
-            return Ok(ClaudeResumeDecision::FreshLaunch {
-                reason_code: "empty_or_unparseable_transcript",
-                detail: format!(
+            return hold_claude_resume(
+                "empty_or_unparseable_transcript",
+                format!(
                     "transcript tail repair failed for `{}`: {err}",
                     transcript_path.display()
                 ),
-            });
+                store,
+                record,
+                by,
+            );
         }
     }
     Ok(ClaudeResumeDecision::ResumeExisting {
@@ -2550,7 +2773,7 @@ async fn confirm_startup_workspace_trust(
         return Ok(());
     }
     loop {
-        let screen = client.capture_rendered(stream.clone()).await?;
+        let (screen, _, revision) = client.capture_rendered_for_input(stream.clone()).await?;
         if screen.stream != *stream {
             return Ok(());
         }
@@ -2564,13 +2787,16 @@ async fn confirm_startup_workspace_trust(
                 if client
                     .check_session_owner(stream.clone(), hosted_id)
                     .await?
-                    && client.capture_rendered(stream.clone()).await? == screen
                 {
-                    // The Host pins the stream and lease but cannot condition input on the
-                    // screen watermark. Keep the comparison and write adjacent.
-                    // A write may be delivered even when its reply is lost. Never retry it.
+                    let (current, _, watermark) =
+                        client.capture_rendered_for_input(stream.clone()).await?;
+                    if current != screen || watermark != revision {
+                        return Ok(());
+                    }
+                    // Host compares the output and input watermarks again at the
+                    // write. A lost response or a changed view ends this attempt.
                     client
-                        .write_raw(stream.clone(), grant.lease, vec![b'\r'])
+                        .write_if_rendered(stream.clone(), grant.lease, revision, vec![b'\r'])
                         .await?;
                 }
                 return Ok(());
@@ -2689,13 +2915,13 @@ fn spawn_host_session(
     cwd: Option<&str>,
     launch: Option<&LaunchSpec>,
     hosted_id: &str,
-) -> (bool, Option<fl_host_proto::StreamId>, Option<u32>) {
+) -> Option<(bool, Option<fl_host_proto::StreamId>, Option<u32>)> {
     let session = session.trim();
     let window = window.trim();
     if session.is_empty()
         || (session == MUSE_SESSION && (window.is_empty() || hosted_id.trim().is_empty()))
     {
-        return (false, None, None);
+        return Some((false, None, None));
     }
     // Ownership must be verifiable before a child is created: an older host cannot
     // satisfy the survival check or safely clean up the newly launched runtime.
@@ -2703,10 +2929,10 @@ fn spawn_host_session(
         || hosted_id.len() > fl_host_proto::MAX_HOSTED_OWNER_BYTES
         || !client.supports_session_owner().unwrap_or(false)
     {
-        return (false, None, None);
+        return Some((false, None, None));
     }
     let Ok(sessions) = client.list_sessions() else {
-        return (false, None, None);
+        return Some((false, None, None));
     };
     let raw_id = if window.is_empty() {
         session.to_string()
@@ -2714,10 +2940,10 @@ fn spawn_host_session(
         format!("{session}.{window}")
     };
     let Ok(session_id) = fl_host_proto::SessionId::new(&raw_id) else {
-        return (false, None, None);
+        return Some((false, None, None));
     };
     if !host_spawn_slot_is_free(&sessions, &session_id) {
-        return (false, None, None);
+        return Some((false, None, None));
     }
     let mut argv = match launch {
         Some(spec) if !spec.argv.is_empty() => spec.argv.clone(),
@@ -2737,7 +2963,7 @@ fn spawn_host_session(
         let Some(binary) = std::env::var_os("PATH")
             .and_then(|path| fl_host_proto::resolve_terminal_executable(&argv[0], &path))
         else {
-            return (false, None, None);
+            return Some((false, None, None));
         };
         argv[0] = binary;
     }
@@ -2757,11 +2983,10 @@ fn spawn_host_session(
         env,
         env_allow,
     };
-    if let Ok((id, child)) = client.spawn_terminal_session(spec, use_pty_mode) {
-        (true, Some(id), running_leader_pid(child))
-    } else {
-        (false, None, None)
-    }
+    // From this point on a transport failure cannot prove the child was
+    // refused. An older bool-only caller still receives its legacy result.
+    let (id, child) = client.spawn_terminal_session(spec, use_pty_mode).ok()?;
+    Some((true, Some(id), running_leader_pid(child)))
 }
 
 impl SessionRuntime for HostRuntime {
@@ -2976,8 +3201,20 @@ impl SessionRuntime for HostRuntime {
         if admission == NativeSpawnAdmission::LegacyTmux {
             return (false, None, None);
         }
+        self.spawn_bound_resume(session, window, cwd, launch, hosted_id)
+            .unwrap_or((false, None, None))
+    }
+
+    fn spawn_bound_resume(
+        &self,
+        session: &str,
+        window: &str,
+        cwd: Option<&str>,
+        launch: Option<&LaunchSpec>,
+        hosted_id: &str,
+    ) -> Option<(bool, Option<fl_host_proto::StreamId>, Option<u32>)> {
         let Some(mut client) = connect_host_client() else {
-            return (false, None, None);
+            return Some((false, None, None));
         };
         spawn_host_session(&mut client, session, window, cwd, launch, hosted_id)
     }
@@ -2996,14 +3233,10 @@ impl SessionRuntime for HostRuntime {
         if &current != host {
             return None;
         }
-        Some(spawn_host_session(
-            &mut client,
-            session,
-            window,
-            cwd,
-            launch,
-            hosted_id,
-        ))
+        Some(
+            spawn_host_session(&mut client, session, window, cwd, launch, hosted_id)
+                .unwrap_or((false, None, None)),
+        )
     }
 
     fn rollback_host_spawn(&self, stream: &fl_host_proto::StreamId, _unit: &str, hosted_id: &str) {
@@ -3041,10 +3274,11 @@ impl SessionRuntime for HostRuntime {
             .map(|stream| &stream.host)
             .or(instance)
             .ok_or_else(pending)?;
-        if native_host_capabilities(&mut client)
-            .map(|(host, _)| host)
-            .as_ref()
-            != Some(expected_host)
+        if instance.is_some_and(|expected| expected != expected_host)
+            || native_host_capabilities(&mut client)
+                .map(|(host, _)| host)
+                .as_ref()
+                != Some(expected_host)
         {
             return Err(pending());
         }
@@ -3067,7 +3301,7 @@ impl SessionRuntime for HostRuntime {
             ChildState::CleanupComplete(_) => return Ok(()),
             ChildState::Running(_) => {
                 if !client
-                    .check_session_owner(stream.clone(), hosted_id)
+                    .check_writable_session_owner(stream.clone(), hosted_id)
                     .map_err(|_| pending())?
                 {
                     return Err(pending());
@@ -3284,6 +3518,32 @@ impl SessionRuntime for HostRuntime {
         let mut client = connect_host_client()?;
         let sessions = client.list_sessions().ok()?;
         select_host_recorded_pid(&sessions, &wanted)
+    }
+
+    fn resume_leader_pid(
+        &self,
+        unit: &str,
+        hosted_id: &str,
+        stream: Option<&fl_host_proto::StreamId>,
+    ) -> Option<u32> {
+        if use_legacy_tmux_fallback() {
+            return TmuxRuntime.resume_leader_pid(unit, hosted_id, stream);
+        }
+        let stream = stream?;
+        if stream.session != exact_host_unit(unit, hosted_id)? {
+            return None;
+        }
+        let mut client = connect_host_client()?;
+        let session = client
+            .list_sessions()
+            .ok()?
+            .into_iter()
+            .find(|s| &s.stream == stream)?;
+        let leader = running_leader_pid(session.state)?;
+        client
+            .check_session_owner(session.stream, hosted_id)
+            .ok()?
+            .then_some(leader)
     }
 
     fn recorded_leader_pid(&self, unit: &str, hosted_id: &str) -> Option<u32> {
@@ -3518,10 +3778,13 @@ pub(crate) struct FakeRuntime {
     pub(crate) presence_of: std::cell::RefCell<BTreeMap<String, RuntimePresence>>,
     /// Scripted [`SessionRuntime::recorded_exit_code`] answers.
     pub(crate) exit_codes: std::cell::RefCell<BTreeMap<String, i32>>,
+    owned_stream: std::cell::RefCell<Option<fl_host_proto::StreamId>>,
     hosted_exit_fixture: std::cell::RefCell<Option<fl_host_proto::HostedExitEvidence>>,
     hosted_exit_inventory: std::cell::RefCell<Option<fl_host_proto::SessionSummary>>,
     hosted_exit_lookups: std::cell::RefCell<Vec<(fl_host_proto::StreamId, String)>>,
     hosted_exit_pending_epoch: std::cell::Cell<Option<fl_host_proto::SessionEpoch>>,
+    writable_stream: std::cell::RefCell<Option<(fl_host_proto::StreamId, String)>>,
+    lose_spawn_reply: std::cell::Cell<bool>,
     /// The [`HOSTED_MARK`] of each window of the shared session that has one, by `muse:<window>`.
     /// A window opened by anyone but a spawn has none. Whatever removes a window removes its
     /// mark ([`Self::close_window`]).
@@ -3536,7 +3799,7 @@ pub(crate) struct FakeRuntime {
     /// Windows whose runtime is gone right after its next single spawn (then cleared).
     pub(crate) vanish_once_windows: std::cell::RefCell<Vec<String>>,
     /// Per-unit `owns` check count after which a spawned unit exits (e.g., `1` means alive on
-    /// `t=0` check #1 and gone on check #2). Consumed on trigger so a fresh fallback spawn stays up.
+    /// `t=0` check #1 and gone on check #2). Consumed on trigger so a later retry can stay up.
     pub(crate) vanish_after_owns_checks: std::cell::RefCell<BTreeMap<String, u32>>,
     pub(crate) unit_owns_since_spawn: std::cell::RefCell<BTreeMap<String, u32>>,
     /// Scripted PID returned by [`SessionRuntime::recorded_pid`] for a unit.
@@ -3759,6 +4022,11 @@ impl SessionRuntime for FakeRuntime {
             self.live.borrow_mut().insert(session.to_string())
         };
         if started {
+            if tests::scripted_resume_enabled()
+                && launch.is_some_and(|spec| spec.argv.iter().any(|arg| arg == "--resume"))
+            {
+                self.set_unit_pid(session, tests::fixture_pid());
+            }
             self.unit_owns_since_spawn
                 .borrow_mut()
                 .insert(unit.clone(), 0);
@@ -3804,6 +4072,12 @@ impl SessionRuntime for FakeRuntime {
         if !self.spawn(session, window, cwd, launch, hosted_id) {
             return (false, None);
         }
+        if let Some((stream, _)) = self.writable_stream.borrow().as_ref() {
+            return (true, Some(stream.clone()));
+        }
+        if let Some(stream) = self.owned_stream.borrow().as_ref() {
+            return (true, Some(stream.clone()));
+        }
         let stream = self
             .hosted_exit_fixture
             .borrow_mut()
@@ -3813,6 +4087,49 @@ impl SessionRuntime for FakeRuntime {
                 fixture.stream.clone()
             });
         (true, stream)
+    }
+
+    fn spawn_bound_resume(
+        &self,
+        session: &str,
+        window: &str,
+        cwd: Option<&str>,
+        launch: Option<&LaunchSpec>,
+        hosted_id: &str,
+    ) -> Option<(bool, Option<fl_host_proto::StreamId>, Option<u32>)> {
+        let outcome = self.spawn_with_launch_identity(session, window, cwd, launch, hosted_id);
+        (!self.lose_spawn_reply.get()).then_some(outcome)
+    }
+
+    fn owns_host_stream(&self, stream: &fl_host_proto::StreamId, hosted_id: &str) -> bool {
+        self.owns_writable_host_stream(stream, hosted_id)
+    }
+
+    fn owns_writable_host_stream(&self, stream: &fl_host_proto::StreamId, hosted_id: &str) -> bool {
+        self.writable_stream
+            .borrow()
+            .as_ref()
+            .is_some_and(|(live, owner)| live == stream && owner == hosted_id)
+    }
+
+    fn stop_transfer_stream(
+        &self,
+        _instance: Option<&fl_host_proto::HostInstance>,
+        stream: Option<&fl_host_proto::StreamId>,
+        hosted_id: &str,
+    ) -> Result<(), LifecycleError> {
+        if self.owned_stream.borrow().is_none() || stream.is_none() {
+            return Err(LifecycleError::Conflict(
+                "native Host inventory is unavailable".into(),
+            ));
+        }
+        if self.owned_stream.borrow().as_ref() == stream {
+            let (vendor, persona) = hosted_id.split_once(':').unwrap();
+            let target = hosted_tmux_target(vendor, persona);
+            self.kill(self.unit(&target), hosted_id);
+            self.owned_stream.borrow_mut().take();
+        }
+        Ok(())
     }
 
     fn hosted_exit_evidence(
@@ -3946,6 +4263,24 @@ impl SessionRuntime for FakeRuntime {
             .copied()
             .or_else(|| unit.split_once(':').and_then(|(s, _)| pids.get(s).copied()))
             .and_then(fl_wire::identity::resolve_vendor_cli_pid)
+    }
+
+    fn resume_leader_pid(
+        &self,
+        unit: &str,
+        hosted_id: &str,
+        stream: Option<&fl_host_proto::StreamId>,
+    ) -> Option<u32> {
+        let owned = self.owned_stream.borrow();
+        let fixture = self.hosted_exit_fixture.borrow();
+        if owned
+            .as_ref()
+            .or_else(|| fixture.as_ref().map(|f| &f.stream))
+            != stream
+        {
+            return None;
+        }
+        self.recorded_leader_pid(unit, hosted_id)
     }
 
     fn recorded_leader_pid(&self, unit: &str, _hosted_id: &str) -> Option<u32> {
@@ -5007,8 +5342,7 @@ pub fn claude_resume_state_slug(session_id: &str) -> String {
 /// Disjoint runtime state for a hosted Claude session's `--resume` survival tracking.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaudeResumeState {
-    /// Set when a `--resume` launch exited before positive confirmation so the next restart
-    /// goes straight to a fresh launch with `resume_launch_did_not_survive`.
+    /// A resume exited before confirmation. Automatic recovery must wait for an operator.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resume_failed: bool,
     /// Session ID of a `--resume` launch that survived the initial launch window without yet
@@ -5018,6 +5352,7 @@ pub struct ClaudeResumeState {
     pub resume_unconfirmed_session_id: Option<String>,
     /// Timestamp (ms since epoch) when the most recent `--resume` launch was spawned, used to
     /// reject stale pre-restart routes in [`claude_route_confirmed_for_session`].
+    /// Retained after a late confirmation so retries can reattach without rehydrating.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_launched_at_ms: Option<u64>,
     /// Set while the `--resume` survival watch is actively polling so `reconcile_dead_hosted_sessions`
@@ -5026,17 +5361,30 @@ pub struct ClaudeResumeState {
     pub in_survival_window: bool,
 }
 
-pub fn load_claude_resume_state<S: StateStore>(store: &S, session_id: &str) -> ClaudeResumeState {
+fn read_claude_resume_state<S: StateStore>(
+    store: &S,
+    session_id: &str,
+) -> Result<ClaudeResumeState, LifecycleError> {
     let slug = claude_resume_state_slug(session_id);
-    store
-        .get_state_by_key(&StateScope::Workspace, StateConcern::Runtime, &slug)
-        .ok()
-        .flatten()
-        .and_then(|entry| match entry.payload {
-            StatePayload::Runtime(rt) => serde_json::from_value::<ClaudeResumeState>(rt.value).ok(),
-            _ => None,
-        })
-        .unwrap_or_default()
+    let Some(entry) =
+        store.get_state_by_key(&StateScope::Workspace, StateConcern::Runtime, &slug)?
+    else {
+        return Ok(ClaudeResumeState::default());
+    };
+    let invalid = || {
+        LifecycleError::Store(format!(
+            "Cannot verify resume status for `{session_id}`. Check the saved recovery state before retrying."
+        ))
+    };
+    match entry.payload {
+        StatePayload::Runtime(rt) => serde_json::from_value(rt.value).map_err(|_| invalid()),
+        _ => Err(invalid()),
+    }
+}
+
+/// Best-effort status for display. Lifecycle transitions use the fallible reader.
+pub fn load_claude_resume_state<S: StateStore>(store: &S, session_id: &str) -> ClaudeResumeState {
+    read_claude_resume_state(store, session_id).unwrap_or_default()
 }
 
 pub fn save_claude_resume_state<S: StateStore>(
@@ -5854,6 +6202,12 @@ pub fn persist_hosted_session<S: StateStore>(
     record: &HostedSessionRecord,
     by: &str,
 ) -> Result<(), LifecycleError> {
+    #[cfg(test)]
+    if is_decommissioned(record) && TEST_DECOMMISSIONED_SAVE_FAILURE.replace(false) {
+        return Err(LifecycleError::Store(
+            "injected final record failure".into(),
+        ));
+    }
     #[cfg(test)]
     if record.status.eq_ignore_ascii_case(STATUS_RUNNING)
         && TEST_RUNNING_RECORD_SAVE_FAILURE.with(|fail| {
@@ -7990,6 +8344,22 @@ pub(crate) fn lifecycle_runtime_unpinned() -> bool {
     lock::pinned_endpoint().is_none()
 }
 
+/// Only expose the endpoint pinned by the active lifecycle fence. A hosted
+/// operator action must never rediscover a different socket by name.
+pub(crate) fn pinned_host_endpoint() -> Option<fl_host_proto::HostEndpoint> {
+    lock::pinned_endpoint()
+}
+
+pub(crate) fn canonical_host_slot(
+    record: &HostedSessionRecord,
+) -> Option<fl_host_proto::SessionId> {
+    let target = hosted_tmux_target(&record.vendor, &record.persona);
+    if record.tmux_target.as_deref() != Some(target.as_str()) {
+        return None;
+    }
+    exact_host_unit(&target, &record.session_id)
+}
+
 pub(crate) fn with_lifecycle_fences<T>(
     env: &LifecycleEnv<'_>,
     personas: &[String],
@@ -8346,6 +8716,9 @@ where
     }
     let mut respawn_state = HostedRespawnState::default();
     if let Some(record) = &previous {
+        if !recast_staged_in_store && !is_decommissioned(record) {
+            interactive_resume::check_outcome(record)?;
+        }
         let active_transfer = record.supervisor_transfer && !is_decommissioned(record);
         if active_transfer
             && (record.status == STATUS_DECOMMISSIONING
@@ -8408,13 +8781,102 @@ where
         && env.spawn_runtime
         && (existing_gen.is_none() || unit_not_running);
 
+    let recasting_assistant = origin != SpinUpOrigin::Remodel
+        && recast_staged_in_store
+        && previous
+            .as_ref()
+            .is_some_and(|record| assistant_reattach::native(env, &record.vendor, &record.role));
+    if origin != SpinUpOrigin::Remodel {
+        if let Some(record) = previous.as_ref()
+            && !(recasting_assistant
+                && (!record.project.eq_ignore_ascii_case(&v.project) || record.role != v.role))
+            && assistant_reattach::needs_recovery(env, record, &respawn_state)?
+        {
+            check_registration(store, &v, OwnAgent::AsIs, policy)?;
+            assistant_reattach::check_request(record, &v)?;
+            let current =
+                assistant_reattach::reattach(store, env, record, &respawn_state, by, false)?;
+            return Ok(SpinUpResponse {
+                warnings,
+                runtime_spawned: false,
+                session_id,
+                persona: current.persona,
+                project: current.project,
+                role: current.role,
+                vendor: current.vendor,
+                model: current.model,
+                thinking_level: current.thinking_level,
+                node_id: current.node_id,
+                hosted: current.hosted,
+                status: current.status,
+                tmux_target: current.tmux_target,
+                host_session_id: current.host_session_id,
+                hydration_dispatched: current.hydration_dispatched,
+                hydration_status: current.hydration_status,
+                hydration_generation: current.hydration_generation,
+                prompt: None,
+                context_window: current.context_window,
+                posture: current.posture,
+                permission_receipts: v.permission_receipts,
+            });
+        }
+        if recasting_assistant {
+            assistant_reattach::require_vacancy(
+                env,
+                tmux_target
+                    .as_deref()
+                    .ok_or_else(assistant_reattach::hold)?,
+                will_spawn,
+            )?;
+        } else if v.hosted
+            && env.spawn_runtime
+            && assistant_reattach::native(env, &v.vendor, &v.role)
+            && env.runtime.exists(&unit)
+        {
+            return Err(assistant_reattach::hold());
+        }
+    }
+
     if let Some(outgoing) = &previous {
         session_history::preserve_outgoing(store, outgoing, env.route_files())?;
     }
     let route_records = list_hosted_sessions(store)?;
     let mut retained_sibling_route = false;
     let mut resume_decision: Option<ClaudeResumeDecision> = None;
-    if v.vendor == "claude"
+    let claude = v.vendor == "claude";
+    if claude
+        && should_check_unit
+        && !unit_not_running
+        && let Some(prev) = &previous
+    {
+        check_registration(store, &v, OwnAgent::AsIs, policy)?;
+        if confirm_occupied_resume(store, env, prev, &unit, by)? {
+            return Ok(SpinUpResponse {
+                warnings,
+                session_id,
+                persona: prev.persona.clone(),
+                project: prev.project.clone(),
+                role: prev.role.clone(),
+                vendor: prev.vendor.clone(),
+                model: prev.model.clone(),
+                thinking_level: prev.thinking_level.clone(),
+                node_id: prev.node_id.clone(),
+                hosted: prev.hosted,
+                status: prev.status.clone(),
+                tmux_target: prev.tmux_target.clone(),
+                host_session_id: prev.host_session_id.clone(),
+                hydration_dispatched: prev.hydration_dispatched,
+                hydration_status: prev.hydration_status,
+                hydration_generation: prev.hydration_generation.clone(),
+                prompt: None,
+                context_window: prev.context_window,
+                runtime_spawned: false,
+                posture: prev.posture,
+                permission_receipts: Vec::new(),
+            });
+        }
+    }
+    if claude
         && has_runtime
         && v.hosted
         && env.spawn_runtime
@@ -8444,6 +8906,7 @@ where
             env,
             prev,
             recast_staged,
+            by,
             v.model.as_deref(),
             v.thinking_level.as_deref(),
             v.context_window,
@@ -8452,7 +8915,32 @@ where
         )?);
     }
 
-    let mut hydration_generation = match &resume_decision {
+    let prior_interactive = previous.as_ref().filter(|r| {
+        v.vendor == ANTIGRAVITY_VENDOR_ID
+            && v.hosted
+            && env.spawn_runtime
+            && r.hosted
+            && !is_decommissioned(r)
+            && !recast_staged_in_store
+    });
+    let resume_native = if let Some(old) = prior_interactive {
+        if !old.project.eq_ignore_ascii_case(&v.project)
+            || !old.role.eq_ignore_ascii_case(&v.role)
+            || old.cwd != v.cwd
+        {
+            return Err(LifecycleError::Conflict(
+                "previous assignment differs; hand off the conversation explicitly".into(),
+            ));
+        }
+        Some(if will_spawn {
+            interactive_resume::native_id(old, env.route_files())?
+        } else {
+            interactive_resume::occupied(env, &respawn_state, old)?
+        })
+    } else {
+        None
+    };
+    let hydration_generation = match &resume_decision {
         Some(ClaudeResumeDecision::ResumeExisting {
             hydration_generation: g,
             ..
@@ -8499,7 +8987,7 @@ where
     let routes_prepared = resume_decision.is_some();
     let mut admission = NativeSpawnAdmission::RuntimeDefault;
     let mut allocated_supervisor = None;
-    let (mut vendor_session_id, mut launch) = match resume_decision.take() {
+    let (vendor_session_id, mut launch) = match resume_decision.take() {
         Some(ClaudeResumeDecision::ResumeExisting {
             vendor_session_id: sid,
             launch: resume_launch,
@@ -8508,17 +8996,8 @@ where
             is_claude_resume = true;
             (Some(sid), resume_launch)
         }
-        Some(ClaudeResumeDecision::FreshLaunch {
-            reason_code,
-            detail,
-        }) => {
-            push_claude_resume_fallback_notice(
-                env,
-                &v.persona,
-                &mut warnings,
-                reason_code,
-                &detail,
-            );
+        Some(ClaudeResumeDecision::Recast) => {
+            warnings.push("recast_guidance_staged: starting a new conversation for the staged assignment (recast_staged)".into());
             if let Some(prev_g) = existing_gen.as_ref() {
                 let _ = store.delete_state_by_key(
                     &StateScope::Workspace,
@@ -8542,7 +9021,13 @@ where
             (fresh_sid, spec)
         }
         None => {
-            let mut sid = (v.vendor == "claude").then(|| uuid::Uuid::now_v7().to_string());
+            let mut sid = if v.vendor == ANTIGRAVITY_VENDOR_ID {
+                resume_native.clone()
+            } else if claude && should_check_unit && !unit_not_running {
+                previous.as_ref().and_then(|r| r.vendor_session_id.clone())
+            } else {
+                claude.then(|| uuid::Uuid::now_v7().to_string())
+            };
             let spec = if has_runtime && v.hosted && env.spawn_runtime {
                 env.runtime.preflight_spawn(&session_id)?;
                 let options = if origin == SpinUpOrigin::Http {
@@ -8599,6 +9084,13 @@ where
                     sid = previous.as_ref().and_then(|r| r.vendor_session_id.clone());
                     admission = NativeSpawnAdmission::NativeOccupied;
                 }
+                if prior_interactive.is_some() {
+                    admission = if will_spawn {
+                        NativeSpawnAdmission::NativeVacant
+                    } else {
+                        NativeSpawnAdmission::NativeOccupied
+                    };
+                }
                 let prepared = prepare_vendor_launch_spec(
                     env,
                     &v.vendor,
@@ -8608,7 +9100,8 @@ where
                     || Ok(options),
                     &guidance.text,
                     v.cwd.as_deref(),
-                    sid.as_deref(),
+                    sid.as_deref()
+                        .filter(|_| prior_interactive.is_none() || will_spawn),
                     Some(&hydration_generation),
                     allocated_supervisor
                         .as_ref()
@@ -8650,11 +9143,22 @@ where
             (sid, spec)
         }
     };
-    let mut prompt = finalize_launch_hydration(guidance, launch.as_mut(), &mut warnings);
+    let prompt = finalize_launch_hydration(guidance, launch.as_mut(), &mut warnings);
     pin_launch_config(
         &mut launch,
         config_home.as_ref().map(|config| config.home.as_path()),
     );
+    if recasting_assistant && !native_supervisor {
+        if launch.is_none()
+            || !matches!(
+                admission,
+                NativeSpawnAdmission::RuntimeDefault | NativeSpawnAdmission::NativeVacant
+            )
+        {
+            return Err(assistant_reattach::hold());
+        }
+        admission = NativeSpawnAdmission::NativeVacant;
+    }
     let registration = check_registration(store, &v, OwnAgent::AsIs, policy)?;
     let scoped_transfer = native_supervisor && (allocated_supervisor.is_some() || !will_spawn);
     if !scoped_transfer && !routes_prepared {
@@ -8746,6 +9250,7 @@ where
         // Only when the record named this same target: a runtime under another name (an older
         // record's session) is not the one now under this name.
         runtime_spawned: has_runtime
+            && !recasting_assistant
             && previous.as_ref().is_some_and(|r| {
                 r.runtime_spawned
                     && is_live_hosted(r)
@@ -8757,7 +9262,12 @@ where
         supervisor_transfer: scoped_transfer,
         decommission_prepared_at_ms: None,
     };
-    if !scoped_transfer && !will_spawn && !is_claude_resume && existing_gen.is_some() {
+    if prior_interactive.is_none()
+        && !scoped_transfer
+        && !will_spawn
+        && !is_claude_resume
+        && existing_gen.is_some()
+    {
         let _ = store.delete_state_by_key(
             &StateScope::Workspace,
             StateConcern::Runtime,
@@ -8778,7 +9288,10 @@ where
             .keep_live_launch(env.runtime, &record);
     }
     respawn_state.clear_incident();
-    save_cleared_hosted_incident(store, &session_id, &respawn_state, by)?;
+    let pending_resume = prior_interactive.filter(|_| will_spawn);
+    if pending_resume.is_none() {
+        save_cleared_hosted_incident(store, &session_id, &respawn_state, by)?;
+    }
     with_dead_streaks(|streaks| {
         streaks.remove(&(env.home_override.map(Path::to_path_buf), session_id.clone()));
     });
@@ -8788,7 +9301,7 @@ where
     refresh_decommission_tombstones_dropping(store, env.home_override, &dropped_ids);
 
     let resume_launch_started_ms = now_ms();
-    let (mut raw_spawned, stream) = if has_runtime && v.hosted && env.spawn_runtime {
+    let (raw_spawned, stream) = if has_runtime && v.hosted && env.spawn_runtime {
         exit_evidence::spawn_and_remember_admitted(
             store,
             env,
@@ -8802,6 +9315,15 @@ where
     } else {
         (false, None)
     };
+    // Publish the candidate generation before spawn so early registration can be
+    // checked. If Host admitted no child, no new generation ever owned this work.
+    if let Some(prior) = pending_resume {
+        if !raw_spawned {
+            persist_hosted_session(store, prior, by)?;
+            return Err(interactive_resume::slot_unavailable());
+        }
+        save_cleared_hosted_incident(store, &session_id, &respawn_state, by)?;
+    }
     let (store_guard, startup_stream_owned) = watch_antigravity_workspace_trust(
         store_guard,
         &mut reopen_store,
@@ -8813,7 +9335,7 @@ where
     if raw_spawned && let Some(target) = tmux_target.as_deref() {
         apply_startup_prompt_rules(env.runtime, &v.vendor, target);
     }
-    let mut launched = raw_spawned && launch.is_some();
+    let launched = raw_spawned && launch.is_some();
     let survived;
     let mut resumed_existing = false;
     let _reopened_guard;
@@ -8821,12 +9343,10 @@ where
         let resumed_sid = vendor_session_id.clone().unwrap_or_default();
         if raw_spawned {
             record.runtime_spawned = true;
-            let initial_pid = env.runtime.recorded_pid(&unit, &session_id);
-            record.pid = initial_pid;
-            record.pid_start_time = initial_pid.and_then(fl_wire::identity::proc_start_time_ticks);
+            pin_resume_process(env, &unit, stream.as_ref(), &mut record);
             record.updated_at_ms = now_ms();
             persist_hosted_session(store, &record, by)?;
-            let mut pre_rstate = load_claude_resume_state(store, &session_id);
+            let mut pre_rstate = read_claude_resume_state(store, &session_id)?;
             pre_rstate.resume_failed = false;
             pre_rstate.resume_unconfirmed_session_id = Some(resumed_sid.clone());
             pre_rstate.resume_launched_at_ms = Some(resume_launch_started_ms);
@@ -8835,45 +9355,35 @@ where
         }
         drop(store_guard);
         let (survived_resume, hook_confirmed) = if raw_spawned {
-            if launch.is_some() {
-                resume_launch_survived(
-                    env,
-                    &unit,
-                    &session_id,
-                    &v.persona,
-                    &resumed_sid,
-                    &hydration_generation,
-                    resume_launch_started_ms,
-                )
-            } else {
-                (true, true)
-            }
+            resume_launch_survived(
+                env,
+                &unit,
+                stream.as_ref(),
+                &record,
+                resume_launch_started_ms,
+            )
         } else {
             (false, false)
         };
         _reopened_guard = reopen_store()?;
         let store: &S = &_reopened_guard;
         let Some(fresh_record) = get_hosted_session_by_id(store, &session_id)? else {
-            if raw_spawned {
-                let _ = env.runtime.kill(&unit, &session_id);
-            }
+            rollback_resume_launch(env, stream.as_ref(), &session_id);
             delete_claude_resume_state(store, &session_id);
             return Err(LifecycleError::Conflict(format!(
                 "hosted session `{session_id}` was removed during launch survival watch"
             )));
         };
         if is_decommissioned(&fresh_record) || fresh_record.status == STATUS_DECOMMISSIONING {
-            if raw_spawned {
-                let _ = env.runtime.kill(&unit, &session_id);
-            }
+            rollback_resume_launch(env, stream.as_ref(), &session_id);
             delete_claude_resume_state(store, &session_id);
             return Err(decommissioned_conflict(&session_id));
         }
-        if fresh_record.hydration_generation.as_deref() != Some(hydration_generation.as_str()) {
-            if raw_spawned {
-                let _ = env.runtime.kill(&unit, &session_id);
-            }
-            let mut rstate = load_claude_resume_state(store, &session_id);
+        if fresh_record.hydration_generation.as_deref() != Some(hydration_generation.as_str())
+            || fresh_record.vendor_session_id.as_deref() != Some(resumed_sid.as_str())
+        {
+            rollback_resume_launch(env, stream.as_ref(), &session_id);
+            let mut rstate = read_claude_resume_state(store, &session_id)?;
             if rstate.in_survival_window
                 && rstate.resume_launched_at_ms == Some(resume_launch_started_ms)
             {
@@ -8884,123 +9394,31 @@ where
                 "hosted session `{session_id}` launch generation changed during survival watch"
             )));
         }
+        let hook_confirmed = hook_confirmed
+            && recheck_resume_launch(
+                store,
+                env,
+                &unit,
+                stream.as_ref(),
+                &record,
+                &fresh_record,
+                resume_launch_started_ms,
+            )?;
         record = fresh_record;
         if raw_spawned && survived_resume {
             survived = true;
             resumed_existing = true;
             record.runtime_spawned = true;
-            if let Some(new_pid) = env.runtime.recorded_pid(&unit, &session_id) {
-                record.pid = Some(new_pid);
-                record.pid_start_time = fl_wire::identity::proc_start_time_ticks(new_pid);
-            }
-            let mut rstate = load_claude_resume_state(store, &session_id);
-            rstate.resume_failed = false;
-            rstate.in_survival_window = false;
-            rstate.resume_unconfirmed_session_id = if hook_confirmed {
-                None
-            } else {
-                Some(resumed_sid)
-            };
-            rstate.resume_launched_at_ms = if hook_confirmed {
-                None
-            } else {
-                Some(resume_launch_started_ms)
-            };
-            save_claude_resume_state(store, &session_id, &rstate, by)?;
+            finish_resume_watch(store, &record, resume_launch_started_ms, hook_confirmed, by)?;
         } else {
-            // Both launches share one recovery reservation. Preserve the resume's exit
-            // if the fallback never creates a child, and sample before any cleanup kill.
-            let failed_resume = if raw_spawned {
-                respawn_state
-                    .exit_evidence
-                    .capture_failed_resume(env.runtime, &record)
-            } else {
-                None
-            };
-            let _ = env.runtime.kill(&unit, &session_id);
-            let failed_sid = resumed_sid;
-            push_tombstone(&mut record.tombstone_ids, &failed_sid);
-            push_claude_resume_fallback_notice(
-                env,
-                &v.persona,
-                &mut warnings,
-                "resume_launch_did_not_survive",
-                &format!("--resume `{failed_sid}` did not survive startup"),
-            );
-            let _ = store.delete_state_by_key(
-                &StateScope::Workspace,
-                StateConcern::Runtime,
-                &hydration_ack_slug(&hydration_generation),
-            );
-            hydration_generation = next_hydration_generation();
-            let fresh_sid = uuid::Uuid::now_v7().to_string();
-            vendor_session_id = Some(fresh_sid.clone());
-            let fresh_guidance = registered_role_prompt_with_generation(
+            return failed_claude_resume(
                 store,
                 env,
-                v.cwd.as_deref().map(Path::new),
-                &display,
-                &v.project,
-                &agent_role_from_label(&v.role),
-                Some(&hydration_generation),
-            )?;
-            launch = launch_spec_for_with_session(
-                env,
-                &v.vendor,
-                &v.persona,
-                v.model.as_deref(),
-                v.thinking_level.as_deref(),
-                &v.permission,
-                &fresh_guidance.text,
-                v.cwd.as_deref(),
-                vendor_session_id.as_deref(),
-                Some(&hydration_generation),
-            )?;
-            prompt = finalize_launch_hydration(fresh_guidance, launch.as_mut(), &mut warnings);
-            pin_launch_config(
-                &mut launch,
-                config_home.as_ref().map(|config| config.home.as_path()),
-            );
-            record.vendor_session_id = vendor_session_id;
-            record.hydration_generation = Some(hydration_generation.clone());
-            record.hydration_status = HydrationStatus::Unconfirmed;
-            record.hydration_dispatched = false;
-            record.runtime_spawned = false;
-            record.pid = None;
-            record.runtime_leader_pid = None;
-            record.pid_start_time = None;
-            record.updated_at_ms = now_ms();
-            persist_hosted_session(store, &record, by)?;
-            raw_spawned = exit_evidence::spawn_and_remember(
-                store,
-                env,
+                &mut record,
                 &mut respawn_state,
-                &record,
-                launch.as_ref(),
-                config_home.as_ref(),
+                raw_spawned,
                 by,
-            )?;
-            if !raw_spawned && let Some(exit) = failed_resume {
-                exit.save_after_unspawned_fallback(store, &record, &mut respawn_state, by)?;
-            }
-            if raw_spawned && let Some(target) = tmux_target.as_deref() {
-                apply_startup_prompt_rules(env.runtime, &v.vendor, target);
-            }
-            launched = raw_spawned && launch.is_some();
-            survived = !launched || launch_survived(env, &unit, &session_id);
-            let new_pid = if raw_spawned && survived {
-                env.runtime.recorded_pid(&unit, &session_id)
-            } else {
-                None
-            };
-            record.pid = new_pid;
-            record.pid_start_time = new_pid.and_then(fl_wire::identity::proc_start_time_ticks);
-            let mut rstate = load_claude_resume_state(store, &session_id);
-            rstate.resume_failed = false;
-            rstate.in_survival_window = false;
-            rstate.resume_unconfirmed_session_id = None;
-            rstate.resume_launched_at_ms = None;
-            save_claude_resume_state(store, &session_id, &rstate, by)?;
+            );
         }
         store
     } else {
@@ -9018,14 +9436,25 @@ where
         record.pid = new_pid;
         record.pid_start_time = new_pid.and_then(fl_wire::identity::proc_start_time_ticks);
         if v.vendor == "claude" {
-            let mut rstate = load_claude_resume_state(store, &session_id);
+            let mut rstate = read_claude_resume_state(store, &session_id)?;
             rstate.resume_failed = false;
             rstate.in_survival_window = false;
             rstate.resume_unconfirmed_session_id = None;
             rstate.resume_launched_at_ms = None;
             save_claude_resume_state(store, &session_id, &rstate, by)?;
         }
-        if !scoped_transfer
+        if recasting_assistant && !native_supervisor {
+            assistant_reattach::verify_recast(
+                store,
+                env,
+                &mut record,
+                &respawn_state,
+                raw_spawned && survived,
+                by,
+            )?;
+        }
+        if prior_interactive.is_none()
+            && !scoped_transfer
             && will_spawn
             && !raw_spawned
             && let Some(prev_g) = existing_gen.as_ref()
@@ -9049,6 +9478,15 @@ where
         }
     } else if launched {
         HydrationOutcome::from_launch(survived)
+    } else if let Some(old) = prior_interactive {
+        if will_spawn {
+            HydrationOutcome::from_launch(false)
+        } else {
+            HydrationOutcome {
+                dispatched: old.hydration_dispatched,
+                status: old.hydration_status,
+            }
+        }
     } else if native_supervisor {
         if will_spawn {
             HydrationOutcome::from_launch(false)
@@ -9076,13 +9514,20 @@ where
     record.runtime_spawned = (record.runtime_spawned || spawned) && survived;
     record.hydration_dispatched = hydration.dispatched;
     record.hydration_status = hydration.status;
-    refresh_record_runtime_pid(env, &unit, &mut record);
+    if !resumed_existing {
+        refresh_record_runtime_pid(env, &unit, &mut record);
+    }
+    if prior_interactive.is_some() && !will_spawn {
+        interactive_resume::occupied(env, &respawn_state, &record)?;
+    }
     let _ = promote_confirmed_hydration(store, &mut record);
     record.updated_at_ms = now_ms();
     // A runtime may have started: the next discovery must scan the host again.
     crate::discovery::invalidate_route_discovery_cache();
     if let Err(e) = persist_hosted_session(store, &record, by) {
-        if spawned {
+        if spawned && resumed_existing {
+            rollback_resume_launch(env, stream.as_ref(), &session_id);
+        } else if spawned {
             // The record cannot learn about this runtime, so teardown could never stop it. Only
             // the unit this call created: for Muse its window, never the shared session.
             env.runtime.kill(&unit, &session_id);
@@ -9197,9 +9642,28 @@ pub struct SessionTarget {
     /// `session_id`; queues and routes may be keyed by it.
     pub discovered_id: String,
     pub hosted: Option<HostedSessionRecord>,
+    /// Captured before waiting for the lifecycle fence. A resume can reuse the
+    /// hydration generation and conversation while changing the Host epoch.
+    selected_stream: Option<fl_host_proto::StreamId>,
 }
 
 impl SessionTarget {
+    pub(crate) fn from_hosted<S: StateStore>(
+        store: &S,
+        raw_id: &str,
+        discovered_id: String,
+        record: HostedSessionRecord,
+    ) -> Result<Self, LifecycleError> {
+        Ok(Self {
+            raw_id: raw_id.trim().to_string(),
+            session_id: record.session_id.clone(),
+            persona: record.persona.clone(),
+            discovered_id,
+            selected_stream: native_teardown::selected_stream(store, &record)?,
+            hosted: Some(record),
+        })
+    }
+
     /// `discovered` is the caller's `(canonical id, persona)` for `raw_id`, when it has one.
     pub fn resolve<S: StateStore>(
         store: &S,
@@ -9221,13 +9685,7 @@ impl SessionTarget {
         }
         let hosted = find_hosted_session(store, &keys)?;
         Ok(match hosted {
-            Some(rec) => Self {
-                raw_id: raw.to_string(),
-                session_id: rec.session_id.clone(),
-                persona: rec.persona.clone(),
-                discovered_id: disc_id,
-                hosted: Some(rec),
-            },
+            Some(rec) => Self::from_hosted(store, raw, disc_id, rec)?,
             None => {
                 // Reject a guess no agent can have, before anything looks it up or acts on it.
                 if validate_slug(&persona_guess).is_err() {
@@ -9240,6 +9698,7 @@ impl SessionTarget {
                     session_id: disc_id.clone(),
                     persona: persona_guess,
                     discovered_id: disc_id,
+                    selected_stream: None,
                     hosted: None,
                 }
             }
@@ -9417,6 +9876,7 @@ fn adopted_target(target: &SessionTarget) -> SessionTarget {
     SessionTarget {
         session_id,
         hosted: None,
+        selected_stream: None,
         ..target.clone()
     }
 }
@@ -9486,6 +9946,19 @@ fn prepare_decommission_fenced<S: AgentRegistry + StateStore>(
     {
         session_history::preserve_outgoing(store, record, env.route_files())?;
     }
+    let now = now_ms();
+    let mut prepared_at = now;
+    if let Some(record) = target.hosted.as_ref().filter(|r| !r.supervisor_transfer) {
+        if record.status == STATUS_DECOMMISSIONING && record.hydration_generation.is_none() {
+            // A repeated Prepare must keep the original binding, including after a restart.
+            prepared_at = record.decommission_prepared_at_ms.unwrap_or(now);
+        } else if record.hydration_generation.is_some() {
+            let mut state = load_hosted_respawn_state(store, &record.session_id)?;
+            if state.exit_evidence.prepare_teardown(record, now) {
+                save_hosted_respawn_state(store, &record.session_id, &state, by)?;
+            }
+        }
+    }
     let handshake_dispatched =
         if let Some(record) = target.hosted.as_ref().filter(|r| r.supervisor_transfer) {
             supervisor_transfer::prepare_handshake(store, env, record, by, &prompt)?
@@ -9493,7 +9966,6 @@ fn prepare_decommission_fenced<S: AgentRegistry + StateStore>(
             deliver_prompt(env, &target.persona, &target.session_id, by, &prompt).dispatched
         };
 
-    let now = now_ms();
     let mut record = record_for_target(store, target)?;
     if record.vendor == "unknown"
         && let Some(vendor) = infer_vendor_from_routes(env.route_files(), &record, target)
@@ -9505,7 +9977,7 @@ fn prepare_decommission_fenced<S: AgentRegistry + StateStore>(
     if !record.supervisor_transfer {
         record.hydration_generation = None;
     }
-    record.decommission_prepared_at_ms = Some(now);
+    record.decommission_prepared_at_ms = Some(prepared_at);
     record.updated_at_ms = now;
     persist_hosted_session(store, &record, by)?;
 
@@ -9655,10 +10127,9 @@ fn is_same_vendor_sibling(a: &HostedSessionRecord, b: &HostedSessionRecord) -> b
         && a.persona.eq_ignore_ascii_case(&b.persona)
         && a.vendor != "unknown"
         && b.vendor.eq_ignore_ascii_case(&a.vendor)
-        && (!a.vendor.eq_ignore_ascii_case("antigravity")
-            || agy_record_native_id(a)
-                .zip(agy_record_native_id(b))
-                .is_some_and(|(left, right)| left == right))
+        && record_native_id(a)
+            .zip(record_native_id(b))
+            .is_some_and(|(left, right)| left == right)
 }
 
 fn infer_vendor_from_hosted_siblings<S: StateStore>(
@@ -9682,9 +10153,8 @@ fn infer_vendor_from_hosted_siblings<S: StateStore>(
 /// The other live hosted records whose runtime is `record`'s runtime unit ([`runtime_unit`]).
 /// The tmux session name is the capitalised persona, so `claude:ada` and `codex:ada` share
 /// session `Ada`; killing it would end the other, still-live session. A Muse window is its own
-/// unit: another persona's window in the shared `muse` session is not a sharer. Same-vendor
-/// sibling records of the same persona (such as `codex:ada` alongside an adopted `<uuid>` record)
-/// represent the same session rather than a second vendor.
+/// unit: another persona's window in the shared `muse` session is not a sharer. A second
+/// record for this persona is an alias only when its vendor and native identity also match.
 fn runtime_sharers<S: StateStore>(
     store: &S,
     runtime: &dyn SessionRuntime,
@@ -9776,87 +10246,7 @@ fn push_tombstone(ids: &mut Vec<String>, id: &str) {
     ids.push(id.to_string());
 }
 
-const AGY_DELETE_CASCADE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Issue `POST /exa.language_server_pb.LanguageServerService/DeleteCascadeTrajectory` with
-/// `{"cascadeId": "<cascade_id>"}` against the Antigravity session's loopback language server.
-#[cfg(test)]
-fn post_agy_delete_cascade_trajectory(
-    ls_address: &str,
-    csrf_token: Option<&str>,
-    cascade_id: &str,
-) -> Result<(), String> {
-    post_agy_delete_cascade_trajectory_with_timeout(
-        ls_address,
-        csrf_token,
-        cascade_id,
-        AGY_DELETE_CASCADE_TIMEOUT,
-    )
-}
-
-/// Exercise the low-level RPC in loopback fixtures.
-#[cfg(test)]
-fn post_agy_delete_cascade_trajectory_with_timeout(
-    ls_address: &str,
-    csrf_token: Option<&str>,
-    cascade_id: &str,
-    timeout: std::time::Duration,
-) -> Result<(), String> {
-    let Some(port) = fl_wire::identity::agy_ls_port(ls_address) else {
-        return Err("non-loopback language-server address".to_string());
-    };
-    delete_trajectory(port, csrf_token, cascade_id, timeout, |_| Ok(()))
-}
-
-/// Best-effort native archive before teardown stops the exact conversation's runtime.
-fn delete_agy_cascade_trajectory(
-    files: RouteFiles<'_>,
-    record: &HostedSessionRecord,
-    routes: &[VendorRoute],
-    cascade_id: &str,
-) {
-    let endpoint = routes.iter().find_map(|route| {
-        let VendorRoute::Agy {
-            conversation_id,
-            ls_address,
-            csrf_token,
-            ..
-        } = route
-        else {
-            return None;
-        };
-        if conversation_id != cascade_id {
-            return None;
-        }
-        fl_wire::identity::admit_agy_writable_endpoint(
-            cascade_id,
-            ls_address.as_deref(),
-            csrf_token.as_deref(),
-            "delete",
-            files.home_override,
-        )
-        .ok()
-    });
-    let result = match endpoint {
-        Some(endpoint) => delete_trajectory(
-            endpoint.port(),
-            Some(endpoint.token()),
-            cascade_id,
-            AGY_DELETE_CASCADE_TIMEOUT,
-            |target| endpoint.check_target(target),
-        ),
-        None => Err("exact language-server owner unavailable".into()),
-    };
-    if let Err(reason) = result {
-        eprintln!(
-            "fl-hub: Antigravity DeleteCascadeTrajectory failed for session `{}` \
-             (cascade `{cascade_id}`): {reason}; continuing teardown",
-            record.session_id,
-        );
-    }
-}
-
-fn agy_record_native_id(record: &HostedSessionRecord) -> Option<&str> {
+fn record_native_id(record: &HostedSessionRecord) -> Option<&str> {
     record
         .vendor_session_id
         .as_deref()
@@ -9865,12 +10255,13 @@ fn agy_record_native_id(record: &HostedSessionRecord) -> Option<&str> {
         .filter(|id| is_native_session_id(id) && !id.eq_ignore_ascii_case(&record.persona))
 }
 
-/// Resolve one archive identity from the request and recorded binding. A hosted alias without
-/// a recorded native ID requires explicit registration from its exact launch generation.
+/// Resolve a single retirement identity. A pending alias needs independent
+/// proof from its live launch if it has no exact registration yet.
 fn agy_teardown_id(
     record: &HostedSessionRecord,
     target: &SessionTarget,
     files: &[LockedRouteFile],
+    pending_id: Option<&str>,
 ) -> Result<Option<String>, LifecycleError> {
     let entries = || {
         files
@@ -9882,7 +10273,10 @@ fn agy_teardown_id(
             })
     };
     let mut ids = Vec::new();
-    if let Some(id) = agy_record_native_id(record) {
+    if let Some(id) = record_native_id(record) {
+        push_tombstone(&mut ids, id);
+    }
+    if let Some(id) = pending_id {
         push_tombstone(&mut ids, id);
     }
     for id in [&target.raw_id, &target.discovered_id] {
@@ -10230,7 +10624,7 @@ fn reconcile_dead_hosted_session_fenced<S: StateStore>(
         persist_hosted_session(store, &record, by)?;
     }
     if record.vendor == "claude" {
-        let mut rstate = load_claude_resume_state(store, &record.session_id);
+        let mut rstate = read_claude_resume_state(store, &record.session_id)?;
         if claude_survival_window_active(env, &rstate, current_respawn_clock_ms()) {
             return Ok(());
         }
@@ -10257,21 +10651,21 @@ fn reconcile_dead_hosted_session_fenced<S: StateStore>(
             return Ok(());
         }
         if record.vendor == "claude" {
-            let mut rstate = load_claude_resume_state(store, &record.session_id);
-            let launch_started_ms = rstate.resume_launched_at_ms.unwrap_or(record.updated_at_ms);
+            let mut rstate = read_claude_resume_state(store, &record.session_id)?;
             if let Some(ref unconfirmed_sid) = rstate.resume_unconfirmed_session_id
-                && claude_route_confirmed_for_session(
+                && let Some(launch_started_ms) = rstate.resume_launched_at_ms
+                && record.vendor_session_id.as_ref() == Some(unconfirmed_sid)
+                && let Some(target) = record.tmux_target.as_deref()
+                && live_resume_registered(
                     env,
-                    &record.persona,
-                    &record.session_id,
-                    unconfirmed_sid,
-                    record.hydration_generation.as_deref(),
-                    record.pid,
+                    env.runtime.unit(target),
+                    respawn_state.exit_evidence.bound_stream(&record),
+                    &record,
                     launch_started_ms,
                 )
             {
                 rstate.resume_unconfirmed_session_id = None;
-                rstate.resume_launched_at_ms = None;
+                // A retry still needs to recognize this late confirmation.
                 let _ = save_claude_resume_state(store, &record.session_id, &rstate, by);
             }
         }
@@ -10313,8 +10707,9 @@ fn reconcile_dead_hosted_session_fenced<S: StateStore>(
         RuntimePresence::Gone => {
             let streak = bump_dead_streak(&streak_key);
             if streak >= 2 {
+                let mut unconfirmed_exit = false;
                 if record.vendor == "claude" {
-                    let mut rstate = load_claude_resume_state(store, &record.session_id);
+                    let mut rstate = read_claude_resume_state(store, &record.session_id)?;
                     rstate.in_survival_window = false;
                     let launch_started_ms =
                         rstate.resume_launched_at_ms.unwrap_or(record.updated_at_ms);
@@ -10325,10 +10720,11 @@ fn reconcile_dead_hosted_session_fenced<S: StateStore>(
                             &record.session_id,
                             &unconfirmed_sid,
                             record.hydration_generation.as_deref(),
-                            record.pid,
+                            record.pid.zip(record.pid_start_time),
                             launch_started_ms,
                         )
                     {
+                        unconfirmed_exit = true;
                         rstate.resume_failed = true;
                         rstate.resume_unconfirmed_session_id = None;
                         rstate.resume_launched_at_ms = None;
@@ -10392,8 +10788,15 @@ fn reconcile_dead_hosted_session_fenced<S: StateStore>(
                     }
                 };
                 record.status = STATUS_STOPPED.to_string();
-                record.launch_prerequisite_detail = None;
-                record.stop_reason = Some(stop_reason.into());
+                if unconfirmed_exit {
+                    record.stop_reason = Some(STOP_REASON_CONTINUITY_HELD.into());
+                    record.launch_prerequisite_detail = Some(
+                        "The resumed process exited before confirming its conversation. Check the original transcript and retry or explicitly recast the agent.".into()
+                    );
+                } else {
+                    record.launch_prerequisite_detail = None;
+                    record.stop_reason = Some(stop_reason.into());
+                }
                 record.updated_at_ms = now_ms();
                 if let Err(err) = persist_hosted_session(store, &record, by) {
                     eprintln!(
@@ -10444,6 +10847,12 @@ pub(crate) fn authorize_teardown<S: AgentRegistry + StateStore>(
     if let Some(record) = target.hosted.as_ref().filter(|r| r.supervisor_transfer) {
         return supervisor_transfer::authorize(store, env, record, caller);
     }
+    if env.spawn_runtime
+        && env.runtime.separate_vendor_units()
+        && let Some(record) = &target.hosted
+    {
+        NativeTeardown::verify_assignment(store, record)?;
+    }
     let policy = caller.registry_policy();
     if matches!(policy, AgentRegistrationPolicy::MemberOnly)
         && let Some(agent) = store.agent_by_name(&target.persona)?
@@ -10477,6 +10886,7 @@ struct TeardownRuntimePlan {
     all_hosted: Vec<HostedSessionRecord>,
     same_vendor_siblings: Vec<HostedSessionRecord>,
     runtime_owner_id: String,
+    native: Option<NativeTeardown>,
     sharing: Vec<HostedSessionRecord>,
     shared_runtime: bool,
     persona_still_running: bool,
@@ -10527,7 +10937,23 @@ fn preflight_teardown_runtime<S: AgentRegistry + StateStore>(
             && other.status.eq_ignore_ascii_case(STATUS_RUNNING)
             && !is_same_vendor_sibling(&record, other)
     });
-    if env.spawn_runtime && !shared_runtime {
+    let native = if env.spawn_runtime
+        && env.runtime.separate_vendor_units()
+        && vendor_has_runtime(&record.vendor)
+    {
+        Some(NativeTeardown::preflight(
+            store,
+            env,
+            &mut record,
+            &runtime_owner_id,
+            &all_hosted,
+            !sharing.is_empty(),
+            target.selected_stream.as_ref(),
+        )?)
+    } else {
+        None
+    };
+    if env.spawn_runtime && !shared_runtime && native.is_none() {
         if record.runtime_spawned {
             if let Some(target) = &record.tmux_target {
                 env.runtime
@@ -10550,6 +10976,7 @@ fn preflight_teardown_runtime<S: AgentRegistry + StateStore>(
         all_hosted,
         same_vendor_siblings,
         runtime_owner_id,
+        native,
         sharing,
         shared_runtime,
         persona_still_running,
@@ -10603,7 +11030,11 @@ pub(crate) fn teardown_session_with_queue_cleanup<S: AgentRegistry + StateStore>
     cleanup_queue: impl FnMut(TeardownQueueCleanup<'_>),
 ) -> Result<DecommissionResponse, LifecycleError> {
     with_lifecycle_fence(env, &target.persona, "teardown", |env| {
-        let target = reload_lifecycle_target_policy(store, target, true)?;
+        let selected = target;
+        let target = reload_lifecycle_target_policy(store, selected, true)?;
+        if env.spawn_runtime && env.runtime.separate_vendor_units() {
+            ensure_teardown_selection(store, selected, &target)?;
+        }
         teardown_session_fenced(store, env, &target, by, caller, cleanup_queue)
     })
 }
@@ -10633,6 +11064,7 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
         all_hosted,
         same_vendor_siblings,
         runtime_owner_id,
+        native,
         sharing,
         shared_runtime,
         persona_still_running,
@@ -10672,10 +11104,24 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
     let antigravity = record
         .vendor
         .eq_ignore_ascii_case(ferrohost_antigravity_route_evidence::VENDOR_ID);
-    let (selected_routes, agy_cascade, surviving_agy_route) =
-        edit_saved_routes(env.route_files(), |files| {
+    let (selected_routes, native_id, surviving_agy_route, native_stop) = edit_saved_routes(
+        env.route_files(),
+        |files| {
+            let presence = if let Some(plan) = &native {
+                plan.verify_routes(env, &record, &all_hosted, files, route_ids)?
+            } else {
+                None
+            };
             let agy_cascade = if antigravity {
-                agy_teardown_id(&record, target, files)?
+                agy_teardown_id(
+                    &record,
+                    target,
+                    files,
+                    presence
+                        .as_ref()
+                        .map(|p| p.conversation_id())
+                        .or_else(|| native.as_ref()?.pinned_id()),
+                )?
             } else {
                 None
             };
@@ -10687,6 +11133,14 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
                         && agy_cascade.as_deref() != Some(conversation_id.as_str()))
                     })
                 });
+            if native.is_some()
+                && (surviving_agy_route
+                    || (antigravity && agy_cascade.is_none() && !is_decommissioned(&record)))
+            {
+                return Err(LifecycleError::Conflict(
+                    "cannot confirm the selected native conversation; keep its route and retry teardown".into()
+                ));
+            }
             if !persona_still_running
                 && !surviving_agy_route
                 && let Some(agent) = active_agent
@@ -10698,21 +11152,32 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
             }
             let mut selected_routes = Vec::new();
             for file in files {
-                let matches = |key: &str, route: &VendorRoute| {
+                let matches = |key: &str, entry: &fl_wire::identity::RouteEntry| {
+                    let route = &entry.route;
+                    if native.is_some() && !NativeTeardown::route_for_persona(&record, key, entry) {
+                        return false;
+                    }
                     if antigravity {
                         return matches!(route, VendorRoute::Agy { conversation_id, .. }
                         if agy_cascade.as_deref() == Some(conversation_id.as_str()));
                     }
                     route_matches_removal(key, route, route_personas, route_ids)
+                        || (bound.is_none()
+                            && native.as_ref().is_some_and(|plan| {
+                                record_native_id(&record).map_or_else(
+                                    || plan.owns_registration(&record.persona, entry),
+                                    |id| route.matches_session_id(id),
+                                )
+                            }))
                 };
-                // Other vendors still use their existing lifecycle route selection.
-                if !antigravity {
+                // Legacy runtime teardown may also select a route by its native alias.
+                if native.is_none() && !antigravity {
                     selected_routes.extend(route_for_teardown(&file.table, &record, target));
                 }
                 for (key, entry) in &file.table.entries {
-                    if matches(key, &entry.route) {
+                    if matches(key, entry) {
                         session_history::preserve_route_owner(store, &all_hosted, entry)?;
-                        if antigravity {
+                        if native.is_some() || antigravity {
                             selected_routes.push(entry.route.clone());
                         }
                     } else if !antigravity && key.eq_ignore_ascii_case(&record.persona) {
@@ -10721,9 +11186,7 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
                     }
                 }
                 let before = file.table.entries.len();
-                file.table
-                    .entries
-                    .retain(|key, entry| !matches(key, &entry.route));
+                file.table.entries.retain(|key, entry| !matches(key, entry));
                 file.changed = file.table.entries.len() != before;
             }
             if shared_runtime {
@@ -10735,11 +11198,43 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
                     persist_hosted_session(store, &other, by)?;
                 }
             }
-            Ok((selected_routes, agy_cascade, surviving_agy_route))
-        })?;
+            // Keep the route writer locks until the exact child has stopped. A failed
+            // stop leaves the saved routes and their queued work available for retry.
+            // Verification above requires all native snapshots to agree. Persist that
+            // identity in both the pending and final records, even on route-only launches.
+            let native_id = agy_cascade.or_else(|| {
+                native.as_ref()?;
+                selected_routes.iter().find_map(|route| {
+                    let (_, id) = route.session_identity()?;
+                    is_native_session_id(id).then(|| id.to_owned())
+                })
+            });
+            let native_stop = native
+                .as_ref()
+                .map(|plan| {
+                    let owner = all_hosted
+                        .iter()
+                        .find(|r| r.session_id == runtime_owner_id)
+                        .unwrap_or(&record);
+                    plan.stop(
+                        env.runtime,
+                        store,
+                        owner,
+                        native_id.as_deref(),
+                        presence.as_ref(),
+                        by,
+                    )
+                })
+                .transpose()?;
+            Ok((selected_routes, native_id, surviving_agy_route, native_stop))
+        },
+    )?;
     let persona_still_running = persona_still_running || surviving_agy_route;
+    if native.is_some() && native_id.is_some() {
+        record.vendor_session_id.clone_from(&native_id);
+    }
     let mut tombstone_ids = if antigravity {
-        agy_cascade.iter().cloned().collect()
+        native_id.iter().cloned().collect()
     } else {
         teardown_route_ids(&record, target, &selected_routes)
     };
@@ -10759,52 +11254,6 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
     }
     record.runtime_spawned &= !shared_runtime;
 
-    cleanup_queue(TeardownQueueCleanup::Started {
-        vendor: &record.vendor,
-        persona: &record.persona,
-    });
-    if surviving_agy_route {
-        if let Some(cascade_id) = agy_cascade.as_deref() {
-            cleanup_queue(TeardownQueueCleanup::Key(cascade_id));
-        }
-    } else {
-        for key in target.keys() {
-            if persona_still_running && key.eq_ignore_ascii_case(&target.persona) {
-                continue;
-            }
-            cleanup_queue(TeardownQueueCleanup::Key(key));
-        }
-    }
-    if let Some(cascade_id) = agy_cascade.as_deref() {
-        delete_agy_cascade_trajectory(env.route_files(), &record, &selected_routes, cascade_id);
-    }
-    if (env.spawn_runtime || env.home_override.is_some())
-        && let Some(adapter) = env.host_vendor_adapter(&record.vendor)
-    {
-        let home_dir = env
-            .home_override
-            .map(Path::to_path_buf)
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
-        let host_session = record.tmux_target.as_deref().unwrap_or(&record.session_id);
-        let binding =
-            fl_core::AdapterIdentityBinding::new(record.session_id.clone(), 1, host_session, None);
-        let endpoint = bound
-            .as_ref()
-            .and_then(|b| b.daemon.current_endpoint())
-            .and_then(|e| e.socket.to_str())
-            .map(str::to_owned);
-        for tid in &tombstone_ids {
-            if bound.is_some() && endpoint.is_none() {
-                continue;
-            }
-            let _ = adapter.archive(&fl_core::TeardownTarget {
-                binding: binding.clone(),
-                vendor_session_id: Some(tid.clone()),
-                control_endpoint: endpoint.clone(),
-                home_dir: home_dir.clone(),
-            });
-        }
-    }
     // `true` only for a runtime this call stopped. A runtime still shared, or none at all
     // (runtime calls are off), is not reported as stopped. A runtime this lifecycle started
     // is stopped with `kill` (a Muse window only when it carries our mark), then pruned as
@@ -10817,7 +11266,10 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
     // when this runtime proves ownership; foreign or unverifiable units stay up.
     // An HTTP API vendor has no tmux unit, so its teardown never stops one.
     let mut restore_source = None;
-    let runtime_stopped = if surviving_agy_route {
+    let runtime_stopped = if let Some(stopped) = native_stop {
+        record.runtime_spawned = false;
+        stopped
+    } else if surviving_agy_route {
         // Ownership of the persona's runtime alias cannot distinguish native conversations.
         // The retained route may still use that unit, so leave it and its restore entry intact.
         false
@@ -10899,6 +11351,56 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
     }
     // The native conversation id is tombstoned above. Conversation files stay.
     refresh_decommission_tombstones(store, env.home_override);
+
+    // The generic archive API does not bind the call to a native Host epoch.
+    // Native sessions retain vendor history in place. Supervisor transfers
+    // use their own pinned endpoint and durable reversible archive receipt.
+    if native.is_none()
+        && !antigravity
+        && (env.spawn_runtime || env.home_override.is_some())
+        && let Some(adapter) = env.host_vendor_adapter(&record.vendor)
+    {
+        let home_dir = env
+            .home_override
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+        let host_session = record.tmux_target.as_deref().unwrap_or(&record.session_id);
+        let binding =
+            fl_core::AdapterIdentityBinding::new(record.session_id.clone(), 1, host_session, None);
+        let endpoint = bound
+            .as_ref()
+            .and_then(|b| b.daemon.current_endpoint())
+            .and_then(|e| e.socket.to_str())
+            .map(str::to_owned);
+        for tid in &record.tombstone_ids {
+            if bound.is_some() && endpoint.is_none() {
+                continue;
+            }
+            let _ = adapter.archive(&fl_core::TeardownTarget {
+                binding: binding.clone(),
+                vendor_session_id: Some(tid.clone()),
+                control_endpoint: endpoint.clone(),
+                home_dir: home_dir.clone(),
+            });
+        }
+    }
+
+    cleanup_queue(TeardownQueueCleanup::Started {
+        vendor: &record.vendor,
+        persona: &record.persona,
+    });
+    if surviving_agy_route {
+        if let Some(cascade_id) = native_id.as_deref() {
+            cleanup_queue(TeardownQueueCleanup::Key(cascade_id));
+        }
+    } else {
+        for key in target.keys() {
+            if persona_still_running && key.eq_ignore_ascii_case(&target.persona) {
+                continue;
+            }
+            cleanup_queue(TeardownQueueCleanup::Key(key));
+        }
+    }
 
     Ok(DecommissionResponse {
         session_id: record.session_id,
@@ -11228,6 +11730,9 @@ where
     // Refuse those records before updating recovery or preserving the outgoing native history.
     let antigravity = canonical_vendor_id(&record.vendor) == ANTIGRAVITY_VENDOR_ID;
     if antigravity {
+        if current_recast_assignment(store, &record.persona)?.is_none() {
+            interactive_resume::check_outcome(&record)?;
+        }
         validate_saved_restart_permission(env, &record)?;
     }
     if automatic {
@@ -11359,19 +11864,46 @@ where
             return Err(err);
         }
     };
+    let recasting_assistant =
+        recast_staged && assistant_reattach::native(env, &outgoing.vendor, &outgoing.role);
+    let assignment_changed = recasting_assistant
+        && (!outgoing.project.eq_ignore_ascii_case(&record.project)
+            || outgoing.role != record.role);
+    if !assignment_changed && assistant_reattach::needs_recovery(env, &outgoing, &respawn_state)? {
+        if automatic {
+            let detail = assistant_reattach::hold().to_string();
+            save_unavailable_prerequisite(
+                store,
+                &mut record,
+                &mut respawn_state,
+                by,
+                now,
+                &detail,
+            )?;
+            return Err(LifecycleError::PrerequisiteUnavailable {
+                code: "assistant_recovery_required".into(),
+                detail,
+            });
+        }
+        let record = assistant_reattach::reattach(store, env, &outgoing, &respawn_state, by, true)?;
+        return Ok(RestartResponse {
+            record,
+            prompt: String::new(),
+            warnings,
+            runtime_live: true,
+        });
+    }
     if sync_claude_vendor_session_id_from_route(store, env, &mut outgoing) {
         // The verified /clear ID belongs to the old assignment, even during a recast.
         session_history::preserve_recorded(store, &outgoing)?;
-        record.vendor_session_id = outgoing.vendor_session_id;
+        record
+            .vendor_session_id
+            .clone_from(&outgoing.vendor_session_id);
     }
     let before_reservation = respawn_state.clone();
     let native_supervisor =
         record.hosted && env.spawn_runtime && codex_supervisor(&record.vendor, &record.role);
-    if automatic && !native_supervisor {
-        reserve_automatic_respawn(&mut respawn_state, now)?;
-        save_hosted_respawn_state(store, &record.session_id, &respawn_state, by)?;
-    }
-
+    let interactive_restart = antigravity && record.hosted && env.spawn_runtime && !recast_staged;
     let want_target = hosted_tmux_target(&record.vendor, &record.persona);
     let unit = env.runtime.unit(&want_target).to_string();
     // A stale `<Display>:muse` record whose old session still runs: that one Muse is the agent.
@@ -11424,8 +11956,51 @@ where
         && env.spawn_runtime
         && (existing_gen.is_none() || unit_not_running);
 
+    if interactive_restart {
+        if outgoing.cwd != record.cwd
+            || outgoing.project != record.project
+            || outgoing.role != record.role
+        {
+            return Err(LifecycleError::Conflict(
+                "previous assignment differs; hand off the conversation explicitly".into(),
+            ));
+        }
+        record.vendor_session_id = Some(if will_spawn {
+            interactive_resume::native_id(&outgoing, env.route_files())?
+        } else {
+            interactive_resume::occupied(env, &respawn_state, &outgoing)?
+        });
+    } else if antigravity && recast_staged {
+        record.vendor_session_id = None;
+    }
+    if recasting_assistant {
+        assistant_reattach::require_vacancy(env, &want_target, will_spawn)?;
+        record.runtime_spawned = false;
+        record.hydration_dispatched = false;
+        // The old registration was preserved in the outgoing history. The new
+        // assignment must establish its own generation-bound native identity.
+        record.vendor_session_id = None;
+    }
+    if automatic && !native_supervisor && !interactive_restart {
+        reserve_automatic_respawn(&mut respawn_state, now)?;
+        save_hosted_respawn_state(store, &record.session_id, &respawn_state, by)?;
+    }
+
     let mut resume_decision: Option<ClaudeResumeDecision> = None;
-    if record.vendor == "claude"
+    let claude = record.vendor == "claude";
+    if claude
+        && should_check_unit
+        && !unit_not_running
+        && confirm_occupied_resume(store, env, &record, &unit, by)?
+    {
+        return Ok(RestartResponse {
+            record,
+            prompt: String::new(),
+            warnings,
+            runtime_live: true,
+        });
+    }
+    if claude
         && record.hosted
         && !adopted_old_session
         && vendor_has_runtime(&record.vendor)
@@ -11442,6 +12017,7 @@ where
             env,
             &mut record,
             recast_staged,
+            by,
             model.as_deref(),
             thinking.as_deref(),
             ctx_win,
@@ -11450,7 +12026,7 @@ where
         )?);
     }
 
-    let mut hydration_generation = match &resume_decision {
+    let hydration_generation = match &resume_decision {
         Some(ClaudeResumeDecision::ResumeExisting {
             hydration_generation: g,
             ..
@@ -11503,17 +12079,8 @@ where
             record.vendor_session_id = Some(sid);
             resume_launch
         }
-        Some(ClaudeResumeDecision::FreshLaunch {
-            reason_code,
-            detail,
-        }) => {
-            push_claude_resume_fallback_notice(
-                env,
-                &record.persona,
-                &mut warnings,
-                reason_code,
-                &detail,
-            );
+        Some(ClaudeResumeDecision::Recast) => {
+            warnings.push("recast_guidance_staged: starting a new conversation for the staged assignment (recast_staged)".into());
             if let Some(prev_g) = existing_gen.as_ref() {
                 let _ = store.delete_state_by_key(
                     &StateScope::Workspace,
@@ -11591,7 +12158,13 @@ where
                 && env.spawn_runtime
             {
                 let options = launch_options_for(env, &record.vendor, &record.launch_permission())?;
-                if codex_supervisor(&record.vendor, &record.role) {
+                if interactive_restart {
+                    restart_admission = if will_spawn {
+                        NativeSpawnAdmission::NativeVacant
+                    } else {
+                        NativeSpawnAdmission::NativeOccupied
+                    };
+                } else if codex_supervisor(&record.vendor, &record.role) {
                     restart_admission = NativeSpawnAdmission::NativeOccupied;
                 }
                 prepare_vendor_launch_spec(
@@ -11603,7 +12176,10 @@ where
                     || Ok(options),
                     &guidance.text,
                     record.cwd.as_deref(),
-                    record.vendor_session_id.as_deref(),
+                    record
+                        .vendor_session_id
+                        .as_deref()
+                        .filter(|_| !interactive_restart || will_spawn),
                     Some(&hydration_generation),
                     None,
                 )?
@@ -11613,12 +12189,23 @@ where
             }
         }
     };
-    let mut prompt = finalize_launch_hydration(guidance, launch.as_mut(), &mut warnings);
+    let prompt = finalize_launch_hydration(guidance, launch.as_mut(), &mut warnings);
     pin_launch_config(
         &mut launch,
         config_home.as_ref().map(|config| config.home.as_path()),
     );
-    if !native_supervisor && !will_spawn && !is_claude_resume && existing_gen.is_some() {
+    if recasting_assistant && !native_supervisor {
+        if launch.is_none() {
+            return Err(assistant_reattach::hold());
+        }
+        restart_admission = NativeSpawnAdmission::NativeVacant;
+    }
+    if !interactive_restart
+        && !native_supervisor
+        && !will_spawn
+        && !is_claude_resume
+        && existing_gen.is_some()
+    {
         let _ = store.delete_state_by_key(
             &StateScope::Workspace,
             StateConcern::Runtime,
@@ -11646,7 +12233,7 @@ where
     {
         record.block = None;
     }
-    if automatic && native_supervisor {
+    if automatic && (native_supervisor || interactive_restart) {
         reserve_automatic_respawn(&mut respawn_state, now)?;
         save_hosted_respawn_state(store, &record.session_id, &respawn_state, by)?;
     }
@@ -11692,6 +12279,11 @@ where
     } else {
         (false, None)
     };
+    if interactive_restart && will_spawn && !raw_spawned {
+        persist_hosted_session(store, &outgoing, by)?;
+        save_hosted_respawn_state(store, &outgoing.session_id, &before_reservation, by)?;
+        return Err(interactive_resume::slot_unavailable());
+    }
     let (store_guard, startup_stream_owned) = watch_antigravity_workspace_trust(
         store_guard,
         &mut reopen_store,
@@ -11705,12 +12297,10 @@ where
         let resumed_sid = record.vendor_session_id.clone().unwrap_or_default();
         if raw_spawned {
             record.runtime_spawned = true;
-            let initial_pid = env.runtime.recorded_pid(&unit, &record.session_id);
-            record.pid = initial_pid;
-            record.pid_start_time = initial_pid.and_then(fl_wire::identity::proc_start_time_ticks);
+            pin_resume_process(env, &unit, stream.as_ref(), &mut record);
             record.updated_at_ms = now_ms();
             persist_hosted_session(store, &record, by)?;
-            let mut pre_rstate = load_claude_resume_state(store, &record.session_id);
+            let mut pre_rstate = read_claude_resume_state(store, &record.session_id)?;
             pre_rstate.resume_failed = false;
             pre_rstate.resume_unconfirmed_session_id = Some(resumed_sid.clone());
             pre_rstate.resume_launched_at_ms = Some(resume_launch_started_ms);
@@ -11719,28 +12309,20 @@ where
         }
         drop(store_guard);
         let (survived_resume, hook_confirmed) = if raw_spawned {
-            if launch.is_some() {
-                resume_launch_survived(
-                    env,
-                    &unit,
-                    &record.session_id,
-                    &record.persona,
-                    &resumed_sid,
-                    &hydration_generation,
-                    resume_launch_started_ms,
-                )
-            } else {
-                (true, true)
-            }
+            resume_launch_survived(
+                env,
+                &unit,
+                stream.as_ref(),
+                &record,
+                resume_launch_started_ms,
+            )
         } else {
             (false, false)
         };
         _reopened_guard = reopen_store()?;
         let store: &S = &_reopened_guard;
         let Some(fresh_record) = get_hosted_session_by_id(store, &record.session_id)? else {
-            if raw_spawned {
-                let _ = env.runtime.kill(&unit, &record.session_id);
-            }
+            rollback_resume_launch(env, stream.as_ref(), &record.session_id);
             delete_claude_resume_state(store, &record.session_id);
             return Err(LifecycleError::Conflict(format!(
                 "hosted session `{}` was removed during launch survival watch",
@@ -11748,17 +12330,15 @@ where
             )));
         };
         if is_decommissioned(&fresh_record) || fresh_record.status == STATUS_DECOMMISSIONING {
-            if raw_spawned {
-                let _ = env.runtime.kill(&unit, &record.session_id);
-            }
+            rollback_resume_launch(env, stream.as_ref(), &record.session_id);
             delete_claude_resume_state(store, &record.session_id);
             return Err(decommissioned_conflict(&record.session_id));
         }
-        if fresh_record.hydration_generation.as_deref() != Some(hydration_generation.as_str()) {
-            if raw_spawned {
-                let _ = env.runtime.kill(&unit, &record.session_id);
-            }
-            let mut rstate = load_claude_resume_state(store, &record.session_id);
+        if fresh_record.hydration_generation.as_deref() != Some(hydration_generation.as_str())
+            || fresh_record.vendor_session_id.as_deref() != Some(resumed_sid.as_str())
+        {
+            rollback_resume_launch(env, stream.as_ref(), &record.session_id);
+            let mut rstate = read_claude_resume_state(store, &record.session_id)?;
             if rstate.in_survival_window
                 && rstate.resume_launched_at_ms == Some(resume_launch_started_ms)
             {
@@ -11770,130 +12350,31 @@ where
                 record.session_id
             )));
         }
+        let hook_confirmed = hook_confirmed
+            && recheck_resume_launch(
+                store,
+                env,
+                &unit,
+                stream.as_ref(),
+                &record,
+                &fresh_record,
+                resume_launch_started_ms,
+            )?;
         record = fresh_record;
         if raw_spawned && survived_resume {
             record.runtime_spawned = true;
             restart_runtime_live = true;
             resumed_existing = true;
-            if let Some(new_pid) = env.runtime.recorded_pid(&unit, &record.session_id) {
-                record.pid = Some(new_pid);
-                record.pid_start_time = fl_wire::identity::proc_start_time_ticks(new_pid);
-            }
-            let mut rstate = load_claude_resume_state(store, &record.session_id);
-            rstate.resume_failed = false;
-            rstate.in_survival_window = false;
-            rstate.resume_unconfirmed_session_id = if hook_confirmed {
-                None
-            } else {
-                Some(resumed_sid)
-            };
-            rstate.resume_launched_at_ms = if hook_confirmed {
-                None
-            } else {
-                Some(resume_launch_started_ms)
-            };
-            save_claude_resume_state(store, &record.session_id, &rstate, by)?;
+            finish_resume_watch(store, &record, resume_launch_started_ms, hook_confirmed, by)?;
         } else {
-            // Both launches share one recovery reservation. Preserve the resume's exit
-            // if the fallback never creates a child, and sample before any cleanup kill.
-            let failed_resume = if raw_spawned {
-                respawn_state
-                    .exit_evidence
-                    .capture_failed_resume(env.runtime, &record)
-            } else {
-                None
-            };
-            let _ = env.runtime.kill(&unit, &record.session_id);
-            let failed_sid = resumed_sid;
-            push_tombstone(&mut record.tombstone_ids, &failed_sid);
-            push_claude_resume_fallback_notice(
-                env,
-                &record.persona,
-                &mut warnings,
-                "resume_launch_did_not_survive",
-                &format!("--resume `{failed_sid}` did not survive startup"),
-            );
-            let _ = store.delete_state_by_key(
-                &StateScope::Workspace,
-                StateConcern::Runtime,
-                &hydration_ack_slug(&hydration_generation),
-            );
-            hydration_generation = next_hydration_generation();
-            let fresh_sid = uuid::Uuid::now_v7().to_string();
-            record.vendor_session_id = Some(fresh_sid);
-            record.hydration_generation = Some(hydration_generation.clone());
-            record.hydration_status = HydrationStatus::Unconfirmed;
-            record.hydration_dispatched = false;
-            record.runtime_spawned = false;
-            record.pid = None;
-            record.runtime_leader_pid = None;
-            record.pid_start_time = None;
-            record.updated_at_ms = now_ms();
-            let fresh_guidance = registered_role_prompt_with_generation(
+            return failed_claude_resume(
                 store,
                 env,
-                record.cwd.as_deref().map(Path::new),
-                &display,
-                &record.project,
-                &agent_role_from_label(&record.role),
-                Some(&hydration_generation),
-            )?;
-            launch = launch_spec_for_with_session(
-                env,
-                &record.vendor,
-                &record.persona,
-                record.model.as_deref(),
-                record.thinking_level.as_deref(),
-                &record.launch_permission(),
-                &fresh_guidance.text,
-                record.cwd.as_deref(),
-                record.vendor_session_id.as_deref(),
-                Some(&hydration_generation),
-            )?;
-            prompt = finalize_launch_hydration(fresh_guidance, launch.as_mut(), &mut warnings);
-            pin_launch_config(
-                &mut launch,
-                config_home.as_ref().map(|config| config.home.as_path()),
-            );
-            persist_hosted_session(store, &record, by)?;
-            let retry_raw = exit_evidence::spawn_and_remember(
-                store,
-                env,
+                &mut record,
                 &mut respawn_state,
-                &record,
-                launch.as_ref(),
-                config_home.as_ref(),
+                raw_spawned,
                 by,
-            )?;
-            if retry_raw {
-                if launch.is_some() && !launch_survived(env, &unit, &record.session_id) {
-                    launch_died = true;
-                    record.runtime_spawned = false;
-                } else {
-                    record.runtime_spawned = true;
-                    restart_runtime_live = true;
-                    launched_with_prompt = launch.is_some();
-                }
-            } else {
-                if let Some(exit) = failed_resume {
-                    exit.save_after_unspawned_fallback(store, &record, &mut respawn_state, by)?;
-                }
-                launch_died = true;
-                record.runtime_spawned = false;
-            }
-            let new_pid = if record.runtime_spawned {
-                env.runtime.recorded_pid(&unit, &record.session_id)
-            } else {
-                None
-            };
-            record.pid = new_pid;
-            record.pid_start_time = new_pid.and_then(fl_wire::identity::proc_start_time_ticks);
-            let mut rstate = load_claude_resume_state(store, &record.session_id);
-            rstate.resume_failed = false;
-            rstate.in_survival_window = false;
-            rstate.resume_unconfirmed_session_id = None;
-            rstate.resume_launched_at_ms = None;
-            save_claude_resume_state(store, &record.session_id, &rstate, by)?;
+            );
         }
         store
     } else if raw_spawned {
@@ -11917,7 +12398,7 @@ where
         record.pid = new_pid;
         record.pid_start_time = new_pid.and_then(fl_wire::identity::proc_start_time_ticks);
         if record.vendor == "claude" {
-            let mut rstate = load_claude_resume_state(store, &record.session_id);
+            let mut rstate = read_claude_resume_state(store, &record.session_id)?;
             rstate.resume_failed = false;
             rstate.in_survival_window = false;
             rstate.resume_unconfirmed_session_id = None;
@@ -11926,7 +12407,9 @@ where
         }
         store
     } else {
-        if !native_supervisor
+        if !interactive_restart
+            && !native_supervisor
+            && !recasting_assistant
             && will_spawn
             && let Some(prev_g) = existing_gen.as_ref()
         {
@@ -12022,6 +12505,16 @@ where
         persist_hosted_session(store, &record, by)?;
         return Err(err);
     }
+    if recasting_assistant && !native_supervisor {
+        assistant_reattach::verify_recast(
+            store,
+            env,
+            &mut record,
+            &respawn_state,
+            raw_spawned && !launch_died,
+            by,
+        )?;
+    }
     let hydration = if resumed_existing {
         HydrationOutcome {
             dispatched: true,
@@ -12029,7 +12522,7 @@ where
         }
     } else if launch_died || launched_with_prompt {
         HydrationOutcome::from_launch(!launch_died)
-    } else if native_supervisor {
+    } else if interactive_restart || native_supervisor {
         if will_spawn {
             HydrationOutcome::from_launch(false)
         } else {
@@ -12043,7 +12536,12 @@ where
     };
     record.hydration_dispatched = hydration.dispatched;
     record.hydration_status = hydration.status;
-    refresh_record_runtime_pid(env, &unit, &mut record);
+    if !resumed_existing {
+        refresh_record_runtime_pid(env, &unit, &mut record);
+    }
+    if interactive_restart && !will_spawn {
+        interactive_resume::occupied(env, &respawn_state, &record)?;
+    }
     let _ = promote_confirmed_hydration(store, &mut record);
     // A runtime may have reopened: the next discovery must scan the host again.
     crate::discovery::invalidate_route_discovery_cache();
@@ -14059,6 +14557,7 @@ pub(crate) mod handback_lifecycle_tests;
 
 #[cfg(test)]
 mod tests {
+    mod teardown;
     use super::*;
     use fl_core::MemStore;
     use fl_core::at::At;
@@ -14596,6 +15095,291 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_resume_requires_a_route_registered_to_the_exact_old_launch() {
+        let home = TempDir::new().unwrap();
+        let files = RouteFiles::for_home(Some(home.path()));
+        let mut prior = hosted_record(ANTIGRAVITY_VENDOR_ID, "ada", STATUS_STOPPED, false);
+        prior.hydration_generation = Some(next_hydration_generation());
+        let native = "9f17944d-774a-401a-8621-fdc640c17f93";
+        let route = VendorRoute::Agy {
+            conversation_id: native.into(),
+            ls_pid: None,
+            ls_address: None,
+            csrf_token: None,
+            agentapi_exe: None,
+        };
+        let mut routes = RouteTable::default();
+        routes.upsert("ada", route.clone(), At::from_unix_millis(1));
+        routes.save(Some(&files.primary())).unwrap();
+        assert!(interactive_resume::native_id(&prior, files).is_err());
+        for generation in [
+            Some(next_hydration_generation()),
+            prior.hydration_generation.clone(),
+        ] {
+            routes.upsert_explicit_with_meta(
+                "ada",
+                route.clone(),
+                At::from_unix_millis(2),
+                Some(prior.session_id.clone()),
+                generation.clone(),
+                false,
+            );
+            routes.save(Some(&files.primary())).unwrap();
+            let result = interactive_resume::native_id(&prior, files);
+            if generation == prior.hydration_generation {
+                assert_eq!(result.unwrap(), native);
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        let primary = home.path().join("verified.json");
+        routes.save(Some(&primary)).unwrap();
+        for (owner, generation) in [
+            (prior.session_id.clone(), Some(next_hydration_generation())),
+            (
+                format!("{}:other", ANTIGRAVITY_VENDOR_ID),
+                prior.hydration_generation.clone(),
+            ),
+            (prior.session_id.clone(), None),
+        ] {
+            let mut conflicting = RouteTable::default();
+            conflicting.upsert_explicit_with_meta(
+                "ada",
+                route.clone(),
+                At::from_unix_millis(3),
+                Some(owner),
+                generation,
+                false,
+            );
+            conflicting.save(Some(&files.primary())).unwrap();
+            prior.vendor_session_id = None;
+            assert!(
+                interactive_resume::saved_identity(&prior, [primary.clone(), files.primary()])
+                    .is_err()
+            );
+            prior.vendor_session_id = Some(native.into());
+            assert!(interactive_resume::native_id(&prior, files).is_err());
+        }
+        routes.save(Some(&files.primary())).unwrap();
+        prior.vendor_session_id = Some("3cfac33f-d562-4707-8de3-5feeef15bd45".into());
+        assert!(interactive_resume::native_id(&prior, files).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn antigravity_occupied_reuse_requires_the_registered_conversation_and_original_stream() {
+        use fl_host_proto::{HostInstance, SessionEpoch, SessionId, StreamId};
+        use interactive_resume::fixture;
+        for restart in [false, true] {
+            let home = TempDir::new().unwrap();
+            let _adapter = fixture::install(home.path());
+            let store = MemStore::default();
+            let fake = FakeRuntime::default();
+            let env = fake.env(home.path());
+            let request = req("ada", "assistant", "antigravity");
+            let target = hosted_tmux_target(ANTIGRAVITY_VENDOR_ID, "ada");
+            let stream = StreamId {
+                host: HostInstance::new([1; 16]),
+                session: SessionId::new(&host_session_id_for_target(Some(&target)).unwrap())
+                    .unwrap(),
+                epoch: SessionEpoch(1),
+            };
+            let original = (stream, format!("{}:ada", ANTIGRAVITY_VENDOR_ID));
+            fake.writable_stream.replace(Some(original.clone()));
+            let first = spin_up(&store, &env, &request, "owner", Caller::Owner).unwrap();
+            fixture::bind(&store, &first.session_id);
+            let before = get_hosted_session_by_id(&store, &first.session_id)
+                .unwrap()
+                .unwrap();
+            let recover = || {
+                if restart {
+                    restart_hosted_session(&store, &env, &first.session_id, "owner").map(|_| ())
+                } else {
+                    spin_up(&store, &env, &request, "owner", Caller::Owner).map(|_| ())
+                }
+            };
+            assert!(
+                matches!(recover(), Err(LifecycleError::Conflict(_))),
+                "missing route"
+            );
+            let mut routes = RouteTable::default();
+            routes.upsert_explicit_with_meta(
+                "ada",
+                VendorRoute::Agy {
+                    conversation_id: fixture::NATIVE_ID.into(),
+                    ls_pid: None,
+                    ls_address: None,
+                    csrf_token: None,
+                    agentapi_exe: None,
+                },
+                At::from_unix_millis(1),
+                Some(before.session_id.clone()),
+                before.hydration_generation.clone(),
+                false,
+            );
+            routes.save(Some(&env.route_files().primary())).unwrap();
+            let mut replacement = original.clone();
+            replacement.0.epoch = SessionEpoch(2);
+            fake.writable_stream.replace(Some(replacement));
+            assert!(
+                matches!(recover(), Err(LifecycleError::Conflict(_))),
+                "replacement epoch"
+            );
+            assert_eq!(
+                get_hosted_session_by_id(&store, &first.session_id)
+                    .unwrap()
+                    .unwrap(),
+                before
+            );
+            fake.writable_stream.replace(Some(original));
+            recover().unwrap();
+            let after = get_hosted_session_by_id(&store, &first.session_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(after.hydration_generation, before.hydration_generation);
+            assert_eq!(after.vendor_session_id, before.vendor_session_id);
+            assert_eq!(fake.launches.borrow().len(), 1);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn antigravity_lost_spawn_reply_preserves_the_candidate_and_holds_retries() {
+        use interactive_resume::fixture;
+        for restart in [false, true] {
+            let home = TempDir::new().unwrap();
+            let _adapter = fixture::install(home.path());
+            let store = MemStore::default();
+            let fake = FakeRuntime::default();
+            let env = fake.env(home.path());
+            let request = req("ada", "assistant", "antigravity");
+            let first = spin_up(&store, &env, &request, "owner", Caller::Owner).unwrap();
+            fixture::bind(&store, &first.session_id);
+            let saved = || {
+                get_hosted_session_by_id(&store, &first.session_id)
+                    .unwrap()
+                    .unwrap()
+            };
+            let before = saved();
+            fake.live.borrow_mut().clear();
+            fake.lose_spawn_reply.set(true);
+            let recover = || {
+                if restart {
+                    restart_hosted_session(&store, &env, &first.session_id, "owner").map(|_| ())
+                } else {
+                    spin_up(&store, &env, &request, "owner", Caller::Owner).map(|_| ())
+                }
+            };
+            assert!(matches!(recover(), Err(LifecycleError::Conflict(_))));
+            let held = saved();
+            assert_ne!(held.hydration_generation, before.hydration_generation);
+            assert_eq!(held.vendor_session_id, before.vendor_session_id);
+            assert!(!held.runtime_spawned);
+            assert_eq!(held.status, STATUS_STOPPED);
+            assert_eq!(held.hydration_status, HydrationStatus::Unconfirmed);
+            fake.lose_spawn_reply.set(false);
+            assert!(matches!(recover(), Err(LifecycleError::Conflict(_))));
+            fake.live.borrow_mut().clear();
+            assert!(matches!(recover(), Err(LifecycleError::Conflict(_))));
+            assert_eq!(saved(), held);
+            assert_eq!(fake.launches.borrow().len(), 2);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn antigravity_recovery_uses_only_the_bound_conversation_and_selected_release() {
+        use interactive_resume::fixture;
+        for restart in [true, false] {
+            let home = TempDir::new().unwrap();
+            let _adapter = fixture::install(home.path());
+            let bin = home.path().join(".local/bin/agy");
+            std::fs::write(&bin, "#!/bin/sh\necho 1.6.3\n").unwrap();
+            let store = MemStore::default();
+            let fake = FakeRuntime::default();
+            let env = fake.env(home.path());
+            let request = req("ada", "assistant", "antigravity");
+            let first = spin_up(&store, &env, &request, "owner", Caller::Owner).unwrap();
+            let native = fixture::NATIVE_ID;
+            fixture::bind(&store, &first.session_id);
+            fake.live.borrow_mut().clear();
+            let recover = || {
+                if restart {
+                    restart_hosted_session(&store, &env, &first.session_id, "owner").map(|_| ())
+                } else {
+                    spin_up(&store, &env, &request, "owner", Caller::Owner).map(|_| ())
+                }
+            };
+            assert!(matches!(recover(), Err(LifecycleError::Conflict(_))));
+            assert_eq!(fake.launches.borrow().len(), 1);
+            std::fs::write(&bin, "#!/bin/sh\necho 1.6.4\n").unwrap();
+            let before = get_hosted_session_by_id(&store, &first.session_id)
+                .unwrap()
+                .unwrap();
+            fake.fail_windows
+                .borrow_mut()
+                .push(ANTIGRAVITY_VENDOR_ID.into());
+            assert!(matches!(recover(), Err(LifecycleError::Conflict(_))));
+            assert_eq!(
+                get_hosted_session_by_id(&store, &first.session_id)
+                    .unwrap()
+                    .as_ref(),
+                Some(&before)
+            );
+            assert_eq!(fake.launches.borrow().len(), 1);
+            fake.fail_windows.borrow_mut().clear();
+            recover().unwrap();
+            let launches = fake.launches.borrow();
+            assert_eq!(launches.len(), 2);
+            let launch = launches.last().unwrap().1.as_ref().unwrap();
+            assert!(
+                launch
+                    .argv
+                    .windows(2)
+                    .any(|pair| pair == ["--conversation", native])
+            );
+            let after = find_hosted_session(&store, &[&first.session_id])
+                .unwrap()
+                .unwrap();
+            assert_eq!(after.vendor_session_id.as_deref(), Some(native));
+            assert_eq!(after.hydration_status, HydrationStatus::Unconfirmed);
+        }
+    }
+
+    #[test]
+    fn antigravity_resume_never_falls_back_when_exact_adapter_is_missing() {
+        for restart in [true, false] {
+            let home = TempDir::new().unwrap();
+            let store = MemStore::default();
+            let fake = FakeRuntime::default();
+            let env = fake.env(home.path());
+            let request = req("ada", "assistant", "antigravity");
+            let first = spin_up(&store, &env, &request, "owner", Caller::Owner).unwrap();
+            let native = "6e833241-5732-466a-9a2a-6d75f5374911";
+            bind_agy_teardown_test_route(&store, native);
+            fake.live.borrow_mut().clear();
+            let before = find_hosted_session(&store, &[&first.session_id])
+                .unwrap()
+                .unwrap();
+            let result = if restart {
+                restart_hosted_session(&store, &env, &first.session_id, "owner").map(|_| ())
+            } else {
+                spin_up(&store, &env, &request, "owner", Caller::Owner).map(|_| ())
+            };
+            assert!(
+                matches!(result, Err(LifecycleError::Conflict(_))),
+                "{result:?}"
+            );
+            assert_eq!(fake.launches.borrow().len(), 1);
+            let after = find_hosted_session(&store, &[&first.session_id])
+                .unwrap()
+                .unwrap();
+            assert_eq!(after.vendor_session_id.as_deref(), Some(native));
+            assert_eq!(after.hydration_generation, before.hydration_generation);
+        }
+    }
+
+    #[test]
     fn antigravity_launch_maps_the_model_to_an_effort_suffixed_id() {
         let want = |model: &[&str]| {
             let mut args = vec!["--mode", "auto", "--remote-control"];
@@ -15060,6 +15844,7 @@ mod tests {
             };
             confirm_previous();
             env.spawn_runtime = spawn;
+            stage_fresh_assignment(&store, "claude:ada");
             let restarted = restart_hosted_session(&store, &env, "ada", "owner").unwrap();
             let expected = if spawn { "unconfirmed" } else { "failed" };
             assert_eq!(
@@ -15117,6 +15902,7 @@ mod tests {
             serde_json::to_value(spun).unwrap()["hydration_status"],
             "failed"
         );
+        stage_fresh_assignment(&store, "claude:ada");
         let restarted = restart_hosted_session(&store, &env, "ada", "owner").unwrap();
         assert!(!restarted.record.hydration_dispatched);
         assert_eq!(
@@ -15465,6 +16251,7 @@ mod tests {
         )
         .unwrap();
         runtime.clear();
+        stage_fresh_assignment(&store, &started.session_id);
         let restarted =
             restart_hosted_session(&store, &test_env, &started.session_id, "owner").unwrap();
         let read = format!("Read `{}`.", file.display());
@@ -16194,6 +16981,7 @@ mod tests {
 
     #[test]
     fn background_busy_and_broken_first_records_allow_other_personas_to_progress() {
+        let _registration = script_registration();
         let _reset = RecoveryFixtureReset;
         for operation in ["dead", "pid", "auto"] {
             for busy in [false, true] {
@@ -16205,6 +16993,17 @@ mod tests {
                     let mut record = hosted_record("claude", persona, STATUS_RUNNING, true);
                     record.cwd = Some(home.path().display().to_string());
                     if operation == "auto" {
+                        record.vendor_session_id = Some(uuid::Uuid::now_v7().to_string());
+                        record.hydration_generation = Some(next_hydration_generation());
+                        record.hydration_status = HydrationStatus::Confirmed;
+                        write_claude_transcript(
+                            home.path(),
+                            false,
+                            record.vendor_session_id.as_deref().unwrap(),
+                            "claude-opus-5-5",
+                            100,
+                            false,
+                        );
                         record.status = STATUS_STOPPED.into();
                         record.stop_reason = Some(STOP_REASON_RUNTIME_GONE.into());
                     }
@@ -16231,8 +17030,8 @@ mod tests {
                 fake.live
                     .borrow_mut()
                     .extend(["Ada".into(), "Zelda".into()]);
-                fake.set_unit_pid("Ada", std::process::id());
-                fake.set_unit_pid("Zelda", std::process::id());
+                fake.set_unit_pid("Ada", fixture_pid());
+                fake.set_unit_pid("Zelda", fixture_pid());
                 let before = get_hosted_session_by_id(&store, "claude:ada").unwrap();
                 let result = match operation {
                     "dead" => {
@@ -16285,7 +17084,7 @@ mod tests {
         persist_hosted_session(&store, &record, "fixture").unwrap();
         let before = get_hosted_session_by_id(&store, &record.session_id).unwrap();
         fake.live.borrow_mut().insert("Ada".into());
-        fake.set_unit_pid("Ada", std::process::id());
+        fake.set_unit_pid("Ada", fixture_pid());
 
         let proof = RegistryAuthorityGuard::acquire(&store, false).unwrap();
         let authority = Some(protect_hosted_launch as fn(&_) -> _);
@@ -16334,7 +17133,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .pid,
-            Some(std::process::id())
+            Some(fixture_pid())
         );
     }
 
@@ -16380,6 +17179,7 @@ mod tests {
 
     #[test]
     fn background_auto_keeps_file_and_registry_ownership_through_survival_reopen_and_event() {
+        let _registration = script_registration();
         use std::os::unix::fs::symlink;
 
         let _reset = RecoveryFixtureReset;
@@ -16599,12 +17399,15 @@ mod tests {
                     })
                     .unwrap();
                 let before = get_hosted_session_by_id(&store, "claude:ada").unwrap();
+                // Select before fault injection so the test exercises the fenced
+                // reload even though selection itself now reads launch evidence.
+                let target =
+                    teardown.then(|| SessionTarget::resolve(&store, "claude:ada", None).unwrap());
                 if read_error {
                     TEST_RESPAWN_LOAD_FAILURE_SESSION
                         .with(|v| *v.borrow_mut() = Some("claude:ada".into()));
                 }
-                let result = if teardown {
-                    let target = SessionTarget::resolve(&store, "claude:ada", None).unwrap();
+                let result = if let Some(target) = target {
                     teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {})
                         .map(|_| ())
                 } else {
@@ -16630,6 +17433,7 @@ mod tests {
 
     #[test]
     fn lead_review_post_watch_reopen_waits_then_finishes_bookkeeping() {
+        let _registration = script_registration();
         for restart in [false, true] {
             let home = TempDir::new().unwrap();
             let state = crate::HubState::new(crate::HubServerConfig {
@@ -17096,6 +17900,7 @@ mod tests {
         request.project = "audio-suite".into();
         spin_up(&store, &e, &request, "owner", Caller::Owner).unwrap();
         fake.live.borrow_mut().clear();
+        stage_fresh_assignment(&store, "claude:ada");
         restart_hosted_session(&store, &e, "claude:ada", "owner").unwrap();
         assert_eq!(
             fake.spawn_cwds.borrow().last().unwrap().as_deref(),
@@ -17146,6 +17951,7 @@ mod tests {
         record.cwd = None;
         persist_hosted_session(&store, &record, "owner").unwrap();
         fake.live.borrow_mut().clear();
+        stage_fresh_assignment(&store, "claude:ada");
         restart_hosted_session(&store, &e, "claude:ada", "owner").unwrap();
         assert_eq!(
             fake.spawn_cwds.borrow().last().unwrap().as_deref(),
@@ -17208,6 +18014,7 @@ mod tests {
                             record.stop_reason = Some(STOP_REASON_RUNTIME_GONE.into());
                         }
                         persist_hosted_session(&store, &record, "owner").unwrap();
+                        stage_fresh_assignment(&store, "claude:ada");
                         fake.live.borrow_mut().clear();
                         fake.launches.borrow_mut().clear();
                         fake.spawn_cwds.borrow_mut().clear();
@@ -18022,7 +18829,10 @@ mod tests {
             }
         }
 
-        for restart in [false, true] {
+        for restart in [false, true]
+            .into_iter()
+            .filter(|restart| !*restart || cfg!(target_os = "linux"))
+        {
             for supersede in [false, true] {
                 let home = TempDir::new().unwrap();
                 let cwd = home.path().canonicalize().unwrap();
@@ -18050,6 +18860,8 @@ mod tests {
                 };
                 let open = || hub.open_store().map_err(LifecycleError::from);
                 let mut env = runtime.inner.env(&cwd);
+                #[cfg(target_os = "linux")]
+                let _adapter = interactive_resume::fixture::install(&cwd);
                 if restart {
                     spin_up_with_store(
                         open().unwrap(),
@@ -18060,6 +18872,8 @@ mod tests {
                         Caller::Owner,
                     )
                     .unwrap();
+                    #[cfg(target_os = "linux")]
+                    interactive_resume::fixture::bind(&*open().unwrap(), "antigravity:ada");
                     runtime.inner.clear();
                 }
                 env.runtime = &runtime;
@@ -18198,6 +19012,7 @@ mod tests {
             persona: "ada".into(),
             discovered_id: "legacy-ada".into(),
             hosted: None,
+            selected_stream: None,
         };
         let unknown = hosted_record("unknown", "ada", STATUS_RUNNING, true);
         for (fixture, raw_vendor, matching, rejected) in cases {
@@ -19640,6 +20455,7 @@ mod tests {
             persona: "ada".into(),
             discovered_id: "claude:ada".into(),
             hosted: None,
+            selected_stream: None,
         };
         assert_eq!(target.keys(), vec!["claude:ada", "ada"]);
     }
@@ -19677,6 +20493,7 @@ mod tests {
             persona: "bad name".into(),
             discovered_id: "claude:Bad Name".into(),
             hosted: None,
+            selected_stream: None,
         };
         let mut cleared = Vec::new();
         let err = teardown_session(&store, &env, &target, "owner", Caller::Owner, |k| {
@@ -20375,9 +21192,10 @@ mod tests {
         let mut original = get_hosted_session_by_id(&store, "codex:fiona")
             .unwrap()
             .unwrap();
+        let native_id = "019d8f34-89cd-7e43-8a66-31f3b49788b7";
+        original.vendor_session_id = Some(native_id.into());
         original.launch_prerequisite_detail = Some("stale socket detail".into());
         persist_hosted_session(&store, &original, "owner").unwrap();
-        let native_id = "019d8f34-89cd-7e43-8a66-31f3b49788b7";
         let mut routes = RouteTable::default();
         routes.upsert(
             "fiona",
@@ -20600,28 +21418,7 @@ mod tests {
             csrf_token: Some("fixture-token".into()),
             agentapi_exe: None,
         };
-        let predecessor_route = route(&predecessor_server, predecessor_id);
         let successor_route = route(&successor_server, successor_id);
-        for candidate in [&predecessor_route, &successor_route] {
-            if let VendorRoute::Agy {
-                conversation_id,
-                ls_address,
-                csrf_token,
-                ..
-            } = candidate
-            {
-                assert!(
-                    fl_wire::identity::admit_agy_writable_endpoint(
-                        conversation_id,
-                        ls_address.as_deref(),
-                        csrf_token.as_deref(),
-                        "delete",
-                        Some(home.path()),
-                    )
-                    .is_ok()
-                );
-            }
-        }
         let mut routes = RouteTable::default();
         routes.upsert("ada", successor_route.clone(), At::from_unix_millis(10));
         let rpath = home.path().join(".cache/agent-bus/routes.json");
@@ -20675,18 +21472,11 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn teardown_of_agy_route_issues_delete_cascade_trajectory_against_language_server() {
-        use std::io::{Read, Write};
+    fn teardown_of_agy_route_preserves_native_history() {
         use std::net::TcpListener;
-        use std::sync::{Arc, Mutex};
-
         let store = MemStore::default();
         let home = TempDir::new().unwrap();
-        let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
-        let fake = FakeRuntime {
-            shared_events: Some(Arc::clone(&events)),
-            ..FakeRuntime::default()
-        };
+        let fake = FakeRuntime::default();
         let fake_env = fake.env(home.path());
         spin_up(
             &store,
@@ -20700,59 +21490,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let _native_lock = hold_agy_teardown_test_presence(home.path(), "conv-ada-cascade-159");
         let ls_addr = listener.local_addr().unwrap().to_string();
-        let captured_req = Arc::new(Mutex::new(String::new()));
-        let captured_srv = Arc::clone(&captured_req);
-        let events_srv = Arc::clone(&events);
         listener.set_nonblocking(true).unwrap();
-        let server_handle = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(3);
-            let mut stream = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(Instant::now() < deadline, "missing native archive request");
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(err) => panic!("cannot accept native archive request: {err}"),
-                }
-            };
-            {
-                let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(1500)));
-                let mut buf = [0u8; 4096];
-                let mut raw = Vec::new();
-                loop {
-                    match stream.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            raw.extend_from_slice(&buf[..n]);
-                            if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                                let headers = String::from_utf8_lossy(&raw[..hdr_end]);
-                                let content_len = headers
-                                    .lines()
-                                    .find_map(|line| {
-                                        let (k, v) = line.split_once(':')?;
-                                        k.trim()
-                                            .eq_ignore_ascii_case("content-length")
-                                            .then(|| v.trim().parse::<usize>().ok())
-                                            .flatten()
-                                    })
-                                    .unwrap_or(0);
-                                if raw.len() >= hdr_end + 4 + content_len {
-                                    break;
-                                }
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-                events_srv.lock().unwrap().push("delete_rpc");
-                *captured_srv.lock().unwrap() = String::from_utf8_lossy(&raw).to_string();
-                let _ = stream.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-                );
-            }
-        });
-
         let mut routes = RouteTable::default();
         let hosted = find_hosted_session(&store, &["antigravity:ada"])
             .unwrap()
@@ -20781,402 +21519,51 @@ mod tests {
         assert_eq!(out.status, "decommissioned");
         assert!(out.runtime_stopped);
         assert!(out.restore_source.is_some());
-        server_handle.join().unwrap();
         assert_eq!(
-            *events.lock().unwrap(),
-            vec!["delete_rpc", "runtime_kill"],
-            "DeleteCascadeTrajectory RPC must run before the runtime process is killed"
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
         );
-
-        let raw_http = captured_req.lock().unwrap().clone();
-        assert!(
-            raw_http.starts_with(
-                "POST /exa.language_server_pb.LanguageServerService/DeleteCascadeTrajectory HTTP/1.1"
-            ),
-            "expected DeleteCascadeTrajectory POST, got: {raw_http:?}"
-        );
-        let lower_http = raw_http.to_ascii_lowercase();
-        assert!(lower_http.contains("connect-protocol-version: 1"));
-        assert!(lower_http.contains("content-type: application/json"));
-        assert!(
-            lower_http.contains("x-codeium-csrf-token: csrf-secret-159"),
-            "expected CSRF token header in request: {raw_http:?}"
-        );
-        let body = raw_http
-            .split_once("\r\n\r\n")
-            .map(|(_, b)| b)
-            .unwrap_or("");
-        let parsed: serde_json::Value = serde_json::from_str(body).expect("JSON request body");
-        assert_eq!(
-            parsed.get("cascadeId").and_then(|v| v.as_str()),
-            Some("conv-ada-cascade-159")
-        );
-    }
-
-    #[test]
-    fn agy_delete_cascade_rpc_preserves_status_and_optional_csrf() {
-        use std::io::{BufRead, BufReader, Read, Write};
-        use std::net::TcpListener;
-        use std::time::{Duration, Instant};
-
-        let redirect = TcpListener::bind("127.0.0.1:0").unwrap();
-        redirect.set_nonblocking(true).unwrap();
-        let redirect_addr = redirect.local_addr().unwrap();
-        let cases = [
-            (
-                "202 Accepted",
-                Some("  fixture-token \t"),
-                Some("fixture-token"),
-                Ok(()),
-            ),
-            ("204 No Content", Some(" \t "), None, Ok(())),
-            ("307 Temporary Redirect", None, None, Err("HTTP 307")),
-            ("409 Conflict", None, None, Err("HTTP 409")),
-        ];
-
-        for (status, csrf, expected_csrf, expected_result) in cases {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = listener.local_addr().unwrap().to_string();
-            listener.set_nonblocking(true).unwrap();
-            let server = std::thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(3);
-                let mut stream = loop {
-                    match listener.accept() {
-                        Ok((stream, _)) => break stream,
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            assert!(Instant::now() < deadline, "missing teardown request");
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(error) => panic!("failed to accept teardown request: {error}"),
-                    }
-                };
-                stream.set_nonblocking(false).unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(1)))
-                    .unwrap();
-                let mut request = BufReader::new(&mut stream);
-                let mut line = String::new();
-                request.read_line(&mut line).unwrap();
-                assert_eq!(
-                    line,
-                    "POST /exa.language_server_pb.LanguageServerService/DeleteCascadeTrajectory HTTP/1.1\r\n"
-                );
-                let mut headers = std::collections::BTreeMap::new();
-                loop {
-                    line.clear();
-                    assert_ne!(
-                        request.read_line(&mut line).unwrap(),
-                        0,
-                        "incomplete headers"
-                    );
-                    if line == "\r\n" {
-                        break;
-                    }
-                    let (name, value) = line.split_once(':').unwrap();
-                    headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
-                }
-                assert_eq!(headers["content-type"], "application/json");
-                assert_eq!(headers["connect-protocol-version"], "1");
-                assert_eq!(
-                    headers.get("x-codeium-csrf-token").map(String::as_str),
-                    expected_csrf
-                );
-                let mut body = vec![0; headers["content-length"].parse().unwrap()];
-                request.read_exact(&mut body).unwrap();
-                assert_eq!(body, br#"{"cascadeId":"cascade-\"fixture\""}"#);
-
-                // A successful response does not require a readable body.
-                let body_length = if status.starts_with("202") { 10 } else { 0 };
-                write!(
-                    stream,
-                    "HTTP/1.1 {status}\r\nContent-Length: {body_length}\r\nLocation: http://{redirect_addr}/other\r\nConnection: close\r\n\r\n"
-                )
-                .unwrap();
-            });
-
-            let result = post_agy_delete_cascade_trajectory(&address, csrf, "cascade-\"fixture\"");
-            server.join().unwrap();
-            assert_eq!(result, expected_result.map_err(str::to_owned));
-            assert_eq!(
-                redirect.accept().unwrap_err().kind(),
-                std::io::ErrorKind::WouldBlock,
-                "teardown must not follow redirects"
-            );
-        }
-    }
-
-    #[test]
-    fn teardown_of_agy_route_logs_and_continues_when_language_server_is_missing_or_unreachable() {
-        let store = MemStore::default();
-        let home = TempDir::new().unwrap();
-        let env = env(&home);
-        spin_up(
-            &store,
-            &env,
-            &req("ada", "assistant", "antigravity"),
-            "owner",
-            Caller::Owner,
-        )
-        .unwrap();
-
-        let dead_addr = "127.0.0.1:1".to_string();
-
-        let err =
-            post_agy_delete_cascade_trajectory(&dead_addr, Some("csrf-dead"), "conv-ada-dead-159")
-                .expect_err("unreachable language server must return error for logging");
-        assert!(!err.is_empty());
-
-        let mut routes = RouteTable::default();
-        routes.upsert(
-            "ada",
-            VendorRoute::Agy {
-                conversation_id: "conv-ada-dead-159".into(),
-                ls_pid: None,
-                ls_address: Some(dead_addr),
-                csrf_token: Some("csrf-dead".into()),
-                agentapi_exe: None,
-            },
-            At::from_unix_millis(10),
-        );
-        let rpath = home.path().join(".cache/agent-bus/routes.json");
-        routes.save(Some(&rpath)).unwrap();
-
-        bind_agy_teardown_test_route(&store, "conv-ada-dead-159");
-        let target = SessionTarget::resolve(&store, "antigravity:ada", None).unwrap();
-        let out = teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {}).unwrap();
-        assert_eq!(out.status, "decommissioned");
         assert!(RouteTable::load(Some(&rpath)).get("ada").is_none());
-        let tombstones = fl_wire::identity::load_decommissioned_session_ids(Some(home.path()));
-        assert!(tombstones.contains("conv-ada-dead-159"));
-    }
-
-    #[test]
-    fn teardown_of_antigravity_session_delete_cascade_trajectory_refuses_non_loopback_addresses() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
-
-        for bad_addr in [
-            "10.0.0.5:1234".to_string(),
-            format!("10.0.0.5:{port}"),
-            "https://127.0.0.1:1234".to_string(),
-            format!("https://127.0.0.1:{port}"),
-            "https://localhost:1234".to_string(),
-            format!("https://localhost:{port}"),
-        ] {
-            let err = post_agy_delete_cascade_trajectory(
-                &bad_addr,
-                Some("csrf-secret-159"),
-                "conv-ada-non-loopback-159",
-            )
-            .expect_err("non-loopback or scheme-prefixed address must be refused");
-            assert!(
-                err.contains("non-loopback language-server address"),
-                "unexpected error for {bad_addr:?}: {err:?}"
-            );
-            assert!(
-                listener.accept().is_err(),
-                "no TCP request should be sent for {bad_addr:?}"
-            );
-        }
-
-        let store = MemStore::default();
-        let home = TempDir::new().unwrap();
-        let env = env(&home);
-        spin_up(
-            &store,
-            &env,
-            &req("ada", "assistant", "antigravity"),
-            "owner",
-            Caller::Owner,
-        )
-        .unwrap();
-
-        let mut routes = RouteTable::default();
-        routes.upsert(
-            "ada",
-            VendorRoute::Agy {
-                conversation_id: "conv-ada-non-loopback-159".into(),
-                ls_pid: None,
-                ls_address: Some(format!("https://127.0.0.1:{port}")),
-                csrf_token: Some("csrf-secret-159".into()),
-                agentapi_exe: None,
-            },
-            At::from_unix_millis(10),
-        );
-        let rpath = home.path().join(".cache/agent-bus/routes.json");
-        routes.save(Some(&rpath)).unwrap();
-
-        bind_agy_teardown_test_route(&store, "conv-ada-non-loopback-159");
-        let target = SessionTarget::resolve(&store, "antigravity:ada", None).unwrap();
-        let out = teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {}).unwrap();
-        assert_eq!(out.status, "decommissioned");
-        assert!(
-            listener.accept().is_err(),
-            "teardown must not dial non-loopback or scheme-prefixed LS address"
-        );
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn teardown_of_antigravity_session_bounds_delete_cascade_trajectory_loop_when_ls_stalls() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
+    fn unmanaged_antigravity_teardown_leaves_native_conversation_intact() {
         let store = MemStore::default();
         let home = TempDir::new().unwrap();
         let env = env(&home);
-        spin_up(
-            &store,
-            &env,
-            &req("ada", "assistant", "antigravity"),
-            "owner",
-            Caller::Owner,
-        )
-        .unwrap();
-
-        let mut rec = find_hosted_session(&store, &["antigravity:ada"])
-            .unwrap()
-            .unwrap();
-        rec.tombstone_ids = vec![
-            "conv-ada-stall-2".into(),
-            "conv-ada-stall-3".into(),
-            "conv-ada-stall-4".into(),
-        ];
-        persist_hosted_session(&store, &rec, "owner").unwrap();
-
+        let id = "conv-ada-unmanaged";
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let _native_lock = hold_agy_teardown_test_presence(home.path(), "conv-ada-stall-1");
         listener.set_nonblocking(true).unwrap();
-        let ls_addr = listener.local_addr().unwrap().to_string();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_srv = Arc::clone(&stop);
-        let accepted = Arc::new(AtomicUsize::new(0));
-        let accepted_srv = Arc::clone(&accepted);
-        let server_handle = std::thread::spawn(move || {
-            let mut held_streams = Vec::new();
-            while !stop_srv.load(Ordering::Relaxed) {
-                if let Ok((stream, _)) = listener.accept() {
-                    accepted_srv.fetch_add(1, Ordering::Relaxed);
-                    held_streams.push(stream);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-        });
-
+        let _presence = hold_agy_teardown_test_presence(home.path(), id);
         let mut routes = RouteTable::default();
         routes.upsert(
             "ada",
             VendorRoute::Agy {
-                conversation_id: "conv-ada-stall-1".into(),
+                conversation_id: id.into(),
                 ls_pid: None,
-                ls_address: Some(ls_addr),
-                csrf_token: Some("csrf-stall-159".into()),
+                ls_address: Some(listener.local_addr().unwrap().to_string()),
+                csrf_token: Some("fixture".into()),
                 agentapi_exe: None,
             },
             At::from_unix_millis(10),
         );
         let rpath = home.path().join(".cache/agent-bus/routes.json");
         routes.save(Some(&rpath)).unwrap();
-
-        bind_agy_teardown_test_route(&store, "conv-ada-stall-1");
-        let target = SessionTarget::resolve(&store, "antigravity:ada", None).unwrap();
-        let started = std::time::Instant::now();
-        let out = teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {}).unwrap();
-        let elapsed = started.elapsed();
-        stop.store(true, Ordering::Relaxed);
-        server_handle.join().unwrap();
-
-        assert_eq!(out.status, "decommissioned");
-        assert!(
-            elapsed < std::time::Duration::from_millis(3500),
-            "expected stalled LS teardown within 3.5s overall deadline, took {elapsed:?}"
-        );
+        let target =
+            SessionTarget::resolve(&store, id, Some((id.into(), Some("ada".into())))).unwrap();
+        assert!(target.hosted.is_none());
+        teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {}).unwrap();
+        assert!(RouteTable::load(Some(&rpath)).get("ada").is_none());
         assert_eq!(
-            accepted.load(Ordering::Relaxed),
-            1,
-            "loop must stop after the first stalled transport timeout"
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
         );
-    }
-
-    #[test]
-    fn teardown_of_agy_route_with_home_override_ignores_env_language_server() {
-        struct RestoreAgyEnv {
-            addr: Option<std::ffi::OsString>,
-            csrf: Option<std::ffi::OsString>,
-        }
-        impl Drop for RestoreAgyEnv {
-            fn drop(&mut self) {
-                // SAFETY: caller holds `with_probe_lock`.
-                unsafe {
-                    match &self.addr {
-                        Some(v) => std::env::set_var("ANTIGRAVITY_LS_ADDRESS", v),
-                        None => std::env::remove_var("ANTIGRAVITY_LS_ADDRESS"),
-                    }
-                    match &self.csrf {
-                        Some(v) => std::env::set_var("ANTIGRAVITY_CSRF_TOKEN", v),
-                        None => std::env::remove_var("ANTIGRAVITY_CSRF_TOKEN"),
-                    }
-                }
-            }
-        }
-
-        crate::direct_quota::with_probe_lock(|| {
-            let _restore = RestoreAgyEnv {
-                addr: std::env::var_os("ANTIGRAVITY_LS_ADDRESS"),
-                csrf: std::env::var_os("ANTIGRAVITY_CSRF_TOKEN"),
-            };
-
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let env_addr = listener.local_addr().unwrap().to_string();
-            // SAFETY: serialized by `with_probe_lock` and restored on drop.
-            unsafe {
-                std::env::set_var("ANTIGRAVITY_LS_ADDRESS", &env_addr);
-                std::env::set_var("ANTIGRAVITY_CSRF_TOKEN", "csrf-env-159");
-            }
-
-            let store = MemStore::default();
-            let home = TempDir::new().unwrap();
-            let env = env(&home);
-            spin_up(
-                &store,
-                &env,
-                &req("ada", "assistant", "antigravity"),
-                "owner",
-                Caller::Owner,
-            )
-            .unwrap();
-
-            let mut routes = RouteTable::default();
-            routes.upsert(
-                "ada",
-                VendorRoute::Agy {
-                    conversation_id: "conv-ada-no-addr-159".into(),
-                    ls_pid: None,
-                    ls_address: None,
-                    csrf_token: None,
-                    agentapi_exe: None,
-                },
-                At::from_unix_millis(10),
-            );
-            let rpath = home.path().join(".cache/agent-bus/routes.json");
-            routes.save(Some(&rpath)).unwrap();
-
-            bind_agy_teardown_test_route(&store, "conv-ada-no-addr-159");
-            let target = SessionTarget::resolve(&store, "antigravity:ada", None).unwrap();
-            let out =
-                teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {}).unwrap();
-            assert_eq!(out.status, "decommissioned");
-            assert!(
-                listener.accept().is_err(),
-                "home_override must not fall back to ANTIGRAVITY_LS_ADDRESS"
-            );
-        });
     }
 
     #[test]
     fn claude_spin_up_restart_and_teardown_route_through_vendor_host_adapter_with_session_uuid() {
+        let _registration = script_registration();
         use fl_core::vendor_adapter::{
             Adapter, AttachOrResumeRequest, ConfigEffectiveScope, Launch, Session, TeardownOutcome,
             TeardownTarget, VendorAdapterError, VendorConfigSpec, VendorHostAdapter,
@@ -22238,6 +22625,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             fake.live.borrow_mut().clear();
+            stage_fresh_assignment(&store, &id);
             restart_hosted_session(&store, &env, &id, "owner").unwrap();
             let launches = fake.launches.borrow();
             let launch = launches.last().unwrap().1.as_ref().unwrap();
@@ -22823,6 +23211,7 @@ mod tests {
         let mut prev_gen = g1.clone();
         for _ in 0..70 {
             fake.clear();
+            stage_fresh_assignment(&store2, "claude:ada");
             let restarted = restart_hosted_session(&store2, &env, "claude:ada", "owner").unwrap();
             let cur_gen = restarted.record.hydration_generation.clone().unwrap();
             assert!(prev_gen < cur_gen, "expected {prev_gen} < {cur_gen}");
@@ -22992,6 +23381,7 @@ mod tests {
         // Restart from `decommissioning` when runtime died: M3 persists running record before spawn
         // so early ack during `spawn` passes `fence_hydration_register` and promotes RestartResponse.
         early_rt.inner.clear();
+        stage_fresh_assignment(&early_store, "claude:ada");
         let restarted =
             restart_hosted_session(&early_store, &early_env, "claude:ada", "owner").unwrap();
         assert!(restarted.record.runtime_spawned);
@@ -23297,6 +23687,80 @@ mod tests {
         );
     }
 
+    /// Set up a deliberate fresh assignment when a test exercises new-launch behavior.
+    pub(super) fn stage_fresh_assignment<S: StateStore + AgentRegistry>(store: &S, id: &str) {
+        let Some(persona) = id.strip_prefix("claude:") else {
+            return;
+        };
+        let agent = store.agent_by_name(persona).unwrap().unwrap();
+        stage_recast_guidance(store, &agent, &agent.project, &agent.role, "owner").unwrap();
+    }
+
+    thread_local! {
+        static SCRIPT_REGISTRATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(super) struct ScriptRegistration;
+    impl Drop for ScriptRegistration {
+        fn drop(&mut self) {
+            SCRIPT_REGISTRATION.set(false);
+        }
+    }
+
+    /// Only positive recovery fixtures simulate the hook. The actual route reader
+    /// must still verify the ID, generation, process and timestamp.
+    pub(super) fn scripted_resume_enabled() -> bool {
+        SCRIPT_REGISTRATION.get()
+    }
+
+    pub(super) fn script_registration() -> ScriptRegistration {
+        SCRIPT_REGISTRATION.set(true);
+        ScriptRegistration
+    }
+
+    // Parallel tests spawn CLI fixtures below the test runner. Give each fake
+    // launch its worker's own live /proc identity so those unrelated children
+    // cannot be selected when resolving the leader to a vendor process.
+    pub(super) fn fixture_pid() -> u32 {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: gettid has no arguments and always returns the calling thread's ID.
+            unsafe { libc::gettid() as u32 }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::process::id()
+        }
+    }
+
+    pub(super) fn register_scripted_resume(
+        env: &LifecycleEnv<'_>,
+        hosted: &str,
+        persona: &str,
+        sid: &str,
+        generation: &str,
+    ) {
+        if !SCRIPT_REGISTRATION.get() {
+            return;
+        }
+        let path = env.route_files().primary();
+        let mut routes = RouteTable::load(Some(&path));
+        routes.upsert_explicit_with_meta(
+            persona,
+            VendorRoute::Claude {
+                pid: fixture_pid(),
+                session_id: sid.into(),
+                socket_path: path.with_extension("sock"),
+                key_path: None,
+            },
+            stamp::now(),
+            Some(hosted.into()),
+            Some(generation.into()),
+            false,
+        );
+        routes.save(Some(&path)).unwrap();
+    }
+
     pub(super) fn write_claude_transcript(
         home: &Path,
         archived: bool,
@@ -23369,7 +23833,7 @@ mod tests {
         ));
         record.cwd = Some(home.display().to_string());
         record.vendor_session_id = Some("4932fd65-2e3c-44b6-bbd9-18fd9c343c0b".into());
-        record.hydration_generation = Some("4932fd65-2e3c-44b6-bbd9-18fd9c343c0c".into());
+        record.hydration_generation = Some(next_hydration_generation());
         record
     }
 
@@ -23450,9 +23914,15 @@ mod tests {
         assert!(runtime.presence_calls.borrow().is_empty());
         assert!(runtime.hosted_exit_lookups.borrow().is_empty());
 
+        #[cfg(target_os = "linux")]
+        let _adapter = interactive_resume::fixture::install(home.path());
         record.launch_permission = None;
         persist_hosted_session(&store, &record, "test").unwrap();
         let restarted = reconcile_and_respawn_hosted_sessions(&store, &env).unwrap();
+        if !cfg!(target_os = "linux") {
+            assert!(restarted.is_empty());
+            return;
+        }
         assert_eq!(restarted.len(), 1);
         assert_eq!(restarted[0].record.session_id, record.session_id);
         assert!(restarted[0].runtime_live);
@@ -23463,6 +23933,7 @@ mod tests {
     /// resumes with the same per-session `--settings` rules as the spin-up, once.
     #[test]
     fn claude_resume_launches_with_the_stored_permission() {
+        let _registration = script_registration();
         use fl_core::permissions::{
             Capability, Effect, LaunchPermission, Pattern, PermissionPolicy, Posture,
             SandboxChoice, UnenforcedDefaults,
@@ -23521,6 +23992,7 @@ mod tests {
     #[test]
     fn claude_resume_happy_path_on_restart_and_stopped_spin_up_preserves_identity_and_sends_notice()
     {
+        let _registration = script_registration();
         use fl_core::ferrowire::WireFilter;
         use fl_core::store::MessageStore;
 
@@ -23636,7 +24108,7 @@ mod tests {
         table.upsert(
             "ada",
             VendorRoute::Claude {
-                pid: std::process::id(),
+                pid: fixture_pid(),
                 session_id: sid.clone(),
                 socket_path: home.path().join("claude.sock"),
                 key_path: None,
@@ -23677,6 +24149,7 @@ mod tests {
 
     #[test]
     fn claude_resume_sigkill_mid_tool_call_repairs_only_torn_tail_and_preserves_bridge_session() {
+        let _registration = script_registration();
         let store = MemStore::default();
         let home = TempDir::new().unwrap();
         let fake = FakeRuntime::default();
@@ -23735,7 +24208,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_resume_fallback_ladder_covers_all_reasons_and_emits_lifecycle_notices() {
+    fn claude_resume_holds_ineligible_sessions_and_only_recasts_explicitly() {
         // 1. unconfirmed_hydration
         {
             let store = MemStore::default();
@@ -23759,23 +24232,13 @@ mod tests {
             write_claude_transcript(home.path(), false, &sid1, "claude-opus-5-5", 10_000, false);
 
             fake.clear();
-            let restarted = restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap();
-            assert_ne!(
-                restarted.record.vendor_session_id.as_deref(),
-                Some(sid1.as_str())
-            );
-            assert_ne!(
-                restarted.record.hydration_generation.as_deref(),
-                Some(g1.as_str())
-            );
-            assert!(
-                restarted
-                    .warnings
-                    .iter()
-                    .any(|w| w.contains("unconfirmed_hydration")),
-                "expected unconfirmed_hydration notice in {:?}",
-                restarted.warnings
-            );
+            let error = restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap_err();
+            assert!(error.to_string().contains("unconfirmed_hydration"));
+            let held = find_hosted_session(&store, &["claude:ada"])
+                .unwrap()
+                .unwrap();
+            assert_eq!(held.vendor_session_id.as_deref(), Some(sid1.as_str()));
+            assert_eq!(held.hydration_generation.as_deref(), Some(g1.as_str()));
         }
 
         // 1b. missing_or_tombstoned_session_id (both missing None and tombstoned session_id)
@@ -23812,53 +24275,46 @@ mod tests {
             persist_hosted_session(&store, &rec, "owner").unwrap();
 
             fake.clear();
-            let restarted = restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap();
-            assert_ne!(
-                restarted.record.vendor_session_id.as_deref(),
-                Some(sid1.as_str())
-            );
+            let before = find_hosted_session(&store, &["claude:ada"])
+                .unwrap()
+                .unwrap();
+            fake.launches.borrow_mut().clear();
+            let err = restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap_err();
             assert!(
-                restarted.record.vendor_session_id.is_some(),
-                "fresh vendor_session_id must be minted on fallback"
+                err.to_string().contains("missing_or_tombstoned_session_id"),
+                "{err}"
             );
-            assert!(
-                restarted
-                    .warnings
-                    .iter()
-                    .any(|w| w.contains("missing_or_tombstoned_session_id")),
-                "expected missing_or_tombstoned_session_id (is_tombstoned={is_tombstoned}) notice in {:?}",
-                restarted.warnings
+            let held = find_hosted_session(&store, &["claude:ada"])
+                .unwrap()
+                .unwrap();
+            assert_eq!(held.vendor_session_id, before.vendor_session_id);
+            assert_eq!(held.hydration_generation, before.hydration_generation);
+            assert_eq!(held.tombstone_ids, before.tombstone_ids);
+            assert_eq!(
+                held.stop_reason.as_deref(),
+                Some(STOP_REASON_CONTINUITY_HELD)
             );
             assert!(
                 store
                     .get_state_by_key(
                         &StateScope::Workspace,
                         StateConcern::Runtime,
-                        &hydration_ack_slug(&g1),
+                        &hydration_ack_slug(&g1)
                     )
                     .unwrap()
-                    .is_none(),
-                "hydration-ack-<G1> must be pruned on missing_or_tombstoned_session_id fallback"
+                    .is_some()
             );
-            if is_tombstoned {
-                // Re-spinning a non-decommissioned record must also preserve tombstone_ids.
-                let respun = spin_up(
-                    &store,
-                    &env,
-                    &req("ada", "assistant", "claude"),
-                    "owner",
-                    Caller::Owner,
-                )
-                .unwrap();
-                let after = find_hosted_session(&store, &[&respun.session_id])
-                    .unwrap()
-                    .unwrap();
-                assert!(
-                    after.tombstone_ids.contains(&sid1),
-                    "spin_up on non-decommissioned record must preserve tombstone_ids, got {:?}",
-                    after.tombstone_ids
-                );
-            }
+            assert!(fake.launches.borrow().is_empty());
+            let err = spin_up(
+                &store,
+                &env,
+                &req("ada", "assistant", "claude"),
+                "owner",
+                Caller::Owner,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("missing_or_tombstoned_session_id"));
+            assert!(fake.launches.borrow().is_empty());
         }
 
         // 2. missing_or_archived_transcript (transcript only in .claude/archived/)
@@ -23885,30 +24341,36 @@ mod tests {
             write_claude_transcript(home.path(), true, &sid1, "claude-opus-5-5", 10_000, false);
 
             fake.clear();
-            let restarted = restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap();
-            assert_ne!(
-                restarted.record.vendor_session_id.as_deref(),
-                Some(sid1.as_str())
-            );
+            let before = find_hosted_session(&store, &["claude:ada"])
+                .unwrap()
+                .unwrap();
+            fake.launches.borrow_mut().clear();
+            let err = restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap_err();
             assert!(
-                restarted
-                    .warnings
-                    .iter()
-                    .any(|w| w.contains("missing_or_archived_transcript")),
-                "expected missing_or_archived_transcript notice in {:?}",
-                restarted.warnings
+                err.to_string().contains("missing_or_archived_transcript"),
+                "{err}"
+            );
+            let held = find_hosted_session(&store, &["claude:ada"])
+                .unwrap()
+                .unwrap();
+            assert_eq!(held.vendor_session_id, before.vendor_session_id);
+            assert_eq!(held.hydration_generation, before.hydration_generation);
+            assert_eq!(held.tombstone_ids, before.tombstone_ids);
+            assert_eq!(
+                held.stop_reason.as_deref(),
+                Some(STOP_REASON_CONTINUITY_HELD)
             );
             assert!(
                 store
                     .get_state_by_key(
                         &StateScope::Workspace,
                         StateConcern::Runtime,
-                        &hydration_ack_slug(&g1),
+                        &hydration_ack_slug(&g1)
                     )
                     .unwrap()
-                    .is_none(),
-                "hydration-ack-<G1> must be pruned on missing_or_archived_transcript fallback"
+                    .is_some()
             );
+            assert!(fake.launches.borrow().is_empty());
         }
 
         // 3. empty_or_unparseable_transcript (0 turns)
@@ -23937,30 +24399,36 @@ mod tests {
             std::fs::write(proj_dir.join(format!("{sid1}.jsonl")), "").unwrap();
 
             fake.clear();
-            let restarted = restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap();
-            assert_ne!(
-                restarted.record.vendor_session_id.as_deref(),
-                Some(sid1.as_str())
-            );
+            let before = find_hosted_session(&store, &["claude:ada"])
+                .unwrap()
+                .unwrap();
+            fake.launches.borrow_mut().clear();
+            let err = restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap_err();
             assert!(
-                restarted
-                    .warnings
-                    .iter()
-                    .any(|w| w.contains("empty_or_unparseable_transcript")),
-                "expected empty_or_unparseable_transcript notice in {:?}",
-                restarted.warnings
+                err.to_string().contains("empty_or_unparseable_transcript"),
+                "{err}"
+            );
+            let held = find_hosted_session(&store, &["claude:ada"])
+                .unwrap()
+                .unwrap();
+            assert_eq!(held.vendor_session_id, before.vendor_session_id);
+            assert_eq!(held.hydration_generation, before.hydration_generation);
+            assert_eq!(held.tombstone_ids, before.tombstone_ids);
+            assert_eq!(
+                held.stop_reason.as_deref(),
+                Some(STOP_REASON_CONTINUITY_HELD)
             );
             assert!(
                 store
                     .get_state_by_key(
                         &StateScope::Workspace,
                         StateConcern::Runtime,
-                        &hydration_ack_slug(&g1),
+                        &hydration_ack_slug(&g1)
                     )
                     .unwrap()
-                    .is_none(),
-                "hydration-ack-<G1> must be pruned on empty_or_unparseable_transcript fallback"
+                    .is_some()
             );
+            assert!(fake.launches.borrow().is_empty());
         }
 
         // 4. context_over_cap (model-relative: 388,396 fails on claude-opus-4-1 200k window,
@@ -23986,31 +24454,33 @@ mod tests {
             write_claude_transcript(home.path(), false, &sid1, model, tokens, false);
 
             fake.clear();
-            let restarted = restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap();
-            assert_ne!(
-                restarted.record.vendor_session_id.as_deref(),
-                Some(sid1.as_str()),
-                "{model} at {tokens} tokens must refuse resume"
-            );
-            assert!(
-                restarted
-                    .warnings
-                    .iter()
-                    .any(|w| w.contains("context_over_cap")),
-                "expected context_over_cap notice for {model} at {tokens} tokens in {:?}",
-                restarted.warnings
+            let before = find_hosted_session(&store, &["claude:ada"])
+                .unwrap()
+                .unwrap();
+            fake.launches.borrow_mut().clear();
+            let err = restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap_err();
+            assert!(err.to_string().contains("context_over_cap"), "{err}");
+            let held = find_hosted_session(&store, &["claude:ada"])
+                .unwrap()
+                .unwrap();
+            assert_eq!(held.vendor_session_id, before.vendor_session_id);
+            assert_eq!(held.hydration_generation, before.hydration_generation);
+            assert_eq!(held.tombstone_ids, before.tombstone_ids);
+            assert_eq!(
+                held.stop_reason.as_deref(),
+                Some(STOP_REASON_CONTINUITY_HELD)
             );
             assert!(
                 store
                     .get_state_by_key(
                         &StateScope::Workspace,
                         StateConcern::Runtime,
-                        &hydration_ack_slug(&g1),
+                        &hydration_ack_slug(&g1)
                     )
                     .unwrap()
-                    .is_none(),
-                "hydration-ack-<G1> must be pruned on context_over_cap fallback"
+                    .is_some()
             );
+            assert!(fake.launches.borrow().is_empty());
         }
 
         // 5. recast_guidance_staged
@@ -24062,11 +24532,11 @@ mod tests {
                     )
                     .unwrap()
                     .is_none(),
-                "hydration-ack-<G1> must be pruned on recast_guidance_staged fallback"
+                "hydration-ack-<G1> must be pruned on explicit recast"
             );
         }
 
-        // 6. resume_launch_did_not_survive (--resume exits immediately, retries once with fresh UUIDv7 + G2)
+        // 6. resume_launch_did_not_survive (an early exit must preserve the original binding)
         {
             let store = MemStore::default();
             let home = TempDir::new().unwrap();
@@ -24093,51 +24563,45 @@ mod tests {
             fake.launches.borrow_mut().clear();
             fake.vanish_once_windows.borrow_mut().push("claude".into());
 
-            let restarted = restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap();
+            let before = find_hosted_session(&store, &["claude:ada"])
+                .unwrap()
+                .unwrap();
+            fake.launches.borrow_mut().clear();
+            let err = restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap_err();
             assert!(
-                restarted.record.runtime_spawned,
-                "fallback fresh launch must survive"
+                err.to_string().contains("resume_launch_did_not_survive"),
+                "{err}"
             );
-            let sid2 = restarted.record.vendor_session_id.clone().unwrap();
-            let g2 = restarted.record.hydration_generation.clone().unwrap();
-            assert_ne!(sid2, sid1, "fallback must mint fresh vendor_session_id");
-            assert_ne!(g2, g1, "fallback must mint fresh hydration_generation");
+            let held = find_hosted_session(&store, &["claude:ada"])
+                .unwrap()
+                .unwrap();
+            assert_eq!(held.vendor_session_id, before.vendor_session_id);
+            assert_eq!(held.hydration_generation, before.hydration_generation);
+            assert_eq!(held.tombstone_ids, before.tombstone_ids);
             assert_eq!(
-                restarted.record.hydration_status,
-                HydrationStatus::Unconfirmed
+                held.stop_reason.as_deref(),
+                Some(STOP_REASON_CONTINUITY_HELD)
             );
             assert!(
                 store
                     .get_state_by_key(
                         &StateScope::Workspace,
                         StateConcern::Runtime,
-                        &hydration_ack_slug(&g1),
+                        &hydration_ack_slug(&g1)
                     )
                     .unwrap()
-                    .is_none(),
-                "hydration-ack-<G1> must be pruned when --resume fails launch_survived"
+                    .is_some()
             );
+            let launches = fake.launches.borrow();
+            assert_eq!(launches.len(), 1);
             assert!(
-                restarted
-                    .warnings
-                    .iter()
-                    .any(|w| w.contains("resume_launch_did_not_survive")),
-                "expected resume_launch_did_not_survive notice in {:?}",
-                restarted.warnings
-            );
-            let launches = fake.launches.borrow().clone();
-            assert_eq!(
-                launches.len(),
-                2,
-                "expected 1st spawn (--resume) + 2nd spawn (fresh --session-id)"
-            );
-            let first_argv = &launches[0].1.as_ref().unwrap().argv;
-            let second_argv = &launches[1].1.as_ref().unwrap().argv;
-            assert!(first_argv.windows(2).any(|w| w == ["--resume", &sid1]));
-            assert!(!second_argv.iter().any(|a| a == "--resume"));
-            assert!(
-                second_argv.last().is_some_and(|p| p.contains(&g2)),
-                "retry fresh launch must pass hydration prompt with new generation {g2}: {second_argv:?}"
+                launches[0]
+                    .1
+                    .as_ref()
+                    .unwrap()
+                    .argv
+                    .windows(2)
+                    .any(|w| w == ["--resume", &sid1])
             );
         }
     }
@@ -24145,6 +24609,7 @@ mod tests {
     #[test]
     fn claude_clear_route_sync_updates_vendor_session_id_and_ignores_tombstoned_and_foreign_routes()
     {
+        let _registration = script_registration();
         let store = MemStore::default();
         let home = TempDir::new().unwrap();
         let fake = FakeRuntime::default();
@@ -24293,6 +24758,29 @@ mod tests {
 
         fake.clear();
         fake.launches.borrow_mut().clear();
+        // A failed or unverified resume must not mistake another registration for /clear.
+        for marker in [
+            ClaudeResumeState {
+                resume_failed: true,
+                ..Default::default()
+            },
+            ClaudeResumeState {
+                resume_unconfirmed_session_id: Some(old_sid.clone()),
+                ..Default::default()
+            },
+        ] {
+            save_claude_resume_state(&store, &probe_rec.session_id, &marker, "owner").unwrap();
+            assert!(!sync_claude_vendor_session_id_from_route(
+                &store,
+                &env,
+                &mut probe_rec
+            ));
+            assert_eq!(
+                probe_rec.vendor_session_id.as_deref(),
+                Some(old_sid.as_str())
+            );
+        }
+        delete_claude_resume_state(&store, &probe_rec.session_id);
         assert!(
             sync_claude_vendor_session_id_from_route(&store, &env, &mut probe_rec),
             "Minor #5: matching dead-PID route must be adopted once unit Ada is stopped"
@@ -24394,6 +24882,335 @@ mod tests {
         }
     }
 
+    fn resume_stream() -> fl_host_proto::StreamId {
+        fl_host_proto::StreamId {
+            host: fl_host_proto::HostInstance::new([1; 16]),
+            session: fl_host_proto::SessionId::new("Ada").unwrap(),
+            epoch: fl_host_proto::SessionEpoch(1),
+        }
+    }
+
+    #[test]
+    fn resume_proof_rechecks_confirmed_launch_on_store_reopen() {
+        #[derive(Clone, Copy, Debug)]
+        enum Change {
+            None,
+            Stream,
+            Pid,
+            Birth,
+            Registration,
+        }
+        let _registration = script_registration();
+        for spin in [false, true] {
+            for change in [
+                Change::None,
+                Change::Stream,
+                Change::Pid,
+                Change::Birth,
+                Change::Registration,
+            ] {
+                let store = MemStore::default();
+                let home = TempDir::new().unwrap();
+                let fake = FakeRuntime::default();
+                let env = fake.env(home.path());
+                let request = req("ada", "assistant", "claude");
+                let spun = spin_up(&store, &env, &request, "owner", Caller::Owner).unwrap();
+                let id = &spun.session_id;
+                let generation = spun.hydration_generation.as_deref().unwrap();
+                let sid = get_hosted_session_by_id(&store, id)
+                    .unwrap()
+                    .unwrap()
+                    .vendor_session_id
+                    .unwrap();
+                assert!(
+                    record_hydration_ack(&store, "ada", true, Some(generation), Some(id)).unwrap()
+                );
+                write_claude_transcript(home.path(), false, &sid, "claude-opus-5-5", 10_000, false);
+                fake.clear();
+                *fake.owned_stream.borrow_mut() = Some(resume_stream());
+                let mut reopened = false;
+                let reopen = || {
+                    let state = read_claude_resume_state(&store, id)?;
+                    if state.in_survival_window {
+                        assert!(!reopened);
+                        reopened = true;
+                        let mut pinned = get_hosted_session_by_id(&store, id)?.unwrap();
+                        assert!(live_resume_registered(
+                            &env,
+                            "Ada",
+                            Some(&resume_stream()),
+                            &pinned,
+                            state.resume_launched_at_ms.unwrap()
+                        ));
+                        match change {
+                            Change::None => (),
+                            Change::Stream => {
+                                fake.owned_stream.borrow_mut().as_mut().unwrap().epoch.0 += 1
+                            }
+                            Change::Pid => fake.set_unit_pid("Ada", fixture_pid() + 1),
+                            Change::Birth => {
+                                pinned.pid_start_time = Some(pinned.pid_start_time.unwrap() + 1);
+                                persist_hosted_session(&store, &pinned, "test")?;
+                            }
+                            Change::Registration => {
+                                std::fs::remove_file(env.route_files().primary()).unwrap()
+                            }
+                        }
+                    }
+                    Ok(&store)
+                };
+                let result = if spin {
+                    spin_up_with_store(&store, reopen, &env, &request, "owner", Caller::Owner)
+                        .map(|_| ())
+                } else {
+                    restart_hosted_session_with_store(&store, reopen, &env, id, "owner").map(|_| ())
+                };
+                assert!(reopened);
+                let state = read_claude_resume_state(&store, id).unwrap();
+                assert!(!state.in_survival_window);
+                if matches!(change, Change::None) {
+                    result.unwrap();
+                    assert!(state.resume_unconfirmed_session_id.is_none());
+                } else {
+                    assert!(
+                        result.unwrap_err().to_string().contains("pending exact"),
+                        "{change:?} spin={spin}"
+                    );
+                    assert_eq!(state.resume_unconfirmed_session_id.as_ref(), Some(&sid));
+                    assert!(fake.is_live("Ada"));
+                    assert_eq!(
+                        get_hosted_session_by_id(&store, id).unwrap().unwrap().pid,
+                        Some(fixture_pid())
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resume_proof_rejects_same_conversation_on_a_replacement_stream() {
+        let _registration = script_registration();
+        for spin in [false, true] {
+            let store = MemStore::default();
+            let home = TempDir::new().unwrap();
+            let fake = std::rc::Rc::new(FakeRuntime::default());
+            let env = fake.env(home.path());
+            let request = req("ada", "assistant", "claude");
+            let spun = spin_up(&store, &env, &request, "owner", Caller::Owner).unwrap();
+            let id = &spun.session_id;
+            let generation = spun.hydration_generation.as_deref().unwrap();
+            let sid = get_hosted_session_by_id(&store, id)
+                .unwrap()
+                .unwrap()
+                .vendor_session_id
+                .unwrap();
+            assert!(record_hydration_ack(&store, "ada", true, Some(generation), Some(id)).unwrap());
+            write_claude_transcript(home.path(), false, &sid, "claude-opus-5-5", 10_000, false);
+            fake.clear();
+            *fake.owned_stream.borrow_mut() = Some(resume_stream());
+            let runtime = fake.clone();
+            TEST_CLAUDE_RESUME_WATCH_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    runtime.owned_stream.borrow_mut().as_mut().unwrap().epoch.0 += 1;
+                }));
+            });
+            let result = if spin {
+                spin_up(&store, &env, &request, "owner", Caller::Owner).map(|_| ())
+            } else {
+                restart_hosted_session(&store, &env, id, "owner").map(|_| ())
+            };
+            TEST_CLAUDE_RESUME_WATCH_HOOK.with(|hook| *hook.borrow_mut() = None);
+            assert_eq!(fake.owned_stream.borrow().as_ref().unwrap().epoch.0, 2);
+            assert!(
+                result.is_err(),
+                "replacement must not confirm resume: spin={spin}"
+            );
+            assert!(fake.is_live("Ada"));
+            // A replacement before the first PID lookup must also fail to pin.
+            let mut stale = get_hosted_session_by_id(&store, id).unwrap().unwrap();
+            pin_resume_process(&env, "Ada", Some(&resume_stream()), &mut stale);
+            assert_eq!(
+                (stale.runtime_leader_pid, stale.pid, stale.pid_start_time),
+                (None, None, None)
+            );
+            reconcile_dead_hosted_sessions(&store, &env, "test").unwrap();
+            assert_eq!(
+                read_claude_resume_state(&store, id)
+                    .unwrap()
+                    .resume_unconfirmed_session_id,
+                Some(sid)
+            );
+            let retry = restart_hosted_session(&store, &env, id, "owner").unwrap_err();
+            assert!(retry.to_string().contains("pending exact"));
+        }
+    }
+
+    #[test]
+    fn resume_proof_rollback_never_stops_a_replacement_in_the_same_slot() {
+        for spin in [false, true] {
+            let store = std::rc::Rc::new(MemStore::default());
+            let home = TempDir::new().unwrap();
+            let fake = std::rc::Rc::new(FakeRuntime::default());
+            let env = fake.env(home.path());
+            let request = req("ada", "assistant", "claude");
+            let spun = spin_up(&*store, &env, &request, "owner", Caller::Owner).unwrap();
+            let id = &spun.session_id;
+            let generation = spun.hydration_generation.as_deref().unwrap();
+            let sid = get_hosted_session_by_id(&*store, id)
+                .unwrap()
+                .unwrap()
+                .vendor_session_id
+                .unwrap();
+            assert!(
+                record_hydration_ack(&*store, "ada", true, Some(generation), Some(id)).unwrap()
+            );
+            write_claude_transcript(home.path(), false, &sid, "claude-opus-5-5", 10_000, false);
+            fake.clear();
+            *fake.owned_stream.borrow_mut() = Some(resume_stream());
+            let successor = uuid::Uuid::now_v7().to_string();
+            let replacement = successor.clone();
+            let other = store.clone();
+            let runtime = fake.clone();
+            TEST_CLAUDE_RESUME_WATCH_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let mut record = get_hosted_session_by_id(&*other, "claude:ada")
+                        .unwrap()
+                        .unwrap();
+                    record.vendor_session_id = Some(replacement.clone());
+                    persist_hosted_session(&*other, &record, "test").unwrap();
+                    runtime.clear();
+                    runtime.owned_stream.borrow_mut().as_mut().unwrap().epoch.0 += 1;
+                    assert!(runtime.spawn("Ada", "claude", None, None, "claude:ada"));
+                }));
+            });
+            let err = if spin {
+                spin_up(&*store, &env, &request, "owner", Caller::Owner).unwrap_err()
+            } else {
+                restart_hosted_session(&*store, &env, id, "owner").unwrap_err()
+            };
+            TEST_CLAUDE_RESUME_WATCH_HOOK.with(|hook| *hook.borrow_mut() = None);
+            assert!(err.to_string().contains("changed during survival"), "{err}");
+            assert!(fake.is_live("Ada"), "the successor still owns the slot");
+            assert_eq!(
+                get_hosted_session_by_id(&*store, id)
+                    .unwrap()
+                    .unwrap()
+                    .vendor_session_id,
+                Some(successor)
+            );
+        }
+    }
+
+    #[test]
+    fn resume_proof_requires_exact_hook_and_process_birth() {
+        let home = TempDir::new().unwrap();
+        let fake = FakeRuntime::default();
+        let env = fake.env(home.path());
+        let pid = fixture_pid();
+        let birth = fl_wire::identity::proc_start_time_ticks(pid).unwrap();
+        let sid = uuid::Uuid::now_v7().to_string();
+        let generation = next_hydration_generation();
+        let path = env.route_files().primary();
+        let _script = script_registration();
+        register_scripted_resume(&env, "claude:ada", "ada", &sid, &generation);
+        let mut routes = RouteTable::load(Some(&path));
+        let confirmed = || {
+            claude_route_confirmed_for_session(
+                &env,
+                "ada",
+                "claude:ada",
+                &sid,
+                Some(&generation),
+                Some((pid, birth)),
+                1,
+            )
+        };
+        assert!(confirmed());
+        let saved = routes.entries["ada"].clone();
+        let mut variants = vec![saved.clone(); 7];
+        variants[0].explicit = false;
+        variants[1].registered_hosted_native_id = None;
+        variants[2].pid_start_time = None;
+        variants[3].pid_start_time = Some(birth + 1);
+        variants[4].updated_at = At::from_unix_millis(0);
+        variants[5].registered_hosted_native_id = Some(uuid::Uuid::now_v7().to_string());
+        let (other, _) = fl_wire::identity::proc_ppid_and_start_time(pid).unwrap();
+        if let VendorRoute::Claude { pid, .. } = &mut variants[6].route {
+            *pid = other;
+        }
+        variants[6].pid_start_time = fl_wire::identity::proc_start_time_ticks(other);
+        assert!(variants[6].pid_start_time.is_some());
+        for invalid in variants {
+            routes.entries.insert("ada".into(), invalid);
+            routes.save(Some(&path)).unwrap();
+            assert!(
+                !confirmed(),
+                "incomplete registration must not confirm a resume"
+            );
+        }
+    }
+
+    #[test]
+    fn resume_proof_late_hook_reattaches_without_new_hydration() {
+        for retry_spin_up in [false, true] {
+            let store = MemStore::default();
+            let home = TempDir::new().unwrap();
+            let fake = FakeRuntime::default();
+            fake.set_unit_pid("Ada", fixture_pid());
+            let env = fake.env(home.path());
+            let request = req("ada", "assistant", "claude");
+            let spun = spin_up(&store, &env, &request, "owner", Caller::Owner).unwrap();
+            let id = &spun.session_id;
+            let generation = spun.hydration_generation.as_deref().unwrap();
+            let sid = get_hosted_session_by_id(&store, id)
+                .unwrap()
+                .unwrap()
+                .vendor_session_id
+                .unwrap();
+            assert!(record_hydration_ack(&store, "ada", true, Some(generation), Some(id)).unwrap());
+            write_claude_transcript(home.path(), false, &sid, "claude-opus-5-5", 10_000, false);
+            fake.clear();
+            fake.set_unit_pid("Ada", fixture_pid());
+            let err = restart_hosted_session(&store, &env, id, "owner").unwrap_err();
+            assert!(err.to_string().contains("pending exact"), "{err}");
+            let before = fake.calls.borrow().len();
+            let _script = script_registration();
+            register_scripted_resume(&env, id, "ada", &sid, generation);
+            if retry_spin_up {
+                // Recovery may observe the hook before the caller retries.
+                reconcile_dead_hosted_sessions(&store, &env, "test").unwrap();
+            }
+            for spin in [retry_spin_up, !retry_spin_up] {
+                if spin {
+                    let out = spin_up(&store, &env, &request, "owner", Caller::Owner).unwrap();
+                    assert!(out.prompt.is_none() && !out.runtime_spawned);
+                } else {
+                    let out = restart_hosted_session(&store, &env, id, "owner").unwrap();
+                    assert!(out.prompt.is_empty() && out.runtime_live);
+                }
+                assert_eq!(fake.calls.borrow().len(), before);
+            }
+            assert!(
+                store
+                    .get_state_by_key(
+                        &StateScope::Workspace,
+                        StateConcern::Runtime,
+                        &hydration_ack_slug(generation)
+                    )
+                    .unwrap()
+                    .is_some()
+            );
+            let record = get_hosted_session_by_id(&store, id).unwrap().unwrap();
+            assert_eq!(record.hydration_status, HydrationStatus::Confirmed);
+            assert_eq!(record.vendor_session_id.as_deref(), Some(sid.as_str()));
+            assert!(
+                load_claude_resume_state(&store, id)
+                    .resume_unconfirmed_session_id
+                    .is_none()
+            );
+        }
+    }
+
     #[test]
     fn claude_resume_launch_survived_detects_post_t0_exit_and_unconfirmed_route_death() {
         // 1. Unit exists at t=0 (owns check #1) and exits at t=1s (owns check #2) for both
@@ -24425,83 +25242,45 @@ mod tests {
             // Alive at t=0 (check #1), dead at t=1s (check #2).
             fake.vanish_unit_after_owns_checks("Ada", 1);
 
-            if use_spin_up {
+            let error = if use_spin_up {
                 let mut stopped = find_hosted_session(&store, &["claude:ada"])
                     .unwrap()
                     .unwrap();
                 stopped.status = STATUS_STOPPED.to_string();
                 persist_hosted_session(&store, &stopped, "owner").unwrap();
-                let respun = spin_up(
+                spin_up(
                     &store,
                     &env,
                     &req("ada", "assistant", "claude"),
                     "owner",
                     Caller::Owner,
                 )
-                .unwrap();
-                assert!(respun.runtime_spawned);
-                assert_eq!(respun.hydration_status, HydrationStatus::Unconfirmed);
-                assert_ne!(respun.hydration_generation.as_deref(), Some(g1.as_str()));
-                assert!(
-                    respun
-                        .warnings
-                        .iter()
-                        .any(|w| w.contains("resume_launch_did_not_survive")),
-                    "spin_up must emit resume_launch_did_not_survive when unit exits at check #2: {:?}",
-                    respun.warnings
-                );
+                .unwrap_err()
             } else {
-                let restarted =
-                    restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap();
-                assert!(restarted.record.runtime_spawned);
-                assert_eq!(
-                    restarted.record.hydration_status,
-                    HydrationStatus::Unconfirmed
-                );
-                assert_ne!(
-                    restarted.record.hydration_generation.as_deref(),
-                    Some(g1.as_str())
-                );
-                assert!(
-                    restarted
-                        .warnings
-                        .iter()
-                        .any(|w| w.contains("resume_launch_did_not_survive")),
-                    "restart must emit resume_launch_did_not_survive when unit exits at check #2: {:?}",
-                    restarted.warnings
-                );
-            }
-
-            let rec_after = find_hosted_session(&store, &["claude:ada"])
+                restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap_err()
+            };
+            assert!(
+                error.to_string().contains("resume_launch_did_not_survive"),
+                "{error}"
+            );
+            let held = find_hosted_session(&store, &["claude:ada"])
                 .unwrap()
                 .unwrap();
-            assert_ne!(
-                rec_after.vendor_session_id.as_deref(),
-                Some(sid1.as_str()),
-                "fresh vendor_session_id must be minted after post-t=0 resume exit"
-            );
-            assert!(
-                rec_after.tombstone_ids.contains(&sid1),
-                "old session ID `{sid1}` must be tombstoned after resume failure, got {:?}",
-                rec_after.tombstone_ids
-            );
+            assert_eq!(held.vendor_session_id.as_deref(), Some(sid1.as_str()));
+            assert!(!held.tombstone_ids.contains(&sid1));
+            assert_eq!(held.hydration_generation.as_deref(), Some(g1.as_str()));
             assert!(
                 store
                     .get_state_by_key(
                         &StateScope::Workspace,
                         StateConcern::Runtime,
-                        &hydration_ack_slug(&g1),
+                        &hydration_ack_slug(&g1)
                     )
                     .unwrap()
-                    .is_none(),
-                "hydration-ack-<G1> must be pruned after post-t=0 resume exit"
+                    .is_some()
             );
-            let launches = fake.launches.borrow().clone();
-            assert_eq!(
-                launches.len(),
-                2,
-                "expected 1st spawn (--resume) + 2nd spawn (fresh --session-id)"
-            );
+            let launches = fake.launches.borrow();
+            assert_eq!(launches.len(), 1);
             assert!(
                 launches[0]
                     .1
@@ -24511,22 +25290,12 @@ mod tests {
                     .windows(2)
                     .any(|w| w == ["--resume", &sid1])
             );
-            assert!(
-                !launches[1]
-                    .1
-                    .as_ref()
-                    .unwrap()
-                    .argv
-                    .iter()
-                    .any(|a| a == "--resume")
-            );
         }
 
         // 2. Resumed unit survives the initial window without `SessionStart:resume` hook
         //    confirmation (`resume_unconfirmed_session_id = Some(sid)`), then exits before
-        //    confirmation: `reconcile_dead_hosted_sessions` marks `resume_failed = true` and the
-        //    next `restart_hosted_session` goes straight to a fresh launch with
-        //    `resume_launch_did_not_survive`.
+        //    confirmation: `reconcile_dead_hosted_sessions` marks `resume_failed = true`.
+        //    A manual retry must select the original conversation.
         let store = MemStore::default();
         let home = TempDir::new().unwrap();
         let fake = FakeRuntime::default();
@@ -24550,9 +25319,17 @@ mod tests {
 
         fake.clear();
         fake.launches.borrow_mut().clear();
-        let resumed = restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap();
+        let pending = restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap_err();
+        assert!(
+            pending
+                .to_string()
+                .contains("pending exact native registration")
+        );
+        let pending_record = get_hosted_session_by_id(&store, "claude:ada")
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            resumed.record.vendor_session_id.as_deref(),
+            pending_record.vendor_session_id.as_deref(),
             Some(sid1.as_str())
         );
         let rstate_after_resume = load_claude_resume_state(&store, "claude:ada");
@@ -24560,6 +25337,18 @@ mod tests {
             rstate_after_resume.resume_unconfirmed_session_id.as_deref(),
             Some(sid1.as_str()),
             "survival without SessionStart:resume route must record resume_unconfirmed_session_id"
+        );
+
+        let retry = restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap_err();
+        assert!(
+            retry
+                .to_string()
+                .contains("pending exact native registration")
+        );
+        assert_eq!(fake.launches.borrow().len(), 1);
+        assert_eq!(
+            load_claude_resume_state(&store, "claude:ada"),
+            rstate_after_resume
         );
 
         // Now the resumed unit dies before registering its route.
@@ -24576,47 +25365,52 @@ mod tests {
             "reconcile_dead_hosted_sessions must set resume_failed = true when unconfirmed resumed unit dies"
         );
         assert!(rstate_after_death.resume_unconfirmed_session_id.is_none());
+        let held = get_hosted_session_by_id(&store, "claude:ada")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            held.stop_reason.as_deref(),
+            Some(STOP_REASON_CONTINUITY_HELD)
+        );
+        assert!(
+            held.launch_prerequisite_detail
+                .as_deref()
+                .unwrap()
+                .contains("retry")
+        );
+        assert_eq!(held.vendor_session_id.as_deref(), Some(sid1.as_str()));
+        assert!(restart_hosted_session(&store, &env, "claude:ada", AUTO_RESPAWN_ACTOR).is_err());
 
         fake.presence_of.borrow_mut().clear();
         fake.launches.borrow_mut().clear();
-        let fresh_after_death =
-            restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap();
-        assert_ne!(
-            fresh_after_death.record.vendor_session_id.as_deref(),
-            Some(sid1.as_str()),
-            "next restart after unconfirmed resume death must go straight to a fresh session"
-        );
+        let retry = restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap_err();
         assert!(
-            fresh_after_death.record.tombstone_ids.contains(&sid1),
-            "failed resumed session ID must be tombstoned"
+            retry
+                .to_string()
+                .contains("pending exact native registration"),
+            "{retry}"
         );
+        let retried = get_hosted_session_by_id(&store, "claude:ada")
+            .unwrap()
+            .unwrap();
+        assert_eq!(retried.vendor_session_id.as_deref(), Some(sid1.as_str()));
+        assert!(!retried.tombstone_ids.contains(&sid1));
+        let launches = fake.launches.borrow();
+        assert_eq!(launches.len(), 1);
         assert!(
-            fresh_after_death
-                .warnings
-                .iter()
-                .any(|w| w.contains("resume_launch_did_not_survive")),
-            "expected resume_launch_did_not_survive warning on next restart, got {:?}",
-            fresh_after_death.warnings
-        );
-        let launches = fake.launches.borrow().clone();
-        assert_eq!(
-            launches.len(),
-            1,
-            "must go straight to fresh launch without trying --resume again"
-        );
-        assert!(
-            !launches[0]
+            launches[0]
                 .1
                 .as_ref()
                 .unwrap()
                 .argv
-                .iter()
-                .any(|a| a == "--resume")
+                .windows(2)
+                .any(|w| w == ["--resume", &sid1])
         );
     }
 
     #[test]
     fn claude_resume_tail_repair_runs_only_after_eligibility_and_backs_up_torn_tail() {
+        let _registration = script_registration();
         #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
 
@@ -24649,15 +25443,8 @@ mod tests {
             let original_bytes = std::fs::read(&path).unwrap();
 
             fake.clear();
-            let restarted = restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap();
-            assert!(
-                restarted
-                    .warnings
-                    .iter()
-                    .any(|w| w.contains("context_over_cap")),
-                "expected context_over_cap in {:?}",
-                restarted.warnings
-            );
+            let error = restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap_err();
+            assert!(error.to_string().contains("context_over_cap"), "{error}");
             assert_eq!(
                 std::fs::read(&path).unwrap(),
                 original_bytes,
@@ -24729,7 +25516,7 @@ mod tests {
         }
 
         // 3. File with zero valid lines (single torn line) is never truncated on disk and causes
-        //    fallback with `empty_or_unparseable_transcript`.
+        //    a hold with `empty_or_unparseable_transcript`.
         {
             let store = MemStore::default();
             let home = TempDir::new().unwrap();
@@ -24757,14 +25544,12 @@ mod tests {
             std::fs::write(&path, single_torn).unwrap();
 
             fake.clear();
-            let restarted = restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap();
+            let error = restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap_err();
             assert!(
-                restarted
-                    .warnings
-                    .iter()
-                    .any(|w| w.contains("empty_or_unparseable_transcript")),
-                "expected empty_or_unparseable_transcript in {:?}",
-                restarted.warnings
+                error
+                    .to_string()
+                    .contains("empty_or_unparseable_transcript"),
+                "{error}"
             );
             assert_eq!(
                 std::fs::read(&path).unwrap(),
@@ -24775,8 +25560,8 @@ mod tests {
     }
 
     #[test]
-    fn claude_spin_up_stopped_fallback_ladder_and_model_context_window_shrunk() {
-        // Minor 5: spin_up fallback ladder tests beyond tombstone:
+    fn claude_stopped_spin_up_holds_ineligible_resumes_and_allows_recast() {
+        // Stopped spin-up cases beyond tombstoned IDs
         // (a) missing_transcript, (b) empty_or_unparseable_transcript,
         // (c) transcript_too_large (> 64 MiB, Minor #6),
         // (d) active_context_tokens_exceeded, (e) recast_staged,
@@ -24871,7 +25656,29 @@ mod tests {
             stopped.status = STATUS_STOPPED.to_string();
             persist_hosted_session(&store, &stopped, "owner").unwrap();
 
-            let respun = spin_up(&store, &env, &next_req, "owner", Caller::Owner).unwrap();
+            let result = spin_up(&store, &env, &next_req, "owner", Caller::Owner);
+            if !matches!(case, Case::RecastStaged) {
+                let err = result.unwrap_err();
+                assert!(err.to_string().contains(expected_tag), "{err}");
+                assert!(fake.launches.borrow().is_empty());
+                let held = get_hosted_session_by_id(&store, "claude:ada")
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(held.vendor_session_id.as_deref(), Some(sid1.as_str()));
+                assert_eq!(held.hydration_generation.as_deref(), Some(g1.as_str()));
+                assert!(
+                    store
+                        .get_state_by_key(
+                            &StateScope::Workspace,
+                            StateConcern::Runtime,
+                            &hydration_ack_slug(&g1)
+                        )
+                        .unwrap()
+                        .is_some()
+                );
+                continue;
+            }
+            let respun = result.unwrap();
             assert_eq!(respun.hydration_status, HydrationStatus::Unconfirmed);
             assert_ne!(respun.hydration_generation.as_deref(), Some(g1.as_str()));
             let after = find_hosted_session(&store, &["claude:ada"])
@@ -24892,7 +25699,7 @@ mod tests {
                     )
                     .unwrap()
                     .is_none(),
-                "hydration-ack-<G1> must be pruned on spin_up fallback ({expected_tag})"
+                "hydration-ack-<G1> must be pruned on explicit spin_up recast ({expected_tag})"
             );
         }
     }
@@ -24964,6 +25771,7 @@ mod tests {
 
     #[test]
     fn claude_resume_round2_r1_r2_r3_r4_guards() {
+        let _registration = script_registration();
         // R2 + Minor #7: survival window is bounded to 1s with 200ms poll interval (<= 5 checks).
         assert_eq!(CLAUDE_RESUME_SURVIVAL_WINDOW, Duration::from_secs(1));
         assert_eq!(CLAUDE_RESUME_POLL_INTERVAL, Duration::from_millis(200));
@@ -25053,7 +25861,7 @@ mod tests {
             "version": 1,
             "entries": {
                 "ada": {
-                    "persona": "ada",
+                    "persona": "ada", "explicit": true, "registered_hosted_native_id": sid1, "pid_start_time": 5678,
                     "route": {
                         "kind": "claude",
                         "pid": 4242,
@@ -25091,7 +25899,7 @@ mod tests {
             "version": 1,
             "entries": {
                 "ada": {
-                    "persona": "ada",
+                    "persona": "ada", "explicit": true, "registered_hosted_native_id": sid1, "pid_start_time": 5678,
                     "route": {
                         "kind": "claude",
                         "pid": 4242,
@@ -25116,7 +25924,7 @@ mod tests {
                 "claude:ada",
                 &sid1,
                 Some(&g1),
-                Some(4242),
+                Some((4242, 5678)),
                 launch_started_ms,
             ),
             "R3/R4: route with mismatched hydration_generation must not confirm resume"
@@ -25127,7 +25935,7 @@ mod tests {
             "version": 1,
             "entries": {
                 "ada": {
-                    "persona": "ada",
+                    "persona": "ada", "explicit": true, "registered_hosted_native_id": sid1, "pid_start_time": 5678,
                     "route": {
                         "kind": "claude",
                         "pid": 4242,
@@ -25140,6 +25948,26 @@ mod tests {
                 }
             }
         });
+        for field in ["hosted_id", "hydration_generation"] {
+            let mut incomplete = valid_json.clone();
+            incomplete["entries"]["ada"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            std::fs::write(&routes_path, incomplete.to_string()).unwrap();
+            assert!(
+                !claude_route_confirmed_for_session(
+                    &env,
+                    "ada",
+                    "claude:ada",
+                    &sid1,
+                    Some(&g1),
+                    Some((4242, 5678)),
+                    launch_started_ms,
+                ),
+                "a route without {field} is not proof of resume"
+            );
+        }
         std::fs::write(
             &routes_path,
             serde_json::to_string_pretty(&valid_json).unwrap(),
@@ -25152,7 +25980,7 @@ mod tests {
                 "claude:ada",
                 &sid1,
                 Some(&g1),
-                Some(4242),
+                Some((4242, 5678)),
                 launch_started_ms,
             ),
             "R3/R4: route at/after launch_started_ms with matching typed RouteEntry provenance must confirm"
@@ -25163,12 +25991,18 @@ mod tests {
         std::fs::remove_file(&routes_path).unwrap();
         fake.clear();
         fake.unit_pids.borrow_mut().remove("Ada");
-        let restarted = restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap();
+        drop(_registration);
+        let err = restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap_err();
+        assert!(err.to_string().contains("pending exact"));
+        let resumed_record = get_hosted_session_by_id(&store, "claude:ada")
+            .unwrap()
+            .unwrap();
+        let _registration = script_registration();
         assert_eq!(
-            restarted.record.pid, None,
+            resumed_record.pid, None,
             "R3/R4: respawn when recorded_pid is None must clear stale record.pid"
         );
-        assert_eq!(restarted.record.pid_start_time, None);
+        assert_eq!(resumed_record.pid_start_time, None);
 
         // R2: Concurrent store-backed hub request (`state.open_store()` + `list_hosted_sessions`)
         // finishes *during* a resume watch (`restart_hosted_session_with_store`) because the
@@ -25378,6 +26212,8 @@ mod tests {
 
     #[test]
     fn claude_resume_round3_concurrent_restart_ack_and_decommission_during_watch() {
+        let _registration = script_registration();
+        let launch_pid = fixture_pid();
         let hub_dir = TempDir::new().unwrap();
         let hub_home = TempDir::new().unwrap();
         let state = crate::HubState::new(crate::HubServerConfig {
@@ -25498,13 +26334,14 @@ mod tests {
             let ack_thread = s.spawn(move || {
                 entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
                 let guard = state_ref.open_store().unwrap();
-                // Pre-watch persistence wrote `pid = None` and `resume_unconfirmed_session_id = Some(sid)`.
+                // Pre-watch persistence binds the launch process before dropping the lock.
                 let mid_rec = find_hosted_session(&*guard, &["claude:ada"])
                     .unwrap()
                     .unwrap();
                 assert_eq!(
-                    mid_rec.pid, None,
-                    "pre-watch record in store should have cleared stale pid before dropping store_guard"
+                    mid_rec.pid,
+                    Some(launch_pid),
+                    "the launch PID must replace any stale predecessor before releasing the store"
                 );
                 let mid_rstate = load_claude_resume_state(&*guard, "claude:ada");
                 assert_eq!(
@@ -25528,7 +26365,17 @@ mod tests {
                     true,
                     Some(g1_ref),
                     Some("claude:ada"),
-                    Some(7777),
+                    Some(launch_pid.saturating_add(1)),
+                )
+                .unwrap();
+                assert!(!acked, "a different PID cannot acknowledge this launch");
+                let acked = record_hydration_ack_with_pid(
+                    &*guard,
+                    "ada",
+                    true,
+                    Some(g1_ref),
+                    Some("claude:ada"),
+                    Some(launch_pid),
                 )
                 .unwrap();
                 assert!(acked, "hydration ack during watch should record receipt");
@@ -25545,14 +26392,13 @@ mod tests {
                 }));
             });
             TEST_CLAUDE_RESUME_SURVIVAL_WINDOW.with(|c| c.set(Some(watch_window)));
-            let fake_no_pid = FakeRuntime::default();
-            fake_no_pid.unit_pids.borrow_mut().remove("Ada");
-            let env_no_pid = fake_no_pid.env(hub_home.path());
+            let fake_ack = FakeRuntime::default();
+            let env_ack = fake_ack.env(hub_home.path());
             let guard = state.open_store().unwrap();
             let restarted = restart_hosted_session_with_store(
                 guard,
                 || state.open_store().map_err(LifecycleError::from),
-                &env_no_pid,
+                &env_ack,
                 "claude:ada",
                 "owner",
             );
@@ -25562,8 +26408,9 @@ mod tests {
             ack_thread.join().unwrap();
 
             assert_eq!(
-                restarted.record.pid, None,
-                "an ack without runtime evidence must not supply a PID during the watch"
+                restarted.record.pid,
+                Some(launch_pid),
+                "an ack must not replace the launch PID during the watch"
             );
             assert_eq!(
                 restarted.record.hydration_status,
@@ -25576,7 +26423,7 @@ mod tests {
             let persisted = find_hosted_session(&*guard, &["claude:ada"])
                 .unwrap()
                 .unwrap();
-            assert_eq!(persisted.pid, None);
+            assert_eq!(persisted.pid, Some(launch_pid));
             assert_eq!(persisted.hydration_status, HydrationStatus::Confirmed);
             delete_claude_resume_state(&*guard, "claude:ada");
         }
@@ -25624,6 +26471,7 @@ mod tests {
             });
             TEST_CLAUDE_RESUME_SURVIVAL_WINDOW.with(|c| c.set(Some(watch_window)));
             let fake_r = FakeRuntime::default();
+            *fake_r.owned_stream.borrow_mut() = Some(resume_stream());
             let env_r = fake_r.env(hub_home.path());
             let guard = state.open_store().unwrap();
             let res = restart_hosted_session_with_store(
@@ -26153,6 +27001,8 @@ mod tests {
             );
         }
     }
+
+    mod assistant_recovery;
 
     fn register_codex_usage_route(
         table: &mut RouteTable,
@@ -26891,6 +27741,7 @@ mod tests {
 
     #[test]
     fn reconcile_and_respawn_respawns_claude_resume_and_non_claude_fresh_after_two_gone_ticks() {
+        let _registration = script_registration();
         let tmp = TempDir::new().unwrap();
         let hub_home = TempDir::new().unwrap();
         let cwd = tmp.path().join("repo");
@@ -27963,6 +28814,7 @@ mod tests {
 
     #[test]
     fn concurrent_reconcile_respawn_and_manual_restart_produce_only_one_spawn() {
+        let _registration = script_registration();
         let tmp = TempDir::new().unwrap();
         let hub_home = TempDir::new().unwrap();
         let cwd = tmp.path().join("repo");
@@ -28271,7 +29123,7 @@ mod tests {
             );
             assert_eq!(
                 stopped.stop_reason.as_deref(),
-                Some(STOP_REASON_RUNTIME_GONE)
+                Some(STOP_REASON_CONTINUITY_HELD)
             );
         }
     }
@@ -28596,6 +29448,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn spin_up_restart_resume_and_hydration_ack_record_and_upgrade_vendor_cli_pid() {
+        let _registration = script_registration();
         use std::io::{BufRead, BufReader};
         use std::os::unix::process::CommandExt;
 
@@ -28869,8 +29722,7 @@ mod tests {
         assert_eq!(reconciled.pid, Some(vendor_pid));
         assert_eq!(reconciled.pid_start_time, vendor_st);
 
-        // 6. Claude `--resume` fallback to fresh launch when survival watch fails still populates
-        //    `record.pid` and `record.pid_start_time` from the fresh spawn.
+        // 6. A failed Claude `--resume` clears the dead process identity and retains its conversation.
         fake.set_unit_pid("Bob", pane_pid);
         let spun_claude = spin_up(
             &store,
@@ -28908,14 +29760,14 @@ mod tests {
         fake.kill("Bob", "claude:bob");
         fake.set_unit_pid("Bob", pane_pid);
         fake.vanish_once_windows.borrow_mut().push("claude".into());
-        let restarted_bob = restart_hosted_session(&store, &env, "claude:bob", "owner").unwrap();
-        assert_ne!(
-            restarted_bob.record.vendor_session_id.as_deref(),
-            Some(sid_bob.as_str()),
-            "fallback fresh launch must mint a new vendor_session_id"
-        );
-        assert_eq!(restarted_bob.record.pid, Some(vendor_pid));
-        assert_eq!(restarted_bob.record.pid_start_time, vendor_st);
+        let error = restart_hosted_session(&store, &env, "claude:bob", "owner").unwrap_err();
+        assert!(error.to_string().contains("resume_launch_did_not_survive"));
+        let held = get_hosted_session_by_id(&store, "claude:bob")
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.vendor_session_id.as_deref(), Some(sid_bob.as_str()));
+        assert_eq!(held.pid, None);
+        assert_eq!(held.pid_start_time, None);
 
         unsafe {
             libc::kill(-(pane_pid as i32), libc::SIGKILL);
@@ -29691,11 +30543,11 @@ mod tests {
     }
 
     #[test]
-    fn hosted_exit_evidence_follows_the_only_child_after_claude_resume_fallback() {
+    fn hosted_exit_evidence_preserves_the_failed_resume_without_launching_a_replacement() {
         use fl_host_proto::{
             ChildExit, HostInstance, HostedExitEvidence, SessionEpoch, SessionId, StreamId,
         };
-        for fallback_spawns in [false, true] {
+        for delayed in [false, true] {
             let _reset = RecoveryFixtureReset;
             let home = TempDir::new().unwrap();
             let store = MemStore::default();
@@ -29741,47 +30593,34 @@ mod tests {
             let observed_at = first_fast + AUTO_RESPAWN_WINDOW_MS - 1;
             TEST_RESPAWN_NOW_MS.with(|clock| clock.set(Some(observed_at)));
             fake.vanish_unit_after_owns_checks("Ada", 1);
-            fake.hosted_exit_pending_epoch.set(Some(SessionEpoch(2)));
-            if !fallback_spawns {
-                let fake = fake.clone();
-                TEST_CLAUDE_RESUME_WATCH_HOOK.with(|hook| {
-                    *hook.borrow_mut() = Some(Box::new(move || {
-                        fake.fail_windows.borrow_mut().push("claude".into());
-                    }));
-                });
+            if delayed {
+                fake.hosted_exit_pending_epoch.set(Some(SessionEpoch(2)));
             }
-
-            let restarted = restart_hosted_session(&store, &env, id, AUTO_RESPAWN_ACTOR);
-            TEST_CLAUDE_RESUME_WATCH_HOOK.with(|hook| *hook.borrow_mut() = None);
-            let restarted = restarted.unwrap();
-            assert_eq!(restarted.runtime_live, fallback_spawns);
-            assert_ne!(restarted.record.hydration_generation.as_deref(), generation);
+            let error = restart_hosted_session(&store, &env, id, AUTO_RESPAWN_ACTOR).unwrap_err();
+            assert!(error.to_string().contains("resume_launch_did_not_survive"));
+            let held = get_hosted_session_by_id(&store, id).unwrap().unwrap();
+            assert_eq!(held.hydration_generation.as_deref(), generation);
+            assert_eq!(held.vendor_session_id, stopped.vendor_session_id);
             assert_eq!(
-                fake.calls
-                    .borrow()
-                    .iter()
-                    .filter(|call| call.as_str() == "spawn Ada:claude")
-                    .count(),
-                3
+                held.stop_reason.as_deref(),
+                Some(STOP_REASON_CONTINUITY_HELD)
             );
+            assert_eq!(fake.launches.borrow().len(), 2);
             let state = load_hosted_respawn_state(&store, id).unwrap();
             assert_eq!(
                 state.respawn_timestamps_ms,
                 [first_fast, 31_000, observed_at]
             );
-            if fallback_spawns {
+            assert_eq!(
+                state.exit_evidence.bound_stream(&held).unwrap().epoch,
+                SessionEpoch(2)
+            );
+            if !delayed {
                 assert_eq!(
-                    state
-                        .exit_evidence
-                        .bound_stream(&restarted.record)
-                        .unwrap()
-                        .epoch,
-                    SessionEpoch(3)
+                    state.exit_evidence.latest_evidence().unwrap().terminal_tail,
+                    "private resume failure"
                 );
-                assert!(state.exit_evidence.latest_evidence().is_none());
-                continue;
             }
-
             fake.presence_of
                 .borrow_mut()
                 .insert("Ada:claude".into(), RuntimePresence::Gone);
@@ -29804,14 +30643,12 @@ mod tests {
             fake.hosted_exit_pending_epoch.set(None);
             sweep(observed_at + 3);
             let state = load_hosted_respawn_state(&store, id).unwrap();
-            assert_eq!(state.recovery_started_at_ms, Some(observed_at));
+            assert_eq!(state.recovery_started_at_ms, None);
+            assert_eq!(fake.launches.borrow().len(), 2);
             assert_eq!(
-                state.next_allowed_at_ms,
-                Some(observed_at + recovery::RECOVERY_INTERVAL_MS)
+                state.exit_evidence.bound_stream(&held).unwrap().epoch,
+                SessionEpoch(2)
             );
-            let evidence = state.exit_evidence.latest_evidence().unwrap();
-            assert_eq!(evidence.stream.epoch, SessionEpoch(2));
-            assert_eq!(evidence.terminal_tail, "private resume failure");
         }
     }
 

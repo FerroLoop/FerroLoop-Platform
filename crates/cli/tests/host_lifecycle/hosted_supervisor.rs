@@ -546,6 +546,40 @@ fn shared_codex_supervisor_confirms_initial_and_recovery_launches() {
     stop_current();
     // Even the same logical owner on the original Host can have a newer epoch.
     f.raw_spawn("Ada.codex", Some("codex:ada"));
+    // A stop receipt for the predecessor cannot authorize cleanup while
+    // its successor occupies the slot, even on a second attempt.
+    for _ in 0..2 {
+        let response = f.owner_lifecycle(
+            command(),
+            "/api/v1/sessions/codex%3Aada/decommission",
+            serde_json::json!({"mode":"teardown"}),
+            409,
+            Some("ada"),
+        );
+        assert!(
+            response["error"]
+                .as_str()
+                .unwrap()
+                .contains("verify cleanup")
+        );
+        assert!(f.running("Ada.codex"), "replacement epoch must stay up");
+        assert_eq!(
+            fl_wire::identity::RouteTable::load(Some(&routes)).get("ada"),
+            initial.get("ada")
+        );
+        let db = fl_store::open_store(&root.join("fl.fls")).unwrap();
+        let record = fl_hub::lifecycle::find_hosted_session(&db, &["codex:ada"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.status, "decommissioning");
+        assert!(
+            fl_hub::lifecycle::load_hosted_respawn_state(&db, "codex:ada")
+                .unwrap()
+                .transfer
+                .is_some()
+        );
+    }
+    stop_current();
     for _ in 0..2 {
         let response = f.owner_lifecycle(
             command(),
@@ -573,11 +607,6 @@ fn shared_codex_supervisor_confirms_initial_and_recovery_launches() {
     );
     // The same external seat can retry. A pending replacement restores its parked route,
     // even when ordinary recovery has already cleared its transient launch evidence.
-    assert!(
-        f.running("Ada.codex"),
-        "teardown must leave the replacement epoch running"
-    );
-    stop_current();
     let retry = f.owner_spin_up_with_status(command(), request.clone(), 200, Some("ada"));
     let generation = retry["hydration_generation"].as_str().unwrap();
     assert_ne!(generation, previous_generation);
@@ -649,6 +678,28 @@ fn shared_codex_supervisor_confirms_initial_and_recovery_launches() {
             fl_core::agent::AgentStatus::Active
         );
     }
+    // No spawn was sent to the old Host. Cleanup can release the reserved
+    // thread on a new Host only after proving its slot is vacant.
+    f.raw_spawn("Ada.codex", Some("codex:ada"));
+    let refused = f.owner_lifecycle(
+        command(),
+        "/api/v1/sessions/codex%3Aada/decommission",
+        serde_json::json!({"mode":"teardown"}),
+        409,
+        Some("ada"),
+    );
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("verify cleanup")
+    );
+    assert!(f.running("Ada.codex"));
+    assert_eq!(
+        fl_wire::identity::RouteTable::load(Some(&routes)).get("ada"),
+        initial.get("ada")
+    );
+    stop_current();
     let result = f.owner_lifecycle(
         command(),
         "/api/v1/sessions/codex%3Aada/decommission",

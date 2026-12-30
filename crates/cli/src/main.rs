@@ -1747,10 +1747,11 @@ mod tests {
                 permission_args: Some(vec!["--add-dir".into(), "a directory".into()]),
                 ..VendorLaunchOptions::default()
             };
+            let id = "01384920-8123-4345-8956-ef82d763ae38";
             let launch = claude
                 .build_launch_spec_with_session_options(
                     "ada",
-                    Some(" fixture-session "),
+                    Some(&format!(" {id} ")),
                     Some(" opus[1m] "),
                     Some(" XHigh "),
                     "--fixture prompt",
@@ -1758,10 +1759,25 @@ mod tests {
                     options.clone(),
                 )
                 .unwrap();
+            for invalid in ["fixture-session", &format!(" {id} ")] {
+                assert!(
+                    claude
+                        .build_resume_spec_with_options(
+                            "ada",
+                            invalid,
+                            None,
+                            None,
+                            None,
+                            options.clone(),
+                        )
+                        .is_err(),
+                    "resume must use an exact UUID: {invalid:?}"
+                );
+            }
             let resume = claude
                 .build_resume_spec_with_options(
                     "ada",
-                    " fixture-session ",
+                    id,
                     Some(" opus[1m] "),
                     Some(" XHigh "),
                     None,
@@ -1775,7 +1791,7 @@ mod tests {
                     "--add-dir",
                     "a directory",
                     "--session-id",
-                    "fixture-session",
+                    id,
                     "--name",
                     "Ada",
                     "--model",
@@ -1792,7 +1808,7 @@ mod tests {
                     "--add-dir",
                     "a directory",
                     "--resume",
-                    "fixture-session",
+                    id,
                     "--name",
                     "Ada",
                     "--model",

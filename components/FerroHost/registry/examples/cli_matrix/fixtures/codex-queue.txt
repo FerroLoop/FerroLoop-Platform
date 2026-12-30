@@ -1,0 +1,5 @@
+Usage: codex queue [OPTIONS] --thread <THREAD> --message <TEXT>
+      --thread <THREAD>
+      --message <TEXT>
+      --resume
+      --remote <ADDR>

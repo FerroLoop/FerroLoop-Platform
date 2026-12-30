@@ -539,6 +539,7 @@ mod tests {
         }
 
         let tmp = tempfile::TempDir::new().unwrap();
+        crate::tests::private_workspace(&tmp);
         let srv = server(&tmp).await;
         let addr = srv.local_addr();
         let shutdown = srv.shutdown_handle();

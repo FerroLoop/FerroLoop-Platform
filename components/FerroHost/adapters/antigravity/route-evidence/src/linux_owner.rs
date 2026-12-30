@@ -110,8 +110,8 @@ pub fn recover_endpoint(
     None
 }
 
-#[derive(PartialEq, Eq)]
-struct PresenceOwner {
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PresenceOwner {
     pid: u32,
     start_time: u64,
     lock_device: u64,
@@ -119,6 +119,40 @@ struct PresenceOwner {
 }
 
 impl PresenceOwner {
+    pub(crate) fn unique(home: &Path, conversation_id: &str, pid: u32, birth: u64) -> Option<Self> {
+        let expected = presence_lock_path(home, conversation_id)?;
+        let owner = Self::read(home, conversation_id)?;
+        if (owner.pid, owner.start_time) != (pid, birth) {
+            return None;
+        }
+        // A single CLI can have several conversations. Never pick one just
+        // because its transcript happened to be discovered most recently.
+        let locks = fs::read_to_string("/proc/locks").ok()?;
+        let held: BTreeSet<_> = exclusive_flocks(&locks)
+            .filter_map(|(holder, file)| (holder == pid).then_some(file))
+            .collect();
+        let mut found = false;
+        for entry in fs::read_dir(expected.parent()?).ok()? {
+            let path = entry.ok()?.path();
+            if path.extension().is_none_or(|ext| ext != "lock") {
+                continue;
+            }
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if !held.contains(&(linux_device_numbers(meta.dev()), meta.ino())) {
+                continue;
+            }
+            if path != expected
+                || !meta.is_file()
+                || meta.nlink() != 1
+                || (meta.dev(), meta.ino()) != (owner.lock_device, owner.lock_inode)
+            {
+                return None;
+            }
+            found = true;
+        }
+        (found && live_start_time(pid) == Some(birth)).then_some(owner)
+    }
+
     fn read(home: &Path, conversation_id: &str) -> Option<Self> {
         let path = presence_lock_path(home, conversation_id)?;
         let metadata = fs::symlink_metadata(&path).ok()?;
@@ -127,7 +161,8 @@ impl PresenceOwner {
         }
         let device = linux_device_numbers(metadata.dev());
         let locks = fs::read_to_string("/proc/locks").ok()?;
-        let pid = flock_owner(&locks, device, metadata.ino())?;
+        let pid = exclusive_flocks(&locks)
+            .find_map(|(pid, file)| (file == (device, metadata.ino())).then_some(pid))?;
         let start_time = live_start_time(pid)?;
         // A replaced path does not identify the lock we just observed.
         let current = fs::symlink_metadata(path).ok()?;
@@ -184,8 +219,10 @@ fn linux_device_numbers(device: u64) -> (u32, u32) {
     (major as u32, minor as u32)
 }
 
-fn flock_owner(locks: &str, device: (u32, u32), ino: u64) -> Option<u32> {
-    locks.lines().find_map(|line| {
+type LockFile = ((u32, u32), u64);
+
+fn exclusive_flocks(locks: &str) -> impl Iterator<Item = (u32, LockFile)> {
+    locks.lines().filter_map(|line| {
         let mut fields = line.split_whitespace();
         fields.next()?;
         if (fields.next()?, fields.next()?, fields.next()?) != ("FLOCK", "ADVISORY", "WRITE") {
@@ -196,7 +233,7 @@ fn flock_owner(locks: &str, device: (u32, u32), ino: u64) -> Option<u32> {
         let major = u32::from_str_radix(identity.next()?, 16).ok()?;
         let minor = u32::from_str_radix(identity.next()?, 16).ok()?;
         let locked_ino = identity.next()?.parse::<u64>().ok()?;
-        ((major, minor) == device && locked_ino == ino).then_some(pid)
+        Some((pid, ((major, minor), locked_ino)))
     })
 }
 

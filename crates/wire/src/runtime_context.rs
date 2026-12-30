@@ -73,8 +73,27 @@ pub(crate) fn vendor_home() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
 }
 
-/// Serialize changes to an exact native conversation across Hub and Wire processes.
-/// Keep the returned file open through submission or reset finalization.
+/// Exclusive control of one native conversation through submission or reset finalization.
+#[must_use = "dropping the guard releases native control"]
+#[derive(Debug)]
+pub struct NativeControlGuard(fs::File);
+
+impl Drop for NativeControlGuard {
+    fn drop(&mut self) {
+        // A concurrent fork can retain the open file description until exec.
+        // Explicitly unlock it so the next owner need not wait for that close.
+        let _ = self.0.unlock();
+    }
+}
+
+/// Acquire the shared Hub/Wire conversation lock without waiting.
+pub fn try_acquire_native_control(native_id: &str) -> io::Result<NativeControlGuard> {
+    try_lock_native_control(native_id).map(NativeControlGuard)
+}
+
+/// Acquire the raw conversation lock. Prefer [`try_acquire_native_control`]
+/// for scoped ownership. Raw callers must explicitly unlock before closing
+/// if another process could inherit the open file description.
 pub fn try_lock_native_control(native_id: &str) -> io::Result<fs::File> {
     #[cfg(feature = "wire-test-isolation")]
     let fixture_root =
@@ -124,5 +143,26 @@ pub fn try_lock_native_control(native_id: &str) -> io::Result<fs::File> {
         Ok(()) => Ok(file),
         Err(fs::TryLockError::WouldBlock) => Err(io::ErrorKind::WouldBlock.into()),
         Err(fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_control_unlocks_with_shared_file_description() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let _home = pin_vendor_home(tmp.path());
+        let native = "native-control-test";
+        let owner = try_acquire_native_control(native).unwrap();
+        // Model a concurrent fork retaining the open description until exec.
+        let _alias = owner.0.try_clone().unwrap();
+        assert_eq!(
+            try_lock_native_control(native).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(owner);
+        let _next = try_acquire_native_control(native).unwrap();
     }
 }

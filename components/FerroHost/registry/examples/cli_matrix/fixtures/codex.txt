@@ -1,0 +1,14 @@
+Usage: codex [OPTIONS] [PROMPT]
+  exec
+  app-server
+  resume
+  queue
+  -c, --config <key=value>
+      --remote <ADDR>
+          Accepted forms: `ws://host:port`, `wss://host:port`, `unix://`, or `unix://PATH`.
+  -m, --model <MODEL>
+  -s, --sandbox <SANDBOX_MODE>
+      --approve-for-me
+      --add-dir <DIR>
+  -a, --ask-for-approval <APPROVAL_POLICY>
+      --search

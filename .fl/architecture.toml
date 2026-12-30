@@ -136,9 +136,13 @@ paths = ["crates/vendor-adapter-compat/**"]
 id = "ferrohost_adapter_registry"
 title = "FerroHost Adapter Registry"
 kind = "crate"
-description = "Stock native terminal, MCP renderer and attempt dialect factories"
+description = "Stock native terminal, MCP renderer and attempt dialect factories, and the CLI compatibility matrix"
 package = "ferrohost-adapter-registry"
-paths = ["components/FerroHost/registry/**"]
+paths = [
+    "components/FerroHost/registry/**",
+    "components/FerroHost/docs/cli-matrix.md",
+    "components/FerroHost/docs/cli-matrix.tsv",
+]
 
 [[components]]
 id = "ferrohost_adapter_antigravity"
@@ -1435,6 +1439,16 @@ label = "shares interpretation of native Codex model cache fields"
 from = "ferrohost_adapter_codex"
 to = "ferrohost_codex_permission_syntax"
 label = "shares native permission syntax for hosted launch and verification"
+
+[[edges]]
+from = "ferrohost_adapter_codex"
+to = "ferrohost_codex_app_server_client"
+label = "shares the exact-turn interrupt transport with Wire"
+
+[[edges]]
+from = "ferrohost_codex_app_server_client"
+to = "ferrohost_contracts"
+label = "implements bound interactive interrupt operations"
 
 [[edges]]
 from = "ferrohost_codex_app_server_client"

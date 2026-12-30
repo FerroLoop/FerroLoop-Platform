@@ -1,5 +1,6 @@
 //! Hub-private evidence for the child exits counted by hosted recovery.
 use super::*;
+use ferrohost_antigravity_route_evidence::control::TeardownPresence;
 use fl_host_proto::{HostedExitEvidence, HostedExitEvidenceStatus, StreamId};
 
 const MAX_EXITS: usize = 1 + AUTO_RESPAWN_MAX_IN_WINDOW + recovery::RECOVERY_MAX_ATTEMPTS as usize;
@@ -19,7 +20,12 @@ struct HostedLaunch {
     stream: StreamId,
     generation: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    prepared_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     startup: Option<CodexStartupBinding>,
+    /// An inferred native ID never acquires registration authority on a stop retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_teardown: Option<TeardownPresence>,
     attempt: LaunchAttempt,
 }
 
@@ -65,36 +71,6 @@ impl CountedExit {
             classify_at_observation: false,
             screen_tail_withheld: false,
         }
-    }
-}
-
-pub(super) struct FailedResumeExit {
-    launch: HostedLaunch,
-    exit: CountedExit,
-}
-
-impl FailedResumeExit {
-    pub(super) fn save_after_unspawned_fallback<S: StateStore>(
-        self,
-        store: &S,
-        record: &HostedSessionRecord,
-        state: &mut HostedRespawnState,
-        by: &str,
-    ) -> Result<(), LifecycleError> {
-        let incident = &mut state.exit_evidence;
-        if let Some(generation) = &record.hydration_generation
-            && incident.launch.as_ref() == Some(&self.launch)
-            && incident.push_counted_exit(self.exit)
-        {
-            // This resume was the only child in the attempt. Carry its exact stream
-            // forward with the fallback generation in the same write as its exit.
-            incident.launch = Some(HostedLaunch {
-                generation: generation.clone(),
-                ..self.launch
-            });
-            persist_counted_exit(store, record, state, by)?;
-        }
-        Ok(())
     }
 }
 
@@ -171,6 +147,63 @@ impl HostedExitIncident {
         })
     }
 
+    // Prepare invalidates hydration immediately. Bind that transition to the
+    // exact outgoing launch without making ordinary recovery eligible again.
+    pub(super) fn prepare_teardown(&mut self, record: &HostedSessionRecord, at: u64) -> bool {
+        if self.matching_launch(record).is_none() {
+            return false;
+        }
+        self.launch.as_mut().expect("matched launch").prepared_at_ms = Some(at);
+        true
+    }
+
+    pub(super) fn prepared_generation(&self, record: &HostedSessionRecord) -> Option<&str> {
+        let at = record.decommission_prepared_at_ms?;
+        let launch = self.launch.as_ref()?;
+        (record.status == STATUS_DECOMMISSIONING
+            && record.hydration_generation.is_none()
+            && launch.prepared_at_ms == Some(at))
+        .then_some(launch.generation.as_str())
+    }
+
+    pub(super) fn teardown_stream(&self, record: &HostedSessionRecord) -> Option<&StreamId> {
+        if self.prepared_generation(record).is_some() {
+            return self.launch.as_ref().map(|launch| &launch.stream);
+        }
+        self.bound_stream(record)
+    }
+
+    pub(super) fn pending_teardown(
+        &self,
+        record: &HostedSessionRecord,
+    ) -> Option<&TeardownPresence> {
+        self.matching_launch(record)?.pending_teardown.as_ref()
+    }
+
+    pub(super) fn pin_teardown(
+        &mut self,
+        stream: &StreamId,
+        generation: &str,
+        proof: &TeardownPresence,
+    ) -> Result<(), LifecycleError> {
+        let launch = self
+            .launch
+            .as_mut()
+            .filter(|launch| {
+                &launch.stream == stream
+                    && launch.generation == generation
+                    && launch
+                        .pending_teardown
+                        .as_ref()
+                        .is_none_or(|saved| saved == proof)
+            })
+            .ok_or_else(|| {
+                LifecycleError::Conflict("the pending launch changed before teardown".into())
+            })?;
+        launch.pending_teardown = Some(proof.clone());
+        Ok(())
+    }
+
     pub(super) fn startup(
         &self,
         record: &HostedSessionRecord,
@@ -179,7 +212,7 @@ impl HostedExitIncident {
         Some((&launch.stream, launch.startup.as_ref()?))
     }
 
-    pub(super) fn bound_stream(&self, record: &HostedSessionRecord) -> Option<&StreamId> {
+    pub(crate) fn bound_stream(&self, record: &HostedSessionRecord) -> Option<&StreamId> {
         self.matching_launch(record).map(|launch| &launch.stream)
     }
 
@@ -225,20 +258,6 @@ impl HostedExitIncident {
             };
         }
         capture_exact(runtime, stream, &record.session_id)
-    }
-
-    pub(super) fn capture_failed_resume(
-        &self,
-        runtime: &dyn SessionRuntime,
-        record: &HostedSessionRecord,
-    ) -> Option<FailedResumeExit> {
-        let launch = self.matching_launch(record)?;
-        let observed_at_ms = current_respawn_clock_ms();
-        let exit = CountedExit::new(launch, self.capture(runtime, record), observed_at_ms);
-        Some(FailedResumeExit {
-            launch: launch.clone(),
-            exit,
-        })
     }
 
     /// Resolve delayed evidence for the current launch, retaining its observation time.
@@ -356,6 +375,7 @@ fn capture_exact(
     }
 }
 
+#[cfg(test)]
 pub(super) fn spawn_and_remember<S: StateStore + AgentRegistry>(
     store: &S,
     env: &LifecycleEnv<'_>,
@@ -420,6 +440,20 @@ pub(super) fn spawn_and_remember_admitted<S: StateStore + AgentRegistry>(
                 return Ok((false, None));
             }
         }
+    } else if record.vendor == ANTIGRAVITY_VENDOR_ID
+        && admission == NativeSpawnAdmission::NativeVacant
+        && record.vendor_session_id.is_some()
+    {
+        let Some(receipt) = env.runtime.spawn_bound_resume(
+            &session,
+            &window,
+            record.cwd.as_deref(),
+            launch,
+            &record.session_id,
+        ) else {
+            return interactive_resume::unknown_outcome(store, record, by);
+        };
+        receipt
     } else {
         env.runtime.spawn_with_admission(
             &session,
@@ -545,6 +579,8 @@ fn remember_spawn<S: StateStore>(
     state.exit_evidence.launch = Some(HostedLaunch {
         stream: stream.clone(),
         generation: generation.clone(),
+        prepared_at_ms: None,
+        pending_teardown: None,
         attempt,
         startup,
     });

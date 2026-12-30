@@ -90,7 +90,7 @@ fn registration_generation(record: &HostedSessionRecord) -> Option<&str> {
     })
 }
 
-fn native_uuid(id: &str) -> bool {
+pub(super) fn native_uuid(id: &str) -> bool {
     id.len() == 36 && uuid::Uuid::parse_str(id).is_ok_and(|uuid| !uuid.is_nil())
 }
 

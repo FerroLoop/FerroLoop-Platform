@@ -124,7 +124,7 @@ fn rebind_with_runtime(
             let store = state.try_open_lifecycle_store()?;
             let assignments = protect_hosted_launch(&store)?;
             let (agent, handback) = supervisor(&store, env, &persona, &request)?;
-            let roots = project_cwds(&store, env, &agent.project)?;
+            let roots = project_cwds(&store, env, &agent)?;
             if !roots.allowed_cwds.contains(&request.successor_cwd) {
                 return Err(LifecycleError::Conflict(
                     "successor cwd is outside the assigned project's allowed roots".into(),
@@ -134,8 +134,8 @@ fn rebind_with_runtime(
         };
         let allowed_cwds = &roots.allowed_cwds;
         #[cfg(unix)]
-        let cwd_identities = allowed_cwds
-            .iter()
+        let cwd_identities = roots
+            .watched_paths()
             .map(|cwd| anchored_cwd_identity(cwd))
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| {
@@ -167,13 +167,13 @@ fn rebind_with_runtime(
             allowed_cwds.iter().map(String::as_str).collect()
         };
 
-        if handback.is_some()
+        if (handback.is_some() || !roots.workspace_projects.is_empty())
             && incumbent_cwds
                 .iter()
                 .any(|cwd| !allowed_cwds.iter().any(|root| root == cwd))
         {
             return Err(LifecycleError::Conflict(
-                "hosted predecessor cwd is outside the assigned project's allowed roots".into(),
+                "predecessor cwd is outside the assigned project's allowed roots".into(),
             ));
         }
 
@@ -210,7 +210,7 @@ fn rebind_with_runtime(
             if publication.identity() != &assignments
                 || current_agent != agent
                 || current_handback != handback
-                || project_cwds(&store, env, &agent.project)? != roots
+                || project_cwds(&store, env, &agent)? != roots
             {
                 return Err(LifecycleError::Conflict(
                     "supervisor assignment or project roots changed during verification".into(),
@@ -251,12 +251,16 @@ fn rebind_with_runtime(
                         "assigned project or workspace roots changed during verification".into(),
                     ))
                 };
-                if fl_core::find_workspace_root(&roots.workspace_anchor) != roots.workspace {
+                if fl_core::find_workspace_root(&roots.workspace_anchor) != roots.workspace
+                    || (!roots.workspace_projects.is_empty()
+                        && marked_workspace(&roots.workspace_projects, env.home_override)
+                            != roots.workspace)
+                {
                     return Err(changed());
                 }
                 #[cfg(unix)]
-                if allowed_cwds
-                    .iter()
+                if roots
+                    .watched_paths()
                     .zip(&cwd_identities)
                     .any(|(cwd, &identity)| anchored_cwd_identity(cwd) != Some(identity))
                 {
@@ -532,13 +536,115 @@ struct ProjectCwds {
     allowed_cwds: Vec<String>,
     workspace_anchor: PathBuf,
     workspace: Option<PathBuf>,
+    // For a virtual assignment, project directories prove the workspace.
+    // They are never eligible as the supervisor's working directory.
+    workspace_projects: BTreeMap<String, String>,
+}
+
+#[cfg(unix)]
+impl ProjectCwds {
+    fn watched_paths(&self) -> impl Iterator<Item = &String> {
+        self.allowed_cwds
+            .iter()
+            .chain(self.workspace_projects.values())
+    }
+}
+
+/// A replicated area path alone cannot establish a local workspace. Every
+/// concrete descendant must agree with its local binding and with its peers.
+fn marked_workspace(projects: &BTreeMap<String, String>, home: Option<&Path>) -> Option<PathBuf> {
+    use crate::hydration::anchored_registered_dir;
+    use crate::project_init::{
+        binding_config_entries, read_config, resolve_bound_project, user_config_path,
+    };
+    let config = user_config_path(home)?;
+    let entries = binding_config_entries(&read_config(&config).ok()?, &config).ok()?;
+    let mut workspace = None;
+    for (key, path) in projects {
+        let root = anchored_registered_dir(Path::new(path))?;
+        let (bound, _) = resolve_bound_project(&entries, key).ok()??;
+        if bound != root
+            || entries.iter().any(|entry| {
+                entry.slug().as_ref() == Some(key)
+                    && anchored_registered_dir(Path::new(&entry.root)).as_ref() != Some(&root)
+            })
+        {
+            return None;
+        }
+        let ancestor = fl_core::find_workspace_root(root.parent()?)?;
+        if workspace.as_ref().is_some_and(|known| known != &ancestor) {
+            return None;
+        }
+        workspace = Some(ancestor);
+    }
+    let workspace = workspace?;
+    ["Notes", ".agents/memory"]
+        .iter()
+        .any(|marker| anchored_registered_dir(&workspace.join(marker)).is_some())
+        .then_some(workspace)
+}
+
+/// Only a lab manager assigned to the top-level virtual group may use its
+/// workspace. A legacy pathless project without children still uses the normal
+/// project lookup. Never infer the workspace from the supplied thread cwd.
+fn virtual_workspace(
+    store: &fl_store::AnyStore,
+    env: &LifecycleEnv<'_>,
+    agent: &AgentRecord,
+    group: &AreaRecord,
+    hub_anchor: Option<&Path>,
+) -> Result<Option<ProjectCwds>, LifecycleError> {
+    let project = agent.project.as_str();
+    let areas: BTreeMap<_, _> = store
+        .list_areas()?
+        .into_iter()
+        .map(|area| (area.area_key.clone(), area))
+        .collect();
+    if agent.role != AgentRole::LabManager
+        && !areas
+            .values()
+            .any(|row| row.parent.as_deref() == Some(project))
+    {
+        return Ok(None);
+    }
+    let conflict = || {
+        LifecycleError::Conflict(
+            "virtual assignment requires a lab manager and one locally verified workspace".into(),
+        )
+    };
+    if agent.role != AgentRole::LabManager
+        || group.parent.is_some()
+        || areas.get(project) != Some(group)
+    {
+        return Err(conflict());
+    }
+    let projects = areas
+        .values()
+        .filter_map(|row| {
+            let path = row.path.as_ref()?;
+            let parents = fl_core::authority::complete_parent_chain(&areas, row).ok()?;
+            (parents.last() == Some(&project)).then(|| (row.area_key.clone(), path.clone()))
+        })
+        .collect();
+    let root = marked_workspace(&projects, env.home_override).ok_or_else(conflict)?;
+    if hub_anchor.is_some_and(|anchor| fl_core::find_workspace_root(anchor).as_ref() != Some(&root))
+    {
+        return Err(conflict());
+    }
+    Ok(Some(ProjectCwds {
+        allowed_cwds: vec![root.to_str().ok_or_else(conflict)?.into()],
+        workspace_anchor: hub_anchor.unwrap_or(&root).to_path_buf(),
+        workspace: Some(root),
+        workspace_projects: projects,
+    }))
 }
 
 fn project_cwds(
     store: &fl_store::AnyStore,
     env: &LifecycleEnv<'_>,
-    project: &str,
+    agent: &AgentRecord,
 ) -> Result<ProjectCwds, LifecycleError> {
+    let project = agent.project.as_str();
     let hub_root = env
         .hydration_start
         .or(env.workspace_root)
@@ -564,6 +670,15 @@ fn project_cwds(
         .flatten();
     let scope = workspace.as_ref().unwrap_or(&hub_root);
     let area = store.get_area(project)?;
+    if agent.role == AgentRole::LabManager && area.is_none() {
+        return Err(unavailable());
+    }
+    if let Some(group) = area.as_ref().filter(|area| area.is_virtual())
+        && let Some(roots) =
+            virtual_workspace(store, env, agent, group, (!headless).then_some(&hub_root))?
+    {
+        return Ok(roots);
+    }
     let hub_is_project = !headless
         && hub_root
             .file_name()
@@ -615,6 +730,7 @@ fn project_cwds(
         allowed_cwds,
         workspace_anchor,
         workspace,
+        workspace_projects: BTreeMap::new(),
     })
 }
 
@@ -1119,6 +1235,7 @@ mod tests {
                         persona: PERSONA.into(),
                         discovered_id: id.into(),
                         hosted: None,
+                        selected_stream: None,
                     },
                 )
                 .unwrap()
@@ -1164,6 +1281,7 @@ mod tests {
                     persona: PERSONA.into(),
                     discovered_id: id.clone(),
                     hosted: None,
+                    selected_stream: None,
                 },
             )
             .unwrap();
@@ -2594,6 +2712,181 @@ mod tests {
             fixture.route(PERSONA).external_codex_thread_id(),
             Some(STALE)
         );
+    }
+
+    fn umbrella_fixture(role: AgentRole) -> Fixture {
+        let mut fixture = Fixture::new();
+        fixture.hub.config.repo_root = fixture.home.clone();
+        let store = fixture.hub.open_store().unwrap();
+        fixture.assigned = store
+            .register_agent(RegisterAgentArgs {
+                display_name: PERSONA.into(),
+                email: Some("fixture@example.org".into()),
+                project: "umbrella".into(),
+                role,
+                extra_areas: vec![],
+                create_area: true,
+                replace: true,
+                at: stamp::now(),
+                by: "fixture".into(),
+            })
+            .unwrap();
+        let mut child = store.get_area("fixtureproject").unwrap().unwrap();
+        child.path = Some(fixture.project.display().to_string());
+        child.parent = Some("umbrella".into());
+        store.upsert_area(child).unwrap();
+        drop(store);
+        write_named_binding(&fixture.home, &fixture.project);
+        add_route(&fixture.routes, PERSONA, OLD, &fixture.workspace);
+        // The native fixture reads the incumbent cwd from this field.
+        fixture.project = fixture.workspace.clone();
+        fixture
+    }
+
+    fn bind_second_project(fixture: &Fixture, workspace: &Path) {
+        let root = workspace.join("other");
+        fs::create_dir(&root).unwrap();
+        let store = fixture.hub.open_store().unwrap();
+        let mut area = AreaRecord::new(
+            "other",
+            Some(root.display().to_string()),
+            "Other",
+            stamp::now(),
+            "fixture",
+        )
+        .unwrap();
+        area.parent = Some("umbrella".into());
+        store.upsert_area(area).unwrap();
+        let config = crate::project_init::user_config_path(Some(&fixture.home)).unwrap();
+        let mut entries = fs::read_to_string(&config).unwrap();
+        entries.push_str(&format!(
+            "[[project]]\nname = 'other'\nroot = '{}'\n",
+            root.display()
+        ));
+        crate::project_init::write_atomic(&config, &entries).unwrap();
+    }
+
+    #[test]
+    fn external_rebind_virtual_workspace_requires_an_owner_and_exact_workspace_proof() {
+        for headless in [true, false] {
+            let mut fixture = umbrella_fixture(AgentRole::LabManager);
+            bind_second_project(&fixture, &fixture.workspace);
+            if !headless {
+                fixture.hub.config.repo_root = fixture.workspace.join("FixtureProject");
+            }
+            let payload = fixture.payload();
+            assert_eq!(fixture.post(PEER, &payload).status, 403);
+            let mut wrong = payload.clone();
+            wrong["successor_cwd"] = json!(fixture.workspace.join("FixtureProject"));
+            let outside = fixture.post(OWNER, &wrong);
+            assert_eq!(outside.status, 409);
+            assert!(
+                outside.json_value().unwrap()["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("successor cwd")
+            );
+            add_route(
+                &fixture.routes,
+                PERSONA,
+                OLD,
+                &fixture.workspace.join("FixtureProject"),
+            );
+            let stale = fixture.post(OWNER, &payload);
+            assert_eq!(stale.status, 409);
+            assert!(
+                stale.json_value().unwrap()["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("predecessor cwd")
+            );
+            add_route(&fixture.routes, PERSONA, OLD, &fixture.workspace);
+            let unrelated = fixture.route("unrelated");
+            let server = fixture.native(true, NEW, false, "active", || {});
+            let response = fixture.post(OWNER, &payload);
+            assert_eq!(response.status, 200, "{:?}", response.json_value());
+            assert_eq!(server.join().unwrap().last().unwrap(), "thread/read");
+            assert_eq!(fixture.route(PERSONA).external_codex_thread_id(), Some(NEW));
+            assert_eq!(fixture.route("unrelated"), unrelated);
+        }
+    }
+
+    #[test]
+    fn external_rebind_virtual_workspace_rejects_bad_authority_and_project_anchors() {
+        let rejected = |fixture: &Fixture| {
+            let response = fixture.post(OWNER, &fixture.payload());
+            assert_eq!(response.status, 409);
+            assert!(
+                response.json_value().unwrap()["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("virtual assignment")
+            );
+            assert_eq!(fixture.route(PERSONA).external_codex_thread_id(), Some(OLD));
+        };
+        for role in [AgentRole::Lead, AgentRole::Director] {
+            rejected(&umbrella_fixture(role));
+        }
+        let mut foreign_hub = umbrella_fixture(AgentRole::LabManager);
+        foreign_hub.hub.config.repo_root = foreign_hub._temp.path().join("foreign");
+        fs::create_dir_all(foreign_hub.hub.config.repo_root.join("Notes")).unwrap();
+        rejected(&foreign_hub);
+        let changes: [fn(&Fixture); 7] = [
+            |fixture| {
+                let store = fixture.hub.open_store().unwrap();
+                let mut group = store.get_area("umbrella").unwrap().unwrap();
+                group.parent = Some("notes".into());
+                store.upsert_area(group).unwrap();
+            },
+            |fixture| {
+                let store = fixture.hub.open_store().unwrap();
+                let mut child = store.get_area("fixtureproject").unwrap().unwrap();
+                child.parent = None;
+                store.upsert_area(child).unwrap();
+            },
+            |fixture| {
+                fs::remove_file(
+                    crate::project_init::user_config_path(Some(&fixture.home)).unwrap(),
+                )
+                .unwrap();
+            },
+            |fixture| {
+                let root = fixture.workspace.join("FixtureProject");
+                fs::remove_dir(&root).unwrap();
+                std::os::unix::fs::symlink(fixture.workspace.join("Notes"), root).unwrap();
+            },
+            |fixture| {
+                let notes = fixture.workspace.join("Notes");
+                fs::remove_dir(&notes).unwrap();
+                std::os::unix::fs::symlink(fixture.workspace.join("FixtureProject"), notes)
+                    .unwrap();
+            },
+            |fixture| {
+                let foreign = fixture._temp.path().join("foreign");
+                fs::create_dir_all(foreign.join("Notes")).unwrap();
+                bind_second_project(fixture, &foreign);
+            },
+            |fixture| write_named_binding(&fixture.home, &fixture.workspace.join("Notes")),
+        ];
+        for change in changes {
+            let fixture = umbrella_fixture(AgentRole::LabManager);
+            change(&fixture);
+            rejected(&fixture);
+        }
+    }
+
+    #[test]
+    fn external_rebind_virtual_workspace_rechecks_exact_child_after_native_proof() {
+        let fixture = umbrella_fixture(AgentRole::LabManager);
+        let child = fixture.workspace.join("FixtureProject");
+        let server = fixture.native(true, NEW, false, "idle", move || {
+            fs::rename(&child, child.with_file_name("original")).unwrap();
+            fs::create_dir(&child).unwrap();
+        });
+        let response = fixture.post(OWNER, &fixture.payload());
+        assert_eq!(server.join().unwrap().last().unwrap(), "thread/read");
+        assert_eq!(response.status, 409);
+        assert_eq!(fixture.route(PERSONA).external_codex_thread_id(), Some(OLD));
     }
 
     #[test]
