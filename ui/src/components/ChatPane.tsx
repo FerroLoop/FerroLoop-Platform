@@ -1053,11 +1053,22 @@ function codexThreadUnavailableMessage(reason: PromptResponse["codex_thread_unav
   }
 }
 
+// Mirror HubAuthority::actor_name and queued_prompt_refusal. Only the Hub can
+// authorize cancellation. Owner recovery stays in its separate draft scope.
+function canRemoveRecoveredPrompt(item: QueuedOperatorPrompt, authority: HubAuthority | null): boolean {
+  if (authority?.tier !== "peer" || item.claude_terminal || item.delivery_state !== "refused" ||
+    item.refusal_reason !== "hub_restarted") return false;
+  const name = authority.agent;
+  const sender = !name || /^(owner|lmcfarlin)$/i.test(name.trim()) ? "peer" : name;
+  return item.by === sender;
+}
+
 function queuedPromptStatus(item: QueuedOperatorPrompt, hasUnconfirmedReceipt: boolean): string | null {
   switch (item.delivery_state) {
     case "sending":
       return "Sending…";
     case "refused": {
+      if (item.refusal_reason === "hub_restarted") return "The Hub restarted. Remove this item before submitting a new prompt.";
       if (item.refusal_reason === "session_replaced") return "Delivery refused.";
       const detail = codexThreadUnavailableMessage(item.codex_thread_unavailable);
       return ["Delivery refused.", detail, "Remove this item before submitting a new prompt."]
@@ -1624,9 +1635,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     : effectiveIsBusy ? "Busy · Waiting for confirmation" : "Idle";
   const observedQueue = queue ?? (metadataMatches ? internalQueue : []);
   const queueEpochEvidence = queueEpoch ?? (metadataMatches ? internalQueueEpoch : undefined);
-  const effectiveQueue = observedQueue.filter((item) => !item.retained_as_draft).map((item) =>
+  const effectiveQueue = observedQueue.filter((item) =>
+    !item.retained_as_draft || canRemoveRecoveredPrompt(item, authority),
+  ).map((item) =>
     // A composer-held prompt is known not to have landed, so a lost-reply fence must not mask it as unconfirmed (#496).
-    isComposerHeldPrompt(item) ? item :
+    item.retained_as_draft || isComposerHeldPrompt(item) ? item :
     unconfirmedQueuedPrompts.get(targetSessionOrAgent)?.has(item.id)
       ? { ...item, delivery_state: "unconfirmed" as const } : item,
   );
@@ -4472,7 +4485,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             </div>
             <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
               {effectiveQueue.map((item, idx) => {
-                const isEditing = editingQueueId === item.id;
+                const isEditing = !item.retained_as_draft && editingQueueId === item.id;
                 const isHeld = isComposerHeldPrompt(item);
                 const sendNowDisabled = isHeld
                   ? item.delivery_state === "sending"
@@ -4573,30 +4586,32 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                             {item.attachments.length} file{item.attachments.length === 1 ? "" : "s"}
                           </span>
                         )}
-                        <button
-                          type="button"
-                          className="fd-btn"
-                          data-testid={`queued-edit-${item.id}`}
-                          disabled={Boolean(item.delivery_state && item.delivery_state !== "pending")}
-                          onClick={() => {
-                            setEditingQueueId(item.id);
-                            setEditingQueueText(item.prompt);
-                          }}
-                          style={{ fontSize: "11px", padding: "2px 8px", height: "24px" }}
-                          title="Edit queued message"
-                        >
-                          Edit
-                        </button>
-                        <button
-                          type="button"
-                          className="fd-btn fd-btn-primary"
-                          data-testid={`queued-send-now-${item.id}`}
-                          disabled={sendNowDisabled}
-                          onClick={() => void handleSendQueuedNow(item.id)}
-                          style={{ fontSize: "11px", padding: "2px 8px", height: "24px" }}
-                        >
-                          Send Now
-                        </button>
+                        {!item.retained_as_draft && (<>
+                          <button
+                            type="button"
+                            className="fd-btn"
+                            data-testid={`queued-edit-${item.id}`}
+                            disabled={Boolean(item.delivery_state && item.delivery_state !== "pending")}
+                            onClick={() => {
+                              setEditingQueueId(item.id);
+                              setEditingQueueText(item.prompt);
+                            }}
+                            style={{ fontSize: "11px", padding: "2px 8px", height: "24px" }}
+                            title="Edit queued message"
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            className="fd-btn fd-btn-primary"
+                            data-testid={`queued-send-now-${item.id}`}
+                            disabled={sendNowDisabled}
+                            onClick={() => void handleSendQueuedNow(item.id)}
+                            style={{ fontSize: "11px", padding: "2px 8px", height: "24px" }}
+                          >
+                            Send Now
+                          </button>
+                        </>)}
                         <button
                           type="button"
                           className="fd-btn"
