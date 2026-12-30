@@ -1163,6 +1163,9 @@ type GuardResolution = "active" | "retire" | "retire_and_clear_receipt";
 // until fresh post-attempt authoritative Hub evidence resolves it.
 const unconfirmedQueuedPrompts = new Map<string, Map<string, UnconfirmedQueuedPromptGuard>>();
 let queueTimelineSeq = 0;
+export function allocateQueueTimelineSeq(): number {
+  return ++queueTimelineSeq;
+}
 const deliveryReceiptListeners = new Set<() => void>();
 function notifyDeliveryReceipts() {
   for (const listener of deliveryReceiptListeners) listener();
@@ -1175,7 +1178,7 @@ function recordUnconfirmedDelivery(
   promptId?: string,
   guardMeta?: Omit<UnconfirmedQueuedPromptGuard, "recordedAtSeq">,
 ) {
-  const recordedAtSeq = ++queueTimelineSeq;
+  const recordedAtSeq = allocateQueueTimelineSeq();
   if (promptId) {
     const guards = unconfirmedQueuedPrompts.get(target) ?? new Map<string, UnconfirmedQueuedPromptGuard>();
     guards.set(promptId, { ...guardMeta, recordedAtSeq });
@@ -1223,6 +1226,7 @@ function resolveUnconfirmedGuard(
     queue: QueuedOperatorPrompt[];
     epoch?: string;
     observed: boolean;
+    observationStartedSeq?: number;
     internalObservation: AuthoritativeQueueObservation | null;
     owner: TranscriptReadOwner;
     target: string;
@@ -1236,9 +1240,14 @@ function resolveUnconfirmedGuard(
   let isFreshQueueSnapshot = false;
   let isFreshItem = false;
   if (opts.controlled) {
-    const epochChanged = Boolean(opts.observed && guard.priorEpoch && opts.epoch && opts.epoch !== guard.priorEpoch);
-    isFreshQueueSnapshot = opts.observed && (opts.queue !== guard.priorQueue || epochChanged);
-    isFreshItem = Boolean(item && isFreshQueueSnapshot && (item !== guard.priorItem || epochChanged));
+    if (opts.observationStartedSeq !== undefined) {
+      isFreshQueueSnapshot = opts.observed && opts.observationStartedSeq > guard.recordedAtSeq;
+      isFreshItem = Boolean(item && isFreshQueueSnapshot);
+    } else {
+      const epochChanged = Boolean(opts.observed && guard.priorEpoch && opts.epoch && opts.epoch !== guard.priorEpoch);
+      isFreshQueueSnapshot = opts.observed && (opts.queue !== guard.priorQueue || epochChanged);
+      isFreshItem = Boolean(item && isFreshQueueSnapshot && (item !== guard.priorItem || epochChanged));
+    }
   } else if (
     opts.internalObservation &&
     sameTranscriptOwner(opts.internalObservation.owner, opts.owner) &&
@@ -1425,6 +1434,7 @@ export interface ChatPaneProps {
   queue?: QueuedOperatorPrompt[];
   queueEpoch?: string;
   queueObservationCurrent?: boolean;
+  queueObservationStartedSeq?: number;
   queueDiagnosticScope?: string;
   transcriptRefreshState?: TranscriptRefreshState;
   onResetSession?: (targetId: string, mode: ClearSessionMode) => Promise<unknown>;
@@ -1524,6 +1534,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   queue,
   queueEpoch,
   queueObservationCurrent,
+  queueObservationStartedSeq,
   queueDiagnosticScope,
   transcriptRefreshState,
   onResetSession,
@@ -1803,6 +1814,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         queue: observedQueue,
         epoch: queueEpochEvidence,
         observed: isQueueObserved,
+        observationStartedSeq: queueObservationStartedSeq,
         internalObservation: internalQueueObservation,
         owner,
         target: targetSessionOrAgent,
@@ -3090,6 +3102,18 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       priorEpoch: queueEpochEvidence,
       apiClient,
     };
+    const unconfirmedGuardForResponse = (
+      res?: PromptResponse,
+    ): Omit<UnconfirmedQueuedPromptGuard, "recordedAtSeq"> => ({
+      ...preAttemptGuard,
+      ...(Array.isArray(res?.queue)
+        ? {
+            priorQueue: res.queue,
+            priorItem: res.queue.find((queued) => queued.id === promptId),
+          }
+        : {}),
+      ...(typeof res?.queue_epoch === "string" ? { priorEpoch: res.queue_epoch } : {}),
+    });
     const codexSendNow = adapter === "codex" && authority?.tier !== "peer";
     let response: PromptResponse | undefined;
     let attempted = false;
@@ -3112,7 +3136,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           throw new Error(res?.delivery_error || "Queued message delivery could not be confirmed");
         }
         if (codexSendNow && res?.delivery_stage === "unconfirmed") {
-          recordUnconfirmedDelivery(submittedTarget, promptId, preAttemptGuard);
+          recordUnconfirmedDelivery(submittedTarget, promptId, unconfirmedGuardForResponse(res));
         } else {
           if (res?.delivery_stage === "held" || res?.delivered === true) {
             retireUnconfirmedGuard(submittedTarget, promptId, true, apiClient, true);
@@ -3140,7 +3164,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           throw new Error(res.delivery_error || "Queued message delivery could not be confirmed");
         }
         if (codexSendNow && res.delivery_stage === "unconfirmed") {
-          recordUnconfirmedDelivery(submittedTarget, promptId, preAttemptGuard);
+          recordUnconfirmedDelivery(submittedTarget, promptId, unconfirmedGuardForResponse(res));
         } else {
           if (res.delivery_stage === "held" || res.delivered === true) {
             retireUnconfirmedGuard(submittedTarget, promptId, true, apiClient, true);
