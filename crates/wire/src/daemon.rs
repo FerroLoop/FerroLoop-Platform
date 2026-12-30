@@ -64,8 +64,9 @@ use crate::identity::{
 };
 use crate::peer::{DirectDeliveryProof, PeerFrame, handshake_peer_with_cursors};
 use crate::recipient_backlog::{
-    RecipientAssignment, RecipientAssignments, RecipientBacklog, allows_daemon_dispatch,
-    collect_recipient_backlog, receipt_admission_time,
+    RecipientAssignment, RecipientAssignments, RecipientBacklog, acknowledge_inbox_receipt,
+    allows_daemon_dispatch, collect_recipient_backlog, list_inbox_for_ack, receipt_admission_time,
+    select_exact_receipt,
 };
 use crate::ws::{MAX_FRAME_PAYLOAD, WsError, WsOpcode, WsStream};
 
@@ -288,6 +289,10 @@ pub enum LocalRequest {
     Ack {
         message_ids: Vec<MessageId>,
         recipient: String,
+    },
+    AckExact {
+        message_id: MessageId,
+        recipient_id: Iri,
     },
     AckWorkspaceReceipt {
         registry: RegistryAuthorityIdentity,
@@ -5566,6 +5571,21 @@ where
         claim.verify(store, pid, route, &home)
     }
 
+    fn publish_local_receipt_ack(&self, receipt: &DeliveryReceipt, clear_pending: bool) -> bool {
+        let wake_tail = self.remember_queue_guard_ack(receipt);
+        if clear_pending {
+            self.clear_pending_receipt(&receipt.recipient_name, &receipt.message_id);
+        }
+        self.notify_subscribers_receipt(receipt);
+        self.broadcast_to_peers(
+            None,
+            &PeerFrame::ReceiptUpdate {
+                receipt: receipt.clone(),
+            },
+        );
+        wake_tail
+    }
+
     fn acknowledge_local_receipts(
         self: &Arc<Self>,
         message_ids: Vec<MessageId>,
@@ -5583,15 +5603,7 @@ where
                 false,
                 now.clone(),
             )? {
-                wake_tail |= self.remember_queue_guard_ack(&receipt);
-                self.clear_pending_receipt(&receipt.recipient_name, &receipt.message_id);
-                self.notify_subscribers_receipt(&receipt);
-                self.broadcast_to_peers(
-                    None,
-                    &PeerFrame::ReceiptUpdate {
-                        receipt: receipt.clone(),
-                    },
-                );
+                wake_tail |= self.publish_local_receipt_ack(&receipt, true);
                 out.push(receipt);
             }
         }
@@ -5610,6 +5622,41 @@ where
             self.wake_capacity_waiters();
         }
         Ok(out)
+    }
+
+    fn acknowledge_exact_local_receipt(
+        self: &Arc<Self>,
+        message_id: &MessageId,
+        recipient_id: &Iri,
+        now: At,
+    ) -> Result<DeliveryReceipt, StoreError> {
+        let order = lock(&self.enqueue_gate);
+        let receipts = self.store.list_wire_receipts(message_id)?;
+        let receipt = select_exact_receipt(&receipts, message_id, recipient_id)?;
+        if receipt.status == DeliveryStatus::Acked {
+            return Ok(receipt.clone());
+        }
+        let receipt = acknowledge_inbox_receipt(self.store.as_ref(), receipt, now.clone())?;
+        // The pending index is keyed by name. A different physical row for
+        // this name may still be pending for the same message.
+        let clear_pending = !receipts.iter().any(|other| {
+            other.recipient_id != receipt.recipient_id
+                && other
+                    .recipient_name
+                    .eq_ignore_ascii_case(&receipt.recipient_name)
+                && matches!(
+                    other.status,
+                    DeliveryStatus::Pending | DeliveryStatus::Delivered
+                )
+        });
+        let wake_tail = self.publish_local_receipt_ack(&receipt, clear_pending);
+        drop(order);
+        self.reset_composer_occupied_reprobe(&receipt.recipient_name, &now);
+        self.maybe_unfence_and_resume(&receipt.recipient_name, now);
+        if wake_tail {
+            self.wake_capacity_waiters();
+        }
+        Ok(receipt)
     }
 
     fn handle_local_request_with_peer(
@@ -5782,45 +5829,57 @@ where
             }
             LocalRequest::Read { filter, ack } => {
                 if ack && let Some(ref rec) = filter.recipient {
-                    let _order = lock(&self.enqueue_gate);
+                    let _assignments = match self
+                        .workspace_registry
+                        .as_deref()
+                        .filter(|_| hosted_claude_claim.is_none())
+                        .map(|store| RegistryAuthorityGuard::acquire(store, false))
+                        .transpose()
+                    {
+                        Ok(guard) => guard,
+                        Err(error) => {
+                            return (
+                                LocalResponse::Error {
+                                    message: error.to_string(),
+                                },
+                                None,
+                            );
+                        }
+                    };
+                    let order = lock(&self.enqueue_gate);
                     if let Some(claim) = &hosted_claude_claim
                         && let Err(message) = self.verify_hosted_claude_hook(claim, None, peer_cred)
                     {
                         return (LocalResponse::Error { message }, None);
                     }
-                    let mut items = match self.store.list_wire_inbox(&filter) {
+                    let mut items = match list_inbox_for_ack(self.store.as_ref(), &filter) {
                         Ok(items) => items,
-                        Err(e) => {
+                        Err(error) => {
                             return (
                                 LocalResponse::Error {
-                                    message: e.to_string(),
+                                    message: error.to_string(),
                                 },
                                 None,
                             );
                         }
                     };
                     let mut wake_tail = false;
-                    for item in &mut items {
-                        if item.receipt.status != DeliveryStatus::Acked
-                            && let Ok(Some(updated)) = self.store.update_wire_receipt(
-                                &item.message.id,
-                                rec,
-                                DeliveryStatus::Acked,
-                                false,
-                                now.clone(),
-                            )
-                        {
-                            wake_tail |= self.remember_queue_guard_ack(&updated);
-                            self.clear_pending_receipt(&updated.recipient_name, &item.message.id);
-                            item.receipt = updated.clone();
-                            self.notify_subscribers_receipt(&updated);
-                            self.broadcast_to_peers(
-                                None,
-                                &PeerFrame::ReceiptUpdate { receipt: updated },
-                            );
-                        }
-                    }
-                    drop(_order);
+                    let acknowledged: Result<(), StoreError> =
+                        items.iter_mut().try_for_each(|item| {
+                            if matches!(
+                                item.receipt.status,
+                                DeliveryStatus::Pending | DeliveryStatus::Delivered
+                            ) {
+                                item.receipt = acknowledge_inbox_receipt(
+                                    self.store.as_ref(),
+                                    &item.receipt,
+                                    now.clone(),
+                                )?;
+                                wake_tail |= self.publish_local_receipt_ack(&item.receipt, true);
+                            }
+                            Ok(())
+                        });
+                    drop(order);
                     self.reset_composer_occupied_reprobe(rec, &now);
                     self.maybe_unfence_and_resume(rec, now.clone());
                     for item in &items {
@@ -5833,6 +5892,14 @@ where
                     }
                     if wake_tail {
                         self.wake_capacity_waiters();
+                    }
+                    if let Err(error) = acknowledged {
+                        return (
+                            LocalResponse::Error {
+                                message: error.to_string(),
+                            },
+                            None,
+                        );
                     }
                     (self.attach_recovery_excerpts)(&self.store, &filter, &mut items);
                     (LocalResponse::Inbox { items }, None)
@@ -5859,6 +5926,21 @@ where
                 let response =
                     match self.acknowledge_local_receipts(message_ids, &recipient, now, order) {
                         Ok(receipts) => LocalResponse::Acked { receipts },
+                        Err(error) => LocalResponse::Error {
+                            message: error.to_string(),
+                        },
+                    };
+                (response, None)
+            }
+            LocalRequest::AckExact {
+                message_id,
+                recipient_id,
+            } => {
+                let response =
+                    match self.acknowledge_exact_local_receipt(&message_id, &recipient_id, now) {
+                        Ok(receipt) => LocalResponse::Acked {
+                            receipts: vec![receipt],
+                        },
                         Err(error) => LocalResponse::Error {
                             message: error.to_string(),
                         },
@@ -8330,13 +8412,15 @@ mod tests {
             increment_attempts: bool,
             at: At,
         ) -> Result<Option<DeliveryReceipt>, StoreError> {
-            self.update_wire_receipt(
-                message_id,
-                recipient_id.as_str(),
-                status,
-                increment_attempts,
-                at,
-            )
+            self.test_receipt_write(status, |status| {
+                self.inner.update_wire_receipt_for_recipient_id(
+                    message_id,
+                    recipient_id,
+                    status,
+                    increment_attempts,
+                    at,
+                )
+            })
         }
         fn send_wire(
             &self,
@@ -8446,28 +8530,10 @@ mod tests {
             increment: bool,
             at: At,
         ) -> Result<Option<DeliveryReceipt>, StoreError> {
-            lock(&self.calls).push("update");
-            let fault = self.fault(&self.writes);
-            let result = match fault {
-                Fault::Error => Err(StoreError::Backend(SECRET_FAULT.into())),
-                Fault::Missing => Ok(None),
-                Fault::Panic => panic!("{SECRET_FAULT}"),
-                Fault::Forward => self
-                    .inner
-                    .update_wire_receipt(id, recipient, status, increment, at),
-                Fault::LeaveReceiptPending => self.inner.update_wire_receipt(
-                    id,
-                    recipient,
-                    DeliveryStatus::Pending,
-                    increment,
-                    at,
-                ),
-            };
-            let hook = lock(&self.after_receipt_write).take();
-            if let Some(hook) = hook {
-                hook();
-            }
-            result
+            self.test_receipt_write(status, |status| {
+                self.inner
+                    .update_wire_receipt(id, recipient, status, increment, at)
+            })
         }
         fn list_wire_inbox(&self, filter: &WireFilter) -> Result<Vec<WireInboxItem>, StoreError> {
             lock(&self.calls).push("inbox");
@@ -8577,6 +8643,28 @@ mod tests {
         }
         fn import_registry_events(&self, events: &[RegistryEvent]) -> Result<(), StoreError> {
             self.inner.import_registry_events(events)
+        }
+    }
+
+    impl<S> FaultStore<S> {
+        fn test_receipt_write(
+            &self,
+            status: DeliveryStatus,
+            write: impl FnOnce(DeliveryStatus) -> Result<Option<DeliveryReceipt>, StoreError>,
+        ) -> Result<Option<DeliveryReceipt>, StoreError> {
+            lock(&self.calls).push("update");
+            let result = match self.fault(&self.writes) {
+                Fault::Error => Err(StoreError::Backend(SECRET_FAULT.into())),
+                Fault::Missing => Ok(None),
+                Fault::Panic => panic!("{SECRET_FAULT}"),
+                Fault::Forward => write(status),
+                Fault::LeaveReceiptPending => write(DeliveryStatus::Pending),
+            };
+            let hook = lock(&self.after_receipt_write).take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            result
         }
     }
 
@@ -21917,6 +22005,160 @@ printf '%s\n' "$3" >> '{}'
                 by: "test".into(),
             })
             .unwrap()
+    }
+
+    #[test]
+    fn read_ack_skips_prior_and_ambiguous_receipts_before_applying_limit() {
+        let (_tmp, inner) = fault_rig();
+        let at = At::from_unix_millis;
+        let recipient = register_backlog_recipient(inner.store.as_ref(), "reused", false, at(1));
+        let send = |subject, id, timestamp| SendWireArgs {
+            id: Some(MessageId(fl_core::ids::seq_iri(id))),
+            at: at(timestamp),
+            ..mail("reused", subject)
+        };
+        let (old, old_receipts) = inner
+            .store
+            .send_wire_awaiting_daemon(send("prior", 1, 2))
+            .unwrap();
+        inner
+            .store
+            .retire_agent(&recipient.id, at(3), "test")
+            .unwrap();
+        assert_eq!(
+            register_backlog_recipient(inner.store.as_ref(), "reused", true, at(4)).id,
+            recipient.id
+        );
+        let (uncertain, uncertain_receipts) =
+            inner.store.send_wire(send("ambiguous", 2, 4)).unwrap();
+        let (fresh, _) = inner.store.send_wire(send("current", 3, 2)).unwrap();
+        inner
+            .store
+            .mark_wire_awaiting_daemon(&fresh.id, at(5))
+            .unwrap();
+
+        let read = |recipient: &str, limit, ack| {
+            inner
+                .handle_local_request(LocalRequest::Read {
+                    filter: WireFilter {
+                        recipient: Some(recipient.into()),
+                        unread_only: true,
+                        limit,
+                        ..Default::default()
+                    },
+                    ack,
+                })
+                .0
+        };
+        let LocalResponse::Inbox { items } = read("reused", Some(1), true) else {
+            panic!("expected acknowledged inbox");
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].message.id, fresh.id);
+        assert_eq!(items[0].receipt.status, DeliveryStatus::Acked);
+        let LocalResponse::Inbox { items } = read(recipient.id.as_str(), None, false) else {
+            panic!("expected forensic inbox");
+        };
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            inner.store.list_wire_receipts(&old.id).unwrap(),
+            old_receipts
+        );
+        assert_eq!(
+            inner.store.list_wire_receipts(&uncertain.id).unwrap(),
+            uncertain_receipts
+        );
+    }
+
+    #[test]
+    fn exact_ack_selects_one_receipt_and_preserves_a_same_name_sibling() {
+        let (_tmp, inner) = fault_rig();
+        let recipient = register_backlog_recipient(
+            inner.store.as_ref(),
+            "reused",
+            false,
+            At::from_unix_millis(1),
+        );
+        let (message, receipts) = inner.store.send_wire(mail("reused", "prior")).unwrap();
+        let original = receipts.into_iter().next().unwrap();
+        let sibling = DeliveryReceipt {
+            recipient_id: fl_core::ids::seq_iri(42),
+            ..original.clone()
+        };
+        inner
+            .store
+            .import_wire_batch(&[], std::slice::from_ref(&sibling))
+            .unwrap();
+        inner.admit_pending_receipts(&message, &[original.clone(), sibling.clone()]);
+        inner
+            .store
+            .retire_agent(&recipient.id, At::from_unix_millis(11), "test")
+            .unwrap();
+
+        let acknowledge = |recipient_id| {
+            let request = LocalRequest::AckExact {
+                message_id: message.id.clone(),
+                recipient_id,
+            };
+            let encoded = serde_json::to_value(&request).unwrap();
+            assert_eq!(encoded["op"], "ack_exact");
+            inner
+                .handle_local_request(serde_json::from_value(encoded).unwrap())
+                .0
+        };
+        let alias_id = fl_core::ferrowire::fallback_agent_iri("reused");
+        let missing = acknowledge(alias_id.clone());
+        assert!(
+            matches!(missing, LocalResponse::Error { message } if message.contains(alias_id.as_str()))
+        );
+        let LocalResponse::Acked { receipts } = acknowledge(original.recipient_id.clone()) else {
+            panic!("expected exact acknowledgment");
+        };
+        let [acked] = receipts.as_slice() else {
+            panic!("expected one acknowledged row");
+        };
+        assert_eq!(acked.recipient_id, original.recipient_id);
+        assert_eq!(acked.status, DeliveryStatus::Acked);
+        assert_eq!(acked.attempts, original.attempts);
+        assert!(lock(&inner.pending_by_recipient)["reused"].contains_key(&message.id));
+        assert!(
+            inner
+                .store
+                .list_wire_receipts(&message.id)
+                .unwrap()
+                .contains(&sibling)
+        );
+
+        let LocalResponse::Acked { receipts: repeated } = acknowledge(original.recipient_id) else {
+            panic!("expected idempotent acknowledgment");
+        };
+        assert_eq!(repeated, receipts);
+    }
+
+    #[test]
+    fn read_ack_fails_closed_when_admission_evidence_is_unavailable() {
+        let (_tmp, inner) = fault_rig();
+        let (message, receipts) = inner.store.send_wire(mail("fixture", "pending")).unwrap();
+        inner
+            .store
+            .fail_delivery_admission_reads
+            .store(true, Ordering::SeqCst);
+        let (response, _) = inner.handle_local_request(LocalRequest::Read {
+            filter: WireFilter {
+                recipient: Some("fixture".into()),
+                unread_only: true,
+                ..Default::default()
+            },
+            ack: true,
+        });
+        assert!(
+            matches!(response, LocalResponse::Error { .. }),
+            "{response:?}"
+        );
+        assert_eq!(
+            inner.store.list_wire_receipts(&message.id).unwrap(),
+            receipts
+        );
     }
 
     #[test]

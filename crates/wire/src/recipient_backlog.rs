@@ -1,4 +1,4 @@
-//! Read-only diagnostics for the owners of unacknowledged Wire receipts.
+//! Assignment and acknowledgment rules for Wire inbox receipts.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, btree_map::Entry};
@@ -6,9 +6,10 @@ use std::collections::{BTreeMap, btree_map::Entry};
 use fl_core::agent::{AgentRecord, AgentStatus, RegistryEventKind};
 use fl_core::at::At;
 use fl_core::ferrowire::{
-    DeliveryReceipt, WireDeliveryAdmission, WireFilter, WireMessage, fallback_agent_iri,
+    DeliveryReceipt, DeliveryStatus, WireDeliveryAdmission, WireFilter, WireInboxItem, WireMessage,
+    fallback_agent_iri,
 };
-use fl_core::ids::AgentId;
+use fl_core::ids::{AgentId, MessageId};
 use fl_core::iri::Iri;
 use fl_core::store::{AgentRegistry, MessageStore, StoreError};
 use serde::{Deserialize, Serialize};
@@ -307,6 +308,95 @@ pub fn receipt_admission_time<'a>(
     .then_some(&admission.queued_at)
 }
 
+/// List a scoped inbox for routine acknowledgment. Rows held for earlier or
+/// unresolved assignments remain available to plain reads and explicit ACKs.
+pub fn list_inbox_for_ack(
+    store: &(impl MessageStore + AgentRegistry),
+    filter: &WireFilter,
+) -> Result<Vec<WireInboxItem>, StoreError> {
+    if filter.limit == Some(0) {
+        return Ok(Vec::new());
+    }
+    let mut items = store.list_wire_inbox(&WireFilter {
+        limit: None,
+        ..filter.clone()
+    })?;
+    if items.is_empty() {
+        return Ok(items);
+    }
+    let assignments = RecipientAssignments::read(store)?;
+    let admissions = delivery_admissions(store)?;
+    items.retain(|item| {
+        let admitted_at = admissions
+            .get(&item.message.id)
+            .and_then(|admission| receipt_admission_time(&item.receipt, admission));
+        !assignments.requires_explicit_ack(&item.message, &item.receipt, admitted_at)
+    });
+    if let Some(limit) = filter.limit {
+        items.truncate(limit);
+    }
+    Ok(items)
+}
+
+/// Acknowledge an already selected physical inbox row without resolving aliases.
+pub fn acknowledge_inbox_receipt(
+    store: &impl MessageStore,
+    receipt: &DeliveryReceipt,
+    at: At,
+) -> Result<DeliveryReceipt, StoreError> {
+    if receipt.status == DeliveryStatus::Acked {
+        return Ok(receipt.clone());
+    }
+    let message_id = &receipt.message_id;
+    let recipient_id = &receipt.recipient_id;
+    let updated = store
+        .update_wire_receipt_for_recipient_id(
+            message_id,
+            recipient_id,
+            DeliveryStatus::Acked,
+            false,
+            at,
+        )?
+        .ok_or_else(|| missing_receipt(message_id, recipient_id))?;
+    if &updated.message_id != message_id
+        || &updated.recipient_id != recipient_id
+        || updated.status != DeliveryStatus::Acked
+    {
+        return Err(StoreError::InvalidState(format!(
+            "could not confirm acknowledgment of message {message_id} for recipient ID {recipient_id}"
+        )));
+    }
+    Ok(updated)
+}
+
+/// Select a physical receipt without resolving the supplied ID.
+pub fn select_exact_receipt<'a>(
+    receipts: &'a [DeliveryReceipt],
+    message_id: &MessageId,
+    recipient_id: &Iri,
+) -> Result<&'a DeliveryReceipt, StoreError> {
+    receipts
+        .iter()
+        .find(|receipt| &receipt.message_id == message_id && &receipt.recipient_id == recipient_id)
+        .ok_or_else(|| missing_receipt(message_id, recipient_id))
+}
+
+fn missing_receipt(message_id: &MessageId, recipient_id: &Iri) -> StoreError {
+    StoreError::InvalidState(format!(
+        "no Wire receipt for message {message_id} and recipient ID {recipient_id}"
+    ))
+}
+
+fn delivery_admissions(
+    store: &impl MessageStore,
+) -> Result<BTreeMap<MessageId, WireDeliveryAdmission>, StoreError> {
+    Ok(store
+        .list_wire_delivery_admissions()?
+        .into_iter()
+        .map(|admission| (admission.message_id.clone(), admission))
+        .collect())
+}
+
 pub fn collect_recipient_backlog(
     store: &(impl MessageStore + AgentRegistry),
 ) -> Result<Vec<RecipientBacklog>, StoreError> {
@@ -319,11 +409,7 @@ pub fn collect_recipient_backlog(
     }
 
     let assignments = RecipientAssignments::read(store)?;
-    let admissions: BTreeMap<_, _> = store
-        .list_wire_delivery_admissions()?
-        .into_iter()
-        .map(|admission| (admission.message_id.clone(), admission))
-        .collect();
+    let admissions = delivery_admissions(store)?;
     let mut counts = BTreeMap::new();
     for item in items {
         let admitted_at = admissions
