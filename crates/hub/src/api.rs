@@ -10236,7 +10236,7 @@ fn dispatch_antigravity_reset(
     let env = lifecycle_env(state);
     lifecycle::with_lifecycle_fence(&env, &observed.persona, "reset", |_| {
         Ok((|| {
-            let _native_control = fl_wire::runtime_context::try_lock_native_control(native)
+            let _native_control = fl_wire::runtime_context::try_acquire_native_control(native)
                 .map_err(|error| match error.kind() {
                     std::io::ErrorKind::WouldBlock => reset_busy(),
                     _ => (
@@ -17933,7 +17933,8 @@ default_target = "session:{native}"
         routes.save(Some(&state.route_files().primary())).unwrap();
         {
             let _home = fl_wire::runtime_context::pin_vendor_home(tmp.path());
-            let _wire_submit = fl_wire::runtime_context::try_lock_native_control(native).unwrap();
+            let _wire_submit =
+                fl_wire::runtime_context::try_acquire_native_control(native).unwrap();
             let busy = dispatch_antigravity_reset(&state, observed, native, native, || {
                 panic!("reset raced an active Wire submission");
             })
@@ -17948,7 +17949,7 @@ default_target = "session:{native}"
         }
         let result = dispatch_antigravity_reset(&state, observed, native, native, || {
             assert_eq!(
-                fl_wire::runtime_context::try_lock_native_control(native)
+                fl_wire::runtime_context::try_acquire_native_control(native)
                     .unwrap_err()
                     .kind(),
                 std::io::ErrorKind::WouldBlock,
