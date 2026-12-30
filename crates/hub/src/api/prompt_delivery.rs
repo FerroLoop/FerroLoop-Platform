@@ -39,7 +39,7 @@ pub(crate) enum Refusal {
     Pending,
     #[error("Codex delivery journal is unavailable. Check the owner queue observer.")]
     Unavailable,
-    // Keep the public refusal shape while allowing auto-drain to retry.
+    // Keep the public refusal shape while keeping both Send Now and auto-drain retryable.
     #[error("Codex delivery journal is unavailable. Check the owner queue observer.")]
     WorkspaceBusy,
 }

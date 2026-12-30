@@ -6540,6 +6540,8 @@ thread_local! {
         std::cell::RefCell::new(None);
     static BEFORE_PROMPT_DISPATCH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
+    static BEFORE_TRANSIENT_BUSY_RETRY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
     static AFTER_PROMPT_DISPATCH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
     static REFUSE_PROMPT_PUSH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -6601,6 +6603,17 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static COMPOSER_PROBE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static QUEUED_DELIVERY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TRANSIENT_BUSY_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_transient_busy_attempts() {
+    TRANSIENT_BUSY_ATTEMPTS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn transient_busy_attempts() -> usize {
+    TRANSIENT_BUSY_ATTEMPTS.with(std::cell::Cell::get)
 }
 #[cfg(test)]
 type StubClaudeDispatch =
@@ -6706,6 +6719,11 @@ pub(crate) fn before_next_prompt_dispatch(f: impl FnOnce() + 'static) {
 }
 
 #[cfg(test)]
+pub(crate) fn before_next_transient_busy_retry(f: impl FnOnce() + 'static) {
+    BEFORE_TRANSIENT_BUSY_RETRY.with(|hook| *hook.borrow_mut() = Some(Box::new(f)));
+}
+
+#[cfg(test)]
 pub(crate) fn after_next_prompt_dispatch(f: impl FnOnce() + 'static) {
     AFTER_PROMPT_DISPATCH.with(|hook| *hook.borrow_mut() = Some(Box::new(f)));
 }
@@ -6781,6 +6799,7 @@ struct CodexDispatchEvidence<'a> {
     from_queue: bool,
     native_control_failed: bool,
     rollout: Option<&'a str>,
+    rediscovered_peer: Option<(String, Option<String>)>,
     rediscovered_thread: Option<String>,
     submission: Option<crate::prompt_completion::Submission>,
     receipt: Option<CodexNativeQueueReceipt>,
@@ -6795,10 +6814,21 @@ impl<'a> CodexDispatchEvidence<'a> {
             from_queue: false,
             native_control_failed: false,
             rollout,
+            rediscovered_peer: None,
             rediscovered_thread: None,
             submission: None,
             receipt: None,
         }
+    }
+
+    /// Clear per-attempt delivery outputs before retrying after transient busy
+    /// contention while preserving the selected registration and any expanded
+    /// peer/rollout discovery owned by the active dispatch claim.
+    fn reset_attempt(&mut self) {
+        self.submission = None;
+        self.receipt = None;
+        self.rediscovered_thread = None;
+        self.native_control_failed = false;
     }
 
     /// Return true when the caller can skip generic in-flight bookkeeping.
@@ -7135,7 +7165,6 @@ fn dispatch_operator_prompt_with_intent_for_session(
     // Preserve typed refusals across rediscovery. The Failed wrapper prevents a retry.
     let mut terminal_error = None;
     let mut deferred_vendor_mismatch = false;
-    let mut rediscovered = None;
     let session_query = session_route_query(persona, session_id);
     let can_retry_codex_mismatch =
         intended_codex_thread_id.is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
@@ -7282,14 +7311,15 @@ fn dispatch_operator_prompt_with_intent_for_session(
                 {
                     CodexPeerClaim::Unchanged => false,
                     CodexPeerClaim::Expanded { rollout } => {
-                        rediscovered = Some((thread.to_owned(), rollout));
+                        codex_evidence.rediscovered_peer = Some((thread.to_owned(), rollout));
                         false
                     }
                     CodexPeerClaim::Blocked => true,
                 };
                 // The ordinary admission check did not have this exact source.
                 // Honor native activity before a write, including on retries.
-                let late_rollout = rediscovered
+                let late_rollout = codex_evidence
+                    .rediscovered_peer
                     .as_ref()
                     .filter(|(expanded, _)| expanded == thread)
                     .and_then(|(_, path)| path.as_deref());
@@ -7343,7 +7373,8 @@ fn dispatch_operator_prompt_with_intent_for_session(
             // Use the exact source discovered with the expanded claim, even on a
             // pre-write retry for the same thread. Capture a new cursor for each attempt.
             use crate::prompt_completion::Submission;
-            let expanded = rediscovered
+            let expanded = codex_evidence
+                .rediscovered_peer
                 .as_ref()
                 .filter(|(thread, _)| actual_thread == Some(thread.as_str()));
             codex_evidence.rediscovered_thread = expanded.map(|(thread, _)| thread.clone());
@@ -7622,8 +7653,16 @@ fn retry_on_transient_busy<T>(
 ) -> Result<T, OperatorPromptError> {
     let deadline = Instant::now() + TRANSIENT_BUSY_RETRY_BUDGET;
     loop {
+        #[cfg(test)]
+        TRANSIENT_BUSY_ATTEMPTS.with(|c| c.set(c.get() + 1));
         match op() {
             Err(err) if is_in_request_retryable_busy(&err) => {
+                #[cfg(test)]
+                BEFORE_TRANSIENT_BUSY_RETRY.with(|hook| {
+                    if let Some(f) = hook.borrow_mut().take() {
+                        f();
+                    }
+                });
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     return Err(err);
@@ -8412,10 +8451,7 @@ fn handle_post_queued_prompt_send_now(
         )))
     } else {
         retry_on_transient_busy(|| {
-            codex_evidence.submission = None;
-            codex_evidence.receipt = None;
-            codex_evidence.rediscovered_thread = None;
-            codex_evidence.native_control_failed = false;
+            codex_evidence.reset_attempt();
             dispatch_queued_operator_prompt_with_intent_for_session(
                 state,
                 item.persona.as_deref().or(target_persona.as_deref()),
@@ -9384,10 +9420,7 @@ fn handle_post_session_prompt(
     codex_evidence.selected_registration = selected_codex_registration.as_ref();
     codex_evidence.registration = codex_registration;
     let delivery_res = retry_on_transient_busy(|| {
-        codex_evidence.submission = None;
-        codex_evidence.receipt = None;
-        codex_evidence.rediscovered_thread = None;
-        codex_evidence.native_control_failed = false;
+        codex_evidence.reset_attempt();
         dispatch_operator_prompt_with_intent_for_session(
             state,
             target_persona.as_deref(),
@@ -10073,35 +10106,62 @@ fn antigravity_hosted_missing_or_unverified_refusal(
     session_id: &str,
     persona: &str,
 ) -> HttpResponse {
-    if saved_route_table_missing_persona(files, persona) {
-        let check = retry_on_transient_busy(|| {
-            let store = state
-                .try_open_lifecycle_store()
-                .map_err(|error| match error {
-                    LifecycleError::Conflict(_) => antigravity_prompt_target_busy(),
-                    _ => antigravity_prompt_target_refused(),
-                })?;
-            Ok(has_running_hosted_antigravity_record(&*store, persona))
-        });
-        match check {
-            Ok(true) => {
-                return antigravity_hosted_error_response(
-                    session_id,
-                    &antigravity_prompt_route_missing(),
-                );
-            }
-            Err(
-                error @ OperatorPromptError::AntigravityResetRefused {
-                    code: ROUTE_REGISTRATION_BUSY,
-                    ..
-                },
-            ) => {
-                return antigravity_hosted_error_response(session_id, &error);
-            }
-            _ => {}
-        }
+    enum MissingRouteProbe {
+        Missing,
+        Unverified,
+        Busy,
     }
-    antigravity_hosted_prompt_refusal(session_id)
+    let env = lifecycle_env(state);
+    let mut saw_conflict = false;
+    let check = retry_on_transient_busy(|| {
+        lifecycle::with_lifecycle_fence(&env, persona, "antigravity-operator-prompt", |_| {
+            Ok((|| {
+                if !saved_route_table_missing_persona(files, persona) {
+                    return Ok(if saw_conflict {
+                        MissingRouteProbe::Busy
+                    } else {
+                        MissingRouteProbe::Unverified
+                    });
+                }
+                let store = state
+                    .try_open_lifecycle_store()
+                    .map_err(|error| match error {
+                        LifecycleError::Conflict(_) => {
+                            saw_conflict = true;
+                            antigravity_prompt_target_busy()
+                        }
+                        _ => antigravity_prompt_target_refused(),
+                    })?;
+                Ok(if has_running_hosted_antigravity_record(&*store, persona) {
+                    MissingRouteProbe::Missing
+                } else {
+                    MissingRouteProbe::Unverified
+                })
+            })())
+        })
+        .map_err(|error| match error {
+            LifecycleError::Conflict(_) => {
+                saw_conflict = true;
+                antigravity_prompt_target_busy()
+            }
+            _ => antigravity_prompt_target_refused(),
+        })?
+    });
+    match check {
+        Ok(MissingRouteProbe::Missing) => {
+            antigravity_hosted_error_response(session_id, &antigravity_prompt_route_missing())
+        }
+        Ok(MissingRouteProbe::Busy) => {
+            antigravity_hosted_error_response(session_id, &antigravity_prompt_target_busy())
+        }
+        Err(
+            error @ OperatorPromptError::AntigravityResetRefused {
+                code: ROUTE_REGISTRATION_BUSY,
+                ..
+            },
+        ) => antigravity_hosted_error_response(session_id, &error),
+        _ => antigravity_hosted_prompt_refusal(session_id),
+    }
 }
 
 fn lookup_qualified_antigravity_session(
@@ -18378,6 +18438,201 @@ default_target = "session:{native}"
             mid_body["refusal_reason"], ANTIGRAVITY_ROUTE_MISSING,
             "{mid_body}"
         );
+    }
+
+    #[test]
+    fn antigravity_missing_route_fallback_reports_busy_while_lifecycle_fence_held() {
+        for has_running_record in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let state = crate::latency_tests::hub_with_ferris(&tmp, 3);
+            if has_running_record {
+                save_hosted_agy_prompt_record(&state);
+            }
+            // Route is absent while spin-up/restart holds the per-persona fence
+            // and has already released the store lock.
+            let mut env = lifecycle_env(&state);
+            env.runtime = &lifecycle::TmuxRuntime;
+            lifecycle::with_lifecycle_fence(&env, "ferris", "spin-up", |_| {
+                let prompt_resp = post_agy_prompt(
+                    &state,
+                    HOSTED_AGY_ALIAS,
+                    "during spin-up fence",
+                    "Bearer owner-tok-secret",
+                );
+                let prompt_body = prompt_resp.json_value().unwrap();
+                assert_eq!(
+                    prompt_resp.status, 409,
+                    "has_running_record={has_running_record}: {prompt_body}"
+                );
+                assert_eq!(
+                    prompt_body["refusal_reason"], ROUTE_REGISTRATION_BUSY,
+                    "has_running_record={has_running_record}: {prompt_body}"
+                );
+
+                let queue_resp = get_hosted_agy_queue(&state);
+                let queue_body = queue_resp.json_value().unwrap();
+                assert_eq!(
+                    queue_resp.status, 409,
+                    "has_running_record={has_running_record}: {queue_body}"
+                );
+                assert_eq!(
+                    queue_body["refusal_reason"], ROUTE_REGISTRATION_BUSY,
+                    "has_running_record={has_running_record}: {queue_body}"
+                );
+                Ok(())
+            })
+            .unwrap();
+
+            // Once the fence releases with the route still absent, classify normally.
+            let expected = if has_running_record {
+                ANTIGRAVITY_ROUTE_MISSING
+            } else {
+                ANTIGRAVITY_REGISTRATION_UNVERIFIED
+            };
+            let prompt_after = post_agy_prompt(
+                &state,
+                HOSTED_AGY_ALIAS,
+                "after fence release",
+                "Bearer owner-tok-secret",
+            );
+            let prompt_after_body = prompt_after.json_value().unwrap();
+            assert_eq!(prompt_after.status, 409, "{prompt_after_body}");
+            assert_eq!(
+                prompt_after_body["refusal_reason"], expected,
+                "{prompt_after_body}"
+            );
+
+            let queue_after = get_hosted_agy_queue(&state);
+            let queue_after_body = queue_after.json_value().unwrap();
+            assert_eq!(queue_after.status, 409, "{queue_after_body}");
+            assert_eq!(
+                queue_after_body["refusal_reason"], expected,
+                "{queue_after_body}"
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_queued_prompt_missing_route_holds_on_drain_and_refuses_send_now_or_replacement()
+    {
+        #[derive(Clone, Copy)]
+        enum AfterMissing {
+            IntactSendNow,
+            ReplacedWithoutRoute,
+            ReplacedWithNewRoute,
+        }
+
+        for mode in [
+            AfterMissing::IntactSendNow,
+            AfterMissing::ReplacedWithoutRoute,
+            AfterMissing::ReplacedWithNewRoute,
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let state = hosted_agy_prompt_fixture(&tmp);
+            state.mark_session_in_flight_released(HOSTED_AGY_NATIVE);
+
+            let queued_resp = post_agy_prompt(
+                &state,
+                HOSTED_AGY_ALIAS,
+                "queued before route disappeared",
+                "Bearer owner-tok-secret",
+            );
+            let queued_body = queued_resp.json_value().unwrap();
+            assert_eq!(queued_resp.status, 200, "{queued_body}");
+            assert_eq!(queued_body["queued"], true, "{queued_body}");
+            let prompt_id = queued_body["prompt_id"].as_str().unwrap().to_owned();
+            state.clear_session_in_flight(HOSTED_AGY_NATIVE);
+
+            // Drop the Wire route while keeping the running hosted launch intact.
+            RouteTable::default()
+                .save(Some(&state.route_files().primary()))
+                .unwrap();
+
+            let _stub = stub_queued_delivery_success();
+            reset_queued_delivery_calls();
+
+            // Automatic drain keeps the item Pending with zero calls.
+            drain_ready_session_queues(&state);
+            assert_eq!(queued_delivery_calls(), 0);
+            assert!(!tmp.path().join(".local/bin/agy.calls").exists());
+            let after_drain = state.session_queue(HOSTED_AGY_NATIVE);
+            assert_eq!(after_drain.len(), 1);
+            assert_eq!(after_drain[0].id, prompt_id);
+            assert_eq!(
+                after_drain[0].delivery_state,
+                crate::QueuedDeliveryState::Pending
+            );
+            assert_eq!(after_drain[0].refusal_reason, None);
+            assert_eq!(
+                after_drain[0].delivery_error.as_deref(),
+                Some(antigravity_prompt_route_missing().to_string().as_str())
+            );
+
+            let expected_reason = match mode {
+                AfterMissing::IntactSendNow => ANTIGRAVITY_ROUTE_MISSING,
+                AfterMissing::ReplacedWithoutRoute | AfterMissing::ReplacedWithNewRoute => {
+                    let replaced: lifecycle::HostedSessionRecord = serde_json::from_value(json!({
+                        "session_id": HOSTED_AGY_ALIAS, "persona": "ferris", "project": "one",
+                        "role": "assistant", "vendor": ANTIGRAVITY_VENDOR, "node_id": "fixture",
+                        "hosted": true, "status": lifecycle::STATUS_RUNNING, "restart_policy": "manual",
+                        "restart_count": 0, "hydration_dispatched": true, "created_at_ms": 1,
+                        "updated_at_ms": 2, "hydration_generation": "generation-two",
+                        "vendor_session_id": HOSTED_AGY_NATIVE,
+                    }))
+                    .unwrap();
+                    lifecycle::persist_hosted_session(
+                        &*state.open_store().unwrap(),
+                        &replaced,
+                        "test",
+                    )
+                    .unwrap();
+                    if matches!(mode, AfterMissing::ReplacedWithNewRoute) {
+                        hosted_agy_prompt_routes(&state, "generation-two");
+                    }
+                    drain_ready_session_queues(&state);
+                    assert_eq!(queued_delivery_calls(), 0);
+                    assert!(!tmp.path().join(".local/bin/agy.calls").exists());
+                    ANTIGRAVITY_REGISTRATION_UNVERIFIED
+                }
+            };
+
+            let refused_resp = handle_http_request(
+                &state,
+                &HttpRequest::new(
+                    "POST",
+                    format!("/api/v1/sessions/{HOSTED_AGY_NATIVE}/queue/{prompt_id}/send-now"),
+                )
+                .with_header("Authorization", "Bearer owner-tok-secret")
+                .with_json_body(&json!({})),
+            );
+            let refused_body = refused_resp.json_value().unwrap();
+            assert_eq!(refused_resp.status, 200, "{refused_body}");
+            assert_eq!(refused_body["delivery_stage"], "refused", "{refused_body}");
+            assert_eq!(
+                refused_body["refusal_reason"], expected_reason,
+                "{refused_body}"
+            );
+            assert_eq!(refused_body["delivered"], false, "{refused_body}");
+            assert_eq!(queued_delivery_calls(), 0);
+            assert!(!tmp.path().join(".local/bin/agy.calls").exists());
+
+            let final_queue = state.session_queue(HOSTED_AGY_NATIVE);
+            assert_eq!(final_queue.len(), 1);
+            assert_eq!(final_queue[0].id, prompt_id);
+            assert_eq!(
+                final_queue[0].delivery_state,
+                crate::QueuedDeliveryState::Refused
+            );
+            assert_eq!(
+                final_queue[0].refusal_reason.as_deref(),
+                Some(expected_reason)
+            );
+
+            // Never replays on subsequent automatic drain ticks.
+            drain_ready_session_queues(&state);
+            assert_eq!(queued_delivery_calls(), 0);
+            assert!(!tmp.path().join(".local/bin/agy.calls").exists());
+        }
     }
 
     #[test]

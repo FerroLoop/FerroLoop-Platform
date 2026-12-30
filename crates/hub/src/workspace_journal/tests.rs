@@ -2404,6 +2404,370 @@ fn codex_transient_held_prompt_refuses_after_registration_replacement_or_tombsto
 }
 
 #[test]
+fn codex_rediscovered_legacy_target_preserves_tracking_and_late_busy_check_across_transient_retry()
+{
+    #[derive(Clone, Copy)]
+    enum Mode {
+        DirectRouteFenceSucceeds,
+        DirectRouteFenceThenBusyRollout,
+        QueuedSendNowRouteFenceSucceeds,
+    }
+
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let legacy = format!("codex-{THREAD}");
+    for mode in [
+        Mode::DirectRouteFenceSucceeds,
+        Mode::DirectRouteFenceThenBusyRollout,
+        Mode::QueuedSendNowRouteFenceSucceeds,
+    ] {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        let codex_home = tmp.path().join(".codex");
+        let sessions = codex_home.join("sessions/2026/12/07");
+        let rollout = sessions.join(format!("rollout-2026-12-07T01-00-00-{THREAD}.jsonl"));
+        let _home = RestoreEnv::set("CODEX_HOME", &codex_home);
+        let (_socket, listener) = queue_listener(&tmp);
+        let generation = Uuid::now_v7();
+
+        let queued_item_id = matches!(mode, Mode::QueuedSendNowRouteFenceSucceeds).then(|| {
+            install_route(&hub, THREAD, generation);
+            let (item, _) = hub.enqueue_session_prompt(
+                &legacy,
+                Some("seat".into()),
+                PROMPT.into(),
+                PROMPT.into(),
+                "owner".into(),
+                vec![],
+            );
+            // Clear the route before Send Now lookup so claim starts on the legacy alias only.
+            RouteTable::default()
+                .save(Some(&hub.route_files().primary()))
+                .unwrap();
+            item.id
+        });
+
+        let server = match mode {
+            Mode::DirectRouteFenceSucceeds => Some({
+                let peer = listener.try_clone().unwrap();
+                peer.set_nonblocking(false).unwrap();
+                std::thread::spawn(move || {
+                    serve_queue_add(peer, THREAD, |params| {
+                        Some(crate::tests::codex_queue_add_ack(params))
+                    });
+                })
+            }),
+            Mode::QueuedSendNowRouteFenceSucceeds => Some({
+                let peer = listener.try_clone().unwrap();
+                peer.set_nonblocking(false).unwrap();
+                std::thread::spawn(move || {
+                    let (stream, _) = peer.accept().unwrap();
+                    let methods = crate::tests::serve_mock_codex_control(stream, |request| {
+                        Some(match request["method"].as_str().unwrap() {
+                            "initialize" => json!({}),
+                            "thread/read" => json!({"thread":{
+                                "id": THREAD, "status": {"type": "active"}, "canAcceptDirectInput": true
+                            }}),
+                            "thread/turns/list" => json!({
+                                "data": [{"id": "turn-1", "status": "inProgress", "items": [], "itemsView": "notLoaded"}],
+                                "nextCursor": null, "backwardsCursor": null
+                            }),
+                            "turn/steer" => json!({"turnId": "turn-1"}),
+                            method => panic!("unexpected Codex method {method}"),
+                        })
+                    });
+                    assert_eq!(
+                        methods,
+                        [
+                            "initialize",
+                            "initialized",
+                            "thread/read",
+                            "thread/turns/list",
+                            "turn/steer"
+                        ]
+                    );
+                })
+            }),
+            Mode::DirectRouteFenceThenBusyRollout => None,
+        };
+
+        let holder_handle = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let holder_slot = holder_handle.clone();
+        let setup_hub = hub.clone();
+        let setup_sessions = sessions.clone();
+        let setup_rollout = rollout.clone();
+        let setup_cwd = tmp.path().to_path_buf();
+        api::before_next_prompt_dispatch(move || {
+            fs::create_dir_all(&setup_sessions).unwrap();
+            let meta = json!({"type":"session_meta","payload":{"id":THREAD,"cwd":setup_cwd}});
+            fs::write(&setup_rollout, format!("{meta}\n")).unwrap();
+            install_route(&setup_hub, THREAD, generation);
+
+            if matches!(mode, Mode::DirectRouteFenceThenBusyRollout) {
+                let busy_rollout = setup_rollout.clone();
+                api::before_next_transient_busy_retry(move || {
+                    let mut turn = crate::prompt_completion::test_turn(
+                        &stamp::now().to_string(),
+                        "active",
+                        "earlier input",
+                    );
+                    turn[2]["payload"]["phase"] = json!("commentary");
+                    let mut file = fs::OpenOptions::new()
+                        .append(true)
+                        .open(&busy_rollout)
+                        .unwrap();
+                    for row in &turn[..3] {
+                        use std::io::Write;
+                        writeln!(file, "{row}").unwrap();
+                    }
+                });
+            }
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let holder_hub = setup_hub.clone();
+            let handle = std::thread::spawn(move || {
+                let mut env = api::lifecycle_env(&holder_hub);
+                env.runtime = &lifecycle::TmuxRuntime;
+                lifecycle::with_lifecycle_fence(&env, "seat", "prepare", |_| {
+                    tx.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(35));
+                    Ok(())
+                })
+                .unwrap();
+            });
+            rx.recv().unwrap();
+            *holder_slot.lock().unwrap() = Some(handle);
+        });
+
+        api::reset_transient_busy_attempts();
+        let response = if let Some(item_id) = queued_item_id.as_deref() {
+            handle_http_request(
+                &hub,
+                &HttpRequest::new(
+                    "POST",
+                    format!("/api/v1/sessions/{legacy}/queue/{item_id}/send-now"),
+                )
+                .with_header("Authorization", format!("Bearer {OWNER}"))
+                .with_json_body(&json!({})),
+            )
+            .json_value()
+            .unwrap()
+        } else {
+            post(&hub, &legacy, false, false)
+        };
+        if let Some(handle) = holder_handle.lock().unwrap().take() {
+            handle.join().unwrap();
+        }
+        assert!(
+            api::transient_busy_attempts() >= 2,
+            "expected transient busy retry, got {} attempts: {response}",
+            api::transient_busy_attempts()
+        );
+        match mode {
+            Mode::DirectRouteFenceSucceeds | Mode::QueuedSendNowRouteFenceSucceeds => {
+                assert_eq!(response["delivered"], true, "{response}");
+                assert_eq!(response["session_id"], THREAD, "{response}");
+                server.unwrap().join().unwrap();
+                assert!(!hub.has_in_flight_session(&legacy));
+                let completion = hub.codex_in_flight_completion(THREAD).expect(
+                    "rediscovered legacy target should record completion under native thread",
+                );
+                assert!(
+                    completion.has_pre_submit_cursor(),
+                    "retry should preserve rediscovered rollout cursor"
+                );
+                if matches!(mode, Mode::DirectRouteFenceSucceeds) {
+                    assert_eq!(response["delivery_stage"], "vendor_queued", "{response}");
+                    assert!(
+                        completion.has_native_queue_receipt(),
+                        "retry should preserve native queue receipt"
+                    );
+                } else {
+                    assert_eq!(
+                        response["delivery_stage"], "app_server_accepted",
+                        "{response}"
+                    );
+                    assert!(hub.session_queue(&legacy).is_empty());
+                }
+            }
+            Mode::DirectRouteFenceThenBusyRollout => {
+                assert_eq!(api::transient_busy_attempts(), 2);
+                assert_eq!(response["queued"], true, "{response}");
+                assert_eq!(response["session_id"], THREAD, "{response}");
+                assert_eq!(hub.session_queue(THREAD).len(), 1);
+                assert!(hub.session_queue(&legacy).is_empty());
+                assert_fixture_idle(&listener);
+                assert!(observe(&hub).snapshot.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn pending_hosted_handback_holds_queued_send_now_and_drain_without_retry_spin_then_refuses_tombstoned_predecessor()
+ {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(!Refusal::HandbackPending.should_retry_in_request());
+
+    for (send_now, write_tombstone_file) in [(false, false), (true, false), (true, true)] {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        let generation = Uuid::now_v7();
+        install_route(&hub, THREAD, generation);
+        crate::discovery::note_route_file_scan(hub.route_files(), Instant::now());
+        let (_binary, calls) = record_vendor_calls(&tmp);
+        let (_control, listener) = queue_listener(&tmp);
+        let mut predecessor = hosted_record(THREAD, generation);
+        predecessor.supervisor_transfer = true;
+        predecessor.runtime_spawned = true;
+        save_record(&hub, &predecessor);
+        let primary = hub.route_files().primary();
+        let route = |thread_id: &str| VendorRoute::codex(thread_id.into(), Some(tmp.path().into()));
+        let assignment = format!("urn:uuid:{}", Uuid::now_v7());
+        let save_handback = |published| {
+            let recovery = serde_json::from_value::<lifecycle::HostedRespawnState>(json!({
+                "handback": {
+                    "generation": generation,
+                    "predecessor": THREAD,
+                    "successor": OTHER,
+                    "successor_route": route(OTHER),
+                    "assignment": assignment,
+                    "predecessor_route": route(THREAD),
+                    "primary": primary,
+                    "runtime_released": published,
+                    "published": published,
+                }
+            }))
+            .unwrap();
+            lifecycle::save_hosted_respawn_state(
+                &*hub.open_store().unwrap(),
+                "codex:seat",
+                &recovery,
+                "fixture",
+            )
+            .unwrap();
+        };
+
+        // Direct HTTP prompt under pending handback refuses immediately without spinning
+        // for the 250ms transient-busy retry budget.
+        save_handback(false);
+        api::reset_transient_busy_attempts();
+        let direct_started = Instant::now();
+        let direct = post(&hub, THREAD, false, false);
+        assert_eq!(direct["delivery_stage"], "refused", "{direct}");
+        assert_eq!(
+            direct["refusal_reason"], "route_registration_busy",
+            "{direct}"
+        );
+        assert_eq!(api::transient_busy_attempts(), 1);
+        assert!(
+            direct_started.elapsed() < Duration::from_millis(250),
+            "direct handback refusal should not spin for retry budget"
+        );
+        assert_fixture_idle(&listener);
+        assert!(!calls.exists());
+
+        // Enqueue while busy, then verify queued Send Now and auto-drain stay Pending
+        // with hold_reason="route_registration_busy" and zero writes.
+        hub.mark_session_in_flight_from_turns(THREAD, &[]);
+        let admission = post(&hub, THREAD, false, false);
+        let item = admission["queue"][0]["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{admission}"));
+        hub.clear_session_in_flight(THREAD);
+
+        if send_now {
+            api::reset_transient_busy_attempts();
+            let send_now_started = Instant::now();
+            let held = send_queued_now(&hub, item);
+            assert_eq!(held["delivery_stage"], "held", "{held}");
+            assert_eq!(held["hold_reason"], "route_registration_busy", "{held}");
+            assert!(held.get("refusal_reason").is_none(), "{held}");
+            assert_eq!(held["delivered"], false, "{held}");
+            assert_eq!(api::transient_busy_attempts(), 1);
+            assert!(
+                send_now_started.elapsed() < Duration::from_millis(250),
+                "queued send-now handback hold should not spin for retry budget"
+            );
+        } else {
+            crate::api::drain_ready_session_queues(&hub);
+        }
+        assert_fixture_idle(&listener);
+        assert!(!calls.exists());
+        assert!(observe(&hub).snapshot.is_none());
+
+        let held_queue = hub.session_queue(THREAD);
+        assert_eq!(held_queue.len(), 1);
+        assert_eq!(held_queue[0].id, item);
+        assert_eq!(
+            held_queue[0].delivery_state,
+            crate::QueuedDeliveryState::Pending
+        );
+        assert_eq!(
+            held_queue[0].hold_reason.as_deref(),
+            Some("route_registration_busy")
+        );
+        assert_eq!(held_queue[0].refusal_reason, None);
+        assert!(!hub.is_composer_held_prompt(THREAD, item));
+
+        // Finish handback and tombstone predecessor, publishing the external successor.
+        predecessor.status = lifecycle::STATUS_DECOMMISSIONED.into();
+        predecessor.runtime_spawned = false;
+        predecessor.hydration_generation = None;
+        predecessor.tombstone_ids.push(THREAD.into());
+        save_record(&hub, &predecessor);
+        if write_tombstone_file {
+            fl_wire::identity::ensure_decommissioned_session_id(
+                hub.config.home_override.as_deref(),
+                THREAD,
+            )
+            .unwrap();
+        }
+        let mut external = RouteTable::default();
+        external.upsert_external_rebind(
+            "seat",
+            THREAD.parse().unwrap(),
+            OTHER.parse().unwrap(),
+            tmp.path().to_path_buf(),
+            stamp::now(),
+        );
+        external.save(Some(&primary)).unwrap();
+        save_handback(true);
+
+        if send_now {
+            if write_tombstone_file {
+                // Auto-drain skips tombstoned thread queues without replaying to successor.
+                crate::api::drain_ready_session_queues(&hub);
+                assert_fixture_idle(&listener);
+                assert!(!calls.exists());
+            }
+            let refused = send_queued_now(&hub, item);
+            assert_eq!(refused["delivery_stage"], "refused", "{refused}");
+            assert_eq!(refused["failure_stage"], "Route", "{refused}");
+        } else {
+            crate::api::drain_ready_session_queues(&hub);
+        }
+        let final_queue = hub.session_queue(THREAD);
+        assert_eq!(final_queue.len(), 1);
+        assert_eq!(final_queue[0].id, item);
+        assert_eq!(
+            final_queue[0].delivery_state,
+            crate::QueuedDeliveryState::Refused
+        );
+        assert_eq!(final_queue[0].hold_reason, None);
+        assert_fixture_idle(&listener);
+        assert!(!calls.exists());
+        assert!(observe(&hub).snapshot.is_none());
+
+        // Never replayed on later drain ticks; only a fresh prompt reaches the successor.
+        crate::api::drain_ready_session_queues(&hub);
+        assert_fixture_idle(&listener);
+        assert!(!calls.exists());
+        post_with_queue_ack(&hub, &listener, OTHER, &calls);
+        assert_eq!(fs::read_to_string(&calls).unwrap(), format!("{OTHER}\n"));
+    }
+}
+
+#[test]
 fn passive_busy_route_admission_requires_an_exact_saved_registration() {
     let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for saved in [false, true] {
@@ -3954,7 +4318,7 @@ fn first_use_compact_bootstraps_authority_before_vendor_io() {
 }
 
 #[test]
-fn workspace_admission_retries_only_automatic_drain_on_lock_contention() {
+fn workspace_admission_keeps_send_now_and_automatic_drain_retryable_on_lock_contention() {
     enum Fence {
         Locked,
         CorruptJournal,
