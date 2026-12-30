@@ -1,5 +1,6 @@
 //! Native teardown operates on a single recorded launch, including across Prepare and retries.
 use super::*;
+use ferrohost_antigravity_route_evidence::control::TeardownPresence;
 use fl_host_proto::StreamId;
 use fl_wire::identity::RouteEntry;
 
@@ -68,10 +69,31 @@ pub(super) struct NativeTeardown {
     hosted_id: String,
     stream: Option<StreamId>,
     generation: Option<String>,
+    pinned: Option<TeardownPresence>,
 }
 
 impl NativeTeardown {
-    pub(super) fn preflight<S: StateStore>(
+    pub(super) fn verify_assignment<S: AgentRegistry>(
+        store: &S,
+        record: &HostedSessionRecord,
+    ) -> Result<(), LifecycleError> {
+        if record.runtime_spawned
+            && record
+                .vendor
+                .eq_ignore_ascii_case(ferrohost_antigravity_route_evidence::VENDOR_ID)
+            && let Some(agent) = store.agent_by_name(&record.persona)?
+            && agent.status == AgentStatus::Active
+            && (!agent.project.eq_ignore_ascii_case(&record.project)
+                || agent.role != agent_role_from_label(&record.role))
+        {
+            return Err(LifecycleError::Conflict(
+                "the active assignment changed before native teardown".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn preflight<S: StateStore + AgentRegistry>(
         store: &S,
         env: &LifecycleEnv<'_>,
         record: &mut HostedSessionRecord,
@@ -84,6 +106,7 @@ impl NativeTeardown {
             .iter()
             .find(|r| r.session_id == runtime_owner_id)
             .unwrap_or(record);
+        Self::verify_assignment(store, owner)?;
         let mut binding = owner.clone();
         let state = load_hosted_respawn_state(store, runtime_owner_id)?;
         if let Some(generation) = state.exit_evidence.prepared_generation(owner) {
@@ -132,6 +155,7 @@ impl NativeTeardown {
             host,
             hosted_id: slot_owner,
             stream,
+            pinned: state.exit_evidence.pending_teardown(&binding).cloned(),
             generation: binding.hydration_generation,
         };
         plan.check(env.runtime)?;
@@ -161,14 +185,92 @@ impl NativeTeardown {
                 })
     }
 
+    fn leader(&self, runtime: &dyn SessionRuntime, record: &HostedSessionRecord) -> Option<u32> {
+        let unit = runtime.unit(record.tmux_target.as_deref()?);
+        runtime.resume_leader_pid(unit, &self.hosted_id, Some(self.stream.as_ref()?))
+    }
+
+    /// A passive route is only a candidate. The live, generation-bound Host
+    /// leader must independently own this single conversation before cleanup.
+    fn pending_presence(
+        &self,
+        env: &LifecycleEnv<'_>,
+        record: &HostedSessionRecord,
+        all_hosted: &[HostedSessionRecord],
+        entry: &RouteEntry,
+    ) -> Option<TeardownPresence> {
+        let VendorRoute::Agy {
+            conversation_id,
+            ls_pid,
+            ..
+        } = &entry.route
+        else {
+            return None;
+        };
+        let (pid, birth) = record.pid.zip(record.pid_start_time)?;
+        if !record.runtime_spawned
+            || record.session_id != self.hosted_id
+            || (record.vendor_session_id.is_some() && self.pinned.is_none())
+            || !is_valid_hydration_generation(self.generation.as_deref()?)
+            || entry.explicit
+            || entry.registered_hosted_native_id.is_some()
+            || entry.external_rebind_from.is_some()
+            || !session_history::native_uuid(conversation_id)
+            || ls_pid.is_some_and(|claimed| claimed != pid)
+            || entry.pid_start_time.is_some_and(|claimed| claimed != birth)
+            || record
+                .runtime_leader_pid
+                .is_some_and(|leader| leader != pid)
+            || self.leader(env.runtime, record) != Some(pid)
+            || all_hosted.iter().any(|other| {
+                other.session_id != record.session_id
+                    && !is_decommissioned(other)
+                    && (record_native_id(other) == Some(conversation_id)
+                        || other.pid.zip(other.pid_start_time) == Some((pid, birth)))
+            })
+        {
+            return None;
+        }
+        let home = env
+            .home_override
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
+        TeardownPresence::capture(&home, conversation_id, pid, birth)
+    }
+
+    /// The launch write can survive a crash before the pending record write.
+    /// Its ID still identifies the archive when the slot is already empty.
+    pub(super) fn pinned_id(&self) -> Option<&str> {
+        self.pinned.as_ref().map(TeardownPresence::conversation_id)
+    }
+
     pub(super) fn verify_routes(
         &self,
+        env: &LifecycleEnv<'_>,
         record: &HostedSessionRecord,
+        all_hosted: &[HostedSessionRecord],
         files: &[LockedRouteFile],
         route_ids: &[&str],
-    ) -> Result<(), LifecycleError> {
+    ) -> Result<Option<TeardownPresence>, LifecycleError> {
         let entries = || files.iter().flat_map(|file| &file.table.entries);
         let mut conversation = record_native_id(record);
+        let mut presence = None;
+        let changed = || {
+            LifecycleError::Conflict(
+                "the saved route belongs to a different launch; keep it and retry teardown".into(),
+            )
+        };
+        // The pending record can already carry the inferred ID even if Host
+        // refused its stop. Only a vacant slot can dispense with the original lock.
+        let retry_live = if let Some(saved) = &self.pinned {
+            if conversation.is_some_and(|id| id != saved.conversation_id()) {
+                return Err(changed());
+            }
+            conversation = Some(saved.conversation_id());
+            self.check(env.runtime)?
+        } else {
+            false
+        };
         for (key, entry) in entries() {
             if !Self::route_for_persona(record, key, entry) {
                 continue;
@@ -190,12 +292,21 @@ impl NativeTeardown {
                 && record_native_id(record).is_none()
                 && route_id.is_some()
                 && !self.owns_registration(&record.persona, entry);
-            if owner_changed || conversation_changed || unbound_route {
-                return Err(LifecycleError::Conflict(
-                    "the saved route belongs to a different launch; keep it and retry teardown"
-                        .into(),
-                ));
+            if owner_changed || conversation_changed {
+                return Err(changed());
             }
+            if retry_live || (unbound_route && self.pinned.is_none()) {
+                let proof = self
+                    .pending_presence(env, record, all_hosted, entry)
+                    .ok_or_else(changed)?;
+                if presence.as_ref().is_some_and(|previous| previous != &proof) {
+                    return Err(changed());
+                }
+                presence = Some(proof);
+            }
+        }
+        if retry_live && presence != self.pinned {
+            return Err(changed());
         }
         // Both Hub and Wire tombstones apply to a native ID across all personas.
         // Leaving a foreign row in the file would still hide it on the next scan.
@@ -213,7 +324,7 @@ impl NativeTeardown {
                 "another route shares the selected conversation; keep both routes and retry teardown".into()
             ));
         }
-        Ok(())
+        Ok(presence)
     }
 
     fn check(&self, runtime: &dyn SessionRuntime) -> Result<bool, LifecycleError> {
@@ -239,15 +350,45 @@ impl NativeTeardown {
         Ok(true)
     }
 
-    pub(super) fn stop<S: StateStore>(
+    pub(super) fn stop<S: StateStore + AgentRegistry>(
         &self,
         runtime: &dyn SessionRuntime,
         store: &S,
         owner: &HostedSessionRecord,
         native_id: Option<&str>,
+        presence: Option<&TeardownPresence>,
         by: &str,
     ) -> Result<bool, LifecycleError> {
         let running = self.check(runtime)?;
+        let recheck = || {
+            if (running && self.pinned.is_some() && self.pinned.as_ref() != presence)
+                || presence.is_some_and(|proof| {
+                    !running
+                        || Some(proof.conversation_id()) != native_id
+                        || !proof.is_current(self.leader(runtime, owner))
+                })
+            {
+                return Err(LifecycleError::Conflict(
+                    "the pending conversation changed before teardown; keep its route and retry"
+                        .into(),
+                ));
+            }
+            Ok(())
+        };
+        recheck()?;
+        // Save the inference on the launch before copying the ID into the
+        // decommissioning record. A partial write must never upgrade its authority.
+        if let Some(proof) = presence
+            && self.pinned.is_none()
+        {
+            let mut state = load_hosted_respawn_state(store, &owner.session_id)?;
+            state.exit_evidence.pin_teardown(
+                self.stream.as_ref().expect("verified writable stream"),
+                self.generation.as_deref().expect("verified generation"),
+                proof,
+            )?;
+            save_hosted_respawn_state(store, &owner.session_id, &state, by)?;
+        }
         // A timeout can arrive after Host accepted the stop. Keep the exact binding
         // and inhibit automatic restart until an operator can retry cleanup.
         if !is_decommissioned(owner) {
@@ -263,15 +404,18 @@ impl NativeTeardown {
                 persist_hosted_session(store, &pending, by)?;
             }
         }
+        Self::verify_assignment(store, owner)?;
         if !running {
             // Revalidate after the durable write, while registration is still locked.
             runtime.stop_transfer_stream(Some(&self.host), None, &self.hosted_id)?;
             return Ok(false);
         }
+        recheck()?;
         let stream = self.stream.as_ref().expect("verified writable stream");
         runtime.stop_transfer_stream(Some(&stream.host), Some(stream), &self.hosted_id)?;
         // An earlier epoch can disappear while its successor takes the slot.
         runtime.stop_transfer_stream(Some(&stream.host), None, &self.hosted_id)?;
+        Self::verify_assignment(store, owner)?;
         Ok(true)
     }
 }

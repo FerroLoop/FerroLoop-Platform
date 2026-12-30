@@ -1,5 +1,6 @@
 //! Hub-private evidence for the child exits counted by hosted recovery.
 use super::*;
+use ferrohost_antigravity_route_evidence::control::TeardownPresence;
 use fl_host_proto::{HostedExitEvidence, HostedExitEvidenceStatus, StreamId};
 
 const MAX_EXITS: usize = 1 + AUTO_RESPAWN_MAX_IN_WINDOW + recovery::RECOVERY_MAX_ATTEMPTS as usize;
@@ -22,6 +23,9 @@ struct HostedLaunch {
     prepared_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     startup: Option<CodexStartupBinding>,
+    /// An inferred native ID never acquires registration authority on a stop retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_teardown: Option<TeardownPresence>,
     attempt: LaunchAttempt,
 }
 
@@ -167,6 +171,37 @@ impl HostedExitIncident {
             return self.launch.as_ref().map(|launch| &launch.stream);
         }
         self.bound_stream(record)
+    }
+
+    pub(super) fn pending_teardown(
+        &self,
+        record: &HostedSessionRecord,
+    ) -> Option<&TeardownPresence> {
+        self.matching_launch(record)?.pending_teardown.as_ref()
+    }
+
+    pub(super) fn pin_teardown(
+        &mut self,
+        stream: &StreamId,
+        generation: &str,
+        proof: &TeardownPresence,
+    ) -> Result<(), LifecycleError> {
+        let launch = self
+            .launch
+            .as_mut()
+            .filter(|launch| {
+                &launch.stream == stream
+                    && launch.generation == generation
+                    && launch
+                        .pending_teardown
+                        .as_ref()
+                        .is_none_or(|saved| saved == proof)
+            })
+            .ok_or_else(|| {
+                LifecycleError::Conflict("the pending launch changed before teardown".into())
+            })?;
+        launch.pending_teardown = Some(proof.clone());
+        Ok(())
     }
 
     pub(super) fn startup(
@@ -545,6 +580,7 @@ fn remember_spawn<S: StateStore>(
         stream: stream.clone(),
         generation: generation.clone(),
         prepared_at_ms: None,
+        pending_teardown: None,
         attempt,
         startup,
     });

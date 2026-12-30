@@ -7,6 +7,52 @@ use crate::{cli_root, loopback_ls_port};
 #[cfg(target_os = "linux")]
 pub use crate::linux_owner::{NativeEndpointOwner, recover_endpoint};
 
+/// Local evidence for retiring a pending conversation. This does not establish
+/// registration or provide a control endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TeardownPresence {
+    home: PathBuf,
+    conversation_id: String,
+    pid: u32,
+    birth: u64,
+    #[cfg(target_os = "linux")]
+    owner: crate::linux_owner::PresenceOwner,
+}
+
+impl TeardownPresence {
+    /// Require the selected process incarnation to hold just this conversation.
+    pub fn capture(home: &Path, conversation_id: &str, pid: u32, birth: u64) -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let owner =
+                crate::linux_owner::PresenceOwner::unique(home, conversation_id, pid, birth)?;
+            Some(Self {
+                home: home.to_owned(),
+                conversation_id: conversation_id.to_owned(),
+                pid,
+                birth,
+                owner,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (home, conversation_id, pid, birth);
+            None
+        }
+    }
+
+    pub fn conversation_id(&self) -> &str {
+        &self.conversation_id
+    }
+
+    /// Check both the current Host leader and the original lock identity.
+    pub fn is_current(&self, leader: Option<u32>) -> bool {
+        leader == Some(self.pid)
+            && Self::capture(&self.home, &self.conversation_id, self.pid, self.birth).as_ref()
+                == Some(self)
+    }
+}
+
 /// Return the native PID only if the exact conversation owns the loopback listener.
 pub fn live_owner(home: &Path, conversation_id: &str, port: u16) -> Option<u32> {
     #[cfg(target_os = "linux")]
