@@ -1189,6 +1189,35 @@ pub(crate) fn lookup_one_route_session_with_routes(
     Some((session, routes))
 }
 
+/// `true` when `routes` has at least two non-retired entries from distinct canonical adapters
+/// that share bare discovery session ID `session_id`.
+pub(crate) fn routes_have_multi_adapter_id_collision(
+    routes: &RouteTable,
+    snap: &DiscoveryStoreSnapshot,
+    session_id: &str,
+) -> bool {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut first_adapter: Option<&str> = None;
+    for (persona, entry) in &routes.entries {
+        if !entry.explicit && snap.retired_names.contains(&persona.to_ascii_lowercase()) {
+            continue;
+        }
+        if route_session_id(persona, &entry.route) != trimmed {
+            continue;
+        }
+        let adapter = fl_wire::identity::canonical_vendor_id(entry.route.canonical_vendor());
+        match first_adapter {
+            None => first_adapter = Some(adapter),
+            Some(first) if !first.eq_ignore_ascii_case(adapter) => return true,
+            Some(_) => {}
+        }
+    }
+    false
+}
+
 /// Qualified operator requests start from the current saved route. Wire can publish
 /// registration between requests without invalidating Hub's discovery cache.
 pub(crate) fn lookup_one_saved_persona_route(

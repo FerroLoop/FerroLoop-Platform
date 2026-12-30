@@ -248,7 +248,7 @@ pub(crate) fn handle_prompt_queue(state: &HubState, authority: &HubAuthority) ->
     let mut unconfirmed_dispatches: Vec<_> = guard
         .in_flight
         .iter()
-        .filter_map(|(session_id, flight)| {
+        .filter_map(|((session_id, _), flight)| {
             let observation = flight.direct_unconfirmed?;
             Some(UnconfirmedDispatch {
                 session_id,

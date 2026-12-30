@@ -472,14 +472,278 @@ impl PreClaimHoldState {
     }
 }
 
+fn canonical_adapter_scope(adapter: Option<&str>) -> Option<String> {
+    adapter
+        .map(fl_wire::identity::canonical_vendor_id)
+        .filter(|vendor| !vendor.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+fn adapter_scope_matches(stored: Option<&str>, expected: Option<&str>) -> bool {
+    match (stored, expected) {
+        (Some(actual), Some(expected)) => actual.eq_ignore_ascii_case(expected),
+        _ => true,
+    }
+}
+
+/// Adapter-scoped in-flight map keyed by `(session_key, canonical_adapter)`.
+/// `None` adapter entries represent legacy/unscoped flights and remain readable by
+/// single-adapter callers while never colliding across distinct named adapters.
+#[derive(Debug, Default)]
+struct ScopedInFlightMap(BTreeMap<(String, Option<String>), InFlightPrompt>);
+
+impl ScopedInFlightMap {
+    fn count_for_session(&self, session_key: &str) -> usize {
+        self.0.keys().filter(|(key, _)| key == session_key).count()
+    }
+
+    fn contains_any(&self, session_key: &str) -> bool {
+        self.0.keys().any(|(key, _)| key == session_key)
+    }
+
+    fn has_matching(&self, session_key: &str, expected_adapter: Option<&str>) -> bool {
+        let expected = canonical_adapter_scope(expected_adapter);
+        self.0.keys().any(|(key, stored)| {
+            key == session_key && adapter_scope_matches(stored.as_deref(), expected.as_deref())
+        })
+    }
+
+    fn matching<'a>(
+        &'a self,
+        session_key: &'a str,
+        expected_adapter: Option<&str>,
+    ) -> impl Iterator<Item = &'a InFlightPrompt> + 'a {
+        let expected = canonical_adapter_scope(expected_adapter);
+        self.0.iter().filter_map(move |((key, stored), flight)| {
+            (key == session_key && adapter_scope_matches(stored.as_deref(), expected.as_deref()))
+                .then_some(flight)
+        })
+    }
+
+    fn matching_for_admission<'a>(
+        &'a self,
+        session_key: &'a str,
+        expected_adapter: Option<&str>,
+        include_unconfirmed_claude: bool,
+    ) -> impl Iterator<Item = &'a InFlightPrompt> + 'a {
+        let expected = canonical_adapter_scope(expected_adapter);
+        self.0.iter().filter_map(move |((key, stored), flight)| {
+            (key == session_key
+                && (adapter_scope_matches(stored.as_deref(), expected.as_deref())
+                    || (include_unconfirmed_claude
+                        && flight.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed)))
+                .then_some(flight)
+        })
+    }
+
+    fn matching_keys(
+        &self,
+        session_key: &str,
+        expected_adapter: Option<&str>,
+    ) -> Vec<(String, Option<String>)> {
+        let expected = canonical_adapter_scope(expected_adapter);
+        self.0
+            .keys()
+            .filter(|(key, stored)| {
+                key == session_key && adapter_scope_matches(stored.as_deref(), expected.as_deref())
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn get_exact(&self, key: &(String, Option<String>)) -> Option<&InFlightPrompt> {
+        self.0.get(key)
+    }
+
+    fn get_exact_mut(&mut self, key: &(String, Option<String>)) -> Option<&mut InFlightPrompt> {
+        self.0.get_mut(key)
+    }
+
+    fn insert_exact(
+        &mut self,
+        session_key: String,
+        adapter: Option<String>,
+        flight: InFlightPrompt,
+    ) {
+        let scope = canonical_adapter_scope(adapter.as_deref());
+        self.0.insert((session_key, scope), flight);
+    }
+
+    fn remove_exact(&mut self, key: &(String, Option<String>)) -> Option<InFlightPrompt> {
+        self.0.remove(key)
+    }
+
+    fn remove_for(&mut self, session_key: &str, expected_adapter: Option<&str>) {
+        if let Some(scope) = canonical_adapter_scope(expected_adapter) {
+            self.0.remove(&(session_key.to_owned(), Some(scope)));
+        } else {
+            self.0.retain(|(key, _), _| key != session_key);
+        }
+    }
+
+    fn retain_for_session(
+        &mut self,
+        session_key: &str,
+        mut keep: impl FnMut(&InFlightPrompt) -> bool,
+    ) {
+        self.0
+            .retain(|(key, _), flight| key != session_key || keep(flight));
+    }
+
+    fn resolve_mutable_key(
+        &self,
+        session_key: &str,
+        adapter: Option<&str>,
+    ) -> Option<(String, Option<String>)> {
+        let scope = canonical_adapter_scope(adapter);
+        if let Some(want) = scope {
+            let exact = (session_key.to_owned(), Some(want));
+            if self.0.contains_key(&exact) {
+                return Some(exact);
+            }
+            let unscoped = (session_key.to_owned(), None);
+            if self.0.contains_key(&unscoped) && self.count_for_session(session_key) == 1 {
+                return Some(unscoped);
+            }
+            None
+        } else {
+            let unscoped = (session_key.to_owned(), None);
+            if self.0.contains_key(&unscoped) {
+                return Some(unscoped);
+            }
+            let mut iter = self.0.keys().filter(|(k, _)| k == session_key);
+            let first = iter.next()?.clone();
+            iter.next().is_none().then_some(first)
+        }
+    }
+
+    pub(crate) fn iter(
+        &self,
+    ) -> std::collections::btree_map::Iter<'_, (String, Option<String>), InFlightPrompt> {
+        self.0.iter()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains_key(&self, session_key: &str) -> bool {
+        self.contains_any(session_key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get(&self, session_key: &str) -> Option<&InFlightPrompt> {
+        if let Some(flight) = self.0.get(&(session_key.to_owned(), None)) {
+            return Some(flight);
+        }
+        self.0
+            .iter()
+            .find_map(|((key, _), flight)| (key == session_key).then_some(flight))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_mut(&mut self, session_key: &str) -> Option<&mut InFlightPrompt> {
+        let key = if self.0.contains_key(&(session_key.to_owned(), None)) {
+            (session_key.to_owned(), None)
+        } else {
+            self.0.keys().find(|(key, _)| key == session_key)?.clone()
+        };
+        self.0.get_mut(&key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_for_adapter(
+        &self,
+        session_key: &str,
+        adapter: Option<&str>,
+    ) -> Option<&InFlightPrompt> {
+        let scope = canonical_adapter_scope(adapter);
+        self.0.get(&(session_key.to_owned(), scope))
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Index<&str> for ScopedInFlightMap {
+    type Output = InFlightPrompt;
+
+    fn index(&self, key: &str) -> &Self::Output {
+        self.get(key)
+            .unwrap_or_else(|| panic!("no in-flight entry for session `{key}`"))
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Index<&String> for ScopedInFlightMap {
+    type Output = InFlightPrompt;
+
+    fn index(&self, key: &String) -> &Self::Output {
+        self.get(key.as_str())
+            .unwrap_or_else(|| panic!("no in-flight entry for session `{key}`"))
+    }
+}
+
+/// Adapter-scoped active send claims keyed by `(session_key, canonical_adapter)`.
+#[derive(Debug, Default)]
+struct ScopedActiveSends(BTreeSet<(String, Option<String>)>);
+
+impl ScopedActiveSends {
+    fn insert(&mut self, session_key: String, adapter: Option<String>) -> bool {
+        let scope = canonical_adapter_scope(adapter.as_deref());
+        self.0.insert((session_key, scope))
+    }
+
+    fn remove(&mut self, session_key: &str, adapter: Option<&str>) {
+        let scope = canonical_adapter_scope(adapter);
+        self.0.remove(&(session_key.to_owned(), scope));
+    }
+
+    #[cfg(test)]
+    fn remove_all_for_session(&mut self, session_key: &str) {
+        self.0.retain(|(key, _)| key != session_key);
+    }
+
+    fn contains_any(&self, session_key: &str) -> bool {
+        self.0.iter().any(|(key, _)| key == session_key)
+    }
+
+    fn blocks(&self, session_key: &str, expected_adapter: Option<&str>) -> bool {
+        let expected = canonical_adapter_scope(expected_adapter);
+        self.0.iter().any(|(key, active)| {
+            key == session_key && adapter_scope_matches(active.as_deref(), expected.as_deref())
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains(&self, session_key: &str) -> bool {
+        self.contains_any(session_key)
+    }
+}
+
 #[derive(Debug, Default)]
 struct PromptQueueState {
     journal: workspace_journal::prompt_queue::QueueJournal,
     queues: BTreeMap<String, Vec<QueuedOperatorPrompt>>,
     /// Owner-only recovery drafts, separate from the queue and its delivery fences.
     refused_claude_drafts: BTreeMap<String, (QueuedOperatorPrompt, Instant)>,
-    in_flight: BTreeMap<String, InFlightPrompt>,
-    active_queue_sends: std::collections::BTreeSet<String>,
+    in_flight: ScopedInFlightMap,
+    active_queue_sends: ScopedActiveSends,
     active_claude_clears: std::collections::BTreeSet<String>,
     active_antigravity_resets: BTreeSet<String>,
     antigravity_reset_holds: BTreeMap<String, AntigravityResetHold>,
@@ -560,7 +824,9 @@ impl Drop for AntigravityResetGuard<'_> {
         }
         for key in &self.keys {
             queues.active_antigravity_resets.remove(*key);
-            queues.active_queue_sends.remove(*key);
+            queues
+                .active_queue_sends
+                .remove(key, Some(antigravity_route::VENDOR_ID));
         }
     }
 }
@@ -572,6 +838,7 @@ pub(crate) struct SessionDispatchGuard<'a> {
     canonical: String,
     raw: String,
     codex_peer: Option<String>,
+    adapter: Option<String>,
     prompt_id: Option<String>,
     pre_claim_hold: Option<PreClaimHoldState>,
     require_idle: bool,
@@ -624,17 +891,20 @@ impl SessionDispatchGuard<'_> {
                     }
                 })
         };
-        if queues.active_queue_sends.contains(&peer)
+        let codex_scope = Some(codex_route::VENDOR_ID);
+        if queues.active_queue_sends.blocks(&peer, codex_scope)
             || (self.require_idle
                 && ([native, legacy]
                     .iter()
-                    .any(|key| queues.in_flight.contains_key(*key))
+                    .any(|key| queues.in_flight.has_matching(key, codex_scope))
                     || queues.codex_queue_has_unconfirmed(native, legacy, prompt_id)
                     || older_head()))
         {
             return false;
         }
-        queues.active_queue_sends.insert(peer.clone());
+        queues
+            .active_queue_sends
+            .insert(peer.clone(), self.adapter.clone());
         self.codex_peer = Some(peer);
         true
     }
@@ -726,7 +996,16 @@ impl Drop for SessionDispatchGuard<'_> {
                     }
                 }
             }
-            if let Some(flight) = queues.in_flight.get_mut(&self.canonical)
+            let effective_adapter = if self.claude_dispatch {
+                Some(claude_route::VENDOR_ID.to_owned())
+            } else {
+                self.adapter.clone()
+            };
+            let existing_key = queues
+                .in_flight
+                .resolve_mutable_key(&self.canonical, effective_adapter.as_deref());
+            if let Some(flight_key) = existing_key.as_ref()
+                && let Some(flight) = queues.in_flight.get_exact_mut(flight_key)
                 && (flight.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed
                     || (self.claude_dispatch
                         && flight.dispatch == ObservedPromptDispatch::ClaudeAccepted))
@@ -738,8 +1017,17 @@ impl Drop for SessionDispatchGuard<'_> {
                         .then_some(UnconfirmedOrigin::Direct),
                 );
             } else {
-                queues.in_flight.insert(
+                if let Some(old_key) = existing_key
+                    && old_key.1.is_none()
+                    && effective_adapter.is_some()
+                    && !queues
+                        .queue_has_other_adapter(&self.canonical, effective_adapter.as_deref())
+                {
+                    queues.in_flight.remove_exact(&old_key);
+                }
+                queues.in_flight.insert_exact(
                     self.canonical.clone(),
+                    effective_adapter,
                     InFlightPrompt {
                         baseline_turn_count: None,
                         baseline_busy: false,
@@ -764,10 +1052,16 @@ impl Drop for SessionDispatchGuard<'_> {
             }
         }
         queues.direct_park_reservations.remove(&self.canonical);
-        queues.active_queue_sends.remove(&self.canonical);
-        queues.active_queue_sends.remove(&self.raw);
+        queues
+            .active_queue_sends
+            .remove(&self.canonical, self.adapter.as_deref());
+        queues
+            .active_queue_sends
+            .remove(&self.raw, self.adapter.as_deref());
         if let Some(key) = &self.codex_peer {
-            queues.active_queue_sends.remove(key);
+            queues
+                .active_queue_sends
+                .remove(key, self.adapter.as_deref());
         }
         queues.active_claude_clears.remove(&self.canonical);
     }
@@ -819,6 +1113,10 @@ pub(crate) enum DirectQueueRefusal {
 }
 
 impl QueuedOperatorPrompt {
+    pub(crate) fn admission_seq(&self) -> u64 {
+        self.admission_seq
+    }
+
     pub(crate) fn item_adapter(&self) -> Option<&str> {
         if self.claude_terminal || self.claude_binding.is_some() {
             return Some(claude_route::VENDOR_ID);
@@ -910,20 +1208,44 @@ impl QueuedOperatorPrompt {
 }
 
 impl PromptQueueState {
-    fn queue_head(&self, key: &str) -> Option<&QueuedOperatorPrompt> {
-        self.queues.get(key)?.first()
+    fn queue_head_for_adapter(
+        &self,
+        key: &str,
+        expected_adapter: Option<&str>,
+    ) -> Option<&QueuedOperatorPrompt> {
+        self.queues
+            .get(key)?
+            .iter()
+            .find(|item| item_matches_adapter(item, expected_adapter))
     }
 
-    fn has_unresolved_dispatch(&self, key: &str) -> bool {
+    fn queue_has_other_adapter(&self, key: &str, expected_adapter: Option<&str>) -> bool {
+        let Some(expected) = canonical_adapter_scope(expected_adapter) else {
+            return false;
+        };
+        self.queues.get(key).is_some_and(|queue| {
+            queue.iter().any(|item| {
+                item.item_adapter()
+                    .is_some_and(|actual| !actual.eq_ignore_ascii_case(&expected))
+            })
+        })
+    }
+
+    fn has_unresolved_dispatch_for_adapter(
+        &self,
+        key: &str,
+        expected_adapter: Option<&str>,
+    ) -> bool {
         self.in_flight
-            .get(key)
-            .is_some_and(InFlightPrompt::has_dispatch_uncertainty)
+            .matching(key, expected_adapter)
+            .any(InFlightPrompt::has_dispatch_uncertainty)
             || self.queues.get(key).is_some_and(|queue| {
                 queue.iter().any(|item| {
-                    matches!(
-                        item.delivery_state,
-                        QueuedDeliveryState::Sending | QueuedDeliveryState::Unconfirmed
-                    )
+                    item_matches_adapter(item, expected_adapter)
+                        && matches!(
+                            item.delivery_state,
+                            QueuedDeliveryState::Sending | QueuedDeliveryState::Unconfirmed
+                        )
                 })
             })
     }
@@ -933,12 +1255,16 @@ impl PromptQueueState {
         canonical: &str,
         legacy: &str,
     ) -> Option<&QueuedOperatorPrompt> {
-        self.oldest_queue_head_among(&[canonical, legacy])
+        self.oldest_queue_head_among_for_adapter(&[canonical, legacy], Some(codex_route::VENDOR_ID))
     }
 
-    fn oldest_queue_head_among(&self, keys: &[&str]) -> Option<&QueuedOperatorPrompt> {
+    fn oldest_queue_head_among_for_adapter(
+        &self,
+        keys: &[&str],
+        expected_adapter: Option<&str>,
+    ) -> Option<&QueuedOperatorPrompt> {
         keys.iter()
-            .filter_map(|key| self.queue_head(key))
+            .filter_map(|key| self.queue_head_for_adapter(key, expected_adapter))
             .min_by_key(|item| item.admission_seq)
     }
 
@@ -971,9 +1297,10 @@ impl PromptQueueState {
         [canonical, legacy].into_iter().any(|key| {
             self.queues.get(key).is_some_and(|queue| {
                 queue.iter().any(|item| {
-                    item.delivery_state == QueuedDeliveryState::Unconfirmed
-                        || (item.delivery_state == QueuedDeliveryState::Sending
-                            && owned_prompt_id != Some(item.id.as_str()))
+                    item_matches_adapter(item, Some(codex_route::VENDOR_ID))
+                        && (item.delivery_state == QueuedDeliveryState::Unconfirmed
+                            || (item.delivery_state == QueuedDeliveryState::Sending
+                                && owned_prompt_id != Some(item.id.as_str())))
                 })
             })
         })
@@ -1166,6 +1493,20 @@ impl PromptQueueState {
     }
 }
 
+pub(crate) fn explicit_requested_adapter(requested: &str) -> Option<String> {
+    if let Ok((vendor, _)) = fl_wire::identity::parse_hosted_identity(requested) {
+        return Some(vendor);
+    }
+    let trimmed = requested.trim();
+    if trimmed
+        .strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)
+        .is_some_and(|native| uuid::Uuid::parse_str(native).is_ok())
+    {
+        return Some(codex_route::VENDOR_ID.to_owned());
+    }
+    None
+}
+
 pub(crate) fn item_matches_adapter(
     item: &QueuedOperatorPrompt,
     expected_adapter: Option<&str>,
@@ -1187,12 +1528,6 @@ pub(crate) fn item_matches_queue_request(
         return item_matches_adapter(item, Some(&vendor));
     }
     let trimmed = requested.trim();
-    if trimmed
-        .strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)
-        .is_some_and(|native| uuid::Uuid::parse_str(native).is_ok())
-    {
-        return item_matches_adapter(item, Some(codex_route::VENDOR_ID));
-    }
     if requested_is_persona {
         if item.session_id.eq_ignore_ascii_case(trimmed)
             || item
@@ -1203,6 +1538,12 @@ pub(crate) fn item_matches_queue_request(
             return true;
         }
         return item_matches_adapter(item, resolved_adapter);
+    }
+    if trimmed
+        .strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)
+        .is_some_and(|native| uuid::Uuid::parse_str(native).is_ok())
+    {
+        return item_matches_adapter(item, Some(codex_route::VENDOR_ID));
     }
     true
 }
@@ -1662,8 +2003,8 @@ impl HubState {
             ..
         } = &mut *guard;
         targets.retain(|key, _| {
-            in_flight.contains_key(key)
-                || active_queue_sends.contains(key)
+            in_flight.contains_any(key)
+                || active_queue_sends.contains_any(key)
                 || queues.get(key).is_some_and(|q| !q.is_empty())
         });
         if let Some(target) = targets.get(raw) {
@@ -1682,8 +2023,16 @@ impl HubState {
     /// Forget the in-flight marker for `session_key`, so the session no longer reads as busy
     /// because of a prompt the operator just interrupted. Queued prompts stay queued.
     pub fn clear_session_in_flight(&self, session_key: &str) {
+        self.clear_session_in_flight_for_adapter(session_key, None);
+    }
+
+    pub(crate) fn clear_session_in_flight_for_adapter(
+        &self,
+        session_key: &str,
+        expected_adapter: Option<&str>,
+    ) {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        guard.in_flight.remove(session_key);
+        guard.in_flight.remove_for(session_key, expected_adapter);
         guard.clear_transient_busy_retries_for_session(session_key);
     }
 
@@ -1701,7 +2050,7 @@ impl HubState {
     }
 
     pub(crate) fn codex_queue_view(&self, canonical: &str, legacy: &str) -> CodexQueueView {
-        self.codex_queue_projection(canonical, legacy, false, None)
+        self.codex_queue_projection(canonical, legacy, false, None, None)
     }
 
     pub(crate) fn codex_queue_view_with_drafts(
@@ -1709,8 +2058,9 @@ impl HubState {
         canonical: &str,
         legacy: &str,
         draft_persona: Option<&str>,
+        draft_adapter: Option<&str>,
     ) -> CodexQueueView {
-        self.codex_queue_projection(canonical, legacy, true, draft_persona)
+        self.codex_queue_projection(canonical, legacy, true, draft_persona, draft_adapter)
     }
 
     fn codex_queue_projection(
@@ -1719,20 +2069,22 @@ impl HubState {
         legacy: &str,
         include_refused_drafts: bool,
         draft_persona: Option<&str>,
+        draft_adapter: Option<&str>,
     ) -> CodexQueueView {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         let keys = [canonical, legacy];
+        let codex_scope = Some(codex_route::VENDOR_ID);
         let mut queue: Vec<_> = keys
             .into_iter()
             .filter_map(|key| guard.queues.get(key))
             .flatten()
-            .filter(|item| item_matches_adapter(item, Some(codex_route::VENDOR_ID)))
+            .filter(|item| item_matches_adapter(item, codex_scope))
             .cloned()
             .collect();
         queue.sort_by_key(|item| item.admission_seq);
 
         let in_flight_unconfirmed = keys.into_iter().any(|key| {
-            guard.in_flight.get(key).is_some_and(|flight| {
+            guard.in_flight.matching(key, codex_scope).any(|flight| {
                 flight.require_observed_completion && flight.codex_completion.is_none()
             })
         }) || queue
@@ -1740,7 +2092,8 @@ impl HubState {
             .any(|item| item.delivery_state == QueuedDeliveryState::Unconfirmed);
         let is_busy = in_flight_unconfirmed
             || keys.into_iter().any(|key| {
-                guard.in_flight.contains_key(key) || guard.active_queue_sends.contains(key)
+                guard.in_flight.has_matching(key, codex_scope)
+                    || guard.active_queue_sends.blocks(key, codex_scope)
             })
             || queue
                 .iter()
@@ -1751,6 +2104,7 @@ impl HubState {
                 &guard,
                 canonical,
                 draft_persona,
+                draft_adapter,
             ));
         }
         CodexQueueView {
@@ -1787,6 +2141,7 @@ impl HubState {
             .cloned()
     }
 
+    #[cfg(test)]
     pub(crate) fn session_prompt_queue_view(
         &self,
         session_key: &str,
@@ -1825,10 +2180,12 @@ impl HubState {
             .cloned()
             .collect();
         if include_refused_drafts {
+            let draft_adapter = explicit_requested_adapter(requested);
             queue.extend(Self::matching_refused_claude_drafts(
                 &guard,
                 session_key,
                 persona,
+                draft_adapter.as_deref(),
             ));
         }
         queue
@@ -1838,7 +2195,14 @@ impl HubState {
         queues: &PromptQueueState,
         session_key: &str,
         persona: Option<&str>,
+        expected_adapter: Option<&str>,
     ) -> Vec<QueuedOperatorPrompt> {
+        if !expected_adapter.is_none_or(|adapter| {
+            fl_wire::identity::canonical_vendor_id(adapter)
+                .eq_ignore_ascii_case(claude_route::VENDOR_ID)
+        }) {
+            return Vec::new();
+        }
         let mut drafts: Vec<_> = queues
             .refused_claude_drafts
             .values()
@@ -1874,8 +2238,15 @@ impl HubState {
         &self,
         session_key: &str,
         persona: Option<&str>,
+        expected_adapter: Option<&str>,
         prompt_id: &str,
     ) -> Option<QueuedOperatorPrompt> {
+        if !expected_adapter.is_none_or(|adapter| {
+            fl_wire::identity::canonical_vendor_id(adapter)
+                .eq_ignore_ascii_case(claude_route::VENDOR_ID)
+        }) {
+            return None;
+        }
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         guard.expire_refused_claude_drafts(Instant::now());
         let (item, _) = guard.refused_claude_drafts.get(prompt_id)?;
@@ -1968,10 +2339,14 @@ impl HubState {
         let selected_route_entry = observed_route
             .as_ref()
             .and_then(|(session, routes)| routes.get(session.persona.as_deref()?));
+        let exact_observed_id = observed.is_some_and(|session| session.id == session_key.trim());
         let empty_id_placeholder = selected_route_entry
             .is_some_and(|entry| lifecycle::is_empty_id_placeholder_route(&entry.route));
-        let pinned_native_session = !empty_id_placeholder
+        let pinned_native_session = exact_observed_id
+            && !empty_id_placeholder
             && selected_route_entry.is_some_and(|entry| entry.route.session_identity().is_some());
+        let intended_vendor = observed
+            .map(|session| fl_wire::identity::canonical_vendor_id(&session.adapter).to_owned());
         let admission = guard.enqueue(
             session_key,
             DirectPromptInput {
@@ -1984,7 +2359,7 @@ impl HubState {
                 claude_terminal: observed.is_some_and(|s| s.adapter == "claude")
                     && fl_wire::dispatcher::is_owner_sender(&by),
                 claude_binding: None,
-                intended_vendor: None,
+                intended_vendor,
                 empty_id_placeholder,
                 pinned_native_session,
                 persona,
@@ -2005,20 +2380,39 @@ impl HubState {
         raw: &str,
         prompt_id: &str,
     ) -> Option<QueuedOperatorPrompt> {
-        self.claim_queued_prompt_aliases_inner(canonical, raw, None, &[], prompt_id, false)
-            .map(|(item, _)| item)
+        self.claim_queued_prompt_aliases_inner(canonical, raw, None, &[], None, prompt_id, false)
+            .map(|(item, _, _)| item)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn claim_queued_prompt_aliases_inner(
         &self,
         canonical: &str,
         raw: &str,
         codex_legacy: Option<&str>,
         sibling_keys: &[&str],
+        expected_adapter: Option<&str>,
         prompt_id: &str,
         require_idle: bool,
-    ) -> Option<(QueuedOperatorPrompt, PreClaimHoldState)> {
+    ) -> Option<(QueuedOperatorPrompt, PreClaimHoldState, Option<String>)> {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        let queue_key = if guard
+            .queues
+            .get(canonical)
+            .is_some_and(|q| q.iter().any(|item| item.id == prompt_id))
+        {
+            canonical
+        } else {
+            raw
+        };
+        let item_adapter = guard
+            .queues
+            .get(queue_key)
+            .and_then(|q| q.iter().find(|item| item.id == prompt_id))
+            .and_then(|item| item.item_adapter().map(str::to_owned));
+        let effective_adapter =
+            canonical_adapter_scope(expected_adapter.or(item_adapter.as_deref()));
+        let effective_adapter_ref = effective_adapter.as_deref();
         let keys = [Some(canonical), Some(raw), codex_legacy];
         let mut all_keys: Vec<&str> = keys.into_iter().flatten().collect();
         for key in sibling_keys {
@@ -2026,14 +2420,17 @@ impl HubState {
                 all_keys.push(key);
             }
         }
+        let is_agy_scope = effective_adapter_ref
+            .is_none_or(|adapter| adapter.eq_ignore_ascii_case(antigravity_route::VENDOR_ID));
         if !guard.queue_available()
             || all_keys.iter().any(|key| {
-                guard.active_queue_sends.contains(*key)
-                    || guard
-                        .queues
-                        .get(*key)
-                        .is_some_and(|queue| queue.iter().any(|item| item.is_recovered()))
-                    || guard.antigravity_reset_holds.contains_key(*key)
+                guard.active_queue_sends.blocks(key, effective_adapter_ref)
+                    || guard.queues.get(*key).is_some_and(|queue| {
+                        queue.iter().any(|item| {
+                            item.is_recovered() && item_matches_adapter(item, effective_adapter_ref)
+                        })
+                    })
+                    || (is_agy_scope && guard.antigravity_reset_holds.contains_key(*key))
             })
         {
             return None;
@@ -2041,19 +2438,20 @@ impl HubState {
         if require_idle
             && (all_keys
                 .iter()
-                .any(|key| guard.in_flight.contains_key(*key))
+                .any(|key| guard.in_flight.has_matching(key, effective_adapter_ref))
                 || (!sibling_keys.is_empty()
                     && (guard
-                        .oldest_queue_head_among(&all_keys)
+                        .oldest_queue_head_among_for_adapter(&all_keys, effective_adapter_ref)
                         .is_none_or(|item| item.id != prompt_id)
                         || all_keys.iter().any(|key| {
                             guard.queues.get(*key).is_some_and(|queue| {
                                 queue.iter().any(|item| {
-                                    matches!(
-                                        item.delivery_state,
-                                        QueuedDeliveryState::Sending
-                                            | QueuedDeliveryState::Unconfirmed
-                                    )
+                                    item_matches_adapter(item, effective_adapter_ref)
+                                        && matches!(
+                                            item.delivery_state,
+                                            QueuedDeliveryState::Sending
+                                                | QueuedDeliveryState::Unconfirmed
+                                        )
                                 })
                             })
                         })))
@@ -2068,17 +2466,13 @@ impl HubState {
             return None;
         }
         let (previous, pre_claim, item) = {
-            let queue_key = if guard
-                .queues
-                .get(canonical)
-                .is_some_and(|q| q.iter().any(|item| item.id == prompt_id))
-            {
-                canonical
-            } else {
-                raw
-            };
             let queue = guard.queues.get_mut(queue_key)?;
-            if require_idle && queue.first().is_none_or(|item| item.id != prompt_id) {
+            if require_idle
+                && queue
+                    .iter()
+                    .find(|item| item_matches_adapter(item, effective_adapter_ref))
+                    .is_none_or(|item| item.id != prompt_id)
+            {
                 return None;
             }
             let item = queue.iter_mut().find(|item| item.id == prompt_id)?;
@@ -2103,25 +2497,24 @@ impl HubState {
             }
             return None;
         }
-        guard
-            .active_queue_sends
-            .extend(keys.into_iter().flatten().map(str::to_owned));
-        Some((item, pre_claim))
+        for key in keys.into_iter().flatten() {
+            guard
+                .active_queue_sends
+                .insert(key.to_owned(), effective_adapter.clone());
+        }
+        Some((item, pre_claim, effective_adapter))
     }
 
-    pub(crate) fn oldest_queue_head_seq(&self, key: &str) -> Option<u64> {
+    pub(crate) fn is_oldest_queue_head_among_for_adapter(
+        &self,
+        keys: &[&str],
+        expected_adapter: Option<&str>,
+        prompt_id: &str,
+    ) -> bool {
         self.prompt_queues
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .queue_head(key)
-            .map(|item| item.admission_seq)
-    }
-
-    pub(crate) fn is_oldest_queue_head_among(&self, keys: &[&str], prompt_id: &str) -> bool {
-        self.prompt_queues
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .oldest_queue_head_among(keys)
+            .oldest_queue_head_among_for_adapter(keys, expected_adapter)
             .is_some_and(|item| item.id == prompt_id)
     }
 
@@ -2143,6 +2536,7 @@ impl HubState {
     }
 
     /// Claim a queued item and keep its session fenced until the returned guard drops.
+    #[cfg(test)]
     pub(crate) fn claim_queued_for_dispatch<'a>(
         &'a self,
         canonical: &str,
@@ -2154,6 +2548,7 @@ impl HubState {
             canonical,
             raw,
             None,
+            None,
             prompt_id,
             require_idle,
         )
@@ -2164,6 +2559,7 @@ impl HubState {
         canonical: &str,
         raw: &str,
         codex_legacy: Option<&str>,
+        expected_adapter: Option<&str>,
         prompt_id: &str,
         require_idle: bool,
     ) -> Option<(QueuedOperatorPrompt, SessionDispatchGuard<'a>)> {
@@ -2172,25 +2568,29 @@ impl HubState {
             raw,
             codex_legacy,
             &[],
+            expected_adapter,
             prompt_id,
             require_idle,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn claim_queued_for_dispatch_with_siblings<'a>(
         &'a self,
         canonical: &str,
         raw: &str,
         codex_legacy: Option<&str>,
         sibling_keys: &[&str],
+        expected_adapter: Option<&str>,
         prompt_id: &str,
         require_idle: bool,
     ) -> Option<(QueuedOperatorPrompt, SessionDispatchGuard<'a>)> {
-        let (item, pre_claim) = self.claim_queued_prompt_aliases_inner(
+        let (item, pre_claim, adapter) = self.claim_queued_prompt_aliases_inner(
             canonical,
             raw,
             codex_legacy,
             sibling_keys,
+            expected_adapter,
             prompt_id,
             require_idle,
         )?;
@@ -2201,6 +2601,7 @@ impl HubState {
                 canonical: canonical.into(),
                 raw: raw.into(),
                 codex_peer: codex_legacy.map(str::to_owned),
+                adapter,
                 prompt_id: Some(prompt_id.to_owned()),
                 pre_claim_hold: Some(pre_claim),
                 require_idle,
@@ -2217,21 +2618,26 @@ impl HubState {
         aliases: impl IntoIterator<Item = &'a str>,
     ) -> Result<AntigravityResetGuard<'a>, AntigravityResetRefusal> {
         let keys: BTreeSet<_> = std::iter::once(native).chain(aliases).collect();
+        let agy_scope = Some(antigravity_route::VENDOR_ID);
         let mut queues = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hold) = queues.antigravity_reset_holds.get(native) {
             return Err(AntigravityResetRefusal::Held(*hold));
         }
         if keys.iter().any(|key| {
-            queues.active_queue_sends.contains(*key) || queues.has_unresolved_dispatch(key)
+            queues.active_queue_sends.blocks(key, agy_scope)
+                || queues.has_unresolved_dispatch_for_adapter(key, agy_scope)
         }) {
             return Err(AntigravityResetRefusal::Busy);
         }
         queues
             .active_antigravity_resets
             .extend(keys.iter().map(|key| (*key).to_owned()));
-        queues
-            .active_queue_sends
-            .extend(keys.iter().map(|key| (*key).to_owned()));
+        for key in &keys {
+            queues.active_queue_sends.insert(
+                (*key).to_owned(),
+                Some(antigravity_route::VENDOR_ID.to_owned()),
+            );
+        }
         Ok(AntigravityResetGuard {
             state: self,
             native,
@@ -2245,19 +2651,25 @@ impl HubState {
         &self,
         native: &str,
     ) -> Option<SessionDispatchGuard<'_>> {
+        let agy_scope = Some(antigravity_route::VENDOR_ID);
         let mut queues = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         if !queues.queue_available()
             || queues.antigravity_reset_holds.contains_key(native)
-            || queues.has_unresolved_dispatch(native)
-            || !queues.active_queue_sends.insert(native.to_owned())
+            || queues.has_unresolved_dispatch_for_adapter(native, agy_scope)
+            || queues.active_queue_sends.blocks(native, agy_scope)
         {
             return None;
         }
+        let adapter = Some(antigravity_route::VENDOR_ID.to_owned());
+        queues
+            .active_queue_sends
+            .insert(native.to_owned(), adapter.clone());
         Some(SessionDispatchGuard {
             state: self,
             canonical: native.into(),
             raw: native.into(),
             codex_peer: None,
+            adapter,
             prompt_id: None,
             pre_claim_hold: None,
             require_idle: false,
@@ -2273,19 +2685,27 @@ impl HubState {
         native: &str,
         requested: &str,
     ) -> Option<SessionDispatchGuard<'a>> {
+        let claude_scope = Some(claude_route::VENDOR_ID);
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.active_queue_sends.contains(native) || guard.active_queue_sends.contains(requested)
+        if guard.active_queue_sends.blocks(native, claude_scope)
+            || guard.active_queue_sends.blocks(requested, claude_scope)
         {
             return None;
         }
-        guard.active_queue_sends.insert(native.to_owned());
-        guard.active_queue_sends.insert(requested.to_owned());
+        let adapter = Some(claude_route::VENDOR_ID.to_owned());
+        guard
+            .active_queue_sends
+            .insert(native.to_owned(), adapter.clone());
+        guard
+            .active_queue_sends
+            .insert(requested.to_owned(), adapter.clone());
         guard.active_claude_clears.insert(native.to_owned());
         Some(SessionDispatchGuard {
             state: self,
             canonical: native.into(),
             raw: requested.into(),
             codex_peer: None,
+            adapter,
             prompt_id: None,
             pre_claim_hold: None,
             require_idle: false,
@@ -2311,7 +2731,18 @@ impl HubState {
         } else {
             DirectPromptActivity::Idle
         };
-        self.admit_direct_prompt_with_codex_alias(canonical, raw, None, &[], force, activity, input)
+        let adapter = input.intended_vendor.clone();
+        self.admit_direct_prompt_with_codex_alias(
+            canonical,
+            raw,
+            None,
+            &[],
+            adapter.as_deref(),
+            false,
+            force,
+            activity,
+            input,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2321,6 +2752,8 @@ impl HubState {
         raw: &str,
         codex_legacy: Option<&str>,
         sibling_keys: &[&str],
+        expected_adapter: Option<&str>,
+        has_collision: bool,
         force: bool,
         activity: DirectPromptActivity,
         input: DirectPromptInput,
@@ -2330,6 +2763,8 @@ impl HubState {
             raw,
             codex_legacy,
             sibling_keys,
+            expected_adapter,
+            has_collision,
             force,
             activity,
             &input,
@@ -2361,6 +2796,8 @@ impl HubState {
             raw,
             codex_legacy,
             sibling_keys,
+            expected_adapter,
+            has_collision,
             force,
             activity,
             &input,
@@ -2377,6 +2814,8 @@ impl HubState {
         raw: &str,
         codex_legacy: Option<&str>,
         sibling_keys: &[&str],
+        expected_adapter: Option<&str>,
+        has_collision: bool,
         force: bool,
         activity: DirectPromptActivity,
         input: &DirectPromptInput,
@@ -2388,9 +2827,24 @@ impl HubState {
                 DirectQueueRefusal::Unavailable,
             ));
         }
+        let effective_adapter = canonical_adapter_scope(
+            expected_adapter
+                .or(input.intended_vendor.as_deref())
+                .or_else(|| {
+                    (input.claude_terminal || input.claude_binding.is_some())
+                        .then_some(claude_route::VENDOR_ID)
+                })
+                .or_else(|| {
+                    (input.codex_registration.is_some() || input.intended_codex_thread_id.is_some())
+                        .then_some(codex_route::VENDOR_ID)
+                })
+                .or_else(|| input.queue_target.as_ref().map(PromptQueueTarget::adapter)),
+        );
+        let effective_adapter_ref = effective_adapter.as_deref();
         // Recovery knows enough to refuse a retargeted alias, never enough to route it.
         if let Some(item) = guard.queues.values().flatten().find(|item| {
             item.is_recovered()
+                && item_matches_adapter(item, effective_adapter_ref)
                 && (item
                     .recovery_aliases
                     .iter()
@@ -2411,6 +2865,10 @@ impl HubState {
         if raw.trim() != canonical
             && let Some(target) = guard.targets.values().find(|target| {
                 target.session_id != canonical
+                    && effective_adapter_ref.is_none_or(|adapter| {
+                        fl_wire::identity::canonical_vendor_id(target.adapter())
+                            .eq_ignore_ascii_case(adapter)
+                    })
                     && target.aliases.contains(raw.trim())
                     && guard
                         .queues
@@ -2429,22 +2887,37 @@ impl HubState {
         }
         let active = all_keys
             .iter()
-            .any(|key| guard.active_queue_sends.contains(*key));
+            .any(|key| guard.active_queue_sends.blocks(key, effective_adapter_ref));
+        let is_claude_scope = effective_adapter_ref
+            .is_none_or(|adapter| adapter.eq_ignore_ascii_case(claude_route::VENDOR_ID));
+        let is_agy_scope = effective_adapter_ref
+            .is_none_or(|adapter| adapter.eq_ignore_ascii_case(antigravity_route::VENDOR_ID));
         if (force && active)
-            || guard.active_claude_clears.contains(canonical)
-            || all_keys.iter().any(|key| {
-                guard.active_antigravity_resets.contains(*key)
-                    || guard.antigravity_reset_holds.contains_key(*key)
-            })
+            || (is_claude_scope && guard.active_claude_clears.contains(canonical))
+            || (is_agy_scope
+                && all_keys.iter().any(|key| {
+                    guard.active_antigravity_resets.contains(*key)
+                        || guard.antigravity_reset_holds.contains_key(*key)
+                }))
         {
             return Some(DirectPromptDecision::DispatchBusy);
         }
         if !force {
-            let prior_queue_or_claim =
-                active || all_keys.iter().any(|key| guard.queue_head(key).is_some());
+            let prior_queue_or_claim = active
+                || all_keys.iter().any(|key| {
+                    guard
+                        .queue_head_for_adapter(key, effective_adapter_ref)
+                        .is_some()
+                });
             let flights: Vec<_> = all_keys
                 .iter()
-                .filter_map(|key| guard.in_flight.get(*key))
+                .flat_map(|key| {
+                    guard.in_flight.matching_for_admission(
+                        key,
+                        effective_adapter_ref,
+                        !has_collision,
+                    )
+                })
                 .collect();
             if prior_queue_or_claim || activity != DirectPromptActivity::Idle || !flights.is_empty()
             {
@@ -2498,14 +2971,17 @@ impl HubState {
             .is_ok())
         .then(|| guard.next_admission_seq());
         guard.remember_target(input.queue_target.clone());
-        guard
-            .active_queue_sends
-            .extend(keys.into_iter().flatten().map(str::to_owned));
+        for key in keys.into_iter().flatten() {
+            guard
+                .active_queue_sends
+                .insert(key.to_owned(), effective_adapter.clone());
+        }
         Some(DirectPromptDecision::Dispatch(SessionDispatchGuard {
             state: self,
             canonical: canonical.into(),
             raw: raw.into(),
             codex_peer: codex_legacy.map(str::to_owned),
+            adapter: effective_adapter,
             prompt_id: None,
             pre_claim_hold: None,
             require_idle: !force,
@@ -2518,8 +2994,8 @@ impl HubState {
     #[cfg(test)]
     fn release_queued_send_aliases(&self, canonical: &str, raw: &str) {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        guard.active_queue_sends.remove(canonical);
-        guard.active_queue_sends.remove(raw);
+        guard.active_queue_sends.remove_all_for_session(canonical);
+        guard.active_queue_sends.remove_all_for_session(raw);
     }
 
     /// Explain an automatic drain refusal without claiming or changing pending deliveries.
@@ -3099,13 +3575,12 @@ impl HubState {
             {
                 reservation.invalidated = true;
             }
-            if include_bound_claude
-                || !guard
+            if include_bound_claude {
+                guard.in_flight.remove_for(key, None);
+            } else {
+                guard
                     .in_flight
-                    .get(key)
-                    .is_some_and(|flight| flight.require_observed_completion)
-            {
-                guard.in_flight.remove(key);
+                    .retain_for_session(key, |flight| flight.require_observed_completion);
             }
         }
         drop(guard);
@@ -3121,8 +3596,16 @@ impl HubState {
         prompt_id: &str,
     ) -> Option<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>)> {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        let target_adapter = guard
+            .queues
+            .get(session_key)
+            .and_then(|queue| queue.iter().find(|item| item.id == prompt_id))
+            .and_then(|item| item.item_adapter().map(str::to_owned));
         // A dispatch remains in progress until its in-flight marker is recorded.
-        if guard.active_queue_sends.contains(session_key) {
+        if guard
+            .active_queue_sends
+            .blocks(session_key, target_adapter.as_deref())
+        {
             return None;
         }
         let queue = guard.queues.get_mut(session_key)?;
@@ -3144,31 +3627,34 @@ impl HubState {
         if item.delivery_state == QueuedDeliveryState::Unconfirmed {
             // Only unwind-owned fences carry queue aliases. Do not clear a later direct
             // dispatch's unrelated unknown fence, or another alias's unresolved item.
-            let clear: Vec<String> = guard
+            let clear: Vec<(String, Option<String>)> = guard
                 .in_flight
                 .iter()
-                .filter_map(|(key, flight)| {
+                .filter_map(|((key, flight_adapter), flight)| {
                     let (canonical, raw) = flight.unwind_queue_keys.as_ref()?;
                     if !flight.require_observed_completion
                         || (session_key != canonical && session_key != raw)
+                        || !adapter_scope_matches(flight_adapter.as_deref(), item.item_adapter())
                     {
                         return None;
                     }
                     let unresolved = [canonical, raw].into_iter().any(|alias| {
                         guard.queues.get(alias).is_some_and(|q| {
                             q.iter().any(|item| {
-                                matches!(
-                                    item.delivery_state,
-                                    QueuedDeliveryState::Sending | QueuedDeliveryState::Unconfirmed
-                                )
+                                item_matches_adapter(item, flight_adapter.as_deref())
+                                    && matches!(
+                                        item.delivery_state,
+                                        QueuedDeliveryState::Sending
+                                            | QueuedDeliveryState::Unconfirmed
+                                    )
                             })
                         })
                     });
-                    (!unresolved).then(|| key.clone())
+                    (!unresolved).then(|| (key.clone(), flight_adapter.clone()))
                 })
                 .collect();
             for key in clear {
-                guard.in_flight.remove(&key);
+                guard.in_flight.remove_exact(&key);
             }
         }
         Some((item, remaining))
@@ -3227,14 +3713,31 @@ impl HubState {
 
     /// Whether a send's completion cannot yet be established from a reliable baseline.
     pub(crate) fn session_in_flight_unconfirmed(&self, session_id: &str) -> bool {
+        self.session_in_flight_unconfirmed_for_adapter(session_id, None)
+    }
+
+    pub(crate) fn session_in_flight_unconfirmed_for_adapter(
+        &self,
+        session_id: &str,
+        expected_adapter: Option<&str>,
+    ) -> bool {
         let queues = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         queues.queues.get(session_id).is_some_and(|queue| {
             queue.iter().any(|item| {
-                item.delivery_state == QueuedDeliveryState::Unconfirmed && item.is_recovered()
+                item.delivery_state == QueuedDeliveryState::Unconfirmed
+                    && item.is_recovered()
+                    && item_matches_adapter(item, expected_adapter)
             })
-        }) || queues.in_flight.get(session_id).is_some_and(|flight| {
-            flight.require_observed_completion && flight.codex_completion.is_none()
-        })
+        }) || queues
+            .in_flight
+            .matching(session_id, expected_adapter)
+            .any(|flight| flight.require_observed_completion && flight.codex_completion.is_none())
+    }
+
+    pub(crate) fn has_any_in_flight_or_active_send(&self, session_id: &str) -> bool {
+        let queues = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        queues.in_flight.contains_any(session_id)
+            || queues.active_queue_sends.contains_any(session_id)
     }
 
     pub(crate) fn has_unconfirmed_claude_dispatch(&self, session_id: &str) -> bool {
@@ -3242,8 +3745,8 @@ impl HubState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .in_flight
-            .get(session_id)
-            .is_some_and(|flight| flight.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed)
+            .matching(session_id, Some(claude_route::VENDOR_ID))
+            .any(|flight| flight.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed)
     }
 
     /// Busy check from turns already read. Does not open the store or the transcript file.
@@ -3281,21 +3784,26 @@ impl HubState {
         observation: Option<&[TranscriptTurn]>,
         observation_started_at: Instant,
     ) -> bool {
-        self.is_canonical_session_busy(
+        self.is_canonical_session_busy_for_adapter(
             session_id,
             observation,
             None,
             Some(observation_started_at),
+            Some(antigravity_route::VENDOR_ID),
+            true,
             || None,
         )
     }
 
-    fn is_canonical_session_busy(
+    #[allow(clippy::too_many_arguments)]
+    fn is_canonical_session_busy_for_adapter(
         &self,
         session_id: &str,
         observation: Option<&[TranscriptTurn]>,
         codex_rollout: Option<&str>,
         observation_started_at: Option<Instant>,
+        expected_adapter: Option<&str>,
+        allow_clear_unscoped: bool,
         native_queue_busy: impl FnOnce() -> Option<bool>,
     ) -> bool {
         let Some(turns) = observation else {
@@ -3304,75 +3812,101 @@ impl HubState {
         let transcript_busy = is_transcript_busy(turns);
         let now_ms = stamp::now().unix_millis() as i64;
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        let dispatching = guard.active_queue_sends.contains(session_id);
+        let dispatching = guard
+            .active_queue_sends
+            .blocks(session_id, expected_adapter);
+        let keys = guard.in_flight.matching_keys(session_id, expected_adapter);
         if observation_started_at.is_some_and(|started_at| {
             dispatching
-                || guard
-                    .in_flight
-                    .get(session_id)
-                    .is_some_and(|flight| started_at <= flight.evidence_updated_at)
+                || keys.iter().any(|key| {
+                    guard
+                        .in_flight
+                        .get_exact(key)
+                        .is_some_and(|flight| started_at <= flight.evidence_updated_at)
+                })
         }) {
             return true;
         }
-        if let Some(completion) = guard
-            .in_flight
-            .get(session_id)
-            .and_then(|flight| flight.codex_completion.clone())
-        {
-            let allow_legacy = guard.in_flight.get(session_id).is_some_and(|flight| {
-                !transcript_busy && !turns.is_empty() && now_ms - flight.dispatched_at_ms > 300_000
-            });
+        let codex_completions: Vec<_> = keys
+            .iter()
+            .filter_map(|key| {
+                let flight = guard.in_flight.get_exact(key)?;
+                let completion = flight.codex_completion.clone()?;
+                let allow_legacy = !transcript_busy
+                    && !turns.is_empty()
+                    && now_ms - flight.dispatched_at_ms > 300_000;
+                Some((key.clone(), completion, allow_legacy))
+            })
+            .collect();
+        if !codex_completions.is_empty() {
             // Read outside the queue lock, then clear only the same send we observed.
             drop(guard);
-            if !codex_rollout
-                .is_some_and(|path| completion.observed(path, session_id, allow_legacy))
-            {
-                return true;
+            let mut still_active = false;
+            let mut observed_keys = Vec::new();
+            for (key, completion, allow_legacy) in codex_completions {
+                let can_clear = key.1.is_some() || allow_clear_unscoped;
+                if can_clear
+                    && codex_rollout
+                        .is_some_and(|path| completion.observed(path, session_id, allow_legacy))
+                {
+                    observed_keys.push((key, completion));
+                } else {
+                    still_active = true;
+                }
             }
             let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-            if guard
-                .in_flight
-                .get(session_id)
-                .and_then(|flight| flight.codex_completion.as_ref())
-                .is_some_and(|current| Arc::ptr_eq(current, &completion))
-            {
-                guard.in_flight.remove(session_id);
+            for (key, completion) in observed_keys {
+                if guard
+                    .in_flight
+                    .get_exact(&key)
+                    .and_then(|flight| flight.codex_completion.as_ref())
+                    .is_some_and(|current| Arc::ptr_eq(current, &completion))
+                {
+                    guard.in_flight.remove_exact(&key);
+                }
             }
-            return guard.in_flight.contains_key(session_id);
+            if still_active {
+                return true;
+            }
+            return guard.in_flight.has_matching(session_id, expected_adapter);
         }
-        let in_flight_active = if let Some(in_flight) = guard.in_flight.get_mut(session_id) {
+        let mut in_flight_active = false;
+        for key in keys {
+            let can_clear = key.1.is_some() || allow_clear_unscoped;
+            let Some(in_flight) = guard.in_flight.get_exact_mut(&key) else {
+                continue;
+            };
             if dispatching || in_flight.unknown_overridden {
                 // Transcript changes while another dispatch is underway cannot prove
                 // completion of the earlier prompt.
-                true
+                in_flight_active = true;
             } else if let Some(baseline) = in_flight.baseline_turn_count {
                 let expired = !in_flight.require_observed_completion
                     && now_ms - in_flight.dispatched_at_ms > 300_000;
                 let completed = !turns.is_empty()
                     && (turns.len() > baseline || in_flight.baseline_busy)
                     && !transcript_busy;
-                if expired || completed {
-                    guard.in_flight.remove(session_id);
-                    false
+                if (expired || completed) && can_clear {
+                    guard.in_flight.remove_exact(&key);
                 } else {
-                    true
+                    in_flight_active = true;
                 }
             } else if turns.is_empty() {
                 // Discovery may temporarily lose a previously observed file during rotation.
                 // Empty observations cannot establish a safe baseline for an unknown send.
-                true
-            } else {
+                in_flight_active = true;
+            } else if can_clear {
                 // The first reliable observation after an unstable read establishes a baseline;
                 // its existing idle turns do not prove completion of the just-sent prompt.
                 in_flight.baseline_turn_count = Some(turns.len());
                 in_flight.baseline_busy = transcript_busy;
                 in_flight.dispatched_at_ms = now_ms;
                 in_flight.evidence_updated_at = Instant::now();
-                true
+                in_flight_active = true;
+            } else {
+                in_flight_active = true;
             }
-        } else {
-            false
-        };
+        }
         if in_flight_active {
             return true;
         }
@@ -3383,7 +3917,7 @@ impl HubState {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .in_flight
-                .contains_key(session_id)
+                .has_matching(session_id, expected_adapter)
     }
 
     pub(crate) fn is_session_busy_for_prompt(
@@ -3393,23 +3927,47 @@ impl HubState {
         codex_rollout: Option<&str>,
         codex_legacy: Option<&str>,
     ) -> bool {
+        self.is_session_busy_for_prompt_for_adapter(
+            session_id,
+            observation,
+            codex_rollout,
+            codex_legacy,
+            None,
+            true,
+        )
+    }
+
+    pub(crate) fn is_session_busy_for_prompt_for_adapter(
+        &self,
+        session_id: &str,
+        observation: Option<&[TranscriptTurn]>,
+        codex_rollout: Option<&str>,
+        codex_legacy: Option<&str>,
+        expected_adapter: Option<&str>,
+        allow_clear_unscoped: bool,
+    ) -> bool {
         self.is_session_busy_for_prompt_with_native_activity(
             session_id,
             observation,
             codex_rollout,
             codex_legacy,
             None,
+            expected_adapter,
+            allow_clear_unscoped,
             || codex_rollout.and_then(|path| prompt_completion::queue_busy(path, session_id)),
         )
     }
 
-    pub(crate) fn observe_direct_prompt_activity(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn observe_direct_prompt_activity_for_adapter(
         &self,
         session_id: &str,
         observation: &discovery::TranscriptObservation,
         codex_rollout: Option<&str>,
         codex_legacy: Option<&str>,
         observation_started_at: Option<Instant>,
+        expected_adapter: Option<&str>,
+        allow_clear_unscoped: bool,
     ) -> DirectPromptActivity {
         use discovery::TranscriptObservation;
 
@@ -3430,6 +3988,8 @@ impl HubState {
             codex_rollout,
             codex_legacy,
             observation_started_at,
+            expected_adapter,
+            allow_clear_unscoped,
             native_queue_busy,
         ) {
             return DirectPromptActivity::Idle;
@@ -3446,6 +4006,7 @@ impl HubState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn is_session_busy_for_prompt_with_native_activity(
         &self,
         session_id: &str,
@@ -3453,13 +4014,17 @@ impl HubState {
         codex_rollout: Option<&str>,
         codex_legacy: Option<&str>,
         observation_started_at: Option<Instant>,
+        expected_adapter: Option<&str>,
+        allow_clear_unscoped: bool,
         native_queue_busy: impl FnOnce() -> Option<bool>,
     ) -> bool {
-        if self.is_canonical_session_busy(
+        if self.is_canonical_session_busy_for_adapter(
             session_id,
             observation,
             codex_rollout,
             observation_started_at,
+            expected_adapter,
+            allow_clear_unscoped,
             native_queue_busy,
         ) {
             return true;
@@ -3468,17 +4033,23 @@ impl HubState {
             return false;
         };
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(flight) = guard.in_flight.get(legacy)
-            && flight.dispatch == ObservedPromptDispatch::CodexAccepted
-            && !flight.unknown_overridden
-            && observation.is_some_and(|turns| !turns.is_empty())
-            && stamp::now().unix_millis() as i64 - flight.dispatched_at_ms > 300_000
-        {
-            // Keep the finite fallback for known legacy acceptance. A canonical
-            // turn count cannot resolve an uncertain write recorded under the alias.
-            guard.in_flight.remove(legacy);
+        let codex_scope = Some(codex_route::VENDOR_ID);
+        let legacy_keys = guard.in_flight.matching_keys(legacy, codex_scope);
+        for key in legacy_keys {
+            let can_clear = key.1.is_some() || allow_clear_unscoped;
+            if can_clear
+                && let Some(flight) = guard.in_flight.get_exact(&key)
+                && flight.dispatch == ObservedPromptDispatch::CodexAccepted
+                && !flight.unknown_overridden
+                && observation.is_some_and(|turns| !turns.is_empty())
+                && stamp::now().unix_millis() as i64 - flight.dispatched_at_ms > 300_000
+            {
+                // Keep the finite fallback for known legacy acceptance. A canonical
+                // turn count cannot resolve an uncertain write recorded under the alias.
+                guard.in_flight.remove_exact(&key);
+            }
         }
-        guard.in_flight.contains_key(legacy)
+        guard.in_flight.has_matching(legacy, codex_scope)
     }
 
     /// Open the store, snapshot attempt rows, drop the guard, then read the transcript.
@@ -3513,12 +4084,28 @@ impl HubState {
         expected_adapter: Option<&str>,
         snap: &discovery::DiscoveryStoreSnapshot,
     ) -> bool {
-        let home = self.config.home_override.as_deref();
         let sessions = discovery::lookup_sessions(snap, self.route_files());
-        let turns = discovery::transcript_observation_for_adapter_from_sessions(
+        self.is_session_busy_from_sessions_for_adapter(
             session_id,
             expected_adapter,
             &sessions,
+            snap,
+        )
+    }
+
+    pub(crate) fn is_session_busy_from_sessions_for_adapter(
+        &self,
+        session_id: &str,
+        expected_adapter: Option<&str>,
+        sessions: &[DiscoveredSessionSummary],
+        snap: &discovery::DiscoveryStoreSnapshot,
+    ) -> bool {
+        let home = self.config.home_override.as_deref();
+        let has_collision = api::has_multi_adapter_id_collision(sessions, session_id);
+        let turns = discovery::transcript_observation_for_adapter_from_sessions(
+            session_id,
+            expected_adapter,
+            sessions,
             snap,
             home,
             &mut discovery::TranscriptReads::default(),
@@ -3528,9 +4115,16 @@ impl HubState {
                 fl_wire::identity::canonical_vendor_id(adapter)
                     .eq_ignore_ascii_case(codex_route::VENDOR_ID)
             })
-            .then(|| discovery::codex_rollout_path(session_id, &sessions))
+            .then(|| discovery::codex_rollout_path(session_id, sessions))
             .flatten();
-        self.is_session_busy_from_transcript(session_id, turns.as_deref(), codex_rollout)
+        self.is_session_busy_for_prompt_for_adapter(
+            session_id,
+            turns.as_deref(),
+            codex_rollout,
+            None,
+            expected_adapter,
+            !has_collision,
+        )
     }
 
     pub fn mark_session_in_flight(&self, store: &AnyStore, session_key: &str) {
@@ -3548,13 +4142,37 @@ impl HubState {
         self.mark_session_in_flight_from_observation(session_key, Some(turns));
     }
 
+    #[cfg(test)]
+    pub(crate) fn mark_session_in_flight_from_turns_for_adapter(
+        &self,
+        session_key: &str,
+        turns: &[TranscriptTurn],
+        expected_adapter: Option<&str>,
+    ) {
+        self.mark_session_in_flight_from_observation_for_adapter(
+            session_key,
+            Some(turns),
+            expected_adapter,
+        );
+    }
+
     pub(crate) fn mark_session_in_flight_from_observation(
         &self,
         session_key: &str,
         observation: Option<&[TranscriptTurn]>,
     ) {
+        self.mark_session_in_flight_from_observation_for_adapter(session_key, observation, None);
+    }
+
+    pub(crate) fn mark_session_in_flight_from_observation_for_adapter(
+        &self,
+        session_key: &str,
+        observation: Option<&[TranscriptTurn]>,
+        expected_adapter: Option<&str>,
+    ) {
         self.mark_observed_prompt_dispatch(
             session_key,
+            expected_adapter,
             observation,
             ObservedPromptDispatch::Generic,
             None,
@@ -3568,6 +4186,7 @@ impl HubState {
     ) {
         self.mark_observed_prompt_dispatch(
             session_key,
+            Some(claude_route::VENDOR_ID),
             observation,
             ObservedPromptDispatch::ClaudeAccepted,
             None,
@@ -3581,6 +4200,7 @@ impl HubState {
     ) {
         self.mark_observed_prompt_dispatch(
             session_key,
+            Some(claude_route::VENDOR_ID),
             None,
             ObservedPromptDispatch::ClaudeUnconfirmed,
             Some(origin),
@@ -3591,6 +4211,7 @@ impl HubState {
         // The first reliable read supplies the legacy baseline when no exact cursor exists.
         self.mark_observed_prompt_dispatch(
             session_key,
+            Some(codex_route::VENDOR_ID),
             None,
             ObservedPromptDispatch::CodexAccepted,
             None,
@@ -3604,6 +4225,7 @@ impl HubState {
     ) {
         self.mark_observed_prompt_dispatch(
             session_key,
+            Some(antigravity_route::VENDOR_ID),
             None,
             ObservedPromptDispatch::Generic,
             Some(origin),
@@ -3617,6 +4239,7 @@ impl HubState {
     ) {
         self.mark_observed_prompt_dispatch(
             session_key,
+            Some(codex_route::VENDOR_ID),
             None,
             ObservedPromptDispatch::CodexUnconfirmed,
             Some(origin),
@@ -3626,16 +4249,29 @@ impl HubState {
     fn mark_observed_prompt_dispatch(
         &self,
         session_key: &str,
+        expected_adapter: Option<&str>,
         observation: Option<&[TranscriptTurn]>,
         dispatch: ObservedPromptDispatch,
         unconfirmed_origin: Option<UnconfirmedOrigin>,
     ) {
         let now_ms = stamp::now().unix_millis() as i64;
+        let adapter_scope = canonical_adapter_scope(expected_adapter);
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         let codex_dispatch_unconfirmed = dispatch == ObservedPromptDispatch::CodexUnconfirmed;
         let mut unknown_overridden = false;
         let mut direct_unconfirmed = None;
-        if let Some(flight) = guard.in_flight.get_mut(session_key) {
+        let existing_key = guard
+            .in_flight
+            .resolve_mutable_key(session_key, adapter_scope.as_deref())
+            .filter(|(_, existing_adapter)| {
+                !(existing_adapter.is_none()
+                    && adapter_scope.is_some()
+                    && guard.queue_has_other_adapter(session_key, adapter_scope.as_deref()))
+            });
+        let mut insert_adapter = adapter_scope.clone();
+        if let Some(flight_key) = existing_key.as_ref()
+            && let Some(flight) = guard.in_flight.get_exact_mut(flight_key)
+        {
             if codex_dispatch_unconfirmed {
                 // Two unresolved dispatches cannot be attributed by transcript growth.
                 unknown_overridden =
@@ -3669,9 +4305,18 @@ impl HubState {
                     return;
                 }
             }
+            if insert_adapter.is_none() {
+                insert_adapter = flight_key.1.clone();
+            }
         }
-        guard.in_flight.insert(
+        if let Some(old_key) = existing_key
+            && old_key.1 != insert_adapter
+        {
+            guard.in_flight.remove_exact(&old_key);
+        }
+        guard.in_flight.insert_exact(
             session_key.to_string(),
+            insert_adapter,
             InFlightPrompt {
                 baseline_turn_count: observation.map(<[TranscriptTurn]>::len),
                 baseline_busy: observation.is_some_and(is_transcript_busy),
@@ -3697,7 +4342,7 @@ impl HubState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .in_flight
-            .contains_key(session_key)
+            .contains_any(session_key)
     }
 
     #[cfg(test)]
@@ -3709,8 +4354,8 @@ impl HubState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .in_flight
-            .get(session_key)
-            .and_then(|flight| flight.codex_completion.clone())
+            .matching(session_key, Some(codex_route::VENDOR_ID))
+            .find_map(|flight| flight.codex_completion.clone())
     }
 
     pub(crate) fn mark_codex_prompt_in_flight(
@@ -3718,8 +4363,17 @@ impl HubState {
         session_key: &str,
         mut completion: prompt_completion::Completion,
     ) {
+        let codex_scope = Some(codex_route::VENDOR_ID);
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(flight) = guard.in_flight.get_mut(session_key)
+        let existing_key = guard
+            .in_flight
+            .resolve_mutable_key(session_key, codex_scope)
+            .filter(|(_, existing_adapter)| {
+                !(existing_adapter.is_none()
+                    && guard.queue_has_other_adapter(session_key, codex_scope))
+            });
+        if let Some(flight_key) = existing_key.as_ref()
+            && let Some(flight) = guard.in_flight.get_exact_mut(flight_key)
             && flight.require_observed_completion
             && flight.codex_completion.is_none()
         {
@@ -3728,9 +4382,9 @@ impl HubState {
             flight.evidence_updated_at = Instant::now();
             return;
         }
-        if let Some(earlier) = guard
-            .in_flight
-            .get(session_key)
+        if let Some(earlier) = existing_key
+            .as_ref()
+            .and_then(|flight_key| guard.in_flight.get_exact(flight_key))
             .and_then(|flight| flight.codex_completion.as_ref())
         {
             if !completion.is_queued() && earlier.is_queued() {
@@ -3739,8 +4393,14 @@ impl HubState {
             }
             completion.retain_earlier_queue(earlier);
         }
-        guard.in_flight.insert(
+        if let Some(old_key) = existing_key
+            && old_key.1.is_none()
+        {
+            guard.in_flight.remove_exact(&old_key);
+        }
+        guard.in_flight.insert_exact(
             session_key.to_owned(),
+            Some(codex_route::VENDOR_ID.to_owned()),
             InFlightPrompt {
                 baseline_turn_count: None,
                 baseline_busy: false,
@@ -3757,17 +4417,33 @@ impl HubState {
     }
 
     /// Bind a queued failure's unknown fence to the queue aliases that own its evidence.
+    #[cfg(test)]
     pub(crate) fn associate_unconfirmed_queue(&self, canonical: &str, raw: &str, prompt_id: &str) {
+        self.associate_unconfirmed_queue_for_adapter(canonical, raw, prompt_id, None);
+    }
+
+    pub(crate) fn associate_unconfirmed_queue_for_adapter(
+        &self,
+        canonical: &str,
+        raw: &str,
+        prompt_id: &str,
+        expected_adapter: Option<&str>,
+    ) {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        let has_evidence = [canonical, raw].into_iter().any(|key| {
-            guard.queues.get(key).is_some_and(|q| {
-                q.iter().any(|item| {
-                    item.id == prompt_id && item.delivery_state == QueuedDeliveryState::Unconfirmed
-                })
+        let item_adapter = [canonical, raw]
+            .into_iter()
+            .filter_map(|key| guard.queues.get(key))
+            .flatten()
+            .find(|item| {
+                item.id == prompt_id && item.delivery_state == QueuedDeliveryState::Unconfirmed
             })
-        });
-        if has_evidence
-            && let Some(flight) = guard.in_flight.get_mut(canonical)
+            .map(|item| item.item_adapter().map(str::to_owned));
+        let Some(found_adapter) = item_adapter else {
+            return;
+        };
+        let adapter = expected_adapter.or(found_adapter.as_deref());
+        if let Some(flight_key) = guard.in_flight.resolve_mutable_key(canonical, adapter)
+            && let Some(flight) = guard.in_flight.get_exact_mut(&flight_key)
             && flight.require_observed_completion
             && flight.codex_completion.is_none()
             && !flight.unknown_overridden
@@ -3780,16 +4456,29 @@ impl HubState {
     /// Open the store, snapshot, drop the guard, then read the transcript and mark in-flight.
     /// A failed open still reads vendor files and records in-flight.
     pub fn mark_session_in_flight_released(&self, session_key: &str) {
+        self.mark_session_in_flight_released_for_adapter(session_key, None);
+    }
+
+    pub(crate) fn mark_session_in_flight_released_for_adapter(
+        &self,
+        session_key: &str,
+        expected_adapter: Option<&str>,
+    ) {
         let snap = match self.open_store() {
             Ok(store) => discovery::snapshot_discovery_store(&store),
             Err(_) => discovery::DiscoveryStoreSnapshot::default(),
         };
-        let turns = discovery::read_session_transcript_observation_from_snapshot(
+        let turns = discovery::read_session_transcript_observation_for_adapter_from_snapshot(
             session_key,
+            expected_adapter,
             &snap,
             self.route_files(),
         );
-        self.mark_session_in_flight_from_observation(session_key, turns.as_deref());
+        self.mark_session_in_flight_from_observation_for_adapter(
+            session_key,
+            turns.as_deref(),
+            expected_adapter,
+        );
     }
 
     /// Open the workspace `AnyStore` for the duration of a single operation, retrying

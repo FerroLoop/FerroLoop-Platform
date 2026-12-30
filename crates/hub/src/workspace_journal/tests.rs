@@ -6803,3 +6803,863 @@ fn extra_766_false_claude() {
     assert_eq!(api::queued_delivery_calls(), 1);
     assert!(hub.session_queue(THREAD).is_empty());
 }
+
+fn extra_install_grok_and_muse_collision(hub: &HubState) {
+    let path = hub.route_files().primary();
+    let mut table = RouteTable::load(Some(&path));
+    table.upsert_explicit_with_meta(
+        "spark",
+        VendorRoute::Grok {
+            session_id: THREAD.into(),
+            cwd: hub.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("grok:spark".into()),
+        None,
+        false,
+    );
+    table.upsert_explicit_with_meta(
+        "lyra",
+        VendorRoute::Muse {
+            session_id: THREAD.into(),
+            cwd: hub.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("muse:lyra".into()),
+        None,
+        false,
+    );
+    table.save(Some(&path)).unwrap();
+}
+
+fn extra_write_idle_muse_transcript(home: &Path, session_id: &str) {
+    let path = ferrohost_muse_route_evidence::default_transcript_path(home, session_id);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let lines = concat!(
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"muse question\"}}\n",
+        "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"muse answer\"}}\n",
+    );
+    fs::write(path, lines).unwrap();
+}
+
+fn extra_owner_req(method: &str, path: &str) -> HttpRequest {
+    HttpRequest::new(method, path).with_header("Authorization", format!("Bearer {OWNER}"))
+}
+
+#[test]
+fn extra_766_replaced_concrete_spark_refuses_drain_and_send_now_without_sibling_coupling() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let set_route = |h: &HubState, id: &str| {
+        let path = h.route_files().primary();
+        let mut table = RouteTable::load(Some(&path));
+        table.upsert_explicit_with_meta(
+            "spark",
+            VendorRoute::Grok {
+                session_id: id.into(),
+                cwd: h.config.home_override.clone(),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            stamp::now(),
+            Some("grok:spark".into()),
+            None,
+            false,
+        );
+        table.save(Some(&path)).unwrap();
+    };
+
+    // 1. Concrete native ID "spark" is replaced by "native-second" BEFORE drain.
+    set_route(&hub, "spark");
+    hub.mark_session_in_flight_from_turns_for_adapter("spark", &[], Some("grok"));
+    let first = post(&hub, "grok:spark", false, false);
+    assert_eq!(first["queued"], true, "{first}");
+    let first_id = first["queue"][0]["id"].as_str().unwrap().to_owned();
+    assert!(hub.session_queue("spark")[0].pinned_native_session);
+
+    set_route(&hub, "native-second");
+
+    // "spark" must NOT be coupled as a sibling of "native-second": an idle direct POST to
+    // grok:spark (now on native-second) must dispatch immediately instead of queueing behind spark.
+    {
+        let _direct = api::stub_direct_delivery_success();
+        api::reset_direct_delivery_calls();
+        let direct = post(&hub, "grok:spark", false, false);
+        assert_eq!(direct["queued"], false, "{direct}");
+        assert_eq!(direct["delivered"], true, "{direct}");
+        assert_eq!(direct["session_id"], "native-second", "{direct}");
+        assert_eq!(api::direct_delivery_calls(), 1);
+    }
+
+    // Draining "spark" must NOT re-resolve "spark" via persona match to "native-second".
+    hub.clear_session_in_flight("spark");
+    {
+        let _queued = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(api::queued_delivery_calls(), 0);
+    }
+    let drained_rows = hub.session_queue("spark");
+    assert_eq!(drained_rows.len(), 1);
+    assert_eq!(drained_rows[0].id, first_id);
+    assert_eq!(
+        drained_rows[0].delivery_state,
+        crate::QueuedDeliveryState::Refused
+    );
+    assert_eq!(
+        drained_rows[0].refusal_reason.as_deref(),
+        Some("session_replaced")
+    );
+    hub.remove_queued_prompt("spark", &first_id).unwrap();
+
+    // 2. Concrete native ID "spark" is replaced by "native-second" BEFORE Send Now on /sessions/spark.
+    set_route(&hub, "spark");
+    hub.mark_session_in_flight_from_turns_for_adapter("spark", &[], Some("grok"));
+    let second = post(&hub, "grok:spark", false, false);
+    assert_eq!(second["queued"], true, "{second}");
+    let second_id = second["queue"][0]["id"].as_str().unwrap().to_owned();
+
+    set_route(&hub, "native-second");
+    {
+        let _queued = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        let response = handle_http_request(
+            &hub,
+            &extra_owner_req(
+                "POST",
+                &format!("/api/v1/sessions/spark/queue/{second_id}/send-now"),
+            )
+            .with_json_body(&json!({})),
+        );
+        assert_eq!(response.status, 200, "{:?}", response.json_value());
+        let body = response.json_value().unwrap();
+        assert_eq!(body["delivery_stage"], "refused", "{body}");
+        assert_eq!(body["refusal_reason"], "session_replaced", "{body}");
+        assert_eq!(body["session_id"], "spark", "{body}");
+        assert_eq!(api::queued_delivery_calls(), 0);
+    }
+    let after_send_now = hub.session_queue("spark");
+    assert_eq!(after_send_now.len(), 1);
+    assert_eq!(
+        after_send_now[0].delivery_state,
+        crate::QueuedDeliveryState::Refused
+    );
+    assert_eq!(
+        after_send_now[0].refusal_reason.as_deref(),
+        Some("session_replaced")
+    );
+}
+
+#[test]
+fn extra_766_co_resident_adapters_isolate_direct_drain_send_now_flight_and_broadcasts() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    extra_install_grok_and_muse_collision(&hub);
+
+    // (a) + (d): Busy grok:spark queues a Grok row with adapter-scoped queue_updated broadcast;
+    // idle muse:lyra POST dispatches directly without queueing behind Grok's row.
+    let mut events = hub.subscribe();
+    hub.mark_session_in_flight_from_turns_for_adapter(THREAD, &[], Some("grok"));
+    let grok_queued = post(&hub, "grok:spark", false, false);
+    assert_eq!(grok_queued["queued"], true, "{grok_queued}");
+    let grok_id = grok_queued["queue"][0]["id"].as_str().unwrap().to_owned();
+
+    let mut saw_grok_update = false;
+    while let Ok(frame) = events.try_recv() {
+        if frame.event == "queue_updated" {
+            assert_eq!(frame.data["session_id"], "grok:spark", "{:?}", frame.data);
+            saw_grok_update = true;
+        }
+    }
+    assert!(
+        saw_grok_update,
+        "expected adapter-scoped queue_updated for grok:spark"
+    );
+
+    {
+        let _direct = api::stub_direct_delivery_success();
+        api::reset_direct_delivery_calls();
+        let muse_direct = post(&hub, "muse:lyra", false, false);
+        assert_eq!(muse_direct["queued"], false, "{muse_direct}");
+        assert_eq!(muse_direct["delivered"], true, "{muse_direct}");
+        assert_eq!(api::direct_delivery_calls(), 1);
+    }
+    assert_eq!(hub.session_queue(THREAD).len(), 1);
+    assert_eq!(hub.session_queue(THREAD)[0].id, grok_id);
+
+    // (b1) Busy Grok row at queue[0] must NOT starve Muse during drain_ready_session_queues,
+    // and drain's queue_updated broadcast must carry muse:lyra (not bare THREAD).
+    hub.mark_session_in_flight_from_turns_for_adapter(THREAD, &[], Some("muse"));
+    let muse_q1 = post(&hub, "muse:lyra", false, false);
+    assert_eq!(muse_q1["queued"], true, "{muse_q1}");
+    let muse_id1 = muse_q1["queued_prompt"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(hub.session_queue(THREAD).len(), 2);
+    assert_eq!(hub.session_queue(THREAD)[0].id, grok_id);
+    assert_eq!(hub.session_queue(THREAD)[1].id, muse_id1);
+    let mut saw_muse_enqueue = false;
+    while let Ok(frame) = events.try_recv() {
+        if frame.event == "queue_updated" {
+            assert_eq!(frame.data["session_id"], "muse:lyra", "{:?}", frame.data);
+            saw_muse_enqueue = true;
+        }
+    }
+    assert!(saw_muse_enqueue);
+
+    hub.clear_session_in_flight_for_adapter(THREAD, Some("muse"));
+    {
+        let _queued = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(api::queued_delivery_calls(), 1);
+    }
+    let after_b1 = hub.session_queue(THREAD);
+    assert_eq!(after_b1.len(), 1);
+    assert_eq!(
+        after_b1[0].id, grok_id,
+        "Grok must remain queued while busy"
+    );
+    let mut saw_muse_drain = false;
+    while let Ok(frame) = events.try_recv() {
+        if frame.event == "queue_updated" {
+            assert_eq!(frame.data["session_id"], "muse:lyra", "{:?}", frame.data);
+            saw_muse_drain = true;
+        }
+    }
+    assert!(saw_muse_drain);
+
+    // (b2) Held Grok row at queue[0] must NOT starve Muse during drain.
+    {
+        let mut guard = hub.prompt_queues.lock().unwrap();
+        let grok_row = &mut guard.queues.get_mut(THREAD).unwrap()[0];
+        grok_row.hold_reason = Some("composer_occupied".into());
+        grok_row.delivery_error = Some(
+            "composer_occupied_by_non_wire_input: composer holds non-wire input; holding delivery without sending keys"
+                .into(),
+        );
+    }
+    assert!(hub.is_composer_held_prompt(THREAD, &grok_id));
+    hub.clear_session_in_flight_for_adapter(THREAD, Some("grok"));
+    hub.mark_session_in_flight_from_turns_for_adapter(THREAD, &[], Some("muse"));
+    let muse_q2 = post(&hub, "muse:lyra", false, false);
+    assert_eq!(muse_q2["queued"], true, "{muse_q2}");
+    hub.clear_session_in_flight_for_adapter(THREAD, Some("muse"));
+    {
+        let _queued = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(api::queued_delivery_calls(), 1);
+    }
+    assert_eq!(hub.session_queue(THREAD).len(), 1);
+    assert_eq!(hub.session_queue(THREAD)[0].id, grok_id);
+
+    // (b3) Refused Grok row at queue[0] must NOT starve Muse drain or block Muse Send Now with 409.
+    {
+        let mut guard = hub.prompt_queues.lock().unwrap();
+        let grok_row = &mut guard.queues.get_mut(THREAD).unwrap()[0];
+        grok_row.delivery_state = crate::QueuedDeliveryState::Refused;
+        grok_row.hold_reason = None;
+        grok_row.refusal_reason = Some("session_replaced".into());
+    }
+    hub.mark_session_in_flight_from_turns_for_adapter(THREAD, &[], Some("muse"));
+    let muse_q3 = post(&hub, "muse:lyra", false, false);
+    assert_eq!(muse_q3["queued"], true, "{muse_q3}");
+    let muse_id3 = muse_q3["queued_prompt"]["id"].as_str().unwrap().to_owned();
+    while events.try_recv().is_ok() {}
+    {
+        let _queued = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        let send_now = handle_http_request(
+            &hub,
+            &extra_owner_req(
+                "POST",
+                &format!("/api/v1/sessions/muse:lyra/queue/{muse_id3}/send-now"),
+            )
+            .with_json_body(&json!({})),
+        );
+        assert_eq!(send_now.status, 200, "{:?}", send_now.json_value());
+        assert_eq!(send_now.json_value().unwrap()["status"], "sent");
+        assert_eq!(api::queued_delivery_calls(), 1);
+    }
+    let mut saw_send_now_update = false;
+    while let Ok(frame) = events.try_recv() {
+        if frame.event == "queue_updated" {
+            assert_eq!(frame.data["session_id"], "muse:lyra", "{:?}", frame.data);
+            saw_send_now_update = true;
+        }
+    }
+    assert!(saw_send_now_update);
+
+    // (b4) Recovered Grok row at queue[0] must NOT block Muse POST with queue_fenced,
+    // must NOT block Muse Send Now with 409, and must NOT starve Muse drain.
+    {
+        let mut guard = hub.prompt_queues.lock().unwrap();
+        let grok_row = &mut guard.queues.get_mut(THREAD).unwrap()[0];
+        grok_row.admitted_current = false;
+        grok_row.delivery_state = crate::QueuedDeliveryState::Refused;
+    }
+    hub.clear_session_in_flight_for_adapter(THREAD, Some("muse"));
+    {
+        let _direct = api::stub_direct_delivery_success();
+        api::reset_direct_delivery_calls();
+        let direct_over_recovered = handle_http_request(
+            &hub,
+            &extra_owner_req("POST", "/api/v1/sessions/muse:lyra/prompt")
+                .with_json_body(&json!({"prompt": "muse not fenced by recovered grok"})),
+        );
+        assert_eq!(
+            direct_over_recovered.status,
+            200,
+            "{:?}",
+            direct_over_recovered.json_value()
+        );
+        let body = direct_over_recovered.json_value().unwrap();
+        assert_eq!(body["queued"], false, "{body}");
+        assert_eq!(body["delivered"], true, "{body}");
+        assert_eq!(api::direct_delivery_calls(), 1);
+    }
+    hub.mark_session_in_flight_from_turns_for_adapter(THREAD, &[], Some("muse"));
+    let muse_q4 = post(&hub, "muse:lyra", false, false);
+    assert_eq!(muse_q4["queued"], true, "{muse_q4}");
+    let muse_id4 = muse_q4["queued_prompt"]["id"].as_str().unwrap().to_owned();
+    {
+        let _queued = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        let send_now = handle_http_request(
+            &hub,
+            &extra_owner_req(
+                "POST",
+                &format!("/api/v1/sessions/muse:lyra/queue/{muse_id4}/send-now"),
+            )
+            .with_json_body(&json!({})),
+        );
+        assert_eq!(send_now.status, 200, "{:?}", send_now.json_value());
+        assert_eq!(api::queued_delivery_calls(), 1);
+    }
+    hub.mark_session_in_flight_from_turns_for_adapter(THREAD, &[], Some("muse"));
+    let muse_q5 = post(&hub, "muse:lyra", false, false);
+    assert_eq!(muse_q5["queued"], true, "{muse_q5}");
+    hub.clear_session_in_flight_for_adapter(THREAD, Some("muse"));
+    {
+        let _queued = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(api::queued_delivery_calls(), 1);
+    }
+    assert_eq!(hub.session_queue(THREAD).len(), 1);
+    assert_eq!(hub.session_queue(THREAD)[0].id, grok_id);
+
+    // (c) GET /sessions/muse:lyra/queue (and /transcript) with an idle Muse transcript
+    // must NEVER clear Grok's in_flight on THREAD (neither Grok-scoped nor unscoped).
+    extra_write_idle_muse_transcript(tmp.path(), THREAD);
+    hub.clear_session_in_flight(THREAD);
+    hub.mark_session_in_flight_from_turns_for_adapter(THREAD, &[], Some("grok"));
+    let muse_queue_resp = handle_http_request(
+        &hub,
+        &extra_owner_req("GET", "/api/v1/sessions/muse:lyra/queue"),
+    )
+    .json_value()
+    .unwrap();
+    assert_eq!(muse_queue_resp["is_busy"], false, "{muse_queue_resp}");
+    assert!(
+        hub.prompt_queues
+            .lock()
+            .unwrap()
+            .in_flight
+            .get_for_adapter(THREAD, Some("grok"))
+            .is_some(),
+        "idle Muse queue read must not clear Grok's in_flight"
+    );
+    let muse_tx_resp = handle_http_request(
+        &hub,
+        &extra_owner_req("GET", "/api/v1/sessions/muse:lyra/transcript"),
+    )
+    .json_value()
+    .unwrap();
+    assert_eq!(muse_tx_resp["is_busy"], false, "{muse_tx_resp}");
+    assert!(
+        hub.prompt_queues
+            .lock()
+            .unwrap()
+            .in_flight
+            .get_for_adapter(THREAD, Some("grok"))
+            .is_some(),
+        "idle Muse transcript read must not clear Grok's in_flight"
+    );
+    let grok_queue_resp = handle_http_request(
+        &hub,
+        &extra_owner_req("GET", "/api/v1/sessions/grok:spark/queue"),
+    )
+    .json_value()
+    .unwrap();
+    assert_eq!(grok_queue_resp["is_busy"], true, "{grok_queue_resp}");
+
+    // Even an unscoped flight seeded via mark_session_in_flight_from_turns(THREAD, &[]) must not
+    // be cleared by Muse's idle transcript while Grok and Muse collide on THREAD.
+    hub.clear_session_in_flight(THREAD);
+    hub.mark_session_in_flight_from_turns(THREAD, &[]);
+    let muse_queue_unscoped = handle_http_request(
+        &hub,
+        &extra_owner_req("GET", "/api/v1/sessions/muse:lyra/queue"),
+    )
+    .json_value()
+    .unwrap();
+    assert_eq!(
+        muse_queue_unscoped["is_busy"], true,
+        "{muse_queue_unscoped}"
+    );
+    assert!(
+        hub.has_in_flight_session(THREAD),
+        "idle Muse transcript must not clear unscoped flight on colliding THREAD"
+    );
+}
+
+#[test]
+fn extra_766_send_now_flight_baseline_ignores_foreign_transcript() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    extra_install_grok(&hub);
+
+    // Foreign Claude transcript on the same THREAD with 4 turns.
+    let claude_dir = tmp.path().join(".claude/projects/fixture");
+    fs::create_dir_all(&claude_dir).unwrap();
+    let claude_turns = concat!(
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"q1\"}}\n",
+        "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"a1\"}}\n",
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"q2\"}}\n",
+        "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"a2\"}}\n",
+    );
+    fs::write(claude_dir.join(format!("{THREAD}.jsonl")), claude_turns).unwrap();
+
+    hub.mark_session_in_flight_from_turns_for_adapter(THREAD, &[], Some("grok"));
+    let queued = post(&hub, "grok:spark", false, false);
+    assert_eq!(queued["queued"], true, "{queued}");
+    let item_id = queued["queued_prompt"]["id"].as_str().unwrap().to_owned();
+    hub.clear_session_in_flight(THREAD);
+
+    let _stub = api::stub_queued_delivery_success();
+    api::reset_queued_delivery_calls();
+    let response = handle_http_request(
+        &hub,
+        &extra_owner_req(
+            "POST",
+            &format!("/api/v1/sessions/grok:spark/queue/{item_id}/send-now"),
+        )
+        .with_json_body(&json!({})),
+    );
+    assert_eq!(response.status, 200, "{:?}", response.json_value());
+    assert_eq!(response.json_value().unwrap()["status"], "sent");
+    assert_eq!(api::queued_delivery_calls(), 1);
+
+    let guard = hub.prompt_queues.lock().unwrap();
+    let grok_flight = guard
+        .in_flight
+        .get_for_adapter(THREAD, Some("grok"))
+        .expect("Grok Send Now must record a Grok-scoped in-flight entry");
+    assert_eq!(
+        grok_flight.baseline_turn_count,
+        Some(0),
+        "Grok Send Now must NOT adopt foreign Claude transcript's 4-turn baseline"
+    );
+}
+
+#[test]
+fn extra_766_ambiguous_bare_uuid_refuses_mutations_and_protects_reads() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    const PEER: &str = "peer-tok-secret";
+    let tmp = private_dir();
+    let mut hub = state(&tmp);
+    hub.config.peer_token = Some(PEER.into());
+    // Install BOTH Codex and Grok (and Muse with idle transcript) on the SAME bare UUID THREAD.
+    install_route(&hub, THREAD, Uuid::now_v7());
+    extra_install_grok_and_muse_collision(&hub);
+    extra_write_idle_muse_transcript(tmp.path(), THREAD);
+
+    // Queue a Grok row while Grok is in flight.
+    hub.mark_session_in_flight_from_turns_for_adapter(THREAD, &[], Some("grok"));
+    let grok_queued = post(&hub, "grok:spark", false, false);
+    assert_eq!(grok_queued["queued"], true, "{grok_queued}");
+    let grok_id = grok_queued["queued_prompt"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. Bare-UUID POST /sessions/{THREAD}/prompt returns 409 ambiguous_session and cleans up
+    // attachments for both Owner and Peer.
+    let att_dir = hub.config.store_path.parent().unwrap().join("attachments");
+    for token in [OWNER, PEER] {
+        let _direct = api::stub_direct_delivery_success();
+        api::reset_direct_delivery_calls();
+        let resp = handle_http_request(
+            &hub,
+            &HttpRequest::new("POST", format!("/api/v1/sessions/{THREAD}/prompt"))
+                .with_header("Authorization", format!("Bearer {token}"))
+                .with_json_body(&json!({
+                    "prompt": "ambiguous bare uuid",
+                    "attachments": [{"name": "note.txt", "data_base64": "YQ=="}]
+                })),
+        );
+        assert_eq!(resp.status, 409, "token={token}: {:?}", resp.json_value());
+        let body = resp.json_value().unwrap();
+        assert_eq!(body["refusal_reason"], "ambiguous_session", "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("<vendor>:<persona>")),
+            "{body}"
+        );
+        assert_eq!(api::direct_delivery_calls(), 0);
+        if att_dir.exists() {
+            assert_eq!(
+                fs::read_dir(&att_dir).unwrap().count(),
+                0,
+                "ambiguous POST must clean up attachments for token={token}"
+            );
+        }
+    }
+
+    // 2. Bare-UUID PATCH, DELETE, and Send Now all refuse with 409 and leave Grok's row intact.
+    let patch = handle_http_request(
+        &hub,
+        &extra_owner_req(
+            "PATCH",
+            &format!("/api/v1/sessions/{THREAD}/queue/{grok_id}"),
+        )
+        .with_json_body(&json!({"prompt": "edited"})),
+    );
+    assert_eq!(patch.status, 409, "{:?}", patch.json_value());
+    assert!(
+        patch.json_value().unwrap()["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("<vendor>:<persona>"))
+    );
+
+    let delete = handle_http_request(
+        &hub,
+        &extra_owner_req(
+            "DELETE",
+            &format!("/api/v1/sessions/{THREAD}/queue/{grok_id}"),
+        ),
+    );
+    assert_eq!(delete.status, 409, "{:?}", delete.json_value());
+    assert!(
+        delete.json_value().unwrap()["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("<vendor>:<persona>"))
+    );
+
+    {
+        let _queued = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        let send_now = handle_http_request(
+            &hub,
+            &extra_owner_req(
+                "POST",
+                &format!("/api/v1/sessions/{THREAD}/queue/{grok_id}/send-now"),
+            )
+            .with_json_body(&json!({})),
+        );
+        assert_eq!(send_now.status, 409, "{:?}", send_now.json_value());
+        assert!(
+            send_now.json_value().unwrap()["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("<vendor>:<persona>"))
+        );
+        assert_eq!(api::queued_delivery_calls(), 0);
+    }
+    assert_eq!(hub.session_queue(THREAD).len(), 1);
+    assert_eq!(hub.session_queue(THREAD)[0].id, grok_id);
+    assert_ne!(hub.session_queue(THREAD)[0].prompt, "edited");
+
+    // 3. Bare-UUID GET /queue must NOT enter Codex-only branch (must not hide Grok's row)
+    // and must NOT clear in_flight via foreign idle transcripts.
+    let get_q = handle_http_request(
+        &hub,
+        &extra_owner_req("GET", &format!("/api/v1/sessions/{THREAD}/queue")),
+    );
+    assert_eq!(get_q.status, 200, "{:?}", get_q.json_value());
+    let body = get_q.json_value().unwrap();
+    let rows = body["queue"].as_array().unwrap();
+    assert!(
+        rows.iter().any(|row| row["id"] == grok_id),
+        "bare-UUID GET /queue must not hide non-Codex rows: {body}"
+    );
+    assert_eq!(body["is_busy"], true, "{body}");
+    assert!(
+        hub.prompt_queues
+            .lock()
+            .unwrap()
+            .in_flight
+            .get_for_adapter(THREAD, Some("grok"))
+            .is_some(),
+        "bare-UUID GET /queue must not clear Grok's in_flight"
+    );
+
+    // Same check with an unscoped flight + idle Muse transcript: bare-UUID GET /queue and
+    // GET /transcript must not clear it.
+    hub.clear_session_in_flight(THREAD);
+    hub.mark_session_in_flight_from_turns(THREAD, &[]);
+    let get_q2 = handle_http_request(
+        &hub,
+        &extra_owner_req("GET", &format!("/api/v1/sessions/{THREAD}/queue")),
+    )
+    .json_value()
+    .unwrap();
+    assert_eq!(get_q2["is_busy"], true, "{get_q2}");
+    assert!(hub.has_in_flight_session(THREAD));
+    let get_tx = handle_http_request(
+        &hub,
+        &extra_owner_req("GET", &format!("/api/v1/sessions/{THREAD}/transcript")),
+    )
+    .json_value()
+    .unwrap();
+    assert_eq!(get_tx["is_busy"], true, "{get_tx}");
+    assert!(hub.has_in_flight_session(THREAD));
+}
+
+#[test]
+fn extra_766_try_enqueue_pins_vendor_and_refused_claude_drafts_filter_adapter() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+
+    // Part A: try_enqueue_session_prompt sets intended_vendor from observed Grok route so a
+    // co-resident Claude route on the same THREAD does NOT falsely refuse it as unbound Claude.
+    extra_install_grok(&hub);
+    let (native_item, _) = hub
+        .try_enqueue_session_prompt(
+            THREAD,
+            Some("spark".into()),
+            "prepare handoff".into(),
+            "prepare handoff".into(),
+            "owner".into(),
+            vec![],
+        )
+        .expect("enqueue native Grok prompt");
+    assert_eq!(native_item.intended_vendor.as_deref(), Some("grok"));
+    assert!(native_item.pinned_native_session);
+    assert!(!native_item.empty_id_placeholder);
+
+    let (hosted_item, _) = hub
+        .try_enqueue_session_prompt(
+            "grok:spark",
+            Some("spark".into()),
+            "hosted handoff".into(),
+            "hosted handoff".into(),
+            "owner".into(),
+            vec![],
+        )
+        .expect("enqueue hosted Grok prompt");
+    assert_eq!(hosted_item.intended_vendor.as_deref(), Some("grok"));
+    assert!(!hosted_item.pinned_native_session);
+    hub.remove_queued_prompt("grok:spark", &hosted_item.id)
+        .unwrap();
+
+    // Add a Claude route on the same THREAD; draining must still deliver the Grok item.
+    let path = hub.route_files().primary();
+    let mut table = RouteTable::load(Some(&path));
+    table.upsert(
+        "other-claude",
+        VendorRoute::Claude {
+            pid: 0,
+            session_id: THREAD.into(),
+            socket_path: tmp.path().join("other-claude.sock"),
+            key_path: None,
+        },
+        stamp::now(),
+    );
+    table.save(Some(&path)).unwrap();
+    {
+        let _stub = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(api::queued_delivery_calls(), 1);
+    }
+    assert!(hub.session_queue(THREAD).is_empty());
+
+    // Part B: Non-Claude hosted GET /queue and DELETE /queue/:id must NEVER see or dismiss
+    // refused Claude drafts for the same persona or ID.
+    let tmp_b = private_dir();
+    let hub_b = state(&tmp_b);
+    let primary_b = hub_b.route_files().primary();
+    let pid = std::process::id();
+    let claude_native = "dce797a0-d963-4c1b-a06b-7fa6bffda7fa";
+    let mut table_b = RouteTable::default();
+    table_b.entries.insert(
+        "ada".into(),
+        fl_wire::identity::RouteEntry {
+            persona: "ada".into(),
+            route: VendorRoute::Claude {
+                pid,
+                session_id: claude_native.into(),
+                socket_path: tmp_b.path().join("claude.sock"),
+                key_path: Some(tmp_b.path().join("claude.key")),
+            },
+            updated_at: stamp::now(),
+            identity_at: None,
+            explicit: true,
+            hosted_id: Some("claude:ada".into()),
+            hydration_generation: Some("one".into()),
+            registered_hosted_native_id: None,
+            external_rebind_from: None,
+            pid_start_time: fl_wire::identity::proc_start_time_ticks(pid),
+        },
+    );
+    table_b.save(Some(&primary_b)).unwrap();
+    let binding = fl_wire::vendor_adapter::ClaudeRegistrationBinding::from_intent(
+        primary_b.clone(),
+        "claude:ada",
+    )
+    .unwrap()
+    .expect("claude binding");
+    let stream = fl_host_proto::StreamId {
+        host: fl_host_proto::HostInstance::new([9; 16]),
+        session: fl_host_proto::SessionId::new("claude-ada").unwrap(),
+        epoch: fl_host_proto::SessionEpoch(1),
+    };
+    let input = crate::DirectPromptInput {
+        queue_target: None,
+        claude_terminal: true,
+        claude_binding: Some(binding),
+        intended_vendor: Some("claude".into()),
+        empty_id_placeholder: false,
+        pinned_native_session: true,
+        intended_codex_thread_id: None,
+        codex_registration: None,
+        persona: Some("ada".into()),
+        prompt: "claude refused draft".into(),
+        effective_body: "claude refused draft".into(),
+        by: "owner".into(),
+        attachments: vec![],
+    };
+    let claim =
+        match hub_b.admit_direct_prompt(claude_native, "claude:ada", false, false, input.clone()) {
+            crate::DirectPromptDecision::Dispatch(claim) => claim,
+            _ => panic!("expected direct dispatch claim for bound Claude draft fixture"),
+        };
+    let (parked, _) = claim
+        .park_claude_prompt(input, "session_busy: zero keys sent".into(), stream)
+        .ok()
+        .expect("park bound Claude prompt");
+    claim.finish();
+    let draft_id = parked.id.clone();
+    hub_b.clear_session_prompt_queue(claude_native);
+
+    // Replace/co-host persona "ada" on non-Claude vendors (Grok, then Codex).
+    let mut grok_table = RouteTable::default();
+    grok_table.upsert_explicit_with_meta(
+        "ada",
+        VendorRoute::Grok {
+            session_id: "grok-ada-native".into(),
+            cwd: hub_b.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("grok:ada".into()),
+        None,
+        false,
+    );
+    grok_table.save(Some(&primary_b)).unwrap();
+
+    let grok_q = handle_http_request(
+        &hub_b,
+        &extra_owner_req("GET", "/api/v1/sessions/grok:ada/queue"),
+    )
+    .json_value()
+    .unwrap();
+    assert!(
+        grok_q["queue"].as_array().unwrap().is_empty(),
+        "grok:ada GET /queue must not expose Claude refused drafts: {grok_q}"
+    );
+    let grok_del = handle_http_request(
+        &hub_b,
+        &extra_owner_req(
+            "DELETE",
+            &format!("/api/v1/sessions/grok:ada/queue/{draft_id}"),
+        ),
+    );
+    assert_eq!(grok_del.status, 404, "{:?}", grok_del.json_value());
+    let grok_send_now = handle_http_request(
+        &hub_b,
+        &extra_owner_req(
+            "POST",
+            &format!("/api/v1/sessions/grok:ada/queue/{draft_id}/send-now"),
+        )
+        .with_json_body(&json!({})),
+    );
+    assert_eq!(
+        grok_send_now.status,
+        404,
+        "{:?}",
+        grok_send_now.json_value()
+    );
+
+    // Hosted codex:ada must also not see or dismiss Claude refused drafts.
+    let mut codex_table = RouteTable::default();
+    codex_table.upsert_explicit_with_meta(
+        "ada",
+        VendorRoute::Codex {
+            thread_id: THREAD.into(),
+            cwd: hub_b.config.home_override.clone(),
+        },
+        stamp::now(),
+        Some("codex:ada".into()),
+        Some(Uuid::now_v7().to_string()),
+        false,
+    );
+    codex_table.save(Some(&primary_b)).unwrap();
+
+    let codex_q = handle_http_request(
+        &hub_b,
+        &extra_owner_req("GET", "/api/v1/sessions/codex:ada/queue"),
+    )
+    .json_value()
+    .unwrap();
+    assert!(
+        codex_q["queue"].as_array().unwrap().is_empty(),
+        "codex:ada GET /queue must not expose Claude refused drafts: {codex_q}"
+    );
+    let codex_del = handle_http_request(
+        &hub_b,
+        &extra_owner_req(
+            "DELETE",
+            &format!("/api/v1/sessions/codex:ada/queue/{draft_id}"),
+        ),
+    );
+    assert_eq!(codex_del.status, 404, "{:?}", codex_del.json_value());
+
+    // Claude itself still sees and can dismiss its own refused draft.
+    let claude_q = handle_http_request(
+        &hub_b,
+        &extra_owner_req("GET", "/api/v1/sessions/claude:ada/queue"),
+    )
+    .json_value()
+    .unwrap();
+    assert_eq!(claude_q["queue"].as_array().unwrap().len(), 1, "{claude_q}");
+    assert_eq!(claude_q["queue"][0]["id"], draft_id);
+    assert_eq!(claude_q["queue"][0]["retained_as_draft"], true);
+    let claude_del = handle_http_request(
+        &hub_b,
+        &extra_owner_req(
+            "DELETE",
+            &format!("/api/v1/sessions/claude:ada/queue/{draft_id}"),
+        ),
+    );
+    assert_eq!(claude_del.status, 200, "{:?}", claude_del.json_value());
+    let claude_q_after = handle_http_request(
+        &hub_b,
+        &extra_owner_req("GET", "/api/v1/sessions/claude:ada/queue"),
+    )
+    .json_value()
+    .unwrap();
+    assert!(claude_q_after["queue"].as_array().unwrap().is_empty());
+}
