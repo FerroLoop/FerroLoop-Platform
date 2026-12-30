@@ -1,9 +1,12 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import React from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import App from "../App";
 import { HubApiClient } from "../api/client";
+import type { HubWsClient } from "../api/ws";
 import {
   ChatPane,
+  allocateQueueTimelineSeq,
   clearUnconfirmedQueuedPrompts,
   isComposerHeldPrompt,
   isTransientBusyHold,
@@ -20,6 +23,84 @@ import {
   type PromptResponse,
   type QueuedOperatorPrompt,
 } from "../types/api";
+import { TEST_WORKSPACE_AGENTS } from "./fixtures/testAgents";
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function mountAppForCodexSession(
+  sessionId: string,
+  initialRead: (url: string) => Promise<Response>,
+) {
+  let read = initialRead;
+  let sessionListener: ((frame: unknown) => void) | undefined;
+  const sessions = [
+    {
+      id: sessionId,
+      source: "route",
+      adapter: "codex",
+      persona: "ferris",
+      status: "active",
+      updated_at: "2026-12-30T06:00:00Z",
+    },
+  ];
+  const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes("/auth/session")) {
+      return jsonResponse({
+        authenticated: true,
+        authority: { tier: "owner", login: "owner" },
+      });
+    }
+    if (url.includes("/transcript")) return read(url);
+    if (url.endsWith("/agents")) {
+      return jsonResponse({ agents: TEST_WORKSPACE_AGENTS, routes: [] });
+    }
+    if (url.endsWith("/sessions")) {
+      return jsonResponse({ sessions });
+    }
+    return jsonResponse({});
+  });
+  const api = new HubApiClient({ fetchImpl: fetchImpl as unknown as typeof fetch });
+  const ws = {
+    setToken: vi.fn(),
+    connect: vi.fn(),
+    disconnect: vi.fn(),
+    onStatusChange: () => () => {},
+    subscribe: (topic: string, cb: (frame: unknown) => void) => {
+      if (topic === "session") sessionListener = cb;
+      return () => {};
+    },
+    send: vi.fn(),
+    sendFrame: vi.fn(),
+  } as unknown as HubWsClient;
+  const view = render(<App apiClient={api} wsClient={ws} />);
+  return {
+    ...view,
+    api,
+    setRead: (next: typeof read) => {
+      read = next;
+    },
+    triggerSessionRefresh: () =>
+      act(() => {
+        sessionListener?.({ type: "event", topic: "session", event: "updated", data: {} });
+      }),
+  };
+}
 
 function queuedPrompt(
   overrides: Partial<QueuedOperatorPrompt> = {},
@@ -845,4 +926,420 @@ describe("transient busy prompt holds", () => {
     expect(screen.getByText("Submitted to Codex queue.")).toBeInTheDocument();
     expect(composer).toHaveValue("Callback draft intact");
   });
+
+  it("enforces causal queueObservationStartedSeq ordering in controlled ChatPane after a lost Send Now reply", async () => {
+    const target = "sess-controlled-causal-seq";
+    const initialItem = queuedPrompt({
+      id: "ctrl-seq-1",
+      session_id: target,
+      hold_reason: "route_registration_busy",
+      delivery_state: "pending",
+    });
+    const initialSeq = allocateQueueTimelineSeq();
+    const preAttemptPollSeq = allocateQueueTimelineSeq();
+    const onSendQueuedNow = vi.fn(async () => {
+      throw new TypeError("lost HTTP reply");
+    });
+
+    const baseProps = {
+      agentName: "ferris",
+      adapter: "codex" as const,
+      sessionId: target,
+      turns: [] as never[],
+      isBusy: true,
+      authority: { tier: "owner", login: "owner" } as const,
+      onSendQueuedNow,
+      onCancelQueued: vi.fn(),
+    };
+
+    const { rerender } = render(
+      <ChatPane
+        {...baseProps}
+        queue={[initialItem]}
+        queueObservationCurrent
+        queueObservationStartedSeq={initialSeq}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId(`queued-send-now-${initialItem.id}`));
+    await waitFor(() => expect(onSendQueuedNow).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText(/Delivery unconfirmed/)).toBeInTheDocument();
+    expect(screen.getByTestId(`queued-send-now-${initialItem.id}`)).toBeDisabled();
+
+    // A pre-attempt poll resolving after the lost reply yields new JSON objects
+    // with queueObservationCurrent=true, but startedSeq < recordedAtSeq must NOT retire the guard.
+    rerender(
+      <ChatPane
+        {...baseProps}
+        queue={[{ ...initialItem, hold_reason: "route_registration_busy", delivery_state: "pending" }]}
+        queueObservationCurrent
+        queueObservationStartedSeq={preAttemptPollSeq}
+      />,
+    );
+    expect(screen.getByTestId(`queued-send-now-${initialItem.id}`)).toBeDisabled();
+    expect(screen.queryByTestId(`queued-hold-reason-${initialItem.id}`)).toBeNull();
+    expect(screen.getByText(/Delivery unconfirmed/)).toBeInTheDocument();
+
+    // Only a truly post-attempt poll (startedSeq > recordedAtSeq) retires the guard.
+    const postAttemptPollSeq = allocateQueueTimelineSeq();
+    rerender(
+      <ChatPane
+        {...baseProps}
+        queue={[{ ...initialItem, hold_reason: "route_registration_busy", delivery_state: "pending" }]}
+        queueObservationCurrent
+        queueObservationStartedSeq={postAttemptPollSeq}
+      />,
+    );
+    expect(screen.getByTestId(`queued-hold-reason-${initialItem.id}`)).toHaveTextContent(
+      /the session registration is busy/,
+    );
+    expect(screen.queryByText(/Delivery unconfirmed/)).toBeNull();
+    expect(screen.getByTestId(`queued-send-now-${initialItem.id}`)).toBeEnabled();
+  });
+
+  it("ignores pre-attempt and in-flight App transcript polls resolving after a lost Send Now reply until a post-attempt poll confirms transient hold", async () => {
+    const target = "sess-app-stale-poll-lost-reply";
+    const heldItem = queuedPrompt({
+      id: "app-stale-1",
+      session_id: target,
+      hold_reason: "route_registration_busy",
+      delivery_state: "pending",
+    });
+    const transcriptPayload = (content: string, queue: QueuedOperatorPrompt[]) =>
+      jsonResponse({
+        session_id: target,
+        resolved_session_id: target,
+        turns: [{ index: 0, role: "assistant", content, thinking: null, tool_calls: [] }],
+        queue,
+        is_busy: true,
+      });
+
+    const app = mountAppForCodexSession(target, async () =>
+      transcriptPayload("Initial app history", [heldItem]),
+    );
+
+    try {
+      await screen.findByText("Initial app history");
+      expect(await screen.findByTestId(`queued-hold-reason-${heldItem.id}`)).toHaveTextContent(
+        /the session registration is busy/,
+      );
+      expect(screen.getByTestId(`queued-send-now-${heldItem.id}`)).toBeEnabled();
+
+      // 1. Start a pre-attempt transcript poll BEFORE clicking Send Now.
+      const preAttemptPoll = deferred<Response>();
+      let preAttemptStarted = false;
+      app.setRead(async () => {
+        preAttemptStarted = true;
+        return preAttemptPoll.promise;
+      });
+      app.triggerSessionRefresh();
+      await waitFor(() => expect(preAttemptStarted).toBe(true));
+
+      // 2. Click Send Now while the pre-attempt poll is in flight, then lose its HTTP reply.
+      const sendAttempt = deferred<PromptResponse>();
+      const sendNowSpy = vi
+        .spyOn(app.api, "sendQueuedPromptNow")
+        .mockReturnValueOnce(sendAttempt.promise);
+
+      fireEvent.click(screen.getByTestId(`queued-send-now-${heldItem.id}`));
+      await waitFor(() => expect(sendNowSpy).toHaveBeenCalledTimes(1));
+
+      await act(async () => {
+        sendAttempt.reject(new TypeError("lost HTTP reply"));
+        await sendAttempt.promise.catch(() => {});
+      });
+
+      expect(await screen.findByText(/Delivery unconfirmed/)).toBeInTheDocument();
+      expect(screen.queryByTestId(`queued-hold-reason-${heldItem.id}`)).toBeNull();
+      expect(screen.getByTestId(`queued-send-now-${heldItem.id}`)).toBeDisabled();
+
+      // 3. Resolve the pre-attempt poll with newly parsed JSON objects carrying the old transient hold.
+      await act(async () => {
+        preAttemptPoll.resolve(
+          transcriptPayload("Stale pre-attempt history", [
+            { ...heldItem, hold_reason: "route_registration_busy", delivery_state: "pending" },
+          ]),
+        );
+        await preAttemptPoll.promise;
+      });
+
+      expect(screen.queryByText("Stale pre-attempt history")).toBeNull();
+      expect(screen.getByTestId(`queued-send-now-${heldItem.id}`)).toBeDisabled();
+      expect(screen.queryByTestId(`queued-hold-reason-${heldItem.id}`)).toBeNull();
+      expect(screen.getByText(/Delivery unconfirmed/)).toBeInTheDocument();
+
+      // 4. Also verify a pre-loss poll that WAS accepted into App state (e.g., started while a
+      //    second lost attempt was in flight) cannot retire the guard via new JSON object identity.
+      //    First recover via a truly post-attempt poll (startedSeq > recordedAtSeq):
+      app.setRead(async () =>
+        transcriptPayload("Fresh post-attempt history", [
+          { ...heldItem, hold_reason: "route_registration_busy", delivery_state: "pending" },
+        ]),
+      );
+      app.triggerSessionRefresh();
+
+      await screen.findByText("Fresh post-attempt history");
+      expect(await screen.findByTestId(`queued-hold-reason-${heldItem.id}`)).toHaveTextContent(
+        /the session registration is busy/,
+      );
+      expect(screen.queryByText(/Delivery unconfirmed/)).toBeNull();
+      expect(screen.getByTestId(`queued-send-now-${heldItem.id}`)).toBeEnabled();
+
+      // Now test a concurrent during-attempt poll that DOES pass transcriptGuard.accepts()
+      // and updates App state with fresh JSON objects + queueObservationCurrent=true,
+      // yet still has startedSeq < guard.recordedAtSeq!
+      const secondAttempt = deferred<PromptResponse>();
+      sendNowSpy.mockReturnValueOnce(secondAttempt.promise);
+      const duringAttemptPoll = deferred<Response>();
+      let duringAttemptStarted = false;
+      app.setRead(async () => {
+        duringAttemptStarted = true;
+        return duringAttemptPoll.promise;
+      });
+
+      fireEvent.click(screen.getByTestId(`queued-send-now-${heldItem.id}`));
+      await waitFor(() => expect(sendNowSpy).toHaveBeenCalledTimes(2));
+
+      app.triggerSessionRefresh();
+      await waitFor(() => expect(duringAttemptStarted).toBe(true));
+
+      await act(async () => {
+        secondAttempt.reject(new TypeError("lost HTTP reply #2"));
+        await secondAttempt.promise.catch(() => {});
+      });
+      expect(await screen.findByText(/Delivery unconfirmed/)).toBeInTheDocument();
+      expect(screen.getByTestId(`queued-send-now-${heldItem.id}`)).toBeDisabled();
+
+      // Resolve the during-attempt poll: App accepts it and renders its transcript turn,
+      // proving fresh JSON objects arrived with queueObservationCurrent=true, yet startedSeq < recordedAtSeq
+      // keeps the lost-reply guard active!
+      await act(async () => {
+        duringAttemptPoll.resolve(
+          transcriptPayload("During-attempt history", [
+            { ...heldItem, hold_reason: "route_registration_busy", delivery_state: "pending" },
+          ]),
+        );
+        await duringAttemptPoll.promise;
+      });
+
+      await screen.findByText("During-attempt history");
+      expect(screen.getByTestId(`queued-send-now-${heldItem.id}`)).toBeDisabled();
+      expect(screen.queryByTestId(`queued-hold-reason-${heldItem.id}`)).toBeNull();
+      expect(screen.getByText(/Delivery unconfirmed/)).toBeInTheDocument();
+
+      // Finally, a truly post-attempt poll (startedSeq > recordedAtSeq) re-enables Send Now.
+      app.setRead(async () =>
+        transcriptPayload("Post-attempt recovery #2", [
+          { ...heldItem, hold_reason: "route_registration_busy", delivery_state: "pending" },
+        ]),
+      );
+      app.triggerSessionRefresh();
+
+      await screen.findByText("Post-attempt recovery #2");
+      expect(await screen.findByTestId(`queued-hold-reason-${heldItem.id}`)).toHaveTextContent(
+        /the session registration is busy/,
+      );
+      expect(screen.queryByText(/Delivery unconfirmed/)).toBeNull();
+      expect(screen.getByTestId(`queued-send-now-${heldItem.id}`)).toBeEnabled();
+    } finally {
+      app.unmount();
+    }
+  });
+
+  it.each(["explicit unconfirmed", "legacy malformed"] as const)(
+    "keeps the unconfirmed guard active in App when %s sendQueuedPromptNow reply includes res.queue with a pending transient busy row",
+    async (replyKind) => {
+      const target = `sess-app-unconfirmed-res-queue-${replyKind.replace(/\s+/g, "-")}`;
+      const heldItem = queuedPrompt({
+        id: `app-unconf-${replyKind.replace(/\s+/g, "-")}`,
+        session_id: target,
+        hold_reason: "route_registration_busy",
+        delivery_state: "pending",
+      });
+      const followupRead = deferred<Response>();
+      let followupStarted = false;
+
+      const app = mountAppForCodexSession(target, async () =>
+        jsonResponse({
+          session_id: target,
+          resolved_session_id: target,
+          turns: [{ index: 0, role: "assistant", content: "Initial queue snapshot", thinking: null, tool_calls: [] }],
+          queue: [heldItem],
+          is_busy: true,
+        }),
+      );
+
+      try {
+        await screen.findByText("Initial queue snapshot");
+        expect(await screen.findByTestId(`queued-hold-reason-${heldItem.id}`)).toHaveTextContent(
+          /the session registration is busy/,
+        );
+
+        app.setRead(async () => {
+          followupStarted = true;
+          return followupRead.promise;
+        });
+
+        const responseQueue: QueuedOperatorPrompt[] = [
+          { ...heldItem, hold_reason: "route_registration_busy", delivery_state: "pending" },
+        ];
+        const sendNowSpy = vi.spyOn(app.api, "sendQueuedPromptNow").mockResolvedValueOnce(
+          replyKind === "explicit unconfirmed"
+            ? {
+                session_id: target,
+                status: "queued",
+                queued: true,
+                delivered: false,
+                delivery_stage: "unconfirmed",
+                queue: responseQueue,
+                is_busy: true,
+              }
+            : ({
+                session_id: target,
+                status: "sent",
+                queue: responseQueue,
+                is_busy: true,
+              } as PromptResponse),
+        );
+
+        fireEvent.click(screen.getByTestId(`queued-send-now-${heldItem.id}`));
+        await waitFor(() => expect(sendNowSpy).toHaveBeenCalledTimes(1));
+        await waitFor(() => expect(followupStarted).toBe(true));
+
+        // App.tsx adopted res.queue before returning to ChatPane; the response's own
+        // res.queue must NOT immediately retire the brand-new unconfirmed guard.
+        expect(await screen.findByText(/Delivery unconfirmed/)).toBeInTheDocument();
+        expect(screen.queryByTestId(`queued-hold-reason-${heldItem.id}`)).toBeNull();
+        expect(screen.getByTestId(`queued-send-now-${heldItem.id}`)).toBeDisabled();
+        expect(screen.getByTestId(`queued-edit-${heldItem.id}`)).toBeDisabled();
+
+        fireEvent.click(screen.getByTestId(`queued-send-now-${heldItem.id}`));
+        expect(sendNowSpy).toHaveBeenCalledTimes(1);
+
+        // Follow-up transcript confirming authoritative unconfirmed state keeps it blocked.
+        await act(async () => {
+          followupRead.resolve(
+            jsonResponse({
+              session_id: target,
+              resolved_session_id: target,
+              turns: [{ index: 0, role: "assistant", content: "Initial queue snapshot", thinking: null, tool_calls: [] }],
+              queue: [{ ...heldItem, hold_reason: "route_registration_busy", delivery_state: "unconfirmed" }],
+              is_busy: true,
+            }),
+          );
+          await followupRead.promise;
+        });
+
+        expect(screen.getByText(/Delivery unconfirmed/)).toBeInTheDocument();
+        expect(screen.queryByTestId(`queued-hold-reason-${heldItem.id}`)).toBeNull();
+        expect(screen.getByTestId(`queued-send-now-${heldItem.id}`)).toBeDisabled();
+      } finally {
+        app.unmount();
+      }
+    },
+  );
+
+  it.each(["explicit unconfirmed", "legacy malformed"] as const)(
+    "keeps the unconfirmed guard active in standalone controlled ChatPane when %s onSendQueuedNow reply adopts res.queue with a pending transient busy row",
+    async (replyKind) => {
+      const target = `sess-standalone-unconfirmed-res-queue-${replyKind.replace(/\s+/g, "-")}`;
+      const initialItem = queuedPrompt({
+        id: `standalone-unconf-${replyKind.replace(/\s+/g, "-")}`,
+        session_id: target,
+        hold_reason: "workspace_busy",
+        delivery_state: "pending",
+      });
+      const onSendQueuedNow = vi.fn();
+
+      function Harness() {
+        const [queue, setQueue] = React.useState<QueuedOperatorPrompt[]>([initialItem]);
+        const [queueEpoch, setQueueEpoch] = React.useState<string>("epoch-1");
+
+        const handleSendNow = async (promptId: string): Promise<PromptResponse> => {
+          onSendQueuedNow(promptId);
+          const responseQueue: QueuedOperatorPrompt[] = [
+            { ...initialItem, hold_reason: "workspace_busy", delivery_state: "pending" },
+          ];
+          const next: PromptResponse =
+            replyKind === "explicit unconfirmed"
+              ? {
+                  session_id: target,
+                  status: "queued",
+                  queued: true,
+                  delivered: false,
+                  delivery_stage: "unconfirmed",
+                  queue: responseQueue,
+                  queue_epoch: "epoch-2",
+                  is_busy: true,
+                }
+              : ({
+                  session_id: target,
+                  status: "sent",
+                  queue: responseQueue,
+                  queue_epoch: "epoch-2",
+                  is_busy: true,
+                } as PromptResponse);
+          // Mirror App.tsx: adopt res.queue and res.queue_epoch BEFORE returning to ChatPane.
+          if (Array.isArray(next.queue)) setQueue(next.queue);
+          if (typeof next.queue_epoch === "string") setQueueEpoch(next.queue_epoch);
+          return next;
+        };
+
+        return (
+          <div>
+            <button
+              type="button"
+              data-testid="inject-fresh-transient-hold"
+              onClick={() =>
+                setQueue([
+                  { ...initialItem, hold_reason: "workspace_busy", delivery_state: "pending" },
+                ])
+              }
+            >
+              Fresh poll
+            </button>
+            <ChatPane
+              agentName="ferris"
+              adapter="codex"
+              sessionId={target}
+              turns={[]}
+              isBusy
+              queue={queue}
+              queueEpoch={queueEpoch}
+              queueObservationCurrent
+              authority={{ tier: "owner", login: "owner" }}
+              onSendQueuedNow={handleSendNow}
+              onCancelQueued={vi.fn()}
+            />
+          </div>
+        );
+      }
+
+      render(<Harness />);
+
+      expect(screen.getByTestId(`queued-hold-reason-${initialItem.id}`)).toHaveTextContent(
+        /the delivery journal is busy/,
+      );
+      fireEvent.click(screen.getByTestId(`queued-send-now-${initialItem.id}`));
+      await waitFor(() => expect(onSendQueuedNow).toHaveBeenCalledTimes(1));
+
+      // Even without queueObservationStartedSeq, anchoring priorQueue/priorItem/priorEpoch
+      // to res.queue prevents the response from retiring its own brand-new unconfirmed guard.
+      expect(await screen.findByText(/Delivery unconfirmed/)).toBeInTheDocument();
+      expect(screen.queryByTestId(`queued-hold-reason-${initialItem.id}`)).toBeNull();
+      expect(screen.getByTestId(`queued-send-now-${initialItem.id}`)).toBeDisabled();
+      expect(screen.getByTestId(`queued-edit-${initialItem.id}`)).toBeDisabled();
+
+      fireEvent.click(screen.getByTestId(`queued-send-now-${initialItem.id}`));
+      expect(onSendQueuedNow).toHaveBeenCalledTimes(1);
+
+      // A later genuinely fresh controlled snapshot still retires the guard and re-enables Send Now.
+      fireEvent.click(screen.getByTestId("inject-fresh-transient-hold"));
+      expect(await screen.findByTestId(`queued-hold-reason-${initialItem.id}`)).toHaveTextContent(
+        /the delivery journal is busy/,
+      );
+      expect(screen.queryByText(/Delivery unconfirmed/)).toBeNull();
+      expect(screen.getByTestId(`queued-send-now-${initialItem.id}`)).toBeEnabled();
+    },
+  );
 });
