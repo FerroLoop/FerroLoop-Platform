@@ -162,6 +162,51 @@ describe("held operator prompts (#496 defect 1)", () => {
     },
   );
 
+  it("lets the original peer remove a recovered prompt after a Hub restart, even while editing", () => {
+    const item = heldItem({ by: "Ada", hold_reason: null, delivery_error: null, claude_terminal: false });
+    const cancel = vi.fn();
+    const props = { sessionId: item.session_id, turns: [], onCancelQueued: cancel,
+      authority: { tier: "peer", agent: "Ada" } as const };
+    const { rerender } = render(<ChatPane {...props} queueEpoch="before" queue={[item]} />);
+    fireEvent.click(screen.getByTestId("queued-edit-held-1"));
+    expect(screen.getByLabelText("Edit queued message")).toBeVisible();
+
+    const draft = { ...item, delivery_state: "refused" as const, retained_as_draft: true,
+      refusal_reason: "hub_restarted" };
+    rerender(<ChatPane {...props} queueEpoch="after" queue={[draft,
+      { ...draft, id: "foreign", by: "ada", prompt: "Other sender" },
+      { ...draft, id: "terminal", claude_terminal: true, prompt: "Terminal draft" },
+    ]} />);
+    expect(screen.getByText(item.prompt)).toBeVisible();
+    expect(screen.getByText(/Hub restarted/)).toBeVisible();
+    expect(screen.queryByLabelText("Edit queued message")).toBeNull();
+    expect(screen.queryByText("Other sender")).toBeNull();
+    expect(screen.queryByText("Terminal draft")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Restore draft" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Send Now" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    expect(cancel).toHaveBeenCalledExactlyOnceWith(item.id);
+    rerender(<ChatPane {...props} queueEpoch="after" queue={[]} />);
+    expect(screen.queryByText(item.prompt)).toBeNull();
+  });
+
+  it.each([null, " OWNER ", "Lmcfarlin"])("matches the Hub fallback actor for peer %s", async (agent) => {
+    const client = new HubApiClient({ fetchImpl: async () => new Response("{}") });
+    const item = heldItem({ by: "peer", delivery_state: "refused", retained_as_draft: true,
+      refusal_reason: "hub_restarted", hold_reason: null, claude_terminal: false });
+    const remove = vi.spyOn(client, "cancelQueuedPrompt").mockResolvedValue({
+      session_id: item.session_id, prompt_id: item.id, status: "cancelled", queue: [],
+    });
+    render(<ChatPane sessionId={item.session_id} turns={[]} apiClient={client}
+      authority={{ tier: "peer", agent }} queueEpoch="new" queue={[item,
+        { ...item, id: "owner", by: agent ?? "owner", prompt: "Owner draft" },
+      ]} />);
+    expect(screen.queryByText("Owner draft")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(remove).toHaveBeenCalledExactlyOnceWith(item.session_id, item.id));
+  });
+
   it("shows and dismisses a refused draft on a fresh device before the new transcript exists", async () => {
     const target = "claude-619-fresh-device";
     const client = new HubApiClient({ fetchImpl: async () => new Response("{}") });
