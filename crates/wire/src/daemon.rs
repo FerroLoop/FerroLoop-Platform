@@ -2849,6 +2849,37 @@ where
         }
     }
 
+    /// The pending index and waiting marker use names, while receipts use
+    /// physical recipient IDs. Keep a shared name entry until its last
+    /// outstanding receipt for the message is resolved.
+    fn clear_resolved_pending_receipts<'a>(
+        &self,
+        resolved: impl IntoIterator<Item = &'a DeliveryReceipt>,
+        remaining: impl IntoIterator<Item = &'a DeliveryReceipt>,
+    ) {
+        let mut names_by_message = BTreeMap::<_, BTreeSet<_>>::new();
+        for receipt in resolved {
+            names_by_message
+                .entry(&receipt.message_id)
+                .or_default()
+                .insert(receipt.recipient_name.trim().to_ascii_lowercase());
+        }
+        for receipt in remaining {
+            if matches!(
+                receipt.status,
+                DeliveryStatus::Pending | DeliveryStatus::Delivered
+            ) && let Some(names) = names_by_message.get_mut(&receipt.message_id)
+            {
+                names.remove(&receipt.recipient_name.trim().to_ascii_lowercase());
+            }
+        }
+        for (message_id, names) in names_by_message {
+            for name in names {
+                self.clear_pending_receipt(&name, message_id);
+            }
+        }
+    }
+
     fn pending_recipients_snapshot(&self, now: &At) -> Vec<RecipientPendingSummary> {
         let merged = lock(&self.pending_by_recipient).clone();
         let awaiting_by_msg: BTreeMap<MessageId, At> = lock(&self.awaiting_daemon_state)
@@ -5637,19 +5668,13 @@ where
             return Ok(receipt.clone());
         }
         let receipt = acknowledge_inbox_receipt(self.store.as_ref(), receipt, now.clone())?;
-        // The pending index is keyed by name. A different physical row for
-        // this name may still be pending for the same message.
-        let clear_pending = !receipts.iter().any(|other| {
-            other.recipient_id != receipt.recipient_id
-                && other
-                    .recipient_name
-                    .eq_ignore_ascii_case(&receipt.recipient_name)
-                && matches!(
-                    other.status,
-                    DeliveryStatus::Pending | DeliveryStatus::Delivered
-                )
-        });
-        let wake_tail = self.publish_local_receipt_ack(&receipt, clear_pending);
+        self.clear_resolved_pending_receipts(
+            [&receipt],
+            receipts
+                .iter()
+                .filter(|other| other.recipient_id != receipt.recipient_id),
+        );
+        let wake_tail = self.publish_local_receipt_ack(&receipt, false);
         drop(order);
         self.reset_composer_occupied_reprobe(&receipt.recipient_name, &now);
         self.maybe_unfence_and_resume(&receipt.recipient_name, now);
@@ -5864,6 +5889,7 @@ where
                         }
                     };
                     let mut wake_tail = false;
+                    let mut acknowledged_receipts = Vec::new();
                     let acknowledged: Result<(), StoreError> =
                         items.iter_mut().try_for_each(|item| {
                             if matches!(
@@ -5875,10 +5901,26 @@ where
                                     &item.receipt,
                                     now.clone(),
                                 )?;
-                                wake_tail |= self.publish_local_receipt_ack(&item.receipt, true);
+                                wake_tail |= self.publish_local_receipt_ack(&item.receipt, false);
+                                acknowledged_receipts.push(&item.receipt);
                             }
                             Ok(())
                         });
+                    // The read's limit or recipient filter can omit siblings.
+                    // Load remaining receipts once, even after a partial ACK.
+                    if !acknowledged_receipts.is_empty()
+                        && let Ok(remaining) = self.store.list_wire_inbox(&WireFilter {
+                            recipient: None,
+                            unread_only: true,
+                            limit: None,
+                            ..filter.clone()
+                        })
+                    {
+                        self.clear_resolved_pending_receipts(
+                            acknowledged_receipts,
+                            remaining.iter().map(|item| &item.receipt),
+                        );
+                    }
                     drop(order);
                     self.reset_composer_occupied_reprobe(rec, &now);
                     self.maybe_unfence_and_resume(rec, now.clone());
@@ -7153,22 +7195,18 @@ where
                     .ok()
                     .flatten()
                     .is_some_and(|m| m.to.is_tree());
-                let legacy_previous_rank = if tree_message {
-                    0
+                let legacy_receipts = if tree_message {
+                    None
                 } else {
-                    self.store
-                        .list_wire_receipts(&receipt.message_id)
-                        .ok()
-                        .and_then(|list| {
-                            list.into_iter()
-                                .find(|r| {
-                                    r.recipient_id == receipt.recipient_id
-                                        || r.recipient_name == receipt.recipient_name
-                                })
-                                .map(|r| r.status.rank())
-                        })
-                        .unwrap_or(0)
+                    self.store.list_wire_receipts(&receipt.message_id).ok()
                 };
+                let legacy_previous = legacy_receipts.as_ref().and_then(|receipts| {
+                    receipts
+                        .iter()
+                        .find(|previous| previous.recipient_id == receipt.recipient_id)
+                });
+                let legacy_previous_rank =
+                    legacy_previous.map_or(0, |previous| previous.status.rank());
                 let imported = self
                     .store
                     .import_wire_batch(&[], std::slice::from_ref(&receipt));
@@ -7187,10 +7225,13 @@ where
                         if matches!(
                             receipt.status,
                             DeliveryStatus::Acked | DeliveryStatus::Expired
-                        ) {
-                            self.clear_pending_receipt(
-                                &receipt.recipient_name,
-                                &receipt.message_id,
+                        ) && let Some(receipts) = legacy_receipts.as_ref()
+                        {
+                            self.clear_resolved_pending_receipts(
+                                std::iter::once(&receipt).chain(legacy_previous),
+                                receipts
+                                    .iter()
+                                    .filter(|other| other.recipient_id != receipt.recipient_id),
                             );
                         }
                         self.notify_subscribers_receipt(&receipt);
@@ -22068,6 +22109,141 @@ printf '%s\n' "$3" >> '{}'
             inner.store.list_wire_receipts(&uncertain.id).unwrap(),
             uncertain_receipts
         );
+    }
+
+    fn same_name_pending_receipts(rig: &Rig) -> (WireMessage, [DeliveryReceipt; 2], At) {
+        let (message, receipts) = rig
+            .inner
+            .store
+            .send_wire_awaiting_daemon(mail("reused", "two physical receipts"))
+            .unwrap();
+        let original = receipts.into_iter().next().unwrap();
+        let sibling = DeliveryReceipt {
+            recipient_id: fl_core::ids::seq_iri(42),
+            ..original.with_status_update(DeliveryStatus::Delivered, true, At::from_unix_millis(11))
+        };
+        rig.inner
+            .store
+            .import_wire_batch(&[], std::slice::from_ref(&sibling))
+            .unwrap();
+        let mut receipts = [original, sibling];
+        receipts.sort_by(|a, b| a.recipient_id.cmp(&b.recipient_id));
+        rig.inner.admit_pending_receipts(&message, &receipts);
+        let (id, queued_at) = rig
+            .inner
+            .store
+            .list_wire_awaiting_daemon()
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(id, message.id);
+        lock(&rig.inner.awaiting_daemon_state).insert(
+            message.id.clone(),
+            AwaitingDaemonEntry {
+                unscheduled_recipients: BTreeSet::from(["reused".into()]),
+                ..Default::default()
+            },
+        );
+        (message, receipts, queued_at)
+    }
+
+    #[test]
+    fn read_ack_preserves_a_same_name_sibling_outside_the_limit() {
+        let rig = rig();
+        let (message, [first, second], queued_at) = same_name_pending_receipts(&rig);
+        let read = || {
+            let LocalResponse::Inbox { items } = rig
+                .inner
+                .handle_local_request(LocalRequest::Read {
+                    filter: WireFilter {
+                        recipient: Some("reused".into()),
+                        unread_only: true,
+                        limit: Some(1),
+                        ..Default::default()
+                    },
+                    ack: true,
+                })
+                .0
+            else {
+                panic!("expected acknowledged inbox");
+            };
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].receipt.status, DeliveryStatus::Acked);
+            items.into_iter().next().unwrap().receipt
+        };
+        assert_eq!(read().recipient_id, first.recipient_id);
+        assert!(
+            rig.inner
+                .store
+                .list_wire_receipts(&message.id)
+                .unwrap()
+                .contains(&second)
+        );
+        assert!(lock(&rig.inner.pending_by_recipient)["reused"].contains_key(&message.id));
+        assert_eq!(
+            rig.inner.store.list_wire_awaiting_daemon().unwrap(),
+            [(message.id.clone(), queued_at)]
+        );
+
+        assert_eq!(read().recipient_id, second.recipient_id);
+        assert!(!lock(&rig.inner.pending_by_recipient).contains_key("reused"));
+        assert!(
+            rig.inner
+                .store
+                .list_wire_awaiting_daemon()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn live_peer_ack_preserves_and_relays_same_name_physical_receipts() {
+        let rig = rig();
+        let (message, [first, second], queued_at) = same_name_pending_receipts(&rig);
+        let peer_ack = |receipt: &DeliveryReceipt| {
+            let ack =
+                receipt.with_status_update(DeliveryStatus::Acked, false, At::from_unix_millis(12));
+            rig.inner
+                .process_incoming_peer_frame(
+                    rig.sender,
+                    PeerFrame::ReceiptUpdate {
+                        receipt: ack.clone(),
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                rig.observed.try_recv().unwrap(),
+                PeerFrame::ReceiptUpdate { receipt: ack }
+            );
+        };
+        peer_ack(&first);
+        assert!(
+            rig.inner
+                .store
+                .list_wire_receipts(&message.id)
+                .unwrap()
+                .contains(&second)
+        );
+        assert!(lock(&rig.inner.pending_by_recipient)["reused"].contains_key(&message.id));
+        assert_eq!(
+            rig.inner.store.list_wire_awaiting_daemon().unwrap(),
+            [(message.id.clone(), queued_at)]
+        );
+
+        peer_ack(&second);
+        assert!(!lock(&rig.inner.pending_by_recipient).contains_key("reused"));
+        assert!(
+            rig.inner
+                .store
+                .list_wire_awaiting_daemon()
+                .unwrap()
+                .is_empty()
+        );
+
+        peer_ack(&DeliveryReceipt {
+            recipient_id: fl_core::ids::seq_iri(43),
+            ..first
+        });
     }
 
     #[test]
