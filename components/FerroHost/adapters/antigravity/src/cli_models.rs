@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -24,7 +24,7 @@ const BINARY_ENV_VAR: &str = "FL_WIRE_AGY_BIN";
 /// How long a live `agy --no-server models` catalog stays fresh before background refresh.
 pub(crate) const LIVE_MAX_AGE: Duration = Duration::from_secs(15 * 60);
 
-/// Maximum stdout or stderr bytes read from `agy --no-server models`.
+/// Maximum stdout bytes read from `agy --no-server models`.
 const MAX_CLI_OUTPUT_BYTES: usize = 256 * 1024;
 
 /// Maximum time a launch-time `agy --no-server models` check may take.
@@ -313,16 +313,15 @@ pub(crate) fn resolve_binary_from_context(cx: &CatalogContext<'_>) -> Option<Pat
         if !is_native_agy_binary(&candidate) {
             return None;
         }
-        if candidate.is_absolute() || candidate.components().count() > 1 {
+        if candidate.is_absolute() {
             return Some(candidate);
         }
-        if let Some(found) = cx
-            .var("PATH")
-            .and_then(|path| find_in_path(&override_bin.to_string_lossy(), &path))
-        {
-            return Some(found);
+        if candidate.components().count() > 1 {
+            return None;
         }
-        return Some(candidate);
+        return cx
+            .var("PATH")
+            .and_then(|path| find_in_path(&override_bin.to_string_lossy(), &path));
     }
 
     if let Some(home) = cx.home
@@ -350,7 +349,7 @@ pub(crate) fn query_cli_models(
         .args(["--no-server", "models"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .env(AUTO_UPDATE_ENV.0, AUTO_UPDATE_ENV.1);
     if let Some(home) = home {
         command.env("HOME", home);
@@ -363,10 +362,12 @@ pub(crate) fn query_cli_models(
 
     let mut child = command.spawn().map_err(|_| CliModelsError::CommandFailed)?;
     let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
 
-    let stdout_thread = thread::spawn(move || read_bounded(stdout, MAX_CLI_OUTPUT_BYTES + 1));
-    let stderr_thread = thread::spawn(move || read_bounded(stderr, MAX_CLI_OUTPUT_BYTES + 1));
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let bytes = read_bounded(stdout, MAX_CLI_OUTPUT_BYTES + 1);
+        let _ = tx.send(bytes);
+    });
 
     let status = loop {
         match child.try_wait() {
@@ -376,8 +377,8 @@ pub(crate) fn query_cli_models(
                 if now >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    // Detach reader threads on timeout so a stuck grandchild holding a pipe
-                    // descriptor cannot block the caller past its deadline.
+                    // Detach the stdout reader thread on timeout so a stuck grandchild holding
+                    // the pipe descriptor cannot block the caller past its deadline.
                     return Err(CliModelsError::Timeout);
                 }
                 let remaining = deadline.saturating_duration_since(now);
@@ -391,8 +392,18 @@ pub(crate) fn query_cli_models(
         }
     };
 
-    let stdout_bytes = stdout_thread.join().unwrap_or_default();
-    let _ = stderr_thread.join();
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let stdout_bytes = match rx.recv_timeout(remaining) {
+        Ok(bytes) => bytes,
+        Err(mpsc::RecvTimeoutError::Timeout) => return Err(CliModelsError::Timeout),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            return Err(if Instant::now() >= deadline {
+                CliModelsError::Timeout
+            } else {
+                CliModelsError::CommandFailed
+            });
+        }
+    };
 
     // Check size overflow before exit status: dropping the bounded stdout pipe after
     // `MAX_CLI_OUTPUT_BYTES + 1` causes the child to exit with SIGPIPE/EPIPE.
@@ -446,7 +457,7 @@ pub(crate) fn discover_for_launch(
     }
 
     let deadline = Instant::now() + LAUNCH_DISCOVERY_TIMEOUT;
-    match query_cli_models(&resolved, home, deadline) {
+    match query_cli_models(&key.binary, home, deadline) {
         Ok(models) => {
             let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
             if guard.len() >= MAX_LAUNCH_CACHE_ENTRIES && !guard.contains_key(&key) {
@@ -659,9 +670,11 @@ struct LaunchCacheKey {
 impl LaunchCacheKey {
     fn capture(binary: &Path, home: Option<&Path>) -> Option<Self> {
         let meta = std::fs::metadata(binary).ok()?;
-        let canonical = binary
-            .canonicalize()
-            .unwrap_or_else(|_| binary.to_path_buf());
+        let canonical = match binary.canonicalize() {
+            Ok(path) => path,
+            Err(_) if binary.is_absolute() => binary.to_path_buf(),
+            Err(_) => std::env::current_dir().ok().map(|d| d.join(binary))?,
+        };
         #[cfg(unix)]
         let unix_identity = {
             use std::os::unix::fs::MetadataExt;
@@ -1018,5 +1031,140 @@ future-unsuffixed-model\tFuture Unsuffixed\n";
             ),
             Err(CliModelsError::Protocol(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn query_cli_models_times_out_when_grandchild_holds_stdout_open() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TestDir::new("grandchild-stdout");
+        let script = dir.path().join("agy");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             printf 'gemini-helium-xhigh\\tGemini Helium (XHigh)\\n'\n\
+             sleep 5 &\n\
+             exit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let started = Instant::now();
+        let result = query_cli_models(
+            &script,
+            Some(dir.path()),
+            started + Duration::from_millis(120),
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(result, Err(CliModelsError::Timeout));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "probe hung waiting for grandchild stdout pipe: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_binary_from_context_rejects_unresolved_bare_and_relative_overrides() {
+        use std::ffi::OsString;
+
+        let bare_env = |key: &str| (key == "FL_WIRE_AGY_BIN").then(|| OsString::from("agy"));
+        let cx_bare = CatalogContext::new(None, &bare_env, Instant::now() + Duration::from_secs(5));
+        assert_eq!(resolve_binary_from_context(&cx_bare), None);
+
+        for relative in ["./bin/agy", "bin/agy", "./agy"] {
+            let rel_env = |key: &str| (key == "FL_WIRE_AGY_BIN").then(|| OsString::from(relative));
+            let cx_rel =
+                CatalogContext::new(None, &rel_env, Instant::now() + Duration::from_secs(5));
+            assert_eq!(resolve_binary_from_context(&cx_rel), None, "{relative}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_for_launch_resolves_relative_binary_path_before_chdir_to_home() {
+        use std::ffi::OsString;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Component;
+
+        let bin_dir = TestDir::new("rel-launch-bin");
+        let bin = bin_dir.path().join("bin/agy");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\n\
+             test \"$1\" = --no-server -a \"$2\" = models || exit 2\n\
+             printf 'gemini-helium-xhigh\\tGemini Helium (XHigh)\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let cwd = std::env::current_dir().unwrap();
+        let canonical_bin = bin.canonicalize().unwrap();
+        let cwd_comps: Vec<Component<'_>> = cwd.components().collect();
+        let bin_comps: Vec<Component<'_>> = canonical_bin.components().collect();
+        let common = cwd_comps
+            .iter()
+            .zip(bin_comps.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut rel = PathBuf::from(".");
+        for _ in common..cwd_comps.len() {
+            rel.push("..");
+        }
+        for comp in &bin_comps[common..] {
+            rel.push(comp.as_os_str());
+        }
+        assert!(!rel.is_absolute(), "{rel:?}");
+        assert!(rel.components().count() > 1, "{rel:?}");
+        assert!(rel.exists(), "relative path {rel:?} must resolve from cwd");
+
+        // Context binary resolution must refuse relative overrides even when they exist on disk,
+        // and resolve bare `FL_WIRE_AGY_BIN=agy` strictly from `cx.var("PATH")`.
+        let rel_env = |key: &str| (key == "FL_WIRE_AGY_BIN").then(|| OsString::from(&rel));
+        let cx = CatalogContext::new(None, &rel_env, Instant::now() + Duration::from_secs(5));
+        assert_eq!(resolve_binary_from_context(&cx), None);
+
+        let bare_in_path_env = |key: &str| match key {
+            "FL_WIRE_AGY_BIN" => Some(OsString::from("agy")),
+            "PATH" => Some(OsString::from(bin.parent().unwrap().as_os_str())),
+            _ => None,
+        };
+        let cx_found = CatalogContext::new(
+            None,
+            &bare_in_path_env,
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert_eq!(resolve_binary_from_context(&cx_found), Some(bin.clone()));
+
+        let bare_missing_env = |key: &str| match key {
+            "FL_WIRE_AGY_BIN" => Some(OsString::from("agy")),
+            "PATH" => Some(OsString::from(bin_dir.path().as_os_str())),
+            _ => None,
+        };
+        let cx_missing = CatalogContext::new(
+            None,
+            &bare_missing_env,
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert_eq!(resolve_binary_from_context(&cx_missing), None);
+
+        // Build a home deeper than process CWD so walking `..` from `home` cannot reach `bin`.
+        let home_dir = TestDir::new("rel-launch-home");
+        let mut home = home_dir.path().to_path_buf();
+        for i in 0..=cwd_comps.len() {
+            home.push(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&home).unwrap();
+        assert!(
+            !home.join(&rel).exists(),
+            "relative path must not resolve from home {}",
+            home.display()
+        );
+
+        let discovered = discover_for_launch(rel.to_str().unwrap(), Some(&home))
+            .expect("discover_for_launch must probe canonicalized absolute path");
+        assert_eq!(discovered.entries.len(), 1);
+        assert_eq!(discovered.entries[0].id, "gemini-helium-xhigh");
     }
 }

@@ -150,12 +150,12 @@ impl Launch for AntigravityTerminalAdapter {
             );
         };
         let lower = model.to_ascii_lowercase();
-        if is_unsuffixed_model(&lower) {
+        let (base, _) = split_agy_thinking_suffix(&lower);
+        if is_unsuffixed_model(&base) {
             return Err(format!(
-                "model {lower} does not accept a thinking_level; omit it"
+                "model {base} does not accept a thinking_level; omit it"
             ));
         }
-        let (base, _) = split_agy_thinking_suffix(&lower);
         if base == MEDIUM_ONLY_MODEL && level != DEFAULT_EFFORT {
             return Err(format!(
                 "model {MEDIUM_ONLY_MODEL} only runs at thinking_level {DEFAULT_EFFORT}, not `{level}`"
@@ -271,6 +271,11 @@ impl AntigravityTerminalAdapter {
 fn terminal_model(model: Option<&str>, thinking_level: Option<&str>) -> Option<String> {
     let raw = model?.trim();
     if !is_plain_model_id(raw) || raw.ends_with('-') || has_double_thinking_suffix(raw) {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    let (base, existing_effort) = split_agy_thinking_suffix(&lower);
+    if is_unsuffixed_model(&base) && existing_effort.is_some() {
         return None;
     }
     let resolved = agy_cli_model_id(raw, thinking_level);
@@ -443,6 +448,8 @@ mod tests {
             Some("gemini[1m]"),
             Some("gemini-helium-xhigh-medium"),
             Some("gemini-helium-"),
+            Some("gemini-pro-orchestrator-neon-high"),
+            Some("gemini-pro-orchestrator-xhigh"),
         ] {
             assert_eq!(adapter.normalize_model(model), None, "{model:?}");
             let spec = adapter.build_launch_spec(
@@ -519,6 +526,20 @@ mod tests {
             adapter.check_thinking_level(Some("gemini-pro-orchestrator-neon"), "high"),
             Err(
                 "model gemini-pro-orchestrator-neon does not accept a thinking_level; omit it"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            adapter.check_thinking_level(Some("gemini-pro-orchestrator-neon-high"), "high"),
+            Err(
+                "model gemini-pro-orchestrator-neon does not accept a thinking_level; omit it"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            adapter.check_thinking_level(Some("gemini-pro-orchestrator-low"), "medium"),
+            Err(
+                "model gemini-pro-orchestrator does not accept a thinking_level; omit it"
                     .to_owned()
             )
         );

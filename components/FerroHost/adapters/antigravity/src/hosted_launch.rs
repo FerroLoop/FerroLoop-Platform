@@ -1,7 +1,8 @@
 //! Native terminal plans. ACP sessions have a separate identity and transport.
 
 use ferrohost_antigravity_model_evidence::{
-    DEFAULT_EFFORT, MEDIUM_ONLY_MODEL, has_double_thinking_suffix, split_agy_thinking_suffix,
+    DEFAULT_EFFORT, MEDIUM_ONLY_MODEL, has_double_thinking_suffix, is_unsuffixed_model,
+    split_agy_thinking_suffix,
 };
 use ferrohost_antigravity_route_evidence::VENDOR_ID;
 use ferrohost_contracts::{
@@ -188,11 +189,13 @@ impl Launch for HostedAntigravityAdapter {
             request.model.as_deref(),
             request.thinking_effort.as_deref(),
         )?;
-        // Fresh hosted launches pass `--prompt-interactive` for startup hydration. In `agy 1.6.5`,
-        // combining `--remote-control` with `--prompt-interactive` on a fresh launch causes a
-        // concurrent conversation-creation race that drops the initial prompt and leaves the CLI
-        // idle at the welcome screen with no Wire route. Guard fresh interactive launches here.
-        let remote_control = request.remote_control && request.initial_prompt.trim().is_empty();
+        // Fresh hosted launches always pass `--prompt-interactive` via
+        // `build_launch_spec_with_resolved_model` (even when `initial_prompt` is empty). In
+        // `agy 1.6.5`, combining `--remote-control` with `--prompt-interactive` on a fresh launch
+        // causes a concurrent conversation-creation race that drops the initial prompt and leaves
+        // the CLI idle at the welcome screen with no Wire route, so never enable `--remote-control`
+        // on fresh hosted launches.
+        let remote_control = false;
         let spec = AntigravityTerminalAdapter.build_launch_spec_with_resolved_model(
             binary,
             resolved_model.as_deref(),
@@ -284,6 +287,13 @@ impl VendorHostAdapter for HostedAntigravityAdapter {
             }
             let lower = raw.to_ascii_lowercase();
             let (base, existing_effort) = split_agy_thinking_suffix(&lower);
+            if is_unsuffixed_model(&base)
+                && let Some(suffix) = existing_effort.as_deref()
+            {
+                return Err(invalid(format!(
+                    "model `{base}` does not accept thinking_level suffix `-{suffix}`; use `{base}`"
+                )));
+            }
             if effort.is_none()
                 && base == MEDIUM_ONLY_MODEL
                 && existing_effort
@@ -408,6 +418,9 @@ mod tests {
             (Some("bad id"), None),
             (Some("gemini-helium-"), None),
             (Some("gemini-pro-orchestrator-neon"), Some("high")),
+            (Some("gemini-pro-orchestrator-neon-high"), None),
+            (Some("gemini-pro-orchestrator-neon-high"), Some("high")),
+            (Some("gemini-pro-orchestrator-xhigh"), None),
             (Some("gpt-oss-120b-high"), None),
             (Some("gemini-helium"), Some("ultra")),
             (None, Some("xhigh")),
@@ -415,6 +428,53 @@ mod tests {
             assert!(
                 adapter.validate_config(model, effort).is_err(),
                 "expected refusal for ({model:?}, {effort:?})"
+            );
+        }
+
+        let suffixed_orch = adapter
+            .validate_config(Some("gemini-pro-orchestrator-neon-high"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            suffixed_orch.contains("gemini-pro-orchestrator-neon")
+                && suffixed_orch.contains("-high"),
+            "{suffixed_orch}"
+        );
+    }
+
+    #[test]
+    fn prepare_launch_omits_remote_control_even_with_empty_initial_prompt() {
+        let adapter = HostedAntigravityAdapter::new(|_, _| panic!("must use compiled permissions"));
+        for prompt in ["", "   "] {
+            let req = VendorLaunchRequest {
+                binding: AdapterIdentityBinding::new(
+                    "antigravity:keira",
+                    1,
+                    "Keira:antigravity",
+                    None,
+                ),
+                persona: "keira".into(),
+                model: None,
+                thinking_effort: None,
+                initial_prompt: prompt.into(),
+                cwd: None,
+                home_dir: None,
+                remote_control: true,
+                posture: ferrohost_contracts::Posture::Auto,
+                auto_approval: None,
+                permission_args: Some(vec!["--mode".into(), "auto".into()]),
+            };
+            let plan = adapter.prepare_launch(&req).unwrap();
+            assert!(!plan.remote_control, "prompt={prompt:?}");
+            assert!(
+                !plan.argv.iter().any(|arg| arg == "--remote-control"),
+                "prompt={prompt:?}: {:?}",
+                plan.argv
+            );
+            assert!(
+                plan.argv.iter().any(|arg| arg == "--prompt-interactive"),
+                "prompt={prompt:?}: {:?}",
+                plan.argv
             );
         }
     }

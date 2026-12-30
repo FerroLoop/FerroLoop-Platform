@@ -114,4 +114,19 @@ fn hosted_config_validation_preserves_normalization_and_effective_scopes() {
             .validate_config(Some("gemini-pro-orchestrator-neon"), Some("high"))
             .is_err()
     );
+    assert!(
+        antigravity
+            .validate_config(Some("gemini-pro-orchestrator-neon-high"), None)
+            .is_err()
+    );
+    assert!(
+        antigravity
+            .validate_config(Some("gemini-pro-orchestrator-neon-high"), Some("high"))
+            .is_err()
+    );
+    assert!(
+        antigravity
+            .validate_config(Some("gemini-pro-orchestrator-xhigh"), None)
+            .is_err()
+    );
 }
