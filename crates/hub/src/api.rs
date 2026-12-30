@@ -10743,7 +10743,9 @@ fn handle_post_queued_prompt_send_now(
     let claimed = state.claim_queued_for_dispatch_with_siblings_for_persona(
         &canonical_id,
         claim_raw,
-        codex_legacy.as_deref(),
+        claim_adapter_compatible
+            .then_some(codex_legacy.as_deref())
+            .flatten(),
         &[],
         claim_adapter,
         prompt_id,
@@ -11021,9 +11023,10 @@ fn handle_post_queued_prompt_send_now(
     let paired = pair.as_ref().map(|(native, legacy)| {
         state.codex_queue_view_for_collision(native, legacy, has_multi_adapter_collision)
     });
-    let raw_codex_alias = codex_legacy
-        .as_deref()
-        .is_some_and(|legacy| item.session_id != canonical_id && item.session_id != legacy);
+    let raw_codex_alias = item_adapter_compatible
+        && codex_legacy
+            .as_deref()
+            .is_some_and(|legacy| item.session_id != canonical_id && item.session_id != legacy);
     let response_is_placeholder = is_placeholder_flight;
     let live_concrete_persona = (!response_is_placeholder && item_confirmed_concrete_route)
         .then_some(matched_persona.as_deref())
@@ -11347,8 +11350,9 @@ fn handle_patch_queued_prompt(
             item_confirmed_concrete_route,
         );
     let is_busy = canonical_busy || placeholder_busy;
-    let paired = codex_legacy
-        .as_deref()
+    let paired = item_adapter_compatible
+        .then_some(codex_legacy.as_deref())
+        .flatten()
         .filter(|legacy| item.session_id == canonical_id || item.session_id == *legacy)
         .map(|legacy| {
             state.codex_queue_view_for_collision(&canonical_id, legacy, has_multi_adapter_collision)
@@ -11637,8 +11641,9 @@ fn handle_delete_queued_prompt(
             );
         canonical_busy || placeholder_busy
     };
-    let paired = codex_legacy
-        .as_deref()
+    let paired = item_adapter_compatible
+        .then_some(codex_legacy.as_deref())
+        .flatten()
         .filter(|legacy| item.session_id == canonical_id || item.session_id == *legacy)
         .map(|legacy| {
             codex_queue_read_view(
@@ -11777,10 +11782,15 @@ fn handle_delete_queued_prompt(
         } else {
             draft_adapter
         };
+        let archived_persona = if item_adapter_compatible {
+            draft_persona.as_deref()
+        } else {
+            item.item_owner_persona()
+        };
         state.session_prompt_queue_view_for_request(
             key,
             raw_session_id,
-            draft_persona.as_deref(),
+            archived_persona,
             true,
             archived_adapter,
             requested_is_persona,

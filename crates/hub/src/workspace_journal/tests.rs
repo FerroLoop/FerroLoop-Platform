@@ -19704,3 +19704,458 @@ fn retained_766_absent_route_cross_adapter_bare_mutations_preserve_own_persona_a
         assert_eq!(queue_ids(&muse_view), vec![muse_id], "{muse_view}");
     }
 }
+
+#[test]
+fn retained_766_absent_route_grok_under_live_codex_does_not_pair_or_leak_codex_state() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _d = api::stub_direct_delivery_success();
+    let _q = api::stub_queued_delivery_success();
+
+    let post_text = |hub: &HubState, target: &str, text: &str| -> Value {
+        handle_http_request(
+            hub,
+            &extra_owner_req("POST", &format!("/api/v1/sessions/{target}/prompt"))
+                .with_json_body(&json!({ "prompt": text, "send_now": false })),
+        )
+        .json_value()
+        .unwrap()
+    };
+    let save_routes = |hub: &HubState, entries: &[(&str, VendorRoute, &str, Option<String>)]| {
+        let path = hub.route_files().primary();
+        let mut table = RouteTable::default();
+        for (name, route, hosted, hydration) in entries {
+            table.upsert_explicit_with_meta(
+                name,
+                route.clone(),
+                stamp::now(),
+                Some((*hosted).into()),
+                hydration.clone(),
+                false,
+            );
+        }
+        table.save(Some(&path)).unwrap();
+        crate::discovery::invalidate_route_discovery_cache();
+    };
+    let codex_route = |hub: &HubState, thread_id: &str| VendorRoute::Codex {
+        thread_id: thread_id.into(),
+        cwd: hub.config.home_override.clone(),
+    };
+    let grok_route = |hub: &HubState, name: &str, id: &str| VendorRoute::Grok {
+        session_id: id.into(),
+        cwd: hub.config.home_override.clone(),
+        tmux_target: Some(format!("{name}:grok")),
+        tmux_pane: Some("%8".into()),
+    };
+    let queue_ids = |val: &Value| -> Vec<String> {
+        val["queue"]
+            .as_array()
+            .unwrap_or_else(|| panic!("expected queue array in {val}"))
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let drain_frames = |rx: &mut tokio::sync::broadcast::Receiver<crate::HubWsFrame>| {
+        let mut out = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            out.push(frame);
+        }
+        out
+    };
+    let setup = || {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        let hydration = Some(Uuid::now_v7().to_string());
+        save_routes(
+            &hub,
+            &[
+                (
+                    "ada",
+                    codex_route(&hub, OTHER),
+                    "codex:ada",
+                    hydration.clone(),
+                ),
+                (
+                    "spark",
+                    grok_route(&hub, "spark", OTHER),
+                    "grok:spark",
+                    None,
+                ),
+            ],
+        );
+        api::reset_direct_delivery_calls();
+        api::reset_queued_delivery_calls();
+
+        hub.mark_session_in_flight_from_turns_for_adapter(OTHER, &[], Some("codex"));
+        let codex_q = post_text(&hub, "codex:ada", "codex-row-on-other");
+        assert_eq!(codex_q["queued"], true, "{codex_q}");
+        let codex_id = codex_q["prompt_id"].as_str().unwrap().to_owned();
+        hub.mark_codex_dispatch_unconfirmed_with_origin(
+            OTHER,
+            crate::UnconfirmedOrigin::Queued,
+            crate::FlightOrigin::concrete(Some("ada".into())),
+        );
+
+        hub.mark_session_in_flight_from_turns_for_adapter(OTHER, &[], Some("grok"));
+        let g1 = post_text(&hub, "grok:spark", "grok-1-on-other");
+        assert_eq!(g1["queued"], true, "{g1}");
+        let grok_1 = g1["prompt_id"].as_str().unwrap().to_owned();
+        let g2 = post_text(&hub, "grok:spark", "grok-2-on-other");
+        assert_eq!(g2["queued"], true, "{g2}");
+        let grok_2 = g2["prompt_id"].as_str().unwrap().to_owned();
+
+        // Remove Grok's route so codex:ada is the sole live route on UUID OTHER, causing
+        // exact_codex_legacy_queue_key to yield Some("codex-<OTHER>"), while Codex has both
+        // a queued row and unconfirmed in-flight state and Grok is idle.
+        save_routes(
+            &hub,
+            &[("ada", codex_route(&hub, OTHER), "codex:ada", hydration)],
+        );
+        hub.clear_session_in_flight_for_adapter(OTHER, Some("grok"));
+        let codex_view =
+            hub.codex_queue_view_for_collision(OTHER, &format!("codex-{OTHER}"), false);
+        assert_eq!(
+            codex_view
+                .queue
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![codex_id.as_str()]
+        );
+        assert!(codex_view.is_busy);
+        assert!(codex_view.in_flight_unconfirmed);
+        (tmp, hub, codex_id, grok_1, grok_2)
+    };
+
+    // 1. PATCH and DELETE grok_1 via bare OTHER must not construct Codex paired view,
+    //    must preserve Grok's rows (never [] or Codex's queue), broadcast on "grok:spark"
+    //    (never "grok:ada"), and never leak Codex is_busy / in_flight_unconfirmed.
+    {
+        let (_tmp, hub, codex_id, grok_1, grok_2) = setup();
+        let mut frames = hub.subscribe();
+
+        let patch = handle_http_request(
+            &hub,
+            &extra_owner_req("PATCH", &format!("/api/v1/sessions/{OTHER}/queue/{grok_1}"))
+                .with_json_body(&json!({ "prompt": "grok-1-edited" })),
+        );
+        assert_eq!(patch.status, 200, "{:?}", patch.json_value());
+        let patch_body = patch.json_value().unwrap();
+        assert_eq!(
+            patch_body["is_busy"], false,
+            "PATCH must not leak Codex is_busy: {patch_body}"
+        );
+        assert_ne!(
+            patch_body["in_flight_unconfirmed"],
+            json!(true),
+            "PATCH must not leak Codex in_flight_unconfirmed: {patch_body}"
+        );
+        assert_eq!(
+            queue_ids(&patch_body),
+            vec![grok_1.clone(), grok_2.clone()],
+            "PATCH HTTP queue must keep Grok rows, not [] or Codex: {patch_body}"
+        );
+        let patch_ws = drain_frames(&mut frames);
+        assert!(
+            patch_ws.iter().any(|f| {
+                f.event == "queue_updated"
+                    && f.data["session_id"] == "grok:spark"
+                    && f.data["persona"] == "spark"
+                    && f.data["is_busy"] == false
+                    && f.data["in_flight_unconfirmed"] != json!(true)
+                    && queue_ids(&f.data) == vec![grok_1.clone(), grok_2.clone()]
+            }),
+            "PATCH must broadcast queue_updated on grok:spark with Grok rows and no Codex busy/unconfirmed: {patch_ws:?}"
+        );
+        assert!(
+            patch_ws
+                .iter()
+                .filter(|f| f.event == "queue_updated")
+                .all(|f| {
+                    f.data["session_id"] != "grok:ada"
+                        && f.data["session_id"] != "codex:ada"
+                        && f.data["session_id"] != OTHER
+                        && !f.data.to_string().contains(&codex_id)
+                }),
+            "PATCH must never broadcast grok:ada/codex:ada/OTHER or leak Codex queue: {patch_ws:?}"
+        );
+
+        let del = handle_http_request(
+            &hub,
+            &extra_owner_req(
+                "DELETE",
+                &format!("/api/v1/sessions/{OTHER}/queue/{grok_1}"),
+            ),
+        );
+        assert_eq!(del.status, 200, "{:?}", del.json_value());
+        let del_body = del.json_value().unwrap();
+        assert_eq!(
+            del_body["is_busy"], false,
+            "DELETE must not leak Codex is_busy: {del_body}"
+        );
+        assert_ne!(
+            del_body["in_flight_unconfirmed"],
+            json!(true),
+            "DELETE must not leak Codex in_flight_unconfirmed: {del_body}"
+        );
+        assert_eq!(
+            queue_ids(&del_body),
+            vec![grok_2.clone()],
+            "DELETE HTTP queue must return [grok_2], not [] or Codex's queue: {del_body}"
+        );
+        let del_ws = drain_frames(&mut frames);
+        assert!(
+            del_ws.iter().any(|f| {
+                f.event == "queue_updated"
+                    && f.data["session_id"] == "grok:spark"
+                    && f.data["persona"] == "spark"
+                    && f.data["is_busy"] == false
+                    && f.data["in_flight_unconfirmed"] != json!(true)
+                    && queue_ids(&f.data) == vec![grok_2.clone()]
+            }),
+            "DELETE must broadcast queue_updated on grok:spark with [grok_2] and no Codex busy/unconfirmed: {del_ws:?}"
+        );
+        assert!(
+            del_ws
+                .iter()
+                .filter(|f| f.event == "queue_updated")
+                .all(|f| {
+                    f.data["session_id"] != "grok:ada"
+                        && f.data["session_id"] != "codex:ada"
+                        && f.data["session_id"] != OTHER
+                        && !f.data.to_string().contains(&codex_id)
+                }),
+            "DELETE must never broadcast Codex's queue or grok:ada: {del_ws:?}"
+        );
+        let codex_after = handle_http_request(
+            &hub,
+            &extra_owner_req("GET", "/api/v1/sessions/codex:ada/queue"),
+        )
+        .json_value()
+        .unwrap();
+        assert_eq!(queue_ids(&codex_after), vec![codex_id], "{codex_after}");
+    }
+
+    // 2. Separately, Send Now grok_1 via bare OTHER must not pass codex_legacy into claim or
+    //    construct a paired CodexQueueView: HTTP and WS preserve Grok's queue (keeping grok_2,
+    //    not [] and not Codex's queue), broadcast on "grok:spark" (not "grok:ada"), and keep
+    //    in_flight_unconfirmed == false (never leaking Codex's unconfirmed state).
+    {
+        let (_tmp, hub, codex_id, grok_1, grok_2) = setup();
+        let mut frames = hub.subscribe();
+        let send_now = handle_http_request(
+            &hub,
+            &extra_owner_req(
+                "POST",
+                &format!("/api/v1/sessions/{OTHER}/queue/{grok_1}/send-now"),
+            )
+            .with_json_body(&json!({})),
+        );
+        assert_eq!(send_now.status, 200, "{:?}", send_now.json_value());
+        let body = send_now.json_value().unwrap();
+        assert_eq!(
+            body["in_flight_unconfirmed"], false,
+            "Send Now must not leak Codex in_flight_unconfirmed: {body}"
+        );
+        assert_eq!(
+            queue_ids(&body),
+            vec![grok_1.clone(), grok_2.clone()],
+            "Send Now HTTP queue must preserve Grok's queue with grok_2, not [] or Codex: {body}"
+        );
+        let ws = drain_frames(&mut frames);
+        assert!(
+            ws.iter().any(|f| {
+                f.event == "queue_updated"
+                    && f.data["session_id"] == "grok:spark"
+                    && f.data["persona"] == "spark"
+                    && f.data["in_flight_unconfirmed"] == false
+                    && queue_ids(&f.data) == vec![grok_1.clone(), grok_2.clone()]
+            }),
+            "Send Now must broadcast queue_updated on grok:spark with Grok's queue and in_flight_unconfirmed=false: {ws:?}"
+        );
+        assert!(
+            ws.iter().filter(|f| f.event == "queue_updated").all(|f| {
+                f.data["session_id"] != "grok:ada"
+                    && f.data["session_id"] != "codex:ada"
+                    && f.data["session_id"] != OTHER
+                    && !f.data.to_string().contains(&codex_id)
+            }),
+            "Send Now must never fabricate grok:ada or leak Codex's queue: {ws:?}"
+        );
+        let codex_after = handle_http_request(
+            &hub,
+            &extra_owner_req("GET", "/api/v1/sessions/codex:ada/queue"),
+        )
+        .json_value()
+        .unwrap();
+        assert_eq!(queue_ids(&codex_after), vec![codex_id], "{codex_after}");
+    }
+}
+
+#[test]
+fn retained_766_absent_route_claude_delete_under_live_muse_uses_item_persona_for_refused_drafts() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let primary = hub.route_files().primary();
+    let pid = std::process::id();
+
+    let save_claude_route = |persona: &str, native_id: &str, generation: &str| {
+        let mut table = RouteTable::default();
+        table.entries.insert(
+            persona.into(),
+            fl_wire::identity::RouteEntry {
+                persona: persona.into(),
+                route: VendorRoute::Claude {
+                    pid,
+                    session_id: native_id.into(),
+                    socket_path: tmp.path().join(format!("claude-{persona}.sock")),
+                    key_path: Some(tmp.path().join(format!("claude-{persona}.key"))),
+                },
+                updated_at: stamp::now(),
+                identity_at: None,
+                explicit: true,
+                hosted_id: Some(format!("claude:{persona}")),
+                hydration_generation: Some(generation.into()),
+                registered_hosted_native_id: None,
+                external_rebind_from: None,
+                pid_start_time: fl_wire::identity::proc_start_time_ticks(pid),
+            },
+        );
+        table.save(Some(&primary)).unwrap();
+        crate::discovery::invalidate_route_discovery_cache();
+        fl_wire::vendor_adapter::ClaudeRegistrationBinding::from_intent(
+            primary.clone(),
+            &format!("claude:{persona}"),
+        )
+        .unwrap()
+        .expect("claude binding")
+    };
+    let make_claude_input = |persona: &str,
+                             binding: fl_wire::vendor_adapter::ClaudeRegistrationBinding,
+                             prompt: &str| crate::DirectPromptInput {
+        queue_target: None,
+        claude_terminal: true,
+        claude_binding: Some(binding),
+        intended_vendor: Some("claude".into()),
+        empty_id_placeholder: false,
+        pinned_native_session: true,
+        intended_codex_thread_id: None,
+        codex_registration: None,
+        persona: Some(persona.into()),
+        prompt: prompt.into(),
+        effective_body: prompt.into(),
+        by: "owner".into(),
+        attachments: vec![],
+    };
+    let archive_claude_draft = |persona: &str,
+                                native_id: &str,
+                                binding: fl_wire::vendor_adapter::ClaudeRegistrationBinding,
+                                seed: u8,
+                                text: &str|
+     -> String {
+        let input = make_claude_input(persona, binding, text);
+        let stream = fl_host_proto::StreamId {
+            host: fl_host_proto::HostInstance::new([seed; 16]),
+            session: fl_host_proto::SessionId::new(&format!("claude-{persona}")).unwrap(),
+            epoch: fl_host_proto::SessionEpoch(1),
+        };
+        let mut claim = match hub.admit_direct_prompt(
+            native_id,
+            &format!("claude:{persona}"),
+            false,
+            false,
+            input.clone(),
+        ) {
+            crate::DirectPromptDecision::Dispatch(claim) => *claim,
+            _ => panic!("expected direct dispatch claim for claude:{persona} draft fixture"),
+        };
+        let (parked, _) = claim
+            .park_claude_prompt(input, "session_busy: zero keys sent".into(), stream)
+            .ok()
+            .expect("park bound Claude prompt");
+        claim.finish();
+        hub.clear_session_prompt_queue(native_id);
+        parked.id
+    };
+    let queue_ids = |val: &Value| -> Vec<String> {
+        val["queue"]
+            .as_array()
+            .unwrap_or_else(|| panic!("expected queue array in {val}"))
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // 1. Archive an unrelated claude:ada refused draft on THREAD.
+    let ada_binding = save_claude_route("ada", THREAD, "ada-gen");
+    let ada_draft_id = archive_claude_draft("ada", THREAD, ada_binding, 11, "ada refused draft");
+
+    // 2. Archive a claude:spark refused draft on OTHER, then enqueue a live claude:spark row on OTHER.
+    let spark_binding = save_claude_route("spark", OTHER, "spark-gen");
+    let spark_draft_id = archive_claude_draft(
+        "spark",
+        OTHER,
+        spark_binding.clone(),
+        12,
+        "spark refused draft",
+    );
+    let claude_spark_id = match hub.admit_direct_prompt(
+        OTHER,
+        "claude:spark",
+        false,
+        true,
+        make_claude_input("spark", spark_binding, "spark queued prompt"),
+    ) {
+        crate::DirectPromptDecision::Queued(item, _) => item.id,
+        _ => panic!("expected queued decision for claude:spark on busy OTHER"),
+    };
+
+    // 3. Replace routes so muse:ada is the SOLE live route on OTHER (claude:spark is absent-route).
+    let mut muse_table = RouteTable::default();
+    muse_table.upsert_explicit_with_meta(
+        "ada",
+        VendorRoute::Muse {
+            session_id: OTHER.into(),
+            cwd: hub.config.home_override.clone(),
+            tmux_target: Some("ada:muse".into()),
+            tmux_pane: Some("%9".into()),
+        },
+        stamp::now(),
+        Some("muse:ada".into()),
+        None,
+        false,
+    );
+    muse_table.save(Some(&primary)).unwrap();
+    crate::discovery::invalidate_route_discovery_cache();
+
+    // 4. DELETE /api/v1/sessions/{OTHER}/queue/{claude_spark_id} must return claude:spark's
+    //    refused draft and must NOT leak claude:ada's refused draft.
+    let del = handle_http_request(
+        &hub,
+        &extra_owner_req(
+            "DELETE",
+            &format!("/api/v1/sessions/{OTHER}/queue/{claude_spark_id}"),
+        ),
+    );
+    assert_eq!(del.status, 200, "{:?}", del.json_value());
+    let body = del.json_value().unwrap();
+    assert_eq!(
+        queue_ids(&body),
+        vec![spark_draft_id.clone()],
+        "DELETE on absent-route claude:spark must return spark's refused draft and never ada's: {body}"
+    );
+    assert_eq!(body["queue"][0]["retained_as_draft"], true, "{body}");
+    assert!(
+        !body.to_string().contains(&ada_draft_id),
+        "DELETE must never leak unrelated claude:ada refused draft: {body}"
+    );
+
+    // Confirm claude:ada's refused draft remains intact under claude:ada.
+    let ada_view = handle_http_request(
+        &hub,
+        &extra_owner_req("GET", "/api/v1/sessions/claude:ada/queue"),
+    )
+    .json_value()
+    .unwrap();
+    assert_eq!(queue_ids(&ada_view), vec![ada_draft_id], "{ada_view}");
+}
