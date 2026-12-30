@@ -7651,19 +7651,34 @@ fn transient_queue_hold_reason(error: &OperatorPromptError) -> Option<&'static s
 fn retry_on_transient_busy<T>(
     mut op: impl FnMut() -> Result<T, OperatorPromptError>,
 ) -> Result<T, OperatorPromptError> {
-    let deadline = Instant::now() + TRANSIENT_BUSY_RETRY_BUDGET;
+    let mut retry_deadline: Option<Instant> = None;
     loop {
+        let attempt_started = Instant::now();
         #[cfg(test)]
         TRANSIENT_BUSY_ATTEMPTS.with(|c| c.set(c.get() + 1));
         match op() {
             Err(err) if is_in_request_retryable_busy(&err) => {
+                let attempt_elapsed = attempt_started.elapsed();
                 #[cfg(test)]
-                BEFORE_TRANSIENT_BUSY_RETRY.with(|hook| {
+                let hook_ran = BEFORE_TRANSIENT_BUSY_RETRY.with(|hook| {
                     if let Some(f) = hook.borrow_mut().take() {
                         f();
+                        true
+                    } else {
+                        false
                     }
                 });
-                let remaining = deadline.saturating_duration_since(Instant::now());
+                #[cfg(not(test))]
+                let hook_ran = false;
+                let now = Instant::now();
+                let deadline = match retry_deadline {
+                    Some(deadline) => deadline,
+                    None if !hook_ran && attempt_elapsed >= TRANSIENT_BUSY_RETRY_BUDGET => {
+                        return Err(err);
+                    }
+                    None => *retry_deadline.insert(now + TRANSIENT_BUSY_RETRY_BUDGET),
+                };
+                let remaining = deadline.saturating_duration_since(now);
                 if remaining.is_zero() {
                     return Err(err);
                 }
@@ -20565,6 +20580,64 @@ default_target = "session:{native}"
             active_body["dispatch_diagnostics"]["records"][0]["decisive_reason"],
             "dead_explicit_route"
         );
+    }
+
+    #[test]
+    fn retry_on_transient_busy_retries_after_slow_hooked_first_attempt() {
+        let slow = TRANSIENT_BUSY_RETRY_BUDGET + Duration::from_millis(20);
+        before_next_transient_busy_retry(move || {
+            std::thread::sleep(slow);
+        });
+        reset_transient_busy_attempts();
+        let mut calls = 0usize;
+        let result = retry_on_transient_busy(|| {
+            calls += 1;
+            if calls == 1 {
+                std::thread::sleep(slow);
+                Err(antigravity_prompt_target_busy())
+            } else {
+                Ok("retried")
+            }
+        });
+        assert_eq!(result.unwrap(), "retried");
+        assert_eq!(calls, 2);
+        assert_eq!(transient_busy_attempts(), 2);
+    }
+
+    #[test]
+    fn retry_on_transient_busy_exits_after_single_slow_unhooked_attempt() {
+        BEFORE_TRANSIENT_BUSY_RETRY.with(|hook| *hook.borrow_mut() = None);
+        reset_transient_busy_attempts();
+        let slow = TRANSIENT_BUSY_RETRY_BUDGET + Duration::from_millis(20);
+        let mut calls = 0usize;
+        let result: Result<(), OperatorPromptError> = retry_on_transient_busy(|| {
+            calls += 1;
+            std::thread::sleep(slow);
+            Err(antigravity_prompt_target_busy())
+        });
+        assert!(matches!(
+            result,
+            Err(OperatorPromptError::AntigravityResetRefused {
+                code: ROUTE_REGISTRATION_BUSY,
+                ..
+            })
+        ));
+        assert_eq!(calls, 1);
+        assert_eq!(transient_busy_attempts(), 1);
+
+        reset_transient_busy_attempts();
+        let mut fast_calls = 0usize;
+        let recovered = retry_on_transient_busy(|| {
+            fast_calls += 1;
+            if fast_calls == 1 {
+                Err(antigravity_prompt_target_busy())
+            } else {
+                Ok("recovered")
+            }
+        });
+        assert_eq!(recovered.unwrap(), "recovered");
+        assert_eq!(fast_calls, 2);
+        assert_eq!(transient_busy_attempts(), 2);
     }
 }
 
