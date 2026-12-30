@@ -1035,11 +1035,23 @@ export function isComposerHeldPrompt(item: QueuedOperatorPrompt): boolean {
     || item.hold_reason === "composer_suggestion"
     || item.hold_reason === "session_busy";
 }
+/** A prompt held transiently while session registration or the delivery journal is busy. Zero keys were sent, so it stays retryable. */
+export function isTransientBusyHold(item: QueuedOperatorPrompt): boolean {
+  return item.hold_reason === "route_registration_busy"
+    || item.hold_reason === "workspace_busy";
+}
+function isRetryableHeldPrompt(item: QueuedOperatorPrompt): boolean {
+  return isComposerHeldPrompt(item) || isTransientBusyHold(item);
+}
 export function composerHoldText(item: QueuedOperatorPrompt): string {
   const reason = composerHoldDetail(item.hold_reason);
   return item.retries_exhausted
     ? `Held: ${reason}, so nothing was sent. Automatic retries have stopped. You can use Send Now or remove this item.`
     : `Held: ${reason}, so nothing was sent. It will retry automatically when the session is ready.`;
+}
+export function transientBusyHoldText(item: QueuedOperatorPrompt): string {
+  const reason = composerHoldDetail(item.hold_reason);
+  return `Held: ${reason}, so nothing was sent. It will retry automatically when ready, or you can use Send Now.`;
 }
 
 function codexThreadUnavailableMessage(reason: PromptResponse["codex_thread_unavailable"]): string {
@@ -1080,6 +1092,7 @@ function queuedPromptStatus(item: QueuedOperatorPrompt, hasUnconfirmedReceipt: b
         : "Delivery unconfirmed. Check the session before removing this item.";
     default:
       if (isComposerHeldPrompt(item)) return composerHoldText(item);
+      if (isTransientBusyHold(item)) return transientBusyHoldText(item);
       if (item.hold_reason) return "Held by the Hub. Wait reason unavailable.";
       if (item.delivery_error) return "Queued with a delivery issue.";
       if (item.admission_wait_reason === "awaiting_confirmed_idle") {
@@ -1107,7 +1120,7 @@ function PromptQueueDiagnostics({
       setLast(null);
     }
   }, [epoch, epochChanged, status]);
-  const isHeld = observed && isComposerHeldPrompt(item);
+  const isHeld = observed && isRetryableHeldPrompt(item);
 
   return (
     <div
@@ -1638,8 +1651,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const effectiveQueue = observedQueue.filter((item) =>
     !item.retained_as_draft || canRemoveRecoveredPrompt(item, authority),
   ).map((item) =>
-    // A composer-held prompt is known not to have landed, so a lost-reply fence must not mask it as unconfirmed (#496).
-    item.retained_as_draft || isComposerHeldPrompt(item) ? item :
+    // A retryable held prompt is known not to have landed, so a lost-reply fence must not mask it as unconfirmed (#496).
+    item.retained_as_draft || isRetryableHeldPrompt(item) ? item :
     unconfirmedQueuedPrompts.get(targetSessionOrAgent)?.has(item.id)
       ? { ...item, delivery_state: "unconfirmed" as const } : item,
   );
@@ -2845,9 +2858,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     if (!targetSessionOrAgent) return;
     const submittedTarget = targetSessionOrAgent;
     const authEpoch = getAuthEpochRef.current?.();
-    // Composer-held prompts are known not to have landed; Send Now goes through the hub send-now endpoint, which re-runs the clean-composer check and fails closed over non-wire input (#496).
+    // Retryable held prompts are known not to have landed; Send Now goes through the hub send-now endpoint, which re-runs composer and transient-busy checks safely (#496).
     const heldItem = effectiveQueue.find((queued) => queued.id === promptId);
-    if (!heldItem || !isComposerHeldPrompt(heldItem)) {
+    if (!heldItem || !isRetryableHeldPrompt(heldItem)) {
       if (unconfirmedQueuedPrompts.get(submittedTarget)?.has(promptId)) return;
     }
     const codexSendNow = adapter === "codex" && authority?.tier !== "peer";
@@ -2915,7 +2928,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     if (!targetSessionOrAgent) return;
     const authEpoch = getAuthEpochRef.current?.();
     const item = effectiveQueue.find((queued) => queued.id === promptId);
-    if (item?.delivery_state === "unconfirmed" && !(item && isComposerHeldPrompt(item)) && !window.confirm(
+    if (item?.delivery_state === "unconfirmed" && !(item && isRetryableHeldPrompt(item)) && !window.confirm(
       "Delivery may have succeeded. Check the session before removing this record. Remove it anyway?",
     )) return;
     const submittedTarget = targetSessionOrAgent;
@@ -4486,7 +4499,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
               {effectiveQueue.map((item, idx) => {
                 const isEditing = !item.retained_as_draft && editingQueueId === item.id;
-                const isHeld = isComposerHeldPrompt(item);
+                const isHeld = isRetryableHeldPrompt(item);
                 const sendNowDisabled = isHeld
                   ? item.delivery_state === "sending"
                   : Boolean(item.delivery_state && item.delivery_state !== "pending");

@@ -1084,6 +1084,8 @@ export function composerHoldDetail(reason?: string | null): string {
     case "session_busy": return "the session is busy";
     case "composer_unlocated": return "the session composer could not be located";
     case "composer_suggestion": return "the session composer shows an inline suggestion";
+    case "route_registration_busy": return "the session registration is busy";
+    case "workspace_busy": return "the delivery journal is busy";
     default: return "the session composer is occupied";
   }
 }
