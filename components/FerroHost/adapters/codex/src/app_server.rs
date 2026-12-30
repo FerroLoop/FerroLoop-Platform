@@ -2404,6 +2404,123 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn observe_supervisor_startup(
+        metadata_thread: &str,
+        role: &str,
+        command_generation: &str,
+    ) -> bool {
+        use ferrohost_contracts::{HostedStartupClaim, VendorHostAdapter};
+        use sha2::{Digest, Sha256};
+
+        const THREAD: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+        const GENERATION: &str = "aaaaaaaa-0000-7000-8000-000000000001";
+        const PROMPT: &str = "Perform fixture startup and register the exact launch.";
+        const CWD: &str = "/fixture";
+
+        let home = tempfile::tempdir().unwrap();
+        let socket = codex_launch_control_socket(home.path());
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let metadata_thread = metadata_thread.to_owned();
+        let command = format!(
+            "/usr/bin/zsh -c 'AGENT_PERSONA=fixture AGENT_HYDRATION_GENERATION={command_generation} \
+             fl wire register Fixture --project fixture --role {role} --replace --json'"
+        );
+        let server = spawn_fake_server_at(&socket, move |conn| {
+            conn.handshake();
+            assert_eq!(
+                conn.expect_json()["params"]["capabilities"]["experimentalApi"],
+                true
+            );
+            conn.send_text(r#"{"id":1,"result":{}}"#);
+            assert_eq!(conn.expect_json()["method"], "initialized");
+            assert_eq!(
+                conn.expect_json(),
+                json!({"id":2,"method":"thread/read","params":{"threadId":THREAD,"includeTurns":false}})
+            );
+            conn.send_text(
+                &json!({"id":2,"result":{"thread":{"id":metadata_thread,"historyMode":"paginated","cwd":CWD}}}).to_string(),
+            );
+            if metadata_thread != THREAD {
+                assert!(conn.read_client_frame().is_none());
+                return;
+            }
+            assert_eq!(
+                conn.expect_json(),
+                json!({"id":3,"method":"thread/turns/list","params":{
+                    "threadId":THREAD,"limit":1,"sortDirection":"asc","itemsView":"full"
+                }})
+            );
+            conn.send_text(
+                &json!({"id":3,"result":{"nextCursor":"next-turn","data":[{
+                    "id":"turn-1","itemsView":"full","status":"completed","items":[
+                        {"type":"userMessage","content":[{"type":"text","text":PROMPT}]},
+                        {"type":"commandExecution","source":"unifiedExecStartup","status":"completed",
+                         "exitCode":0,"cwd":CWD,"command":command}
+                    ]
+                }]}}).to_string(),
+            );
+        });
+        let endpoint = VendorDaemonLaunchEvidence {
+            config_home: home.path().into(),
+            socket_identity: VendorDaemonLaunchEvidence::socket_identity(&socket),
+            socket,
+            peer_pid: Some(std::process::id()),
+        };
+        let adapter =
+            crate::HostedCodexAdapter::new(|_, _| panic!("startup does not compile permissions"));
+        let observed = adapter.confirms_startup(&HostedStartupClaim {
+            endpoint: &endpoint,
+            vendor_session_id: THREAD,
+            cwd: Path::new(CWD),
+            persona: "fixture",
+            project: "fixture",
+            role: "lab_manager",
+            generation: GENERATION,
+            prompt_digest: &format!("{:x}", Sha256::digest(PROMPT.as_bytes())),
+        });
+        server.join().unwrap();
+        observed
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_startup_accepts_the_cli_lab_manager_role_alias() {
+        assert!(observe_supervisor_startup(
+            "aaaaaaaa-0000-4000-8000-000000000001",
+            "lab-manager",
+            "aaaaaaaa-0000-7000-8000-000000000001"
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_startup_rejects_mismatched_registration_evidence() {
+        let thread = "aaaaaaaa-0000-4000-8000-000000000001";
+        let generation = "aaaaaaaa-0000-7000-8000-000000000001";
+        assert!(observe_supervisor_startup(
+            thread,
+            "lab_manager",
+            generation
+        ));
+        assert!(!observe_supervisor_startup(thread, "lead", generation));
+        assert!(!observe_supervisor_startup(
+            thread,
+            "custom:lab-manager",
+            generation
+        ));
+        assert!(!observe_supervisor_startup(
+            thread,
+            "lab-manager",
+            "aaaaaaaa-0000-7000-8000-000000000002"
+        ));
+        assert!(!observe_supervisor_startup(
+            "aaaaaaaa-0000-4000-8000-000000000002",
+            "lab-manager",
+            generation
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn supervisor_rejected_start_archives_only_a_valid_correlated_thread() {
         let thread = "aaaaaaaa-0000-4000-8000-000000000001";
