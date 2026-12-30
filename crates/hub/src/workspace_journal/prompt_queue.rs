@@ -4,7 +4,7 @@
 //! A private directory lock excludes a second Hub for the lifetime of the writer.
 
 use super::{
-    LockMode, PrivateDirectory, STAGING, Workspace, append_suffix, check_restore_guard,
+    LockMode, PrivateDirectory, Workspace, append_suffix, check_restore_guard,
     verify_private_ancestors,
 };
 use crate::{
@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const BEFORE_CLEAR: &CStr = c"before-clear.json";
+const RETIRING_CLEAR: &CStr = c"retiring-clear.json";
 const FILE: &CStr = c"queue.json";
 const VERSION: u8 = 1;
 // Two copies of each prompt (display and effective text), plus JSON and metadata.
@@ -91,6 +92,17 @@ impl QueueJournal {
         };
         verify_private_ancestors(self.slot.parent().ok_or_else(invalid)?)?;
         writer.lock(LockMode::Exclusive)?;
+        // A failed rollback and an interrupted cleanup after commit leave
+        // identical evidence. Neither image is safe to select automatically.
+        match writer.open_private(RETIRING_CLEAR) {
+            Ok(_) => {
+                return Err(io::Error::other(
+                    "operator queue clear indeterminate; reconcile retiring-clear.json and queue.json",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
         let (file, interrupted) = match writer.open_private(BEFORE_CLEAR) {
             Ok(file) => (file, true),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -269,22 +281,27 @@ impl PromptQueueState {
     pub(crate) fn finish_clear(&mut self) -> bool {
         let result = self.write_snapshot(FILE).and_then(|()| {
             let writer = self.journal.writer()?;
-            // Rename the rollback image into staging. A failed
-            // directory sync can then restore it without allocating space.
-            writer.rename(BEFORE_CLEAR, STAGING)?;
-            if let Err(error) = writer.sync_after_rename(STAGING) {
-                writer.rename(STAGING, BEFORE_CLEAR)?;
+            // Never put recovery evidence in the reusable write staging file.
+            // Only a durable retirement commits the clear.
+            writer.rename(BEFORE_CLEAR, RETIRING_CLEAR)?;
+            if let Err(error) = writer.sync_after_rename(RETIRING_CLEAR) {
+                writer.rename(RETIRING_CLEAR, BEFORE_CLEAR)?;
                 writer.sync_after_rename(BEFORE_CLEAR)?;
                 return Err(error);
             }
-            // The clear is durable. Any leftover staging file is ignored on
-            // restart and discarded by the next write.
-            let _ = writer.remove_file(STAGING);
             Ok(())
         });
         if let Err(error) = result {
             self.fail_closed(error);
             return false;
+        }
+        // The clear has committed. A cleanup failure pauses further writes
+        // without undoing the clear in memory or resurrecting discarded work.
+        if let Err(error) = self.journal.writer().and_then(|writer| {
+            writer.remove_file(RETIRING_CLEAR)?;
+            writer.directory.sync_all()
+        }) {
+            self.fail_closed(error);
         }
         true
     }

@@ -306,11 +306,92 @@ fn stale_and_failed_recovery_never_publish_an_empty_queue() {
 }
 
 #[test]
-fn clear_publication_sync_failure_recovers_aliases_before_a_new_write() {
-    use super::super::{FAIL_SYNC_AFTER, STAGING};
-    use super::{BEFORE_CLEAR, FILE};
+fn failed_clear_sync_and_rollback_preserve_evidence_and_block_restart() {
+    use super::super::{FAIL_RENAME_FROM, FAIL_SYNC_AFTER};
+    use super::RETIRING_CLEAR;
 
-    for fault in [Some(BEFORE_CLEAR), Some(FILE), Some(STAGING), None] {
+    let dir = TempDir::new().unwrap();
+    let state = hub(&dir);
+    let id = enqueue(&state, "native", "keep me");
+    FAIL_SYNC_AFTER.set(Some(RETIRING_CLEAR));
+    FAIL_RENAME_FROM.set(Some(RETIRING_CLEAR));
+    assert!(!state.clear_session_prompt_queue_entries(&["native"].into(), true));
+    assert!(FAIL_SYNC_AFTER.get().is_none());
+    assert!(FAIL_RENAME_FROM.get().is_none());
+    assert!(!state.queue_available());
+    drop(state);
+
+    let restarted = hub(&dir);
+    assert!(!restarted.queue_available());
+    assert!(
+        restarted
+            .try_enqueue_session_prompt(
+                "other",
+                None,
+                "two".into(),
+                "two".into(),
+                "owner".into(),
+                vec![]
+            )
+            .is_none()
+    );
+    drop(restarted);
+    let journal = dir.path().join("state.fls.operator-queue");
+    let evidence = journal.join("retiring-clear.json");
+    let image: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&evidence).unwrap()).unwrap();
+    assert_eq!(image["rows"][0]["item"]["id"], id);
+    // An operator can explicitly select the old image after reconciliation.
+    std::fs::rename(evidence, journal.join("before-clear.json")).unwrap();
+    let recovered = hub(&dir);
+    assert!(recovered.queue_available());
+    let row = recovered.session_queue("native").pop().unwrap();
+    assert_eq!(row.id, id);
+    assert!(row.retained_as_draft);
+    assert!(
+        recovered
+            .claim_queued_for_dispatch("native", "native", &id, true)
+            .is_none()
+    );
+}
+
+#[test]
+fn interrupted_cleanup_never_rolls_back_a_committed_clear() {
+    use super::super::FAIL_REMOVE;
+    use super::RETIRING_CLEAR;
+
+    let dir = TempDir::new().unwrap();
+    let state = hub(&dir);
+    enqueue(&state, "native", "discard me");
+    FAIL_REMOVE.set(Some(RETIRING_CLEAR));
+    assert!(state.clear_session_prompt_queue_entries(&["native"].into(), true));
+    assert!(FAIL_REMOVE.get().is_none());
+    assert!(!state.queue_available());
+    assert!(state.session_queue("native").is_empty());
+    drop(state);
+
+    let restarted = hub(&dir);
+    assert!(!restarted.queue_available());
+    drop(restarted);
+    let journal = dir.path().join("state.fls.operator-queue");
+    // Completing the interrupted cleanup must leave the committed image intact.
+    std::fs::remove_file(journal.join("retiring-clear.json")).unwrap();
+    let recovered = hub(&dir);
+    assert!(recovered.queue_available());
+    assert!(recovered.session_queue("native").is_empty());
+    let id = enqueue(&recovered, "native", "new work");
+    drop(recovered);
+    let rows = hub(&dir).session_queue("native");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, id);
+}
+
+#[test]
+fn clear_publication_sync_failure_recovers_aliases_before_a_new_write() {
+    use super::super::FAIL_SYNC_AFTER;
+    use super::{BEFORE_CLEAR, FILE, RETIRING_CLEAR};
+
+    for fault in [Some(BEFORE_CLEAR), Some(FILE), Some(RETIRING_CLEAR), None] {
         let fail = fault.is_some();
         let dir = TempDir::new().unwrap();
         let state = hub(&dir);
@@ -328,7 +409,7 @@ fn clear_publication_sync_failure_recovers_aliases_before_a_new_write() {
         assert!(FAIL_SYNC_AFTER.get().is_none());
         assert_eq!(state.queue_available(), !fail);
         drop(state);
-        if fault == Some(STAGING) {
+        if fault == Some(RETIRING_CLEAR) {
             // Even an interrupted recovery must leave the old image readable.
             FAIL_SYNC_AFTER.set(Some(FILE));
             assert!(!hub(&dir).queue_available());
