@@ -17,6 +17,18 @@ export interface ParkedPromptDraft {
   refusalDetail?: string | null;
 }
 
+// Queue IDs survive a Hub restart. An epoch identifies an observation, not a
+// different copy of the draft. The browser can also have an independent edit.
+type DraftContents = Pick<ParkedPromptDraft, "id" | "sessionId" | "text" | "files">;
+export function sameParkedPrompt(left: DraftContents, right: DraftContents): boolean {
+  return left.id === right.id && left.sessionId === right.sessionId &&
+    left.text.trim() === right.text.trim() && left.files.length === right.files.length &&
+    left.files.every((file, index) => {
+      const other = right.files[index];
+      return file.name === other.name && file.media_type === other.media_type && file.url === other.url;
+    });
+}
+
 const PARKED_DRAFT_PREFIX = "ferrodeck.parked.";
 const MAX_RECOVERY_DRAFTS = 128;
 
