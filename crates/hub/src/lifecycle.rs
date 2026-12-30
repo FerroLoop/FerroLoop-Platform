@@ -7935,7 +7935,6 @@ fn dispatch_with_route_scan_inner<T>(
     scan: RouteScan,
     mut send: impl FnMut(&VendorRoute) -> Result<T, PushError>,
 ) -> (Option<Result<T, PushError>>, Option<String>) {
-    let rescan = || scan.rescan(files, query);
     let Some(lookup) = lookup_route_with_scan(files, query, scan) else {
         return (None, None);
     };
@@ -7995,9 +7994,38 @@ fn dispatch_with_route_scan_inner<T>(
     };
     let result = match send(&route) {
         Err(PushError::NotConnected(refused)) if from_saved => {
-            match rescan().filter(|fresh| *fresh != route) {
-                Some(fresh) => send(&fresh),
-                None => Err(PushError::NotConnected(refused)),
+            let scanned_table = scan.scan_table(files);
+            let scanned_route = route_in(
+                &scanned_table,
+                query.persona,
+                query.fallback_session_id,
+                query.preferred_vendor,
+            );
+            match scanned_route {
+                Some(fresh)
+                    if query.session_id.is_none_or(|id| {
+                        route_serves_session(
+                            &fresh,
+                            query.persona,
+                            id,
+                            query.allow_empty_id_placeholder,
+                        )
+                    }) =>
+                {
+                    if fresh != route {
+                        send(&fresh)
+                    } else {
+                        Err(PushError::NotConnected(refused))
+                    }
+                }
+                Some(other)
+                    if query.session_id.is_some()
+                        && route.session_identity().is_some()
+                        && other.session_identity().is_some() =>
+                {
+                    return (None, observed_saved);
+                }
+                _ => Err(PushError::NotConnected(refused)),
             }
         }
         sent => sent,
