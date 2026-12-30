@@ -6832,8 +6832,15 @@ pub(crate) fn has_multi_adapter_id_collision(
 }
 
 fn queue_has_multi_adapter_items(queue: &[crate::QueuedOperatorPrompt]) -> bool {
+    queues_have_multi_adapter_items(queue, &[])
+}
+
+fn queues_have_multi_adapter_items(
+    first: &[crate::QueuedOperatorPrompt],
+    second: &[crate::QueuedOperatorPrompt],
+) -> bool {
     let mut first_adapter: Option<&str> = None;
-    for item in queue {
+    for item in first.iter().chain(second.iter()) {
         let Some(adapter) = item.item_adapter() else {
             continue;
         };
@@ -6844,6 +6851,14 @@ fn queue_has_multi_adapter_items(queue: &[crate::QueuedOperatorPrompt]) -> bool 
         }
     }
     false
+}
+
+fn destination_raw_queue_multi_adapter(
+    state: &HubState,
+    canonical_id: &str,
+    merged_queue: &[crate::QueuedOperatorPrompt],
+) -> bool {
+    queues_have_multi_adapter_items(&state.session_queue(canonical_id), merged_queue)
 }
 
 fn broadcast_queue_session_id(
@@ -9888,27 +9903,65 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                 state.codex_queue_view_for_collision(native, legacy, has_collision)
             });
             let item_adapter = item.item_adapter().or(expected_adapter.as_deref());
-            let filtered_queue = filter_queue_for_destination(
+            let cross_bucket_pinned = paired.is_none()
+                && !is_placeholder_flight
+                && item.pinned_native_id.as_deref() == Some(flight_session_id)
+                && item.session_id != flight_session_id;
+            let destination_persona = if is_placeholder_flight {
+                item.item_owner_persona()
+            } else {
+                live_concrete_persona
+            };
+            let mut filtered_queue = filter_queue_for_destination(
                 paired
                     .as_ref()
                     .map_or(completed_queue.as_slice(), |view| view.queue.as_slice()),
                 item_adapter,
-                has_collision || queue_has_multi_adapter_items(&completed_queue),
+                has_collision
+                    || (!cross_bucket_pinned && queue_has_multi_adapter_items(&completed_queue)),
                 Some(flight_session_id),
-                if is_placeholder_flight {
-                    item.item_owner_persona()
-                } else {
-                    live_concrete_persona
-                },
+                destination_persona,
                 is_placeholder_flight,
                 is_placeholder_flight
                     .then_some(foreign_pinned_native_ids.as_ref())
                     .flatten(),
             );
+            let raw_queue_multi_adapter = if cross_bucket_pinned {
+                let native_queue = state.session_queue(flight_session_id);
+                let mut native_filtered = filter_queue_for_destination(
+                    &native_queue,
+                    item_adapter,
+                    has_collision || queue_has_multi_adapter_items(&native_queue),
+                    Some(flight_session_id),
+                    destination_persona,
+                    false,
+                    None,
+                );
+                if !native_filtered.is_empty() {
+                    filtered_queue.append(&mut native_filtered);
+                    filtered_queue.sort_by(|a, b| {
+                        (a.admission_seq(), &a.created_at, &a.id).cmp(&(
+                            b.admission_seq(),
+                            &b.created_at,
+                            &b.id,
+                        ))
+                    });
+                }
+                queues_have_multi_adapter_items(&native_queue, &filtered_queue)
+            } else {
+                queue_has_multi_adapter_items(&completed_queue)
+            };
             let queue = filtered_queue.as_slice();
-            let event_session = pair
-                .as_ref()
-                .map_or(item.session_id.as_str(), |(native, _)| native);
+            let event_session = pair.as_ref().map_or_else(
+                || {
+                    if cross_bucket_pinned {
+                        flight_session_id
+                    } else {
+                        item.session_id.as_str()
+                    }
+                },
+                |(native, _)| native.as_str(),
+            );
             let event_persona = item.persona.as_deref().or_else(|| {
                 sessions
                     .iter()
@@ -9922,7 +9975,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                 event_session,
                 item_adapter,
                 event_persona,
-                has_collision || queue_has_multi_adapter_items(&completed_queue),
+                has_collision || raw_queue_multi_adapter,
             );
             let mut sent_data = with_operator_delivery(
                 json!({
@@ -10572,17 +10625,34 @@ fn handle_post_queued_prompt_send_now(
         confirmed_concrete_route,
         foreign_pinned_native_ids: response_is_placeholder.then_some(foreign_pins).flatten(),
     };
-    let mut filtered_queue = filter_queue_for_request(
-        paired
-            .as_ref()
-            .map_or(completed_queue.as_slice(), |view| view.queue.as_slice()),
-        raw_session_id,
-        expected_adapter_ref.or_else(|| item.item_adapter()),
-        requested_is_persona,
-        has_multi_adapter_collision,
-        false,
-        response_scope,
-    );
+    let cross_bucket_pinned = paired.is_none()
+        && item.pinned_native_id.as_deref() == Some(flight_session_id)
+        && item.session_id != flight_session_id;
+    let mut filtered_queue = if cross_bucket_pinned {
+        state.session_prompt_queue_view_for_request(
+            flight_session_id,
+            raw_session_id,
+            None,
+            false,
+            expected_adapter_ref.or_else(|| item.item_adapter()),
+            requested_is_persona,
+            has_multi_adapter_collision,
+            false,
+            response_scope,
+        )
+    } else {
+        filter_queue_for_request(
+            paired
+                .as_ref()
+                .map_or(completed_queue.as_slice(), |view| view.queue.as_slice()),
+            raw_session_id,
+            expected_adapter_ref.or_else(|| item.item_adapter()),
+            requested_is_persona,
+            has_multi_adapter_collision,
+            false,
+            response_scope,
+        )
+    };
     if !response_is_placeholder {
         let retain_canonical = (!raw_codex_alias
             && item
@@ -10604,7 +10674,9 @@ fn handle_post_queued_prompt_send_now(
     let queue = filtered_queue.as_slice();
     let event_session = pair.as_ref().map_or_else(
         || {
-            if raw_codex_alias {
+            if cross_bucket_pinned {
+                flight_session_id
+            } else if raw_codex_alias {
                 item.session_id.as_str()
             } else {
                 canonical_id.as_str()
@@ -10612,11 +10684,16 @@ fn handle_post_queued_prompt_send_now(
         },
         |(native, _)| native.as_str(),
     );
+    let raw_queue_multi_adapter = if cross_bucket_pinned {
+        destination_raw_queue_multi_adapter(state, flight_session_id, &filtered_queue)
+    } else {
+        queue_has_multi_adapter_items(&completed_queue)
+    };
     let broadcast_session = broadcast_queue_session_id(
         event_session,
         item_adapter,
         item.persona.as_deref().or(target_persona.as_deref()),
-        has_multi_adapter_collision || queue_has_multi_adapter_items(&completed_queue),
+        has_multi_adapter_collision || raw_queue_multi_adapter,
     );
     let in_flight_unconfirmed = state.session_in_flight_unconfirmed_for_adapter_in_lane(
         flight_session_id,
@@ -10769,27 +10846,50 @@ fn handle_patch_queued_prompt(
             state.codex_queue_view_for_collision(&canonical_id, legacy, has_multi_adapter_collision)
         });
     let is_busy = is_busy || paired.as_ref().is_some_and(|view| view.is_busy);
-    let response_session_id = if paired.is_some() {
+    let cross_bucket_pinned = paired.is_none()
+        && item.pinned_native_id.as_deref() == Some(canonical_id.as_str())
+        && item.session_id != canonical_id;
+    let response_session_id = if paired.is_some() || cross_bucket_pinned {
         canonical_id.as_str()
     } else {
         item.session_id.as_str()
+    };
+    let filtered_queue = if cross_bucket_pinned {
+        let draft_persona = queue_view_persona(raw_session_id, target_persona.as_deref());
+        state.session_prompt_queue_view_for_request(
+            &canonical_id,
+            raw_session_id,
+            draft_persona.as_deref(),
+            false,
+            expected_adapter_ref,
+            requested_is_persona,
+            has_multi_adapter_collision,
+            false,
+            queue_scope,
+        )
+    } else {
+        filter_queue_for_request(
+            paired
+                .as_ref()
+                .map_or(queue.as_slice(), |view| view.queue.as_slice()),
+            raw_session_id,
+            expected_adapter_ref,
+            requested_is_persona,
+            has_multi_adapter_collision,
+            false,
+            queue_scope,
+        )
+    };
+    let raw_queue_multi_adapter = if cross_bucket_pinned {
+        destination_raw_queue_multi_adapter(state, &canonical_id, &filtered_queue)
+    } else {
+        queue_has_multi_adapter_items(&queue)
     };
     let broadcast_session = broadcast_queue_session_id(
         response_session_id,
         item.item_adapter().or(expected_adapter_ref),
         item.persona.as_deref().or(target_persona.as_deref()),
-        has_multi_adapter_collision || queue_has_multi_adapter_items(&queue),
-    );
-    let filtered_queue = filter_queue_for_request(
-        paired
-            .as_ref()
-            .map_or(queue.as_slice(), |view| view.queue.as_slice()),
-        raw_session_id,
-        expected_adapter_ref,
-        requested_is_persona,
-        has_multi_adapter_collision,
-        false,
-        queue_scope,
+        has_multi_adapter_collision || raw_queue_multi_adapter,
     );
     let queue = filtered_queue.as_slice();
     let mut event = json!({
@@ -10947,7 +11047,7 @@ fn handle_delete_queued_prompt(
                 )
             })
     });
-    let Some((item, queue)) = removed else {
+    let Some((item, mut queue)) = removed else {
         if !state.queue_available() {
             return queue_unavailable(&canonical_id);
         }
@@ -10984,7 +11084,26 @@ fn handle_delete_queued_prompt(
             )
         });
     let is_busy = is_busy || paired.as_ref().is_some_and(|view| view.is_busy);
-    let response_session_id = if paired.is_some() || item.retained_as_draft {
+    let cross_bucket_pinned = paired.is_none()
+        && !expected_adapter.is_ambiguous()
+        && item.pinned_native_id.as_deref() == Some(canonical_id.as_str())
+        && item.session_id != canonical_id;
+    if cross_bucket_pinned && let Some(live_queue) = &mut queue {
+        *live_queue = state.session_prompt_queue_view_for_request(
+            &canonical_id,
+            raw_session_id,
+            draft_persona.as_deref(),
+            false,
+            expected_adapter_ref,
+            requested_is_persona,
+            has_multi_adapter_collision,
+            false,
+            queue_scope,
+        );
+        raw_queue_multi_adapter =
+            destination_raw_queue_multi_adapter(state, &canonical_id, live_queue);
+    }
+    let response_session_id = if paired.is_some() || item.retained_as_draft || cross_bucket_pinned {
         canonical_id.as_str()
     } else {
         item.session_id.as_str()
@@ -11010,7 +11129,7 @@ fn handle_delete_queued_prompt(
         && !raw_antigravity
         && !expected_adapter.is_ambiguous())
     .then(|| {
-        let key = if item.retained_as_draft {
+        let key = if item.retained_as_draft || cross_bucket_pinned {
             &canonical_id
         } else {
             &item.session_id

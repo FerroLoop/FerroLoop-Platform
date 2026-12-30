@@ -3604,13 +3604,40 @@ impl HubState {
         prompt_id: &str,
     ) -> Option<QueuedOperatorPrompt> {
         let guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        [Some(canonical), Some(requested), codex_legacy]
+        let direct = [Some(canonical), Some(requested), codex_legacy]
             .into_iter()
             .flatten()
             .filter_map(|key| guard.queues.get(key))
             .flatten()
             .find(|item| {
                 item.id == prompt_id
+                    && item_matches_queue_request(
+                        item,
+                        requested,
+                        resolved_adapter,
+                        requested_is_persona,
+                        has_collision,
+                        false,
+                        scope,
+                    )
+            });
+        if let Some(item) = direct {
+            return Some(item.clone());
+        }
+        if scope.is_empty_id_placeholder {
+            return None;
+        }
+        guard
+            .queues
+            .iter()
+            .filter(|(key, _)| {
+                let key = key.as_str();
+                key != canonical && key != requested && codex_legacy != Some(key)
+            })
+            .flat_map(|(_, items)| items.iter())
+            .find(|item| {
+                item.id == prompt_id
+                    && item.pinned_native_id.as_deref() == Some(canonical)
                     && item_matches_queue_request(
                         item,
                         requested,
@@ -3711,6 +3738,38 @@ impl HubState {
             })
             .cloned()
             .collect();
+        if !is_ambiguous && !scope.is_empty_id_placeholder {
+            let pinned_target = scope.canonical_id.unwrap_or(session_key);
+            let mut cross_bucket: Vec<_> = guard
+                .queues
+                .iter()
+                .filter(|(key, _)| key.as_str() != session_key)
+                .flat_map(|(_, items)| items.iter())
+                .filter(|item| {
+                    item.pinned_native_id.as_deref() == Some(pinned_target)
+                        && item_matches_queue_request(
+                            item,
+                            requested,
+                            resolved_adapter,
+                            requested_is_persona,
+                            has_collision,
+                            false,
+                            scope,
+                        )
+                })
+                .cloned()
+                .collect();
+            if !cross_bucket.is_empty() {
+                queue.append(&mut cross_bucket);
+                queue.sort_by(|a, b| {
+                    (a.admission_seq(), &a.created_at, &a.id).cmp(&(
+                        b.admission_seq(),
+                        &b.created_at,
+                        &b.id,
+                    ))
+                });
+            }
+        }
         if include_refused_drafts && !is_ambiguous {
             let explicit_adapter = explicit_requested_adapter(requested);
             let draft_adapter = resolved_adapter.or(explicit_adapter.as_deref());
