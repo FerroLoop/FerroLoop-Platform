@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { HubApiClient } from "../api/client";
 import {
   ChatPane,
+  clearUnconfirmedQueuedPrompts,
   isComposerHeldPrompt,
   isTransientBusyHold,
   sessionDeliveryReceipts,
@@ -38,6 +39,7 @@ function queuedPrompt(
 
 describe("transient busy prompt holds", () => {
   beforeEach(() => {
+    clearUnconfirmedQueuedPrompts();
     sessionDraftMemory.clear();
     sessionSendErrors.clear();
     sessionDeliveryReceipts.clear();
@@ -47,6 +49,14 @@ describe("transient busy prompt holds", () => {
   it("classifies transient busy holds separately from composer holds", () => {
     expect(isTransientBusyHold(queuedPrompt({ hold_reason: "route_registration_busy" }))).toBe(true);
     expect(isTransientBusyHold(queuedPrompt({ hold_reason: "workspace_busy" }))).toBe(true);
+    expect(isTransientBusyHold(queuedPrompt({ delivery_state: undefined, hold_reason: "route_registration_busy" }))).toBe(true);
+    expect(isTransientBusyHold(queuedPrompt({ delivery_state: undefined, hold_reason: "workspace_busy" }))).toBe(true);
+    expect(isTransientBusyHold(queuedPrompt({ delivery_state: "unconfirmed", hold_reason: "route_registration_busy" }))).toBe(false);
+    expect(isTransientBusyHold(queuedPrompt({ delivery_state: "unconfirmed", hold_reason: "workspace_busy" }))).toBe(false);
+    expect(isTransientBusyHold(queuedPrompt({ delivery_state: "refused", hold_reason: "route_registration_busy" }))).toBe(false);
+    expect(isTransientBusyHold(queuedPrompt({ delivery_state: "refused", hold_reason: "workspace_busy" }))).toBe(false);
+    expect(isTransientBusyHold(queuedPrompt({ delivery_state: "sending", hold_reason: "route_registration_busy" }))).toBe(false);
+    expect(isTransientBusyHold(queuedPrompt({ delivery_state: "sending", hold_reason: "workspace_busy" }))).toBe(false);
     expect(isTransientBusyHold(queuedPrompt({ hold_reason: "composer_occupied" }))).toBe(false);
     expect(isTransientBusyHold(queuedPrompt({ hold_reason: "composer_unlocated" }))).toBe(false);
     expect(isTransientBusyHold(queuedPrompt({ hold_reason: "composer_suggestion" }))).toBe(false);
@@ -164,54 +174,462 @@ describe("transient busy prompt holds", () => {
     },
   );
 
-  it("does not mask transient busy holds behind a lost-reply fence or ask unconfirmed-removal confirmation", async () => {
-    const target = "sess-transient-lost-reply";
-    const item = queuedPrompt({
-      id: "transient-lost",
+  it.each(["route_registration_busy", "workspace_busy"] as const)(
+    "keeps a stale pre-attempt %s hold masked as unconfirmed after a lost Send Now reply and requires confirmation to remove",
+    async (hold_reason) => {
+      const target = `sess-transient-lost-reply-${hold_reason}`;
+      const item = queuedPrompt({
+        id: `transient-lost-${hold_reason}`,
+        session_id: target,
+        hold_reason,
+        delivery_state: "pending",
+      });
+      const onSendQueuedNow = vi.fn(async () => {
+        throw new TypeError("lost HTTP reply");
+      });
+      const onCancelQueued = vi.fn(async () => {});
+      const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+
+      try {
+        const props = {
+          agentName: "ferris",
+          adapter: "codex" as const,
+          sessionId: target,
+          turns: [] as never[],
+          isBusy: false,
+          onSendQueuedNow,
+          onCancelQueued,
+        };
+        const { rerender } = render(<ChatPane {...props} queue={[item]} />);
+        fireEvent.click(screen.getByTestId(`queued-send-now-${item.id}`));
+        await waitFor(() => expect(onSendQueuedNow).toHaveBeenCalledTimes(1));
+
+        // Re-rendering with the stale pre-attempt item reference must NOT bypass the lost-reply guard.
+        rerender(<ChatPane {...props} queue={[item]} />);
+        expect(screen.queryByTestId(`queued-hold-reason-${item.id}`)).toBeNull();
+        expect(screen.getByText(/Delivery unconfirmed/)).toBeInTheDocument();
+        expect(screen.getByTestId(`queued-diagnostics-${item.id}`)).toHaveTextContent("Unconfirmed.");
+        const sendNow = screen.getByTestId(`queued-send-now-${item.id}`);
+        expect(sendNow).toBeDisabled();
+        expect(screen.getByTestId(`queued-edit-${item.id}`)).toBeDisabled();
+        fireEvent.click(sendNow);
+        expect(onSendQueuedNow).toHaveBeenCalledTimes(1);
+
+        // Even a cloned row without a current authoritative observation must stay masked.
+        rerender(<ChatPane {...props} queue={[{ ...item }]} queueObservationCurrent={false} />);
+        expect(screen.getByTestId(`queued-send-now-${item.id}`)).toBeDisabled();
+        expect(screen.queryByTestId(`queued-hold-reason-${item.id}`)).toBeNull();
+
+        // Removal requires explicit confirmation; declining aborts removal, accepting proceeds.
+        fireEvent.click(screen.getByTestId(`queued-cancel-${item.id}`));
+        expect(confirm).toHaveBeenCalledTimes(1);
+        expect(onCancelQueued).not.toHaveBeenCalled();
+
+        confirm.mockReturnValue(true);
+        fireEvent.click(screen.getByTestId(`queued-cancel-${item.id}`));
+        await waitFor(() => expect(onCancelQueued).toHaveBeenCalledWith(item.id));
+        expect(confirm).toHaveBeenCalledTimes(2);
+      } finally {
+        confirm.mockRestore();
+      }
+    },
+  );
+
+  it.each(["route_registration_busy", "workspace_busy"] as const)(
+    "always confirms removal of an authoritative unconfirmed row even with stale %s hold_reason",
+    async (hold_reason) => {
+      const target = `sess-auth-unconfirmed-${hold_reason}`;
+      const item = queuedPrompt({
+        id: `auth-unconfirmed-${hold_reason}`,
+        session_id: target,
+        hold_reason,
+        delivery_state: "unconfirmed",
+      });
+      const onCancelQueued = vi.fn(async () => {});
+      const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+
+      try {
+        render(
+          <ChatPane
+            agentName="ferris"
+            adapter="codex"
+            sessionId={target}
+            turns={[]}
+            isBusy={false}
+            queue={[item]}
+            onSendQueuedNow={vi.fn()}
+            onCancelQueued={onCancelQueued}
+          />,
+        );
+
+        expect(screen.queryByTestId(`queued-hold-reason-${item.id}`)).toBeNull();
+        expect(screen.getByTestId(`queued-diagnostics-${item.id}`)).toHaveTextContent(
+          "Delivery unconfirmed. Check the session before removing this item.",
+        );
+        expect(screen.getByTestId(`queued-send-now-${item.id}`)).toBeDisabled();
+        expect(screen.getByTestId(`queued-edit-${item.id}`)).toBeDisabled();
+
+        fireEvent.click(screen.getByTestId(`queued-cancel-${item.id}`));
+        expect(confirm).toHaveBeenCalledTimes(1);
+        expect(onCancelQueued).not.toHaveBeenCalled();
+
+        confirm.mockReturnValue(true);
+        fireEvent.click(screen.getByTestId(`queued-cancel-${item.id}`));
+        await waitFor(() => expect(onCancelQueued).toHaveBeenCalledWith(item.id));
+        expect(confirm).toHaveBeenCalledTimes(2);
+      } finally {
+        confirm.mockRestore();
+      }
+    },
+  );
+
+  it("retires the lost-reply guard and re-enables Send Now after fresh apiClient evidence confirms a pending transient busy hold", async () => {
+    const target = "sess-api-lost-reply-recover";
+    const initialHeld = queuedPrompt({
+      id: "api-recover-1",
+      session_id: target,
+      hold_reason: "route_registration_busy",
+      delivery_state: "pending",
+      delivery_error: "route_registration_busy contention",
+    });
+    const freshHeld: QueuedOperatorPrompt = {
+      ...initialHeld,
+      delivery_state: "pending",
+      hold_reason: "route_registration_busy",
+      delivery_error: "route_registration_busy after attempt",
+    };
+
+    const client = new HubApiClient({ fetchImpl: async () => new Response("{}") });
+    const transcriptSpy = vi
+      .spyOn(client, "getSessionTranscript")
+      .mockResolvedValueOnce({
+        session_id: target,
+        turns: [],
+        queue: [initialHeld],
+        is_busy: true,
+      })
+      .mockResolvedValueOnce({
+        session_id: target,
+        turns: [],
+        queue: [{ ...initialHeld, delivery_state: "unconfirmed" }],
+        is_busy: true,
+      })
+      .mockResolvedValueOnce({
+        session_id: target,
+        turns: [],
+        queue: [freshHeld],
+        is_busy: true,
+      });
+    const sendNowSpy = vi
+      .spyOn(client, "sendQueuedPromptNow")
+      .mockRejectedValueOnce(new TypeError("lost HTTP reply"))
+      .mockResolvedValueOnce({
+        session_id: target,
+        status: "sent",
+        queued: false,
+        delivered: true,
+        delivery_stage: "vendor_queued",
+        prompt: initialHeld.prompt,
+        effective_body: initialHeld.effective_body,
+        queue: [],
+        is_busy: true,
+      });
+    const cancelSpy = vi.spyOn(client, "cancelQueuedPrompt").mockResolvedValue({
+      session_id: target,
+      status: "canceled",
+      prompt_id: initialHeld.id,
+      queue: [],
+      is_busy: false,
+    });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+
+    try {
+      render(
+        <ChatPane
+          agentName="ferris"
+          adapter="codex"
+          sessionId={target}
+          apiClient={client}
+          authority={{ tier: "owner", login: "owner" }}
+        />,
+      );
+
+      fireEvent.click(await screen.findByTestId(`queued-send-now-${initialHeld.id}`));
+      await waitFor(() => expect(sendNowSpy).toHaveBeenCalledTimes(1));
+
+      expect(await screen.findByText(/Delivery unconfirmed/)).toBeInTheDocument();
+      expect(screen.queryByTestId(`queued-hold-reason-${initialHeld.id}`)).toBeNull();
+      expect(screen.getByTestId(`queued-send-now-${initialHeld.id}`)).toBeDisabled();
+
+      // Authoritative refresh still reporting delivery_state="unconfirmed" keeps retry blocked and removal confirmed.
+      fireEvent.click(screen.getByTestId("chat-refresh-btn"));
+      await waitFor(() => expect(transcriptSpy).toHaveBeenCalledTimes(2));
+      expect(screen.getByTestId(`queued-send-now-${initialHeld.id}`)).toBeDisabled();
+      fireEvent.click(screen.getByTestId(`queued-cancel-${initialHeld.id}`));
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(cancelSpy).not.toHaveBeenCalled();
+
+      // Fresh post-attempt refresh confirming a pending zero-write transient busy hold retires the guard and re-enables Send Now.
+      fireEvent.click(screen.getByTestId("chat-refresh-btn"));
+      await waitFor(() => expect(transcriptSpy).toHaveBeenCalledTimes(3));
+      const holdLine = await screen.findByTestId(`queued-hold-reason-${initialHeld.id}`);
+      expect(holdLine).toHaveTextContent(/the session registration is busy/);
+      expect(screen.queryByText(/Delivery unconfirmed/)).toBeNull();
+      expect(screen.getByTestId(`queued-send-now-${initialHeld.id}`)).toBeEnabled();
+
+      fireEvent.click(screen.getByTestId(`queued-send-now-${initialHeld.id}`));
+      await waitFor(() => expect(screen.queryByTestId("prompt-queue-bar")).toBeNull());
+      expect(sendNowSpy).toHaveBeenCalledTimes(2);
+      expect(screen.getByText("Submitted to Codex queue.")).toBeInTheDocument();
+    } finally {
+      confirm.mockRestore();
+    }
+  });
+
+  it("ignores a pre-attempt apiClient refresh that resolves after a lost Send Now reply", async () => {
+    const target = "sess-api-stale-inflight-refresh";
+    const initialHeld = queuedPrompt({
+      id: "api-stale-1",
       session_id: target,
       hold_reason: "workspace_busy",
       delivery_state: "pending",
     });
-    const onSendQueuedNow = vi.fn(async () => {
-      throw new TypeError("lost HTTP reply");
+    let resolveStaleRefresh!: (value: {
+      session_id: string;
+      turns: never[];
+      queue: QueuedOperatorPrompt[];
+      is_busy: boolean;
+    }) => void;
+    const staleRefreshPromise = new Promise<{
+      session_id: string;
+      turns: never[];
+      queue: QueuedOperatorPrompt[];
+      is_busy: boolean;
+    }>((resolve) => {
+      resolveStaleRefresh = resolve;
     });
-    const onCancelQueued = vi.fn(async () => {});
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
 
+    const client = new HubApiClient({ fetchImpl: async () => new Response("{}") });
+    const transcriptSpy = vi
+      .spyOn(client, "getSessionTranscript")
+      .mockResolvedValueOnce({
+        session_id: target,
+        turns: [],
+        queue: [initialHeld],
+        is_busy: true,
+      })
+      .mockReturnValueOnce(staleRefreshPromise);
+    const sendNowSpy = vi
+      .spyOn(client, "sendQueuedPromptNow")
+      .mockRejectedValueOnce(new TypeError("lost HTTP reply"));
+
+    render(
+      <ChatPane
+        agentName="ferris"
+        adapter="codex"
+        sessionId={target}
+        apiClient={client}
+        authority={{ tier: "owner", login: "owner" }}
+      />,
+    );
+
+    const sendNowBtn = await screen.findByTestId(`queued-send-now-${initialHeld.id}`);
+    // Start a refresh BEFORE clicking Send Now; it will resolve AFTER the lost reply.
+    fireEvent.click(screen.getByTestId("chat-refresh-btn"));
+    await waitFor(() => expect(transcriptSpy).toHaveBeenCalledTimes(2));
+
+    fireEvent.click(sendNowBtn);
+    await waitFor(() => expect(sendNowSpy).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText(/Delivery unconfirmed/)).toBeInTheDocument();
+    expect(screen.getByTestId(`queued-send-now-${initialHeld.id}`)).toBeDisabled();
+
+    // Now the stale pre-attempt refresh resolves with a cloned pending transient hold.
+    resolveStaleRefresh({
+      session_id: target,
+      turns: [],
+      queue: [{ ...initialHeld, delivery_state: "pending", hold_reason: "workspace_busy" }],
+      is_busy: true,
+    });
+    await waitFor(() => expect(screen.getByTestId("chat-refresh-btn")).toBeEnabled());
+
+    // Pre-attempt evidence must NOT retire the lost-reply guard.
+    expect(screen.getByTestId(`queued-send-now-${initialHeld.id}`)).toBeDisabled();
+    expect(screen.queryByTestId(`queued-hold-reason-${initialHeld.id}`)).toBeNull();
+    expect(screen.getByText(/Delivery unconfirmed/)).toBeInTheDocument();
+  });
+
+  it("retires the lost-reply guard and re-enables Send Now after fresh controlled queue evidence confirms a pending transient busy hold", async () => {
+    const target = "sess-controlled-lost-reply-recover";
+    const initialItem = queuedPrompt({
+      id: "ctrl-recover-1",
+      session_id: target,
+      hold_reason: "workspace_busy",
+      delivery_state: "pending",
+    });
+    const onSendQueuedNow = vi
+      .fn<() => Promise<PromptResponse>>()
+      .mockRejectedValueOnce(new TypeError("lost HTTP reply"))
+      .mockResolvedValueOnce({
+        session_id: target,
+        status: "sent",
+        queued: false,
+        delivered: true,
+        delivery_stage: "vendor_queued",
+        prompt: initialItem.prompt,
+        effective_body: initialItem.effective_body,
+        queue: [],
+        is_busy: true,
+      });
+
+    const baseProps = {
+      agentName: "ferris",
+      adapter: "codex" as const,
+      sessionId: target,
+      turns: [] as never[],
+      isBusy: true,
+      onSendQueuedNow,
+      onCancelQueued: vi.fn(),
+    };
+    const { rerender } = render(<ChatPane {...baseProps} queue={[initialItem]} />);
+
+    fireEvent.click(screen.getByTestId(`queued-send-now-${initialItem.id}`));
+    await waitFor(() => expect(onSendQueuedNow).toHaveBeenCalledTimes(1));
+
+    rerender(<ChatPane {...baseProps} queue={[initialItem]} />);
+    expect(screen.getByTestId(`queued-send-now-${initialItem.id}`)).toBeDisabled();
+    expect(screen.queryByTestId(`queued-hold-reason-${initialItem.id}`)).toBeNull();
+
+    // Fresh authoritative queue snapshot (new queue array + new item object, observed) retires the guard.
+    const freshItem: QueuedOperatorPrompt = {
+      ...initialItem,
+      delivery_state: "pending",
+      hold_reason: "workspace_busy",
+    };
+    rerender(
+      <ChatPane
+        {...baseProps}
+        queue={[freshItem]}
+        queueObservationCurrent
+      />,
+    );
+
+    expect(screen.getByTestId(`queued-hold-reason-${initialItem.id}`)).toHaveTextContent(
+      /the delivery journal is busy/,
+    );
+    expect(screen.queryByText(/Delivery unconfirmed/)).toBeNull();
+    const sendNow = screen.getByTestId(`queued-send-now-${initialItem.id}`);
+    expect(sendNow).toBeEnabled();
+
+    fireEvent.click(sendNow);
+    await waitFor(() => expect(onSendQueuedNow).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText("Submitted to Codex queue.")).toBeInTheDocument();
+  });
+
+  it("retires the lost-reply guard when authoritative post-attempt evidence reports refusal in controlled and apiClient modes", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     try {
-      const props = {
+      // 1. Controlled queue prop mode.
+      const ctrlTarget = "sess-lost-then-refused-ctrl";
+      const ctrlItem = queuedPrompt({
+        id: "refused-ctrl-1",
+        session_id: ctrlTarget,
+        hold_reason: "route_registration_busy",
+        delivery_state: "pending",
+      });
+      const onSendQueuedNow = vi.fn(async () => {
+        throw new TypeError("lost HTTP reply");
+      });
+      const onCancelQueued = vi.fn(async () => {});
+      const ctrlProps = {
         agentName: "ferris",
         adapter: "codex" as const,
-        sessionId: target,
+        sessionId: ctrlTarget,
         turns: [] as never[],
         isBusy: false,
         onSendQueuedNow,
         onCancelQueued,
       };
-      const { rerender } = render(<ChatPane {...props} queue={[item]} />);
-      fireEvent.click(screen.getByTestId("queued-send-now-transient-lost"));
+      const ctrlView = render(<ChatPane {...ctrlProps} queue={[ctrlItem]} />);
+      fireEvent.click(screen.getByTestId(`queued-send-now-${ctrlItem.id}`));
       await waitFor(() => expect(onSendQueuedNow).toHaveBeenCalledTimes(1));
+      expect(screen.getByTestId(`queued-send-now-${ctrlItem.id}`)).toBeDisabled();
 
-      rerender(<ChatPane {...props} queue={[item]} />);
-      const row = screen.getByTestId("queued-prompt-item-transient-lost");
-      expect(within(row).queryByText(/Delivery unconfirmed/)).toBeNull();
-      expect(screen.getByTestId("queued-hold-reason-transient-lost")).toHaveTextContent(
-        /the delivery journal is busy/,
+      const refusedCtrlItem: QueuedOperatorPrompt = {
+        ...ctrlItem,
+        delivery_state: "refused",
+        hold_reason: "route_registration_busy",
+      };
+      ctrlView.rerender(<ChatPane {...ctrlProps} queue={[refusedCtrlItem]} />);
+      const ctrlRow = screen.getByTestId(`queued-prompt-item-${ctrlItem.id}`);
+      expect(within(ctrlRow).getByRole("status")).toHaveTextContent(
+        "Delivery refused. Remove this item before submitting a new prompt.",
       );
-      const sendNow = screen.getByTestId("queued-send-now-transient-lost");
-      expect(sendNow).toBeEnabled();
-      fireEvent.click(sendNow);
-      await waitFor(() => expect(onSendQueuedNow).toHaveBeenCalledTimes(2));
+      expect(screen.queryByTestId(`queued-hold-reason-${ctrlItem.id}`)).toBeNull();
+      expect(screen.queryByText(/Delivery unconfirmed/)).toBeNull();
+      expect(screen.getByTestId(`queued-send-now-${ctrlItem.id}`)).toBeDisabled();
+      expect(screen.getByTestId(`queued-edit-${ctrlItem.id}`)).toBeDisabled();
 
-      rerender(
+      // Subsequent re-renders keep the refusal visible rather than re-masking it as unconfirmed.
+      ctrlView.rerender(<ChatPane {...ctrlProps} queue={[refusedCtrlItem]} />);
+      expect(within(screen.getByTestId(`queued-prompt-item-${ctrlItem.id}`)).getByRole("status"))
+        .toHaveTextContent(/Delivery refused/);
+      fireEvent.click(screen.getByTestId(`queued-cancel-${ctrlItem.id}`));
+      await waitFor(() => expect(onCancelQueued).toHaveBeenCalledWith(ctrlItem.id));
+      expect(confirm).not.toHaveBeenCalled();
+      ctrlView.unmount();
+
+      // 2. apiClient refresh mode.
+      const apiTarget = "sess-lost-then-refused-api";
+      const apiItem = queuedPrompt({
+        id: "refused-api-1",
+        session_id: apiTarget,
+        hold_reason: "workspace_busy",
+        delivery_state: "pending",
+      });
+      const client = new HubApiClient({ fetchImpl: async () => new Response("{}") });
+      const transcriptSpy = vi
+        .spyOn(client, "getSessionTranscript")
+        .mockResolvedValueOnce({
+          session_id: apiTarget,
+          turns: [],
+          queue: [apiItem],
+          is_busy: true,
+        })
+        .mockResolvedValueOnce({
+          session_id: apiTarget,
+          turns: [],
+          queue: [{ ...apiItem, delivery_state: "refused", hold_reason: "workspace_busy" }],
+          is_busy: false,
+        });
+      const sendNowSpy = vi
+        .spyOn(client, "sendQueuedPromptNow")
+        .mockRejectedValueOnce(new TypeError("lost HTTP reply"));
+
+      render(
         <ChatPane
-          {...props}
-          queue={[{ ...item, delivery_state: "unconfirmed" }]}
+          agentName="ferris"
+          adapter="codex"
+          sessionId={apiTarget}
+          apiClient={client}
+          authority={{ tier: "owner", login: "owner" }}
         />,
       );
-      fireEvent.click(screen.getByTestId("queued-cancel-transient-lost"));
-      await waitFor(() => expect(onCancelQueued).toHaveBeenCalledWith("transient-lost"));
-      expect(confirm).not.toHaveBeenCalled();
+
+      fireEvent.click(await screen.findByTestId(`queued-send-now-${apiItem.id}`));
+      await waitFor(() => expect(sendNowSpy).toHaveBeenCalledTimes(1));
+      expect(await screen.findByText(/Delivery unconfirmed/)).toBeInTheDocument();
+
+      fireEvent.click(screen.getByTestId("chat-refresh-btn"));
+      await waitFor(() => expect(transcriptSpy).toHaveBeenCalledTimes(2));
+
+      const apiRow = screen.getByTestId(`queued-prompt-item-${apiItem.id}`);
+      expect(within(apiRow).getByRole("status")).toHaveTextContent(
+        "Delivery refused. Remove this item before submitting a new prompt.",
+      );
+      expect(screen.queryByTestId(`queued-hold-reason-${apiItem.id}`)).toBeNull();
+      expect(screen.queryByText(/Delivery unconfirmed/)).toBeNull();
+      expect(screen.getByTestId(`queued-send-now-${apiItem.id}`)).toBeDisabled();
+      expect(screen.getByTestId(`queued-edit-${apiItem.id}`)).toBeDisabled();
     } finally {
       confirm.mockRestore();
     }
@@ -342,7 +760,7 @@ describe("transient busy prompt holds", () => {
     const responses: PromptResponse[] = [
       {
         session_id: target,
-        status: "queued",
+        status: "delivery_failed",
         queued: true,
         delivered: false,
         delivery_stage: "held",
