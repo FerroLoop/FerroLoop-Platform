@@ -46,6 +46,7 @@ use fl_wire::identity::{
     hosted_codex_assistant_binding, parse_hosted_identity, resolve_claude_key_path,
     resolve_persona_with_source, scan_transcript_for_persona,
 };
+use fl_wire::recipient_backlog::{RecipientBacklog, collect_recipient_backlog};
 use serde_json::{Value, json};
 
 use crate::cmd::agent::{now_at, preserve_on_replace, resolve_agent};
@@ -2056,16 +2057,16 @@ pub fn run(env: &StateEnv<'_>, cmd: WireCmd) -> Result<i32, (i32, String)> {
         }
         WireCmd::Status { json } => {
             let sock = resolve_socket_path(env, None);
-            if let Ok(mut client) = LocalClient::connect(&sock, DEFAULT_LOCAL_RPC_TIMEOUT)
-                && let Ok(LocalResponse::Status(st)) = client.request(&LocalRequest::Status {
-                    include_codex_queues: true,
-                })
+            if let Ok((st, backlog)) =
+                LocalClient::status_with_recipient_backlog(&sock, DEFAULT_LOCAL_RPC_TIMEOUT)
             {
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&st).unwrap());
+                    let mut payload = serde_json::to_value(&st).unwrap();
+                    insert_recipient_backlog(&mut payload, backlog.as_deref());
+                    println!("{}", serde_json::to_string_pretty(&payload).unwrap());
                 } else {
                     println!(
-                        "daemon=active\tnode={}\thost={}\tsocket={}\tpeers={}\troutes={}\t{}{}{}{}",
+                        "daemon=active\tnode={}\thost={}\tsocket={}\tpeers={}\troutes={}\t{}{}{}{}{}",
                         st.node_id,
                         st.host,
                         st.socket_path.display(),
@@ -2075,6 +2076,7 @@ pub fn run(env: &StateEnv<'_>, cmd: WireCmd) -> Result<i32, (i32, String)> {
                         registration_diagnostics_summary(&st.registration_diagnostics),
                         pending_recipients_summary(&st.pending_recipients),
                         codex_queues_summary(&st.codex_queues),
+                        recipient_backlog_summary(backlog.as_deref()),
                     );
                 }
                 return Ok(0);
@@ -2084,6 +2086,9 @@ pub fn run(env: &StateEnv<'_>, cmd: WireCmd) -> Result<i32, (i32, String)> {
             let route_entries: Vec<_> = routes.entries.values().cloned().collect();
             let now = now_at();
             let store = env.open_for_scope(Some(&StateScope::Workspace)).ok();
+            let backlog = store
+                .as_ref()
+                .and_then(|store| collect_recipient_backlog(store).ok());
             let mut pending_recipients = store
                 .as_ref()
                 .map(|s| fl_wire::daemon::collect_pending_recipient_summaries(s, &now))
@@ -2117,15 +2122,17 @@ pub fn run(env: &StateEnv<'_>, cmd: WireCmd) -> Result<i32, (i32, String)> {
                 if !codex_queues.is_empty() {
                     payload["codex_queues"] = serde_json::to_value(&codex_queues).unwrap();
                 }
+                insert_recipient_backlog(&mut payload, backlog.as_deref());
                 println!("{}", serde_json::to_string_pretty(&payload).unwrap());
             } else {
                 println!(
-                    "daemon=inactive\tsocket={}\troutes={}\tdispatch_diagnostics=unavailable{}{}{}",
+                    "daemon=inactive\tsocket={}\troutes={}\tdispatch_diagnostics=unavailable{}{}{}{}",
                     sock.display(),
                     route_entries.len(),
                     registration_diagnostics_summary(&routes.registration_diagnostics),
                     pending_recipients_summary(&pending_recipients),
                     codex_queues_summary(&codex_queues),
+                    recipient_backlog_summary(backlog.as_deref()),
                 );
             }
             Ok(0)
@@ -3490,6 +3497,37 @@ fn registration_diagnostics_summary(diagnostics: &[RouteRegistrationDiagnostic])
     } else {
         String::new()
     }
+}
+
+fn insert_recipient_backlog(payload: &mut Value, backlog: Option<&[RecipientBacklog]>) {
+    match backlog {
+        Some([]) => {}
+        Some(rows) => payload["recipient_backlog"] = json!(rows),
+        None => payload["recipient_backlog"] = Value::Null,
+    }
+}
+
+fn recipient_backlog_summary(backlog: Option<&[RecipientBacklog]>) -> String {
+    let Some(rows) = backlog else {
+        return "\trecipient_backlog=unavailable".into();
+    };
+    if rows.is_empty() {
+        return String::new();
+    }
+    let formatted = rows
+        .iter()
+        .map(|row| {
+            format!(
+                "{}({}:durable={},transient={})",
+                sanitize_status_inline(&row.recipient),
+                row.assignment.as_str(),
+                row.durable_count,
+                row.transient_count,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("\trecipient_backlog={formatted}")
 }
 
 fn pending_recipients_summary(pending: &[fl_wire::daemon::RecipientPendingSummary]) -> String {

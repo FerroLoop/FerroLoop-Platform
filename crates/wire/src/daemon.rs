@@ -63,6 +63,7 @@ use crate::identity::{
     hosted_codex_assistant_binding, hosted_codex_delivery_binding, normalize_persona,
 };
 use crate::peer::{DirectDeliveryProof, PeerFrame, handshake_peer_with_cursors};
+use crate::recipient_backlog::{RecipientBacklog, collect_recipient_backlog};
 use crate::ws::{MAX_FRAME_PAYLOAD, WsError, WsOpcode, WsStream};
 
 #[cfg(test)]
@@ -342,6 +343,7 @@ pub enum LocalRequest {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         include_codex_queues: bool,
     },
+    RecipientBacklog,
     Shutdown,
 }
 
@@ -652,10 +654,21 @@ pub enum LocalResponse {
     RouteUnregistered,
     Subscribed,
     Status(DaemonStatus),
+    RecipientBacklog {
+        rows: Vec<RecipientBacklog>,
+    },
     ShuttingDown,
     Error {
         message: String,
     },
+}
+
+#[derive(Serialize, Deserialize)]
+struct LocalStatusResponse {
+    #[serde(flatten)]
+    response: LocalResponse,
+    #[serde(default)]
+    recipient_backlog_supported: bool,
 }
 
 /// The daemon always uses this typed response once it accepts AckWorkspaceReceipt.
@@ -989,6 +1002,34 @@ impl LocalClient {
         }
     }
 
+    pub fn status_with_recipient_backlog(
+        socket_path: &Path,
+        timeout: Duration,
+    ) -> Result<(DaemonStatus, Option<Vec<RecipientBacklog>>), String> {
+        let mut client = Self::connect(socket_path, timeout).map_err(|error| error.to_string())?;
+        let reply: LocalStatusResponse = client.request_response(&LocalRequest::Status {
+            include_codex_queues: true,
+        })?;
+        let status = match reply.response {
+            LocalResponse::Status(status) => status,
+            LocalResponse::Error { message } => return Err(message),
+            _ => return Err("invalid daemon status response".into()),
+        };
+        let backlog = if reply.recipient_backlog_supported {
+            Self::connect(socket_path, timeout)
+                .ok()
+                .and_then(
+                    |mut client| match client.request(&LocalRequest::RecipientBacklog) {
+                        Ok(LocalResponse::RecipientBacklog { rows }) => Some(rows),
+                        _ => None,
+                    },
+                )
+        } else {
+            None
+        };
+        Ok((status, backlog))
+    }
+
     /// None is a definitive rejection of the new operation by a legacy
     /// daemon. This operation never uses the generic error response after
     /// decoding, and transport errors leave a write unconfirmed.
@@ -1015,7 +1056,10 @@ impl LocalClient {
         }
     }
 
-    fn request_response(&mut self, req: &LocalRequest) -> Result<LocalResponse, String> {
+    fn request_response<T: serde::de::DeserializeOwned>(
+        &mut self,
+        req: &LocalRequest,
+    ) -> Result<T, String> {
         let mut line = serde_json::to_string(req).map_err(|e| e.to_string())?;
         line.push('\n');
         self.writer
@@ -6303,6 +6347,15 @@ where
                     None,
                 )
             }
+            LocalRequest::RecipientBacklog => {
+                let response = match collect_recipient_backlog(self.store.as_ref()) {
+                    Ok(rows) => LocalResponse::RecipientBacklog { rows },
+                    Err(error) => LocalResponse::Error {
+                        message: format!("cannot read recipient backlog: {error}"),
+                    },
+                };
+                (response, None)
+            }
             LocalRequest::Shutdown => {
                 self.shutdown.store(true, Ordering::SeqCst);
                 (LocalResponse::ShuttingDown, None)
@@ -7417,7 +7470,15 @@ where
         }
     };
     let (resp, sub_rx) = inner.handle_local_request_with_peer(req, peer_cred);
-    if writeln!(writer, "{}", serde_json::to_string(&resp).unwrap()).is_err() {
+    let response = if matches!(resp, LocalResponse::Status(_)) {
+        serde_json::to_string(&LocalStatusResponse {
+            response: resp,
+            recipient_backlog_supported: true,
+        })
+    } else {
+        serde_json::to_string(&resp)
+    };
+    if writeln!(writer, "{}", response.unwrap()).is_err() {
         return;
     }
     let _ = writer.flush();
@@ -11949,6 +12010,32 @@ mod tests {
         assert_eq!(
             rig.inner.store.list_wire_receipts(&later.id).unwrap()[0].attempts,
             0
+        );
+    }
+
+    #[test]
+    fn recipient_backlog_rpc_reads_without_acknowledging() {
+        let (_tmp, inner) = fault_rig();
+        let (message, receipts) = inner.store.send_wire(mail("owner", "fixture")).unwrap();
+        let request = serde_json::from_str(r#"{"op":"recipient_backlog"}"#).unwrap();
+        let (response, subscription) = inner.handle_local_request(request);
+        assert!(subscription.is_none());
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            serde_json::json!({
+                "status": "recipient_backlog",
+                "rows": [{
+                    "recipient": "owner",
+                    "recipient_id": receipts[0].recipient_id,
+                    "assignment": "reserved",
+                    "durable_count": 1,
+                    "transient_count": 0
+                }]
+            })
+        );
+        assert_eq!(
+            inner.store.list_wire_receipts(&message.id).unwrap(),
+            receipts
         );
     }
 
