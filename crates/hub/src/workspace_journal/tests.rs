@@ -13497,3 +13497,425 @@ fn reuse_766_promoted_a_and_fresh_b_transcripts_stay_independent() {
         assert!(hub.session_in_flight_unconfirmed_for_adapter(THREAD, Some("grok")));
     }
 }
+
+#[test]
+fn reuse_766_promotion_onto_existing_native_flight_preserves_baselines_and_uncertainty() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let idle_turns = |count: usize| -> Vec<crate::TranscriptTurn> {
+        (0..count)
+            .map(|index| crate::TranscriptTurn {
+                index,
+                role: if index + 1 == count {
+                    "assistant".into()
+                } else {
+                    "user".into()
+                },
+                content: format!("turn-{index}"),
+                thinking: None,
+                tool_calls: vec![],
+                created_at: None,
+            })
+            .collect()
+    };
+    let two_idle = idle_turns(2);
+    let three_idle = idle_turns(3);
+
+    // 1) Baseline preservation: concrete (THREAD, Some("grok")) has baseline 2 (idle), while
+    //    pinned placeholder ("grok-spark", Some("grok")) has baseline 0 (busy) pinned to THREAD.
+    //    Empty-ID Send Now promotes "grok-spark" onto (THREAD, Some("grok")) without lowering
+    //    the baseline or OR-ing baseline_busy.
+    for (placeholder_baseline, placeholder_busy) in [(0usize, true), (2usize, true)] {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        hub.mark_session_in_flight_from_observation_for_adapter_with_origin(
+            THREAD,
+            Some(&two_idle),
+            Some("grok"),
+            crate::FlightOrigin::concrete(Some("spark".into())),
+        );
+        hub.mark_session_in_flight_from_observation_for_adapter_with_origin(
+            "grok-spark",
+            Some(&[]),
+            Some("grok"),
+            crate::FlightOrigin::placeholder(Some("spark".into())),
+        );
+        {
+            let mut guard = hub.prompt_queues.lock().unwrap();
+            let placeholder = guard
+                .in_flight
+                .get_exact_mut(&("grok-spark".into(), Some("grok".into())))
+                .unwrap();
+            placeholder.origin.pin_first_native(THREAD);
+            placeholder.baseline_turn_count = Some(placeholder_baseline);
+            placeholder.baseline_busy = placeholder_busy;
+        }
+
+        let _d = api::stub_direct_delivery_success();
+        api::reset_direct_delivery_calls();
+        r3_grok(&hub, "");
+        crate::discovery::invalidate_route_discovery_cache();
+        let send_now = post(&hub, "grok:spark", true, false);
+        assert_eq!(send_now["delivered"], true, "{send_now}");
+        assert_eq!(api::direct_delivery_calls(), 1);
+
+        {
+            let guard = hub.prompt_queues.lock().unwrap();
+            let dest = guard
+                .in_flight
+                .get_for_adapter(THREAD, Some("grok"))
+                .expect("existing concrete flight must remain on (THREAD, Some(\"grok\"))");
+            assert!(dest.origin.is_concrete());
+            assert_eq!(dest.origin.owner_persona(), Some("spark"));
+            assert_eq!(dest.baseline_turn_count, Some(2));
+            assert!(!dest.baseline_busy);
+            assert!(!dest.unknown_overridden);
+            assert!(!dest.require_observed_completion);
+
+            let fresh = guard
+                .in_flight
+                .get_for_adapter("grok-spark", Some("grok"))
+                .expect("fresh empty-ID Send Now must be tracked on grok-spark");
+            assert!(fresh.origin.is_placeholder());
+            assert_eq!(fresh.origin.placeholder_first_native(), None);
+        }
+
+        assert!(
+            hub.is_session_busy_for_prompt_for_adapter(
+                THREAD,
+                Some(&two_idle),
+                None,
+                None,
+                Some("grok"),
+                true,
+            ),
+            "existing 2 idle turns must not clear merged concrete flight (placeholder_baseline={placeholder_baseline})"
+        );
+        {
+            let guard = hub.prompt_queues.lock().unwrap();
+            assert!(
+                guard
+                    .in_flight
+                    .get_for_adapter(THREAD, Some("grok"))
+                    .is_some(),
+                "2 idle turns must leave (THREAD, Some(\"grok\")) in flight"
+            );
+        }
+
+        assert!(
+            !hub.is_session_busy_for_prompt_for_adapter(
+                THREAD,
+                Some(&three_idle),
+                None,
+                None,
+                Some("grok"),
+                true,
+            ),
+            "a 3-turn idle transcript must clear merged concrete flight"
+        );
+        {
+            let guard = hub.prompt_queues.lock().unwrap();
+            assert!(
+                guard
+                    .in_flight
+                    .get_for_adapter(THREAD, Some("grok"))
+                    .is_none(),
+                "3 idle turns must clear (THREAD, Some(\"grok\"))"
+            );
+        }
+    }
+
+    // 2a) Uncertainty overlap: existing concrete (THREAD, Some("grok")) flight is unconfirmed
+    //     (None baseline / direct_unconfirmed), while pinned placeholder ("grok-spark", Some("grok"))
+    //     has baseline_turn_count = Some(0) pinned to THREAD.
+    {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        {
+            let decision = hub.admit_direct_prompt_with_codex_alias(
+                THREAD,
+                THREAD,
+                None,
+                &[],
+                Some("grok"),
+                false,
+                false,
+                false,
+                crate::DirectPromptActivity::Idle,
+                crate::DirectPromptInput {
+                    queue_target: None,
+                    claude_terminal: false,
+                    claude_binding: None,
+                    intended_vendor: Some("grok".into()),
+                    empty_id_placeholder: false,
+                    pinned_native_session: true,
+                    intended_codex_thread_id: None,
+                    codex_registration: None,
+                    persona: Some("spark".into()),
+                    prompt: "uncertain concrete".into(),
+                    effective_body: "uncertain concrete".into(),
+                    by: "owner".into(),
+                    attachments: vec![],
+                },
+            );
+            let crate::DirectPromptDecision::Dispatch(claim) = decision else {
+                panic!("concrete direct dispatch must be admitted");
+            };
+            drop(claim);
+        }
+        hub.mark_session_in_flight_from_observation_for_adapter_with_origin(
+            "grok-spark",
+            Some(&[]),
+            Some("grok"),
+            crate::FlightOrigin::placeholder(Some("spark".into())),
+        );
+        {
+            let mut guard = hub.prompt_queues.lock().unwrap();
+            let placeholder = guard
+                .in_flight
+                .get_exact_mut(&("grok-spark".into(), Some("grok".into())))
+                .unwrap();
+            placeholder.origin.pin_first_native(THREAD);
+            assert_eq!(placeholder.baseline_turn_count, Some(0));
+        }
+
+        let _d = api::stub_direct_delivery_success();
+        api::reset_direct_delivery_calls();
+        r3_grok(&hub, "");
+        crate::discovery::invalidate_route_discovery_cache();
+        let send_now = post(&hub, "grok:spark", true, false);
+        assert_eq!(send_now["delivered"], true, "{send_now}");
+        assert_eq!(api::direct_delivery_calls(), 1);
+
+        {
+            let guard = hub.prompt_queues.lock().unwrap();
+            let dest = guard
+                .in_flight
+                .get_for_adapter(THREAD, Some("grok"))
+                .expect("merged concrete flight must remain on (THREAD, Some(\"grok\"))");
+            assert!(dest.origin.is_concrete());
+            assert!(dest.unknown_overridden);
+            assert!(dest.require_observed_completion);
+            assert_eq!(dest.baseline_turn_count, None);
+            assert!(!dest.baseline_busy);
+            assert!(dest.direct_unconfirmed.is_some());
+        }
+        assert!(hub.is_session_busy_for_prompt_for_adapter(
+            THREAD,
+            Some(&three_idle),
+            None,
+            None,
+            Some("grok"),
+            true,
+        ));
+        assert!(
+            hub.prompt_queues
+                .lock()
+                .unwrap()
+                .in_flight
+                .get_for_adapter(THREAD, Some("grok"))
+                .is_some(),
+            "idle transcript observation must not clear uncertain merged flight"
+        );
+    }
+
+    // 2b) Vice versa: existing concrete (THREAD, Some("grok")) flight has baseline_turn_count =
+    //     Some(0), while pinned placeholder ("grok-spark", Some("grok")) is unconfirmed (None
+    //     baseline / direct_unconfirmed) pinned to THREAD.
+    {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        hub.mark_session_in_flight_from_observation_for_adapter_with_origin(
+            THREAD,
+            Some(&[]),
+            Some("grok"),
+            crate::FlightOrigin::concrete(Some("spark".into())),
+        );
+        {
+            let decision = hub.admit_direct_prompt_with_codex_alias(
+                "grok-spark",
+                "grok:spark",
+                None,
+                &[],
+                Some("grok"),
+                false,
+                false,
+                false,
+                crate::DirectPromptActivity::Idle,
+                crate::DirectPromptInput {
+                    queue_target: None,
+                    claude_terminal: false,
+                    claude_binding: None,
+                    intended_vendor: Some("grok".into()),
+                    empty_id_placeholder: true,
+                    pinned_native_session: false,
+                    intended_codex_thread_id: None,
+                    codex_registration: None,
+                    persona: Some("spark".into()),
+                    prompt: "uncertain placeholder".into(),
+                    effective_body: "uncertain placeholder".into(),
+                    by: "owner".into(),
+                    attachments: vec![],
+                },
+            );
+            let crate::DirectPromptDecision::Dispatch(claim) = decision else {
+                panic!("placeholder direct dispatch must be admitted");
+            };
+            drop(claim);
+        }
+        {
+            let mut guard = hub.prompt_queues.lock().unwrap();
+            let placeholder = guard
+                .in_flight
+                .get_exact_mut(&("grok-spark".into(), Some("grok".into())))
+                .unwrap();
+            placeholder.origin.pin_first_native(THREAD);
+            assert_eq!(placeholder.baseline_turn_count, None);
+            assert!(placeholder.direct_unconfirmed.is_some());
+        }
+
+        let _d = api::stub_direct_delivery_success();
+        api::reset_direct_delivery_calls();
+        r3_grok(&hub, "");
+        crate::discovery::invalidate_route_discovery_cache();
+        let send_now = post(&hub, "grok:spark", true, false);
+        assert_eq!(send_now["delivered"], true, "{send_now}");
+        assert_eq!(api::direct_delivery_calls(), 1);
+
+        {
+            let guard = hub.prompt_queues.lock().unwrap();
+            let dest = guard
+                .in_flight
+                .get_for_adapter(THREAD, Some("grok"))
+                .expect("merged concrete flight must remain on (THREAD, Some(\"grok\"))");
+            assert!(dest.origin.is_concrete());
+            assert!(dest.unknown_overridden);
+            assert!(dest.require_observed_completion);
+            assert_eq!(dest.baseline_turn_count, None);
+            assert!(!dest.baseline_busy);
+            assert!(dest.direct_unconfirmed.is_some());
+        }
+        assert!(hub.is_session_busy_for_prompt_for_adapter(
+            THREAD,
+            Some(&three_idle),
+            None,
+            None,
+            Some("grok"),
+            true,
+        ));
+        assert!(
+            hub.prompt_queues
+                .lock()
+                .unwrap()
+                .in_flight
+                .get_for_adapter(THREAD, Some("grok"))
+                .is_some(),
+            "idle transcript observation must not clear vice-versa uncertain merged flight"
+        );
+    }
+
+    // 2c) CodexUnconfirmed (even without direct_unconfirmed) and codex_completion vs
+    //     require_observed_completion overlap both trip unknown_overridden and clear
+    //     codex_completion so completion cursors cannot bypass the fence.
+    {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        hub.mark_codex_dispatch_unconfirmed_with_origin(
+            THREAD,
+            crate::UnconfirmedOrigin::Queued,
+            crate::FlightOrigin::concrete(Some("spark".into())),
+        );
+        hub.mark_session_in_flight_from_observation_for_adapter_with_origin(
+            "codex-spark",
+            Some(&[]),
+            Some("codex"),
+            crate::FlightOrigin::placeholder(Some("spark".into())),
+        );
+        {
+            let mut guard = hub.prompt_queues.lock().unwrap();
+            guard
+                .in_flight
+                .get_exact_mut(&("codex-spark".into(), Some("codex".into())))
+                .unwrap()
+                .origin
+                .pin_first_native(THREAD);
+        }
+        hub.mark_session_in_flight_from_observation_for_adapter_with_origin(
+            "codex-spark",
+            Some(&[]),
+            Some("codex"),
+            crate::FlightOrigin::placeholder(Some("spark".into())),
+        );
+        {
+            let guard = hub.prompt_queues.lock().unwrap();
+            let dest = guard
+                .in_flight
+                .get_for_adapter(THREAD, Some("codex"))
+                .expect("CodexUnconfirmed flight must remain on (THREAD, Some(\"codex\"))");
+            assert!(dest.unknown_overridden);
+            assert!(dest.require_observed_completion);
+            assert_eq!(dest.baseline_turn_count, None);
+            assert_eq!(
+                dest.dispatch,
+                crate::ObservedPromptDispatch::CodexUnconfirmed
+            );
+            assert!(dest.codex_completion.is_none());
+        }
+        assert!(hub.is_session_busy_for_prompt_for_adapter(
+            THREAD,
+            Some(&three_idle),
+            None,
+            None,
+            Some("codex"),
+            true,
+        ));
+    }
+    {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        hub.mark_codex_prompt_in_flight_with_origin(
+            THREAD,
+            crate::prompt_completion::Completion::queued(None, "concrete", None),
+            crate::FlightOrigin::concrete(Some("spark".into())),
+        );
+        hub.mark_session_in_flight_from_observation_for_adapter_with_origin(
+            "codex-spark",
+            None,
+            Some("codex"),
+            crate::FlightOrigin::placeholder(Some("spark".into())),
+        );
+        {
+            let mut guard = hub.prompt_queues.lock().unwrap();
+            guard
+                .in_flight
+                .get_exact_mut(&("codex-spark".into(), Some("codex".into())))
+                .unwrap()
+                .origin
+                .pin_first_native(THREAD);
+        }
+        hub.mark_session_in_flight_from_observation_for_adapter_with_origin(
+            "codex-spark",
+            Some(&[]),
+            Some("codex"),
+            crate::FlightOrigin::placeholder(Some("spark".into())),
+        );
+        {
+            let guard = hub.prompt_queues.lock().unwrap();
+            let dest = guard
+                .in_flight
+                .get_for_adapter(THREAD, Some("codex"))
+                .expect("codex_completion overlap must remain on (THREAD, Some(\"codex\"))");
+            assert!(dest.unknown_overridden);
+            assert!(dest.require_observed_completion);
+            assert_eq!(dest.baseline_turn_count, None);
+            assert!(dest.codex_completion.is_none());
+        }
+        assert!(hub.is_session_busy_for_prompt_for_adapter(
+            THREAD,
+            Some(&three_idle),
+            None,
+            None,
+            Some("codex"),
+            true,
+        ));
+    }
+}

@@ -6125,18 +6125,34 @@ impl HubState {
             let promoted_adapter = old_key.1.clone().or_else(|| adapter_scope.clone());
             let dest_key = (pinned_native.clone(), promoted_adapter.clone());
             if let Some(dest) = guard.in_flight.get_exact_mut(&dest_key) {
+                let uncertain_overlap = dest.has_dispatch_uncertainty()
+                    || promoted.has_dispatch_uncertainty()
+                    || dest.dispatch == ObservedPromptDispatch::CodexUnconfirmed
+                    || promoted.dispatch == ObservedPromptDispatch::CodexUnconfirmed
+                    || dest.unwind_queue_keys.is_some()
+                    || promoted.unwind_queue_keys.is_some()
+                    || (dest.codex_completion.is_some()
+                        && promoted.require_observed_completion
+                        && promoted.codex_completion.is_none())
+                    || (promoted.codex_completion.is_some()
+                        && dest.require_observed_completion
+                        && dest.codex_completion.is_none());
+                let (merged_baseline, merged_busy) =
+                    match (dest.baseline_turn_count, promoted.baseline_turn_count) {
+                        (Some(existing), Some(incoming)) => match existing.cmp(&incoming) {
+                            std::cmp::Ordering::Equal => {
+                                (Some(existing), dest.baseline_busy && promoted.baseline_busy)
+                            }
+                            std::cmp::Ordering::Greater => (Some(existing), dest.baseline_busy),
+                            std::cmp::Ordering::Less => (Some(incoming), promoted.baseline_busy),
+                        },
+                        _ => (None, false),
+                    };
+                dest.baseline_turn_count = merged_baseline;
+                dest.baseline_busy = merged_busy;
                 dest.origin = dest.origin.merge_overlapping(&promoted.origin);
                 dest.require_observed_completion |= promoted.require_observed_completion;
                 dest.unknown_overridden |= promoted.unknown_overridden;
-                dest.baseline_busy |= promoted.baseline_busy;
-                dest.baseline_turn_count =
-                    match (dest.baseline_turn_count, promoted.baseline_turn_count) {
-                        (Some(existing), Some(incoming)) => Some(existing.min(incoming)),
-                        (existing, incoming) => existing.or(incoming),
-                    };
-                if dest.codex_completion.is_none() {
-                    dest.codex_completion = promoted.codex_completion;
-                }
                 if (promoted.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed
                     && matches!(
                         dest.dispatch,
@@ -6150,15 +6166,21 @@ impl HubState {
                 {
                     dest.dispatch = promoted.dispatch;
                 }
-                if dest.unwind_queue_keys.is_some() || promoted.unwind_queue_keys.is_some() {
+                dest.direct_unconfirmed = dest.direct_unconfirmed.or(promoted.direct_unconfirmed);
+                if uncertain_overlap {
                     dest.require_observed_completion = true;
                     dest.unknown_overridden = true;
                     dest.unwind_queue_keys = None;
+                    dest.codex_completion = None;
+                    dest.evidence_updated_at = Instant::now();
+                } else {
+                    if !dest.unknown_overridden && dest.codex_completion.is_none() {
+                        dest.codex_completion = promoted.codex_completion;
+                    }
+                    dest.evidence_updated_at =
+                        dest.evidence_updated_at.max(promoted.evidence_updated_at);
                 }
-                dest.direct_unconfirmed = dest.direct_unconfirmed.or(promoted.direct_unconfirmed);
                 dest.dispatched_at_ms = dest.dispatched_at_ms.max(promoted.dispatched_at_ms);
-                dest.evidence_updated_at =
-                    dest.evidence_updated_at.max(promoted.evidence_updated_at);
             } else {
                 guard
                     .in_flight
