@@ -1146,6 +1146,9 @@ interface UnconfirmedQueuedPromptGuard {
   priorItem?: QueuedOperatorPrompt;
   priorQueue?: QueuedOperatorPrompt[];
   priorEpoch?: string;
+  responseItem?: QueuedOperatorPrompt;
+  responseQueue?: QueuedOperatorPrompt[];
+  responseEpoch?: string;
   apiClient?: HubApiClient;
   recordedAtSeq: number;
 }
@@ -1244,9 +1247,23 @@ function resolveUnconfirmedGuard(
       isFreshQueueSnapshot = opts.observed && opts.observationStartedSeq > guard.recordedAtSeq;
       isFreshItem = Boolean(item && isFreshQueueSnapshot);
     } else {
-      const epochChanged = Boolean(opts.observed && guard.priorEpoch && opts.epoch && opts.epoch !== guard.priorEpoch);
-      isFreshQueueSnapshot = opts.observed && (opts.queue !== guard.priorQueue || epochChanged);
-      isFreshItem = Boolean(item && isFreshQueueSnapshot && (item !== guard.priorItem || epochChanged));
+      const hasRecordedEpoch =
+        guard.priorEpoch !== undefined || guard.responseEpoch !== undefined;
+      const epochChanged = Boolean(
+        opts.observed &&
+          opts.epoch &&
+          hasRecordedEpoch &&
+          opts.epoch !== guard.priorEpoch &&
+          opts.epoch !== guard.responseEpoch,
+      );
+      isFreshQueueSnapshot =
+        opts.observed &&
+        ((opts.queue !== guard.priorQueue && opts.queue !== guard.responseQueue) || epochChanged);
+      isFreshItem = Boolean(
+        item &&
+          isFreshQueueSnapshot &&
+          ((item !== guard.priorItem && item !== guard.responseItem) || epochChanged),
+      );
     }
   } else if (
     opts.internalObservation &&
@@ -3108,11 +3125,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       ...preAttemptGuard,
       ...(Array.isArray(res?.queue)
         ? {
-            priorQueue: res.queue,
-            priorItem: res.queue.find((queued) => queued.id === promptId),
+            responseQueue: res.queue,
+            responseItem: res.queue.find((queued) => queued.id === promptId),
           }
         : {}),
-      ...(typeof res?.queue_epoch === "string" ? { priorEpoch: res.queue_epoch } : {}),
+      ...(typeof res?.queue_epoch === "string" ? { responseEpoch: res.queue_epoch } : {}),
     });
     const codexSendNow = adapter === "codex" && authority?.tier !== "peer";
     let response: PromptResponse | undefined;

@@ -1323,8 +1323,8 @@ describe("transient busy prompt holds", () => {
       fireEvent.click(screen.getByTestId(`queued-send-now-${initialItem.id}`));
       await waitFor(() => expect(onSendQueuedNow).toHaveBeenCalledTimes(1));
 
-      // Even without queueObservationStartedSeq, anchoring priorQueue/priorItem/priorEpoch
-      // to res.queue prevents the response from retiring its own brand-new unconfirmed guard.
+      // Even without queueObservationStartedSeq, retaining responseQueue/responseItem/responseEpoch
+      // alongside priorQueue/priorItem/priorEpoch prevents the response from retiring its own guard.
       expect(await screen.findByText(/Delivery unconfirmed/)).toBeInTheDocument();
       expect(screen.queryByTestId(`queued-hold-reason-${initialItem.id}`)).toBeNull();
       expect(screen.getByTestId(`queued-send-now-${initialItem.id}`)).toBeDisabled();
@@ -1335,6 +1335,144 @@ describe("transient busy prompt holds", () => {
 
       // A later genuinely fresh controlled snapshot still retires the guard and re-enables Send Now.
       fireEvent.click(screen.getByTestId("inject-fresh-transient-hold"));
+      expect(await screen.findByTestId(`queued-hold-reason-${initialItem.id}`)).toHaveTextContent(
+        /the delivery journal is busy/,
+      );
+      expect(screen.queryByText(/Delivery unconfirmed/)).toBeNull();
+      expect(screen.getByTestId(`queued-send-now-${initialItem.id}`)).toBeEnabled();
+    },
+  );
+
+  it.each([
+    ["explicit unconfirmed", "deferred"],
+    ["legacy malformed", "deferred"],
+    ["explicit unconfirmed", "queue-only"],
+    ["legacy malformed", "queue-only"],
+  ] as const)(
+    "keeps the unconfirmed guard active in standalone controlled ChatPane when %s reply carries res.queue/res.queue_epoch and parent prop sync is %s",
+    async (replyKind, syncMode) => {
+      const slug = `${replyKind.replace(/\s+/g, "-")}-${syncMode}`;
+      const target = `sess-standalone-partial-sync-${slug}`;
+      const initialItem = queuedPrompt({
+        id: `standalone-partial-${slug}`,
+        session_id: target,
+        hold_reason: "workspace_busy",
+        delivery_state: "pending",
+      });
+      const onSendQueuedNow = vi.fn();
+
+      function Harness() {
+        const [queue, setQueue] = React.useState<QueuedOperatorPrompt[]>([initialItem]);
+        const [queueEpoch, setQueueEpoch] = React.useState<string>("epoch-1");
+        const lastResponseRef = React.useRef<PromptResponse | null>(null);
+
+        const handleSendNow = async (promptId: string): Promise<PromptResponse> => {
+          onSendQueuedNow(promptId);
+          const responseQueue: QueuedOperatorPrompt[] = [
+            { ...initialItem, hold_reason: "workspace_busy", delivery_state: "pending" },
+          ];
+          const next: PromptResponse =
+            replyKind === "explicit unconfirmed"
+              ? {
+                  session_id: target,
+                  status: "queued",
+                  queued: true,
+                  delivered: false,
+                  delivery_stage: "unconfirmed",
+                  queue: responseQueue,
+                  queue_epoch: "epoch-2",
+                  is_busy: true,
+                }
+              : ({
+                  session_id: target,
+                  status: "sent",
+                  queue: responseQueue,
+                  queue_epoch: "epoch-2",
+                  is_busy: true,
+                } as PromptResponse);
+          lastResponseRef.current = next;
+          // In "deferred" mode, neither queue nor queueEpoch is updated before resolving.
+          // In "queue-only" mode, only queue is updated while queueEpoch stays at "epoch-1".
+          if (syncMode === "queue-only" && Array.isArray(next.queue)) {
+            setQueue(next.queue);
+          }
+          return next;
+        };
+
+        return (
+          <div>
+            <button
+              type="button"
+              data-testid="adopt-response-snapshot"
+              onClick={() => {
+                const res = lastResponseRef.current;
+                if (Array.isArray(res?.queue)) setQueue(res.queue);
+                if (typeof res?.queue_epoch === "string") setQueueEpoch(res.queue_epoch);
+              }}
+            >
+              Adopt response snapshot
+            </button>
+            <button
+              type="button"
+              data-testid="inject-fresh-post-attempt-snapshot"
+              onClick={() => {
+                setQueue([
+                  { ...initialItem, hold_reason: "workspace_busy", delivery_state: "pending" },
+                ]);
+                if (syncMode === "deferred") {
+                  setQueueEpoch("epoch-3");
+                }
+              }}
+            >
+              Fresh poll
+            </button>
+            <ChatPane
+              agentName="ferris"
+              adapter="codex"
+              sessionId={target}
+              turns={[]}
+              isBusy
+              queue={queue}
+              queueEpoch={queueEpoch}
+              queueObservationCurrent
+              authority={{ tier: "owner", login: "owner" }}
+              onSendQueuedNow={handleSendNow}
+              onCancelQueued={vi.fn()}
+            />
+          </div>
+        );
+      }
+
+      render(<Harness />);
+
+      expect(screen.getByTestId(`queued-hold-reason-${initialItem.id}`)).toHaveTextContent(
+        /the delivery journal is busy/,
+      );
+      fireEvent.click(screen.getByTestId(`queued-send-now-${initialItem.id}`));
+      await waitFor(() => expect(onSendQueuedNow).toHaveBeenCalledTimes(1));
+
+      // Retaining both pre-attempt and response snapshots prevents immediate retirement
+      // when props still reflect pre-attempt queue/epoch or only res.queue with stale epoch.
+      expect(await screen.findByText(/Delivery unconfirmed/)).toBeInTheDocument();
+      expect(screen.queryByTestId(`queued-hold-reason-${initialItem.id}`)).toBeNull();
+      expect(screen.getByTestId(`queued-diagnostics-${initialItem.id}`)).toHaveTextContent(
+        "Unconfirmed.",
+      );
+      expect(screen.getByTestId(`queued-send-now-${initialItem.id}`)).toBeDisabled();
+      expect(screen.getByTestId(`queued-edit-${initialItem.id}`)).toBeDisabled();
+
+      fireEvent.click(screen.getByTestId(`queued-send-now-${initialItem.id}`));
+      expect(onSendQueuedNow).toHaveBeenCalledTimes(1);
+
+      // Later adopting the response's own queue and queue_epoch also must NOT retire the guard.
+      fireEvent.click(screen.getByTestId("adopt-response-snapshot"));
+      expect(screen.getByText(/Delivery unconfirmed/)).toBeInTheDocument();
+      expect(screen.queryByTestId(`queued-hold-reason-${initialItem.id}`)).toBeNull();
+      expect(screen.getByTestId(`queued-send-now-${initialItem.id}`)).toBeDisabled();
+      expect(screen.getByTestId(`queued-edit-${initialItem.id}`)).toBeDisabled();
+
+      // A genuinely fresh post-attempt snapshot retires the guard and re-enables Send Now.
+      fireEvent.click(screen.getByTestId("inject-fresh-post-attempt-snapshot"));
       expect(await screen.findByTestId(`queued-hold-reason-${initialItem.id}`)).toHaveTextContent(
         /the delivery journal is busy/,
       );
