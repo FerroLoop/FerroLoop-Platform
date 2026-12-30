@@ -3327,6 +3327,28 @@ impl HubState {
         );
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_in_flight_session(&self, session_key: &str) -> bool {
+        self.prompt_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight
+            .contains_key(session_key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn codex_in_flight_completion(
+        &self,
+        session_key: &str,
+    ) -> Option<Arc<prompt_completion::Completion>> {
+        self.prompt_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight
+            .get(session_key)
+            .and_then(|flight| flight.codex_completion.clone())
+    }
+
     pub(crate) fn mark_codex_prompt_in_flight(
         &self,
         session_key: &str,
