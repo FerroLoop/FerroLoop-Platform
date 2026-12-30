@@ -1,7 +1,7 @@
-# AGENTS — FerroLoop
+# AGENTS — FerroLoop Platform
 
-This is the entry point for any agent or developer working on FerroLoop (agentic orchestration
-and cross-vendor coordination platform). This is an independent GitHub repository.
+This is the entry point for any agent or developer working on FerroLoop Platform, the
+cross-vendor agent orchestration project. This is an independent GitHub repository.
 Public documentation lives in [docs/](docs/). The current-state snapshot and working notes live
 in this project's **private** working notes, reachable in a checkout of the umbrella workspace
 at `notes/` (a gitignored symlink to `Notes/FerroLoop`) and deliberately not published. Read
@@ -12,9 +12,9 @@ at `notes/` (a gitignored symlink to `Notes/FerroLoop`) and deliberately not pub
 ## Core Stack Matrix
 
 * **Language Ecosystem:** Rust. Installation is simple: install, uninstall, or install component
-  by component (cherry-pick). That goal does not imply how many binaries or other parts FerroLoop
-  has. FerroLoop is self-hosted: no cloud accounts, no mandatory external databases, and nothing
-  depends on a vendor-hosted service.
+  by component (cherry-pick). That goal does not imply how many binaries or other parts
+  FerroLoop Platform has. FerroLoop Platform is self-hosted: no cloud accounts, no mandatory
+  external databases, and nothing depends on a vendor-hosted service.
 * **Orchestration & Protocols:** Five execution adapters run attempts (`fl attempt`): `claude`,
   `codex`, `antigravity`, `muse` and `grok`. `fl mcp` keeps a project's catalog of MCP servers and
   writes it into the MCP config files of those same five CLIs; it only writes their configuration
@@ -44,8 +44,9 @@ at `notes/` (a gitignored symlink to `Notes/FerroLoop`) and deliberately not pub
 
 ## Integration Dependencies
 
-* FerroLoop coordinates external coding-agent CLIs and MCP servers. Changes to protocol schemas,
-  CLI invocation flags, or message-passing boundaries affect agent workflows across the workspace.
+* FerroLoop Platform coordinates external coding-agent CLIs and MCP servers. Changes to protocol
+  schemas, CLI invocation flags, or message-passing boundaries affect agent workflows across the
+  workspace.
 * Inter-agent messaging and task handoffs must maintain strict boundary isolation, timeout
   controls, and token-spend ceilings.
 

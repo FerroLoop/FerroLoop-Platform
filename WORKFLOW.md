@@ -1,4 +1,4 @@
-# Workflow — Project FerroLoop
+# Workflow — FerroLoop Platform
 
 Follow [AGENTS.md](AGENTS.md) for repository rules.
 

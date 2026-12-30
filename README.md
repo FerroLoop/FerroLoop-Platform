@@ -1,10 +1,10 @@
-# Agent Orchestration Platform
+# FerroLoop Platform
 
 <p align="center">
   <img src="docs/assets/ferroloop-hero.jpg" alt="Agent Orchestration Platform" width="100%" />
 </p>
 
-**Agent Orchestration Platform** by [FerroLoop](https://ferroloop.ai) gates the actions that
+**FerroLoop Platform** by [FerroLoop](https://ferroloop.ai) gates the actions that
 cost you. You declare what has to be true before a step may happen. The `fl` command checks
 those conditions against your working tree and refuses the step when a check fails.
 
@@ -79,8 +79,8 @@ building from source.
   `fl github pr`
 
 ```console
-git clone https://github.com/FerroLoop/Agent-Orchestration-Platform.git
-cd Agent-Orchestration-Platform
+git clone https://github.com/FerroLoop/FerroLoop-Platform.git
+cd FerroLoop-Platform
 cargo build --release          # the binary is target/release/fl
 (cd ui && npm install && npm run build)   # optional: FerroDeck bundle, ui/dist/
 ```
