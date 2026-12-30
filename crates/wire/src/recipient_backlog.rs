@@ -1,10 +1,13 @@
 //! Read-only diagnostics for the owners of unacknowledged Wire receipts.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use fl_core::agent::{AgentRecord, AgentStatus, RegistryEventKind};
 use fl_core::at::At;
-use fl_core::ferrowire::{DeliveryReceipt, WireFilter, WireMessage, fallback_agent_iri};
+use fl_core::ferrowire::{
+    DeliveryReceipt, WireDeliveryAdmission, WireFilter, WireMessage, fallback_agent_iri,
+};
 use fl_core::iri::Iri;
 use fl_core::store::{AgentRegistry, MessageStore, StoreError};
 use serde::{Deserialize, Serialize};
@@ -63,7 +66,8 @@ impl AssignmentHistory {
             }
             AgentStatus::Active => {
                 if let Some(retired_at) = self.retired_at.take() {
-                    self.resumed_at = (retired_at < at).then(|| at.clone());
+                    self.ambiguous |= retired_at >= at;
+                    self.resumed_at = Some(at.clone());
                 }
             }
         }
@@ -71,14 +75,38 @@ impl AssignmentHistory {
         self.last_status = Some(status);
     }
 
-    fn predates_current_assignment(&self, agent: &AgentRecord, created_at: &At) -> bool {
-        !self.ambiguous
-            && self.last_status == Some(AgentStatus::Active)
-            && self.last_at.as_ref() == Some(&agent.updated_at)
-            && self
-                .resumed_at
+    fn classify_active(
+        &self,
+        agent: &AgentRecord,
+        envelope_at: &At,
+        locally_admitted_at: Option<&At>,
+    ) -> RecipientAssignment {
+        if self.ambiguous
+            || self.last_status == Some(AgentStatus::Retired)
+            || self
+                .last_at
                 .as_ref()
-                .is_some_and(|since| created_at < since)
+                .is_some_and(|last_at| last_at != &agent.updated_at)
+        {
+            return RecipientAssignment::Unresolved;
+        }
+        let Some(resumed_at) = &self.resumed_at else {
+            return RecipientAssignment::Active;
+        };
+        if let Some(admitted_at) = locally_admitted_at {
+            return match admitted_at.cmp(resumed_at) {
+                Ordering::Less => RecipientAssignment::PriorAssignment,
+                Ordering::Equal => RecipientAssignment::Unresolved,
+                Ordering::Greater => RecipientAssignment::Active,
+            };
+        }
+
+        // Peer envelopes retain a remote clock. They can identify receipts whose
+        // age needs an operator's attention, but cannot establish prior ownership.
+        if envelope_at <= resumed_at {
+            return RecipientAssignment::Unresolved;
+        }
+        RecipientAssignment::Active
     }
 }
 
@@ -116,38 +144,76 @@ impl RecipientAssignments {
         Ok(Self { agents })
     }
 
+    /// Use a locally recorded time for this receipt's admission if one is known.
+    /// A message's envelope timestamp is never proof of admission.
     pub fn classify(
         &self,
         message: &WireMessage,
         receipt: &DeliveryReceipt,
+        locally_admitted_at: Option<&At>,
     ) -> RecipientAssignment {
         let Some(name) = normalize_persona(&receipt.recipient_name) else {
             return RecipientAssignment::Unresolved;
         };
         let reserved = matches!(name.as_str(), "owner" | "system");
-        let Some((agent, history)) = self.agents.get(&receipt.recipient_id) else {
+        let Some((agent, history)) = self.exact_agent(receipt, &name) else {
             return if reserved && receipt.recipient_id == fallback_agent_iri(&name) {
                 RecipientAssignment::Reserved
             } else {
                 RecipientAssignment::Unresolved
             };
         };
-        if name != agent.name_key {
-            return RecipientAssignment::Unresolved;
-        }
         if reserved {
             return RecipientAssignment::Reserved;
         }
         match agent.status {
             AgentStatus::Retired => RecipientAssignment::Retired,
-            AgentStatus::Active
-                if history.predates_current_assignment(agent, &message.created_at) =>
-            {
-                RecipientAssignment::PriorAssignment
+            AgentStatus::Active => {
+                history.classify_active(agent, &message.created_at, locally_admitted_at)
             }
-            AgentStatus::Active => RecipientAssignment::Active,
         }
     }
+
+    /// Require an explicit acknowledgment for an exact retired recipient, or
+    /// when the evidence cannot assign an exact recipient's older receipt.
+    /// Unresolved fallback IDs preserve their ordinary inbox behavior.
+    pub fn requires_explicit_ack(
+        &self,
+        message: &WireMessage,
+        receipt: &DeliveryReceipt,
+        locally_admitted_at: Option<&At>,
+    ) -> bool {
+        match self.classify(message, receipt, locally_admitted_at) {
+            RecipientAssignment::Retired | RecipientAssignment::PriorAssignment => true,
+            RecipientAssignment::Unresolved => normalize_persona(&receipt.recipient_name)
+                .is_some_and(|name| self.exact_agent(receipt, &name).is_some()),
+            RecipientAssignment::Active | RecipientAssignment::Reserved => false,
+        }
+    }
+
+    fn exact_agent(
+        &self,
+        receipt: &DeliveryReceipt,
+        name: &str,
+    ) -> Option<&(AgentRecord, AssignmentHistory)> {
+        self.agents
+            .get(&receipt.recipient_id)
+            .filter(|(agent, _)| agent.name_key == name)
+    }
+}
+
+/// Recover the locally stored admission time. Hosted imports bind an exact
+/// receipt. A generic marker records the local admission of the whole message.
+pub fn receipt_admission_time<'a>(
+    receipt: &DeliveryReceipt,
+    admission: &'a WireDeliveryAdmission,
+) -> Option<&'a At> {
+    (admission.message_id == receipt.message_id
+        && admission
+            .hosted
+            .as_ref()
+            .is_none_or(|proof| proof.matches(receipt) && proof.queued_at == admission.queued_at))
+    .then_some(&admission.queued_at)
 }
 
 pub fn collect_recipient_backlog(
@@ -162,9 +228,17 @@ pub fn collect_recipient_backlog(
     }
 
     let assignments = RecipientAssignments::read(store)?;
+    let admissions: BTreeMap<_, _> = store
+        .list_wire_delivery_admissions()?
+        .into_iter()
+        .map(|admission| (admission.message_id.clone(), admission))
+        .collect();
     let mut counts = BTreeMap::new();
     for item in items {
-        let assignment = assignments.classify(&item.message, &item.receipt);
+        let admitted_at = admissions
+            .get(&item.message.id)
+            .and_then(|admission| receipt_admission_time(&item.receipt, admission));
+        let assignment = assignments.classify(&item.message, &item.receipt, admitted_at);
         let (durable, transient) = counts
             .entry((
                 item.receipt.recipient_name,
@@ -252,7 +326,9 @@ mod tests {
         let (_, fallback_receipts) = store.send_wire(mail(recipient, false, 5)).unwrap();
         let original = register(&store, recipient, "original", 10, false);
         store.send_wire(mail(recipient, true, 20)).unwrap();
-        store.send_wire(mail(recipient, false, 21)).unwrap();
+        store
+            .send_wire_awaiting_daemon(mail(recipient, false, 21))
+            .unwrap();
         let (ask, _) = store
             .send_wire(SendWireArgs {
                 sender_name: recipient.into(),
@@ -283,7 +359,9 @@ mod tests {
         store
             .retire_agent(&original.id, At::from_unix_millis(30), "owner")
             .unwrap();
-        store.send_wire(mail(recipient, false, 35)).unwrap();
+        store
+            .send_wire_awaiting_daemon(mail(recipient, false, 35))
+            .unwrap();
         assert_eq!(
             count(&original.id.0, RecipientAssignment::Retired),
             Some((2, 2))
@@ -297,11 +375,15 @@ mod tests {
         register(&store, recipient, "replacement", 60, true);
         assert_eq!(
             count(&original.id.0, RecipientAssignment::PriorAssignment),
-            Some((2, 2))
+            Some((0, 2))
+        );
+        assert_eq!(
+            count(&original.id.0, RecipientAssignment::Unresolved),
+            Some((2, 1))
         );
         assert_eq!(
             count(&original.id.0, RecipientAssignment::Active),
-            Some((1, 1))
+            Some((1, 0))
         );
         assert_eq!(
             count(
@@ -319,30 +401,101 @@ mod tests {
         );
 
         let rows = collect_recipient_backlog(&store).unwrap();
-        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.len(), 5);
         let serialized = serde_json::to_string(&rows).unwrap();
         assert!(!serialized.contains("Synthetic mail"));
         assert!(!serialized.contains("Synthetic body"));
     }
 
     #[test]
-    fn ignores_a_reactivation_with_clock_order_ambiguity() {
+    fn skewed_peer_clock_does_not_prove_an_old_assignment() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = RedbStore::open(&tmp.path().join("fixture.redb")).unwrap();
+        let store = RedbStore::open(&tmp.path().join("local.redb")).unwrap();
+        let peer = RedbStore::open(&tmp.path().join("peer.redb")).unwrap();
         let name = "fixture-recipient";
         let agent = register(&store, name, "original", 10, false);
-        store.send_wire(mail(name, false, 15)).unwrap();
         store
             .retire_agent(&agent.id, At::from_unix_millis(30), "owner")
             .unwrap();
-        register(&store, name, "replacement", 25, true);
+        register(&store, name, "replacement", 40, true);
+
+        let events = store
+            .registry_events_after(0)
+            .unwrap()
+            .into_iter()
+            .map(|(_, event)| event)
+            .collect::<Vec<_>>();
+        peer.import_registry_events(&events).unwrap();
+        let (unproved, unproved_receipts) = peer.send_wire(mail(name, true, 14)).unwrap();
+        let (fresh, fresh_receipts) = peer.send_wire(mail(name, false, 15)).unwrap();
+        assert_eq!(fresh_receipts[0].recipient_id, agent.id.0);
+        store
+            .import_wire_batch(std::slice::from_ref(&unproved), &unproved_receipts)
+            .unwrap();
+        let report = store
+            .import_wire_batch_with_delivery(
+                std::slice::from_ref(&fresh),
+                &fresh_receipts,
+                Some(At::from_unix_millis(50)),
+                &[fresh.id.clone()].into(),
+            )
+            .unwrap();
+        assert!(report.hosted_delivery.contains(&fresh.id));
+
+        let assignments = RecipientAssignments::read(&store).unwrap();
+        assert!(assignments.requires_explicit_ack(&unproved, &unproved_receipts[0], None));
+        let admissions = store.list_wire_delivery_admissions().unwrap();
+        let [admission] = admissions.as_slice() else {
+            panic!("expected one admission for proved peer mail");
+        };
+        let receipt = &fresh_receipts[0];
+        let fresh_at = receipt_admission_time(receipt, admission);
+        assert_eq!(fresh_at, Some(&At::from_unix_millis(50)));
+        assert!(!assignments.requires_explicit_ack(&fresh, receipt, fresh_at));
+        assert_eq!(
+            receipt_admission_time(&unproved_receipts[0], admission),
+            None
+        );
+
+        let mismatched = DeliveryReceipt {
+            recipient_id: fallback_agent_iri(name),
+            ..receipt.clone()
+        };
+        assert_eq!(receipt_admission_time(&mismatched, admission), None);
+        assert!(!assignments.requires_explicit_ack(&fresh, &mismatched, None));
+
         let rows = collect_recipient_backlog(&store).unwrap();
-        assert!(matches!(
-            rows.as_slice(),
-            [RecipientBacklog {
-                assignment: RecipientAssignment::Active,
-                ..
-            }]
-        ));
+        assert_eq!(
+            rows.into_iter()
+                .map(|row| (row.assignment, row.durable_count, row.transient_count))
+                .collect::<Vec<_>>(),
+            [
+                (RecipientAssignment::Active, 0, 1),
+                (RecipientAssignment::Unresolved, 1, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn reactivation_with_reversed_or_tied_registry_clock_is_unresolved() {
+        for replacement_at in [25, 30] {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = RedbStore::open(&tmp.path().join("fixture.redb")).unwrap();
+            let name = "fixture-recipient";
+            let agent = register(&store, name, "original", 10, false);
+            store.send_wire(mail(name, false, 15)).unwrap();
+            store
+                .retire_agent(&agent.id, At::from_unix_millis(30), "owner")
+                .unwrap();
+            register(&store, name, "replacement", replacement_at, true);
+            let rows = collect_recipient_backlog(&store).unwrap();
+            assert!(matches!(
+                rows.as_slice(),
+                [RecipientBacklog {
+                    assignment: RecipientAssignment::Unresolved,
+                    ..
+                }]
+            ));
+        }
     }
 }
