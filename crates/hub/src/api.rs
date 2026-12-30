@@ -5867,11 +5867,12 @@ fn handle_dynamic_api_routes(
                 } else {
                     session_id.as_str()
                 };
+                let matched_session = discovered_session_target(&sessions, session_id.trim());
+                let matched_persona = matched_session.and_then(|session| session.persona.clone());
                 let resolved_session_id = if legacy.is_some() {
                     Some(canonical_id.as_str())
                 } else {
-                    discovered_session_target(&sessions, session_id.trim())
-                        .map(|session| session.id.as_str())
+                    matched_session.map(|session| session.id.as_str())
                 };
                 let confirmed_concrete_route = has_confirmed_concrete_route(
                     &saved_routes,
@@ -5943,13 +5944,17 @@ fn handle_dynamic_api_routes(
                         target_lane,
                         persona.as_deref(),
                     );
-                    let placeholder_busy = state.reconcile_persona_placeholder_flights_for_adapter(
-                        persona.as_deref(),
-                        &canonical_id,
-                        canonical_observation.as_deref(),
-                        expected_adapter,
-                        confirmed_concrete_route,
-                    );
+                    let placeholder_busy = if !is_empty_id_placeholder {
+                        state.reconcile_persona_placeholder_flights_for_adapter(
+                            matched_persona.as_deref(),
+                            &canonical_id,
+                            canonical_observation.as_deref(),
+                            expected_adapter,
+                            confirmed_concrete_route,
+                        )
+                    } else {
+                        false
+                    };
                     canonical_busy || placeholder_busy
                 };
                 let draft_persona = queue_view_persona(&session_id, persona.as_deref());
@@ -5962,6 +5967,12 @@ fn handle_dynamic_api_routes(
                     None
                 } else {
                     expected_adapter.or(explicit_draft_adapter.as_deref())
+                };
+                let queue_scope = crate::QueueDestinationScope {
+                    canonical_id: Some(canonical_id.as_str()),
+                    owner_persona: matched_persona.as_deref(),
+                    is_empty_id_placeholder,
+                    confirmed_concrete_route,
                 };
                 let (queue, is_busy, in_flight_unconfirmed) = if let Some(legacy) = legacy {
                     let view = codex_queue_read_view(
@@ -5989,6 +6000,7 @@ fn handle_dynamic_api_routes(
                             requested_is_persona,
                             has_collision,
                             resolved_adapter.is_ambiguous(),
+                            queue_scope,
                         ),
                         is_busy,
                         state.session_in_flight_unconfirmed_for_adapter_in_lane(
@@ -6169,21 +6181,13 @@ fn handle_dynamic_api_routes(
                         }),
                     );
                 }
+                let matched_persona = discovered_session_target(&sessions, session_id.trim())
+                    .and_then(|session| session.persona.clone());
                 let canonical_id = if state.session_queue(&session_id).is_empty() {
                     resolved_id.clone()
                 } else {
                     session_id.clone()
                 };
-                let queue = state.session_prompt_queue_view_for_request(
-                    &canonical_id,
-                    &session_id,
-                    draft_persona.as_deref(),
-                    authority.is_owner(),
-                    expected_adapter,
-                    requested_is_persona,
-                    has_collision,
-                    resolved_adapter.is_ambiguous(),
-                );
                 let confirmed_concrete_route = has_confirmed_concrete_route(
                     &saved_routes,
                     &sessions,
@@ -6199,6 +6203,23 @@ fn handle_dynamic_api_routes(
                         persona.as_deref(),
                         &canonical_id,
                     );
+                let queue_scope = crate::QueueDestinationScope {
+                    canonical_id: Some(resolved_id.as_str()),
+                    owner_persona: matched_persona.as_deref(),
+                    is_empty_id_placeholder,
+                    confirmed_concrete_route,
+                };
+                let queue = state.session_prompt_queue_view_for_request(
+                    &canonical_id,
+                    &session_id,
+                    draft_persona.as_deref(),
+                    authority.is_owner(),
+                    expected_adapter,
+                    requested_is_persona,
+                    has_collision,
+                    resolved_adapter.is_ambiguous(),
+                    queue_scope,
+                );
                 let target_lane = crate::FlightLane::for_placeholder(is_empty_id_placeholder);
                 let is_busy = if resolved_adapter.is_ambiguous() {
                     state.has_any_in_flight_or_active_send(&canonical_id)
@@ -6224,15 +6245,18 @@ fn handle_dynamic_api_routes(
                         target_lane,
                         persona.as_deref(),
                     );
-                    let placeholder_busy = if state.has_persona_placeholder_flight_for_adapter(
-                        persona.as_deref(),
-                        expected_adapter,
-                    ) && crate::is_concrete_native_target_with_route_proof(
-                        expected_adapter,
-                        persona.as_deref(),
-                        &resolved_id,
-                        confirmed_concrete_route,
-                    ) {
+                    let placeholder_busy = if !is_empty_id_placeholder
+                        && state.has_placeholder_flight_for_concrete_target(
+                            &resolved_id,
+                            matched_persona.as_deref(),
+                            expected_adapter,
+                        )
+                        && crate::is_concrete_native_target_with_route_proof(
+                            expected_adapter,
+                            matched_persona.as_deref(),
+                            &resolved_id,
+                            confirmed_concrete_route,
+                        ) {
                         let placeholder_turns = transcript_observation_for_adapter_from_sessions(
                             &resolved_id,
                             expected_adapter,
@@ -6242,7 +6266,7 @@ fn handle_dynamic_api_routes(
                             &mut TranscriptReads::default(),
                         );
                         state.reconcile_persona_placeholder_flights_for_adapter(
-                            persona.as_deref(),
+                            matched_persona.as_deref(),
                             &resolved_id,
                             placeholder_turns.as_deref(),
                             expected_adapter,
@@ -6602,11 +6626,29 @@ pub(crate) fn discovered_session_target<'a>(
     sessions: &'a [DiscoveredSessionSummary],
     trimmed: &str,
 ) -> Option<&'a DiscoveredSessionSummary> {
-    if let Some(matched) = sessions
-        .iter()
-        .find(|s| s.id == trimmed || s.persona.as_deref() == Some(trimmed))
-    {
-        return Some(matched);
+    let mut matched_placeholder: Option<&'a DiscoveredSessionSummary> = None;
+    for s in sessions {
+        if s.id != trimmed && s.persona.as_deref() != Some(trimmed) {
+            continue;
+        }
+        if !s.empty_id_placeholder {
+            if let Some(ph) = matched_placeholder {
+                if fl_wire::identity::canonical_vendor_id(&ph.adapter)
+                    .eq_ignore_ascii_case(fl_wire::identity::canonical_vendor_id(&s.adapter))
+                    && ph.id == s.id
+                {
+                    return Some(s);
+                }
+                continue;
+            }
+            return Some(s);
+        }
+        if matched_placeholder.is_none() {
+            matched_placeholder = Some(s);
+        }
+    }
+    if let Some(ph) = matched_placeholder {
+        return Some(ph);
     }
     if let Ok((vendor, persona)) = fl_wire::identity::parse_hosted_identity(trimmed)
         && vendor != ANTIGRAVITY_VENDOR
@@ -6841,6 +6883,7 @@ fn queued_item_canonical_id(
 struct ResolvedQueuedTarget {
     canonical_id: String,
     persona: Option<String>,
+    matched_persona: Option<String>,
     codex_legacy: Option<String>,
     expected_adapter: ResolvedSessionAdapter,
     requested_is_persona: bool,
@@ -6907,6 +6950,7 @@ fn has_confirmed_concrete_route(
         && sessions.iter().any(|session| {
             session.id == canonical_id
                 && session.source == "route"
+                && !session.empty_id_placeholder
                 && expected_adapter.is_none_or(|expected| {
                     fl_wire::identity::canonical_vendor_id(&session.adapter)
                         .eq_ignore_ascii_case(expected)
@@ -6934,6 +6978,8 @@ fn is_requested_session_persona(sessions: &[DiscoveredSessionSummary], requested
 fn resolve_queued_prompt_target(state: &HubState, requested: &str) -> ResolvedQueuedTarget {
     let snap = load_discovery_snapshot(state);
     let (sessions, saved_routes) = lookup_sessions_with_routes(&snap, state.route_files());
+    let matched_persona = discovered_session_target(&sessions, requested.trim())
+        .and_then(|session| session.persona.clone());
     let (canonical_id, persona) = resolve_session_target_in(&sessions, requested);
     let requested_is_persona = is_requested_session_persona(&sessions, requested);
     let expected_adapter = resolved_session_adapter(&sessions, requested, &canonical_id);
@@ -6961,6 +7007,7 @@ fn resolve_queued_prompt_target(state: &HubState, requested: &str) -> ResolvedQu
     ResolvedQueuedTarget {
         canonical_id,
         persona,
+        matched_persona,
         codex_legacy,
         expected_adapter,
         requested_is_persona,
@@ -7050,6 +7097,7 @@ fn filter_queue_for_request(
     requested_is_persona: bool,
     has_collision: bool,
     is_ambiguous: bool,
+    scope: crate::QueueDestinationScope<'_>,
 ) -> Vec<crate::QueuedOperatorPrompt> {
     let explicit_adapter = crate::explicit_requested_adapter(requested);
     let effective_adapter = resolved_adapter.or(explicit_adapter.as_deref());
@@ -7064,6 +7112,7 @@ fn filter_queue_for_request(
                 requested_is_persona,
                 effective_collision,
                 is_ambiguous,
+                scope,
             )
         })
         .cloned()
@@ -9296,7 +9345,9 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
             &saved_routes,
             &sessions,
             expected_adapter.as_deref(),
-            head.item_owner_persona(),
+            head.empty_id_placeholder
+                .then(|| head.item_owner_persona())
+                .flatten(),
             &canonical_id,
         );
         let canonical_is_empty_id_placeholder = !confirmed_concrete_route
@@ -9342,13 +9393,17 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
         } else {
             false
         };
-        let persona_placeholder_busy = state.reconcile_persona_placeholder_flights_for_adapter(
-            head.persona.as_deref(),
-            &canonical_id,
-            turns.as_deref(),
-            expected_adapter.as_deref(),
-            confirmed_concrete_route,
-        );
+        let persona_placeholder_busy = if !canonical_is_empty_id_placeholder {
+            state.reconcile_persona_placeholder_flights_for_adapter(
+                head.persona.as_deref(),
+                &canonical_id,
+                turns.as_deref(),
+                expected_adapter.as_deref(),
+                confirmed_concrete_route,
+            )
+        } else {
+            false
+        };
         let session_busy = canonical_busy || direct_placeholder_busy || persona_placeholder_busy;
         let pin_adapter = head.item_adapter().or(expected_adapter.as_deref());
         let pin_persona = head.item_owner_persona().or_else(|| {
@@ -9716,12 +9771,13 @@ fn handle_post_queued_prompt_send_now(
     let ResolvedQueuedTarget {
         mut canonical_id,
         persona: target_persona,
+        matched_persona,
         codex_legacy,
         expected_adapter,
         requested_is_persona,
         has_multi_adapter_collision,
         mut confirmed_concrete_route,
-        is_empty_id_placeholder: _,
+        is_empty_id_placeholder,
     } = if let Some(item) = pinned.as_ref() {
         let pinned_canonical = item
             .claude_binding
@@ -9762,6 +9818,7 @@ fn handle_post_queued_prompt_send_now(
         ResolvedQueuedTarget {
             canonical_id: pinned_canonical,
             persona: item.persona.clone(),
+            matched_persona: item.persona.clone(),
             codex_legacy: None,
             expected_adapter: adapter,
             requested_is_persona: item
@@ -9810,6 +9867,7 @@ fn handle_post_queued_prompt_send_now(
                 ResolvedQueuedTarget {
                     canonical_id: target.session_id.clone(),
                     persona: target.persona.clone(),
+                    matched_persona: target.persona.clone(),
                     codex_legacy: None,
                     expected_adapter,
                     requested_is_persona,
@@ -9831,6 +9889,12 @@ fn handle_post_queued_prompt_send_now(
     let address_legacy = codex_legacy
         .as_deref()
         .filter(|legacy| is_exact_codex_queue_request(&canonical_id, legacy, raw_session_id));
+    let initial_scope = crate::QueueDestinationScope {
+        canonical_id: Some(canonical_id.as_str()),
+        owner_persona: matched_persona.as_deref(),
+        is_empty_id_placeholder,
+        confirmed_concrete_route,
+    };
     let queued_item = state.find_queued_prompt(
         &canonical_id,
         raw_session_id,
@@ -9838,6 +9902,7 @@ fn handle_post_queued_prompt_send_now(
         expected_adapter_ref,
         requested_is_persona,
         has_multi_adapter_collision,
+        initial_scope,
         prompt_id,
     );
     if queued_item.is_none()
@@ -9870,6 +9935,7 @@ fn handle_post_queued_prompt_send_now(
                     requested_is_persona,
                     has_multi_adapter_collision,
                     false,
+                    initial_scope,
                 )
                 .iter()
                 .any(|item| item.id == prompt_id && item.retained_as_draft)
@@ -9966,6 +10032,12 @@ fn handle_post_queued_prompt_send_now(
             return queue_unavailable(&canonical_id);
         }
         let draft_persona = queue_view_persona(raw_session_id, target_persona.as_deref());
+        let claim_scope = crate::QueueDestinationScope {
+            canonical_id: Some(canonical_id.as_str()),
+            owner_persona: matched_persona.as_deref(),
+            is_empty_id_placeholder: !confirmed_concrete_route && is_empty_id_placeholder,
+            confirmed_concrete_route,
+        };
         if authority.is_owner()
             && state
                 .session_prompt_queue_view_for_request(
@@ -9977,6 +10049,7 @@ fn handle_post_queued_prompt_send_now(
                     requested_is_persona,
                     has_multi_adapter_collision,
                     false,
+                    claim_scope,
                 )
                 .iter()
                 .any(|item| item.id == prompt_id && item.retained_as_draft)
@@ -10190,6 +10263,12 @@ fn handle_post_queued_prompt_send_now(
         state.codex_queue_view_for_collision(native, legacy, has_multi_adapter_collision)
     });
     let item_adapter = item.item_adapter().or(expected_adapter_ref);
+    let response_scope = crate::QueueDestinationScope {
+        canonical_id: Some(canonical_id.as_str()),
+        owner_persona: matched_persona.as_deref(),
+        is_empty_id_placeholder: !confirmed_concrete_route && is_empty_id_placeholder,
+        confirmed_concrete_route,
+    };
     let filtered_queue = filter_queue_for_request(
         paired
             .as_ref()
@@ -10199,6 +10278,7 @@ fn handle_post_queued_prompt_send_now(
         requested_is_persona,
         has_multi_adapter_collision,
         false,
+        response_scope,
     );
     let queue = filtered_queue.as_slice();
     let raw_codex_alias = codex_legacy
@@ -10285,11 +10365,12 @@ fn handle_patch_queued_prompt(
     let ResolvedQueuedTarget {
         canonical_id,
         persona: target_persona,
+        matched_persona,
         codex_legacy,
         expected_adapter,
         requested_is_persona,
         has_multi_adapter_collision,
-        confirmed_concrete_route: _,
+        confirmed_concrete_route,
         is_empty_id_placeholder,
     } = resolve_queued_prompt_target(state, raw_session_id);
     if expected_adapter.is_ambiguous() {
@@ -10299,6 +10380,12 @@ fn handle_patch_queued_prompt(
     let address_legacy = codex_legacy
         .as_deref()
         .filter(|legacy| is_exact_codex_queue_request(&canonical_id, legacy, raw_session_id));
+    let queue_scope = crate::QueueDestinationScope {
+        canonical_id: Some(canonical_id.as_str()),
+        owner_persona: matched_persona.as_deref(),
+        is_empty_id_placeholder,
+        confirmed_concrete_route,
+    };
     let queued_item = state.find_queued_prompt(
         &canonical_id,
         raw_session_id,
@@ -10306,6 +10393,7 @@ fn handle_patch_queued_prompt(
         expected_adapter_ref,
         requested_is_persona,
         has_multi_adapter_collision,
+        queue_scope,
         prompt_id,
     );
     if queued_item.is_none()
@@ -10380,6 +10468,7 @@ fn handle_patch_queued_prompt(
         requested_is_persona,
         has_multi_adapter_collision,
         false,
+        queue_scope,
     );
     let queue = filtered_queue.as_slice();
     let mut event = json!({
@@ -10413,16 +10502,18 @@ fn handle_delete_queued_prompt(
     let ResolvedQueuedTarget {
         canonical_id,
         persona: target_persona,
+        matched_persona,
         codex_legacy,
         expected_adapter,
         requested_is_persona,
         has_multi_adapter_collision,
-        confirmed_concrete_route: _,
+        confirmed_concrete_route,
         is_empty_id_placeholder,
     } = if raw_antigravity {
         ResolvedQueuedTarget {
             canonical_id: raw_session_id.to_owned(),
             persona: None,
+            matched_persona: None,
             codex_legacy: None,
             expected_adapter: ResolvedSessionAdapter::Exact(ANTIGRAVITY_VENDOR.to_owned()),
             requested_is_persona: false,
@@ -10447,6 +10538,12 @@ fn handle_delete_queued_prompt(
     let address_legacy = codex_legacy
         .as_deref()
         .filter(|legacy| is_exact_codex_queue_request(&canonical_id, legacy, raw_session_id));
+    let queue_scope = crate::QueueDestinationScope {
+        canonical_id: Some(canonical_id.as_str()),
+        owner_persona: matched_persona.as_deref(),
+        is_empty_id_placeholder,
+        confirmed_concrete_route,
+    };
     let queued_item = if ambiguous_unscoped_delete {
         let Some(item) = state.find_unscoped_queued_prompt(raw_trimmed, prompt_id) else {
             return ambiguous_session_queue_refusal();
@@ -10460,6 +10557,7 @@ fn handle_delete_queued_prompt(
             expected_adapter_ref,
             requested_is_persona,
             has_multi_adapter_collision,
+            queue_scope,
             prompt_id,
         )
     };
@@ -10519,6 +10617,7 @@ fn handle_delete_queued_prompt(
                         requested_is_persona,
                         has_multi_adapter_collision,
                         expected_adapter.is_ambiguous(),
+                        queue_scope,
                     )),
                 )
             })
@@ -10600,6 +10699,7 @@ fn handle_delete_queued_prompt(
             requested_is_persona,
             has_multi_adapter_collision,
             false,
+            queue_scope,
         )
     });
     let mut event = json!({
@@ -13180,29 +13280,16 @@ fn handle_post_session_interrupt(
         Ok(Err(e)) => return HttpResponse::json(502, json!({ "error": e })),
         Err(e) => return HttpResponse::json(404, json!({ "error": e })),
     };
-    // The app-server acknowledges the interrupt request before the turn finishes.
-    // Keep its queue fenced until the normal completion observer proves idle.
-    if method != fl_wire::dispatcher::INTERRUPT_METHOD_NATIVE_TURN {
-        let target_lane = crate::FlightLane::for_placeholder(allow_empty_id_placeholder);
-        let has_canonical_collision = has_multi_adapter_id_collision(&sessions, &canonical_id);
-        state.clear_session_in_flight_for_adapter_in_lane(
-            &canonical_id,
-            Some(vendor),
-            target_lane,
-            persona.as_deref(),
-            !has_canonical_collision,
-        );
-        if session_id != canonical_id {
-            let has_raw_collision = has_multi_adapter_id_collision(&sessions, session_id);
-            state.clear_session_in_flight_for_adapter_in_lane(
-                session_id,
-                Some(vendor),
-                target_lane,
-                persona.as_deref(),
-                !has_raw_collision,
-            );
-        }
-    }
+    clear_in_flight_after_interrupt(
+        state,
+        &sessions,
+        session_id,
+        &canonical_id,
+        persona.as_deref(),
+        vendor,
+        method,
+        allow_empty_id_placeholder,
+    );
     let data = json!({
         "session_id": canonical_id,
         "interrupted": true,
@@ -13215,6 +13302,55 @@ fn handle_post_session_interrupt(
     event["by"] = json!(authority.actor_name());
     state.broadcast("sessions", "session.interrupted", event);
     HttpResponse::json(200, data)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn clear_in_flight_after_interrupt(
+    state: &HubState,
+    sessions: &[DiscoveredSessionSummary],
+    session_id: &str,
+    canonical_id: &str,
+    persona: Option<&str>,
+    vendor: &str,
+    method: &str,
+    allow_empty_id_placeholder: bool,
+) {
+    // The app-server acknowledges the interrupt request before the turn finishes.
+    // Keep its queue fenced until the normal completion observer proves idle.
+    if method != fl_wire::dispatcher::INTERRUPT_METHOD_NATIVE_TURN {
+        let target_lane = crate::FlightLane::for_placeholder(allow_empty_id_placeholder);
+        let has_canonical_collision = has_multi_adapter_id_collision(sessions, canonical_id);
+        state.clear_session_in_flight_for_adapter_in_lane(
+            canonical_id,
+            Some(vendor),
+            target_lane,
+            persona,
+            !has_canonical_collision,
+        );
+        if session_id != canonical_id {
+            let has_raw_collision = has_multi_adapter_id_collision(sessions, session_id);
+            let is_codex_legacy_alias = vendor.eq_ignore_ascii_case(codex_route::VENDOR_ID)
+                && session_id
+                    .strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)
+                    .is_some_and(|native| {
+                        native == canonical_id && uuid::Uuid::parse_str(native).is_ok()
+                    });
+            let secondary_lane = if is_codex_legacy_alias {
+                crate::FlightLane::Concrete
+            } else {
+                crate::FlightLane::Placeholder
+            };
+            let secondary_allow_unscoped =
+                (is_codex_legacy_alias || allow_empty_id_placeholder) && !has_raw_collision;
+            state.clear_session_in_flight_for_adapter_in_lane(
+                session_id,
+                Some(vendor),
+                secondary_lane,
+                persona,
+                secondary_allow_unscoped,
+            );
+        }
+    }
 }
 
 /// The hosted-session record for one of `keys` (or the persona), if the store has one.

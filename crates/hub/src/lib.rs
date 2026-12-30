@@ -726,30 +726,59 @@ fn flight_matches_target_lane(
     }
 }
 
+fn placeholder_flight_matches_concrete_target(
+    key: &str,
+    stored_adapter: Option<&str>,
+    flight: &InFlightPrompt,
+    canonical_native_id: &str,
+    expected_adapter: &str,
+    target_persona: Option<&str>,
+    foreign_queue: bool,
+) -> bool {
+    if flight.origin.is_concrete() {
+        return false;
+    }
+    if !stored_adapter.is_some_and(|actual| actual.eq_ignore_ascii_case(expected_adapter)) {
+        return false;
+    }
+    if let Some(first_native) = flight.origin.placeholder_first_native() {
+        return first_native == canonical_native_id;
+    }
+    let Some(persona) = target_persona.map(str::trim).filter(|p| !p.is_empty()) else {
+        return false;
+    };
+    crate::lifecycle::matches_route_placeholder(expected_adapter, Some(persona), key)
+        && flight.origin.matches_placeholder_owner(persona)
+        && (!matches!(flight.origin, FlightOrigin::Unspecified { .. }) || !foreign_queue)
+}
+
 fn flight_matches_queued_item_lane_and_persona(
     flight: &InFlightPrompt,
     flight_lane: FlightLane,
     queued_item: &QueuedOperatorPrompt,
 ) -> bool {
     let item_lane = FlightLane::for_placeholder(queued_item.empty_id_placeholder);
-    let same_persona_pinned_placeholder = flight_lane == FlightLane::Placeholder
-        && queued_item.pinned_native_id.is_some()
-        && flight.origin.placeholder_first_native() == queued_item.pinned_native_id.as_deref()
-        && queued_item
-            .item_owner_persona()
-            .is_some_and(|ip| flight.origin.matches_placeholder_owner(ip));
-    let lane_matches = flight_lane == item_lane
-        || matches!(flight.origin, FlightOrigin::Unspecified { .. })
-        || same_persona_pinned_placeholder;
-    if !lane_matches {
-        return false;
-    }
-    match (
-        flight.origin.owner_persona(),
-        queued_item.item_owner_persona(),
-    ) {
-        (Some(fp), Some(ip)) => fp.eq_ignore_ascii_case(ip),
-        _ => true,
+    match item_lane {
+        FlightLane::Concrete => match flight_lane {
+            FlightLane::Concrete => true,
+            FlightLane::Placeholder => queued_item
+                .explicit_pinned_destination()
+                .is_some_and(|dest| flight.origin.placeholder_first_native() == Some(dest)),
+        },
+        FlightLane::Placeholder => {
+            let lane_matches = flight_lane == FlightLane::Placeholder
+                || matches!(flight.origin, FlightOrigin::Unspecified { .. });
+            if !lane_matches {
+                return false;
+            }
+            match (
+                flight.origin.owner_persona(),
+                queued_item.item_owner_persona(),
+            ) {
+                (Some(fp), Some(ip)) => fp.eq_ignore_ascii_case(ip),
+                _ => true,
+            }
+        }
     }
 }
 
@@ -1042,32 +1071,20 @@ impl ScopedInFlightMap {
                 });
             }
             FlightLane::Concrete => {
-                self.concrete.retain(|(key, stored), flight| {
-                    let persona_matches = match (owner_persona, flight.origin.owner_persona()) {
-                        (Some(want), Some(actual)) => want.eq_ignore_ascii_case(actual),
-                        _ => true,
-                    };
-                    !(key == session_key && adapter_matches(stored.as_deref()) && persona_matches)
+                self.concrete.retain(|(key, stored), _| {
+                    !(key == session_key && adapter_matches(stored.as_deref()))
                 });
-                if let (Some(adapter), Some(want)) = (scope.as_deref(), owner_persona) {
+                if let Some(adapter) = scope.as_deref() {
                     self.placeholders.retain(|(key, stored), flight| {
-                        let same_persona_placeholder = stored
-                            .as_deref()
-                            .is_some_and(|actual| actual.eq_ignore_ascii_case(adapter))
-                            && crate::lifecycle::matches_route_placeholder(
-                                adapter,
-                                Some(want),
-                                key,
-                            )
-                            && flight
-                                .origin
-                                .owner_persona()
-                                .is_some_and(|actual| actual.eq_ignore_ascii_case(want))
-                            && flight
-                                .origin
-                                .placeholder_first_native()
-                                .is_none_or(|first| first == session_key);
-                        !same_persona_placeholder
+                        !placeholder_flight_matches_concrete_target(
+                            key,
+                            stored.as_deref(),
+                            flight,
+                            session_key,
+                            adapter,
+                            owner_persona,
+                            false,
+                        )
                     });
                 }
             }
@@ -2777,6 +2794,14 @@ pub(crate) fn item_matches_adapter_with_unscoped(
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct QueueDestinationScope<'a> {
+    pub canonical_id: Option<&'a str>,
+    pub owner_persona: Option<&'a str>,
+    pub is_empty_id_placeholder: bool,
+    pub confirmed_concrete_route: bool,
+}
+
 pub(crate) fn item_matches_queue_request(
     item: &QueuedOperatorPrompt,
     requested: &str,
@@ -2784,69 +2809,113 @@ pub(crate) fn item_matches_queue_request(
     requested_is_persona: bool,
     has_collision: bool,
     is_ambiguous: bool,
+    scope: QueueDestinationScope<'_>,
 ) -> bool {
     if is_ambiguous {
         return !requested_is_persona && !item.retained_as_draft;
     }
     let allow_unscoped = !has_collision;
-    if let Ok((vendor, req_persona)) = fl_wire::identity::parse_hosted_identity(requested) {
-        if !item_matches_adapter_with_unscoped(item, Some(&vendor), allow_unscoped) {
-            return false;
-        }
-        if item.retained_as_draft
+    let parsed_hosted = fl_wire::identity::parse_hosted_identity(requested).ok();
+    let trimmed = requested.trim();
+    let canonical = scope
+        .canonical_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let bare_old_native_key = parsed_hosted.is_none()
+        && item.session_id == trimmed
+        && canonical.is_some_and(|c| c != trimmed);
+    let explicit_adapter = explicit_requested_adapter(requested);
+    let item_persona = item
+        .claude_binding
+        .as_ref()
+        .map(|binding| binding.persona_name())
+        .or(item.persona.as_deref());
+    let base_matches = if let Some((vendor, req_persona)) = parsed_hosted.as_ref() {
+        if !item_matches_adapter_with_unscoped(item, Some(vendor), allow_unscoped) {
+            false
+        } else if item.retained_as_draft
             && let Some(binding) = item.claude_binding.as_ref()
         {
-            return binding.persona_name().eq_ignore_ascii_case(&req_persona);
+            binding.persona_name().eq_ignore_ascii_case(req_persona)
+        } else {
+            true
         }
-        return true;
-    }
-    let trimmed = requested.trim();
-    if requested_is_persona {
+    } else if requested_is_persona {
         if item.retained_as_draft {
             if !item_matches_adapter_with_unscoped(item, resolved_adapter, allow_unscoped) {
-                return false;
+                false
+            } else if let Some(item_persona) = item_persona {
+                item_persona.eq_ignore_ascii_case(trimmed)
+            } else {
+                true
             }
-            if let Some(item_persona) = item
-                .claude_binding
-                .as_ref()
-                .map(|binding| binding.persona_name())
-                .or(item.persona.as_deref())
-            {
-                return item_persona.eq_ignore_ascii_case(trimmed);
-            }
-            return true;
-        }
-        if has_collision {
-            if !item_matches_adapter_with_unscoped(item, resolved_adapter, false) {
-                return false;
-            }
-        } else if let Some(item_persona) = item
-            .claude_binding
-            .as_ref()
-            .map(|binding| binding.persona_name())
-            .or(item.persona.as_deref())
+        } else if has_collision {
+            item_matches_adapter_with_unscoped(item, resolved_adapter, false)
+        } else if scope.confirmed_concrete_route
+            && !item.empty_id_placeholder
+            && !bare_old_native_key
         {
+            item_matches_adapter_with_unscoped(item, resolved_adapter, allow_unscoped)
+        } else if let Some(item_persona) = item_persona {
             if item_persona.eq_ignore_ascii_case(trimmed) {
-                return true;
+                true
+            } else if !item_persona.eq_ignore_ascii_case(&item.session_id) {
+                false
+            } else {
+                item_matches_adapter_with_unscoped(item, resolved_adapter, allow_unscoped)
             }
-            if !item_persona.eq_ignore_ascii_case(&item.session_id) {
-                return false;
-            }
+        } else {
+            item_matches_adapter_with_unscoped(item, resolved_adapter, allow_unscoped)
         }
-        return item_matches_adapter_with_unscoped(item, resolved_adapter, allow_unscoped);
-    }
-    if trimmed
+    } else if trimmed
         .strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)
         .is_some_and(|native| uuid::Uuid::parse_str(native).is_ok())
     {
-        return item_matches_adapter_with_unscoped(
-            item,
-            Some(codex_route::VENDOR_ID),
-            allow_unscoped,
-        );
+        item_matches_adapter_with_unscoped(item, Some(codex_route::VENDOR_ID), allow_unscoped)
+    } else if item.retained_as_draft || has_collision {
+        item_matches_adapter_with_unscoped(item, resolved_adapter, allow_unscoped)
+    } else {
+        true
+    };
+    if !base_matches || item.retained_as_draft {
+        return base_matches;
     }
-    if item.retained_as_draft || has_collision {
-        return item_matches_adapter_with_unscoped(item, resolved_adapter, allow_unscoped);
+    let enforce_resolved_adapter = parsed_hosted.is_some()
+        || explicit_adapter.is_some()
+        || has_collision
+        || (requested_is_persona
+            && !item_persona.is_some_and(|persona| persona.eq_ignore_ascii_case(trimmed)));
+    let scope_adapter = if enforce_resolved_adapter {
+        resolved_adapter.or(explicit_adapter.as_deref())
+    } else {
+        None
+    };
+    let target_persona = parsed_hosted
+        .as_ref()
+        .map(|(_, persona)| persona.as_str())
+        .or(scope.owner_persona)
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+    let bare_exact_concrete_pin = parsed_hosted.is_none()
+        && !requested_is_persona
+        && !item.empty_id_placeholder
+        && item.explicit_pinned_destination() == Some(trimmed);
+    if bare_exact_concrete_pin {
+        return item_matches_adapter(item, scope_adapter);
+    }
+    if scope.is_empty_id_placeholder || scope.confirmed_concrete_route || target_persona.is_some() {
+        let target_canonical = (scope.confirmed_concrete_route && !bare_old_native_key)
+            .then_some(canonical)
+            .flatten();
+        if !PromptQueueState::item_applies_to_target(
+            item,
+            scope_adapter,
+            target_canonical,
+            target_persona,
+            scope.is_empty_id_placeholder,
+        ) {
+            return false;
+        }
     }
     true
 }
@@ -3486,6 +3555,7 @@ impl HubState {
         resolved_adapter: Option<&str>,
         requested_is_persona: bool,
         has_collision: bool,
+        scope: QueueDestinationScope<'_>,
         prompt_id: &str,
     ) -> Option<QueuedOperatorPrompt> {
         let guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
@@ -3503,6 +3573,7 @@ impl HubState {
                         requested_is_persona,
                         has_collision,
                         false,
+                        scope,
                     )
             })
             .cloned()
@@ -3558,6 +3629,7 @@ impl HubState {
             false,
             false,
             false,
+            QueueDestinationScope::default(),
         )
     }
 
@@ -3572,6 +3644,7 @@ impl HubState {
         requested_is_persona: bool,
         has_collision: bool,
         is_ambiguous: bool,
+        scope: QueueDestinationScope<'_>,
     ) -> Vec<QueuedOperatorPrompt> {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         guard.expire_refused_claude_drafts(Instant::now());
@@ -3588,6 +3661,7 @@ impl HubState {
                     requested_is_persona,
                     has_collision,
                     is_ambiguous,
+                    scope,
                 )
             })
             .cloned()
@@ -3878,27 +3952,38 @@ impl HubState {
                         canonical_lane,
                         item_persona.as_deref(),
                     ) || (canonical_lane == FlightLane::Concrete
-                        && effective_adapter_ref
-                            .zip(item_persona.as_deref())
-                            .is_some_and(|(adapter, persona)| {
-                                guard
-                                    .in_flight
-                                    .lane_map(FlightLane::Placeholder)
-                                    .iter()
-                                    .any(|((pkey, stored), flight)| {
-                                        stored.as_deref().is_some_and(|actual| {
-                                            actual.eq_ignore_ascii_case(adapter)
-                                        }) && crate::lifecycle::matches_route_placeholder(
-                                            adapter,
-                                            Some(persona),
-                                            pkey,
-                                        ) && flight.origin.matches_placeholder_owner(persona)
-                                            && flight
-                                                .origin
-                                                .placeholder_first_native()
-                                                .is_none_or(|first| first == canonical)
-                                    })
-                            }))
+                        && effective_adapter_ref.is_some_and(|adapter| {
+                            guard.in_flight.iter_with_lane().any(
+                                |((pkey, stored), lane, flight)| {
+                                    (lane == FlightLane::Placeholder
+                                        || (pkey != canonical
+                                            && matches!(
+                                                flight.origin,
+                                                FlightOrigin::Unspecified { .. }
+                                            )))
+                                        && {
+                                            let foreign_queue =
+                                                item_persona.as_deref().is_some_and(|persona| {
+                                                    queue_has_foreign_same_adapter_item_for_persona(
+                                                        &guard.queues,
+                                                        pkey,
+                                                        adapter,
+                                                        persona,
+                                                    )
+                                                });
+                                            placeholder_flight_matches_concrete_target(
+                                                pkey,
+                                                stored.as_deref(),
+                                                flight,
+                                                canonical,
+                                                adapter,
+                                                item_persona.as_deref(),
+                                                foreign_queue,
+                                            )
+                                        }
+                                },
+                            )
+                        }))
                 } else {
                     (codex_legacy == Some(*key)
                         && guard
@@ -4503,18 +4588,17 @@ impl HubState {
                 })
                 .collect();
             if !input.empty_id_placeholder
-                && let (Some(adapter), Some(persona)) = (effective_adapter_ref, input_persona)
-                && is_concrete_native_target_with_route_proof(
-                    Some(adapter),
-                    Some(persona),
-                    canonical.trim(),
-                    confirmed_concrete_route,
-                )
+                && let Some(adapter) = effective_adapter_ref
             {
+                let canonical_trimmed = canonical.trim();
+                let is_concrete_target = is_concrete_native_target_with_route_proof(
+                    Some(adapter),
+                    input_persona,
+                    canonical_trimmed,
+                    confirmed_concrete_route,
+                );
                 for ((key, stored), stored_lane, flight) in guard.in_flight.iter_with_lane() {
-                    if (key == canonical && stored_lane != FlightLane::Placeholder)
-                        || (key != canonical && all_keys.contains(&key.as_str()))
-                    {
+                    if key == canonical && stored_lane != FlightLane::Placeholder {
                         continue;
                     }
                     if stored_lane == FlightLane::Concrete
@@ -4522,23 +4606,28 @@ impl HubState {
                     {
                         continue;
                     }
-                    if stored
-                        .as_deref()
-                        .is_some_and(|actual| actual.eq_ignore_ascii_case(adapter))
-                        && crate::lifecycle::matches_route_placeholder(adapter, Some(persona), key)
-                        && flight.origin.matches_placeholder_owner(persona)
-                        && (!matches!(flight.origin, FlightOrigin::Unspecified { .. })
-                            || !queue_has_foreign_same_adapter_item_for_persona(
-                                &guard.queues,
-                                key,
-                                adapter,
-                                persona,
-                            ))
-                        && flight
-                            .origin
-                            .placeholder_first_native()
-                            .is_none_or(|first| first == canonical)
+                    if !is_concrete_target
+                        && flight.origin.placeholder_first_native() != Some(canonical_trimmed)
                     {
+                        continue;
+                    }
+                    let foreign_queue = input_persona.is_some_and(|persona| {
+                        queue_has_foreign_same_adapter_item_for_persona(
+                            &guard.queues,
+                            key,
+                            adapter,
+                            persona,
+                        )
+                    });
+                    if placeholder_flight_matches_concrete_target(
+                        key,
+                        stored.as_deref(),
+                        flight,
+                        canonical_trimmed,
+                        adapter,
+                        input_persona,
+                        foreign_queue,
+                    ) {
                         flights.push(flight);
                     }
                 }
@@ -5845,6 +5934,38 @@ impl HubState {
             .in_flight
             .matching_for_target(session_id, expected_adapter, target_lane, owner_persona)
             .any(|flight| flight.require_observed_completion && flight.codex_completion.is_none())
+            || (target_lane == FlightLane::Concrete
+                && canonical_adapter_scope(expected_adapter).is_some_and(|adapter| {
+                    queues
+                        .in_flight
+                        .iter_with_lane()
+                        .any(|((key, stored), lane, flight)| {
+                            (lane == FlightLane::Placeholder
+                                || (key != session_id
+                                    && matches!(flight.origin, FlightOrigin::Unspecified { .. })))
+                                && flight.require_observed_completion
+                                && flight.codex_completion.is_none()
+                                && {
+                                    let foreign_queue = owner_persona.is_some_and(|persona| {
+                                        queue_has_foreign_same_adapter_item_for_persona(
+                                            &queues.queues,
+                                            key,
+                                            &adapter,
+                                            persona,
+                                        )
+                                    });
+                                    placeholder_flight_matches_concrete_target(
+                                        key,
+                                        stored.as_deref(),
+                                        flight,
+                                        session_id,
+                                        &adapter,
+                                        owner_persona,
+                                        foreign_queue,
+                                    )
+                                }
+                        })
+                }))
     }
 
     pub(crate) fn has_any_in_flight_or_active_send(&self, session_id: &str) -> bool {
@@ -6143,7 +6264,10 @@ impl HubState {
         if flight.origin.is_concrete() {
             return false;
         }
-        if let Some(persona) = owner_persona
+        let already_pinned_to_canonical =
+            flight.origin.placeholder_first_native() == Some(canonical_native_id);
+        if !already_pinned_to_canonical
+            && let Some(persona) = owner_persona
             && (!flight.origin.matches_placeholder_owner(persona)
                 || (matches!(flight.origin, FlightOrigin::Unspecified { .. }) && foreign_queue))
         {
@@ -6185,6 +6309,7 @@ impl HubState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn has_persona_placeholder_flight_for_adapter(
         &self,
         persona: Option<&str>,
@@ -6218,6 +6343,49 @@ impl HubState {
             })
     }
 
+    pub(crate) fn has_placeholder_flight_for_concrete_target(
+        &self,
+        canonical_native_id: &str,
+        persona: Option<&str>,
+        expected_adapter: Option<&str>,
+    ) -> bool {
+        let canonical_native_id = canonical_native_id.trim();
+        let Some(adapter) = canonical_adapter_scope(expected_adapter) else {
+            return false;
+        };
+        if canonical_native_id.is_empty() {
+            return false;
+        }
+        let persona = persona.map(str::trim).filter(|p| !p.is_empty());
+        let guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .in_flight
+            .iter_with_lane()
+            .any(|((key, stored), lane, flight)| {
+                (lane == FlightLane::Placeholder
+                    || matches!(flight.origin, FlightOrigin::Unspecified { .. }))
+                    && {
+                        let foreign_queue = persona.is_some_and(|p| {
+                            queue_has_foreign_same_adapter_item_for_persona(
+                                &guard.queues,
+                                key,
+                                &adapter,
+                                p,
+                            )
+                        });
+                        placeholder_flight_matches_concrete_target(
+                            key,
+                            stored.as_deref(),
+                            flight,
+                            canonical_native_id,
+                            &adapter,
+                            persona,
+                            foreign_queue,
+                        )
+                    }
+            })
+    }
+
     pub(crate) fn reconcile_persona_placeholder_flights_for_adapter(
         &self,
         persona: Option<&str>,
@@ -6226,20 +6394,20 @@ impl HubState {
         expected_adapter: Option<&str>,
         confirmed_concrete_route: bool,
     ) -> bool {
-        let (Some(adapter), Some(persona)) = (
-            canonical_adapter_scope(expected_adapter),
-            persona.map(str::trim).filter(|p| !p.is_empty()),
-        ) else {
+        let canonical_native_id = canonical_native_id.trim();
+        let Some(adapter) = canonical_adapter_scope(expected_adapter) else {
             return false;
         };
-        if !is_concrete_native_target_with_route_proof(
-            Some(adapter.as_str()),
-            Some(persona),
-            canonical_native_id,
-            confirmed_concrete_route,
-        ) {
+        if canonical_native_id.is_empty() {
             return false;
         }
+        let persona = persona.map(str::trim).filter(|p| !p.is_empty());
+        let is_concrete_target = is_concrete_native_target_with_route_proof(
+            Some(adapter.as_str()),
+            persona,
+            canonical_native_id,
+            confirmed_concrete_route,
+        );
         let keys: BTreeSet<String> = {
             let guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
             guard
@@ -6248,18 +6416,28 @@ impl HubState {
                 .filter(|((key, stored), lane, flight)| {
                     (*lane == FlightLane::Placeholder
                         || matches!(flight.origin, FlightOrigin::Unspecified { .. }))
-                        && stored
-                            .as_deref()
-                            .is_some_and(|actual| actual.eq_ignore_ascii_case(&adapter))
-                        && crate::lifecycle::matches_route_placeholder(&adapter, Some(persona), key)
-                        && flight.origin.matches_placeholder_owner(persona)
-                        && (!matches!(flight.origin, FlightOrigin::Unspecified { .. })
-                            || !queue_has_foreign_same_adapter_item_for_persona(
-                                &guard.queues,
+                        && (is_concrete_target
+                            || flight.origin.placeholder_first_native()
+                                == Some(canonical_native_id))
+                        && {
+                            let foreign_queue = persona.is_some_and(|p| {
+                                queue_has_foreign_same_adapter_item_for_persona(
+                                    &guard.queues,
+                                    key,
+                                    &adapter,
+                                    p,
+                                )
+                            });
+                            placeholder_flight_matches_concrete_target(
                                 key,
+                                stored.as_deref(),
+                                flight,
+                                canonical_native_id,
                                 &adapter,
                                 persona,
-                            ))
+                                foreign_queue,
+                            )
+                        }
                 })
                 .map(|((key, _), _, _)| key.clone())
                 .collect()
@@ -6271,7 +6449,7 @@ impl HubState {
                 canonical_native_id,
                 observation,
                 Some(adapter.as_str()),
-                Some(persona),
+                persona,
             ) {
                 busy = true;
             }
@@ -6918,41 +7096,47 @@ impl HubState {
             existing_key = None;
         }
         // When a concrete dispatch records on `(session_key, adapter, Concrete)` and the
-        // Placeholder lane on the same key holds a same-persona Placeholder flight whose
-        // `first_native` is `None` or `Some(session_key)`, promote and merge it into the
-        // Concrete lane so no orphaned same-persona placeholder flight lingers.
+        // Placeholder lane on the same key holds a matching pinned or same-persona
+        // Placeholder flight, promote and merge it into the Concrete lane so no orphaned
+        // placeholder flight lingers on the same key.
         let promoted_same_key_placeholder = if lane == FlightLane::Concrete
             && flight_origin.is_concrete()
-            && let (Some(adapter), Some(concrete_persona)) =
-                (adapter_scope.as_deref(), flight_origin.owner_persona())
+            && let Some(adapter) = adapter_scope.as_deref()
         {
             let pkey = (
                 session_key.to_owned(),
                 Some(adapter.to_owned()),
                 FlightLane::Placeholder,
             );
-            let matches_same_persona = guard.in_flight.get_exact_key(&pkey).is_some_and(|flight| {
-                crate::lifecycle::matches_route_placeholder(
-                    adapter,
-                    Some(concrete_persona),
+            let concrete_persona = flight_origin.owner_persona();
+            let foreign_queue = concrete_persona.is_some_and(|persona| {
+                queue_has_foreign_same_adapter_item_for_persona(
+                    &guard.queues,
                     session_key,
-                ) && flight.origin.matches_placeholder_owner(concrete_persona)
-                    && flight
-                        .origin
-                        .placeholder_first_native()
-                        .is_none_or(|first| first == session_key)
+                    adapter,
+                    persona,
+                )
             });
-            matches_same_persona.then(|| {
+            let matches_same_dest = guard.in_flight.get_exact_key(&pkey).is_some_and(|flight| {
+                placeholder_flight_matches_concrete_target(
+                    session_key,
+                    Some(adapter),
+                    flight,
+                    session_key,
+                    adapter,
+                    concrete_persona,
+                    foreign_queue,
+                )
+            });
+            matches_same_dest.then(|| {
                 let mut promoted = guard
                     .in_flight
                     .remove_exact_key(&pkey)
-                    .expect("matched same-persona placeholder flight must exist");
+                    .expect("matched placeholder flight must exist");
                 promoted.origin = FlightOrigin::concrete(
-                    promoted
-                        .origin
-                        .owner_persona()
+                    concrete_persona
                         .map(str::to_owned)
-                        .or_else(|| Some(concrete_persona.to_owned())),
+                        .or_else(|| promoted.origin.owner_persona().map(str::to_owned)),
                 );
                 promoted
             })
@@ -7246,10 +7430,11 @@ impl HubState {
             && flight.codex_completion.is_none()
             && !flight.unknown_overridden
             && flight.direct_unconfirmed.is_none()
-            && match (owner_persona, flight.origin.owner_persona()) {
-                (Some(want), Some(actual)) => want.eq_ignore_ascii_case(actual),
-                _ => true,
-            }
+            && (flight_key.2 == FlightLane::Concrete
+                || match (owner_persona, flight.origin.owner_persona()) {
+                    (Some(want), Some(actual)) => want.eq_ignore_ascii_case(actual),
+                    _ => true,
+                })
         {
             flight.unwind_queue_keys = Some((canonical.to_string(), raw.to_string()));
             flight.evidence_updated_at = Instant::now();
@@ -15284,6 +15469,7 @@ mod tests {
                 context_usage: None,
                 execution_mode: None,
                 model_is_default: false,
+                empty_id_placeholder: false,
             }]
         };
         assert_eq!(spin_up(&state, &spin_up_body("ada")).status, 200);
@@ -15326,6 +15512,7 @@ mod tests {
                 context_usage: None,
                 execution_mode: None,
                 model_is_default: guess,
+                empty_id_placeholder: false,
             }]
         };
         assert_eq!(spin_up(&state, &spin_up_body("ada")).status, 200);

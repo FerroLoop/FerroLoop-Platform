@@ -45,6 +45,7 @@ fn codex_matrix_account_is_bound_to_credential_home() {
             context_usage: None,
             execution_mode: None,
             model_is_default: false,
+            empty_id_placeholder: false,
         };
         let inputs = ProbeInputs {
             path_env: String::new(),

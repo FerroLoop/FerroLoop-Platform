@@ -147,6 +147,10 @@ pub struct DiscoveredSessionSummary {
     /// The model override step ignores such a model as a live report. Never serialized.
     #[serde(skip)]
     pub model_is_default: bool,
+    /// True when this route entry is an empty-ID discovery placeholder (`{vendor}-{persona}`)
+    /// rather than a concrete native session ID. Never serialized.
+    #[serde(skip)]
+    pub empty_id_placeholder: bool,
 }
 
 /// Normalized tool invocation inside a [`TranscriptTurn`] (spec §3.2).
@@ -1534,19 +1538,9 @@ fn discover_sessions_from_routes(
                 context_usage: None,
                 execution_mode: None,
                 model_is_default: false,
+                empty_id_placeholder: is_placeholder,
             };
-            if !is_placeholder
-                && let Some(pos) = out.iter().position(|existing: &DiscoveredSessionSummary| {
-                    existing.source == "route"
-                        && existing.id == raw_id
-                        && fl_wire::identity::canonical_vendor_id(&existing.adapter)
-                            .eq_ignore_ascii_case(canonical_adapter)
-                })
-            {
-                out.insert(pos, summary);
-            } else {
-                out.push(summary);
-            }
+            out.push(summary);
         }
     }
 
@@ -1571,6 +1565,7 @@ fn discover_sessions_from_routes(
                 context_usage: None,
                 execution_mode: None,
                 model_is_default: false,
+                empty_id_placeholder: false,
             });
         }
     }
@@ -3527,6 +3522,9 @@ pub(crate) fn observe_transcript_for_adapter_from_sessions(
     };
     let mut observed_source = false;
     for s in sessions {
+        if s.empty_id_placeholder {
+            continue;
+        }
         if (s.id == trimmed || s.persona.as_deref() == Some(trimmed))
             && adapter_matches(&s.adapter)
             && let Some(ref tpath) = s.transcript_path
@@ -9904,6 +9902,7 @@ not json
                 context_usage: None,
                 execution_mode: None,
                 model_is_default: info.model_is_default,
+                empty_id_placeholder: false,
             };
         let mut overrides = std::collections::BTreeMap::from([(
             "codex:t-fixture".to_string(),
@@ -12458,6 +12457,7 @@ not json
                 context_usage: None,
                 execution_mode: None,
                 model_is_default: false,
+                empty_id_placeholder: false,
             };
             let source = crate::runtime_matrix::QuotaSource::HOST;
             let quota = (source.session)(&session, None).unwrap();
@@ -15409,6 +15409,7 @@ not json
             context_usage: None,
             execution_mode: None,
             model_is_default: false,
+            empty_id_placeholder: false,
         };
         let usage = |signals: serde_json::Value| {
             fs::write(session_dir.join("signals.json"), signals.to_string()).unwrap();

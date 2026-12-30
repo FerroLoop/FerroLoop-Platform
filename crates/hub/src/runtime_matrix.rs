@@ -1360,6 +1360,7 @@ mod tests {
             context_usage: None,
             execution_mode: None,
             model_is_default: false,
+            empty_id_placeholder: false,
         }
     }
 
