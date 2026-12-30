@@ -8409,9 +8409,14 @@ where
         && env.spawn_runtime
         && (existing_gen.is_none() || unit_not_running);
 
+    let recasting_assistant = origin != SpinUpOrigin::Remodel
+        && recast_staged_in_store
+        && previous
+            .as_ref()
+            .is_some_and(|record| codex_assistant::native(env, &record.vendor, &record.role));
     if origin != SpinUpOrigin::Remodel {
         if let Some(record) = previous.as_ref()
-            && !(recast_staged_in_store
+            && !(recasting_assistant
                 && (!record.project.eq_ignore_ascii_case(&v.project) || record.role != v.role))
             && codex_assistant::needs_recovery(env, record, &respawn_state)?
         {
@@ -8442,10 +8447,15 @@ where
                 permission_receipts: v.permission_receipts,
             });
         }
-        if v.hosted
+        if recasting_assistant {
+            codex_assistant::require_vacancy(
+                env,
+                tmux_target.as_deref().ok_or_else(codex_assistant::hold)?,
+                will_spawn,
+            )?;
+        } else if v.hosted
             && env.spawn_runtime
             && codex_assistant::native(env, &v.vendor, &v.role)
-            && !recast_staged_in_store
             && env.runtime.exists(&unit)
         {
             return Err(codex_assistant::hold());
@@ -8699,6 +8709,17 @@ where
         &mut launch,
         config_home.as_ref().map(|config| config.home.as_path()),
     );
+    if recasting_assistant && !native_supervisor {
+        if launch.is_none()
+            || !matches!(
+                admission,
+                NativeSpawnAdmission::RuntimeDefault | NativeSpawnAdmission::NativeVacant
+            )
+        {
+            return Err(codex_assistant::hold());
+        }
+        admission = NativeSpawnAdmission::NativeVacant;
+    }
     let registration = check_registration(store, &v, OwnAgent::AsIs, policy)?;
     let scoped_transfer = native_supervisor && (allocated_supervisor.is_some() || !will_spawn);
     if !scoped_transfer && !routes_prepared {
@@ -8790,6 +8811,7 @@ where
         // Only when the record named this same target: a runtime under another name (an older
         // record's session) is not the one now under this name.
         runtime_spawned: has_runtime
+            && !recasting_assistant
             && previous.as_ref().is_some_and(|r| {
                 r.runtime_spawned
                     && is_live_hosted(r)
@@ -9068,6 +9090,16 @@ where
             rstate.resume_unconfirmed_session_id = None;
             rstate.resume_launched_at_ms = None;
             save_claude_resume_state(store, &session_id, &rstate, by)?;
+        }
+        if recasting_assistant && !native_supervisor {
+            codex_assistant::verify_recast(
+                store,
+                env,
+                &mut record,
+                &respawn_state,
+                raw_spawned && survived,
+                by,
+            )?;
         }
         if !scoped_transfer
             && will_spawn
@@ -11403,11 +11435,12 @@ where
             return Err(err);
         }
     };
-    let recasting_assistant = recast_staged
-        && codex_assistant::native(env, &outgoing.vendor, &outgoing.role)
+    let recasting_assistant =
+        recast_staged && codex_assistant::native(env, &outgoing.vendor, &outgoing.role);
+    let assignment_changed = recasting_assistant
         && (!outgoing.project.eq_ignore_ascii_case(&record.project)
             || outgoing.role != record.role);
-    if !recasting_assistant && codex_assistant::needs_recovery(env, &outgoing, &respawn_state)? {
+    if !assignment_changed && codex_assistant::needs_recovery(env, &outgoing, &respawn_state)? {
         if automatic {
             let detail = codex_assistant::hold().to_string();
             save_unavailable_prerequisite(
@@ -11439,11 +11472,6 @@ where
     let before_reservation = respawn_state.clone();
     let native_supervisor =
         record.hosted && env.spawn_runtime && codex_supervisor(&record.vendor, &record.role);
-    if automatic && !native_supervisor {
-        reserve_automatic_respawn(&mut respawn_state, now)?;
-        save_hosted_respawn_state(store, &record.session_id, &respawn_state, by)?;
-    }
-
     let want_target = hosted_tmux_target(&record.vendor, &record.persona);
     let unit = env.runtime.unit(&want_target).to_string();
     // A stale `<Display>:muse` record whose old session still runs: that one Muse is the agent.
@@ -11496,11 +11524,19 @@ where
         && env.spawn_runtime
         && (existing_gen.is_none() || unit_not_running);
 
-    if recasting_assistant && will_spawn {
+    if recasting_assistant {
+        codex_assistant::require_vacancy(env, &want_target, will_spawn)?;
+        record.runtime_spawned = false;
+        record.hydration_dispatched = false;
         // The old registration was preserved in the outgoing history. The new
         // assignment must establish its own generation-bound native identity.
         record.vendor_session_id = None;
     }
+    if automatic && !native_supervisor {
+        reserve_automatic_respawn(&mut respawn_state, now)?;
+        save_hosted_respawn_state(store, &record.session_id, &respawn_state, by)?;
+    }
+
     let mut resume_decision: Option<ClaudeResumeDecision> = None;
     if record.vendor == "claude"
         && record.hosted
@@ -11695,6 +11731,12 @@ where
         &mut launch,
         config_home.as_ref().map(|config| config.home.as_path()),
     );
+    if recasting_assistant && !native_supervisor {
+        if launch.is_none() {
+            return Err(codex_assistant::hold());
+        }
+        restart_admission = NativeSpawnAdmission::NativeVacant;
+    }
     if !native_supervisor && !will_spawn && !is_claude_resume && existing_gen.is_some() {
         let _ = store.delete_state_by_key(
             &StateScope::Workspace,
@@ -12004,6 +12046,7 @@ where
         store
     } else {
         if !native_supervisor
+            && !recasting_assistant
             && will_spawn
             && let Some(prev_g) = existing_gen.as_ref()
         {
@@ -12098,6 +12141,16 @@ where
         record.updated_at_ms = now;
         persist_hosted_session(store, &record, by)?;
         return Err(err);
+    }
+    if recasting_assistant && !native_supervisor {
+        codex_assistant::verify_recast(
+            store,
+            env,
+            &mut record,
+            &respawn_state,
+            raw_spawned && !launch_died,
+            by,
+        )?;
     }
     let hydration = if resumed_existing {
         HydrationOutcome {

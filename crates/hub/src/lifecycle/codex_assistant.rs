@@ -36,9 +36,79 @@ pub(super) fn needs_recovery(
     }
     let table = RouteTable::load_for_write(Some(&env.route_files().primary()))
         .map_err(|err| LifecycleError::Store(err.to_string()))?;
-    Ok(table
+    let Some(entry) = table
         .get(&record.persona)
-        .is_some_and(|entry| entry.hosted_id.as_deref() == Some(&record.session_id)))
+        .filter(|entry| entry.hosted_id.as_deref() == Some(&record.session_id))
+    else {
+        return Ok(false);
+    };
+    // A recast leaves the predecessor registration in place until its successor
+    // registers. Only exact, ordered generation evidence rules out this launch.
+    let earlier = entry
+        .registered_hosted_launch(&record.persona)
+        .zip(record.hydration_generation.as_deref())
+        .is_some_and(|((_, registered), current)| {
+            is_valid_hydration_generation(registered)
+                && is_valid_hydration_generation(current)
+                && registered < current
+        });
+    Ok(!earlier)
+}
+
+/// A name lookup alone cannot distinguish vacancy from an unavailable Host.
+/// Keep native-only admission through spawn, even if the inventory changes.
+pub(super) fn require_vacancy(
+    env: &LifecycleEnv<'_>,
+    target: &str,
+    will_spawn: bool,
+) -> Result<(), LifecycleError> {
+    if !will_spawn
+        || env.runtime.preflight_implicit_spawn(target)? != NativeSpawnAdmission::NativeVacant
+    {
+        return Err(LifecycleError::Conflict(
+            "Codex reassignment requires a vacant native Host slot".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// A refused launch never falls back to the previous assignment's route, even
+/// if its still-valid registration is the only one saved for this persona.
+pub(super) fn verify_recast<S: StateStore>(
+    store: &S,
+    env: &LifecycleEnv<'_>,
+    record: &mut HostedSessionRecord,
+    state: &HostedRespawnState,
+    survived: bool,
+    by: &str,
+) -> Result<(), LifecycleError> {
+    if survived
+        && state
+            .exit_evidence
+            .bound_stream(record)
+            .is_some_and(|stream| {
+                Some(stream.session.as_str()) == record.host_session_id.as_deref()
+                    && env
+                        .runtime
+                        .owns_writable_host_stream(stream, &record.session_id)
+            })
+    {
+        return Ok(());
+    }
+    // A surviving CLI may already have received guidance in argv. Preserve that
+    // uncertainty so the next request cannot replay it.
+    record.runtime_spawned = survived;
+    record.hydration_dispatched = survived;
+    record.hydration_status = HydrationOutcome::from_launch(survived).status;
+    if !survived {
+        record.status = STATUS_STOPPED.into();
+        record.stop_reason = Some(STOP_REASON_RUNTIME_GONE.into());
+    }
+    record.updated_at_ms = now_ms();
+    persist_hosted_session(store, record, by)?;
+    Err(LifecycleError::Conflict(
+        "Codex reassignment did not acquire a verified writable Host stream. Check the new launch before retrying".into(),
+    ))
 }
 
 pub(super) fn hold() -> LifecycleError {

@@ -9,11 +9,29 @@ struct Host {
     inner: FakeRuntime,
     stream: StreamId,
     writable: std::cell::Cell<bool>,
+    inventory_unavailable: std::cell::Cell<bool>,
 }
 
 impl SessionRuntime for Host {
     fn separate_vendor_units(&self) -> bool {
         true
+    }
+
+    fn preflight_implicit_spawn(
+        &self,
+        target: &str,
+    ) -> Result<NativeSpawnAdmission, LifecycleError> {
+        if self.inner.launches.borrow().is_empty() {
+            return Ok(NativeSpawnAdmission::RuntimeDefault);
+        }
+        if self.inventory_unavailable.get() {
+            return Err(LifecycleError::Conflict("inventory unavailable".into()));
+        }
+        Ok(if self.exists(self.unit(target)) {
+            NativeSpawnAdmission::NativeOccupied
+        } else {
+            NativeSpawnAdmission::NativeVacant
+        })
     }
 
     fn spawn(
@@ -72,6 +90,7 @@ fn launched(test: impl FnOnce(&MemStore, &Host, &LifecycleEnv<'_>, &SpinUpReques
             epoch: SessionEpoch(7),
         },
         writable: std::cell::Cell::new(true),
+        inventory_unavailable: std::cell::Cell::new(false),
     };
     let env = LifecycleEnv {
         runtime: &host,
@@ -270,23 +289,7 @@ fn explicit_recast_of_departed_assistant_starts_a_new_assignment_without_the_old
         let reused = restart_hosted_session(store, env, SLOT, "owner").unwrap();
         assert_eq!(reused.record.vendor_session_id.as_deref(), Some(THREAD));
         host.inner.clear();
-        let old = store.agent_by_name("ada").unwrap().unwrap();
-        crate::agents::register_recast(
-            store,
-            &old,
-            RegisterAgentArgs {
-                display_name: old.display_name.clone(),
-                email: Some(old.email.clone()),
-                project: "new-project".into(),
-                role: AgentRole::Assistant,
-                extra_areas: vec![],
-                create_area: true,
-                replace: true,
-                at: stamp::now(),
-                by: "owner".into(),
-            },
-        )
-        .unwrap();
+        stage_recast(store);
         let fresh = restart_hosted_session(store, env, SLOT, "owner").unwrap();
         assert!(fresh.runtime_live);
         assert_ne!(
@@ -297,5 +300,173 @@ fn explicit_recast_of_departed_assistant_starts_a_new_assignment_without_the_old
         assert!(fresh.prompt.contains("--project new-project"));
         assert_eq!(fresh.record.vendor_session_id, None);
         assert_eq!(host.inner.launches.borrow().len(), 2);
+    });
+}
+
+fn stage_recast(store: &MemStore) {
+    let old = store.agent_by_name("ada").unwrap().unwrap();
+    crate::agents::register_recast(
+        store,
+        &old,
+        RegisterAgentArgs {
+            display_name: old.display_name.clone(),
+            email: Some(old.email.clone()),
+            project: "new-project".into(),
+            role: AgentRole::Assistant,
+            extra_areas: vec![],
+            create_area: true,
+            replace: true,
+            at: stamp::now(),
+            by: "owner".into(),
+        },
+    )
+    .unwrap();
+}
+
+fn relaunch(
+    store: &MemStore,
+    env: &LifecycleEnv<'_>,
+    req: &SpinUpRequest,
+    restart: bool,
+) -> Result<(), LifecycleError> {
+    if restart {
+        restart_hosted_session(store, env, SLOT, "owner").map(|response| {
+            assert!(response.runtime_live);
+        })
+    } else {
+        spin_up(store, env, req, "owner", Caller::Owner).map(|response| {
+            assert!(response.runtime_spawned);
+        })
+    }
+}
+
+#[test]
+fn recast_requires_verified_vacancy_and_a_new_host_launch() {
+    for restart in [true, false] {
+        for failure in ["occupied", "unknown", "refused", "read-only"] {
+            launched(|store, host, env, request, generation| {
+                let previous = restart_hosted_session(store, env, SLOT, "owner")
+                    .unwrap()
+                    .record;
+                stage_recast(store);
+                if failure != "occupied" {
+                    host.inner.clear();
+                }
+                match failure {
+                    "unknown" => host.inventory_unavailable.set(true),
+                    "refused" => host.inner.fail_windows.borrow_mut().push("codex".into()),
+                    "read-only" => host.writable.set(false),
+                    _ => (),
+                }
+                let receipt = || {
+                    store
+                        .get_state_by_key(
+                            &StateScope::Workspace,
+                            StateConcern::Runtime,
+                            &hydration_ack_slug(generation),
+                        )
+                        .unwrap()
+                        .unwrap()
+                        .head_revision
+                };
+                let before = receipt();
+                assert!(
+                    relaunch(store, env, request, restart).is_err(),
+                    "{restart} {failure}"
+                );
+                let held = get_hosted_session_by_id(store, SLOT).unwrap().unwrap();
+                if matches!(failure, "occupied" | "unknown") {
+                    assert_eq!(held, previous);
+                    assert_eq!(receipt(), before);
+                    assert!(host.inner.calls.borrow().is_empty());
+                } else {
+                    // Persisting a new generation retires old receipts. Never
+                    // restore the predecessor token or make its route eligible.
+                    assert!(held.hydration_generation.as_deref().unwrap() > generation);
+                    assert!(fence_hydration_register(store, "ada", Some(generation)).is_err());
+                    assert_eq!(held.vendor_session_id, None);
+                    assert_ne!(held.hydration_status, HydrationStatus::Confirmed);
+                    if failure == "read-only" {
+                        assert!(held.hydration_dispatched);
+                        assert!(held.runtime_spawned);
+                    } else {
+                        assert!(!held.hydration_dispatched);
+                        assert_eq!(held.status, STATUS_STOPPED);
+                    }
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn recast_child_exiting_before_registration_can_retry_past_the_predecessor_route() {
+    for restart in [true, false] {
+        launched(|store, host, env, request, generation| {
+            restart_hosted_session(store, env, SLOT, "owner").unwrap();
+            host.inner.clear();
+            stage_recast(store);
+            host.inner
+                .vanish_once_windows
+                .borrow_mut()
+                .push("codex".into());
+            assert!(relaunch(store, env, request, restart).is_err());
+            let failed = get_hosted_session_by_id(store, SLOT).unwrap().unwrap();
+            assert_eq!(failed.status, STATUS_STOPPED);
+            assert_eq!(failed.vendor_session_id, None);
+            assert!(!failed.hydration_dispatched);
+            assert!(failed.hydration_generation.as_deref().unwrap() > generation);
+            let routes = RouteTable::load_for_write(Some(&env.route_files().primary())).unwrap();
+            assert_eq!(
+                routes.get("ada").unwrap().registered_hosted_launch("ada"),
+                Some((SLOT, generation))
+            );
+            relaunch(store, env, request, restart).unwrap();
+            let fresh = get_hosted_session_by_id(store, SLOT).unwrap().unwrap();
+            assert!(fresh.hydration_generation > failed.hydration_generation);
+            assert_eq!(fresh.project, "new-project");
+            assert_eq!(fresh.vendor_session_id, None);
+            assert_eq!(host.inner.launches.borrow().len(), 3);
+        });
+    }
+}
+
+#[test]
+fn only_a_verified_older_registration_permits_retry() {
+    launched(|store, host, env, _, generation| {
+        host.inner.clear();
+        let mut failed = get_hosted_session_by_id(store, SLOT).unwrap().unwrap();
+        failed.hydration_generation = Some(next_hydration_generation());
+        failed.runtime_spawned = false;
+        failed.hydration_dispatched = false;
+        failed.hydration_status = HydrationStatus::Failed;
+        failed.status = STATUS_STOPPED.into();
+        let state = load_hosted_respawn_state(store, SLOT).unwrap();
+        let retry_held = || codex_assistant::needs_recovery(env, &failed, &state).unwrap();
+        assert!(!retry_held());
+        for (g, invalid_binding) in [
+            (failed.hydration_generation.as_deref().unwrap(), false),
+            (&next_hydration_generation(), false),
+            ("bad", false),
+            (generation, true),
+        ] {
+            let mut routes = RouteTable::default();
+            register_codex_usage_route(
+                &mut routes,
+                &std::env::current_dir().unwrap(),
+                "ada",
+                g,
+                THREAD,
+            );
+            if invalid_binding {
+                routes
+                    .entries
+                    .get_mut("ada")
+                    .unwrap()
+                    .registered_hosted_native_id = None;
+            }
+            routes.save(Some(&env.route_files().primary())).unwrap();
+            assert!(retry_held(), "{g}");
+        }
     });
 }
