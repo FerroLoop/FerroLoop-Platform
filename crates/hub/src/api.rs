@@ -6751,22 +6751,6 @@ fn broadcast_queue_session_id(
     event_session.to_owned()
 }
 
-fn distinct_adapter_queue_heads(
-    queue: &[crate::QueuedOperatorPrompt],
-) -> Vec<crate::QueuedOperatorPrompt> {
-    let mut seen_adapters: BTreeSet<Option<String>> = BTreeSet::new();
-    let mut heads = Vec::new();
-    for item in queue {
-        let adapter = item
-            .item_adapter()
-            .map(|a| fl_wire::identity::canonical_vendor_id(a).to_ascii_lowercase());
-        if seen_adapters.insert(adapter) {
-            heads.push(item.clone());
-        }
-    }
-    heads
-}
-
 fn queued_item_canonical_id(
     state: &HubState,
     sessions: &[DiscoveredSessionSummary],
@@ -7037,22 +7021,20 @@ fn matching_sibling_queued_keys(
             continue;
         }
         let queue = state.session_queue(&key);
-        let matches = distinct_adapter_queue_heads(&queue)
-            .into_iter()
-            .any(|head| {
-                let Ok(key_canonical) = queued_item_canonical_id(state, sessions, &head) else {
-                    return false;
-                };
-                if key_canonical != canonical_session_id {
-                    return false;
-                }
-                let key_adapter = head.item_adapter().map(str::to_owned).or_else(|| {
-                    resolved_session_adapter(sessions, &key, &key_canonical)
-                        .exact()
-                        .map(str::to_owned)
-                });
-                adapters_compatible(expected_adapter, key_adapter.as_deref())
+        let matches = queue.iter().any(|item| {
+            let Ok(key_canonical) = queued_item_canonical_id(state, sessions, item) else {
+                return false;
+            };
+            if key_canonical != canonical_session_id {
+                return false;
+            }
+            let key_adapter = item.item_adapter().map(str::to_owned).or_else(|| {
+                resolved_session_adapter(sessions, &key, &key_canonical)
+                    .exact()
+                    .map(str::to_owned)
             });
+            adapters_compatible(expected_adapter, key_adapter.as_deref())
+        });
         if matches {
             siblings.push(key);
         }
@@ -7493,6 +7475,7 @@ impl<'a> CodexDispatchEvidence<'a> {
         self,
         state: &HubState,
         session: &str,
+        owner_persona: Option<&str>,
         body: &str,
         result: &Result<OperatorPromptOutcome, OperatorPromptError>,
     ) -> bool {
@@ -7504,6 +7487,7 @@ impl<'a> CodexDispatchEvidence<'a> {
             return true;
         }
         let session = self.rediscovered_thread.as_deref().unwrap_or(session);
+        let flight_origin = crate::FlightOrigin::concrete(owner_persona.map(str::to_owned));
         if self.submission.is_none()
             && matches!(
                 result,
@@ -7511,7 +7495,7 @@ impl<'a> CodexDispatchEvidence<'a> {
                     | OperatorPromptOutcome::AppServerAccepted { .. })
             )
         {
-            state.mark_codex_accepted_without_submission(session);
+            state.mark_codex_accepted_without_submission_with_origin(session, flight_origin);
             return true;
         }
         let completion = match result {
@@ -7523,7 +7507,7 @@ impl<'a> CodexDispatchEvidence<'a> {
             }
             _ => return false,
         };
-        state.mark_codex_prompt_in_flight(session, completion);
+        state.mark_codex_prompt_in_flight_with_origin(session, completion, flight_origin);
         true
     }
 }
@@ -8711,7 +8695,11 @@ fn dispatch_unpinned_bridge_prompt(
     // An unpinned Antigravity refusal or absent route reached no receiver and
     // must leave any previous dispatch baseline in place.
     if let Some(vendor) = dispatched_vendor.as_deref() {
-        state.mark_session_in_flight_released_for_adapter(session_id, Some(vendor));
+        state.mark_session_in_flight_released_for_adapter_with_origin(
+            session_id,
+            Some(vendor),
+            crate::FlightOrigin::concrete(persona.map(str::to_owned)),
+        );
     }
     result.is_ok()
 }
@@ -8737,46 +8725,56 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
         snapshot_discovery_store(&store)
     };
     let home = state.config.home_override.as_deref();
-    let mut raw_candidates: Vec<(String, crate::QueuedOperatorPrompt)> = Vec::new();
+    let mut raw_queues: Vec<(String, Vec<crate::QueuedOperatorPrompt>)> =
+        Vec::with_capacity(keys.len());
     for key in &keys {
         let queue = state.session_queue(key);
-        for head in distinct_adapter_queue_heads(&queue) {
-            raw_candidates.push((key.clone(), head));
+        if !queue.is_empty() {
+            raw_queues.push((key.clone(), queue));
         }
     }
-    let needs_initial_sessions = raw_candidates.iter().any(|(key, head)| {
-        if head.is_recovered()
-            || head.claude_binding.is_some()
-            || head.claude_terminal
-            || legacy_owner_unclassified(head)
-            || head.antigravity_target.is_some()
-            || (head.codex_registration.is_some() && head.intended_codex_thread_id.is_some())
-            || head.pinned_native_session
-        {
-            return false;
-        }
-        matches!(state.prompt_queue_target(key), Ok(None))
+    let needs_initial_sessions = raw_queues.iter().any(|(key, queue)| {
+        queue.iter().any(|item| {
+            if item.is_recovered()
+                || item.claude_binding.is_some()
+                || item.claude_terminal
+                || legacy_owner_unclassified(item)
+                || item.antigravity_target.is_some()
+                || (item.codex_registration.is_some() && item.intended_codex_thread_id.is_some())
+                || item.pinned_native_session
+            {
+                return false;
+            }
+            matches!(state.prompt_queue_target(key), Ok(None))
+        })
     });
     let initial_sessions =
         needs_initial_sessions.then(|| lookup_sessions(&snap, state.route_files()));
+    let initial_sessions_slice = initial_sessions.as_deref().unwrap_or(&[]);
     let mut keys_by_canonical: BTreeMap<String, Vec<(String, Option<String>)>> = BTreeMap::new();
-    let mut ordered_candidates: Vec<(u64, String, crate::QueuedOperatorPrompt)> =
-        Vec::with_capacity(raw_candidates.len());
-    for (key, head) in raw_candidates {
-        let canonical =
-            queued_item_canonical_id(state, initial_sessions.as_deref().unwrap_or(&[]), &head)
+    let mut ordered_candidates: Vec<(u64, String, crate::QueuedOperatorPrompt)> = Vec::new();
+    for (key, queue) in raw_queues {
+        let mut seen_destinations: BTreeSet<(Option<String>, String)> = BTreeSet::new();
+        for item in queue {
+            let canonical = queued_item_canonical_id(state, initial_sessions_slice, &item)
                 .unwrap_or_else(|()| key.clone());
-        let key_adapter = head.item_adapter().map(str::to_owned).or_else(|| {
-            resolved_session_adapter(initial_sessions.as_deref().unwrap_or(&[]), &key, &canonical)
-                .exact()
-                .map(str::to_owned)
-        });
-        keys_by_canonical
-            .entry(canonical)
-            .or_default()
-            .push((key.clone(), key_adapter));
-        let seq = head.admission_seq();
-        ordered_candidates.push((seq, key, head));
+            let adapter_norm = item
+                .item_adapter()
+                .map(|a| fl_wire::identity::canonical_vendor_id(a).to_ascii_lowercase());
+            if seen_destinations.insert((adapter_norm, canonical.clone())) {
+                let key_adapter = item.item_adapter().map(str::to_owned).or_else(|| {
+                    resolved_session_adapter(initial_sessions_slice, &key, &canonical)
+                        .exact()
+                        .map(str::to_owned)
+                });
+                keys_by_canonical
+                    .entry(canonical)
+                    .or_default()
+                    .push((key.clone(), key_adapter));
+                let seq = item.admission_seq();
+                ordered_candidates.push((seq, key.clone(), item));
+            }
+        }
     }
     ordered_candidates.sort_by(|(seq_a, key_a, item_a), (seq_b, key_b, item_b)| {
         seq_a
@@ -8792,13 +8790,12 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
         let current_queue = state.session_queue(&session_id);
         let Some(head) = current_queue
             .iter()
-            .find(|item| crate::item_matches_adapter(item, candidate_adapter.as_deref()))
-            .filter(|item| item.id == candidate.id)
+            .find(|item| item.id == candidate.id)
             .cloned()
         else {
             continue;
         };
-        if head.is_recovered() {
+        if head.is_recovered() || head.delivery_state == crate::QueuedDeliveryState::Refused {
             continue;
         }
         if head
@@ -8812,6 +8809,13 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
         if (head.claude_terminal && head.claude_binding.is_none())
             || legacy_owner_unclassified(&head)
         {
+            if current_queue
+                .iter()
+                .find(|item| crate::item_matches_adapter(item, candidate_adapter.as_deref()))
+                .is_none_or(|item| item.id != head.id)
+            {
+                continue;
+            }
             if let Some((claimed, claim)) = state.claim_queued_for_dispatch_with_codex_alias(
                 &session_id,
                 &session_id,
@@ -8925,6 +8929,20 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
         }
         let mut files = TranscriptReads::default();
         let prompt_id = head.id.clone();
+        let foreign_target = (session_id != canonical_id).then_some(canonical_id.as_str());
+        if current_queue
+            .iter()
+            .find(|item| {
+                crate::queued_item_applies_to_target(
+                    item,
+                    expected_adapter.as_deref(),
+                    foreign_target,
+                )
+            })
+            .is_none_or(|item| item.id != prompt_id)
+        {
+            continue;
+        }
         if !state.is_oldest_queue_head_among_for_adapter(
             &sibling_keys,
             expected_adapter.as_deref(),
@@ -9179,11 +9197,12 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
         );
         let direct_placeholder_busy =
             if session_id != canonical_id && placeholder_for_canonical && canonical_is_concrete {
-                state.reconcile_placeholder_flight_for_adapter(
+                state.reconcile_placeholder_flight_for_adapter_for_persona(
                     &session_id,
                     &canonical_id,
                     turns.as_deref(),
                     expected_adapter.as_deref(),
+                    head.persona.as_deref(),
                 )
             } else {
                 false
@@ -9308,9 +9327,29 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                 Err(OperatorPromptError::Held { .. }
                     | OperatorPromptError::CodexClaimDeferred { .. })
             ) || state.is_composer_held_prompt(&session_id, &item.id);
+            let observed_first_native = codex_evidence.observed_first_native.clone();
+            let flight_session_id = observed_first_native.as_deref().unwrap_or(&canonical_id);
+            let flight_owner_persona = item
+                .persona
+                .clone()
+                .or_else(|| pin_persona.map(str::to_owned));
+            let is_placeholder_flight = item.empty_id_placeholder
+                && observed_first_native.is_none()
+                && !crate::is_concrete_native_target_with_route_proof(
+                    expected_adapter.as_deref(),
+                    flight_owner_persona.as_deref(),
+                    flight_session_id,
+                    confirmed_concrete_route,
+                );
+            let flight_origin = if is_placeholder_flight {
+                crate::FlightOrigin::placeholder(flight_owner_persona.clone())
+            } else {
+                crate::FlightOrigin::concrete(flight_owner_persona.clone())
+            };
             if !codex_evidence.handle_prompt_flight(
                 state,
-                &canonical_id,
+                flight_session_id,
+                flight_owner_persona.as_deref(),
                 &item.effective_body,
                 &delivery_res,
             ) && !zero_key_hold
@@ -9330,40 +9369,57 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
             {
                 match delivery_res {
                     Err(OperatorPromptError::CodexQueueUnconfirmed(_)) => {
-                        state.mark_codex_dispatch_unconfirmed(
-                            &canonical_id,
+                        state.mark_codex_dispatch_unconfirmed_with_origin(
+                            flight_session_id,
                             crate::UnconfirmedOrigin::Queued,
+                            flight_origin,
                         );
                     }
                     Err(OperatorPromptError::ClaudeUnconfirmed) => {
-                        state.mark_claude_delivery_unconfirmed(
-                            &canonical_id,
+                        state.mark_claude_delivery_unconfirmed_with_origin(
+                            flight_session_id,
                             crate::UnconfirmedOrigin::Queued,
+                            flight_origin,
                         );
                     }
                     Err(OperatorPromptError::AntigravityUnconfirmed(_)) => {
-                        state.mark_antigravity_delivery_unconfirmed(
-                            &canonical_id,
+                        state.mark_antigravity_delivery_unconfirmed_with_origin(
+                            flight_session_id,
                             crate::UnconfirmedOrigin::Queued,
+                            flight_origin,
                         );
                     }
                     _ => {
                         let item_adapter = item.item_adapter().or(expected_adapter.as_deref());
-                        let after = transcript_observation_for_adapter_from_sessions(
-                            &canonical_id,
-                            item_adapter,
-                            transcript_sessions,
-                            &snap,
-                            home,
-                            &mut files,
-                        );
-                        if claude_transport_accepted(&claim, &delivery_res) {
-                            state.mark_claude_prompt_accepted(&canonical_id, after.as_deref());
+                        let after = if flight_session_id == canonical_id {
+                            transcript_observation_for_adapter_from_sessions(
+                                flight_session_id,
+                                item_adapter,
+                                transcript_sessions,
+                                &snap,
+                                home,
+                                &mut files,
+                            )
                         } else {
-                            state.mark_session_in_flight_from_observation_for_adapter(
-                                &canonical_id,
+                            read_session_transcript_observation_for_adapter_from_snapshot(
+                                flight_session_id,
+                                item_adapter,
+                                &snap,
+                                state.route_files(),
+                            )
+                        };
+                        if claude_transport_accepted(&claim, &delivery_res) {
+                            state.mark_claude_prompt_accepted_with_origin(
+                                flight_session_id,
+                                after.as_deref(),
+                                flight_origin,
+                            );
+                        } else {
+                            state.mark_session_in_flight_from_observation_for_adapter_with_origin(
+                                flight_session_id,
                                 after.as_deref(),
                                 item_adapter,
+                                flight_origin,
                             );
                         }
                     }
@@ -9376,7 +9432,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                         | OperatorPromptError::Push(PushError::Failed(_)))
                 ) {
                     state.associate_unconfirmed_queue_for_adapter(
-                        &canonical_id,
+                        flight_session_id,
                         &session_id,
                         &item.id,
                         item.item_adapter().or(expected_adapter.as_deref()),
@@ -9520,7 +9576,7 @@ fn handle_post_queued_prompt_send_now(
         expected_adapter,
         requested_is_persona,
         has_multi_adapter_collision,
-        confirmed_concrete_route,
+        mut confirmed_concrete_route,
     } = if let Some(item) = pinned.as_ref() {
         let pinned_canonical = item
             .claude_binding
@@ -9715,6 +9771,7 @@ fn handle_post_queued_prompt_send_now(
                     live_confirmed,
                 ) {
                     canonical_id = live_canonical;
+                    confirmed_concrete_route = live_confirmed;
                     pin_target_concrete = true;
                 }
             }
@@ -9888,9 +9945,26 @@ fn handle_post_queued_prompt_send_now(
     {
         state.reset_composer_hold_probe(prompt_id, stamp::now().unix_millis() as i64);
     }
+    let observed_first_native = codex_evidence.observed_first_native.clone();
+    let flight_session_id = observed_first_native.as_deref().unwrap_or(&canonical_id);
+    let flight_owner_persona = item.persona.clone().or_else(|| target_persona.clone());
+    let is_placeholder_flight = item.empty_id_placeholder
+        && observed_first_native.is_none()
+        && !crate::is_concrete_native_target_with_route_proof(
+            item.item_adapter().or(expected_adapter_ref),
+            flight_owner_persona.as_deref(),
+            flight_session_id,
+            confirmed_concrete_route,
+        );
+    let flight_origin = if is_placeholder_flight {
+        crate::FlightOrigin::placeholder(flight_owner_persona.clone())
+    } else {
+        crate::FlightOrigin::concrete(flight_owner_persona.clone())
+    };
     if !codex_evidence.handle_prompt_flight(
         state,
-        &canonical_id,
+        flight_session_id,
+        flight_owner_persona.as_deref(),
         &item.effective_body,
         &delivery_res,
     ) && !refused
@@ -9908,41 +9982,49 @@ fn handle_post_queued_prompt_send_now(
                 OperatorPromptError::Steer(CodexSteerError::Unconfirmed { .. })
                 | OperatorPromptError::CodexQueueUnconfirmed(_),
             ) => {
-                state.mark_codex_dispatch_unconfirmed(
-                    &canonical_id,
+                state.mark_codex_dispatch_unconfirmed_with_origin(
+                    flight_session_id,
                     crate::UnconfirmedOrigin::Queued,
+                    flight_origin,
                 );
             }
             Err(OperatorPromptError::ClaudeUnconfirmed) => {
-                state.mark_claude_delivery_unconfirmed(
-                    &canonical_id,
+                state.mark_claude_delivery_unconfirmed_with_origin(
+                    flight_session_id,
                     crate::UnconfirmedOrigin::Queued,
+                    flight_origin,
                 );
             }
             Err(OperatorPromptError::AntigravityUnconfirmed(_)) => {
-                state.mark_antigravity_delivery_unconfirmed(
-                    &canonical_id,
+                state.mark_antigravity_delivery_unconfirmed_with_origin(
+                    flight_session_id,
                     crate::UnconfirmedOrigin::Queued,
+                    flight_origin,
                 );
             }
             _ if claude_transport_accepted(&claim, &delivery_res) => {
                 let snap = load_discovery_snapshot(state);
                 let turns = read_session_transcript_observation_for_adapter_from_snapshot(
-                    &canonical_id,
+                    flight_session_id,
                     Some(claude_route::VENDOR_ID),
                     &snap,
                     state.route_files(),
                 );
-                state.mark_claude_prompt_accepted(&canonical_id, turns.as_deref());
+                state.mark_claude_prompt_accepted_with_origin(
+                    flight_session_id,
+                    turns.as_deref(),
+                    flight_origin,
+                );
             }
-            _ => state.mark_session_in_flight_released_for_adapter(
-                &canonical_id,
+            _ => state.mark_session_in_flight_released_for_adapter_with_origin(
+                flight_session_id,
                 item.item_adapter().or(expected_adapter_ref),
+                flight_origin,
             ),
         }
         if delivery_res.is_err() {
             state.associate_unconfirmed_queue_for_adapter(
-                &canonical_id,
+                flight_session_id,
                 &queue_key,
                 prompt_id,
                 item.item_adapter().or(expected_adapter_ref),
@@ -11160,7 +11242,7 @@ fn handle_post_session_prompt(
         admit(unqualified_activity.unwrap_or_else(activity))
     };
     let mut claim = match decision {
-        crate::DirectPromptDecision::Dispatch(claim) => claim,
+        crate::DirectPromptDecision::Dispatch(claim) => *claim,
         crate::DirectPromptDecision::FencedAlias(original) => {
             cleanup_undelivered_attachments();
             return operator_prompt_refusal(
@@ -11272,9 +11354,20 @@ fn handle_post_session_prompt(
             }
         };
     }
+    let observed_first_native = codex_evidence.observed_first_native.clone();
+    let flight_session_id = observed_first_native
+        .as_deref()
+        .unwrap_or(&canonical_session_id);
+    let is_placeholder_flight = target_empty_id_placeholder && observed_first_native.is_none();
+    let flight_origin = if is_placeholder_flight {
+        crate::FlightOrigin::placeholder(target_persona.clone())
+    } else {
+        crate::FlightOrigin::concrete(target_persona.clone())
+    };
     let codex_tracked = codex_evidence.handle_prompt_flight(
         state,
-        &canonical_session_id,
+        flight_session_id,
+        target_persona.as_deref(),
         &effective_body,
         &delivery_res,
     );
@@ -11313,40 +11406,57 @@ fn handle_post_session_prompt(
             OperatorPromptError::Steer(CodexSteerError::Unconfirmed { .. })
             | OperatorPromptError::CodexQueueUnconfirmed(_),
         ) => {
-            state.mark_codex_dispatch_unconfirmed(
-                &canonical_session_id,
+            state.mark_codex_dispatch_unconfirmed_with_origin(
+                flight_session_id,
                 crate::UnconfirmedOrigin::Direct,
+                flight_origin,
             );
         }
         Err(OperatorPromptError::ClaudeUnconfirmed) => {
             // A post-dispatch transcript cannot establish completion of an uncertain write.
-            state.mark_claude_delivery_unconfirmed(
-                &canonical_session_id,
+            state.mark_claude_delivery_unconfirmed_with_origin(
+                flight_session_id,
                 crate::UnconfirmedOrigin::Direct,
+                flight_origin,
             );
         }
         Err(OperatorPromptError::AntigravityUnconfirmed(_)) => {
-            state.mark_antigravity_delivery_unconfirmed(
-                &canonical_session_id,
+            state.mark_antigravity_delivery_unconfirmed_with_origin(
+                flight_session_id,
                 crate::UnconfirmedOrigin::Direct,
+                flight_origin,
             );
         }
         _ if !codex_tracked => {
-            let after = transcript_observation_for_adapter_from_sessions(
-                &canonical_session_id,
-                expected_adapter.as_deref(),
-                &sessions,
-                &snap,
-                home,
-                &mut files,
-            );
-            if claude_transport_accepted(&claim, &delivery_res) {
-                state.mark_claude_prompt_accepted(&canonical_session_id, after.as_deref());
+            let after = if flight_session_id == canonical_session_id {
+                transcript_observation_for_adapter_from_sessions(
+                    flight_session_id,
+                    expected_adapter.as_deref(),
+                    &sessions,
+                    &snap,
+                    home,
+                    &mut files,
+                )
             } else {
-                state.mark_session_in_flight_from_observation_for_adapter(
-                    &canonical_session_id,
+                read_session_transcript_observation_for_adapter_from_snapshot(
+                    flight_session_id,
+                    expected_adapter.as_deref(),
+                    &snap,
+                    state.route_files(),
+                )
+            };
+            if claude_transport_accepted(&claim, &delivery_res) {
+                state.mark_claude_prompt_accepted_with_origin(
+                    flight_session_id,
+                    after.as_deref(),
+                    flight_origin,
+                );
+            } else {
+                state.mark_session_in_flight_from_observation_for_adapter_with_origin(
+                    flight_session_id,
                     after.as_deref(),
                     expected_adapter.as_deref(),
+                    flight_origin,
                 );
             }
         }
@@ -11365,7 +11475,7 @@ fn handle_post_session_prompt(
                 has_collision,
             ),
             state.session_in_flight_unconfirmed_for_adapter(
-                &canonical_session_id,
+                flight_session_id,
                 expected_adapter.as_deref(),
             ),
         )
@@ -12351,19 +12461,26 @@ fn dispatch_bound_antigravity_prompt(
     actor: &str,
     body: &str,
 ) -> Result<(), OperatorPromptError> {
+    let owner_persona = observed
+        .hosted_id
+        .as_deref()
+        .and_then(|id| fl_wire::identity::parse_hosted_identity(id).ok())
+        .map(|(_, persona)| persona);
     with_antigravity_prompt(state, observed, session_id, false, false, |route| {
         match push_operator_prompt_with_intent(route, actor, body, OperatorPromptIntent::Ordinary) {
             Ok(_) => {
-                state.mark_session_in_flight_released_for_adapter(
+                state.mark_session_in_flight_released_for_adapter_with_origin(
                     session_id,
                     Some(ANTIGRAVITY_VENDOR),
+                    crate::FlightOrigin::concrete(owner_persona.clone()),
                 );
                 Ok(())
             }
             Err(WireOperatorPromptError::AntigravityUnconfirmed(message)) => {
-                state.mark_antigravity_delivery_unconfirmed(
+                state.mark_antigravity_delivery_unconfirmed_with_origin(
                     session_id,
                     crate::UnconfirmedOrigin::Direct,
+                    crate::FlightOrigin::concrete(owner_persona.clone()),
                 );
                 Err(OperatorPromptError::AntigravityUnconfirmed(message))
             }
@@ -13645,7 +13762,11 @@ fn compact_session(
         no_route_error(persona, session_id)
     })?
     .map_err(String::from)?;
-    state.mark_session_in_flight_released_for_adapter(session_id, dispatched_vendor.as_deref());
+    state.mark_session_in_flight_released_for_adapter_with_origin(
+        session_id,
+        dispatched_vendor.as_deref(),
+        crate::FlightOrigin::concrete(persona.map(str::to_owned)),
+    );
     Ok(())
 }
 

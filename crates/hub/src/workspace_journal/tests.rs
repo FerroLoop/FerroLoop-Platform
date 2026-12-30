@@ -7542,7 +7542,7 @@ fn extra_766_try_enqueue_pins_vendor_and_refused_claude_drafts_filter_adapter() 
     };
     let mut claim =
         match hub_b.admit_direct_prompt(claude_native, "claude:ada", false, false, input.clone()) {
-            crate::DirectPromptDecision::Dispatch(claim) => claim,
+            crate::DirectPromptDecision::Dispatch(claim) => *claim,
             _ => panic!("expected direct dispatch claim for bound Claude draft fixture"),
         };
     let (parked, _) = claim
@@ -7759,7 +7759,7 @@ fn extra_766_co_resident_dispatch_guard_drop_preserves_claude_park_and_clear() {
     // must NOT remove Claude's direct_park_reservations entry, so park_claude_prompt succeeds.
     let mut claude_claim =
         match hub.admit_direct_prompt(THREAD, "claude:ada", false, false, claude_input.clone()) {
-            crate::DirectPromptDecision::Dispatch(claim) => claim,
+            crate::DirectPromptDecision::Dispatch(claim) => *claim,
             _ => panic!("expected direct dispatch claim for bound Claude"),
         };
     assert!(
@@ -7772,7 +7772,7 @@ fn extra_766_co_resident_dispatch_guard_drop_preserves_claude_park_and_clear() {
 
     let grok_claim =
         match hub.admit_direct_prompt(THREAD, "grok:spark", false, false, grok_input.clone()) {
-            crate::DirectPromptDecision::Dispatch(claim) => claim,
+            crate::DirectPromptDecision::Dispatch(claim) => *claim,
             _ => panic!("expected concurrent direct dispatch claim for co-resident Grok"),
         };
     grok_claim.finish();
@@ -7816,7 +7816,7 @@ fn extra_766_co_resident_dispatch_guard_drop_preserves_claude_park_and_clear() {
         let owned_claim =
             match hub.admit_direct_prompt(THREAD, "claude:ada", false, false, claude_input.clone())
             {
-                crate::DirectPromptDecision::Dispatch(claim) => claim,
+                crate::DirectPromptDecision::Dispatch(claim) => *claim,
                 _ => panic!("expected second direct dispatch claim for bound Claude"),
             };
         assert!(
@@ -7851,7 +7851,7 @@ fn extra_766_co_resident_dispatch_guard_drop_preserves_claude_park_and_clear() {
 
     let grok_claim_during_clear =
         match hub.admit_direct_prompt(THREAD, "grok:spark", false, false, grok_input) {
-            crate::DirectPromptDecision::Dispatch(claim) => claim,
+            crate::DirectPromptDecision::Dispatch(claim) => *claim,
             _ => panic!("expected co-resident Grok dispatch claim during Claude clear"),
         };
     grok_claim_during_clear.finish();
@@ -8623,7 +8623,7 @@ fn r3_766_retained_claude_draft_hidden_from_bare_non_claude_and_ambiguous() {
             false,
             input.clone(),
         ) {
-            crate::DirectPromptDecision::Dispatch(claim) => claim,
+            crate::DirectPromptDecision::Dispatch(claim) => *claim,
             _ => panic!("expected direct dispatch claim for {persona}"),
         };
         let (parked, _) = claim
@@ -11757,5 +11757,526 @@ fn scope_766_direct_admission_refusal_rolls_back_placeholder_pin() {
     assert_eq!(
         after_ok[0].pinned_native_id.as_deref(),
         Some("native-first")
+    );
+}
+
+#[test]
+fn timing_766_replacement_after_placeholder_dispatch() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    r3_grok(&hub, "");
+    hub.mark_session_in_flight_from_turns_for_adapter("grok-spark", &[], Some("grok"));
+    let p1 = post(&hub, "grok:spark", false, false);
+    let p2 = post(&hub, "grok:spark", false, false);
+    assert_eq!(p1["queued"], true, "{p1}");
+    assert_eq!(p2["queued"], true, "{p2}");
+    let initial = hub.session_queue("grok-spark");
+    assert_eq!(initial.len(), 2);
+    assert!(initial[0].empty_id_placeholder && initial[0].pinned_native_id.is_none());
+    assert!(initial[1].empty_id_placeholder && initial[1].pinned_native_id.is_none());
+    hub.clear_session_in_flight("grok-spark");
+
+    // Leave saved_routes empty-ID when drain_ready_session_queues starts so pre-claim pinning
+    // cannot run. Register native-first right after P1 is claimed so P1 dispatches as an
+    // empty-ID placeholder, observes native-first (observed_first_native), succeeds, and is
+    // removed from the queue while post-dispatch pinning pins trailing P2 to native-first.
+    let hub_reg = hub.clone();
+    api::before_next_prompt_dispatch(move || {
+        // Confirm pre-claim pinning did NOT pin P2 while saved_routes was still empty-ID.
+        let mid = hub_reg.session_queue("grok-spark");
+        assert_eq!(mid.len(), 2);
+        assert!(mid[1].empty_id_placeholder && mid[1].pinned_native_id.is_none());
+        r3_grok(&hub_reg, "native-first");
+        crate::discovery::note_route_file_scan(hub_reg.route_files(), std::time::Instant::now());
+    });
+    {
+        let _q = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(
+            api::queued_delivery_calls(),
+            1,
+            "P1 must succeed on the newly registered native-first session"
+        );
+    }
+    let after_p1 = hub.session_queue("grok-spark");
+    assert_eq!(
+        after_p1.len(),
+        1,
+        "P1 must be removed after succeeding, leaving P2"
+    );
+    assert_eq!(after_p1[0].id, p2["prompt_id"].as_str().unwrap());
+    assert!(
+        !after_p1[0].empty_id_placeholder,
+        "post-dispatch observed_first_native must clear empty_id_placeholder on P2"
+    );
+    assert!(after_p1[0].pinned_native_session);
+    assert_eq!(
+        after_p1[0].pinned_native_id.as_deref(),
+        Some("native-first"),
+        "post-dispatch observed_first_native must pin trailing P2 to native-first"
+    );
+
+    assert!(hub.has_in_flight_session("grok-spark") || hub.has_in_flight_session("native-first"));
+    r3_grok(&hub, OTHER);
+    crate::discovery::invalidate_route_discovery_cache();
+    let _d = api::stub_direct_delivery_success();
+    api::reset_direct_delivery_calls();
+    let next = post(&hub, OTHER, false, false);
+    assert_eq!(next["queued"], false, "{next}");
+    assert_eq!(api::direct_delivery_calls(), 1);
+}
+
+#[test]
+fn timing_766_replacement_after_direct_send_now() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    r3_grok(&hub, "");
+    let _d = api::stub_direct_delivery_success();
+    api::reset_direct_delivery_calls();
+    let first = post(&hub, "grok:spark", false, false);
+    assert_eq!(first["delivered"], true, "{first}");
+    assert!(hub.has_in_flight_session("grok-spark"));
+    r3_grok(&hub, THREAD);
+    let force = post(&hub, THREAD, true, false);
+    assert_eq!(force["delivered"], true, "{force}");
+    assert_eq!(api::direct_delivery_calls(), 2);
+    r3_grok(&hub, OTHER);
+    let b = post(&hub, OTHER, false, false);
+    assert_eq!(b["queued"], false, "{b}");
+    assert_eq!(api::direct_delivery_calls(), 3);
+}
+
+#[test]
+fn timing_766_reused_placeholder_fifo() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    r3_grok(&hub, "");
+    hub.mark_session_in_flight_from_turns_for_adapter("grok-spark", &[], Some("grok"));
+    let first = post(&hub, "grok:spark", false, false);
+    assert_eq!(first["queued"], true, "{first}");
+    assert!(hub.session_queue("grok-spark")[0].empty_id_placeholder);
+    hub.clear_session_in_flight("grok-spark");
+
+    // First concrete native session arrives and saved routes are marked fresh so
+    // Attempt 1 runs against the saved "native-first" route (from_saved = true).
+    r3_grok(&hub, "native-first");
+    crate::discovery::note_route_file_scan(hub.route_files(), std::time::Instant::now());
+
+    // Attempt 1 hits NotConnected while the route table swaps to "native-second".
+    // Rescan sees "native-second", which must be refused immediately with SessionReplaced
+    // and 0 writes because Attempt 1 already pinned "native-first".
+    let hub_hook = hub.clone();
+    api::refuse_next_prompt_push(move || {
+        r3_grok(&hub_hook, "native-second");
+    });
+    let _stub = api::stub_queued_delivery_success();
+    api::reset_queued_delivery_calls();
+    api::drain_ready_session_queues(&hub);
+    assert_eq!(
+        api::queued_delivery_calls(),
+        0,
+        "rescan after NotConnected on native-first must NOT deliver to native-second"
+    );
+    let remaining = hub.session_queue("grok-spark");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(
+        remaining[0].delivery_state,
+        crate::QueuedDeliveryState::Refused
+    );
+    assert_eq!(
+        remaining[0].refusal_reason.as_deref(),
+        Some("session_replaced")
+    );
+    assert!(!remaining[0].empty_id_placeholder);
+    assert!(remaining[0].pinned_native_session);
+    assert_eq!(
+        remaining[0].pinned_native_id.as_deref(),
+        Some("native-first")
+    );
+    let _direct = api::stub_direct_delivery_success();
+    api::reset_direct_delivery_calls();
+
+    r3_grok(&hub, "");
+    let old = post(&hub, "grok:spark", false, false);
+    assert_eq!(old["queued"], true, "{old}");
+    assert!(hub.session_queue("grok-spark")[1].empty_id_placeholder);
+    r3_grok(&hub, OTHER);
+    let newer = post(&hub, OTHER, false, false);
+    assert_eq!(newer["queued"], true, "{newer}");
+    assert_eq!(api::direct_delivery_calls(), 0);
+    assert_eq!(
+        hub.session_queue("grok-spark")[1]
+            .pinned_native_id
+            .as_deref(),
+        Some(OTHER)
+    );
+    api::drain_ready_session_queues(&hub);
+    assert_eq!(api::queued_delivery_calls(), 1);
+}
+
+#[test]
+fn timing_766_teardown_does_not_drop_other_inflight_with_absent_route() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let spin = handle_http_request(
+        &hub,
+        &extra_owner_req("POST", "/api/v1/sessions/spin-up").with_json_body(&json!({
+            "persona": "ada",
+            "project": "FerroLoop",
+            "role": "assistant",
+            "vendor": "muse",
+        })),
+    );
+    assert_eq!(spin.status, 200, "{}", String::from_utf8_lossy(&spin.body));
+    let route_path = hub.route_files().primary();
+    let mut table = RouteTable::load(Some(&route_path));
+    table.upsert_explicit_with_meta(
+        "ada",
+        VendorRoute::Muse {
+            session_id: THREAD.into(),
+            cwd: hub.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("muse:ada".into()),
+        None,
+        false,
+    );
+    table.upsert_explicit_with_meta(
+        "lyra",
+        VendorRoute::Muse {
+            session_id: "muse-ada".into(),
+            cwd: hub.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("muse:lyra".into()),
+        None,
+        false,
+    );
+    table.save(Some(&route_path)).unwrap();
+    crate::discovery::invalidate_route_discovery_cache();
+
+    extra_write_idle_muse_transcript(tmp.path(), "muse-ada");
+    let _d = api::stub_direct_delivery_success();
+    api::reset_direct_delivery_calls();
+    let first = post(&hub, "muse:lyra", false, false);
+    assert_eq!(first["delivered"], true, "{first}");
+    assert!(hub.has_in_flight_session("muse-ada"));
+    assert!(hub.session_queue("muse-ada").is_empty());
+    let mut absent = RouteTable::load(Some(&route_path));
+    let lyra = absent.entries.remove("lyra").unwrap();
+    absent.save(Some(&route_path)).unwrap();
+    crate::discovery::invalidate_route_discovery_cache();
+    assert!(hub.has_in_flight_session("muse-ada"));
+    let torn = handle_http_request(
+        &hub,
+        &extra_owner_req("POST", "/api/v1/sessions/muse:ada/decommission")
+            .with_json_body(&json!({"mode":"teardown"})),
+    );
+    assert_eq!(torn.status, 200, "{:?}", torn.json_value());
+    let preserved = hub.has_in_flight_session("muse-ada");
+    let mut after = RouteTable::load(Some(&route_path));
+    after.entries.insert("lyra".into(), lyra);
+    after.save(Some(&route_path)).unwrap();
+    crate::discovery::invalidate_route_discovery_cache();
+    let second = post(&hub, "muse:lyra", false, false);
+    assert!(preserved);
+    assert_eq!(second["queued"], true, "{second}");
+    assert_eq!(api::direct_delivery_calls(), 1);
+}
+
+#[test]
+fn timing_766_replacement_transcript_cannot_clear_pinned_placeholder_flight_after_send_now() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let write_idle_grok_transcript = |session_id: &str| {
+        let dir = tmp
+            .path()
+            .join(".grok")
+            .join("sessions")
+            .join("workspace")
+            .join(session_id);
+        fs::create_dir_all(&dir).unwrap();
+        let jsonl = [
+            json!({
+                "type": "user",
+                "prompt_index": 0,
+                "content": [{"type": "text", "text": "<user_query>\nquestion\n</user_query>"}]
+            })
+            .to_string(),
+            json!({
+                "type": "assistant",
+                "content": "answer"
+            })
+            .to_string(),
+        ]
+        .join("\n");
+        fs::write(dir.join("chat_history.jsonl"), jsonl).unwrap();
+    };
+
+    r3_grok(&hub, "");
+    let _d = api::stub_direct_delivery_success();
+    api::reset_direct_delivery_calls();
+    let first = post(&hub, "grok:spark", false, false);
+    assert_eq!(first["delivered"], true, "{first}");
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        let flight = guard
+            .in_flight
+            .get_for_adapter("grok-spark", Some("grok"))
+            .expect("placeholder flight recorded on grok-spark");
+        assert!(flight.origin.is_placeholder());
+        assert_eq!(flight.origin.placeholder_first_native(), None);
+    }
+
+    // Direct send_now to THREAD must pin the placeholder flight to THREAD.
+    r3_grok(&hub, THREAD);
+    crate::discovery::invalidate_route_discovery_cache();
+    let force = post(&hub, THREAD, true, false);
+    assert_eq!(force["delivered"], true, "{force}");
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        let flight = guard
+            .in_flight
+            .get_for_adapter("grok-spark", Some("grok"))
+            .expect("placeholder flight preserved after send_now on THREAD");
+        assert_eq!(flight.origin.placeholder_first_native(), Some(THREAD));
+    }
+
+    // Replacement session OTHER arrives with a real idle Grok transcript.
+    r3_grok(&hub, OTHER);
+    write_idle_grok_transcript(OTHER);
+    crate::discovery::invalidate_route_discovery_cache();
+    let observed_other =
+        crate::discovery::read_session_transcript_observation_for_adapter_from_snapshot(
+            OTHER,
+            Some("grok"),
+            &crate::discovery::DiscoveryStoreSnapshot::default(),
+            hub.route_files(),
+        );
+    assert!(
+        observed_other
+            .as_deref()
+            .is_some_and(|turns| !turns.is_empty() && !crate::is_transcript_busy(turns)),
+        "fixture must observe a non-empty idle Grok transcript for OTHER: {observed_other:?}"
+    );
+
+    // Queue a prompt on OTHER (using OTHER's current transcript turns as the flight baseline so
+    // POST queues rather than immediately clearing OTHER's flight) and then clear OTHER's flight
+    // so drain_ready_session_queues runs full placeholder reconciliation against OTHER's idle
+    // transcript, and also hit GET /queue for both grok:spark and OTHER.
+    let observed_other_turns = observed_other.expect("idle Grok transcript for OTHER");
+    hub.mark_session_in_flight_from_turns_for_adapter(OTHER, &observed_other_turns, Some("grok"));
+    let queued_other = post(&hub, OTHER, false, false);
+    assert_eq!(queued_other["queued"], true, "{queued_other}");
+    hub.clear_session_in_flight(OTHER);
+    {
+        let _q = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(api::queued_delivery_calls(), 1);
+    }
+    hub.clear_session_in_flight(OTHER);
+
+    for path in [
+        "/api/v1/sessions/grok:spark/queue".to_owned(),
+        format!("/api/v1/sessions/{OTHER}/queue"),
+    ] {
+        let resp = handle_http_request(&hub, &extra_owner_req("GET", &path));
+        assert_eq!(resp.status, 200, "{path}: {:?}", resp.json_value());
+        assert_eq!(resp.json_value().unwrap()["is_busy"], false, "{path}");
+    }
+
+    // OTHER's idle transcript must NEVER clear the grok-spark flight pinned to THREAD.
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        let flight = guard
+            .in_flight
+            .get_for_adapter("grok-spark", Some("grok"))
+            .expect("OTHER's idle transcript must not clear grok-spark flight pinned to THREAD");
+        assert_eq!(flight.origin.placeholder_first_native(), Some(THREAD));
+    }
+
+    // Non-vacuous control: THREAD's own completed idle transcript clears the pinned flight.
+    write_idle_grok_transcript(THREAD);
+    let observed_thread =
+        crate::discovery::read_session_transcript_observation_for_adapter_from_snapshot(
+            THREAD,
+            Some("grok"),
+            &crate::discovery::DiscoveryStoreSnapshot::default(),
+            hub.route_files(),
+        )
+        .expect("idle Grok transcript for THREAD");
+    assert!(!hub.reconcile_placeholder_flight_for_adapter(
+        "grok-spark",
+        THREAD,
+        Some(&observed_thread),
+        Some("grok"),
+    ));
+    assert!(!hub.has_in_flight_session("grok-spark"));
+}
+
+#[test]
+fn timing_766_remodel_and_reset_preserve_foreign_concrete_flight_with_absent_route() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let spin = handle_http_request(
+        &hub,
+        &extra_owner_req("POST", "/api/v1/sessions/spin-up").with_json_body(&json!({
+            "persona": "ada",
+            "project": "FerroLoop",
+            "role": "assistant",
+            "vendor": "muse",
+        })),
+    );
+    assert_eq!(spin.status, 200, "{}", String::from_utf8_lossy(&spin.body));
+    let route_path = hub.route_files().primary();
+    let mut table = RouteTable::load(Some(&route_path));
+    table.upsert_explicit_with_meta(
+        "ada",
+        VendorRoute::Muse {
+            session_id: THREAD.into(),
+            cwd: hub.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("muse:ada".into()),
+        None,
+        false,
+    );
+    table.upsert_explicit_with_meta(
+        "lyra",
+        VendorRoute::Muse {
+            session_id: "muse-ada".into(),
+            cwd: hub.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("muse:lyra".into()),
+        None,
+        false,
+    );
+    table.save(Some(&route_path)).unwrap();
+    crate::discovery::invalidate_route_discovery_cache();
+
+    extra_write_idle_muse_transcript(tmp.path(), "muse-ada");
+    let _d = api::stub_direct_delivery_success();
+    api::reset_direct_delivery_calls();
+    let first = post(&hub, "muse:lyra", false, false);
+    assert_eq!(first["delivered"], true, "{first}");
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        let flight = guard
+            .in_flight
+            .get_for_adapter("muse-ada", Some("muse"))
+            .expect("concrete flight recorded for muse:lyra on muse-ada");
+        assert!(flight.origin.is_concrete());
+        assert_eq!(flight.origin.owner_persona(), Some("lyra"));
+    }
+    assert!(hub.session_queue("muse-ada").is_empty());
+
+    // Remove lyra's route completely while leaving lyra's concrete flight on "muse-ada".
+    let mut absent = RouteTable::load(Some(&route_path));
+    let lyra = absent.entries.remove("lyra").unwrap();
+    absent.save(Some(&route_path)).unwrap();
+    crate::discovery::invalidate_route_discovery_cache();
+
+    // Reset queue-clear for muse:ada (even when "muse-ada" is explicitly in the reset key set)
+    // must preserve lyra's concrete flight on "muse-ada" with lyra's route absent.
+    let reset_keys = std::collections::BTreeSet::from([THREAD, "muse:ada", "ada", "muse-ada"]);
+    api::clear_reset_queue_state_for_test(&hub, &reset_keys, Some("muse"), Some("ada")).unwrap();
+    assert!(
+        hub.has_in_flight_session("muse-ada"),
+        "reset queue clear for muse:ada must preserve lyra's concrete flight on muse-ada even with absent route"
+    );
+
+    // Remodel execute of muse:ada -> grok invokes clear_placeholder_prompt_queues_for_owner
+    // and must also preserve lyra's concrete flight on "muse-ada" with lyra's route absent.
+    let remodel_resp = handle_http_request(
+        &hub,
+        &extra_owner_req("POST", "/api/v1/sessions/muse%3Aada/remodel")
+            .with_json_body(&json!({"vendor": "grok"})),
+    );
+    assert_eq!(
+        remodel_resp.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&remodel_resp.body)
+    );
+    let remodel_body = remodel_resp.json_value().unwrap();
+    assert_eq!(remodel_body["mode"], "execute", "{remodel_body}");
+    assert_eq!(remodel_body["vendor"], "grok", "{remodel_body}");
+    assert!(
+        hub.has_in_flight_session("muse-ada"),
+        "remodel of muse:ada must preserve lyra's concrete flight on muse-ada with absent route"
+    );
+
+    // Restoring lyra's route and posting again with unchanged transcript must still queue.
+    let mut after = RouteTable::load(Some(&route_path));
+    after.entries.insert("lyra".into(), lyra);
+    after.save(Some(&route_path)).unwrap();
+    crate::discovery::invalidate_route_discovery_cache();
+    let second = post(&hub, "muse:lyra", false, false);
+    assert_eq!(second["queued"], true, "{second}");
+    assert_eq!(api::direct_delivery_calls(), 1);
+
+    // Part B: Full HTTP POST /api/v1/sessions/{THREAD}/clear on claude:ada when claude:lyra has
+    // a concrete flight on bare-persona-spelled native ID "ada" and lyra's route is absent must
+    // preserve lyra's concrete flight on "ada".
+    let tmp_c = private_dir();
+    let hub_c = state(&tmp_c);
+    let route_path_c = hub_c.route_files().primary();
+    let mut table_c = RouteTable::default();
+    table_c.upsert_explicit_with_meta(
+        "ada",
+        VendorRoute::Claude {
+            pid: std::process::id(),
+            session_id: THREAD.into(),
+            socket_path: tmp_c.path().join("ada.sock"),
+            key_path: None,
+        },
+        stamp::now(),
+        Some("claude:ada".into()),
+        None,
+        false,
+    );
+    table_c.save(Some(&route_path_c)).unwrap();
+    crate::discovery::invalidate_route_discovery_cache();
+    hub_c.mark_session_in_flight_from_observation_for_adapter_with_origin(
+        "ada",
+        Some(&[]),
+        Some("claude"),
+        crate::FlightOrigin::concrete(Some("lyra".into())),
+    );
+    assert!(hub_c.session_queue("ada").is_empty());
+
+    api::stub_next_reset_dispatch_ok();
+    let clear_resp = handle_http_request(
+        &hub_c,
+        &extra_owner_req("POST", &format!("/api/v1/sessions/{THREAD}/clear"))
+            .with_json_body(&json!({"mode": "clear"})),
+    );
+    assert_eq!(clear_resp.status, 200, "{:?}", clear_resp.json_value());
+    assert!(
+        hub_c
+            .prompt_queues
+            .lock()
+            .unwrap()
+            .in_flight
+            .get_for_adapter("ada", Some("claude"))
+            .is_some(),
+        "HTTP /clear of claude:ada must preserve claude:lyra's concrete flight on `ada` even with absent route"
     );
 }
