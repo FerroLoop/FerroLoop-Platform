@@ -1890,4 +1890,298 @@ describe("transient busy prompt holds", () => {
     expect(screen.queryByText(/Delivery unconfirmed/)).toBeNull();
     expect(screen.getByTestId(`queued-send-now-${apiItem.id}`)).toBeDisabled();
   });
+
+  it("retains the second client's newer guard after an earlier lost reply", async () => {
+    const target = "r3-replaced-client";
+    const item = queuedPrompt({
+      id: "r3-row",
+      session_id: target,
+      hold_reason: "workspace_busy",
+      delivery_state: "pending",
+    });
+    const first = deferred<PromptResponse>();
+    const second = deferred<PromptResponse>();
+    const firstClient = new HubApiClient({ fetchImpl: async () => new Response("{}") });
+    const secondClient = new HubApiClient({ fetchImpl: async () => new Response("{}") });
+    const send = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    const props = {
+      agentName: "ferris",
+      adapter: "codex" as const,
+      sessionId: target,
+      turns: [] as never[],
+      isBusy: false,
+      queue: [item],
+      queueObservationStartedSeq: allocateQueueTimelineSeq(),
+      queueObservationCurrent: true,
+      onSendQueuedNow: send,
+      onCancelQueued: vi.fn(),
+    };
+    const button = () => screen.getByTestId("queued-send-now-r3-row");
+    const oldView = render(<ChatPane {...props} apiClient={firstClient} />);
+    fireEvent.click(button());
+    oldView.unmount();
+    const secondView = render(<ChatPane {...props} apiClient={secondClient} />);
+    fireEvent.click(button());
+    expect(send).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      second.reject(new TypeError("second reply lost"));
+      await second.promise.catch(() => {});
+    });
+    expect(button()).toBeDisabled();
+    expect(screen.getByText(/Delivery unconfirmed/)).toBeInTheDocument();
+    const postSecondSeq = allocateQueueTimelineSeq();
+    await act(async () => {
+      first.reject(new TypeError("first reply lost"));
+      await first.promise.catch(() => {});
+    });
+    expect(button()).toBeDisabled();
+    expect(screen.queryByTestId("queued-hold-reason-r3-row")).toBeNull();
+    expect(screen.getByText(/Delivery unconfirmed/)).toBeInTheDocument();
+
+    // Confirm firstClient's late rejection did not overwrite secondClient's guard or receipt recordedAtSeq.
+    secondView.rerender(
+      <ChatPane
+        {...props}
+        apiClient={secondClient}
+        queue={[{ ...item }]}
+        queueObservationStartedSeq={postSecondSeq}
+        queueObservationCurrent
+      />,
+    );
+    expect(button()).toBeEnabled();
+    expect(screen.queryByText(/Delivery unconfirmed/)).toBeNull();
+    expect(screen.getByTestId("queued-hold-reason-r3-row")).toHaveTextContent(
+      /the delivery journal is busy/,
+    );
+  });
+
+  it("isolates a replacement client when the first client's reply fails first (reverse rejection order)", async () => {
+    // 1. First client rejects before the replacement client even clicks Send Now.
+    const targetBeforeClick = "r3-reverse-before-click";
+    const itemBeforeClick = queuedPrompt({
+      id: "r3-rev-before",
+      session_id: targetBeforeClick,
+      hold_reason: "workspace_busy",
+      delivery_state: "pending",
+    });
+    const firstA = deferred<PromptResponse>();
+    const secondA = deferred<PromptResponse>();
+    const firstClientA = new HubApiClient({ fetchImpl: async () => new Response("{}") });
+    const secondClientA = new HubApiClient({ fetchImpl: async () => new Response("{}") });
+    const sendA = vi.fn().mockReturnValueOnce(firstA.promise).mockReturnValueOnce(secondA.promise);
+    const propsA = {
+      agentName: "ferris",
+      adapter: "codex" as const,
+      sessionId: targetBeforeClick,
+      turns: [] as never[],
+      isBusy: false,
+      queue: [itemBeforeClick],
+      queueObservationStartedSeq: allocateQueueTimelineSeq(),
+      queueObservationCurrent: true,
+      onSendQueuedNow: sendA,
+      onCancelQueued: vi.fn(),
+    };
+    const oldViewA = render(<ChatPane {...propsA} apiClient={firstClientA} />);
+    fireEvent.click(screen.getByTestId(`queued-send-now-${itemBeforeClick.id}`));
+    oldViewA.unmount();
+
+    const newViewA = render(<ChatPane {...propsA} apiClient={secondClientA} />);
+    await act(async () => {
+      firstA.reject(new TypeError("first client reply lost early"));
+      await firstA.promise.catch(() => {});
+    });
+    // Replacement client is unaffected by firstClient's earlier lost reply.
+    expect(screen.getByTestId(`queued-send-now-${itemBeforeClick.id}`)).toBeEnabled();
+    expect(screen.getByTestId(`queued-hold-reason-${itemBeforeClick.id}`)).toHaveTextContent(
+      /the delivery journal is busy/,
+    );
+    expect(screen.queryByText(/Delivery unconfirmed/)).toBeNull();
+
+    // Replacement client's own lost reply still guards it cleanly.
+    fireEvent.click(screen.getByTestId(`queued-send-now-${itemBeforeClick.id}`));
+    expect(sendA).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      secondA.reject(new TypeError("second client reply lost"));
+      await secondA.promise.catch(() => {});
+    });
+    expect(screen.getByTestId(`queued-send-now-${itemBeforeClick.id}`)).toBeDisabled();
+    expect(screen.queryByTestId(`queued-hold-reason-${itemBeforeClick.id}`)).toBeNull();
+    expect(screen.getByText(/Delivery unconfirmed/)).toBeInTheDocument();
+
+    newViewA.rerender(
+      <ChatPane
+        {...propsA}
+        apiClient={secondClientA}
+        queue={[{ ...itemBeforeClick }]}
+        queueObservationStartedSeq={allocateQueueTimelineSeq()}
+        queueObservationCurrent
+      />,
+    );
+    expect(screen.getByTestId(`queued-send-now-${itemBeforeClick.id}`)).toBeEnabled();
+    expect(screen.queryByText(/Delivery unconfirmed/)).toBeNull();
+    newViewA.unmount();
+
+    // 2. Both attempts in flight across two clients; first rejects first, then second rejects.
+    const targetInFlight = "r3-reverse-inflight";
+    const itemInFlight = queuedPrompt({
+      id: "r3-rev-inflight",
+      session_id: targetInFlight,
+      hold_reason: "route_registration_busy",
+      delivery_state: "pending",
+    });
+    const firstB = deferred<PromptResponse>();
+    const secondB = deferred<PromptResponse>();
+    const firstClientB = new HubApiClient({ fetchImpl: async () => new Response("{}") });
+    const secondClientB = new HubApiClient({ fetchImpl: async () => new Response("{}") });
+    const sendB = vi.fn().mockReturnValueOnce(firstB.promise).mockReturnValueOnce(secondB.promise);
+    const propsB = {
+      agentName: "ferris",
+      adapter: "codex" as const,
+      sessionId: targetInFlight,
+      turns: [] as never[],
+      isBusy: false,
+      queue: [itemInFlight],
+      queueObservationStartedSeq: allocateQueueTimelineSeq(),
+      queueObservationCurrent: true,
+      onSendQueuedNow: sendB,
+      onCancelQueued: vi.fn(),
+    };
+    const oldViewB = render(<ChatPane {...propsB} apiClient={firstClientB} />);
+    fireEvent.click(screen.getByTestId(`queued-send-now-${itemInFlight.id}`));
+    oldViewB.unmount();
+
+    const newViewB = render(<ChatPane {...propsB} apiClient={secondClientB} />);
+    fireEvent.click(screen.getByTestId(`queued-send-now-${itemInFlight.id}`));
+    expect(sendB).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      firstB.reject(new TypeError("first client reply lost while second in flight"));
+      await firstB.promise.catch(() => {});
+    });
+    expect(screen.queryByText(/Delivery unconfirmed/)).toBeNull();
+
+    await act(async () => {
+      secondB.reject(new TypeError("second client reply lost"));
+      await secondB.promise.catch(() => {});
+    });
+    expect(screen.getByTestId(`queued-send-now-${itemInFlight.id}`)).toBeDisabled();
+    expect(screen.queryByTestId(`queued-hold-reason-${itemInFlight.id}`)).toBeNull();
+    expect(screen.getByText(/Delivery unconfirmed/)).toBeInTheDocument();
+
+    newViewB.rerender(
+      <ChatPane
+        {...propsB}
+        apiClient={secondClientB}
+        queue={[{ ...itemInFlight }]}
+        queueObservationStartedSeq={allocateQueueTimelineSeq()}
+        queueObservationCurrent
+      />,
+    );
+    expect(screen.getByTestId(`queued-send-now-${itemInFlight.id}`)).toBeEnabled();
+    expect(screen.queryByText(/Delivery unconfirmed/)).toBeNull();
+  });
+
+  it.each(["lost reply", "explicit unconfirmed"] as const)(
+    "preserves the newer guard and recordedAtSeq on same-client remount when an older attempt ends later (%s)",
+    async (lateOutcome) => {
+      const slug = lateOutcome.replace(/\s+/g, "-");
+      const target = `r3-same-client-${slug}`;
+      const item = queuedPrompt({
+        id: `r3-same-${slug}`,
+        session_id: target,
+        hold_reason: "workspace_busy",
+        delivery_state: "pending",
+      });
+      const first = deferred<PromptResponse>();
+      const second = deferred<PromptResponse>();
+      const client = new HubApiClient({ fetchImpl: async () => new Response("{}") });
+      const send = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+      const props = {
+        agentName: "ferris",
+        adapter: "codex" as const,
+        sessionId: target,
+        turns: [] as never[],
+        isBusy: false,
+        queue: [item],
+        queueObservationStartedSeq: allocateQueueTimelineSeq(),
+        queueObservationCurrent: true,
+        apiClient: client,
+        onSendQueuedNow: send,
+        onCancelQueued: vi.fn(),
+      };
+      const button = () => screen.getByTestId(`queued-send-now-${item.id}`);
+
+      const oldView = render(<ChatPane {...props} />);
+      fireEvent.click(button());
+      oldView.unmount();
+
+      // Snapshot started between first attempt and second attempt.
+      const pollBetweenSeq = allocateQueueTimelineSeq();
+
+      const view = render(<ChatPane {...props} />);
+      fireEvent.click(button());
+      expect(send).toHaveBeenCalledTimes(2);
+
+      // Second attempt rejects first and records the newer guard/receipt.
+      await act(async () => {
+        second.reject(new TypeError("second reply lost"));
+        await second.promise.catch(() => {});
+      });
+      expect(button()).toBeDisabled();
+      expect(screen.getByText(/Delivery unconfirmed/)).toBeInTheDocument();
+
+      // Snapshot started after second rejected, before older first attempt settles.
+      const postSecondSeq = allocateQueueTimelineSeq();
+
+      await act(async () => {
+        if (lateOutcome === "lost reply") {
+          first.reject(new TypeError("first reply lost late"));
+          await first.promise.catch(() => {});
+        } else {
+          first.resolve({
+            session_id: target,
+            status: "queued",
+            queued: true,
+            delivered: false,
+            delivery_stage: "unconfirmed",
+            queue: [item],
+            is_busy: true,
+          });
+          await first.promise;
+        }
+      });
+
+      expect(button()).toBeDisabled();
+      expect(screen.queryByTestId(`queued-hold-reason-${item.id}`)).toBeNull();
+      expect(screen.getByText(/Delivery unconfirmed/)).toBeInTheDocument();
+
+      // A poll started between first and second must NOT retire second's newer guard.
+      view.rerender(
+        <ChatPane
+          {...props}
+          queue={[{ ...item }]}
+          queueObservationStartedSeq={pollBetweenSeq}
+          queueObservationCurrent
+        />,
+      );
+      expect(button()).toBeDisabled();
+      expect(screen.queryByTestId(`queued-hold-reason-${item.id}`)).toBeNull();
+      expect(screen.getByText(/Delivery unconfirmed/)).toBeInTheDocument();
+
+      // A poll started after second rejected (before first settled) DOES retire second's guard
+      // and receipt, proving older attemptSeq did not overwrite recordedAtSeq.
+      view.rerender(
+        <ChatPane
+          {...props}
+          queue={[{ ...item }]}
+          queueObservationStartedSeq={postSecondSeq}
+          queueObservationCurrent
+        />,
+      );
+      expect(button()).toBeEnabled();
+      expect(screen.queryByText(/Delivery unconfirmed/)).toBeNull();
+      expect(screen.getByTestId(`queued-hold-reason-${item.id}`)).toHaveTextContent(
+        /the delivery journal is busy/,
+      );
+    },
+  );
 });
