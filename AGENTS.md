@@ -34,6 +34,9 @@ at `notes/` (a gitignored symlink to `Notes/FerroLoop`) and deliberately not pub
 * **Capability truth lives in code, not prose:** Enums, adapter registries, and protocol
   schemas generate capability lists wherever possible. Avoid duplicating hard-coded provider or
   feature lists in documentation that easily rots.
+* **Vendor settings:** Every adapter must obtain the settings it offers directly from the
+  installed vendor CLI wherever supported. Apply the [vendor settings requirement](docs/architecture/ferrohost.md#vendor-settings)
+  when adding or reviewing an adapter, including its fallback and refresh behavior.
 * **Verification trio:** `cargo test`, `cargo clippy --all-targets` (kept warning-free so new
   warnings remain visible), and integration smoke checks. All must be green before landing work.
 * **Two test layers, one place each:** Unit tests live in `#[cfg(test)] mod tests` inside the

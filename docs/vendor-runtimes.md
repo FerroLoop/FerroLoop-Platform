@@ -38,6 +38,10 @@ in the transcript.
 
 ### Vendor catalogs
 
+The [vendor settings requirement](architecture/ferrohost.md#vendor-settings) governs all
+adapters. The sources below describe what each adapter uses today, including built-in
+lists that still need direct CLI discovery where supported.
+
 These endpoints show what each vendor offers. FerroDeck uses them to build its vendor, model
 and effort menus. The vendors are the adapters that implement the `Catalog` contract in
 `ferrohost-contracts`. The Hub code has no vendor names.

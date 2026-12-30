@@ -61,6 +61,32 @@ Survey of `main` at `a24ad898` (2026-11-28).
 5. **Overlap stays inside the vendor.** Code that two touchpoints of one vendor share (paths, transcript format, session-id rules, version parsing) goes in that vendor's `common/` module. It never moves into FerroLoop.
 6. **Authority stays with FerroLoop.** Where FerroLoop must prove an action is allowed (for example the paste authority that `HostedPastePolicy` protects today), FerroLoop creates a token, and the adapter can use it but not create one.
 
+### Vendor settings
+
+Every adapter must obtain the settings it offers directly from the vendor CLI on the
+target host wherever the CLI exposes them. This includes models, reasoning effort,
+context windows, permission modes and launch options. Use the CLI's supported commands
+or native protocol for the selected version, account and provider profile. For an
+engine without a CLI, query the engine's supported interface.
+
+* **Preserve valid combinations.** Use the same native identifiers, defaults and constraints
+  for discovery, launch, resume and live changes. A model that exposes no effort selector
+  must keep its exact identifier. Never invent an effort suffix or silently substitute a
+  different model. Platform policy can restrict the choices and always governs authorization.
+* **Keep the choices current.** Refresh after CLI or profile changes and periodically to
+  catch vendor rollouts between releases. Keep vendor-specific discovery and translation
+  inside the adapter. The Hub and FerroDeck consume the adapter's catalog.
+* **Make gaps visible.** If direct discovery is unavailable, prefer a vendor-maintained
+  cache or a last successful result for the same configuration. Identify the source and
+  freshness of each list. If a built-in fallback is necessary, document which settings
+  need it and why. Adapter maintainers must check official CLI release notes and vendor
+  rollout announcements on each CLI upgrade and periodically between releases. When
+  supported choices change, they must update the fallback and its versioned fixtures.
+  Never present fallback data as live or infer permission grants from it.
+
+[Vendor runtimes](../vendor-runtimes.md#vendor-catalogs) describes current implementation
+coverage. A built-in list there can still need migration to meet this requirement.
+
 ## 4. Repository layout
 
 The platform uses the FerroHost workspace at
@@ -157,6 +183,10 @@ Each adapter would be its own executable, and FerroLoop would talk to it over JS
   `ferrohost-adapter-claude`. Fixtures are real captures, kept in one folder for each CLI
   version. A vendor update adds a fixture folder, and a failing test names the classifier
   or parser that broke.
+* **Vendor settings review.** For each new or changed setting, identify its source and
+  test that an offered choice reaches the CLI unchanged in meaning. Include a changed
+  catalog and a failed refresh. Verify that removed choices cannot silently change a
+  saved selection and that the fallback is identifiable.
 * **Conformance suite.** `testkit` runs the same contract tests against every adapter. Examples: the catalog has a default model, a launch plan has no secrets in argv, the screen classifier answers each captured state, and every stored payload migrates.
 * **Fake adapter.** `testkit` has a fake vendor with a made-up name. FerroLoop's own tests use it, which proves the generic code works for a vendor it has never seen.
 * **Mutation testing.** Contract call sites get mutation checks, as the Lab Manager uses in reviews today.
