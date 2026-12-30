@@ -8,6 +8,7 @@ use fl_core::at::At;
 use fl_core::ferrowire::{
     DeliveryReceipt, WireDeliveryAdmission, WireFilter, WireMessage, fallback_agent_iri,
 };
+use fl_core::ids::AgentId;
 use fl_core::iri::Iri;
 use fl_core::store::{AgentRegistry, MessageStore, StoreError};
 use serde::{Deserialize, Serialize};
@@ -118,8 +119,14 @@ pub struct RecipientAssignments {
 
 impl RecipientAssignments {
     pub fn read(store: &impl AgentRegistry) -> Result<Self, StoreError> {
-        let mut agents: BTreeMap<_, _> = store
-            .list_agents(None, true)?
+        Self::with_agents(store, store.list_agents(None, true)?)
+    }
+
+    fn with_agents(
+        store: &impl AgentRegistry,
+        agents: impl IntoIterator<Item = AgentRecord>,
+    ) -> Result<Self, StoreError> {
+        let mut agents: BTreeMap<_, _> = agents
             .into_iter()
             .map(|agent| (agent.id.0.clone(), (agent, AssignmentHistory::default())))
             .collect();
@@ -200,6 +207,49 @@ impl RecipientAssignments {
             .get(&receipt.recipient_id)
             .filter(|(agent, _)| agent.name_key == name)
     }
+}
+
+/// Check the receipt's exact assignment after selecting a transport route.
+/// Reconstructed replay has no trusted admission time and leaves possibly older
+/// inbox entries available for explicit handling.
+pub(crate) fn allows_daemon_dispatch(
+    store: &impl AgentRegistry,
+    message: &WireMessage,
+    receipt: &DeliveryReceipt,
+    locally_admitted_at: Option<&At>,
+) -> Result<bool, StoreError> {
+    let Some(name) = normalize_persona(&receipt.recipient_name) else {
+        return Ok(true);
+    };
+    if matches!(name.as_str(), "owner" | "system") {
+        return Ok(true);
+    }
+    let agent = match store.get_agent(&AgentId(receipt.recipient_id.clone())) {
+        Ok(Some(agent)) => agent,
+        Ok(None) => return Ok(true),
+        Err(StoreError::NotOwned { id, .. }) if id == receipt.recipient_id => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    if agent.id.0 != receipt.recipient_id || name != agent.name_key {
+        return Ok(true);
+    }
+    if agent.status == AgentStatus::Retired {
+        return Ok(false);
+    }
+    // If the exact active record already existed at local admission, there is
+    // no later registry transition to inspect on the normal dispatch path.
+    if locally_admitted_at.is_some_and(|at| at > &agent.updated_at) {
+        return Ok(true);
+    }
+    let assignments = RecipientAssignments::with_agents(store, [agent])?;
+    Ok(if locally_admitted_at.is_some() {
+        !matches!(
+            assignments.classify(message, receipt, locally_admitted_at),
+            RecipientAssignment::PriorAssignment
+        )
+    } else {
+        !assignments.requires_explicit_ack(message, receipt, None)
+    })
 }
 
 /// Recover the locally stored admission time. Hosted imports bind an exact

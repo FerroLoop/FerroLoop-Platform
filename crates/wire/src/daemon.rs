@@ -63,7 +63,10 @@ use crate::identity::{
     hosted_codex_assistant_binding, hosted_codex_delivery_binding, normalize_persona,
 };
 use crate::peer::{DirectDeliveryProof, PeerFrame, handshake_peer_with_cursors};
-use crate::recipient_backlog::{RecipientBacklog, collect_recipient_backlog};
+use crate::recipient_backlog::{
+    RecipientAssignment, RecipientAssignments, RecipientBacklog, allows_daemon_dispatch,
+    collect_recipient_backlog, receipt_admission_time,
+};
 use crate::ws::{MAX_FRAME_PAYLOAD, WsError, WsOpcode, WsStream};
 
 #[cfg(test)]
@@ -1483,6 +1486,7 @@ struct HostedRouteWait {
 }
 
 struct DirectDispatchAttempt {
+    locally_admitted_at: Option<At>,
     guard_retry: Option<QueueGuardRetry>,
     authorization: RefCell<DirectDispatch>,
     legacy_claimed: Cell<bool>,
@@ -1495,6 +1499,7 @@ struct DirectDispatchAttempt {
 impl DirectDispatchAttempt {
     fn new(authorization: DirectDispatch) -> Self {
         Self {
+            locally_admitted_at: None,
             guard_retry: None,
             authorization: RefCell::new(authorization),
             legacy_claimed: Cell::new(false),
@@ -1510,6 +1515,8 @@ impl DirectDispatchAttempt {
 struct QueuedDelivery {
     message_id: MessageId,
     enqueued_at: At,
+    /// Original local admission time. A retry or recovered fence may change the enqueue time.
+    locally_admitted_at: Option<At>,
     direct: DirectDispatch,
     /// This job came from a fresh live or durable admission for this exact Inbox row.
     admitted_recipient_id: Option<Iri>,
@@ -1521,6 +1528,7 @@ impl QueuedDelivery {
         Self {
             message_id,
             enqueued_at,
+            locally_admitted_at: None,
             direct: DirectDispatch::Existing,
             admitted_recipient_id: None,
         }
@@ -2028,6 +2036,14 @@ where
     ) -> Result<(DispatchOutcome, Option<RouteEntry>), FenceRecoveryOutcome> {
         let pinned_replay = recovery.is_some();
         let mut route_refresh_failed = false;
+        let check_assignment = |receipt: &DeliveryReceipt| {
+            allows_daemon_dispatch(
+                self.store.as_ref(),
+                msg,
+                receipt,
+                direct.locally_admitted_at.as_ref(),
+            )
+        };
         let (updated, attempted, route) = if let Some((entry, target, binding)) = recovery {
             let _home_scope = self
                 .config
@@ -2037,6 +2053,7 @@ where
             let gate_read_failure = std::cell::Cell::new(None);
             let required_receipt_id = report.required_receipt_id.clone();
             let result = dispatch_message_for_recipient_on_recovery_target(
+                Some(&check_assignment),
                 self.store.as_ref(),
                 msg,
                 now.clone(),
@@ -2116,6 +2133,9 @@ where
                 report.record_failure(stage);
             }
             let (updated, attempted) = result?;
+            if report.assignment_check_deferred {
+                return Err(FenceRecoveryOutcome::InboxUnavailable);
+            }
             (updated, attempted, Some(entry.clone()))
         } else {
             match self.dispatch_and_refresh_route(msg, recipient, now.clone(), direct, report) {
@@ -2227,7 +2247,14 @@ where
             {
                 DispatchOutcome::Resolved
             }
-            _ if route_refresh_failed => DispatchOutcome::RouteRefreshDeferred,
+            _ if route_refresh_failed
+                || (report.route_dispatch_calls == 0 && report.assignment_check_deferred) =>
+            {
+                DispatchOutcome::RouteRefreshDeferred
+            }
+            _ if report.route_dispatch_calls == 0 && report.recipient_assignment_inbox_only => {
+                DispatchOutcome::Resolved
+            }
             _ if report.queue_guard_hold.is_some() => DispatchOutcome::Unconfirmed,
             _ if report.queue_guard_deferred.is_some() => DispatchOutcome::QueueGuardDeferred,
             // A conversation hold leaves the envelope in the inbox. The worker has no
@@ -2636,6 +2663,14 @@ where
         report.rechecking_queue_guard = direct.guard_retry.is_some();
         let admitted_recipient = std::cell::RefCell::new(None);
         let (updated, attempted) = dispatch(
+            Some(&|receipt| {
+                allows_daemon_dispatch(
+                    self.store.as_ref(),
+                    msg,
+                    receipt,
+                    direct.locally_admitted_at.as_ref(),
+                )
+            }),
             self.store.as_ref(),
             &mut working,
             self.config.home_override.as_deref(),
@@ -3047,6 +3082,7 @@ where
             recipients,
             QueuedDelivery {
                 message_id: msg.id.clone(),
+                locally_admitted_at: Some(now.clone()),
                 enqueued_at: now,
                 direct: self.direct_dispatch(&msg.id),
                 admitted_recipient_id: None,
@@ -3322,6 +3358,7 @@ where
             let message_id = delivery.message_id.clone();
             let enqueued_at = delivery.enqueued_at.clone();
             let mut direct = DirectDispatchAttempt::new(delivery.direct.clone());
+            direct.locally_admitted_at = delivery.locally_admitted_at.clone();
             direct.guard_retry = guard_retry;
             let mut report = DispatchReport {
                 required_receipt_id: delivery.admitted_recipient_id.clone(),
@@ -4655,6 +4692,7 @@ where
             let delivery = QueuedDelivery {
                 message_id: item.message.id.clone(),
                 enqueued_at: release.at.clone(),
+                locally_admitted_at: None,
                 direct,
                 admitted_recipient_id: None,
             };
@@ -5117,6 +5155,7 @@ where
                     QueuedDelivery {
                         message_id: item.message.id.clone(),
                         enqueued_at: now.clone(),
+                        locally_admitted_at: None,
                         direct,
                         admitted_recipient_id: None,
                     },
@@ -7131,6 +7170,7 @@ where
         let now = now_at();
         let routed_snapshot: BTreeSet<String> =
             lock(&self.routes).entries.keys().cloned().collect();
+        let mut assignments = None;
 
         for marker in &awaiting {
             let mid = &marker.message_id;
@@ -7217,14 +7257,33 @@ where
             } else {
                 None
             };
-            let pending_receipts: Vec<DeliveryReceipt> = receipts
+            let mut pending_receipts: Vec<DeliveryReceipt> = receipts
                 .into_iter()
                 .filter(|r| {
                     r.is_unattempted()
                         && marker.hosted.as_ref().is_none_or(|proof| proof.matches(r))
                 })
                 .collect();
+            if !pending_receipts.is_empty() {
+                let assignments = match &assignments {
+                    Some(assignments) => assignments,
+                    None => assignments.insert(RecipientAssignments::read(self.store.as_ref())?),
+                };
+                pending_receipts.retain(|receipt| {
+                    !matches!(
+                        assignments.classify(
+                            &msg,
+                            receipt,
+                            receipt_admission_time(receipt, marker)
+                        ),
+                        RecipientAssignment::Retired | RecipientAssignment::PriorAssignment
+                    )
+                });
+            }
             if pending_receipts.is_empty() {
+                if let Some((name, denial)) = wait {
+                    self.invalidate_hosted_wait(name, denial);
+                }
                 let _ = self.store.clear_wire_awaiting_daemon(mid);
                 lock(&self.awaiting_daemon_state).remove(mid);
                 continue;
@@ -7308,14 +7367,26 @@ where
                 if !to_schedule.is_empty() {
                     let rcpts_to_schedule: Vec<DeliveryReceipt> =
                         to_schedule.iter().map(|(_, _, r)| r.clone()).collect();
-                    match self.schedule_dispatch(
+                    let enqueued_at = if self.startup_queue_guards_known.load(Ordering::SeqCst) {
+                        now.clone()
+                    } else {
+                        queued_at.clone()
+                    };
+                    let locally_admitted_at = rcpts_to_schedule
+                        .first()
+                        .and_then(|receipt| receipt_admission_time(receipt, marker))
+                        .cloned();
+                    match self.schedule_delivery(
                         &msg,
                         &rcpts_to_schedule,
-                        if self.startup_queue_guards_known.load(Ordering::SeqCst) {
-                            now.clone()
-                        } else {
-                            queued_at.clone()
+                        QueuedDelivery {
+                            message_id: msg.id.clone(),
+                            enqueued_at,
+                            locally_admitted_at,
+                            direct: self.direct_dispatch(mid),
+                            admitted_recipient_id: None,
                         },
+                        true,
                         &mut first_holds,
                     ) {
                         Ok(()) => {
@@ -8562,6 +8633,7 @@ mod tests {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch_with_test_transport<S: MessageStore>(
+        check_assignment: Option<&crate::dispatcher::RecipientAssignmentGate<'_>>,
         store: &S,
         routes: &mut RouteTable,
         home: Option<&Path>,
@@ -8575,6 +8647,7 @@ mod tests {
     ) -> (Vec<DeliveryReceipt>, Option<bool>) {
         if TRANSPORT_RESULT.with(|cell| cell.borrow().is_some()) {
             crate::dispatcher::dispatch_message_for_recipient_with_test_dispatch(
+                check_assignment,
                 store,
                 routes,
                 home,
@@ -8596,6 +8669,7 @@ mod tests {
             )
         } else {
             dispatch_message_for_recipient_with_report(
+                check_assignment,
                 store,
                 routes,
                 home,
@@ -13104,6 +13178,7 @@ mod tests {
         let checked_refresh = Cell::new(false);
         let (updated, attempted) =
             crate::dispatcher::dispatch_message_for_recipient_with_test_dispatch(
+                None,
                 inner.store.as_ref(),
                 &mut routes,
                 Some(home),
@@ -13448,6 +13523,7 @@ mod tests {
                 QueuedDelivery {
                     message_id: message.id.clone(),
                     enqueued_at: now_at(),
+                    locally_admitted_at: Some(now_at()),
                     direct: DirectDispatch::LegacyPeerExternal(Arc::new(LegacyPeerDelivery {
                         receipt: receipt.clone(),
                         runtime,
@@ -21792,6 +21868,170 @@ printf '%s\n' "$3" >> '{}'
                 home.join(".cache/fl/wire.sock")
             );
         }
+    }
+
+    fn register_backlog_recipient(
+        store: &impl AgentRegistry,
+        name: &str,
+        replace: bool,
+        at: At,
+    ) -> AgentRecord {
+        store
+            .register_agent(RegisterAgentArgs {
+                display_name: name.into(),
+                email: None,
+                project: "fixture".into(),
+                role: AgentRole::Assistant,
+                extra_areas: vec![],
+                create_area: true,
+                replace,
+                at,
+                by: "test".into(),
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn recipient_assignment_awaiting_daemon_keeps_previous_receipts_in_the_inbox() {
+        let (tmp, inner) = fault_rig();
+        let base = now_at().unix_millis() - 100;
+        let at = |offset| At::from_unix_millis(base + offset);
+        let reused = register_backlog_recipient(inner.store.as_ref(), "reused", false, at(1));
+        let retired = register_backlog_recipient(inner.store.as_ref(), "retired", false, at(2));
+        let sibling = register_backlog_recipient(inner.store.as_ref(), "sibling", false, at(2));
+        let mut old = mail("reused", "prior assignment");
+        old.at = at(3);
+        let (old, old_receipts) = inner.store.send_wire_awaiting_daemon(old).unwrap();
+        let mut obsolete = mail("retired", "retired assignment");
+        obsolete.at = at(4);
+        let (obsolete, obsolete_receipts) =
+            inner.store.send_wire_awaiting_daemon(obsolete).unwrap();
+        let mut mixed = mail("sibling", "mixed assignments");
+        mixed.to = fl_core::ferrowire::WireAddress::All;
+        mixed.at = at(4);
+        let (mixed, mixed_receipts) = inner.store.send_wire_awaiting_daemon(mixed).unwrap();
+        assert_eq!(mixed_receipts.len(), 3);
+        for agent in [&reused, &retired] {
+            inner.store.retire_agent(&agent.id, at(5), "test").unwrap();
+        }
+        assert_eq!(
+            register_backlog_recipient(inner.store.as_ref(), "reused", true, at(6)).id,
+            reused.id
+        );
+
+        let hook_path = tmp.path().join("reused.sock");
+        let hook = crate::test_isolation::bind_unix_fixture(&hook_path).unwrap();
+        hook.set_nonblocking(true).unwrap();
+        for name in ["reused", "retired", "sibling"] {
+            lock(&inner.routes).upsert_explicit(
+                name,
+                VendorRoute::Webhook {
+                    socket_path: hook_path.clone(),
+                },
+                at(7),
+            );
+        }
+        let (_, subscription) = inner.handle_local_request(LocalRequest::Subscribe {
+            recipient: None,
+            correlation_id: None,
+        });
+        let subscription = subscription.unwrap();
+        let mut fresh = mail("reused", "current assignment");
+        fresh.at = at(8);
+        let (fresh, _) = inner.store.send_wire_awaiting_daemon(fresh).unwrap();
+        inner.drain_awaiting_daemon_messages_inner(true).unwrap();
+        let announced = std::iter::from_fn(|| subscription.try_recv().ok())
+            .filter_map(|event| match event {
+                LocalEvent::Message { message } => Some(message.id),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(announced, [mixed.id.clone(), fresh.id.clone()]);
+        wait_on_recovery(|| {
+            inner
+                .store
+                .list_wire_delivery_admissions()
+                .unwrap()
+                .is_empty()
+        });
+        wait_on_recovery(|| {
+            inner
+                .store
+                .list_wire_receipts(&mixed.id)
+                .unwrap()
+                .iter()
+                .any(|receipt| {
+                    receipt.recipient_id == sibling.id.0 && is_confirmed_receipt(receipt)
+                })
+                && inner
+                    .store
+                    .list_wire_receipts(&fresh.id)
+                    .unwrap()
+                    .iter()
+                    .any(is_confirmed_receipt)
+        });
+        let received = (0..2)
+            .map(|_| {
+                let (mut stream, _) = hook.accept().unwrap();
+                let mut envelope = String::new();
+                stream.read_to_string(&mut envelope).unwrap();
+                serde_json::from_str::<WireMessage>(&envelope).unwrap().id
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(received, BTreeSet::from([mixed.id.clone(), fresh.id]));
+        assert!(hook.accept().is_err());
+        for receipt in inner.store.list_wire_receipts(&mixed.id).unwrap() {
+            if receipt.recipient_id != sibling.id.0 {
+                assert!(receipt.is_unattempted());
+            }
+        }
+        assert_eq!(
+            inner.store.list_wire_receipts(&old.id).unwrap(),
+            old_receipts
+        );
+        assert_eq!(
+            inner.store.list_wire_receipts(&obsolete.id).unwrap(),
+            obsolete_receipts
+        );
+    }
+
+    #[test]
+    fn recipient_assignment_parked_delivery_cannot_push_to_a_reused_slot() {
+        let (_tmp, inner) = fault_rig();
+        let at = At::from_unix_millis;
+        let agent = register_backlog_recipient(inner.store.as_ref(), "held", false, at(1));
+        let (message, receipts) = inner.store.send_wire(mail("held", "old job")).unwrap();
+        let (replay, replay_receipts) = inner.store.send_wire(mail("held", "old replay")).unwrap();
+        inner.store.retire_agent(&agent.id, at(20), "test").unwrap();
+        assert_eq!(
+            register_backlog_recipient(inner.store.as_ref(), "held", true, at(30)).id,
+            agent.id
+        );
+        lock(&inner.dispatch_queues).insert(
+            "held".into(),
+            RecipientDispatchQueue {
+                pending: VecDeque::from([
+                    QueuedDelivery {
+                        admitted_recipient_id: Some(receipts[0].recipient_id.clone()),
+                        locally_admitted_at: Some(at(10)),
+                        ..QueuedDelivery::new(message.id.clone(), at(40))
+                    },
+                    QueuedDelivery::new(replay.id.clone(), at(40)),
+                ]),
+                worker_active: true,
+                ..Default::default()
+            },
+        );
+        assert_no_ordinary_transport(|| Arc::clone(&inner).run_recipient_queue("held".into()));
+        assert_eq!(
+            inner.store.list_wire_receipts(&message.id).unwrap(),
+            receipts
+        );
+        assert_eq!(
+            inner.store.list_wire_receipts(&replay.id).unwrap(),
+            replay_receipts
+        );
+        assert!(!lock(&inner.overflow_recipients).contains("held"));
     }
 
     #[test]

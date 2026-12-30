@@ -8407,6 +8407,9 @@ fn dispatch_to_route_for_recipient_with_push_error(
     })
 }
 
+pub(crate) type RecipientAssignmentGate<'a> =
+    dyn Fn(&DeliveryReceipt) -> Result<bool, StoreError> + 'a;
+
 pub(crate) type DispatchReceiptWriter<'a> = dyn Fn(
         &DeliveryReceipt,
         bool,
@@ -8506,6 +8509,7 @@ pub fn dispatch_message_for_store<S: MessageStore + StateStore>(
     now: At,
 ) -> Vec<DeliveryReceipt> {
     dispatch_message_selected_with_status(
+        None,
         store,
         routes,
         home_override,
@@ -8533,6 +8537,7 @@ pub fn dispatch_message_for_workspace_store<S: MessageStore + StateStore>(
     let claimed = std::cell::RefCell::new(None);
     let failure = std::cell::RefCell::new(None);
     dispatch_message_selected_with_status(
+        None,
         store,
         routes,
         home_override,
@@ -8601,6 +8606,7 @@ pub(crate) fn dispatch_message_for_recipient<S: MessageStore + StateStore>(
     recipient: &str,
 ) -> (Vec<DeliveryReceipt>, Option<bool>) {
     dispatch_message_for_recipient_with_report(
+        None,
         store,
         routes,
         home_override,
@@ -8614,9 +8620,10 @@ pub(crate) fn dispatch_message_for_recipient<S: MessageStore + StateStore>(
     )
 }
 
-/// Observe the same recipient pass without changing dispatch or receipt decisions.
+/// Dispatch to a selected recipient and collect observations from the transport.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_message_for_recipient_with_report<S: MessageStore>(
+    check_assignment: Option<&RecipientAssignmentGate<'_>>,
     store: &S,
     routes: &mut RouteTable,
     home_override: Option<&Path>,
@@ -8629,6 +8636,7 @@ pub(crate) fn dispatch_message_for_recipient_with_report<S: MessageStore>(
     lookup_control_hold: &NativeControlLookup<'_>,
 ) -> (Vec<DeliveryReceipt>, Option<bool>) {
     dispatch_message_selected_with_status(
+        check_assignment,
         store,
         routes,
         home_override,
@@ -8649,6 +8657,7 @@ pub(crate) fn dispatch_message_for_recipient_with_report<S: MessageStore>(
 /// The callback returns false if a concurrent receipt transition already resolved delivery.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_message_for_recipient_on_recovery_target<S: MessageStore>(
+    check_assignment: Option<&RecipientAssignmentGate<'_>>,
     store: &S,
     msg: &WireMessage,
     now: At,
@@ -8661,6 +8670,7 @@ pub(crate) fn dispatch_message_for_recipient_on_recovery_target<S: MessageStore>
 ) -> Result<(Vec<DeliveryReceipt>, Option<bool>), FenceRecoveryOutcome> {
     let mut refusal = None;
     let dispatched = dispatch_message_selected_with_status(
+        check_assignment,
         store,
         &mut RouteTable::default(),
         None,
@@ -8690,6 +8700,7 @@ pub(crate) fn dispatch_message_for_recipient_on_recovery_target<S: MessageStore>
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_message_for_recipient_with_test_dispatch<S: MessageStore>(
+    check_assignment: Option<&RecipientAssignmentGate<'_>>,
     store: &S,
     routes: &mut RouteTable,
     home: Option<&Path>,
@@ -8702,6 +8713,7 @@ pub(crate) fn dispatch_message_for_recipient_with_test_dispatch<S: MessageStore>
     mut dispatch: impl FnMut(&VendorRoute, &WireMessage) -> Result<(), String>,
 ) -> (Vec<DeliveryReceipt>, Option<bool>) {
     dispatch_message_selected_with_status(
+        check_assignment,
         store,
         routes,
         home,
@@ -8735,6 +8747,7 @@ fn dispatch_message_selected<S: MessageStore>(
     mut dispatch: impl FnMut(&VendorRoute, &WireMessage) -> Result<(), String>,
 ) -> (Vec<DeliveryReceipt>, Option<bool>) {
     dispatch_message_selected_with_status(
+        None,
         store,
         routes,
         home_override,
@@ -8765,6 +8778,7 @@ struct FixedRecoveryDispatch<'a> {
 // Production callers always supply dispatch_to_route_for_recipient_with_push_error.
 #[allow(clippy::too_many_arguments)]
 fn dispatch_message_selected_with_status<S: MessageStore>(
+    check_assignment: Option<&RecipientAssignmentGate<'_>>,
     store: &S,
     routes: &mut RouteTable,
     home_override: Option<&Path>,
@@ -8852,6 +8866,19 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         } else {
             routes.get(&rcpt.recipient_name)
         };
+        if let Some(check) = check_assignment {
+            match check(&rcpt) {
+                Ok(true) => (),
+                Ok(false) => {
+                    report.recipient_assignment_inbox_only = true;
+                    continue;
+                }
+                Err(_) => {
+                    report.assignment_check_deferred = true;
+                    break;
+                }
+            }
+        }
         let mut guard = ReceiptQueueGuard::new(store, &rcpt, allow_format_raise);
         guard.lookup_control_hold = lookup_control_hold;
         if let Err(error) = guard.check() {
@@ -8963,6 +8990,7 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                 if recovery.is_none()
                     && routes.refresh_persona(&rcpt.recipient_name, home_override, now.clone())
                     && let Some(fresh) = routes.get(&rcpt.recipient_name).cloned()
+                    && check_assignment.is_none_or(|check| matches!(check(&rcpt), Ok(true)))
                     && admit_direct.is_none_or(|admit| {
                         admit(&rcpt, Some(&fresh), may_have_sent_keys) == DirectAdmission::Permit
                     })
@@ -10080,6 +10108,7 @@ mod tests {
             routes.upsert("diagnostic-recipient", route.clone(), at.clone());
             let mut report = DispatchReport::default();
             let (updated, attempted) = dispatch_message_for_recipient_with_report(
+                None,
                 &store,
                 &mut routes,
                 Some(tmp.path()),
@@ -10129,6 +10158,7 @@ mod tests {
         store.receipt_read_errors.borrow_mut().push_back(true);
         let mut report = DispatchReport::default();
         let result = dispatch_message_for_recipient_with_report(
+            None,
             &store,
             &mut routes,
             None,
@@ -10434,6 +10464,7 @@ mod tests {
             let mut report = DispatchReport::default();
             let mut calls = Vec::new();
             let result = dispatch_message_selected_with_status(
+                None,
                 &store,
                 &mut routes,
                 Some(tmp.path()),
@@ -11596,6 +11627,7 @@ mod tests {
         };
         let now = At::from_unix_millis(20);
         let (updates, _) = dispatch_message_selected_with_status(
+            None,
             &store,
             &mut routes,
             Some(tmp.path()),
@@ -12046,6 +12078,7 @@ mod tests {
             let mut routes = RouteTable::default();
             routes.upsert("synthetic-recipient-c", route, At::from_unix_millis(10));
             let (updated, _) = dispatch_message_selected_with_status(
+                None,
                 &store,
                 &mut routes,
                 Some(tmp.path()),
@@ -12085,6 +12118,7 @@ mod tests {
                     At::from_unix_millis(30),
                 );
                 let (updates, _) = dispatch_message_selected_with_status(
+                    None,
                     &store,
                     &mut routes,
                     Some(tmp.path()),
@@ -15443,6 +15477,7 @@ mod tests {
             let mut report = DispatchReport::default();
             let mut targets = Vec::new();
             let (updated, attempted) = dispatch_message_selected_with_status(
+                None,
                 &store,
                 &mut routes,
                 Some(tmp.path()),
@@ -15656,6 +15691,7 @@ mod tests {
             ..DispatchReport::default()
         };
         let (updated, attempted) = dispatch_message_selected_with_status(
+            None,
             &store,
             &mut routes,
             Some(tmp.path()),
@@ -15773,6 +15809,7 @@ mod tests {
                 ..DispatchReport::default()
             };
             let (updated, attempted) = dispatch_message_selected_with_status(
+                None,
                 &store,
                 &mut routes,
                 Some(tmp.path()),
@@ -15873,6 +15910,7 @@ mod tests {
                 ..DispatchReport::default()
             };
             let (updated, attempted) = dispatch_message_selected_with_status(
+                None,
                 &store,
                 &mut routes,
                 Some(tmp.path()),
@@ -15951,6 +15989,7 @@ mod tests {
         let mut report = DispatchReport::default();
         let mut calls = 0;
         let (updated, attempted) = dispatch_message_for_recipient_with_test_dispatch(
+            None,
             &store,
             &mut routes,
             Some(tmp.path()),
@@ -16492,6 +16531,7 @@ mod tests {
         busy_routes.upsert_explicit("other-agent", route("other-conversation"), at.clone());
         let mut report = DispatchReport::default();
         let (updated, attempted) = dispatch_message_for_recipient_with_report(
+            None,
             &store,
             &mut busy_routes,
             Some(tmp.path()),
@@ -16551,6 +16591,7 @@ mod tests {
         let checked = std::cell::Cell::new(false);
         let mut late_report = DispatchReport::default();
         let (updated, attempted) = dispatch_message_for_recipient_with_report(
+            None,
             &store,
             &mut late_routes,
             Some(tmp.path()),
@@ -16606,6 +16647,7 @@ mod tests {
         routes.upsert_explicit("other-agent", route("other-conversation"), at.clone());
         let mut report = DispatchReport::default();
         let (updated, attempted) = dispatch_message_for_recipient_with_report(
+            None,
             &store,
             &mut routes,
             Some(tmp.path()),
@@ -18175,6 +18217,7 @@ exit 1"#,
                 ..DispatchReport::default()
             };
             let (updated, _) = dispatch_message_selected_with_status(
+                None,
                 &store,
                 &mut routes,
                 Some(tmp.path()),
@@ -18541,6 +18584,7 @@ exit 1"#,
                 ..DispatchReport::default()
             };
             let (updated, attempted) = dispatch_message_for_recipient_with_report(
+                None,
                 &store,
                 &mut routes,
                 Some(tmp.path()),
@@ -22039,6 +22083,7 @@ exit 1"#,
             );
             let mut report = DispatchReport::default();
             let (updated, attempted) = dispatch_message_for_recipient_with_report(
+                None,
                 &store,
                 &mut routes,
                 Some(&home),
@@ -24450,6 +24495,7 @@ exit 1"#,
             );
             let mut report = DispatchReport::default();
             let (updated, attempted) = dispatch_message_for_recipient_with_report(
+                None,
                 &test_store,
                 &mut routes,
                 Some(&home),
@@ -27623,6 +27669,7 @@ exit 1"#,
         // 1. Pre-paste occupied composer error (0 keys sent) must keep `attempts == 0`.
         let mut report = DispatchReport::default();
         let (updated, attempted) = dispatch_message_for_recipient_with_test_dispatch(
+            None,
             &store,
             &mut routes,
             Some(tmp.path()),
@@ -27649,6 +27696,7 @@ exit 1"#,
         // 2. Post-paste occupied composer error (after `write_payload` sent keys) MUST increment `attempts` to 1.
         let mut post_report = DispatchReport::default();
         let (updated_post, _) = dispatch_message_for_recipient_with_test_dispatch(
+            None,
             &store,
             &mut routes,
             Some(tmp.path()),
@@ -27692,6 +27740,7 @@ exit 1"#,
         let mut targets = Vec::new();
         let mut report = DispatchReport::default();
         let (updated, attempted) = dispatch_message_for_recipient_with_test_dispatch(
+            None,
             &store,
             &mut routes,
             Some(tmp.path()),
@@ -27774,6 +27823,7 @@ exit 1"#,
             let mut report = DispatchReport::default();
             let admissions = std::cell::RefCell::new(Vec::new());
             let (updated, attempted) = dispatch_message_selected_with_status(
+                None,
                 &store,
                 &mut routes,
                 Some(tmp.path()),
