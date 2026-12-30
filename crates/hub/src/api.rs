@@ -7592,22 +7592,81 @@ fn with_operator_delivery(
     data
 }
 
+const TRANSIENT_BUSY_RETRY_BUDGET: Duration = Duration::from_millis(250);
+const TRANSIENT_BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(15);
+
+fn is_in_request_retryable_busy(error: &OperatorPromptError) -> bool {
+    match error {
+        OperatorPromptError::CodexJournal(refusal) => refusal.should_retry_in_request(),
+        OperatorPromptError::AntigravityResetRefused {
+            code: ROUTE_REGISTRATION_BUSY,
+            ..
+        } => true,
+        _ => false,
+    }
+}
+
+fn transient_queue_hold_reason(error: &OperatorPromptError) -> Option<&'static str> {
+    match error {
+        OperatorPromptError::CodexJournal(refusal) => refusal.hold_reason(),
+        OperatorPromptError::AntigravityResetRefused {
+            code: ROUTE_REGISTRATION_BUSY,
+            ..
+        } => Some(ROUTE_REGISTRATION_BUSY),
+        _ => None,
+    }
+}
+
+fn retry_on_transient_busy<T>(
+    mut op: impl FnMut() -> Result<T, OperatorPromptError>,
+) -> Result<T, OperatorPromptError> {
+    let deadline = Instant::now() + TRANSIENT_BUSY_RETRY_BUDGET;
+    loop {
+        match op() {
+            Err(err) if is_in_request_retryable_busy(&err) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(err);
+                }
+                std::thread::sleep(TRANSIENT_BUSY_RETRY_INTERVAL.min(remaining));
+            }
+            result => return result,
+        }
+    }
+}
+
 fn log_operator_prompt_delivery(data: &Value, fallback_stage: &str) {
     let Some(prompt_id) = data["prompt_id"].as_str() else {
         return;
     };
+    let target = data["persona"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            data["session_id"]
+                .as_str()
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or("unknown");
     let stage = data["delivery_stage"].as_str().unwrap_or(fallback_stage);
     let reason = data["hold_reason"]
         .as_str()
         .or_else(|| data["refusal_reason"].as_str())
         .or_else(|| data["queued_prompt"]["admission_wait_reason"].as_str())
         .unwrap_or(stage);
-    operator_prompt_delivery_log(prompt_id, stage, reason);
+    operator_prompt_delivery_log(target, prompt_id, stage, reason);
 }
 
-pub(crate) fn operator_prompt_delivery_log(prompt_id: &str, stage: &str, reason: &str) {
-    // Callers pass server-issued IDs and closed stage/reason codes.
-    eprintln!("hub: operator prompt prompt_id={prompt_id:?} stage={stage:?} reason={reason:?}");
+pub(crate) fn operator_prompt_delivery_log(
+    target: &str,
+    prompt_id: &str,
+    stage: &str,
+    reason: &str,
+) {
+    // Callers pass server-issued IDs, target identifiers, and closed stage/reason codes.
+    eprintln!(
+        "hub: operator prompt prompt_id={prompt_id:?} session={target:?} stage={stage:?} reason={reason:?}"
+    );
 }
 
 fn operator_prompt_rejected(data: &Value) -> bool {
@@ -7615,6 +7674,14 @@ fn operator_prompt_rejected(data: &Value) -> bool {
         data["delivery_stage"].as_str(),
         Some("held" | "refused" | "not_connected")
     )
+}
+
+fn apply_queued_transient_hold(data: &mut Value, hold_reason: &str) {
+    data["delivery_stage"] = json!("held");
+    data["hold_reason"] = json!(hold_reason);
+    if let Some(fields) = data.as_object_mut() {
+        fields.remove("refusal_reason");
+    }
 }
 
 fn apply_queued_refusal(data: &mut Value, queue: &[crate::QueuedOperatorPrompt], prompt_id: &str) {
@@ -7668,14 +7735,12 @@ fn complete_operator_queue_item(
             None,
             None,
         ),
-        Err(OperatorPromptError::CodexJournal(
-            refusal @ (prompt_delivery::Refusal::RouteBusy
-            | prompt_delivery::Refusal::WorkspaceBusy),
-        )) if auto_drain => {
-            state.finish_queued_prompt(key, id, Err(PushError::NotConnected(refusal.to_string())))
+        Err(error) if transient_queue_hold_reason(error).is_some() => {
+            let hold_reason = transient_queue_hold_reason(error).unwrap();
+            state.finish_transient_busy_queued_prompt(key, id, error.to_string(), hold_reason)
         }
         Err(OperatorPromptError::AntigravityResetRefused {
-            code: ANTIGRAVITY_REGISTRATION_UNVERIFIED,
+            code: ANTIGRAVITY_REGISTRATION_UNVERIFIED | ANTIGRAVITY_ROUTE_MISSING,
             message,
         }) if auto_drain => {
             state.finish_queued_prompt(key, id, Err(PushError::NotConnected((*message).into())))
@@ -7815,7 +7880,12 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                     None,
                     None,
                 );
-                operator_prompt_delivery_log(&item.id, "refused", "target_unverified");
+                operator_prompt_delivery_log(
+                    claimed.persona.as_deref().unwrap_or(&claimed.session_id),
+                    &item.id,
+                    "refused",
+                    "target_unverified",
+                );
                 claim.finish();
                 state.broadcast(
                     "session",
@@ -7900,7 +7970,12 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                     None,
                     None,
                 );
-                operator_prompt_delivery_log(prompt_id, "refused", "target_unverified");
+                operator_prompt_delivery_log(
+                    item.persona.as_deref().unwrap_or(&item.session_id),
+                    prompt_id,
+                    "refused",
+                    "target_unverified",
+                );
                 claim.finish();
                 state.broadcast(
                     "session",
@@ -7953,7 +8028,12 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                                 None,
                             );
                             claim.finish();
-                            operator_prompt_delivery_log(prompt_id, "refused", "session_replaced");
+                            operator_prompt_delivery_log(
+                                held.persona.as_deref().unwrap_or(&session_id),
+                                prompt_id,
+                                "refused",
+                                "session_replaced",
+                            );
                             state.broadcast(
                                 "session",
                                 "queue_updated",
@@ -7969,7 +8049,12 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                         reason_changed =
                             state.update_bound_hold_reason(&session_id, prompt_id, reason);
                         if reason_changed {
-                            operator_prompt_delivery_log(prompt_id, "held", hold_reason);
+                            operator_prompt_delivery_log(
+                                held.persona.as_deref().unwrap_or(&session_id),
+                                prompt_id,
+                                "held",
+                                hold_reason,
+                            );
                         }
                         None
                     }
@@ -7981,7 +8066,12 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
             let exhausted =
                 ready != Some(true) && state.mark_hold_retries_exhausted(&session_id, prompt_id);
             if exhausted {
-                operator_prompt_delivery_log(prompt_id, "held", "retries_exhausted");
+                operator_prompt_delivery_log(
+                    held.persona.as_deref().unwrap_or(&session_id),
+                    prompt_id,
+                    "held",
+                    "retries_exhausted",
+                );
             }
             if reason_changed || exhausted {
                 let paired =
@@ -8153,6 +8243,13 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                 &delivery_res,
             );
             record_paired_queue_uncertainty(&mut sent_data, paired.as_ref());
+            if let Some(hold_reason) = delivery_res
+                .as_ref()
+                .err()
+                .and_then(transient_queue_hold_reason)
+            {
+                apply_queued_transient_hold(&mut sent_data, hold_reason);
+            }
             apply_queued_refusal(&mut sent_data, &completed_queue, &item.id);
             log_operator_prompt_delivery(&sent_data, "unknown");
             if !operator_prompt_rejected(&sent_data) {
@@ -8314,35 +8411,46 @@ fn handle_post_queued_prompt_send_now(
             "Queue destination is unverified; re-register and resubmit".into(),
         )))
     } else {
-        dispatch_queued_operator_prompt_with_intent_for_session(
-            state,
-            item.persona.as_deref().or(target_persona.as_deref()),
-            dispatch_session_id,
-            &item.by,
-            &item.effective_body,
-            operator_prompt_intent(authority, true),
-            !authority.is_owner(),
-            intended_codex_thread_id,
-            item.claude_terminal,
-            item.claude_binding.as_ref(),
-            item.claude_stream.as_ref(),
-            queued_non_claude_vendor(&item).or(item.intended_vendor.as_deref()),
-            item.antigravity_target.as_ref(),
-            &mut codex_evidence,
-            Some(&mut claim),
-        )
+        retry_on_transient_busy(|| {
+            codex_evidence.submission = None;
+            codex_evidence.receipt = None;
+            codex_evidence.rediscovered_thread = None;
+            codex_evidence.native_control_failed = false;
+            dispatch_queued_operator_prompt_with_intent_for_session(
+                state,
+                item.persona.as_deref().or(target_persona.as_deref()),
+                dispatch_session_id,
+                &item.by,
+                &item.effective_body,
+                operator_prompt_intent(authority, true),
+                !authority.is_owner(),
+                intended_codex_thread_id,
+                item.claude_terminal,
+                item.claude_binding.as_ref(),
+                item.claude_stream.as_ref(),
+                queued_non_claude_vendor(&item).or(item.intended_vendor.as_deref()),
+                item.antigravity_target.as_ref(),
+                &mut codex_evidence,
+                Some(&mut claim),
+            )
+        })
     };
-    let refused = matches!(
-        delivery_res,
-        Err(OperatorPromptError::ClaudeRefused(_)
-            | OperatorPromptError::ClaudePeerRefused(_)
-            | OperatorPromptError::VendorMismatch
-            | OperatorPromptError::CodexJournal(_)
-            | OperatorPromptError::AntigravityResetRefused { .. }
-            | OperatorPromptError::CodexSteerNotLoaded { .. }
-            | OperatorPromptError::CodexQueueNotSpawned { .. }
-            | OperatorPromptError::Steer(CodexSteerError::Refused { .. }))
-    ) || matches!(&delivery_res, Err(OperatorPromptError::Push(PushError::NotConnected(message) | PushError::Failed(message))) if message.contains("re-register and resubmit"));
+    let transient_hold = delivery_res
+        .as_ref()
+        .err()
+        .and_then(transient_queue_hold_reason);
+    let refused = transient_hold.is_none()
+        && (matches!(
+            delivery_res,
+            Err(OperatorPromptError::ClaudeRefused(_)
+                | OperatorPromptError::ClaudePeerRefused(_)
+                | OperatorPromptError::VendorMismatch
+                | OperatorPromptError::CodexJournal(_)
+                | OperatorPromptError::AntigravityResetRefused { .. }
+                | OperatorPromptError::CodexSteerNotLoaded { .. }
+                | OperatorPromptError::CodexQueueNotSpawned { .. }
+                | OperatorPromptError::Steer(CodexSteerError::Refused { .. }))
+        ) || matches!(&delivery_res, Err(OperatorPromptError::Push(PushError::NotConnected(message) | PushError::Failed(message))) if message.contains("re-register and resubmit")));
     let completed_queue = complete_operator_queue_item(state, &item, &delivery_res, false);
     if !state.queue_available() {
         return HttpResponse::json(
@@ -8357,7 +8465,8 @@ fn handle_post_queued_prompt_send_now(
         );
     }
     // Owner Send Now can renew the bounded retry budget of an exact held target.
-    if !refused && state.is_composer_held_prompt(&queue_key, prompt_id) {
+    if !refused && transient_hold.is_none() && state.is_composer_held_prompt(&queue_key, prompt_id)
+    {
         state.reset_composer_hold_probe(prompt_id, stamp::now().unix_millis() as i64);
     }
     if !codex_evidence.handle_prompt_flight(
@@ -8366,6 +8475,7 @@ fn handle_post_queued_prompt_send_now(
         &item.effective_body,
         &delivery_res,
     ) && !refused
+        && transient_hold.is_none()
         && !state.is_composer_held_prompt(&queue_key, prompt_id)
         && !matches!(
             delivery_res,
@@ -8443,6 +8553,9 @@ fn handle_post_queued_prompt_send_now(
         &delivery_res,
     );
     record_paired_queue_uncertainty(&mut data, paired.as_ref());
+    if let Some(hold_reason) = transient_hold {
+        apply_queued_transient_hold(&mut data, hold_reason);
+    }
     apply_queued_refusal(&mut data, &completed_queue, prompt_id);
     log_operator_prompt_delivery(&data, "unknown");
     if !operator_prompt_rejected(&data) {
@@ -8997,7 +9110,9 @@ fn handle_post_session_prompt(
             lookup_qualified_antigravity_session(&names, files, persona, !authority.is_owner())
         else {
             cleanup_undelivered_attachments();
-            return antigravity_hosted_prompt_refusal(session_id);
+            return antigravity_hosted_missing_or_unverified_refusal(
+                state, files, session_id, persona,
+            );
         };
         (names, vec![session], true, Some(routes))
     } else if let Some((session, routes)) =
@@ -9202,33 +9317,35 @@ fn handle_post_session_prompt(
     if let Some(hook) = BEFORE_PROMPT_ADMISSION.with(|hook| hook.borrow_mut().take()) {
         hook();
     }
-    let admit = || {
+    let admit = |activity| {
         state.admit_direct_prompt_with_codex_alias(
             &canonical_session_id,
             qualified_antigravity_persona.unwrap_or(session_id),
             codex_legacy,
             payload.send_now,
-            unqualified_activity.unwrap_or_else(activity),
+            activity,
             input.clone(),
         )
     };
     // A busy qualified prompt may only enqueue while its registration is current.
     let decision = if let Some(binding) = qualified_antigravity_binding {
-        match with_current_antigravity_prompt_route(
-            state,
-            binding,
-            &canonical_session_id,
-            AntigravityRouteCheck::ExactSaved,
-            |_| Ok(admit()),
-        ) {
+        match retry_on_transient_busy(|| {
+            with_current_antigravity_prompt_route(
+                state,
+                binding,
+                &canonical_session_id,
+                AntigravityRouteCheck::ExactSaved,
+                |_| Ok(admit(activity())),
+            )
+        }) {
             Ok(decision) => decision,
-            Err(_) => {
+            Err(error) => {
                 cleanup_undelivered_attachments();
-                return antigravity_hosted_prompt_refusal(session_id);
+                return antigravity_hosted_error_response(session_id, &error);
             }
         }
     } else {
-        admit()
+        admit(unqualified_activity.unwrap_or_else(activity))
     };
     let mut claim = match decision {
         crate::DirectPromptDecision::Dispatch(claim) => claim,
@@ -9266,25 +9383,31 @@ fn handle_post_session_prompt(
     let mut codex_evidence = CodexDispatchEvidence::new(&canonical_session_id, codex_rollout);
     codex_evidence.selected_registration = selected_codex_registration.as_ref();
     codex_evidence.registration = codex_registration;
-    let delivery_res = dispatch_operator_prompt_with_intent_for_session(
-        state,
-        target_persona.as_deref(),
-        &canonical_session_id,
-        &sender_name,
-        &effective_body,
-        intent,
-        !authority.is_owner(),
-        intended_codex_thread_id.as_deref(),
-        claude_binding.is_some(),
-        claude_binding.as_ref(),
-        None,
-        intended_vendor.as_deref(),
-        antigravity_target.as_ref(),
-        &mut codex_evidence,
-        Some(&mut claim),
-        #[cfg(test)]
-        false,
-    );
+    let delivery_res = retry_on_transient_busy(|| {
+        codex_evidence.submission = None;
+        codex_evidence.receipt = None;
+        codex_evidence.rediscovered_thread = None;
+        codex_evidence.native_control_failed = false;
+        dispatch_operator_prompt_with_intent_for_session(
+            state,
+            target_persona.as_deref(),
+            &canonical_session_id,
+            &sender_name,
+            &effective_body,
+            intent,
+            !authority.is_owner(),
+            intended_codex_thread_id.as_deref(),
+            claude_binding.is_some(),
+            claude_binding.as_ref(),
+            None,
+            intended_vendor.as_deref(),
+            antigravity_target.as_ref(),
+            &mut codex_evidence,
+            Some(&mut claim),
+            #[cfg(test)]
+            false,
+        )
+    });
     if let Err(OperatorPromptError::CodexClaimDeferred { thread }) = &delivery_res {
         if payload.send_now {
             claim.finish();
@@ -9879,9 +10002,12 @@ fn refuse_held_antigravity_prompt(
         let hold = state
             .try_open_lifecycle_store()
             .and_then(|store| persisted_antigravity_reset_hold(&*store, conversation_id).map_err(Into::into))
-            .map_err(|_| OperatorPromptError::AntigravityResetRefused {
-                code: "reset_evidence_unavailable",
-                message: "Antigravity reset evidence is unavailable. Retry after the Store recovers.",
+            .map_err(|error| match error {
+                LifecycleError::Conflict(_) => antigravity_prompt_target_busy(),
+                _ => OperatorPromptError::AntigravityResetRefused {
+                    code: "reset_evidence_unavailable",
+                    message: "Antigravity reset evidence is unavailable. Retry after the Store recovers.",
+                },
             })?;
         if let Some(hold) = hold {
             return Err(OperatorPromptError::AntigravityResetRefused {
@@ -9894,6 +10020,89 @@ fn refuse_held_antigravity_prompt(
 }
 
 const ANTIGRAVITY_REGISTRATION_UNVERIFIED: &str = "antigravity_registration_unverified";
+const ROUTE_REGISTRATION_BUSY: &str = "route_registration_busy";
+const ANTIGRAVITY_ROUTE_MISSING: &str = "antigravity_route_missing";
+
+fn has_running_hosted_antigravity_record(store: &impl StateStore, persona: &str) -> bool {
+    let Some(persona) = normalize_persona(persona) else {
+        return false;
+    };
+    let hosted_id = format!("{ANTIGRAVITY_VENDOR}:{persona}");
+    lifecycle::get_hosted_session_record(store, &hosted_id)
+        .ok()
+        .flatten()
+        .is_some_and(|record| {
+            record.hosted
+                && record.persona.eq_ignore_ascii_case(&persona)
+                && record.vendor == ANTIGRAVITY_VENDOR
+                && record.status == lifecycle::STATUS_RUNNING
+        })
+}
+
+fn saved_route_table_missing_persona(files: RouteFiles<'_>, persona: &str) -> bool {
+    let primary = files.primary();
+    let saved = match RouteTable::read_writer_file(&primary) {
+        Ok(Some(table)) => Some(table),
+        Ok(None) => match files.durable_fallback(&primary) {
+            Some(fallback) => match RouteTable::read_writer_file(&fallback) {
+                Ok(table) => table,
+                Err(_) => return false,
+            },
+            None => None,
+        },
+        Err(_) => return false,
+    };
+    saved.is_none_or(|table| table.get(persona).is_none())
+}
+
+fn antigravity_hosted_error_response(
+    session_id: &str,
+    error: &OperatorPromptError,
+) -> HttpResponse {
+    match error {
+        OperatorPromptError::AntigravityResetRefused { code, .. } => {
+            operator_prompt_refusal(session_id.trim(), 409, code, &error.to_string())
+        }
+        _ => antigravity_hosted_prompt_refusal(session_id),
+    }
+}
+
+fn antigravity_hosted_missing_or_unverified_refusal(
+    state: &HubState,
+    files: RouteFiles<'_>,
+    session_id: &str,
+    persona: &str,
+) -> HttpResponse {
+    if saved_route_table_missing_persona(files, persona) {
+        let check = retry_on_transient_busy(|| {
+            let store = state
+                .try_open_lifecycle_store()
+                .map_err(|error| match error {
+                    LifecycleError::Conflict(_) => antigravity_prompt_target_busy(),
+                    _ => antigravity_prompt_target_refused(),
+                })?;
+            Ok(has_running_hosted_antigravity_record(&*store, persona))
+        });
+        match check {
+            Ok(true) => {
+                return antigravity_hosted_error_response(
+                    session_id,
+                    &antigravity_prompt_route_missing(),
+                );
+            }
+            Err(
+                error @ OperatorPromptError::AntigravityResetRefused {
+                    code: ROUTE_REGISTRATION_BUSY,
+                    ..
+                },
+            ) => {
+                return antigravity_hosted_error_response(session_id, &error);
+            }
+            _ => {}
+        }
+    }
+    antigravity_hosted_prompt_refusal(session_id)
+}
 
 fn lookup_qualified_antigravity_session(
     snap: &DiscoveryStoreSnapshot,
@@ -9960,10 +10169,10 @@ fn antigravity_hosted_queue(state: &HubState, session_id: &str, persona: &str) -
     let Some((session, routes)) =
         lookup_qualified_antigravity_session(&snap, files, persona, false)
     else {
-        return antigravity_hosted_prompt_refusal(session_id);
+        return antigravity_hosted_missing_or_unverified_refusal(state, files, session_id, persona);
     };
     let Some(observed) = routes.get(persona) else {
-        return antigravity_hosted_prompt_refusal(session_id);
+        return antigravity_hosted_missing_or_unverified_refusal(state, files, session_id, persona);
     };
     let native = &session.id;
     // Load the exact transcript outside the route writer lock. Lifecycle
@@ -9976,25 +10185,28 @@ fn antigravity_hosted_queue(state: &HubState, session_id: &str, persona: &str) -
         files.home_override,
         &mut TranscriptReads::default(),
     );
-    let queue = with_current_antigravity_prompt_route(
-        state,
-        observed,
-        native,
-        AntigravityRouteCheck::ExactSaved,
-        |_| {
-            Ok((
-                state.session_queue(native),
-                state.is_qualified_antigravity_session_busy(
-                    native,
-                    observation.as_deref(),
-                    observation_started_at,
-                ),
-                state.session_in_flight_unconfirmed(native),
-            ))
-        },
-    );
-    let Ok((queue, is_busy, in_flight_unconfirmed)) = queue else {
-        return antigravity_hosted_prompt_refusal(session_id);
+    let queue = retry_on_transient_busy(|| {
+        with_current_antigravity_prompt_route(
+            state,
+            observed,
+            native,
+            AntigravityRouteCheck::ExactSaved,
+            |_| {
+                Ok((
+                    state.session_queue(native),
+                    state.is_qualified_antigravity_session_busy(
+                        native,
+                        observation.as_deref(),
+                        observation_started_at,
+                    ),
+                    state.session_in_flight_unconfirmed(native),
+                ))
+            },
+        )
+    });
+    let (queue, is_busy, in_flight_unconfirmed) = match queue {
+        Ok(values) => values,
+        Err(error) => return antigravity_hosted_error_response(session_id, &error),
     };
     antigravity_queue_response(state, native, queue, is_busy, in_flight_unconfirmed)
 }
@@ -10028,6 +10240,20 @@ fn antigravity_prompt_target_refused() -> OperatorPromptError {
     }
 }
 
+fn antigravity_prompt_target_busy() -> OperatorPromptError {
+    OperatorPromptError::AntigravityResetRefused {
+        code: ROUTE_REGISTRATION_BUSY,
+        message: "Session registration is busy. Wait for the current operation to finish, or try Send Now again.",
+    }
+}
+
+fn antigravity_prompt_route_missing() -> OperatorPromptError {
+    OperatorPromptError::AntigravityResetRefused {
+        code: ANTIGRAVITY_ROUTE_MISSING,
+        message: "No active Wire route is registered for this running launch yet. Confirm startup registration or refresh the session before sending.",
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AntigravityRouteCheck {
     ExactSaved,
@@ -10045,6 +10271,7 @@ fn with_current_antigravity_prompt_route<T>(
     use fl_wire::identity::VendorRoute;
 
     let refuse = antigravity_prompt_target_refused;
+    let busy = antigravity_prompt_target_busy;
     let refresh_transport = check == AntigravityRouteCheck::RefreshTransport;
     let VendorRoute::Agy {
         conversation_id,
@@ -10063,7 +10290,12 @@ fn with_current_antigravity_prompt_route<T>(
             let files = state.route_files();
             let primary = files.primary();
             let fallback = files.durable_fallback(&primary);
-            let store = state.try_open_lifecycle_store().map_err(|_| refuse())?;
+            let store = state.try_open_lifecycle_store().map_err(|error| match error {
+                LifecycleError::Conflict(_) => busy(),
+                _ => refuse(),
+            })?;
+            let has_running_hosted_launch =
+                has_running_hosted_antigravity_record(&*store, &observed.persona);
             if !antigravity_lifecycle_authorizes(&*store, observed, native).map_err(|_| refuse())? {
                 return Err(refuse());
             }
@@ -10074,7 +10306,13 @@ fn with_current_antigravity_prompt_route<T>(
                 fallback.as_deref(),
                 Instant::now() + Duration::from_secs(2),
             )
-            .map_err(|_| refuse())?;
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::TimedOut {
+                    busy()
+                } else {
+                    refuse()
+                }
+            })?;
             // The registration authorizes a conversation, while discovery may
             // repair its endpoint, executable or other process evidence.
             let same_registration = |current: &&RouteEntry| {
@@ -10086,6 +10324,9 @@ fn with_current_antigravity_prompt_route<T>(
                     && current.external_rebind_from == observed.external_rebind_from
             };
             let rediscover = if observed.explicit {
+                if table.get(&observed.persona).is_none() && has_running_hosted_launch {
+                    return Err(antigravity_prompt_route_missing());
+                }
                 let saved = exact_antigravity_route(&table, native, Some(&observed.persona))
                     .filter(same_registration)
                     .ok_or_else(refuse)?;
@@ -10138,7 +10379,10 @@ fn with_current_antigravity_prompt_route<T>(
             use_route(&current.route)
         })())
     })
-    .map_err(|_| refuse())?
+    .map_err(|error| match error {
+        LifecycleError::Conflict(_) => busy(),
+        _ => refuse(),
+    })?
 }
 
 fn with_antigravity_prompt<T>(
@@ -17835,6 +18079,305 @@ default_target = "session:{native}"
             assert_ne!(frame.event, "prompt_sent");
         }
         assert!(!tmp.path().join(".local/bin/agy.calls").exists());
+    }
+
+    #[test]
+    fn antigravity_queued_send_now_under_lock_stays_pending_then_drains_or_refuses_replacement() {
+        for (hold_route_lock, replace_after_unlock) in
+            [(false, false), (true, false), (false, true)]
+        {
+            let tmp = TempDir::new().unwrap();
+            let state = hosted_agy_prompt_fixture(&tmp);
+            state.mark_session_in_flight_released(HOSTED_AGY_NATIVE);
+
+            let queued_resp = handle_http_request(
+                &state,
+                &HttpRequest::new(
+                    "POST",
+                    format!("/api/v1/sessions/{HOSTED_AGY_ALIAS}/prompt"),
+                )
+                .with_header("Authorization", "Bearer owner-tok-secret")
+                .with_json_body(&json!({
+                    "prompt": "queued with attachment",
+                    "attachments": [{"name": "note.txt", "data_base64": "aGVsbG8="}],
+                })),
+            );
+            let queued_body = queued_resp.json_value().unwrap();
+            assert_eq!(queued_resp.status, 200, "{queued_body}");
+            assert_eq!(queued_body["queued"], true, "{queued_body}");
+            let prompt_id = queued_body["prompt_id"].as_str().unwrap().to_owned();
+            let before = state.session_queue(HOSTED_AGY_NATIVE);
+            assert_eq!(before.len(), 1);
+            assert_eq!(before[0].attachments.len(), 1);
+            let attachment_path = PathBuf::from(&before[0].attachments[0].path);
+            assert!(attachment_path.exists());
+
+            let _stub = stub_queued_delivery_success();
+            reset_queued_delivery_calls();
+            let mut events = state.subscribe();
+            let send_now = || {
+                handle_http_request(
+                    &state,
+                    &HttpRequest::new(
+                        "POST",
+                        format!("/api/v1/sessions/{HOSTED_AGY_NATIVE}/queue/{prompt_id}/send-now"),
+                    )
+                    .with_header("Authorization", "Bearer owner-tok-secret")
+                    .with_json_body(&json!({})),
+                )
+            };
+
+            let held_resp = if hold_route_lock {
+                let _lock =
+                    RouteTable::lock_registration_file(&state.route_files().primary()).unwrap();
+                send_now()
+            } else {
+                let mut env = lifecycle_env(&state);
+                env.runtime = &lifecycle::TmuxRuntime;
+                lifecycle::with_lifecycle_fence(&env, "ferris", "test-lock", |_| Ok(send_now()))
+                    .unwrap()
+            };
+            let held_body = held_resp.json_value().unwrap();
+            assert_eq!(held_resp.status, 200, "{held_body}");
+            assert_eq!(held_body["delivery_stage"], "held", "{held_body}");
+            assert_eq!(
+                held_body["hold_reason"], ROUTE_REGISTRATION_BUSY,
+                "{held_body}"
+            );
+            assert!(held_body.get("refusal_reason").is_none(), "{held_body}");
+            assert_eq!(held_body["delivered"], false, "{held_body}");
+            assert_eq!(queued_delivery_calls(), 0);
+            assert!(!tmp.path().join(".local/bin/agy.calls").exists());
+
+            let mut saw_queue_updated = false;
+            while let Ok(frame) = events.try_recv() {
+                assert_ne!(frame.event, "prompt_sent");
+                if frame.event == "queue_updated" {
+                    saw_queue_updated = true;
+                }
+            }
+            assert!(saw_queue_updated);
+
+            let after_hold = state.session_queue(HOSTED_AGY_NATIVE);
+            assert_eq!(after_hold.len(), 1);
+            assert_eq!(after_hold[0].id, prompt_id);
+            assert_eq!(
+                after_hold[0].delivery_state,
+                crate::QueuedDeliveryState::Pending
+            );
+            assert_eq!(
+                after_hold[0].hold_reason.as_deref(),
+                Some(ROUTE_REGISTRATION_BUSY)
+            );
+            assert_eq!(after_hold[0].refusal_reason, None);
+            assert_eq!(after_hold[0].attachments, before[0].attachments);
+            assert!(attachment_path.exists());
+            assert!(!state.is_composer_held_prompt(HOSTED_AGY_NATIVE, &prompt_id));
+
+            state.clear_session_in_flight(HOSTED_AGY_NATIVE);
+            if replace_after_unlock {
+                hosted_agy_prompt_routes(&state, "generation-two");
+                let replaced: lifecycle::HostedSessionRecord = serde_json::from_value(json!({
+                    "session_id": HOSTED_AGY_ALIAS, "persona": "ferris", "project": "one",
+                    "role": "assistant", "vendor": ANTIGRAVITY_VENDOR, "node_id": "fixture",
+                    "hosted": true, "status": lifecycle::STATUS_RUNNING, "restart_policy": "manual",
+                    "restart_count": 0, "hydration_dispatched": true, "created_at_ms": 1,
+                    "updated_at_ms": 2, "hydration_generation": "generation-two",
+                    "vendor_session_id": HOSTED_AGY_NATIVE,
+                }))
+                .unwrap();
+                lifecycle::persist_hosted_session(&*state.open_store().unwrap(), &replaced, "test")
+                    .unwrap();
+
+                drain_ready_session_queues(&state);
+                assert_eq!(queued_delivery_calls(), 0);
+                assert!(!tmp.path().join(".local/bin/agy.calls").exists());
+
+                let refused = send_now();
+                let refused_body = refused.json_value().unwrap();
+                assert_eq!(refused.status, 200, "{refused_body}");
+                assert_eq!(refused_body["delivery_stage"], "refused", "{refused_body}");
+                assert_eq!(
+                    refused_body["refusal_reason"], ANTIGRAVITY_REGISTRATION_UNVERIFIED,
+                    "{refused_body}"
+                );
+                let final_queue = state.session_queue(HOSTED_AGY_NATIVE);
+                assert_eq!(final_queue.len(), 1);
+                assert_eq!(
+                    final_queue[0].delivery_state,
+                    crate::QueuedDeliveryState::Refused
+                );
+                assert_eq!(
+                    final_queue[0].refusal_reason.as_deref(),
+                    Some(ANTIGRAVITY_REGISTRATION_UNVERIFIED)
+                );
+                assert_eq!(queued_delivery_calls(), 0);
+            } else {
+                drain_ready_session_queues(&state);
+                assert_eq!(queued_delivery_calls(), 1);
+                assert!(state.session_queue(HOSTED_AGY_NATIVE).is_empty());
+                drain_ready_session_queues(&state);
+                assert_eq!(queued_delivery_calls(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn antigravity_transient_store_lock_contention_absorbed_by_bounded_retry() {
+        let tmp = TempDir::new().unwrap();
+        let state = Arc::new(hosted_agy_prompt_fixture(&tmp));
+        state.mark_session_in_flight_released(HOSTED_AGY_NATIVE);
+
+        let holder_handle = Arc::new(std::sync::Mutex::new(None));
+        {
+            let holder_slot = Arc::clone(&holder_handle);
+            let holder_state = Arc::clone(&state);
+            before_next_prompt_admission(move || {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let handle = std::thread::spawn(move || {
+                    let store = holder_state.open_store().unwrap();
+                    tx.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(30));
+                    drop(store);
+                });
+                rx.recv().unwrap();
+                *holder_slot.lock().unwrap() = Some(handle);
+            });
+        }
+        let queued = post_agy_prompt(
+            &state,
+            HOSTED_AGY_ALIAS,
+            "absorbed brief store lock",
+            "Bearer owner-tok-secret",
+        );
+        if let Some(handle) = holder_handle.lock().unwrap().take() {
+            handle.join().unwrap();
+        }
+        let queued_body = queued.json_value().unwrap();
+        assert_eq!(queued.status, 200, "{queued_body}");
+        assert_eq!(queued_body["queued"], true, "{queued_body}");
+        assert_eq!(
+            queued_body["session_id"], HOSTED_AGY_NATIVE,
+            "{queued_body}"
+        );
+
+        {
+            let holder_slot = Arc::clone(&holder_handle);
+            let holder_state = Arc::clone(&state);
+            crate::discovery::after_next_transcript_read(move || {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let handle = std::thread::spawn(move || {
+                    let store = holder_state.open_store().unwrap();
+                    tx.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(30));
+                    drop(store);
+                });
+                rx.recv().unwrap();
+                *holder_slot.lock().unwrap() = Some(handle);
+            });
+        }
+        let queue_resp = get_hosted_agy_queue(&state);
+        if let Some(handle) = holder_handle.lock().unwrap().take() {
+            handle.join().unwrap();
+        }
+        let queue_body = queue_resp.json_value().unwrap();
+        assert_eq!(queue_resp.status, 200, "{queue_body}");
+        assert_eq!(queue_body["session_id"], HOSTED_AGY_NATIVE, "{queue_body}");
+        assert_eq!(queue_body["queue"].as_array().unwrap().len(), 1);
+
+        // Sustained fence contention surfaces route_registration_busy (not unverified).
+        let mut env = lifecycle_env(&state);
+        env.runtime = &lifecycle::TmuxRuntime;
+        lifecycle::with_lifecycle_fence(&env, "ferris", "sustained-lock", |_| {
+            let prompt_busy = post_agy_prompt(
+                &state,
+                HOSTED_AGY_ALIAS,
+                "still busy",
+                "Bearer owner-tok-secret",
+            );
+            let prompt_body = prompt_busy.json_value().unwrap();
+            assert_eq!(prompt_busy.status, 409, "{prompt_body}");
+            assert_eq!(
+                prompt_body["refusal_reason"], ROUTE_REGISTRATION_BUSY,
+                "{prompt_body}"
+            );
+
+            let queue_busy = get_hosted_agy_queue(&state);
+            let queue_body = queue_busy.json_value().unwrap();
+            assert_eq!(queue_busy.status, 409, "{queue_body}");
+            assert_eq!(
+                queue_body["refusal_reason"], ROUTE_REGISTRATION_BUSY,
+                "{queue_body}"
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn antigravity_running_hosted_record_without_route_reports_route_missing() {
+        for remove_file in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let state = crate::latency_tests::hub_with_ferris(&tmp, 3);
+            save_hosted_agy_prompt_record(&state);
+            if remove_file {
+                fs::remove_file(state.route_files().primary()).unwrap();
+            }
+
+            let prompt_resp = post_agy_prompt(
+                &state,
+                HOSTED_AGY_ALIAS,
+                "missing wire route",
+                "Bearer owner-tok-secret",
+            );
+            let prompt_body = prompt_resp.json_value().unwrap();
+            assert_eq!(prompt_resp.status, 409, "{prompt_body}");
+            assert_eq!(prompt_body["delivery_stage"], "refused", "{prompt_body}");
+            assert_eq!(
+                prompt_body["refusal_reason"], ANTIGRAVITY_ROUTE_MISSING,
+                "{prompt_body}"
+            );
+            assert_eq!(
+                prompt_body["error"],
+                antigravity_prompt_route_missing().to_string(),
+                "{prompt_body}"
+            );
+
+            let queue_resp = get_hosted_agy_queue(&state);
+            let queue_body = queue_resp.json_value().unwrap();
+            assert_eq!(queue_resp.status, 409, "{queue_body}");
+            assert_eq!(queue_body["delivery_stage"], "refused", "{queue_body}");
+            assert_eq!(
+                queue_body["refusal_reason"], ANTIGRAVITY_ROUTE_MISSING,
+                "{queue_body}"
+            );
+            assert_eq!(
+                queue_body["error"],
+                antigravity_prompt_route_missing().to_string(),
+                "{queue_body}"
+            );
+        }
+
+        // Route removed between lookup and fence check while running record stays intact.
+        let tmp = TempDir::new().unwrap();
+        let state = hosted_agy_prompt_fixture(&tmp);
+        state.mark_session_in_flight_released(HOSTED_AGY_NATIVE);
+        let primary = state.route_files().primary();
+        before_next_prompt_admission(move || {
+            RouteTable::default().save(Some(&primary)).unwrap();
+        });
+        let mid_race = post_agy_prompt(
+            &state,
+            HOSTED_AGY_ALIAS,
+            "route vanished before fence",
+            "Bearer owner-tok-secret",
+        );
+        let mid_body = mid_race.json_value().unwrap();
+        assert_eq!(mid_race.status, 409, "{mid_body}");
+        assert_eq!(
+            mid_body["refusal_reason"], ANTIGRAVITY_ROUTE_MISSING,
+            "{mid_body}"
+        );
     }
 
     #[test]
