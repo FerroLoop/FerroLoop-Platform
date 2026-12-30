@@ -255,6 +255,9 @@ struct InFlightPrompt {
     unknown_overridden: bool,
     /// Queue aliases associated with this specific unwound dispatch, if any.
     unwind_queue_keys: Option<(String, String)>,
+    /// First concrete native session ID observed for a placeholder-keyed flight.
+    /// Once set, only that exact native session may reconcile/clear the flight.
+    placeholder_first_native: Option<String>,
     dispatched_at_ms: i64,
     /// Transcript samples started before this evidence existed cannot reconcile it.
     evidence_updated_at: Instant,
@@ -602,54 +605,13 @@ impl ScopedInFlightMap {
         }
     }
 
-    fn retain_for_session(
+    fn retain_for_session_with_adapter(
         &mut self,
         session_key: &str,
-        mut keep: impl FnMut(&InFlightPrompt) -> bool,
+        mut keep: impl FnMut(Option<&str>, &InFlightPrompt) -> bool,
     ) {
         self.0
-            .retain(|(key, _), flight| key != session_key || keep(flight));
-    }
-
-    fn retain_for_session_adapter(
-        &mut self,
-        session_key: &str,
-        expected_adapter: Option<&str>,
-        allow_unscoped: bool,
-        mut keep: impl FnMut(&InFlightPrompt) -> bool,
-    ) {
-        let scope = canonical_adapter_scope(expected_adapter);
-        self.0.retain(|(key, stored), flight| {
-            if key != session_key {
-                return true;
-            }
-            let matches_adapter = match (scope.as_deref(), stored.as_deref()) {
-                (None, _) => true,
-                (Some(want), Some(actual)) => actual.eq_ignore_ascii_case(want),
-                (Some(_), None) => allow_unscoped,
-            };
-            !matches_adapter || keep(flight)
-        });
-    }
-
-    fn retain_for_session_excluding_adapter(
-        &mut self,
-        session_key: &str,
-        protected_adapter: &str,
-        mut keep: impl FnMut(&InFlightPrompt) -> bool,
-    ) {
-        self.0.retain(|(key, stored), flight| {
-            if key != session_key {
-                return true;
-            }
-            if stored
-                .as_deref()
-                .is_some_and(|actual| actual.eq_ignore_ascii_case(protected_adapter))
-            {
-                return true;
-            }
-            keep(flight)
-        });
+            .retain(|(key, stored), flight| key != session_key || keep(stored.as_deref(), flight));
     }
 
     fn resolve_mutable_key(
@@ -1109,6 +1071,7 @@ impl Drop for SessionDispatchGuard<'_> {
                         unknown_overridden: false,
                         unwind_queue_keys: has_queue_evidence
                             .then(|| (self.canonical.clone(), self.raw.clone())),
+                        placeholder_first_native: None,
                         dispatched_at_ms: stamp::now().unix_millis() as i64,
                         evidence_updated_at: Instant::now(),
                         direct_unconfirmed: self
@@ -1396,12 +1359,23 @@ impl PromptQueueState {
     }
 
     fn archive_refused_claude_drafts(&mut self, session_key: &str) -> bool {
+        self.archive_refused_claude_drafts_for_persona(session_key, None)
+    }
+
+    fn archive_refused_claude_drafts_for_persona(
+        &mut self,
+        session_key: &str,
+        persona: Option<&str>,
+    ) -> bool {
         let Some(queue) = self.queues.get_mut(session_key) else {
             return false;
         };
         let mut changed = false;
         queue.retain(|item| {
-            if item.claude_binding.is_some() && item.retained_as_draft {
+            if let Some(binding) = item.claude_binding.as_ref()
+                && item.retained_as_draft
+                && persona.is_none_or(|p| binding.persona_name().eq_ignore_ascii_case(p))
+            {
                 self.composer_hold_probes.remove(&item.id);
                 self.transient_busy_auto_retries.remove(&item.id);
                 self.refused_claude_drafts
@@ -1570,6 +1544,201 @@ impl PromptQueueState {
             retries_exhausted: false,
         }
     }
+}
+
+/// Explicit ownership scope for queue, in-flight, reservation, and model-override clearing.
+/// Replacing unscoped bare-persona clearing with an explicit owner prevents teardown/remodel
+/// of persona `P` from wiping a surviving foreign route whose native session ID equals `P`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct QueueClearOwner<'a> {
+    pub(crate) adapter: Option<&'a str>,
+    pub(crate) retired_persona: Option<&'a str>,
+}
+
+impl<'a> QueueClearOwner<'a> {
+    pub(crate) fn adapter(adapter: Option<&'a str>) -> Self {
+        Self {
+            adapter,
+            retired_persona: None,
+        }
+    }
+
+    fn canonical(self) -> Self {
+        Self {
+            adapter: self
+                .adapter
+                .map(fl_wire::identity::canonical_vendor_id)
+                .filter(|adapter| !adapter.is_empty()),
+            retired_persona: self
+                .retired_persona
+                .map(str::trim)
+                .filter(|persona| !persona.is_empty()),
+        }
+    }
+
+    fn is_scoped(self) -> bool {
+        self.adapter.is_some() || self.retired_persona.is_some()
+    }
+}
+
+fn route_is_foreign_to_owner(
+    route: &fl_wire::identity::VendorRoute,
+    route_persona: &str,
+    owner: QueueClearOwner<'_>,
+) -> bool {
+    let owner = owner.canonical();
+    if let Some(owner_adapter) = owner.adapter {
+        let route_adapter = fl_wire::identity::canonical_vendor_id(route.canonical_vendor());
+        if owner
+            .retired_persona
+            .is_some_and(|persona| !route_persona.eq_ignore_ascii_case(persona))
+        {
+            true
+        } else if route_adapter.eq_ignore_ascii_case(owner_adapter) {
+            false
+        } else {
+            !(owner
+                .retired_persona
+                .is_some_and(|persona| route_persona.eq_ignore_ascii_case(persona))
+                && route_adapter.eq_ignore_ascii_case("webhook"))
+        }
+    } else if let Some(persona) = owner.retired_persona {
+        !route_persona.eq_ignore_ascii_case(persona)
+    } else {
+        false
+    }
+}
+
+pub(crate) fn key_has_foreign_route(
+    saved_routes: &fl_wire::identity::RouteTable,
+    key: &str,
+    owner: QueueClearOwner<'_>,
+) -> bool {
+    let owner = owner.canonical();
+    if !owner.is_scoped() {
+        return false;
+    }
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    saved_routes.entries.iter().any(|(route_persona, entry)| {
+        (entry.route.matches_session_id(trimmed)
+            || route_persona.eq_ignore_ascii_case(trimmed)
+            || entry
+                .hosted_id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(trimmed)))
+            && route_is_foreign_to_owner(&entry.route, route_persona, owner)
+    })
+}
+
+fn key_has_foreign_same_adapter_route(
+    saved_routes: &fl_wire::identity::RouteTable,
+    key: &str,
+    owner: QueueClearOwner<'_>,
+) -> bool {
+    let owner = owner.canonical();
+    let (Some(owner_adapter), Some(retired_persona)) = (owner.adapter, owner.retired_persona)
+    else {
+        return false;
+    };
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    saved_routes.entries.iter().any(|(route_persona, entry)| {
+        (entry.route.matches_session_id(trimmed) || route_persona.eq_ignore_ascii_case(trimmed))
+            && !route_persona.eq_ignore_ascii_case(retired_persona)
+            && fl_wire::identity::canonical_vendor_id(entry.route.canonical_vendor())
+                .eq_ignore_ascii_case(owner_adapter)
+    })
+}
+
+fn owner_matches_item(
+    item: &QueuedOperatorPrompt,
+    owner: QueueClearOwner<'_>,
+    collides: bool,
+    foreign_route_owns_key: bool,
+) -> bool {
+    let owner = owner.canonical();
+    if let Some(persona) = owner.retired_persona {
+        if item
+            .persona
+            .as_deref()
+            .is_some_and(|p| !p.eq_ignore_ascii_case(persona))
+        {
+            return false;
+        }
+        if item.persona.is_none() && foreign_route_owns_key {
+            return false;
+        }
+    }
+    if let Some(owner_adapter) = owner.adapter {
+        match item.item_adapter() {
+            Some(actual) if actual.eq_ignore_ascii_case(owner_adapter) => true,
+            Some(actual)
+                if owner.retired_persona.is_some()
+                    && actual.eq_ignore_ascii_case("webhook")
+                    && (item.persona.is_some() || !collides) =>
+            {
+                true
+            }
+            Some(_) => false,
+            None => !collides,
+        }
+    } else if owner.retired_persona.is_some() {
+        item.persona.is_some() || !collides
+    } else {
+        true
+    }
+}
+
+fn owner_matches_flight(
+    flight_adapter: Option<&str>,
+    owner: QueueClearOwner<'_>,
+    collides: bool,
+    foreign_route_owns_key: bool,
+    foreign_same_adapter_route_owns_key: bool,
+) -> bool {
+    let owner = owner.canonical();
+    if let Some(owner_adapter) = owner.adapter {
+        match flight_adapter {
+            Some(actual) if actual.eq_ignore_ascii_case(owner_adapter) => {
+                !(owner.retired_persona.is_some() && foreign_same_adapter_route_owns_key)
+            }
+            Some(actual)
+                if owner.retired_persona.is_some()
+                    && !foreign_route_owns_key
+                    && actual.eq_ignore_ascii_case("webhook") =>
+            {
+                true
+            }
+            Some(_) => false,
+            None => !collides,
+        }
+    } else if owner.retired_persona.is_some() {
+        !collides && !foreign_route_owns_key
+    } else {
+        true
+    }
+}
+
+/// `true` when `session_id` names a concrete native session target rather than an empty string,
+/// a hosted `{vendor}:{persona}` alias, a bare persona name, or an empty-id `{vendor}-{persona}`
+/// discovery placeholder.
+pub(crate) fn is_concrete_native_target(
+    adapter: Option<&str>,
+    persona: Option<&str>,
+    session_id: &str,
+) -> bool {
+    let trimmed = session_id.trim();
+    !trimmed.is_empty()
+        && fl_wire::identity::parse_hosted_identity(trimmed).is_err()
+        && !persona.is_some_and(|p| p.eq_ignore_ascii_case(trimmed))
+        && !adapter.is_some_and(|adapter| {
+            crate::lifecycle::matches_route_placeholder(adapter, persona, trimmed)
+        })
 }
 
 pub(crate) fn explicit_requested_adapter(requested: &str) -> Option<String> {
@@ -3164,10 +3333,54 @@ impl HubState {
                 {
                     return None;
                 }
+                let canonical_trimmed = canonical.trim();
+                let mut pinned_siblings: Vec<(String, String, QueuedOperatorPrompt)> = Vec::new();
+                if !input.empty_id_placeholder
+                    && is_concrete_native_target(
+                        effective_adapter_ref,
+                        input.persona.as_deref(),
+                        canonical_trimmed,
+                    )
+                {
+                    for &key in &all_keys {
+                        if let Some(queue) = guard.queues.get_mut(key) {
+                            for item in queue.iter_mut() {
+                                if item.empty_id_placeholder
+                                    && item_matches_adapter(item, effective_adapter_ref)
+                                    && input.persona.as_deref().is_none_or(|p| {
+                                        item.persona
+                                            .as_deref()
+                                            .is_none_or(|ip| ip.eq_ignore_ascii_case(p))
+                                    })
+                                {
+                                    pinned_siblings.push((
+                                        key.to_owned(),
+                                        item.id.clone(),
+                                        item.clone(),
+                                    ));
+                                    item.empty_id_placeholder = false;
+                                    item.pinned_native_session = true;
+                                    item.pinned_native_id = Some(canonical_trimmed.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
                 return Some(
                     match guard.enqueue_direct_prompt(canonical, input.clone(), None, wait_reason) {
                         Ok((item, queue)) => DirectPromptDecision::Queued(Box::new(item), queue),
-                        Err(error) => DirectPromptDecision::QueueRefused(error),
+                        Err(error) => {
+                            for (key, id, previous) in pinned_siblings {
+                                if let Some(row) = guard
+                                    .queues
+                                    .get_mut(&key)
+                                    .and_then(|queue| queue.iter_mut().find(|q| q.id == id))
+                                {
+                                    *row = previous;
+                                }
+                            }
+                            DirectPromptDecision::QueueRefused(error)
+                        }
                     },
                 );
             }
@@ -3743,11 +3956,10 @@ impl HubState {
         let Some(queue) = guard.queues.get_mut(session_key) else {
             return false;
         };
-        let Some(item) = queue.iter_mut().find(|q| {
-            q.id == prompt_id
-                && q.delivery_state == QueuedDeliveryState::Pending
-                && q.empty_id_placeholder
-        }) else {
+        let Some(item) = queue
+            .iter_mut()
+            .find(|q| q.id == prompt_id && q.empty_id_placeholder)
+        else {
             return false;
         };
         let previous = item.clone();
@@ -3769,35 +3981,35 @@ impl HubState {
 
     /// Clearing a session cannot erase an in-progress or uncertain delivery.
     pub fn clear_session_prompt_queue(&self, session_key: &str) {
-        self.clear_session_prompt_queue_entries_for_adapter(
+        self.clear_session_prompt_queue_entries_for_owner(
             &BTreeSet::from([session_key]),
             true,
-            None,
+            QueueClearOwner::default(),
         );
     }
 
-    pub(crate) fn clear_session_prompt_queue_for_adapter(
+    pub(crate) fn clear_session_prompt_queue_for_owner(
         &self,
         session_key: &str,
-        scoped_adapter: Option<&str>,
+        owner: QueueClearOwner<'_>,
     ) {
-        self.clear_session_prompt_queue_entries_for_adapter(
+        self.clear_session_prompt_queue_entries_for_owner(
             &BTreeSet::from([session_key]),
             true,
-            scoped_adapter,
+            owner,
         );
     }
 
     /// Remodel invalidates bound Claude drafts by original persona and admission.
-    pub(crate) fn clear_legacy_session_prompt_queue_for_adapter(
+    pub(crate) fn clear_legacy_session_prompt_queue_for_owner(
         &self,
         session_key: &str,
-        scoped_adapter: Option<&str>,
+        owner: QueueClearOwner<'_>,
     ) {
-        self.clear_session_prompt_queue_entries_for_adapter(
+        self.clear_session_prompt_queue_entries_for_owner(
             &BTreeSet::from([session_key]),
             false,
-            scoped_adapter,
+            owner,
         );
     }
 
@@ -3818,21 +4030,38 @@ impl HubState {
     /// that adapter (leaving foreign adapters untouched, and leaving unscoped rows/flights
     /// untouched on colliding keys). Saved routes are loaded before locking so there is
     /// no lock-drop TOCTOU.
+    #[cfg(test)]
     pub(crate) fn clear_session_prompt_queue_entries_for_adapter(
         &self,
         keys: &BTreeSet<&str>,
         include_bound_claude: bool,
         scoped_adapter: Option<&str>,
     ) -> bool {
-        let canonical_scope = scoped_adapter
-            .map(fl_wire::identity::canonical_vendor_id)
-            .filter(|adapter| !adapter.is_empty());
-        let saved_routes = canonical_scope.is_some().then(|| self.route_files().load());
+        self.clear_session_prompt_queue_entries_for_owner(
+            keys,
+            include_bound_claude,
+            QueueClearOwner::adapter(scoped_adapter),
+        )
+    }
+
+    /// Commit all affected queues together under an explicit [`QueueClearOwner`].
+    /// Saved routes are loaded before acquiring `self.prompt_queues` so there is
+    /// no lock-drop TOCTOU.
+    pub(crate) fn clear_session_prompt_queue_entries_for_owner(
+        &self,
+        keys: &BTreeSet<&str>,
+        include_bound_claude: bool,
+        owner: QueueClearOwner<'_>,
+    ) -> bool {
+        let canonical_owner = owner.canonical();
+        let saved_routes = canonical_owner
+            .is_scoped()
+            .then(|| self.route_files().load());
         self.clear_session_prompt_queue_entries_inner(
             keys,
             include_bound_claude,
             saved_routes.as_ref(),
-            |_, _| canonical_scope,
+            |_, _| canonical_owner,
         )
     }
 
@@ -3851,10 +4080,12 @@ impl HubState {
             include_bound_claude,
             Some(&saved_routes),
             |guard, key| {
-                guard
-                    .active_antigravity_resets
-                    .contains(key)
-                    .then_some(antigravity_route::VENDOR_ID)
+                QueueClearOwner::adapter(
+                    guard
+                        .active_antigravity_resets
+                        .contains(key)
+                        .then_some(antigravity_route::VENDOR_ID),
+                )
             },
         )
     }
@@ -3864,7 +4095,7 @@ impl HubState {
         keys: &BTreeSet<&str>,
         include_bound_claude: bool,
         saved_routes: Option<&fl_wire::identity::RouteTable>,
-        resolve_scope: impl Fn(&PromptQueueState, &str) -> Option<&'a str>,
+        resolve_owner: impl Fn(&PromptQueueState, &str) -> QueueClearOwner<'a>,
     ) -> bool {
         let empty_snap = discovery::DiscoveryStoreSnapshot::default();
         let Ok(mut guard) = self.prompt_queues.lock() else {
@@ -3880,49 +4111,79 @@ impl HubState {
         if !originals.is_empty() && !guard.begin_clear() {
             return false;
         }
-        let key_collides_for_adapter = |guard: &PromptQueueState, key: &str, adapter: &str| {
-            saved_routes.is_some_and(|routes| {
-                discovery::routes_have_multi_adapter_id_collision(routes, &empty_snap, key)
-            }) || guard.queues.get(key).is_some_and(|queue| {
-                queue.iter().any(|item| {
-                    item.item_adapter()
-                        .is_some_and(|actual| !actual.eq_ignore_ascii_case(adapter))
-                })
-            }) || guard.in_flight.iter().any(|((flight_key, stored), _)| {
-                flight_key == key
-                    && stored
-                        .as_deref()
-                        .is_some_and(|actual| !actual.eq_ignore_ascii_case(adapter))
-            }) || (!adapter.eq_ignore_ascii_case(antigravity_route::VENDOR_ID)
-                && guard.active_antigravity_resets.contains(key))
-        };
-        let key_scopes: BTreeMap<&str, (Option<&'a str>, bool)> = keys
+        let key_collides_for_owner =
+            |guard: &PromptQueueState,
+             key: &str,
+             owner: QueueClearOwner<'_>,
+             foreign_route_owns_key: bool| {
+                if !owner.is_scoped() {
+                    return false;
+                }
+                foreign_route_owns_key
+                    || saved_routes.is_some_and(|routes| {
+                        discovery::routes_have_multi_adapter_id_collision(routes, &empty_snap, key)
+                    })
+                    || guard.queues.get(key).is_some_and(|queue| {
+                        queue.iter().any(|item| {
+                            owner.retired_persona.is_some_and(|persona| {
+                                item.persona
+                                    .as_deref()
+                                    .is_some_and(|p| !p.eq_ignore_ascii_case(persona))
+                            }) || owner.adapter.is_some_and(|owner_adapter| {
+                                item.item_adapter().is_some_and(|actual| {
+                                    !actual.eq_ignore_ascii_case(owner_adapter)
+                                        && !(owner.retired_persona.is_some_and(|persona| {
+                                            item.persona
+                                                .as_deref()
+                                                .is_some_and(|p| p.eq_ignore_ascii_case(persona))
+                                        }) && actual.eq_ignore_ascii_case("webhook"))
+                                })
+                            })
+                        })
+                    })
+                    || guard.in_flight.iter().any(|((flight_key, stored), _)| {
+                        flight_key == key
+                            && owner.adapter.is_some_and(|owner_adapter| {
+                                stored.as_deref().is_some_and(|actual| {
+                                    !actual.eq_ignore_ascii_case(owner_adapter)
+                                        && !(owner.retired_persona.is_some()
+                                            && actual.eq_ignore_ascii_case("webhook"))
+                                })
+                            })
+                    })
+                    || (owner.adapter.is_some_and(|adapter| {
+                        !adapter.eq_ignore_ascii_case(antigravity_route::VENDOR_ID)
+                    }) && guard.active_antigravity_resets.contains(key))
+            };
+        let key_owners: BTreeMap<&str, (QueueClearOwner<'a>, bool, bool, bool)> = keys
             .iter()
             .map(|&key| {
-                let scope = resolve_scope(&guard, key);
-                let collides =
-                    scope.is_some_and(|adapter| key_collides_for_adapter(&guard, key, adapter));
-                (key, (scope, collides))
+                let owner = resolve_owner(&guard, key).canonical();
+                let foreign_route =
+                    saved_routes.is_some_and(|routes| key_has_foreign_route(routes, key, owner));
+                let foreign_same_adapter = saved_routes
+                    .is_some_and(|routes| key_has_foreign_same_adapter_route(routes, key, owner));
+                let collides = key_collides_for_owner(&guard, key, owner, foreign_route);
+                (key, (owner, collides, foreign_route, foreign_same_adapter))
             })
             .collect();
         let mut archived = Vec::new();
         let mut invalidated = Vec::new();
         let probes = guard.composer_hold_probes.clone();
         for &(key, _) in &originals {
-            let (scope, collides) = key_scopes[key];
+            let (owner, collides, foreign_route, _) = key_owners[key];
             let protect_active_agy =
-                scope.is_none() && guard.active_antigravity_resets.contains(key);
+                owner.adapter.is_none() && guard.active_antigravity_resets.contains(key);
             if let Some(queue) = guard.queues.get_mut(key) {
                 queue.retain_mut(|item| {
-                    if let Some(adapter) = scope {
-                        if !item_matches_adapter_with_unscoped(item, Some(adapter), !collides) {
-                            return true;
-                        }
-                    } else if protect_active_agy
+                    if protect_active_agy
                         && item.item_adapter().is_some_and(|actual| {
                             actual.eq_ignore_ascii_case(antigravity_route::VENDOR_ID)
                         })
                     {
+                        return true;
+                    }
+                    if !owner_matches_item(item, owner, collides, foreign_route) {
                         return true;
                     }
                     if item.claude_binding.is_some() {
@@ -3938,8 +4199,11 @@ impl HubState {
                     true
                 });
             }
-            if scope.is_none_or(|adapter| adapter.eq_ignore_ascii_case(claude_route::VENDOR_ID)) {
-                if guard.archive_refused_claude_drafts(key) {
+            if owner
+                .adapter
+                .is_none_or(|adapter| adapter.eq_ignore_ascii_case(claude_route::VENDOR_ID))
+            {
+                if guard.archive_refused_claude_drafts_for_persona(key, owner.retired_persona) {
                     archived.push(key);
                 }
             } else if guard.queues.get(key).is_some_and(Vec::is_empty) {
@@ -3960,48 +4224,41 @@ impl HubState {
             guard.composer_hold_probes.remove(&id);
         }
         for &key in keys {
-            let (scope, collides) = key_scopes[key];
-            if let Some(adapter) = scope {
-                if include_bound_claude
-                    && adapter.eq_ignore_ascii_case(claude_route::VENDOR_ID)
-                    && let Some(reservation) = guard.direct_park_reservations.get_mut(key)
-                {
-                    reservation.invalidated = true;
-                }
-                if include_bound_claude {
-                    guard.in_flight.remove_for(key, Some(adapter));
-                    if !collides {
-                        guard.in_flight.remove_exact(&(key.to_owned(), None));
-                    }
-                } else {
-                    guard.in_flight.retain_for_session_adapter(
-                        key,
-                        Some(adapter),
-                        !collides,
-                        |flight| flight.require_observed_completion,
-                    );
-                }
-                continue;
-            }
+            let (owner, collides, foreign_route, foreign_same_adapter) = key_owners[key];
             if include_bound_claude
+                && owner
+                    .adapter
+                    .is_none_or(|adapter| adapter.eq_ignore_ascii_case(claude_route::VENDOR_ID))
                 && let Some(reservation) = guard.direct_park_reservations.get_mut(key)
+                && owner
+                    .retired_persona
+                    .is_none_or(|persona| reservation.persona.eq_ignore_ascii_case(persona))
             {
                 reservation.invalidated = true;
             }
-            let protect_active_agy = guard.active_antigravity_resets.contains(key);
-            if protect_active_agy {
-                guard.in_flight.retain_for_session_excluding_adapter(
-                    key,
-                    antigravity_route::VENDOR_ID,
-                    |flight| !include_bound_claude && flight.require_observed_completion,
-                );
-            } else if include_bound_claude {
-                guard.in_flight.remove_for(key, None);
-            } else {
-                guard
-                    .in_flight
-                    .retain_for_session(key, |flight| flight.require_observed_completion);
-            }
+            let protect_active_agy =
+                owner.adapter.is_none() && guard.active_antigravity_resets.contains(key);
+            guard
+                .in_flight
+                .retain_for_session_with_adapter(key, |stored, flight| {
+                    if protect_active_agy
+                        && stored.is_some_and(|actual| {
+                            actual.eq_ignore_ascii_case(antigravity_route::VENDOR_ID)
+                        })
+                    {
+                        return true;
+                    }
+                    if !owner_matches_flight(
+                        stored,
+                        owner,
+                        collides,
+                        foreign_route,
+                        foreign_same_adapter,
+                    ) {
+                        return true;
+                    }
+                    !include_bound_claude && flight.require_observed_completion
+                });
         }
         drop(guard);
         for key in archived {
@@ -4350,6 +4607,139 @@ impl HubState {
                 .unwrap_or_else(|e| e.into_inner())
                 .in_flight
                 .has_matching(session_id, expected_adapter)
+    }
+
+    /// Reconcile an exact adapter-scoped placeholder-keyed in-flight marker (e.g., `"muse-lyra"`)
+    /// against an authoritative transcript observation on the first concrete native session ID
+    /// observed for that route. Once pinned to that first native ID, replacement native sessions
+    /// never clear the earlier flight.
+    pub(crate) fn reconcile_placeholder_flight_for_adapter(
+        &self,
+        placeholder_key: &str,
+        canonical_native_id: &str,
+        observation: Option<&[TranscriptTurn]>,
+        expected_adapter: Option<&str>,
+    ) -> bool {
+        let placeholder_key = placeholder_key.trim();
+        let canonical_native_id = canonical_native_id.trim();
+        if placeholder_key.is_empty()
+            || canonical_native_id.is_empty()
+            || placeholder_key == canonical_native_id
+        {
+            return false;
+        }
+        let Some(adapter) = canonical_adapter_scope(expected_adapter) else {
+            return false;
+        };
+        let exact_key = (placeholder_key.to_owned(), Some(adapter.clone()));
+        let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        let dispatching = guard
+            .active_queue_sends
+            .blocks(placeholder_key, Some(adapter.as_str()))
+            || guard
+                .active_queue_sends
+                .blocks(canonical_native_id, Some(adapter.as_str()));
+        let Some(flight) = guard.in_flight.get_exact_mut(&exact_key) else {
+            return false;
+        };
+        if flight.placeholder_first_native.is_none() {
+            flight.placeholder_first_native = Some(canonical_native_id.to_owned());
+        }
+        if flight.placeholder_first_native.as_deref() != Some(canonical_native_id) {
+            return false;
+        }
+        let Some(turns) = observation else {
+            return true;
+        };
+        if flight.codex_completion.is_some() || dispatching || flight.unknown_overridden {
+            return true;
+        }
+        let transcript_busy = is_transcript_busy(turns);
+        let now_ms = stamp::now().unix_millis() as i64;
+        if let Some(baseline) = flight.baseline_turn_count {
+            let expired =
+                !flight.require_observed_completion && now_ms - flight.dispatched_at_ms > 300_000;
+            let completed = !turns.is_empty()
+                && (turns.len() > baseline || flight.baseline_busy)
+                && !transcript_busy;
+            if expired || completed {
+                guard.in_flight.remove_exact(&exact_key);
+                return false;
+            }
+            true
+        } else if turns.is_empty() {
+            true
+        } else {
+            flight.baseline_turn_count = Some(turns.len());
+            flight.baseline_busy = transcript_busy;
+            flight.dispatched_at_ms = now_ms;
+            flight.evidence_updated_at = Instant::now();
+            true
+        }
+    }
+
+    pub(crate) fn has_persona_placeholder_flight_for_adapter(
+        &self,
+        persona: Option<&str>,
+        expected_adapter: Option<&str>,
+    ) -> bool {
+        let (Some(adapter), Some(persona)) = (
+            canonical_adapter_scope(expected_adapter),
+            persona.map(str::trim).filter(|p| !p.is_empty()),
+        ) else {
+            return false;
+        };
+        let lower = persona.to_ascii_lowercase();
+        let guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        [persona, lower.as_str()].into_iter().any(|name| {
+            guard
+                .in_flight
+                .get_exact(&(format!("{adapter}-{name}"), Some(adapter.clone())))
+                .is_some()
+                || guard
+                    .in_flight
+                    .get_exact(&(format!("{adapter}:{name}"), Some(adapter.clone())))
+                    .is_some()
+        })
+    }
+
+    pub(crate) fn reconcile_persona_placeholder_flights_for_adapter(
+        &self,
+        persona: Option<&str>,
+        canonical_native_id: &str,
+        observation: Option<&[TranscriptTurn]>,
+        expected_adapter: Option<&str>,
+    ) -> bool {
+        let (Some(adapter), Some(persona)) = (
+            canonical_adapter_scope(expected_adapter),
+            persona.map(str::trim).filter(|p| !p.is_empty()),
+        ) else {
+            return false;
+        };
+        if !is_concrete_native_target(Some(adapter.as_str()), Some(persona), canonical_native_id) {
+            return false;
+        }
+        let lower = persona.to_ascii_lowercase();
+        let mut keys = Vec::with_capacity(4);
+        for name in [persona, lower.as_str()] {
+            for key in [format!("{adapter}-{name}"), format!("{adapter}:{name}")] {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+        let mut busy = false;
+        for key in keys {
+            if self.reconcile_placeholder_flight_for_adapter(
+                &key,
+                canonical_native_id,
+                observation,
+                Some(adapter.as_str()),
+            ) {
+                busy = true;
+            }
+        }
+        busy
     }
 
     pub(crate) fn is_session_busy_for_prompt(
@@ -4782,6 +5172,7 @@ impl HubState {
                 dispatch,
                 unknown_overridden,
                 unwind_queue_keys: None,
+                placeholder_first_native: None,
                 dispatched_at_ms: now_ms,
                 evidence_updated_at: Instant::now(),
                 direct_unconfirmed: direct_unconfirmed.or_else(|| {
@@ -4865,6 +5256,7 @@ impl HubState {
                 dispatch: ObservedPromptDispatch::Generic,
                 unknown_overridden: false,
                 unwind_queue_keys: None,
+                placeholder_first_native: None,
                 dispatched_at_ms: stamp::now().unix_millis() as i64,
                 evidence_updated_at: Instant::now(),
                 direct_unconfirmed: None,

@@ -7608,13 +7608,14 @@ impl<'a> RouteQuery<'a> {
 
 /// `true` when `session_id` (trimmed) equals `{vendor}-{persona}` (ASCII case-insensitive on
 /// both `vendor` and `persona`), matching the placeholder synthesized by
-/// `discovery::route_session_id` for live empty-id routes.
+/// `discovery::route_session_id` for live empty-id routes, or hosted identity `{vendor}:{persona}`
+/// (matching prepare-handshake queues created before a concrete native ID exists).
 pub(crate) fn matches_route_placeholder(
     vendor: &str,
     persona: Option<&str>,
     session_id: &str,
 ) -> bool {
-    let vendor = vendor.trim();
+    let vendor = canonical_vendor_id(vendor.trim());
     let Some(persona) = persona.map(str::trim).filter(|p| !p.is_empty()) else {
         return false;
     };
@@ -7622,6 +7623,12 @@ pub(crate) fn matches_route_placeholder(
         return false;
     }
     let trimmed = session_id.trim();
+    if fl_wire::identity::parse_hosted_identity(trimmed)
+        .ok()
+        .is_some_and(|(v, p)| v.eq_ignore_ascii_case(vendor) && p.eq_ignore_ascii_case(persona))
+    {
+        return true;
+    }
     let Some(split_at) = trimmed.len().checked_sub(persona.len() + 1) else {
         return false;
     };

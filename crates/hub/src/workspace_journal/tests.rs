@@ -9792,3 +9792,538 @@ fn r3_766_remodel_execute_respects_teardown_persona_ownership() {
         );
     }
 }
+
+#[test]
+fn scope_766_admission_must_not_move_older_prompt_to_second_native() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    r3_grok(&hub, "");
+    hub.mark_session_in_flight_from_turns_for_adapter("grok-spark", &[], Some("grok"));
+    let first = post(&hub, "grok:spark", false, false);
+    assert_eq!(first["queued"], true);
+    hub.clear_session_in_flight("grok-spark");
+    r3_grok(&hub, THREAD);
+    let _d = api::stub_direct_delivery_success();
+    let _q = api::stub_queued_delivery_success();
+    api::reset_direct_delivery_calls();
+    api::reset_queued_delivery_calls();
+    let next = post(&hub, THREAD, false, false);
+    assert_eq!(next["queued"], true);
+    assert_eq!(api::direct_delivery_calls(), 0);
+    assert_eq!(hub.session_queue(THREAD).len(), 1);
+    let older = hub.session_queue("grok-spark");
+    assert_eq!(older.len(), 1);
+    assert!(!older[0].empty_id_placeholder);
+    assert!(older[0].pinned_native_session);
+    assert_eq!(older[0].pinned_native_id.as_deref(), Some(THREAD));
+    r3_grok(&hub, OTHER);
+    api::drain_ready_session_queues(&hub);
+    assert_eq!(api::queued_delivery_calls(), 0);
+    assert!(!hub.has_in_flight_session(OTHER));
+}
+
+#[test]
+fn scope_766_prepare_empty_route_to_registered() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    r3_grok(&hub, "");
+    let (item, _) = hub
+        .try_enqueue_session_prompt(
+            "grok:spark",
+            Some("spark".into()),
+            "handoff".into(),
+            "handoff".into(),
+            "owner".into(),
+            vec![],
+        )
+        .unwrap();
+    assert!(item.empty_id_placeholder);
+    r3_grok(&hub, THREAD);
+    let _q = api::stub_queued_delivery_success();
+    api::reset_queued_delivery_calls();
+    api::drain_ready_session_queues(&hub);
+    assert_eq!(api::queued_delivery_calls(), 1);
+    assert!(hub.session_queue("grok:spark").is_empty());
+}
+
+#[test]
+fn scope_766_completion_of_first_placeholder_does_not_stall_next() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let route = |id: &str| {
+        let path = hub.route_files().primary();
+        let mut table = RouteTable::load(Some(&path));
+        table.upsert_explicit_with_meta(
+            "lyra",
+            VendorRoute::Muse {
+                session_id: id.into(),
+                cwd: hub.config.home_override.clone(),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            stamp::now(),
+            Some("muse:lyra".into()),
+            None,
+            false,
+        );
+        table.save(Some(&path)).unwrap();
+    };
+    route("");
+    let _d = api::stub_direct_delivery_success();
+    let _q = api::stub_queued_delivery_success();
+    api::reset_direct_delivery_calls();
+    api::reset_queued_delivery_calls();
+    let first = post(&hub, "muse:lyra", false, false);
+    assert_eq!(first["delivered"], true, "{first}");
+    assert!(hub.has_in_flight_session("muse-lyra"));
+    let second = post(&hub, "muse:lyra", false, false);
+    assert_eq!(second["queued"], true, "{second}");
+    route(THREAD);
+    extra_write_idle_muse_transcript(tmp.path(), THREAD);
+    for _ in 0..3 {
+        api::drain_ready_session_queues(&hub);
+    }
+    let response = handle_http_request(
+        &hub,
+        &extra_owner_req("GET", "/api/v1/sessions/muse:lyra/queue"),
+    )
+    .json_value()
+    .unwrap();
+    assert_eq!(api::queued_delivery_calls(), 1);
+    assert!(!hub.has_in_flight_session("muse-lyra"));
+    assert!(hub.session_queue("muse-lyra").is_empty());
+    assert_eq!(response["queue"], json!([]));
+}
+
+#[test]
+fn scope_766_teardown_persona_is_also_foreign_native() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp_b = private_dir();
+    let hub_b = state(&tmp_b);
+    let spin_b = handle_http_request(
+        &hub_b,
+        &extra_owner_req("POST", "/api/v1/sessions/spin-up").with_json_body(&json!({
+            "persona": "ada",
+            "project": "FerroLoop",
+            "role": "assistant",
+            "vendor": "grok",
+        })),
+    );
+    assert_eq!(
+        spin_b.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&spin_b.body)
+    );
+    let route_path_b = hub_b.route_files().primary();
+    let mut table_b = RouteTable::load(Some(&route_path_b));
+    table_b.upsert_explicit_with_meta(
+        "ada",
+        VendorRoute::Grok {
+            session_id: THREAD.into(),
+            cwd: hub_b.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("grok:ada".into()),
+        None,
+        false,
+    );
+    table_b.upsert_explicit_with_meta(
+        "lyra",
+        VendorRoute::Muse {
+            session_id: "ada".into(),
+            cwd: hub_b.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("muse:lyra".into()),
+        None,
+        false,
+    );
+    table_b.save(Some(&route_path_b)).unwrap();
+    crate::discovery::invalidate_route_discovery_cache();
+
+    hub_b.set_session_model_override(
+        "ada",
+        crate::session_actions::ModelOverride::new("muse-lyra-model".into(), None),
+    );
+    hub_b.mark_session_in_flight_from_turns_for_adapter("ada", &[], Some("muse"));
+    hub_b.mark_session_in_flight_from_turns_for_adapter("ada", &[], Some("grok"));
+    let muse_q = post(&hub_b, "muse:lyra", false, false);
+    assert_eq!(muse_q["queued"], true, "{muse_q}");
+    let original = hub_b.session_queue("ada");
+    assert_eq!(original.len(), 1);
+    assert_eq!(original[0].item_adapter(), Some("muse"));
+    assert!(original[0].pinned_native_session);
+    let resp = handle_http_request(
+        &hub_b,
+        &extra_owner_req("POST", "/api/v1/sessions/grok:ada/decommission")
+            .with_json_body(&json!({"mode":"teardown"})),
+    );
+    assert_eq!(resp.status, 200, "{:?}", resp.json_value());
+    assert_eq!(resp.json_value().unwrap()["session_id"], "grok:ada");
+    assert_eq!(hub_b.session_queue("ada").len(), 1);
+    assert!(hub_b.has_in_flight_session("ada"));
+    assert_eq!(
+        hub_b
+            .session_model_override("ada")
+            .map(|o| o.model)
+            .as_deref(),
+        Some("muse-lyra-model"),
+        "teardown of grok:ada must preserve muse:lyra's model override on native id `ada`"
+    );
+    let guard = hub_b.prompt_queues.lock().unwrap();
+    assert!(
+        guard
+            .in_flight
+            .get_exact(&("ada".to_owned(), Some("muse".to_owned())))
+            .is_some(),
+        "teardown of grok:ada must preserve muse:lyra's in-flight marker on `ada`"
+    );
+    assert!(
+        guard
+            .in_flight
+            .get_exact(&("ada".to_owned(), Some("grok".to_owned())))
+            .is_none(),
+        "teardown of grok:ada must still clear grok's own in-flight marker on `ada`"
+    );
+}
+
+#[test]
+fn scope_766_persona_native_unscoped_recovery() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let path = hub.route_files().primary();
+    let mut table = RouteTable::load(Some(&path));
+    table.upsert_explicit_with_meta(
+        "spark",
+        VendorRoute::Grok {
+            session_id: "lyra".into(),
+            cwd: hub.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("grok:spark".into()),
+        None,
+        false,
+    );
+    table.upsert_explicit_with_meta(
+        "lyra",
+        VendorRoute::Muse {
+            session_id: "lyra".into(),
+            cwd: hub.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("muse:lyra".into()),
+        None,
+        false,
+    );
+    table.save(Some(&path)).unwrap();
+    // Insert an unscoped (item_adapter() == None) queued item on colliding bare key "lyra"
+    // with no active send and no in-flight marker.
+    let unscoped_id = {
+        let mut guard = hub.prompt_queues.lock().unwrap();
+        let seq = guard.next_admission_seq();
+        let input = crate::DirectPromptInput {
+            queue_target: None,
+            claude_terminal: false,
+            claude_binding: None,
+            intended_vendor: None,
+            empty_id_placeholder: false,
+            pinned_native_session: false,
+            intended_codex_thread_id: None,
+            codex_registration: None,
+            persona: None,
+            prompt: "ambiguous unscoped item".into(),
+            effective_body: "ambiguous unscoped item".into(),
+            by: "peer-agent".into(),
+            attachments: vec![],
+        };
+        let item = guard.make_item("lyra", input, seq);
+        assert!(item.item_adapter().is_none());
+        let id = item.id.clone();
+        guard.queues.entry("lyra".into()).or_default().push(item);
+        id
+    };
+    let result = post(&hub, "grok:spark", false, false);
+    assert_eq!(result["queued"], true);
+    let _q = api::stub_queued_delivery_success();
+    api::reset_queued_delivery_calls();
+    for (raw, expected_status) in [("muse:lyra", 409), ("grok:spark", 409), ("lyra", 200)] {
+        let resp = handle_http_request(
+            &hub,
+            &extra_owner_req(
+                "DELETE",
+                &format!("/api/v1/sessions/{raw}/queue/{unscoped_id}"),
+            ),
+        );
+        assert_eq!(
+            resp.status,
+            expected_status,
+            "DELETE {raw}: {:?}",
+            resp.json_value()
+        );
+    }
+    api::drain_ready_session_queues(&hub);
+    assert_eq!(api::queued_delivery_calls(), 1);
+    assert!(hub.session_queue("lyra").is_empty());
+}
+
+#[test]
+fn scope_766_refused_pin_does_not_block_replacement() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    r3_grok(&hub, "");
+    hub.mark_session_in_flight_from_turns_for_adapter("grok-spark", &[], Some("grok"));
+    let first = post(&hub, "grok:spark", false, false);
+    assert_eq!(first["queued"], true, "{first}");
+    assert!(hub.session_queue("grok-spark")[0].empty_id_placeholder);
+    hub.clear_session_in_flight("grok-spark");
+
+    // First concrete native session arrives and saved routes are marked fresh so
+    // Attempt 1 runs against the saved "native-first" route (from_saved = true).
+    r3_grok(&hub, "native-first");
+    crate::discovery::note_route_file_scan(hub.route_files(), std::time::Instant::now());
+
+    // Attempt 1 hits NotConnected while the route table swaps to "native-second".
+    // Rescan sees "native-second", which must be refused immediately with SessionReplaced
+    // and 0 writes because Attempt 1 already pinned "native-first".
+    let hub_hook = hub.clone();
+    api::refuse_next_prompt_push(move || {
+        r3_grok(&hub_hook, "native-second");
+    });
+    let _stub = api::stub_queued_delivery_success();
+    api::reset_queued_delivery_calls();
+    api::drain_ready_session_queues(&hub);
+    assert_eq!(
+        api::queued_delivery_calls(),
+        0,
+        "rescan after NotConnected on native-first must NOT deliver to native-second"
+    );
+    let remaining = hub.session_queue("grok-spark");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(
+        remaining[0].delivery_state,
+        crate::QueuedDeliveryState::Refused
+    );
+    assert_eq!(
+        remaining[0].refusal_reason.as_deref(),
+        Some("session_replaced")
+    );
+    assert!(!remaining[0].empty_id_placeholder);
+    assert!(remaining[0].pinned_native_session);
+    assert_eq!(
+        remaining[0].pinned_native_id.as_deref(),
+        Some("native-first")
+    );
+    let _direct = api::stub_direct_delivery_success();
+    api::reset_direct_delivery_calls();
+    let newer = post(&hub, "native-second", false, false);
+    assert_eq!(newer["queued"], false, "{newer}");
+    assert_eq!(api::direct_delivery_calls(), 1);
+}
+
+#[test]
+fn scope_766_placeholder_flight_pinned_to_first_native_ignores_replacement_transcript() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let set_route = |id: &str| {
+        let path = hub.route_files().primary();
+        let mut table = RouteTable::load(Some(&path));
+        table.upsert_explicit_with_meta(
+            "lyra",
+            VendorRoute::Muse {
+                session_id: id.into(),
+                cwd: hub.config.home_override.clone(),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            stamp::now(),
+            Some("muse:lyra".into()),
+            None,
+            false,
+        );
+        table.save(Some(&path)).unwrap();
+    };
+    set_route("");
+    let _d = api::stub_direct_delivery_success();
+    let first = post(&hub, "muse:lyra", false, false);
+    assert_eq!(first["delivered"], true, "{first}");
+    assert!(hub.has_in_flight_session("muse-lyra"));
+
+    // First concrete native session THREAD appears with a busy (in-progress) Muse transcript.
+    set_route(THREAD);
+    let thread_path = ferrohost_muse_route_evidence::default_transcript_path(tmp.path(), THREAD);
+    fs::create_dir_all(thread_path.parent().unwrap()).unwrap();
+    fs::write(
+        &thread_path,
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"still running\"}}\n",
+    )
+    .unwrap();
+    let busy_q = handle_http_request(
+        &hub,
+        &extra_owner_req("GET", "/api/v1/sessions/muse:lyra/queue"),
+    )
+    .json_value()
+    .unwrap();
+    assert_eq!(busy_q["is_busy"], true, "{busy_q}");
+    assert!(hub.has_in_flight_session("muse-lyra"));
+
+    // Foreign adapter completion on THREAD must NOT clear Muse's placeholder flight.
+    let idle_turns = vec![
+        crate::TranscriptTurn {
+            index: 0,
+            role: "user".into(),
+            content: "q".into(),
+            thinking: None,
+            tool_calls: vec![],
+            created_at: None,
+        },
+        crate::TranscriptTurn {
+            index: 1,
+            role: "assistant".into(),
+            content: "a".into(),
+            thinking: None,
+            tool_calls: vec![],
+            created_at: None,
+        },
+    ];
+    assert!(!hub.reconcile_placeholder_flight_for_adapter(
+        "muse-lyra",
+        THREAD,
+        Some(&idle_turns),
+        Some("claude"),
+    ));
+    assert!(hub.has_in_flight_session("muse-lyra"));
+
+    // Replacement session OTHER arrives with a completed idle Muse transcript.
+    // Because "muse-lyra"'s flight was already pinned to THREAD, OTHER must NOT clear it.
+    set_route(OTHER);
+    extra_write_idle_muse_transcript(tmp.path(), OTHER);
+    let other_q = handle_http_request(
+        &hub,
+        &extra_owner_req("GET", "/api/v1/sessions/muse:lyra/queue"),
+    )
+    .json_value()
+    .unwrap();
+    assert_eq!(other_q["is_busy"], false, "{other_q}");
+    assert!(
+        hub.has_in_flight_session("muse-lyra"),
+        "replacement native session OTHER must NOT clear a placeholder flight pinned to THREAD"
+    );
+
+    // Completing THREAD's own Muse transcript clears the pinned placeholder flight cleanly.
+    extra_write_idle_muse_transcript(tmp.path(), THREAD);
+    assert!(!hub.reconcile_placeholder_flight_for_adapter(
+        "muse-lyra",
+        THREAD,
+        Some(&idle_turns),
+        Some("muse"),
+    ));
+    assert!(!hub.has_in_flight_session("muse-lyra"));
+}
+
+#[test]
+fn scope_766_teardown_same_vendor_foreign_persona_native_id_preserved() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let spin = handle_http_request(
+        &hub,
+        &extra_owner_req("POST", "/api/v1/sessions/spin-up").with_json_body(&json!({
+            "persona": "ada",
+            "project": "FerroLoop",
+            "role": "assistant",
+            "vendor": "muse",
+        })),
+    );
+    assert_eq!(spin.status, 200, "{}", String::from_utf8_lossy(&spin.body));
+    let route_path = hub.route_files().primary();
+    let mut table = RouteTable::load(Some(&route_path));
+    table.upsert_explicit_with_meta(
+        "ada",
+        VendorRoute::Muse {
+            session_id: THREAD.into(),
+            cwd: hub.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("muse:ada".into()),
+        None,
+        false,
+    );
+    table.upsert_explicit_with_meta(
+        "lyra",
+        VendorRoute::Muse {
+            session_id: "ada".into(),
+            cwd: hub.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("muse:lyra".into()),
+        None,
+        false,
+    );
+    table.save(Some(&route_path)).unwrap();
+    crate::discovery::invalidate_route_discovery_cache();
+
+    hub.set_session_model_override(
+        "ada",
+        crate::session_actions::ModelOverride::new("muse-lyra-native-model".into(), None),
+    );
+    hub.mark_session_in_flight_from_turns_for_adapter("ada", &[], Some("muse"));
+    let lyra_q = post(&hub, "muse:lyra", false, false);
+    assert_eq!(lyra_q["queued"], true, "{lyra_q}");
+    let queued = hub.session_queue("ada");
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].persona.as_deref(), Some("lyra"));
+    assert_eq!(queued[0].item_adapter(), Some("muse"));
+    assert!(queued[0].pinned_native_session);
+
+    let resp = handle_http_request(
+        &hub,
+        &extra_owner_req("POST", "/api/v1/sessions/muse:ada/decommission")
+            .with_json_body(&json!({"mode": "teardown"})),
+    );
+    assert_eq!(resp.status, 200, "{:?}", resp.json_value());
+    assert_eq!(resp.json_value().unwrap()["session_id"], "muse:ada");
+
+    let remaining = hub.session_queue("ada");
+    assert_eq!(
+        remaining.len(),
+        1,
+        "teardown of muse:ada must preserve muse:lyra's pinned row on native id `ada`"
+    );
+    assert_eq!(remaining[0].persona.as_deref(), Some("lyra"));
+    assert_eq!(remaining[0].item_adapter(), Some("muse"));
+    assert!(
+        hub.prompt_queues
+            .lock()
+            .unwrap()
+            .in_flight
+            .get_exact(&("ada".to_owned(), Some("muse".to_owned())))
+            .is_some(),
+        "teardown of muse:ada must preserve muse:lyra's same-vendor in-flight marker on `ada`"
+    );
+    assert_eq!(
+        hub.session_model_override("ada")
+            .map(|o| o.model)
+            .as_deref(),
+        Some("muse-lyra-native-model"),
+        "teardown of muse:ada must preserve muse:lyra's model override on native id `ada`"
+    );
+}
