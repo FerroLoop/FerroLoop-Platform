@@ -1958,7 +1958,8 @@ impl HubState {
         native: &str,
     ) -> Option<SessionDispatchGuard<'_>> {
         let mut queues = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        if queues.antigravity_reset_holds.contains_key(native)
+        if !queues.queue_available()
+            || queues.antigravity_reset_holds.contains_key(native)
             || queues.has_unresolved_dispatch(native)
             || !queues.active_queue_sends.insert(native.to_owned())
         {

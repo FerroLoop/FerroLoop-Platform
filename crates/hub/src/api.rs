@@ -16737,6 +16737,54 @@ mod council_guidance_tests {
     }
 
     #[test]
+    fn antigravity_bulk_and_bridge_refuse_an_unavailable_queue() {
+        let tmp = TempDir::new().unwrap();
+        let writer = crate::latency_tests::hub_with_ferris(&tmp, 3);
+        let native = "conv-ferris-1";
+        let stale = HubState::new(writer.config.clone());
+        let (prompt, _) = writer.enqueue_session_prompt(
+            native,
+            Some("ferris".into()),
+            "one".into(),
+            "one".into(),
+            "owner".into(),
+            vec![],
+        );
+        writer
+            .claim_queued_prompt_aliases(native, native, &prompt.id)
+            .unwrap();
+        // A second reader loses the writer lock during recovery. A reader
+        // created before the first write also lacks a trustworthy snapshot.
+        let locked = HubState::new(writer.config.clone());
+        for state in [&locked, &stale] {
+            assert!(!state.queue_available());
+            let targets = crate::discovery::bulk_compact_targets(
+                &load_discovery_snapshot(state),
+                state.route_files(),
+            );
+            let observed = targets
+                .iter()
+                .find(|(id, _, _)| id == native)
+                .and_then(|(_, _, registration)| registration.as_ref())
+                .unwrap();
+            let refusal = compact_session(state, "owner", native, Some("ferris"), Some(observed))
+                .unwrap_err();
+            assert!(refusal.contains("blocking"), "{refusal}");
+            let bridge = with_antigravity_prompt(state, observed, native, false, false, |_| {
+                panic!("bridge sent without access to the operator queue");
+            });
+            assert!(matches!(
+                bridge,
+                Err(OperatorPromptError::AntigravityResetRefused {
+                    code: "reset_dispatch_busy",
+                    ..
+                })
+            ));
+        }
+        assert!(!tmp.path().join(".local/bin/agy.calls").exists());
+    }
+
+    #[test]
     fn antigravity_bulk_and_bridge_observe_persisted_reset_and_dispatch_claim() {
         let tmp = TempDir::new().unwrap();
         let state = crate::latency_tests::hub_with_ferris(&tmp, 3);

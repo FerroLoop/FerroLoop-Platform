@@ -292,6 +292,80 @@ fn native_fixture(
     (record, runtime)
 }
 
+#[test]
+fn native_teardown_refuses_recast_assignments_even_after_the_slot_is_vacant() {
+    for vendor in [CODEX, CLAUDE] {
+        for (project, role) in [
+            ("elsewhere", AgentRole::Assistant),
+            ("ferroloop", AgentRole::Lead),
+        ] {
+            for prior in [
+                STATUS_RUNNING,
+                STATUS_DECOMMISSIONING,
+                STATUS_DECOMMISSIONED,
+            ] {
+                let store = MemStore::default();
+                let home = TempDir::new().unwrap();
+                let (record, runtime) = native_fixture(&store, vendor, true);
+                let fake = FakeRuntime::default();
+                let env = LifecycleEnv {
+                    runtime: &runtime,
+                    ..fake.env(home.path())
+                };
+                let path = if vendor == CODEX {
+                    let path = env.route_files().primary();
+                    let mut table = RouteTable::default();
+                    register_codex_usage_route(
+                        &mut table,
+                        home.path(),
+                        "ada",
+                        "original",
+                        NATIVE_ID,
+                    );
+                    table.save(Some(&path)).unwrap();
+                    path
+                } else {
+                    save_claude_route(home.path(), "ada", NATIVE_ID)
+                };
+                let teardown = || {
+                    let target = SessionTarget::resolve(&store, &record.session_id, None).unwrap();
+                    teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {})
+                };
+                if prior != STATUS_RUNNING {
+                    runtime
+                        .interrupt_after_stop
+                        .set(prior == STATUS_DECOMMISSIONING);
+                    assert_eq!(teardown().is_ok(), prior == STATUS_DECOMMISSIONED);
+                    assert!(runtime.current.borrow().is_none());
+                }
+                assert_eq!(hosted_status(&store, &record.session_id), prior);
+                let stops = runtime.stopped.borrow().len();
+                let routes = RouteTable::load(Some(&path));
+                register(&store, "ada", project, role.clone());
+                let before = store.agent_by_name("ada").unwrap().unwrap();
+                let target = SessionTarget::resolve(&store, &record.session_id, None).unwrap();
+                let refused = authorize_teardown(&store, &env, &target, Caller::Owner);
+                let result =
+                    teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {
+                        panic!("cleared the successor queue for {vendor} ({prior})")
+                    });
+                assert!(
+                    matches!(refused, Err(LifecycleError::Conflict(_))),
+                    "{refused:?}"
+                );
+                assert!(
+                    matches!(result, Err(LifecycleError::Conflict(_))),
+                    "{result:?}"
+                );
+                assert_eq!(runtime.stopped.borrow().len(), stops);
+                assert_eq!(store.agent_by_name("ada").unwrap().unwrap(), before);
+                assert_eq!(hosted_status(&store, &record.session_id), prior);
+                assert_eq!(RouteTable::load(Some(&path)).get("ada"), routes.get("ada"));
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod pending {
     use super::*;
