@@ -676,26 +676,122 @@ fn adapter_scope_can_complete(
     }
 }
 
-/// Adapter-scoped in-flight map keyed by `(session_key, canonical_adapter)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum FlightLane {
+    Concrete,
+    Placeholder,
+}
+
+impl FlightLane {
+    pub(crate) fn from_origin(origin: &FlightOrigin) -> Self {
+        if matches!(origin, FlightOrigin::Placeholder { .. }) {
+            Self::Placeholder
+        } else {
+            Self::Concrete
+        }
+    }
+
+    pub(crate) fn for_placeholder(is_placeholder: bool) -> Self {
+        if is_placeholder {
+            Self::Placeholder
+        } else {
+            Self::Concrete
+        }
+    }
+}
+
+type FlightEntryKey = (String, Option<String>, FlightLane);
+
+fn flight_matches_target_lane(
+    flight: &InFlightPrompt,
+    stored_lane: FlightLane,
+    target_lane: FlightLane,
+    owner_persona: Option<&str>,
+) -> bool {
+    match target_lane {
+        FlightLane::Concrete => stored_lane == FlightLane::Concrete,
+        FlightLane::Placeholder => match stored_lane {
+            FlightLane::Placeholder => owner_persona.is_none_or(|want| {
+                flight
+                    .origin
+                    .owner_persona()
+                    .is_none_or(|actual| want.eq_ignore_ascii_case(actual))
+            }),
+            FlightLane::Concrete => {
+                matches!(flight.origin, FlightOrigin::Unspecified { .. })
+                    && owner_persona
+                        .is_none_or(|want| flight.origin.matches_placeholder_owner(want))
+            }
+        },
+    }
+}
+
+/// Adapter-scoped in-flight map split into Concrete and Placeholder lanes, each keyed by
+/// `(session_key, canonical_adapter)`.
+/// `concrete` holds `FlightOrigin::Concrete` and legacy test-only `FlightOrigin::Unspecified`;
+/// `placeholders` holds `FlightOrigin::Placeholder`.
 /// `None` adapter entries represent legacy/unscoped flights and remain readable by
-/// single-adapter callers while never colliding across distinct named adapters.
+/// single-adapter callers while never colliding across distinct named adapters or lanes.
 #[derive(Debug, Default)]
-struct ScopedInFlightMap(BTreeMap<(String, Option<String>), InFlightPrompt>);
+struct ScopedInFlightMap {
+    concrete: BTreeMap<(String, Option<String>), InFlightPrompt>,
+    placeholders: BTreeMap<(String, Option<String>), InFlightPrompt>,
+}
 
 impl ScopedInFlightMap {
-    fn count_for_session(&self, session_key: &str) -> usize {
-        self.0.keys().filter(|(key, _)| key == session_key).count()
+    fn lane_map(&self, lane: FlightLane) -> &BTreeMap<(String, Option<String>), InFlightPrompt> {
+        match lane {
+            FlightLane::Concrete => &self.concrete,
+            FlightLane::Placeholder => &self.placeholders,
+        }
+    }
+
+    fn lane_map_mut(
+        &mut self,
+        lane: FlightLane,
+    ) -> &mut BTreeMap<(String, Option<String>), InFlightPrompt> {
+        match lane {
+            FlightLane::Concrete => &mut self.concrete,
+            FlightLane::Placeholder => &mut self.placeholders,
+        }
+    }
+
+    fn count_for_session_in_lane(&self, session_key: &str, lane: FlightLane) -> usize {
+        self.lane_map(lane)
+            .keys()
+            .filter(|(key, _)| key == session_key)
+            .count()
     }
 
     fn contains_any(&self, session_key: &str) -> bool {
-        self.0.keys().any(|(key, _)| key == session_key)
+        self.concrete
+            .keys()
+            .chain(self.placeholders.keys())
+            .any(|(key, _)| key == session_key)
     }
 
-    fn has_matching(&self, session_key: &str, expected_adapter: Option<&str>) -> bool {
+    fn has_matching_in_lane(
+        &self,
+        session_key: &str,
+        expected_adapter: Option<&str>,
+        lane: FlightLane,
+    ) -> bool {
         let expected = canonical_adapter_scope(expected_adapter);
-        self.0.keys().any(|(key, stored)| {
+        self.lane_map(lane).keys().any(|(key, stored)| {
             key == session_key && adapter_scope_matches(stored.as_deref(), expected.as_deref())
         })
+    }
+
+    fn has_matching_for_target(
+        &self,
+        session_key: &str,
+        expected_adapter: Option<&str>,
+        target_lane: FlightLane,
+        owner_persona: Option<&str>,
+    ) -> bool {
+        self.matching_for_target(session_key, expected_adapter, target_lane, owner_persona)
+            .next()
+            .is_some()
     }
 
     fn matching<'a>(
@@ -704,70 +800,129 @@ impl ScopedInFlightMap {
         expected_adapter: Option<&str>,
     ) -> impl Iterator<Item = &'a InFlightPrompt> + 'a {
         let expected = canonical_adapter_scope(expected_adapter);
-        self.0.iter().filter_map(move |((key, stored), flight)| {
+        self.iter().filter_map(move |((key, stored), flight)| {
             (key == session_key && adapter_scope_matches(stored.as_deref(), expected.as_deref()))
                 .then_some(flight)
         })
     }
 
-    fn matching_for_admission<'a>(
+    fn matching_in_lane<'a>(
+        &'a self,
+        session_key: &'a str,
+        expected_adapter: Option<&str>,
+        lane: FlightLane,
+    ) -> impl Iterator<Item = &'a InFlightPrompt> + 'a {
+        let expected = canonical_adapter_scope(expected_adapter);
+        self.lane_map(lane)
+            .iter()
+            .filter_map(move |((key, stored), flight)| {
+                (key == session_key
+                    && adapter_scope_matches(stored.as_deref(), expected.as_deref()))
+                .then_some(flight)
+            })
+    }
+
+    fn matching_for_target<'a>(
+        &'a self,
+        session_key: &'a str,
+        expected_adapter: Option<&str>,
+        target_lane: FlightLane,
+        owner_persona: Option<&'a str>,
+    ) -> impl Iterator<Item = &'a InFlightPrompt> + 'a {
+        let expected = canonical_adapter_scope(expected_adapter);
+        self.iter_with_lane()
+            .filter_map(move |((key, stored), stored_lane, flight)| {
+                (key == session_key
+                    && adapter_scope_matches(stored.as_deref(), expected.as_deref())
+                    && flight_matches_target_lane(flight, stored_lane, target_lane, owner_persona))
+                .then_some(flight)
+            })
+    }
+
+    fn matching_for_admission_with_lane<'a>(
         &'a self,
         session_key: &'a str,
         expected_adapter: Option<&str>,
         include_unconfirmed_claude: bool,
-    ) -> impl Iterator<Item = &'a InFlightPrompt> + 'a {
+    ) -> impl Iterator<Item = (FlightLane, &'a InFlightPrompt)> + 'a {
         let expected = canonical_adapter_scope(expected_adapter);
-        self.0.iter().filter_map(move |((key, stored), flight)| {
-            (key == session_key
-                && (adapter_scope_matches(stored.as_deref(), expected.as_deref())
-                    || (include_unconfirmed_claude
-                        && flight.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed)))
-                .then_some(flight)
-        })
+        self.iter_with_lane()
+            .filter_map(move |((key, stored), stored_lane, flight)| {
+                (key == session_key
+                    && (adapter_scope_matches(stored.as_deref(), expected.as_deref())
+                        || (include_unconfirmed_claude
+                            && flight.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed)))
+                    .then_some((stored_lane, flight))
+            })
     }
 
-    fn matching_keys(
+    fn matching_keys_in_lane(
         &self,
         session_key: &str,
         expected_adapter: Option<&str>,
-    ) -> Vec<(String, Option<String>)> {
+        lane: FlightLane,
+    ) -> Vec<FlightEntryKey> {
         let expected = canonical_adapter_scope(expected_adapter);
-        self.0
+        self.lane_map(lane)
             .keys()
             .filter(|(key, stored)| {
                 key == session_key && adapter_scope_matches(stored.as_deref(), expected.as_deref())
             })
-            .cloned()
+            .map(|(key, stored)| (key.clone(), stored.clone(), lane))
             .collect()
     }
 
-    fn get_exact(&self, key: &(String, Option<String>)) -> Option<&InFlightPrompt> {
-        self.0.get(key)
+    fn matching_keys_for_target(
+        &self,
+        session_key: &str,
+        expected_adapter: Option<&str>,
+        target_lane: FlightLane,
+        owner_persona: Option<&str>,
+    ) -> Vec<FlightEntryKey> {
+        let expected = canonical_adapter_scope(expected_adapter);
+        self.iter_with_lane()
+            .filter(|((key, stored), stored_lane, flight)| {
+                key == session_key
+                    && adapter_scope_matches(stored.as_deref(), expected.as_deref())
+                    && flight_matches_target_lane(flight, *stored_lane, target_lane, owner_persona)
+            })
+            .map(|((key, stored), stored_lane, _)| (key.clone(), stored.clone(), stored_lane))
+            .collect()
     }
 
-    fn get_exact_mut(&mut self, key: &(String, Option<String>)) -> Option<&mut InFlightPrompt> {
-        self.0.get_mut(key)
+    fn get_exact_key(&self, key: &FlightEntryKey) -> Option<&InFlightPrompt> {
+        self.lane_map(key.2).get(&(key.0.clone(), key.1.clone()))
     }
 
-    fn insert_exact(
+    fn get_exact_key_mut(&mut self, key: &FlightEntryKey) -> Option<&mut InFlightPrompt> {
+        self.lane_map_mut(key.2)
+            .get_mut(&(key.0.clone(), key.1.clone()))
+    }
+
+    fn insert_exact_in_lane(
         &mut self,
         session_key: String,
         adapter: Option<String>,
+        lane: FlightLane,
         flight: InFlightPrompt,
     ) {
         let scope = canonical_adapter_scope(adapter.as_deref());
-        self.0.insert((session_key, scope), flight);
+        self.lane_map_mut(lane).insert((session_key, scope), flight);
     }
 
-    fn remove_exact(&mut self, key: &(String, Option<String>)) -> Option<InFlightPrompt> {
-        self.0.remove(key)
+    fn remove_exact_key(&mut self, key: &FlightEntryKey) -> Option<InFlightPrompt> {
+        self.lane_map_mut(key.2)
+            .remove(&(key.0.clone(), key.1.clone()))
     }
 
     fn remove_for(&mut self, session_key: &str, expected_adapter: Option<&str>) {
         if let Some(scope) = canonical_adapter_scope(expected_adapter) {
-            self.0.remove(&(session_key.to_owned(), Some(scope)));
+            let key = (session_key.to_owned(), Some(scope));
+            self.concrete.remove(&key);
+            self.placeholders.remove(&key);
         } else {
-            self.0.retain(|(key, _), _| key != session_key);
+            self.concrete.retain(|(key, _), _| key != session_key);
+            self.placeholders.retain(|(key, _), _| key != session_key);
         }
     }
 
@@ -776,57 +931,82 @@ impl ScopedInFlightMap {
         session_key: &str,
         mut keep: impl FnMut(Option<&str>, &InFlightPrompt) -> bool,
     ) {
-        self.0
+        self.concrete
+            .retain(|(key, stored), flight| key != session_key || keep(stored.as_deref(), flight));
+        self.placeholders
             .retain(|(key, stored), flight| key != session_key || keep(stored.as_deref(), flight));
     }
 
-    fn resolve_mutable_key(
+    fn resolve_mutable_key_in_lane(
         &self,
         session_key: &str,
         adapter: Option<&str>,
-    ) -> Option<(String, Option<String>)> {
+        lane: FlightLane,
+    ) -> Option<FlightEntryKey> {
+        let map = self.lane_map(lane);
         let scope = canonical_adapter_scope(adapter);
         if let Some(want) = scope {
             let exact = (session_key.to_owned(), Some(want));
-            if self.0.contains_key(&exact) {
-                return Some(exact);
+            if map.contains_key(&exact) {
+                return Some((exact.0, exact.1, lane));
             }
             let unscoped = (session_key.to_owned(), None);
-            if self.0.contains_key(&unscoped) && self.count_for_session(session_key) == 1 {
-                return Some(unscoped);
+            if map.contains_key(&unscoped) && self.count_for_session_in_lane(session_key, lane) == 1
+            {
+                return Some((unscoped.0, unscoped.1, lane));
             }
             None
         } else {
             let unscoped = (session_key.to_owned(), None);
-            if self.0.contains_key(&unscoped) {
-                return Some(unscoped);
+            if map.contains_key(&unscoped) {
+                return Some((unscoped.0, unscoped.1, lane));
             }
-            let mut iter = self.0.keys().filter(|(k, _)| k == session_key);
+            let mut iter = map.keys().filter(|(k, _)| k == session_key);
             let first = iter.next()?.clone();
-            iter.next().is_none().then_some(first)
+            iter.next().is_none().then_some((first.0, first.1, lane))
         }
     }
 
     pub(crate) fn iter(
         &self,
-    ) -> std::collections::btree_map::Iter<'_, (String, Option<String>), InFlightPrompt> {
-        self.0.iter()
+    ) -> impl Iterator<Item = (&(String, Option<String>), &InFlightPrompt)> {
+        self.concrete.iter().chain(self.placeholders.iter())
     }
 
-    fn iter_mut(
+    fn iter_with_lane(
+        &self,
+    ) -> impl Iterator<Item = (&(String, Option<String>), FlightLane, &InFlightPrompt)> {
+        self.concrete
+            .iter()
+            .map(|(k, v)| (k, FlightLane::Concrete, v))
+            .chain(
+                self.placeholders
+                    .iter()
+                    .map(|(k, v)| (k, FlightLane::Placeholder, v)),
+            )
+    }
+
+    fn iter_mut_with_lane(
         &mut self,
-    ) -> std::collections::btree_map::IterMut<'_, (String, Option<String>), InFlightPrompt> {
-        self.0.iter_mut()
+    ) -> impl Iterator<Item = (&(String, Option<String>), FlightLane, &mut InFlightPrompt)> {
+        self.concrete
+            .iter_mut()
+            .map(|(k, v)| (k, FlightLane::Concrete, v))
+            .chain(
+                self.placeholders
+                    .iter_mut()
+                    .map(|(k, v)| (k, FlightLane::Placeholder, v)),
+            )
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.0.len()
+        self.concrete.len() + self.placeholders.len()
     }
 
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.concrete.is_empty() && self.placeholders.is_empty()
     }
 
     #[cfg(test)]
@@ -836,22 +1016,67 @@ impl ScopedInFlightMap {
 
     #[cfg(test)]
     pub(crate) fn get(&self, session_key: &str) -> Option<&InFlightPrompt> {
-        if let Some(flight) = self.0.get(&(session_key.to_owned(), None)) {
+        let unscoped = (session_key.to_owned(), None);
+        if let Some(flight) = self.concrete.get(&unscoped) {
             return Some(flight);
         }
-        self.0
+        if let Some(flight) = self
+            .concrete
+            .iter()
+            .find_map(|((key, _), flight)| (key == session_key).then_some(flight))
+        {
+            return Some(flight);
+        }
+        if let Some(flight) = self.placeholders.get(&unscoped) {
+            return Some(flight);
+        }
+        self.placeholders
             .iter()
             .find_map(|((key, _), flight)| (key == session_key).then_some(flight))
     }
 
     #[cfg(test)]
     pub(crate) fn get_mut(&mut self, session_key: &str) -> Option<&mut InFlightPrompt> {
-        let key = if self.0.contains_key(&(session_key.to_owned(), None)) {
-            (session_key.to_owned(), None)
+        let unscoped = (session_key.to_owned(), None);
+        if self.concrete.contains_key(&unscoped) {
+            return self.concrete.get_mut(&unscoped);
+        }
+        if let Some(key) = self
+            .concrete
+            .keys()
+            .find(|(key, _)| key == session_key)
+            .cloned()
+        {
+            return self.concrete.get_mut(&key);
+        }
+        if self.placeholders.contains_key(&unscoped) {
+            return self.placeholders.get_mut(&unscoped);
+        }
+        let key = self
+            .placeholders
+            .keys()
+            .find(|(key, _)| key == session_key)?
+            .clone();
+        self.placeholders.get_mut(&key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_exact(&self, key: &(String, Option<String>)) -> Option<&InFlightPrompt> {
+        self.concrete
+            .get(key)
+            .or_else(|| self.placeholders.get(key))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_exact_mut(
+        &mut self,
+        key: &(String, Option<String>),
+    ) -> Option<&mut InFlightPrompt> {
+        if self.concrete.contains_key(key) {
+            self.concrete.get_mut(key)
         } else {
-            self.0.keys().find(|(key, _)| key == session_key)?.clone()
-        };
-        self.0.get_mut(&key)
+            self.placeholders.get_mut(key)
+        }
     }
 
     #[cfg(test)]
@@ -861,7 +1086,21 @@ impl ScopedInFlightMap {
         adapter: Option<&str>,
     ) -> Option<&InFlightPrompt> {
         let scope = canonical_adapter_scope(adapter);
-        self.0.get(&(session_key.to_owned(), scope))
+        let key = (session_key.to_owned(), scope);
+        self.concrete
+            .get(&key)
+            .or_else(|| self.placeholders.get(&key))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_in_lane(
+        &self,
+        session_key: &str,
+        adapter: Option<&str>,
+        lane: FlightLane,
+    ) -> Option<&InFlightPrompt> {
+        let scope = canonical_adapter_scope(adapter);
+        self.lane_map(lane).get(&(session_key.to_owned(), scope))
     }
 }
 
@@ -1036,6 +1275,7 @@ pub(crate) struct SessionDispatchGuard<'a> {
     codex_peer: Option<String>,
     adapter: Option<String>,
     origin: FlightOrigin,
+    lane: FlightLane,
     prompt_id: Option<String>,
     pre_claim_hold: Option<PreClaimHoldState>,
     require_idle: bool,
@@ -1093,10 +1333,11 @@ impl SessionDispatchGuard<'_> {
         let codex_scope = Some(codex_route::VENDOR_ID);
         if queues.active_queue_sends.blocks(&peer, codex_scope)
             || (self.require_idle
-                && ([native, legacy]
-                    .iter()
-                    .any(|key| queues.in_flight.has_matching(key, codex_scope))
-                    || queues.codex_queue_has_unconfirmed(native, legacy, prompt_id)
+                && ([native, legacy].iter().any(|key| {
+                    queues
+                        .in_flight
+                        .has_matching_in_lane(key, codex_scope, FlightLane::Concrete)
+                }) || queues.codex_queue_has_unconfirmed(native, legacy, prompt_id)
                     || older_head()))
         {
             return false;
@@ -1204,10 +1445,15 @@ impl Drop for SessionDispatchGuard<'_> {
             } else {
                 self.adapter.clone()
             };
+            let lane = if self.claude_dispatch {
+                FlightLane::Concrete
+            } else {
+                self.lane
+            };
             let existing_key = queues
                 .in_flight
-                .resolve_mutable_key(&self.canonical, effective_adapter.as_deref())
-                .filter(|(_, existing_adapter)| {
+                .resolve_mutable_key_in_lane(&self.canonical, effective_adapter.as_deref(), lane)
+                .filter(|(_, existing_adapter, _)| {
                     !(existing_adapter.is_none()
                         && effective_adapter.is_some()
                         && queues
@@ -1217,7 +1463,7 @@ impl Drop for SessionDispatchGuard<'_> {
             let mut overlapping_claude = false;
             let mut insert_adapter = effective_adapter.clone();
             if let Some(flight_key) = existing_key.as_ref()
-                && let Some(flight) = queues.in_flight.get_exact_mut(flight_key)
+                && let Some(flight) = queues.in_flight.get_exact_key_mut(flight_key)
             {
                 merged_origin = flight.origin.merge_overlapping(&self.origin);
                 if flight.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed
@@ -1240,11 +1486,12 @@ impl Drop for SessionDispatchGuard<'_> {
                 if let Some(old_key) = existing_key
                     && old_key.1 != insert_adapter
                 {
-                    queues.in_flight.remove_exact(&old_key);
+                    queues.in_flight.remove_exact_key(&old_key);
                 }
-                queues.in_flight.insert_exact(
+                queues.in_flight.insert_exact_in_lane(
                     self.canonical.clone(),
                     insert_adapter,
+                    lane,
                     InFlightPrompt {
                         baseline_turn_count: None,
                         baseline_busy: false,
@@ -1549,7 +1796,7 @@ impl PromptQueueState {
         adapter: Option<&str>,
         persona: Option<&str>,
         native_id: &str,
-    ) -> Vec<(String, Option<String>)> {
+    ) -> Vec<FlightEntryKey> {
         let native_id = native_id.trim();
         let (Some(adapter), Some(persona)) = (
             canonical_adapter_scope(adapter),
@@ -1562,7 +1809,12 @@ impl PromptQueueState {
         }
         let queues = &self.queues;
         let mut pinned = Vec::new();
-        for ((key, stored), flight) in self.in_flight.iter_mut() {
+        for ((key, stored), lane, flight) in self.in_flight.iter_mut_with_lane() {
+            if lane == FlightLane::Concrete
+                && !matches!(flight.origin, FlightOrigin::Unspecified { .. })
+            {
+                continue;
+            }
             if key == native_id {
                 continue;
             }
@@ -1578,15 +1830,15 @@ impl PromptQueueState {
                 && flight.origin.placeholder_first_native().is_none()
                 && flight.origin.pin_first_native(native_id)
             {
-                pinned.push((key.clone(), stored.clone()));
+                pinned.push((key.clone(), stored.clone(), lane));
             }
         }
         pinned
     }
 
-    fn rollback_pinned_placeholder_flights(&mut self, pinned: Vec<(String, Option<String>)>) {
+    fn rollback_pinned_placeholder_flights(&mut self, pinned: Vec<FlightEntryKey>) {
         for key in pinned {
-            if let Some(flight) = self.in_flight.get_exact_mut(&key) {
+            if let Some(flight) = self.in_flight.get_exact_key_mut(&key) {
                 flight.origin.unpin_first_native();
             }
         }
@@ -2966,15 +3218,20 @@ impl HubState {
         queue.sort_by_key(|item| item.admission_seq);
 
         let in_flight_unconfirmed = keys.into_iter().any(|key| {
-            guard.in_flight.matching(key, codex_scope).any(|flight| {
-                flight.require_observed_completion && flight.codex_completion.is_none()
-            })
+            guard
+                .in_flight
+                .matching_in_lane(key, codex_scope, FlightLane::Concrete)
+                .any(|flight| {
+                    flight.require_observed_completion && flight.codex_completion.is_none()
+                })
         }) || queue
             .iter()
             .any(|item| item.delivery_state == QueuedDeliveryState::Unconfirmed);
         let is_busy = in_flight_unconfirmed
             || keys.into_iter().any(|key| {
-                guard.in_flight.has_matching(key, codex_scope)
+                guard
+                    .in_flight
+                    .has_matching_in_lane(key, codex_scope, FlightLane::Concrete)
                     || guard.active_queue_sends.blocks(key, codex_scope)
             })
             || queue
@@ -3385,24 +3642,37 @@ impl HubState {
         {
             return None;
         }
+        let canonical_lane = FlightLane::for_placeholder(item_empty_id_placeholder);
         if require_idle
             && (all_keys.iter().any(|key| {
-                guard
-                    .in_flight
-                    .matching(key, effective_adapter_ref)
-                    .any(|flight| {
-                        *key == canonical
-                            || (codex_legacy == Some(*key) && flight.origin.is_concrete())
-                            || (!flight.origin.is_concrete()
-                                && flight
+                if *key == canonical {
+                    guard.in_flight.has_matching_for_target(
+                        key,
+                        effective_adapter_ref,
+                        canonical_lane,
+                        item_persona.as_deref(),
+                    )
+                } else {
+                    (codex_legacy == Some(*key)
+                        && guard
+                            .in_flight
+                            .matching_in_lane(key, effective_adapter_ref, FlightLane::Concrete)
+                            .any(|flight| flight.origin.is_concrete()))
+                        || guard
+                            .in_flight
+                            .matching_for_target(
+                                key,
+                                effective_adapter_ref,
+                                FlightLane::Placeholder,
+                                item_persona.as_deref(),
+                            )
+                            .any(|flight| {
+                                flight
                                     .origin
                                     .placeholder_first_native()
                                     .is_none_or(|first| first == canonical)
-                                && match (item_persona.as_deref(), flight.origin.owner_persona()) {
-                                    (Some(want), Some(actual)) => want.eq_ignore_ascii_case(actual),
-                                    _ => true,
-                                })
-                    })
+                            })
+                }
             }) || (!sibling_keys.is_empty()
                 && (guard
                     .oldest_queue_head_among_for_adapter_and_target(
@@ -3586,6 +3856,7 @@ impl HubState {
             require_idle,
         )?;
         let owner_persona = item.item_owner_persona().map(str::to_owned);
+        let lane = FlightLane::for_placeholder(item.empty_id_placeholder);
         let origin = if item.empty_id_placeholder {
             FlightOrigin::placeholder(owner_persona)
         } else {
@@ -3600,6 +3871,7 @@ impl HubState {
                 codex_peer: codex_legacy.map(str::to_owned),
                 adapter,
                 origin,
+                lane,
                 prompt_id: Some(prompt_id.to_owned()),
                 pre_claim_hold: Some(pre_claim),
                 require_idle,
@@ -3671,6 +3943,7 @@ impl HubState {
             codex_peer: None,
             adapter,
             origin: FlightOrigin::concrete(None),
+            lane: FlightLane::Concrete,
             prompt_id: None,
             pre_claim_hold: None,
             require_idle: false,
@@ -3710,6 +3983,7 @@ impl HubState {
             codex_peer: None,
             adapter,
             origin: FlightOrigin::concrete(None),
+            lane: FlightLane::Concrete,
             prompt_id: None,
             pre_claim_hold: None,
             require_idle: false,
@@ -3932,6 +4206,7 @@ impl HubState {
                         )
                         .is_some()
                 });
+            let canonical_lane = FlightLane::for_placeholder(input.empty_id_placeholder);
             let mut flights: Vec<_> = all_keys
                 .iter()
                 .flat_map(|key| {
@@ -3939,21 +4214,34 @@ impl HubState {
                     let is_codex_legacy = codex_legacy == Some(*key);
                     guard
                         .in_flight
-                        .matching_for_admission(key, effective_adapter_ref, !has_collision)
-                        .filter(move |flight| {
-                            is_canonical
-                                || (is_codex_legacy && flight.origin.is_concrete())
-                                || (!flight.origin.is_concrete()
-                                    && flight
+                        .matching_for_admission_with_lane(
+                            key,
+                            effective_adapter_ref,
+                            !has_collision,
+                        )
+                        .filter_map(move |(stored_lane, flight)| {
+                            let matches = if is_canonical {
+                                flight_matches_target_lane(
+                                    flight,
+                                    stored_lane,
+                                    canonical_lane,
+                                    input_persona,
+                                )
+                            } else {
+                                (is_codex_legacy
+                                    && stored_lane == FlightLane::Concrete
+                                    && flight.origin.is_concrete())
+                                    || (flight_matches_target_lane(
+                                        flight,
+                                        stored_lane,
+                                        FlightLane::Placeholder,
+                                        input_persona,
+                                    ) && flight
                                         .origin
                                         .placeholder_first_native()
-                                        .is_none_or(|first| first == canonical)
-                                    && match (input_persona, flight.origin.owner_persona()) {
-                                        (Some(want), Some(actual)) => {
-                                            want.eq_ignore_ascii_case(actual)
-                                        }
-                                        _ => true,
-                                    })
+                                        .is_none_or(|first| first == canonical))
+                            };
+                            matches.then_some(flight)
                         })
                 })
                 .collect();
@@ -3966,8 +4254,13 @@ impl HubState {
                     confirmed_concrete_route,
                 )
             {
-                for ((key, stored), flight) in guard.in_flight.iter() {
+                for ((key, stored), stored_lane, flight) in guard.in_flight.iter_with_lane() {
                     if key == canonical || all_keys.contains(&key.as_str()) {
+                        continue;
+                    }
+                    if stored_lane == FlightLane::Concrete
+                        && !matches!(flight.origin, FlightOrigin::Unspecified { .. })
+                    {
                         continue;
                     }
                     if stored
@@ -4105,6 +4398,7 @@ impl HubState {
                 .insert(key.to_owned(), effective_adapter.clone());
         }
         let origin_persona = input.owner_persona().map(str::to_owned);
+        let lane = FlightLane::for_placeholder(input.empty_id_placeholder);
         let origin = if input.empty_id_placeholder {
             FlightOrigin::placeholder(origin_persona)
         } else {
@@ -4118,6 +4412,7 @@ impl HubState {
                 codex_peer: codex_legacy.map(str::to_owned),
                 adapter: effective_adapter,
                 origin,
+                lane,
                 prompt_id: None,
                 pre_claim_hold: None,
                 require_idle: !force,
@@ -4749,8 +5044,10 @@ impl HubState {
                     keys.insert(key.clone());
                 }
             }
-            for ((key, _), flight) in guard.in_flight.iter() {
-                if !flight.origin.is_concrete()
+            for ((key, _), lane, flight) in guard.in_flight.iter_with_lane() {
+                if (lane == FlightLane::Placeholder
+                    || matches!(flight.origin, FlightOrigin::Unspecified { .. }))
+                    && !flight.origin.is_concrete()
                     && flight.origin.matches_placeholder_owner(persona)
                     && crate::lifecycle::matches_route_placeholder(
                         canonical_vendor,
@@ -5126,11 +5423,11 @@ impl HubState {
             // Only unwind-owned fences carry queue aliases. Do not clear a later direct
             // dispatch's unrelated unknown fence, or another alias's unresolved item.
             let item_adapter = canonical_adapter_scope(item.item_adapter());
-            let clear: Vec<(String, Option<String>)> =
+            let clear: Vec<FlightEntryKey> =
                 guard
                     .in_flight
-                    .iter()
-                    .filter_map(|((key, flight_adapter), flight)| {
+                    .iter_with_lane()
+                    .filter_map(|((key, flight_adapter), lane, flight)| {
                         let (canonical, raw) = flight.unwind_queue_keys.as_ref()?;
                         let adapter_matches =
                             match (flight_adapter.as_deref(), item_adapter.as_deref()) {
@@ -5159,11 +5456,11 @@ impl HubState {
                                 })
                             })
                         });
-                        (!unresolved).then(|| (key.clone(), flight_adapter.clone()))
+                        (!unresolved).then(|| (key.clone(), flight_adapter.clone(), lane))
                     })
                     .collect();
             for key in clear {
-                guard.in_flight.remove_exact(&key);
+                guard.in_flight.remove_exact_key(&key);
             }
         }
         Some((item, remaining))
@@ -5231,6 +5528,21 @@ impl HubState {
         session_id: &str,
         expected_adapter: Option<&str>,
     ) -> bool {
+        self.session_in_flight_unconfirmed_for_adapter_in_lane(
+            session_id,
+            expected_adapter,
+            FlightLane::Concrete,
+            None,
+        )
+    }
+
+    pub(crate) fn session_in_flight_unconfirmed_for_adapter_in_lane(
+        &self,
+        session_id: &str,
+        expected_adapter: Option<&str>,
+        target_lane: FlightLane,
+        owner_persona: Option<&str>,
+    ) -> bool {
         let queues = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         queues.queues.get(session_id).is_some_and(|queue| {
             queue.iter().any(|item| {
@@ -5240,7 +5552,7 @@ impl HubState {
             })
         }) || queues
             .in_flight
-            .matching(session_id, expected_adapter)
+            .matching_for_target(session_id, expected_adapter, target_lane, owner_persona)
             .any(|flight| flight.require_observed_completion && flight.codex_completion.is_none())
     }
 
@@ -5302,6 +5614,8 @@ impl HubState {
             Some(observation_started_at),
             Some(antigravity_route::VENDOR_ID),
             allow_clear_unscoped,
+            FlightLane::Concrete,
+            None,
             || None,
         )
     }
@@ -5315,6 +5629,8 @@ impl HubState {
         observation_started_at: Option<Instant>,
         expected_adapter: Option<&str>,
         allow_clear_unscoped: bool,
+        target_lane: FlightLane,
+        owner_persona: Option<&str>,
         native_queue_busy: impl FnOnce() -> Option<bool>,
     ) -> bool {
         let Some(turns) = observation else {
@@ -5326,13 +5642,18 @@ impl HubState {
         let dispatching = guard
             .active_queue_sends
             .blocks(session_id, expected_adapter);
-        let keys = guard.in_flight.matching_keys(session_id, expected_adapter);
+        let keys = guard.in_flight.matching_keys_for_target(
+            session_id,
+            expected_adapter,
+            target_lane,
+            owner_persona,
+        );
         if observation_started_at.is_some_and(|started_at| {
             dispatching
                 || keys.iter().any(|key| {
                     guard
                         .in_flight
-                        .get_exact(key)
+                        .get_exact_key(key)
                         .is_some_and(|flight| started_at <= flight.evidence_updated_at)
                 })
         }) {
@@ -5341,7 +5662,7 @@ impl HubState {
         let codex_completions: Vec<_> = keys
             .iter()
             .filter_map(|key| {
-                let flight = guard.in_flight.get_exact(key)?;
+                let flight = guard.in_flight.get_exact_key(key)?;
                 let completion = flight.codex_completion.clone()?;
                 let allow_legacy = !transcript_busy
                     && !turns.is_empty()
@@ -5375,17 +5696,22 @@ impl HubState {
             for (key, completion) in observed_keys {
                 if guard
                     .in_flight
-                    .get_exact(&key)
+                    .get_exact_key(&key)
                     .and_then(|flight| flight.codex_completion.as_ref())
                     .is_some_and(|current| Arc::ptr_eq(current, &completion))
                 {
-                    guard.in_flight.remove_exact(&key);
+                    guard.in_flight.remove_exact_key(&key);
                 }
             }
             if still_active {
                 return true;
             }
-            return guard.in_flight.has_matching(session_id, expected_adapter);
+            return guard.in_flight.has_matching_for_target(
+                session_id,
+                expected_adapter,
+                target_lane,
+                owner_persona,
+            );
         }
         let mut in_flight_active = false;
         for key in keys {
@@ -5394,7 +5720,7 @@ impl HubState {
                 expected_adapter,
                 allow_clear_unscoped,
             );
-            let Some(in_flight) = guard.in_flight.get_exact_mut(&key) else {
+            let Some(in_flight) = guard.in_flight.get_exact_key_mut(&key) else {
                 continue;
             };
             if dispatching || in_flight.unknown_overridden {
@@ -5408,7 +5734,7 @@ impl HubState {
                     && (turns.len() > baseline || in_flight.baseline_busy)
                     && !transcript_busy;
                 if (expired || completed) && can_clear {
-                    guard.in_flight.remove_exact(&key);
+                    guard.in_flight.remove_exact_key(&key);
                 } else {
                     in_flight_active = true;
                 }
@@ -5438,7 +5764,7 @@ impl HubState {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .in_flight
-                .has_matching(session_id, expected_adapter)
+                .has_matching_for_target(session_id, expected_adapter, target_lane, owner_persona)
     }
 
     /// Reconcile an exact adapter-scoped placeholder-keyed in-flight marker (e.g., `"muse-lyra"`)
@@ -5482,7 +5808,6 @@ impl HubState {
             return false;
         };
         let owner_persona = owner_persona.map(str::trim).filter(|p| !p.is_empty());
-        let exact_key = (placeholder_key.to_owned(), Some(adapter.clone()));
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         let dispatching = guard
             .active_queue_sends
@@ -5498,7 +5823,31 @@ impl HubState {
                 persona,
             )
         });
-        let Some(flight) = guard.in_flight.get_exact_mut(&exact_key) else {
+        let exact_key = {
+            let pkey = (
+                placeholder_key.to_owned(),
+                Some(adapter.clone()),
+                FlightLane::Placeholder,
+            );
+            if guard.in_flight.get_exact_key(&pkey).is_some() {
+                Some(pkey)
+            } else {
+                let ckey = (
+                    placeholder_key.to_owned(),
+                    Some(adapter.clone()),
+                    FlightLane::Concrete,
+                );
+                guard
+                    .in_flight
+                    .get_exact_key(&ckey)
+                    .is_some_and(|f| matches!(f.origin, FlightOrigin::Unspecified { .. }))
+                    .then_some(ckey)
+            }
+        };
+        let Some(exact_key) = exact_key else {
+            return false;
+        };
+        let Some(flight) = guard.in_flight.get_exact_key_mut(&exact_key) else {
             return false;
         };
         if flight.origin.is_concrete() {
@@ -5531,7 +5880,7 @@ impl HubState {
                 && (turns.len() > baseline || flight.baseline_busy)
                 && !transcript_busy;
             if expired || completed {
-                guard.in_flight.remove_exact(&exact_key);
+                guard.in_flight.remove_exact_key(&exact_key);
                 return false;
             }
             true
@@ -5558,20 +5907,25 @@ impl HubState {
             return false;
         };
         let guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        guard.in_flight.iter().any(|((key, stored), flight)| {
-            stored
-                .as_deref()
-                .is_some_and(|actual| actual.eq_ignore_ascii_case(&adapter))
-                && crate::lifecycle::matches_route_placeholder(&adapter, Some(persona), key)
-                && flight.origin.matches_placeholder_owner(persona)
-                && (!matches!(flight.origin, FlightOrigin::Unspecified { .. })
-                    || !queue_has_foreign_same_adapter_item_for_persona(
-                        &guard.queues,
-                        key,
-                        &adapter,
-                        persona,
-                    ))
-        })
+        guard
+            .in_flight
+            .iter_with_lane()
+            .any(|((key, stored), lane, flight)| {
+                (lane == FlightLane::Placeholder
+                    || matches!(flight.origin, FlightOrigin::Unspecified { .. }))
+                    && stored
+                        .as_deref()
+                        .is_some_and(|actual| actual.eq_ignore_ascii_case(&adapter))
+                    && crate::lifecycle::matches_route_placeholder(&adapter, Some(persona), key)
+                    && flight.origin.matches_placeholder_owner(persona)
+                    && (!matches!(flight.origin, FlightOrigin::Unspecified { .. })
+                        || !queue_has_foreign_same_adapter_item_for_persona(
+                            &guard.queues,
+                            key,
+                            &adapter,
+                            persona,
+                        ))
+            })
     }
 
     pub(crate) fn reconcile_persona_placeholder_flights_for_adapter(
@@ -5596,15 +5950,17 @@ impl HubState {
         ) {
             return false;
         }
-        let keys: Vec<String> = {
+        let keys: BTreeSet<String> = {
             let guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .in_flight
-                .iter()
-                .filter(|((key, stored), flight)| {
-                    stored
-                        .as_deref()
-                        .is_some_and(|actual| actual.eq_ignore_ascii_case(&adapter))
+                .iter_with_lane()
+                .filter(|((key, stored), lane, flight)| {
+                    (*lane == FlightLane::Placeholder
+                        || matches!(flight.origin, FlightOrigin::Unspecified { .. }))
+                        && stored
+                            .as_deref()
+                            .is_some_and(|actual| actual.eq_ignore_ascii_case(&adapter))
                         && crate::lifecycle::matches_route_placeholder(&adapter, Some(persona), key)
                         && flight.origin.matches_placeholder_owner(persona)
                         && (!matches!(flight.origin, FlightOrigin::Unspecified { .. })
@@ -5615,7 +5971,7 @@ impl HubState {
                                 persona,
                             ))
                 })
-                .map(|((key, _), _)| key.clone())
+                .map(|((key, _), _, _)| key.clone())
                 .collect()
         };
         let mut busy = false;
@@ -5659,6 +6015,30 @@ impl HubState {
         expected_adapter: Option<&str>,
         allow_clear_unscoped: bool,
     ) -> bool {
+        self.is_session_busy_for_prompt_for_adapter_in_lane(
+            session_id,
+            observation,
+            codex_rollout,
+            codex_legacy,
+            expected_adapter,
+            allow_clear_unscoped,
+            FlightLane::Concrete,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn is_session_busy_for_prompt_for_adapter_in_lane(
+        &self,
+        session_id: &str,
+        observation: Option<&[TranscriptTurn]>,
+        codex_rollout: Option<&str>,
+        codex_legacy: Option<&str>,
+        expected_adapter: Option<&str>,
+        allow_clear_unscoped: bool,
+        target_lane: FlightLane,
+        owner_persona: Option<&str>,
+    ) -> bool {
         self.is_session_busy_for_prompt_with_native_activity(
             session_id,
             observation,
@@ -5667,6 +6047,8 @@ impl HubState {
             None,
             expected_adapter,
             allow_clear_unscoped,
+            target_lane,
+            owner_persona,
             || codex_rollout.and_then(|path| prompt_completion::queue_busy(path, session_id)),
         )
     }
@@ -5681,6 +6063,8 @@ impl HubState {
         observation_started_at: Option<Instant>,
         expected_adapter: Option<&str>,
         allow_clear_unscoped: bool,
+        target_lane: FlightLane,
+        owner_persona: Option<&str>,
     ) -> DirectPromptActivity {
         use discovery::TranscriptObservation;
 
@@ -5703,6 +6087,8 @@ impl HubState {
             observation_started_at,
             expected_adapter,
             allow_clear_unscoped,
+            target_lane,
+            owner_persona,
             native_queue_busy,
         ) {
             return DirectPromptActivity::Idle;
@@ -5729,6 +6115,8 @@ impl HubState {
         observation_started_at: Option<Instant>,
         expected_adapter: Option<&str>,
         allow_clear_unscoped: bool,
+        target_lane: FlightLane,
+        owner_persona: Option<&str>,
         native_queue_busy: impl FnOnce() -> Option<bool>,
     ) -> bool {
         if self.is_canonical_session_busy_for_adapter(
@@ -5738,6 +6126,8 @@ impl HubState {
             observation_started_at,
             expected_adapter,
             allow_clear_unscoped,
+            target_lane,
+            owner_persona,
             native_queue_busy,
         ) {
             return true;
@@ -5747,12 +6137,15 @@ impl HubState {
         };
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         let codex_scope = Some(codex_route::VENDOR_ID);
-        let legacy_keys = guard.in_flight.matching_keys(legacy, codex_scope);
+        let legacy_keys =
+            guard
+                .in_flight
+                .matching_keys_in_lane(legacy, codex_scope, FlightLane::Concrete);
         for key in legacy_keys {
             let can_clear =
                 adapter_scope_can_complete(key.1.as_deref(), codex_scope, allow_clear_unscoped);
             if can_clear
-                && let Some(flight) = guard.in_flight.get_exact(&key)
+                && let Some(flight) = guard.in_flight.get_exact_key(&key)
                 && flight.dispatch == ObservedPromptDispatch::CodexAccepted
                 && !flight.unknown_overridden
                 && observation.is_some_and(|turns| !turns.is_empty())
@@ -5760,10 +6153,12 @@ impl HubState {
             {
                 // Keep the finite fallback for known legacy acceptance. A canonical
                 // turn count cannot resolve an uncertain write recorded under the alias.
-                guard.in_flight.remove_exact(&key);
+                guard.in_flight.remove_exact_key(&key);
             }
         }
-        guard.in_flight.has_matching(legacy, codex_scope)
+        guard
+            .in_flight
+            .has_matching_in_lane(legacy, codex_scope, FlightLane::Concrete)
     }
 
     /// Open the store, snapshot attempt rows, drop the guard, then read the transcript.
@@ -5777,11 +6172,32 @@ impl HubState {
         session_id: &str,
         expected_adapter: Option<&str>,
     ) -> bool {
+        self.is_session_busy_released_for_adapter_in_lane(
+            session_id,
+            expected_adapter,
+            FlightLane::Concrete,
+            None,
+        )
+    }
+
+    pub(crate) fn is_session_busy_released_for_adapter_in_lane(
+        &self,
+        session_id: &str,
+        expected_adapter: Option<&str>,
+        target_lane: FlightLane,
+        owner_persona: Option<&str>,
+    ) -> bool {
         let snap = match self.open_store() {
             Ok(store) => discovery::snapshot_discovery_store(&store),
             Err(_) => discovery::DiscoveryStoreSnapshot::default(),
         };
-        self.is_session_busy_from_snapshot_for_adapter(session_id, expected_adapter, &snap)
+        self.is_session_busy_from_snapshot_for_adapter_in_lane(
+            session_id,
+            expected_adapter,
+            &snap,
+            target_lane,
+            owner_persona,
+        )
     }
 
     fn is_session_busy_from_snapshot(
@@ -5789,30 +6205,42 @@ impl HubState {
         session_id: &str,
         snap: &discovery::DiscoveryStoreSnapshot,
     ) -> bool {
-        self.is_session_busy_from_snapshot_for_adapter(session_id, None, snap)
+        self.is_session_busy_from_snapshot_for_adapter_in_lane(
+            session_id,
+            None,
+            snap,
+            FlightLane::Concrete,
+            None,
+        )
     }
 
-    fn is_session_busy_from_snapshot_for_adapter(
+    fn is_session_busy_from_snapshot_for_adapter_in_lane(
         &self,
         session_id: &str,
         expected_adapter: Option<&str>,
         snap: &discovery::DiscoveryStoreSnapshot,
+        target_lane: FlightLane,
+        owner_persona: Option<&str>,
     ) -> bool {
         let sessions = discovery::lookup_sessions(snap, self.route_files());
-        self.is_session_busy_from_sessions_for_adapter(
+        self.is_session_busy_from_sessions_for_adapter_in_lane(
             session_id,
             expected_adapter,
             &sessions,
             snap,
+            target_lane,
+            owner_persona,
         )
     }
 
-    pub(crate) fn is_session_busy_from_sessions_for_adapter(
+    pub(crate) fn is_session_busy_from_sessions_for_adapter_in_lane(
         &self,
         session_id: &str,
         expected_adapter: Option<&str>,
         sessions: &[DiscoveredSessionSummary],
         snap: &discovery::DiscoveryStoreSnapshot,
+        target_lane: FlightLane,
+        owner_persona: Option<&str>,
     ) -> bool {
         let home = self.config.home_override.as_deref();
         let resolved = match expected_adapter {
@@ -5839,28 +6267,36 @@ impl HubState {
         }
         let effective_adapter = resolved.exact();
         let has_collision = api::has_multi_adapter_id_collision(sessions, session_id);
-        let turns = discovery::transcript_observation_for_adapter_from_sessions(
-            session_id,
-            effective_adapter,
-            sessions,
-            snap,
-            home,
-            &mut discovery::TranscriptReads::default(),
-        );
-        let codex_rollout = effective_adapter
-            .is_none_or(|adapter| {
+        let turns = if target_lane == FlightLane::Placeholder {
+            // An empty-ID placeholder key is not a concrete transcript name; never read
+            // a colliding concrete session's disk transcript under that name.
+            Some(Vec::new())
+        } else {
+            discovery::transcript_observation_for_adapter_from_sessions(
+                session_id,
+                effective_adapter,
+                sessions,
+                snap,
+                home,
+                &mut discovery::TranscriptReads::default(),
+            )
+        };
+        let codex_rollout = (target_lane == FlightLane::Concrete
+            && effective_adapter.is_none_or(|adapter| {
                 fl_wire::identity::canonical_vendor_id(adapter)
                     .eq_ignore_ascii_case(codex_route::VENDOR_ID)
-            })
-            .then(|| discovery::codex_rollout_path(session_id, sessions))
-            .flatten();
-        self.is_session_busy_for_prompt_for_adapter(
+            }))
+        .then(|| discovery::codex_rollout_path(session_id, sessions))
+        .flatten();
+        self.is_session_busy_for_prompt_for_adapter_in_lane(
             session_id,
             turns.as_deref(),
             codex_rollout,
             None,
             effective_adapter,
             !has_collision,
+            target_lane,
+            owner_persona,
         )
     }
 
@@ -6087,20 +6523,37 @@ impl HubState {
         let codex_dispatch_unconfirmed = dispatch == ObservedPromptDispatch::CodexUnconfirmed;
         let mut unknown_overridden = false;
         let mut direct_unconfirmed = None;
-        let mut existing_key = guard
-            .in_flight
-            .resolve_mutable_key(session_key, adapter_scope.as_deref())
-            .filter(|(_, existing_adapter)| {
-                !(existing_adapter.is_none()
-                    && adapter_scope.is_some()
-                    && guard.queue_has_other_adapter(session_key, adapter_scope.as_deref()))
-            });
+        let resolve_in_lane = |guard: &PromptQueueState, target_lane: FlightLane| {
+            guard
+                .in_flight
+                .resolve_mutable_key_in_lane(session_key, adapter_scope.as_deref(), target_lane)
+                .filter(|(_, existing_adapter, _)| {
+                    !(existing_adapter.is_none()
+                        && adapter_scope.is_some()
+                        && guard.queue_has_other_adapter(session_key, adapter_scope.as_deref()))
+                })
+        };
+        let (lane, mut existing_key) = if matches!(flight_origin, FlightOrigin::Unspecified { .. })
+        {
+            if let Some(key) = resolve_in_lane(&guard, FlightLane::Concrete) {
+                (FlightLane::Concrete, Some(key))
+            } else if let Some(key) = resolve_in_lane(&guard, FlightLane::Placeholder) {
+                (FlightLane::Placeholder, Some(key))
+            } else {
+                (FlightLane::Concrete, None)
+            }
+        } else {
+            let lane = FlightLane::from_origin(&flight_origin);
+            let key = resolve_in_lane(&guard, lane);
+            (lane, key)
+        };
         // When a fresh unpinned placeholder dispatch reuses a placeholder key that already
-        // pinned an earlier native session A, promote A's flight onto `(A, adapter)` as
-        // Concrete BEFORE the overlap/uncertainty early returns so A keeps its independent
-        // completion and uncertainty fence while the reused placeholder tracks the new
-        // dispatch independently for the next native session B.
+        // pinned an earlier native session A, promote A's flight onto `(A, adapter)` in the
+        // Concrete lane BEFORE the overlap/uncertainty early returns so A keeps its independent
+        // completion and uncertainty fence without colliding with any Placeholder flight on A,
+        // while the reused placeholder tracks the new dispatch independently for B.
         if !codex_dispatch_unconfirmed
+            && lane == FlightLane::Placeholder
             && matches!(
                 flight_origin,
                 FlightOrigin::Placeholder {
@@ -6111,20 +6564,37 @@ impl HubState {
             && let Some(old_key) = existing_key.clone()
             && let Some(pinned_native) = guard
                 .in_flight
-                .get_exact(&old_key)
+                .get_exact_key(&old_key)
                 .and_then(|flight| flight.origin.placeholder_first_native())
                 .filter(|pinned| *pinned != session_key)
                 .map(str::to_owned)
         {
             let mut promoted = guard
                 .in_flight
-                .remove_exact(&old_key)
+                .remove_exact_key(&old_key)
                 .expect("pinned placeholder flight must exist");
             promoted.origin =
                 FlightOrigin::concrete(promoted.origin.owner_persona().map(str::to_owned));
             let promoted_adapter = old_key.1.clone().or_else(|| adapter_scope.clone());
-            let dest_key = (pinned_native.clone(), promoted_adapter.clone());
-            if let Some(dest) = guard.in_flight.get_exact_mut(&dest_key) {
+            let dest_key = (
+                pinned_native.clone(),
+                promoted_adapter.clone(),
+                FlightLane::Concrete,
+            );
+            let merge_existing_concrete =
+                guard
+                    .in_flight
+                    .get_exact_key(&dest_key)
+                    .is_some_and(|dest| {
+                        dest.origin.is_concrete()
+                            || dest
+                                .origin
+                                .placeholder_first_native()
+                                .is_none_or(|p| p == pinned_native)
+                    });
+            if merge_existing_concrete
+                && let Some(dest) = guard.in_flight.get_exact_key_mut(&dest_key)
+            {
                 let uncertain_overlap = dest.has_dispatch_uncertainty()
                     || promoted.has_dispatch_uncertainty()
                     || dest.dispatch == ObservedPromptDispatch::CodexUnconfirmed
@@ -6182,16 +6652,40 @@ impl HubState {
                 }
                 dest.dispatched_at_ms = dest.dispatched_at_ms.max(promoted.dispatched_at_ms);
             } else {
-                guard
-                    .in_flight
-                    .insert_exact(pinned_native, promoted_adapter, promoted);
+                if let Some(mut displaced) = guard.in_flight.remove_exact_key(&dest_key) {
+                    let placeholder_dest = (
+                        pinned_native.clone(),
+                        promoted_adapter.clone(),
+                        FlightLane::Placeholder,
+                    );
+                    if guard.in_flight.get_exact_key(&placeholder_dest).is_none() {
+                        if let FlightOrigin::Unspecified { first_native } = displaced.origin {
+                            displaced.origin = FlightOrigin::Placeholder {
+                                owner_persona: None,
+                                first_native,
+                            };
+                        }
+                        guard.in_flight.insert_exact_in_lane(
+                            pinned_native.clone(),
+                            promoted_adapter.clone(),
+                            FlightLane::Placeholder,
+                            displaced,
+                        );
+                    }
+                }
+                guard.in_flight.insert_exact_in_lane(
+                    pinned_native,
+                    promoted_adapter,
+                    FlightLane::Concrete,
+                    promoted,
+                );
             }
             existing_key = None;
         }
         let mut insert_adapter = adapter_scope.clone();
         let mut merged_origin = flight_origin.clone();
         if let Some(flight_key) = existing_key.as_ref()
-            && let Some(flight) = guard.in_flight.get_exact_mut(flight_key)
+            && let Some(flight) = guard.in_flight.get_exact_key_mut(flight_key)
         {
             merged_origin = flight.origin.merge_overlapping(&flight_origin);
             if codex_dispatch_unconfirmed {
@@ -6238,11 +6732,12 @@ impl HubState {
         if let Some(old_key) = existing_key
             && old_key.1 != insert_adapter
         {
-            guard.in_flight.remove_exact(&old_key);
+            guard.in_flight.remove_exact_key(&old_key);
         }
-        guard.in_flight.insert_exact(
+        guard.in_flight.insert_exact_in_lane(
             session_key.to_string(),
             insert_adapter,
+            lane,
             InFlightPrompt {
                 baseline_turn_count: observation.map(<[TranscriptTurn]>::len),
                 baseline_busy: observation.is_some_and(is_transcript_busy),
@@ -6281,7 +6776,11 @@ impl HubState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .in_flight
-            .matching(session_key, Some(codex_route::VENDOR_ID))
+            .matching_in_lane(
+                session_key,
+                Some(codex_route::VENDOR_ID),
+                FlightLane::Concrete,
+            )
             .find_map(|flight| flight.codex_completion.clone())
     }
 
@@ -6308,16 +6807,21 @@ impl HubState {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         let existing_key = guard
             .in_flight
-            .resolve_mutable_key(session_key, codex_scope)
-            .filter(|(_, existing_adapter)| {
+            .resolve_mutable_key_in_lane(session_key, codex_scope, FlightLane::Concrete)
+            .filter(|(_, existing_adapter, _)| {
                 !(existing_adapter.is_none()
                     && guard.queue_has_other_adapter(session_key, codex_scope))
             });
-        let mut merged_origin = flight_origin.clone();
+        let normalized_origin = if matches!(flight_origin, FlightOrigin::Placeholder { .. }) {
+            FlightOrigin::concrete(flight_origin.owner_persona().map(str::to_owned))
+        } else {
+            flight_origin
+        };
+        let mut merged_origin = normalized_origin.clone();
         if let Some(flight_key) = existing_key.as_ref()
-            && let Some(flight) = guard.in_flight.get_exact_mut(flight_key)
+            && let Some(flight) = guard.in_flight.get_exact_key_mut(flight_key)
         {
-            merged_origin = flight.origin.merge_overlapping(&flight_origin);
+            merged_origin = flight.origin.merge_overlapping(&normalized_origin);
             if flight.require_observed_completion && flight.codex_completion.is_none() {
                 // An explicit override may be accepted while a previous write remains unknown.
                 flight.origin = merged_origin;
@@ -6337,11 +6841,12 @@ impl HubState {
         if let Some(old_key) = existing_key
             && old_key.1.is_none()
         {
-            guard.in_flight.remove_exact(&old_key);
+            guard.in_flight.remove_exact_key(&old_key);
         }
-        guard.in_flight.insert_exact(
+        guard.in_flight.insert_exact_in_lane(
             session_key.to_owned(),
             Some(codex_route::VENDOR_ID.to_owned()),
+            FlightLane::Concrete,
             InFlightPrompt {
                 baseline_turn_count: None,
                 baseline_busy: false,
@@ -6372,20 +6877,38 @@ impl HubState {
         expected_adapter: Option<&str>,
     ) {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        let item_adapter = [canonical, raw]
+        let found_item = [canonical, raw]
             .into_iter()
             .filter_map(|key| guard.queues.get(key))
             .flatten()
             .find(|item| {
                 item.id == prompt_id && item.delivery_state == QueuedDeliveryState::Unconfirmed
             })
-            .map(|item| item.item_adapter().map(str::to_owned));
-        let Some(found_adapter) = item_adapter else {
+            .map(|item| {
+                (
+                    item.item_adapter().map(str::to_owned),
+                    item.empty_id_placeholder,
+                )
+            });
+        let Some((found_adapter, empty_id_placeholder)) = found_item else {
             return;
         };
         let adapter = expected_adapter.or(found_adapter.as_deref());
-        if let Some(flight_key) = guard.in_flight.resolve_mutable_key(canonical, adapter)
-            && let Some(flight) = guard.in_flight.get_exact_mut(&flight_key)
+        let preferred_lane = FlightLane::for_placeholder(empty_id_placeholder);
+        let fallback_lane = match preferred_lane {
+            FlightLane::Concrete => FlightLane::Placeholder,
+            FlightLane::Placeholder => FlightLane::Concrete,
+        };
+        let flight_key = guard
+            .in_flight
+            .resolve_mutable_key_in_lane(canonical, adapter, preferred_lane)
+            .or_else(|| {
+                guard
+                    .in_flight
+                    .resolve_mutable_key_in_lane(canonical, adapter, fallback_lane)
+            });
+        if let Some(flight_key) = flight_key
+            && let Some(flight) = guard.in_flight.get_exact_key_mut(&flight_key)
             && flight.require_observed_completion
             && flight.codex_completion.is_none()
             && !flight.unknown_overridden
@@ -6419,6 +6942,16 @@ impl HubState {
         expected_adapter: Option<&str>,
         flight_origin: FlightOrigin,
     ) {
+        if matches!(flight_origin, FlightOrigin::Placeholder { .. }) {
+            // An empty-ID placeholder key is not a concrete transcript name.
+            self.mark_session_in_flight_from_observation_for_adapter_with_origin(
+                session_key,
+                Some(&[]),
+                expected_adapter,
+                flight_origin,
+            );
+            return;
+        }
         let snap = match self.open_store() {
             Ok(store) => discovery::snapshot_discovery_store(&store),
             Err(_) => discovery::DiscoveryStoreSnapshot::default(),
