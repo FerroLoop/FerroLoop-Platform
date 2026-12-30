@@ -7590,7 +7590,7 @@ impl<'a> RouteQuery<'a> {
 
 /// `false` when `route` names a vendor session other than `session_id`. A route that names no
 /// session (a webhook route, a Claude route with no session id) serves any.
-fn route_serves_session(route: &VendorRoute, session_id: &str) -> bool {
+pub(crate) fn route_serves_session(route: &VendorRoute, session_id: &str) -> bool {
     match route {
         VendorRoute::Webhook { .. } => true,
         VendorRoute::Claude {
@@ -7690,7 +7690,11 @@ impl RouteScan {
             Self::Persist => crate::discovery::scan_and_save_route_table(files),
             Self::ReadOnly => crate::discovery::scan_route_table(files),
         };
-        route_in(&scanned, query.persona, query.fallback_session_id)
+        route_in(&scanned, query.persona, query.fallback_session_id).filter(|route| {
+            query
+                .session_id
+                .is_none_or(|id| route_serves_session(route, id))
+        })
     }
 }
 

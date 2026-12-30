@@ -1170,7 +1170,8 @@ pub(crate) fn lookup_one_route_session_with_routes(
             return None;
         }
         let id = route_session_id(persona, &entry.route);
-        (seen.insert(id.clone())
+        let adapter = fl_wire::identity::canonical_vendor_id(entry.route.canonical_vendor());
+        (seen.insert((adapter, id.clone()))
             && (id == requested
                 || persona == requested
                 || hosted_query
@@ -1251,9 +1252,13 @@ fn discover_sessions_from_routes(
         }
         let (adapter, cwd, transcript_path) = match &entry.route {
             VendorRoute::Claude { .. } => {
-                let tpath = home
-                    .as_deref()
-                    .and_then(|h| find_transcript_file_in_home(h, &raw_id));
+                let tpath = home.as_deref().and_then(|h| {
+                    find_transcript_file_for_adapter_in_home(
+                        h,
+                        &raw_id,
+                        Some(claude_route::VENDOR_ID),
+                    )
+                });
                 ("claude", None, tpath)
             }
             VendorRoute::Agy {
@@ -1284,9 +1289,13 @@ fn discover_sessions_from_routes(
                 ("antigravity", None, tpath)
             }
             VendorRoute::Codex { thread_id, cwd } => {
-                let tpath = home
-                    .as_deref()
-                    .and_then(|h| find_transcript_file_in_home(h, thread_id));
+                let tpath = home.as_deref().and_then(|h| {
+                    find_transcript_file_for_adapter_in_home(
+                        h,
+                        thread_id,
+                        Some(codex_route::VENDOR_ID),
+                    )
+                });
                 (
                     "codex",
                     cwd.as_ref().map(|p| p.display().to_string()),
@@ -1299,7 +1308,13 @@ fn discover_sessions_from_routes(
                 let tpath = home
                     .as_deref()
                     .filter(|_| !session_id.is_empty())
-                    .and_then(|h| find_transcript_file_in_home(h, &raw_id));
+                    .and_then(|h| {
+                        find_transcript_file_for_adapter_in_home(
+                            h,
+                            &raw_id,
+                            Some(muse_route::VENDOR_ID),
+                        )
+                    });
                 ("muse", cwd.as_ref().map(|p| p.display().to_string()), tpath)
             }
             VendorRoute::Grok {
@@ -1309,7 +1324,13 @@ fn discover_sessions_from_routes(
                 let tpath = home
                     .as_deref()
                     .filter(|_| !session_id.is_empty())
-                    .and_then(|h| find_transcript_file_in_home(h, session_id));
+                    .and_then(|h| {
+                        find_transcript_file_for_adapter_in_home(
+                            h,
+                            session_id,
+                            Some(grok_route::VENDOR_ID),
+                        )
+                    });
                 ("grok", cwd.as_ref().map(|p| p.display().to_string()), tpath)
             }
             VendorRoute::HostCli {
@@ -1321,7 +1342,13 @@ fn discover_sessions_from_routes(
                 let tpath = home
                     .as_deref()
                     .filter(|_| !session_id.is_empty())
-                    .and_then(|h| find_transcript_file_in_home(h, session_id));
+                    .and_then(|h| {
+                        find_transcript_file_for_adapter_in_home(
+                            h,
+                            session_id,
+                            Some(vendor.as_str()),
+                        )
+                    });
                 (
                     vendor.as_str(),
                     cwd.as_ref().map(|p| p.display().to_string()),
@@ -1333,7 +1360,8 @@ fn discover_sessions_from_routes(
             }
         };
 
-        if seen_ids.insert(raw_id.clone()) {
+        let canonical_adapter = fl_wire::identity::canonical_vendor_id(adapter);
+        if seen_ids.insert((canonical_adapter, raw_id.clone())) {
             out.push(DiscoveredSessionSummary {
                 id: raw_id,
                 source: "route".to_string(),
@@ -1362,7 +1390,8 @@ fn discover_sessions_from_routes(
     }
 
     for attempt in &snap.attempts {
-        if seen_ids.insert(attempt.id.clone()) {
+        let canonical_adapter = fl_wire::identity::canonical_vendor_id(&attempt.adapter);
+        if seen_ids.insert((canonical_adapter, attempt.id.clone())) {
             out.push(DiscoveredSessionSummary {
                 id: attempt.id.clone(),
                 source: "attempt".to_string(),
@@ -1955,11 +1984,68 @@ pub(crate) fn grok_live_model(
 }
 
 fn find_transcript_file_in_home(home: &Path, session_id: &str) -> Option<String> {
+    find_transcript_file_for_adapter_in_home(home, session_id, None)
+}
+
+pub(crate) fn find_transcript_file_for_adapter_in_home(
+    home: &Path,
+    session_id: &str,
+    adapter: Option<&str>,
+) -> Option<String> {
     #[cfg(test)]
     cost_counters::bump(&cost_counters::TRANSCRIPT_FINDS);
     if !is_safe_path_component(session_id) {
         return None;
     }
+    let canonical = adapter.map(fl_wire::identity::canonical_vendor_id);
+    if let Some(canonical) = canonical {
+        if canonical == agy_route::VENDOR_ID {
+            let agy = agy_route::compact_transcript_path(home, session_id);
+            return agy.is_file().then(|| agy.display().to_string());
+        }
+        if canonical == muse_route::VENDOR_ID {
+            let muse = muse_route::default_transcript_path(home, session_id);
+            if muse.is_file() {
+                return Some(muse.display().to_string());
+            }
+            return walk_transcript_dir_for_session(
+                &muse_route::default_data_dir(home),
+                session_id,
+                true,
+                false,
+            );
+        }
+        if canonical == grok_route::VENDOR_ID {
+            if let Some(grok) = grok_route::find_session_transcript(home, session_id) {
+                return Some(grok.display().to_string());
+            }
+            return walk_transcript_dir_for_session(
+                &grok_model_evidence::default_data_dir(home),
+                session_id,
+                false,
+                true,
+            );
+        }
+        if canonical == claude_route::VENDOR_ID {
+            return walk_transcript_dir_for_session(
+                &claude_route::default_data_dir(home),
+                session_id,
+                false,
+                false,
+            );
+        }
+        if canonical == codex_route::VENDOR_ID {
+            return walk_transcript_dir_for_session(
+                &codex_config::default_config_home(home),
+                session_id,
+                false,
+                false,
+            );
+        }
+        // Unknown adapter: never scan foreign vendor directories.
+        return None;
+    }
+
     let agy = agy_route::compact_transcript_path(home, session_id);
     if agy.is_file() {
         return Some(agy.display().to_string());
@@ -1980,49 +2066,62 @@ fn find_transcript_file_in_home(home: &Path, session_id: &str) -> Option<String>
         muse_route::default_data_dir(home),
         grok_model_evidence::default_data_dir(home),
     ] {
-        if !sub.is_dir() {
+        if let Some(found) = walk_transcript_dir_for_session(&sub, session_id, true, true) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn walk_transcript_dir_for_session(
+    sub: &Path,
+    session_id: &str,
+    match_muse: bool,
+    match_grok: bool,
+) -> Option<String> {
+    if !sub.is_dir() {
+        return None;
+    }
+    for entry in WalkDir::new(sub)
+        .max_depth(8)
+        .into_iter()
+        .filter_entry(|e| {
+            if !e.file_type().is_dir() {
+                return true;
+            }
+            let Some(name) = e.file_name().to_str() else {
+                return true;
+            };
+            !matches!(
+                name,
+                ".tmp" | "tmp" | ".git" | "plugins" | "cache" | "node_modules" | "subagents"
+            )
+        })
+        .flatten()
+    {
+        let p = entry.path();
+        if !p.is_file() {
             continue;
         }
-        for entry in WalkDir::new(&sub)
-            .max_depth(8)
-            .into_iter()
-            .filter_entry(|e| {
-                if !e.file_type().is_dir() {
-                    return true;
-                }
-                let Some(name) = e.file_name().to_str() else {
-                    return true;
-                };
-                !matches!(
-                    name,
-                    ".tmp" | "tmp" | ".git" | "plugins" | "cache" | "node_modules" | "subagents"
-                )
-            })
-            .flatten()
+        let Some(ext) = p.extension().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if ext != "jsonl" {
+            continue;
+        }
+        if let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+            && (stem == session_id || stem.ends_with(&format!("-{session_id}")))
         {
-            let p = entry.path();
-            if !p.is_file() {
-                continue;
-            }
-            let Some(ext) = p.extension().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if ext != "jsonl" {
-                continue;
-            }
-            if let Some(stem) = p.file_stem().and_then(|s| s.to_str())
-                && (stem == session_id || stem.ends_with(&format!("-{session_id}")))
-            {
-                return Some(p.display().to_string());
-            }
-            if (muse_route::is_session_transcript(p) || grok_route::is_session_history(p))
-                && p.parent()
-                    .and_then(|parent| parent.file_name())
-                    .and_then(|s| s.to_str())
-                    == Some(session_id)
-            {
-                return Some(p.display().to_string());
-            }
+            return Some(p.display().to_string());
+        }
+        if ((match_muse && muse_route::is_session_transcript(p))
+            || (match_grok && grok_route::is_session_history(p)))
+            && p.parent()
+                .and_then(|parent| parent.file_name())
+                .and_then(|s| s.to_str())
+                == Some(session_id)
+        {
+            return Some(p.display().to_string());
         }
     }
     None
@@ -2946,13 +3045,30 @@ pub(crate) fn context_usage_from_sessions(
     home_override: Option<&Path>,
     files: &mut TranscriptReads,
 ) -> Option<SessionContextUsage> {
+    context_usage_for_adapter_from_sessions(session_id, None, sessions, home_override, files)
+}
+
+pub(crate) fn context_usage_for_adapter_from_sessions(
+    session_id: &str,
+    expected_adapter: Option<&str>,
+    sessions: &[DiscoveredSessionSummary],
+    home_override: Option<&Path>,
+    files: &mut TranscriptReads,
+) -> Option<SessionContextUsage> {
     let trimmed = session_id.trim();
     if trimmed.is_empty() {
         return None;
     }
+    let expected_canonical = expected_adapter.map(fl_wire::identity::canonical_vendor_id);
     let mut tpath_opt = sessions
         .iter()
-        .find(|s| s.id == trimmed || s.persona.as_deref() == Some(trimmed))
+        .find(|s| {
+            (s.id == trimmed || s.persona.as_deref() == Some(trimmed))
+                && expected_canonical.is_none_or(|expected| {
+                    fl_wire::identity::canonical_vendor_id(&s.adapter)
+                        .eq_ignore_ascii_case(expected)
+                })
+        })
         .and_then(|s| s.transcript_path.clone());
 
     if tpath_opt.is_none() {
@@ -2960,7 +3076,7 @@ pub(crate) fn context_usage_from_sessions(
             .map(Path::to_path_buf)
             .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
         if let Some(ref h) = home {
-            tpath_opt = find_transcript_file_in_home(h, trimmed);
+            tpath_opt = find_transcript_file_for_adapter_in_home(h, trimmed, expected_canonical);
         }
     }
 
@@ -3157,7 +3273,8 @@ pub(crate) fn codex_rollout_path_for_bound_thread(
     let home = home_override
         .map(Path::to_path_buf)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
-    find_transcript_file_in_home(&home, thread).filter(|path| is_codex_rollout(path))
+    find_transcript_file_for_adapter_in_home(&home, thread, Some(codex_route::VENDOR_ID))
+        .filter(|path| is_codex_rollout(path))
 }
 
 fn is_codex_rollout(path: &str) -> bool {
@@ -3195,7 +3312,32 @@ pub(crate) fn transcript_observation_from_sessions(
     home_override: Option<&Path>,
     files: &mut TranscriptReads,
 ) -> Option<Vec<TranscriptTurn>> {
-    match observe_transcript_from_sessions(session_id, sessions, snap, home_override, files) {
+    transcript_observation_for_adapter_from_sessions(
+        session_id,
+        None,
+        sessions,
+        snap,
+        home_override,
+        files,
+    )
+}
+
+pub(crate) fn transcript_observation_for_adapter_from_sessions(
+    session_id: &str,
+    expected_adapter: Option<&str>,
+    sessions: &[DiscoveredSessionSummary],
+    snap: &DiscoveryStoreSnapshot,
+    home_override: Option<&Path>,
+    files: &mut TranscriptReads,
+) -> Option<Vec<TranscriptTurn>> {
+    match observe_transcript_for_adapter_from_sessions(
+        session_id,
+        expected_adapter,
+        sessions,
+        snap,
+        home_override,
+        files,
+    ) {
         TranscriptObservation::Observed(turns) => Some(turns),
         TranscriptObservation::Unavailable => None,
         TranscriptObservation::NoSource => Some(Vec::new()),
@@ -3204,8 +3346,9 @@ pub(crate) fn transcript_observation_from_sessions(
 
 /// Preserve source precedence, including attempt fallback after a successfully read empty
 /// file. An unreadable earlier source cannot be replaced by a later fallback.
-pub(crate) fn observe_transcript_from_sessions(
+pub(crate) fn observe_transcript_for_adapter_from_sessions(
     session_id: &str,
+    expected_adapter: Option<&str>,
     sessions: &[DiscoveredSessionSummary],
     snap: &DiscoveryStoreSnapshot,
     home_override: Option<&Path>,
@@ -3215,9 +3358,16 @@ pub(crate) fn observe_transcript_from_sessions(
     if trimmed.is_empty() {
         return TranscriptObservation::NoSource;
     }
+    let expected_canonical = expected_adapter.map(fl_wire::identity::canonical_vendor_id);
+    let adapter_matches = |adapter: &str| {
+        expected_canonical.is_none_or(|expected| {
+            fl_wire::identity::canonical_vendor_id(adapter).eq_ignore_ascii_case(expected)
+        })
+    };
     let mut observed_source = false;
     for s in sessions {
         if (s.id == trimmed || s.persona.as_deref() == Some(trimmed))
+            && adapter_matches(&s.adapter)
             && let Some(ref tpath) = s.transcript_path
         {
             // Discovery supplies a path only after finding a file. If it disappears,
@@ -3238,7 +3388,8 @@ pub(crate) fn observe_transcript_from_sessions(
         .map(Path::to_path_buf)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
     if let Some(ref h) = home
-        && let Some(tpath) = find_transcript_file_in_home(h, trimmed)
+        && let Some(tpath) =
+            find_transcript_file_for_adapter_in_home(h, trimmed, expected_canonical)
     {
         let Some(turns) = files.turns(&tpath) else {
             return TranscriptObservation::Unavailable;
@@ -3249,7 +3400,9 @@ pub(crate) fn observe_transcript_from_sessions(
         }
     }
     for attempt in &snap.attempts {
-        if attempt.id == trimmed || attempt.record_str == trimmed {
+        if (attempt.id == trimmed || attempt.record_str == trimmed)
+            && adapter_matches(&attempt.adapter)
+        {
             return TranscriptObservation::Observed(vec![TranscriptTurn {
                 index: 0,
                 role: "assistant".to_string(),
@@ -3273,9 +3426,19 @@ pub(crate) fn read_session_transcript_observation_from_snapshot(
     snap: &DiscoveryStoreSnapshot,
     files: RouteFiles<'_>,
 ) -> Option<Vec<TranscriptTurn>> {
+    read_session_transcript_observation_for_adapter_from_snapshot(session_id, None, snap, files)
+}
+
+pub(crate) fn read_session_transcript_observation_for_adapter_from_snapshot(
+    session_id: &str,
+    expected_adapter: Option<&str>,
+    snap: &DiscoveryStoreSnapshot,
+    files: RouteFiles<'_>,
+) -> Option<Vec<TranscriptTurn>> {
     let sessions = discover_sessions_impl(snap, files, false);
-    transcript_observation_from_sessions(
+    transcript_observation_for_adapter_from_sessions(
         session_id,
+        expected_adapter,
         &sessions,
         snap,
         files.home_override,

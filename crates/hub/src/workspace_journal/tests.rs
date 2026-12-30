@@ -19,6 +19,7 @@ use fl_wire::{
 use serde_json::{Value, json};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::Arc;
 use tempfile::TempDir;
 
 const THREAD: &str = "73000000-0000-4000-8000-000000000007";
@@ -5041,4 +5042,552 @@ fn non_codex_hosted_alias_queue_resolves_to_native_session() {
     );
     assert_eq!(deleted.status, 200);
     assert_eq!(hub.session_queue("grok-native-42").len(), 1);
+}
+
+#[test]
+fn review_766_late_arrival_must_keep_selected_generation_on_busy_retry() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let legacy = format!("codex-{THREAD}");
+    let home = tmp.path().join(".codex");
+    let _home = RestoreEnv::set("CODEX_HOME", &home);
+    let (_socket, listener) = queue_listener(&tmp);
+    let original_hub = hub.clone();
+    api::before_next_prompt_admission(move || {
+        install_route(&original_hub, THREAD, Uuid::now_v7());
+    });
+    let holder_hub = hub.clone();
+    let replacement_hub = hub.clone();
+    api::before_next_prompt_dispatch(move || {
+        let (ready, wait) = std::sync::mpsc::channel();
+        let (release, done) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let mut env = api::lifecycle_env(&holder_hub);
+            env.runtime = &lifecycle::TmuxRuntime;
+            lifecycle::with_lifecycle_fence(&env, "seat", "prepare", |_| {
+                ready.send(()).unwrap();
+                let _ = done.recv_timeout(Duration::from_secs(2));
+                Ok(())
+            })
+            .unwrap();
+        });
+        wait.recv().unwrap();
+        api::before_next_transient_busy_retry(move || {
+            release.send(()).unwrap();
+            holder.join().unwrap();
+            install_route(&replacement_hub, THREAD, Uuid::now_v7());
+        });
+    });
+    let server = std::thread::spawn(move || {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) {
+            if let Ok((stream, _)) = listener.accept() {
+                serve_queue_add_stream(stream, THREAD, |params| {
+                    Some(crate::tests::codex_queue_add_ack(params))
+                });
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        false
+    });
+    api::reset_transient_busy_attempts();
+    let response = post(&hub, &legacy, false, false);
+    let sent = server.join().unwrap();
+    assert!(api::transient_busy_attempts() > 1, "{response}");
+    assert!(!sent, "new generation must not receive the old prompt");
+    assert_eq!(response["delivery_stage"], "refused", "{response}");
+}
+
+#[test]
+fn review_766_rescan_grok() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let set_route = |h: &HubState, id: &str| {
+        let path = h.route_files().primary();
+        let mut table = RouteTable::load(Some(&path));
+        table.upsert_explicit_with_meta(
+            "spark",
+            VendorRoute::Grok {
+                session_id: id.into(),
+                cwd: h.config.home_override.clone(),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            stamp::now(),
+            Some("grok:spark".into()),
+            None,
+            false,
+        );
+        table.save(Some(&path)).unwrap();
+    };
+    set_route(&hub, "native-first");
+    hub.mark_session_in_flight_from_turns("native-first", &[]);
+    let result = post(&hub, "grok:spark", false, false);
+    assert_eq!(result["queued"], true, "{result}");
+    assert_eq!(hub.session_queue("native-first").len(), 1);
+    let _stub = api::stub_queued_delivery_success();
+    api::reset_queued_delivery_calls();
+    let next = hub.clone();
+    api::before_next_prompt_dispatch(move || set_route(&next, "native-second"));
+    let item = result["queue"][0]["id"].as_str().unwrap();
+    let response = handle_http_request(
+        &hub,
+        &HttpRequest::new(
+            "POST",
+            format!("/api/v1/sessions/grok:spark/queue/{item}/send-now"),
+        )
+        .with_header("Authorization", format!("Bearer {OWNER}"))
+        .with_json_body(&json!({})),
+    )
+    .json_value()
+    .unwrap();
+    assert_eq!(api::queued_delivery_calls(), 0);
+    assert_eq!(response["delivery_stage"], "refused", "{response}");
+    assert_eq!(response["refusal_reason"], "session_replaced", "{response}");
+    assert_eq!(
+        hub.session_queue("native-first")[0].delivery_state,
+        crate::QueuedDeliveryState::Refused
+    );
+}
+
+#[test]
+fn review_766_rescan_muse() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let set_route = |h: &HubState, id: &str| {
+        let path = h.route_files().primary();
+        let mut table = RouteTable::load(Some(&path));
+        table.upsert_explicit_with_meta(
+            "lyra",
+            VendorRoute::Muse {
+                session_id: id.into(),
+                cwd: h.config.home_override.clone(),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            stamp::now(),
+            Some("muse:lyra".into()),
+            None,
+            false,
+        );
+        table.save(Some(&path)).unwrap();
+    };
+
+    // 1. Explicit Send Now refuses when the Muse persona switches from native A to native B.
+    set_route(&hub, "muse-native-a");
+    hub.mark_session_in_flight_from_turns("muse-native-a", &[]);
+    let queued = post(&hub, "muse:lyra", false, false);
+    assert_eq!(queued["queued"], true, "{queued}");
+    let item_id = queued["queue"][0]["id"].as_str().unwrap().to_owned();
+    let _stub = api::stub_queued_delivery_success();
+    api::reset_queued_delivery_calls();
+    let next = hub.clone();
+    api::before_next_prompt_dispatch(move || set_route(&next, "muse-native-b"));
+    let send_now = handle_http_request(
+        &hub,
+        &HttpRequest::new(
+            "POST",
+            format!("/api/v1/sessions/muse:lyra/queue/{item_id}/send-now"),
+        )
+        .with_header("Authorization", format!("Bearer {OWNER}"))
+        .with_json_body(&json!({})),
+    )
+    .json_value()
+    .unwrap();
+    assert_eq!(api::queued_delivery_calls(), 0);
+    assert_eq!(send_now["delivery_stage"], "refused", "{send_now}");
+    assert_eq!(send_now["refusal_reason"], "session_replaced", "{send_now}");
+    assert_eq!(
+        hub.session_queue("muse-native-a")[0].delivery_state,
+        crate::QueuedDeliveryState::Refused
+    );
+
+    // 2. Automatic drain_ready_session_queues refuses (zero writes) when the persona switches
+    // from same-vendor native B to native C before drain runs.
+    hub.mark_session_in_flight_from_turns("muse-native-b", &[]);
+    let queued_b = post(&hub, "muse:lyra", false, false);
+    assert_eq!(queued_b["queued"], true, "{queued_b}");
+    assert_eq!(hub.session_queue("muse-native-b").len(), 1);
+    set_route(&hub, "muse-native-c");
+    hub.clear_session_in_flight("muse-native-b");
+    api::reset_queued_delivery_calls();
+    api::drain_ready_session_queues(&hub);
+    assert_eq!(api::queued_delivery_calls(), 0);
+    let after_drain = hub.session_queue("muse-native-b");
+    assert_eq!(after_drain.len(), 1);
+    assert_eq!(
+        after_drain[0].delivery_state,
+        crate::QueuedDeliveryState::Refused
+    );
+    assert_eq!(
+        after_drain[0].refusal_reason.as_deref(),
+        Some("session_replaced")
+    );
+}
+
+#[test]
+fn review_766_concurrent_unresolved_alias() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let mut frames = hub.subscribe();
+    let dispatch_entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+
+    let spawn_post = |hub: HubState,
+                      barrier: Arc<std::sync::Barrier>,
+                      dispatch_entered: Arc<std::sync::atomic::AtomicUsize>| {
+        std::thread::spawn(move || {
+            let counter = Arc::clone(&dispatch_entered);
+            api::before_next_prompt_dispatch(move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            });
+            barrier.wait();
+            post(&hub, "grok:absent", false, true)
+        })
+    };
+
+    let t1 = spawn_post(
+        hub.clone(),
+        Arc::clone(&barrier),
+        Arc::clone(&dispatch_entered),
+    );
+    let t2 = spawn_post(
+        hub.clone(),
+        Arc::clone(&barrier),
+        Arc::clone(&dispatch_entered),
+    );
+    let first = t1.join().unwrap();
+    let second = t2.join().unwrap();
+
+    for response in [&first, &second] {
+        assert_eq!(response["status"], "delivery_failed", "{response}");
+        assert_eq!(response["delivery_stage"], "not_connected", "{response}");
+        assert_eq!(response["queued"], false, "{response}");
+    }
+    assert_eq!(
+        dispatch_entered.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "unresolved hosted aliases must reject pre-admission before dispatch"
+    );
+    assert!(hub.session_queue("grok:absent").is_empty());
+
+    // Attachment files from both concurrent requests must have been cleaned up.
+    let attachments_dir = hub.config.store_path.parent().unwrap().join("attachments");
+    if attachments_dir.exists() {
+        let remaining: Vec<_> = fs::read_dir(&attachments_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "undelivered attachments must be deleted: {remaining:?}"
+        );
+    }
+
+    // No prompt_sent or queue_updated frame may be broadcast for rejected unresolved aliases.
+    while let Ok(frame) = frames.try_recv() {
+        assert_ne!(frame.event, "prompt_sent", "{frame:?}");
+        assert_ne!(frame.event, "queue_updated", "{frame:?}");
+    }
+}
+
+#[test]
+fn review_766_transcript_matching() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let codex_home = tmp.path().join(".codex");
+    let _codex_home = RestoreEnv::set("CODEX_HOME", &codex_home);
+    install_route(&hub, THREAD, Uuid::now_v7());
+
+    // Foreign Claude transcript sharing the same UUID must never leak into Codex.
+    let claude_dir = tmp.path().join(".claude/projects/fixture");
+    fs::create_dir_all(&claude_dir).unwrap();
+    let foreign_msg =
+        json!({"type":"user", "message":{"role":"user", "content":"fixture_in_other_adapter"}});
+    fs::write(
+        claude_dir.join(format!("{THREAD}.jsonl")),
+        format!("{foreign_msg}\n"),
+    )
+    .unwrap();
+
+    // Without a Codex rollout, codex:seat must report transcript_unavailable (not Claude's turns).
+    let missing = handle_http_request(
+        &hub,
+        &HttpRequest::new("GET", "/api/v1/sessions/codex:seat/transcript")
+            .with_header("Authorization", format!("Bearer {OWNER}")),
+    );
+    assert_eq!(missing.status, 503, "{:?}", missing.json_value());
+    let missing_body = missing.json_value().unwrap();
+    assert_eq!(missing_body["code"], "transcript_unavailable");
+    assert_eq!(missing_body["reason"], "source_not_available");
+    assert!(
+        !missing_body
+            .to_string()
+            .contains("fixture_in_other_adapter")
+    );
+    assert_eq!(missing_body["is_busy"], false, "{missing_body}");
+
+    // Now also add a passive Claude route for the same UUID AND a real Codex rollout file.
+    let path = hub.route_files().primary();
+    let mut table = RouteTable::load(Some(&path));
+    table.upsert(
+        "other-claude",
+        VendorRoute::Claude {
+            pid: 0,
+            session_id: THREAD.into(),
+            socket_path: tmp.path().join("other-claude.sock"),
+            key_path: None,
+        },
+        stamp::now(),
+    );
+    table.save(Some(&path)).unwrap();
+
+    let codex_sessions = codex_home.join("sessions/2026/12/07");
+    fs::create_dir_all(&codex_sessions).unwrap();
+    let rollout = codex_sessions.join(format!("rollout-2026-12-07T01-00-00-{THREAD}.jsonl"));
+    let meta = json!({"type":"session_meta","payload":{"id":THREAD,"cwd":tmp.path()}});
+    let turn =
+        crate::prompt_completion::test_turn(&stamp::now().to_string(), "done", "fixture_in_codex");
+    let transcript = std::iter::once(&meta)
+        .chain(turn.iter())
+        .map(|row| format!("{row}\n"))
+        .collect::<String>();
+    fs::write(&rollout, transcript).unwrap();
+
+    let response = handle_http_request(
+        &hub,
+        &HttpRequest::new("GET", "/api/v1/sessions/codex:seat/transcript")
+            .with_header("Authorization", format!("Bearer {OWNER}")),
+    );
+    assert_eq!(response.status, 200, "{:?}", response.json_value());
+    let body = response.json_value().unwrap().to_string();
+    assert!(body.contains("fixture_in_codex"), "{body}");
+    assert!(!body.contains("fixture_in_other_adapter"), "{body}");
+}
+
+#[test]
+fn review_766_raw_alias_fifo() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    install_route(&hub, THREAD, Uuid::now_v7());
+    let (raw, _) = hub.enqueue_session_prompt(
+        "codex:seat",
+        Some("seat".into()),
+        "older".into(),
+        "older".into(),
+        "owner".into(),
+        vec![],
+    );
+    assert!(raw.codex_registration.is_some());
+    let result = post(&hub, "codex:seat", false, false);
+    assert_eq!(result["queued"], true, "{result}");
+    let _stub = api::stub_queued_delivery_success();
+    api::reset_queued_delivery_calls();
+    api::drain_ready_session_queues(&hub);
+    assert_eq!(api::queued_delivery_calls(), 1);
+    assert!(hub.session_queue("codex:seat").is_empty());
+    assert_eq!(hub.session_queue(THREAD).len(), 1);
+}
+
+#[test]
+fn review_766_raw_alias_patch_and_delete_preserve_queue_scope() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    install_route(&hub, THREAD, Uuid::now_v7());
+    hub.mark_session_in_flight_from_turns(THREAD, &[]);
+
+    let (raw1, _) = hub.enqueue_session_prompt(
+        "codex:seat",
+        Some("seat".into()),
+        "raw one".into(),
+        "raw one".into(),
+        "owner".into(),
+        vec![],
+    );
+    let (raw2, _) = hub.enqueue_session_prompt(
+        "codex:seat",
+        Some("seat".into()),
+        "raw two".into(),
+        "raw two".into(),
+        "owner".into(),
+        vec![],
+    );
+    let nat1 = post(&hub, THREAD, false, false)["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let nat2 = post(&hub, THREAD, false, false)["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let owner_req = |method: &str, path: &str| {
+        HttpRequest::new(method, path).with_header("Authorization", format!("Bearer {OWNER}"))
+    };
+    let mut frames = hub.subscribe();
+
+    // PATCH on a raw `codex:seat` item returns and broadcasts the remaining rows of `codex:seat`.
+    let patch_raw = handle_http_request(
+        &hub,
+        &owner_req(
+            "PATCH",
+            &format!("/api/v1/sessions/codex:seat/queue/{}", raw1.id),
+        )
+        .with_json_body(&json!({"prompt": "raw one edited"})),
+    );
+    assert_eq!(patch_raw.status, 200);
+    let patch_raw_body = patch_raw.json_value().unwrap();
+    assert_eq!(
+        patch_raw_body["session_id"], "codex:seat",
+        "{patch_raw_body}"
+    );
+    let raw_ids: Vec<&str> = patch_raw_body["queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(raw_ids, vec![raw1.id.as_str(), raw2.id.as_str()]);
+    assert_eq!(patch_raw_body["queue"][0]["prompt"], "raw one edited");
+    let frame = frames.try_recv().unwrap();
+    assert_eq!(frame.event, "queue_updated");
+    assert_eq!(frame.data["session_id"], "codex:seat");
+
+    // DELETE on a raw `codex:seat` item returns and broadcasts the remaining rows of `codex:seat`.
+    let delete_raw = handle_http_request(
+        &hub,
+        &owner_req(
+            "DELETE",
+            &format!("/api/v1/sessions/codex:seat/queue/{}", raw1.id),
+        ),
+    );
+    assert_eq!(delete_raw.status, 200);
+    let delete_raw_body = delete_raw.json_value().unwrap();
+    assert_eq!(
+        delete_raw_body["session_id"], "codex:seat",
+        "{delete_raw_body}"
+    );
+    let raw_ids_after: Vec<&str> = delete_raw_body["queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(raw_ids_after, vec![raw2.id.as_str()]);
+    let frame = frames.try_recv().unwrap();
+    assert_eq!(frame.event, "queue_updated");
+    assert_eq!(frame.data["session_id"], "codex:seat");
+
+    // PATCH and DELETE on native `THREAD` items still return `THREAD`'s remaining rows.
+    let patch_nat = handle_http_request(
+        &hub,
+        &owner_req("PATCH", &format!("/api/v1/sessions/{THREAD}/queue/{nat1}"))
+            .with_json_body(&json!({"prompt": "native one edited"})),
+    );
+    assert_eq!(patch_nat.status, 200);
+    let patch_nat_body = patch_nat.json_value().unwrap();
+    assert_eq!(patch_nat_body["session_id"], THREAD, "{patch_nat_body}");
+    let nat_ids: Vec<&str> = patch_nat_body["queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(nat_ids, vec![nat1.as_str(), nat2.as_str()]);
+    let frame = frames.try_recv().unwrap();
+    assert_eq!(frame.event, "queue_updated");
+    assert_eq!(frame.data["session_id"], THREAD);
+
+    let delete_nat = handle_http_request(
+        &hub,
+        &owner_req("DELETE", &format!("/api/v1/sessions/{THREAD}/queue/{nat1}")),
+    );
+    assert_eq!(delete_nat.status, 200);
+    let delete_nat_body = delete_nat.json_value().unwrap();
+    assert_eq!(delete_nat_body["session_id"], THREAD, "{delete_nat_body}");
+    let nat_ids_after: Vec<&str> = delete_nat_body["queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(nat_ids_after, vec![nat2.as_str()]);
+    let frame = frames.try_recv().unwrap();
+    assert_eq!(frame.event, "queue_updated");
+    assert_eq!(frame.data["session_id"], THREAD);
+}
+
+#[test]
+fn review_766_held_update_count() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    install_route(&hub, THREAD, Uuid::now_v7());
+    hub.mark_session_in_flight_from_turns(THREAD, &[]);
+    let item = post(&hub, THREAD, false, false)["queue"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    hub.clear_session_in_flight(THREAD);
+    let mut env = api::lifecycle_env(&hub);
+    env.runtime = &lifecycle::TmuxRuntime;
+    lifecycle::with_lifecycle_fence(&env, "seat", "prepare", |_| {
+        let res = send_queued_now(&hub, &item);
+        assert_eq!(res["delivery_stage"], "held", "{res}");
+        let mut frames = hub.subscribe();
+        for _ in 0..3 {
+            api::drain_ready_session_queues(&hub);
+        }
+        let mut n = 0;
+        while let Ok(f) = frames.try_recv() {
+            if f.event == "queue_updated" {
+                n += 1;
+            }
+        }
+        assert_eq!(n, 0, "unchanged holds must not re-broadcast queue_updated");
+
+        // Paced auto-drain skips repeated attempts while inside the backoff window.
+        assert!(hub.is_transient_busy_auto_retry_deferred(&item));
+        let dispatches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&dispatches);
+        api::before_next_prompt_dispatch(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(
+            dispatches.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "paced auto-drain must skip while backed off"
+        );
+
+        // Explicit Send Now bypasses automatic backoff immediately and emits no extra
+        // queue_updated frame when the transient hold is unchanged.
+        let explicit = send_queued_now(&hub, &item);
+        assert_eq!(explicit["delivery_stage"], "held", "{explicit}");
+        assert_eq!(
+            dispatches.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "explicit Send Now must retry immediately despite auto-drain backoff"
+        );
+        while let Ok(f) = frames.try_recv() {
+            assert_ne!(f.event, "queue_updated", "{f:?}");
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    // Once the lifecycle fence releases, the held prompt recovers immediately on drain.
+    let _stub = api::stub_queued_delivery_success();
+    api::reset_queued_delivery_calls();
+    api::drain_ready_session_queues(&hub);
+    assert_eq!(api::queued_delivery_calls(), 1);
+    assert!(hub.session_queue(THREAD).is_empty());
 }
