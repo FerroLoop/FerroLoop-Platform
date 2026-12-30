@@ -442,7 +442,7 @@ fn only_a_verified_older_registration_permits_retry() {
         failed.hydration_status = HydrationStatus::Failed;
         failed.status = STATUS_STOPPED.into();
         let state = load_hosted_respawn_state(store, SLOT).unwrap();
-        let retry_held = || codex_assistant::needs_recovery(env, &failed, &state).unwrap();
+        let retry_held = || assistant_reattach::needs_recovery(env, &failed, &state).unwrap();
         assert!(!retry_held());
         for (g, invalid_binding) in [
             (failed.hydration_generation.as_deref().unwrap(), false),

@@ -44,8 +44,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::{reforge_role_label, synthesize_decommission_prompt};
 
+mod assistant_reattach;
 pub(crate) mod blockers;
-mod codex_assistant;
 mod exit_evidence;
 pub(crate) mod external_rebind;
 mod interactive_resume;
@@ -8764,16 +8764,17 @@ where
         && recast_staged_in_store
         && previous
             .as_ref()
-            .is_some_and(|record| codex_assistant::native(env, &record.vendor, &record.role));
+            .is_some_and(|record| assistant_reattach::native(env, &record.vendor, &record.role));
     if origin != SpinUpOrigin::Remodel {
         if let Some(record) = previous.as_ref()
             && !(recasting_assistant
                 && (!record.project.eq_ignore_ascii_case(&v.project) || record.role != v.role))
-            && codex_assistant::needs_recovery(env, record, &respawn_state)?
+            && assistant_reattach::needs_recovery(env, record, &respawn_state)?
         {
             check_registration(store, &v, OwnAgent::AsIs, policy)?;
-            codex_assistant::check_request(record, &v)?;
-            let current = codex_assistant::reattach(store, env, record, &respawn_state, by, false)?;
+            assistant_reattach::check_request(record, &v)?;
+            let current =
+                assistant_reattach::reattach(store, env, record, &respawn_state, by, false)?;
             return Ok(SpinUpResponse {
                 warnings,
                 runtime_spawned: false,
@@ -8799,17 +8800,19 @@ where
             });
         }
         if recasting_assistant {
-            codex_assistant::require_vacancy(
+            assistant_reattach::require_vacancy(
                 env,
-                tmux_target.as_deref().ok_or_else(codex_assistant::hold)?,
+                tmux_target
+                    .as_deref()
+                    .ok_or_else(assistant_reattach::hold)?,
                 will_spawn,
             )?;
         } else if v.hosted
             && env.spawn_runtime
-            && codex_assistant::native(env, &v.vendor, &v.role)
+            && assistant_reattach::native(env, &v.vendor, &v.role)
             && env.runtime.exists(&unit)
         {
-            return Err(codex_assistant::hold());
+            return Err(assistant_reattach::hold());
         }
     }
 
@@ -9131,7 +9134,7 @@ where
                 NativeSpawnAdmission::RuntimeDefault | NativeSpawnAdmission::NativeVacant
             )
         {
-            return Err(codex_assistant::hold());
+            return Err(assistant_reattach::hold());
         }
         admission = NativeSpawnAdmission::NativeVacant;
     }
@@ -9420,7 +9423,7 @@ where
             save_claude_resume_state(store, &session_id, &rstate, by)?;
         }
         if recasting_assistant && !native_supervisor {
-            codex_assistant::verify_recast(
+            assistant_reattach::verify_recast(
                 store,
                 env,
                 &mut record,
@@ -11814,13 +11817,13 @@ where
         }
     };
     let recasting_assistant =
-        recast_staged && codex_assistant::native(env, &outgoing.vendor, &outgoing.role);
+        recast_staged && assistant_reattach::native(env, &outgoing.vendor, &outgoing.role);
     let assignment_changed = recasting_assistant
         && (!outgoing.project.eq_ignore_ascii_case(&record.project)
             || outgoing.role != record.role);
-    if !assignment_changed && codex_assistant::needs_recovery(env, &outgoing, &respawn_state)? {
+    if !assignment_changed && assistant_reattach::needs_recovery(env, &outgoing, &respawn_state)? {
         if automatic {
-            let detail = codex_assistant::hold().to_string();
+            let detail = assistant_reattach::hold().to_string();
             save_unavailable_prerequisite(
                 store,
                 &mut record,
@@ -11834,7 +11837,7 @@ where
                 detail,
             });
         }
-        let record = codex_assistant::reattach(store, env, &outgoing, &respawn_state, by, true)?;
+        let record = assistant_reattach::reattach(store, env, &outgoing, &respawn_state, by, true)?;
         return Ok(RestartResponse {
             record,
             prompt: String::new(),
@@ -11923,7 +11926,7 @@ where
         record.vendor_session_id = None;
     }
     if recasting_assistant {
-        codex_assistant::require_vacancy(env, &want_target, will_spawn)?;
+        assistant_reattach::require_vacancy(env, &want_target, will_spawn)?;
         record.runtime_spawned = false;
         record.hydration_dispatched = false;
         // The old registration was preserved in the outgoing history. The new
@@ -12145,7 +12148,7 @@ where
     );
     if recasting_assistant && !native_supervisor {
         if launch.is_none() {
-            return Err(codex_assistant::hold());
+            return Err(assistant_reattach::hold());
         }
         restart_admission = NativeSpawnAdmission::NativeVacant;
     }
@@ -12455,7 +12458,7 @@ where
         return Err(err);
     }
     if recasting_assistant && !native_supervisor {
-        codex_assistant::verify_recast(
+        assistant_reattach::verify_recast(
             store,
             env,
             &mut record,
@@ -26951,7 +26954,7 @@ mod tests {
         }
     }
 
-    mod codex_recovery;
+    mod assistant_recovery;
 
     fn register_codex_usage_route(
         table: &mut RouteTable,

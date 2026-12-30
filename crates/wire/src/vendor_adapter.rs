@@ -677,9 +677,34 @@ impl Screen for ClaudeCliAdapter {
     }
 }
 
+/// Verify a registered assistant's route against the original launch directory.
+/// Hub separately verifies the generation, assignment, and exact writable stream.
+pub type AssistantRouteVerifier =
+    for<'a> fn(&'a crate::identity::VendorRoute, Option<&Path>) -> Option<&'a str>;
+
+/// Route verification is independent of terminal composition. Replacing a CLI's
+/// launch builder must never disable the requirement to reattach to its thread.
+pub fn assistant_route_verifier(vendor: &str) -> Option<AssistantRouteVerifier> {
+    (vendor == CodexCliAdapter.vendor_id()).then_some(CodexCliAdapter::assistant_thread)
+}
+
 /// Wire compatibility facade over the native FerroHost Codex terminal adapter.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CodexCliAdapter;
+
+impl CodexCliAdapter {
+    fn assistant_thread<'a>(
+        route: &'a crate::identity::VendorRoute,
+        launch_cwd: Option<&Path>,
+    ) -> Option<&'a str> {
+        let binding = route.codex_binding()?;
+        let thread = binding.raw_thread_id();
+        (thread.len() == 36
+            && uuid::Uuid::parse_str(thread).is_ok_and(|id| !id.is_nil())
+            && binding.cwd().is_none_or(|cwd| Some(cwd) == launch_cwd))
+        .then_some(thread)
+    }
+}
 
 impl Adapter for CodexCliAdapter {
     fn vendor_id(&self) -> &'static str {
@@ -1727,6 +1752,39 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn assistant_route_verification_requires_an_exact_native_thread_and_workspace() {
+        use crate::identity::VendorRoute;
+        let verify = assistant_route_verifier("codex").unwrap();
+        let cwd = Path::new("/work");
+        let thread = "11111111-1111-4111-8111-111111111111";
+        let route = VendorRoute::codex(thread.into(), Some(cwd.into()));
+        assert_eq!(verify(&route, Some(cwd)), Some(thread));
+        assert_eq!(verify(&route, None), None);
+        assert_eq!(verify(&route, Some(Path::new("/other"))), None);
+        let no_cwd = VendorRoute::codex(thread.into(), None);
+        assert_eq!(verify(&no_cwd, Some(cwd)), Some(thread));
+        let untyped = VendorRoute::HostCli {
+            vendor: "codex".into(),
+            session_id: thread.into(),
+            cwd: Some(cwd.into()),
+            tmux_target: None,
+            tmux_pane: None,
+        };
+        assert_eq!(verify(&untyped, Some(cwd)), None);
+        for raw in [
+            "00000000-0000-0000-0000-000000000000",
+            "11111111111141118111111111111111",
+            " 11111111-1111-4111-8111-111111111111",
+            "11111111-1111-4111-8111-11111111111z",
+        ] {
+            assert_eq!(verify(&VendorRoute::codex(raw.into(), None), None), None);
+        }
+        for vendor in ["claude", "antigravity", " CODEX", "unknown"] {
+            assert!(assistant_route_verifier(vendor).is_none());
+        }
     }
 
     /// #697: a Codex launch with `remote_control` is a `codex --remote unix://` client of the

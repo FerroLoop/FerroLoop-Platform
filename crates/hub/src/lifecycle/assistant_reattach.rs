@@ -2,10 +2,12 @@
 //! conversation. A Wire registration can arrive after Hub records the Host launch.
 
 use super::*;
-use ferrohost_codex_route_evidence::VENDOR_ID;
+use fl_wire::vendor_adapter::assistant_route_verifier;
 
 pub(super) fn native(env: &LifecycleEnv<'_>, vendor: &str, role: &str) -> bool {
-    vendor == VENDOR_ID && role == "assistant" && env.runtime.separate_vendor_units()
+    role == "assistant"
+        && env.runtime.separate_vendor_units()
+        && assistant_route_verifier(vendor).is_some()
 }
 
 /// A CLI which exited before startup can still use normal launch backoff.
@@ -17,7 +19,7 @@ pub(super) fn needs_recovery(
 ) -> Result<bool, LifecycleError> {
     if !record.hosted
         || is_decommissioned(record)
-        || record.vendor != VENDOR_ID
+        || assistant_route_verifier(&record.vendor).is_none()
         || record.role != "assistant"
         || (!env.runtime.separate_vendor_units()
             && record.vendor_session_id.is_none()
@@ -25,7 +27,7 @@ pub(super) fn needs_recovery(
     {
         return Ok(false);
     }
-    let target = hosted_tmux_target(VENDOR_ID, &record.persona);
+    let target = hosted_tmux_target(&record.vendor, &record.persona);
     if record.vendor_session_id.is_some()
         || record.hydration_status == HydrationStatus::Confirmed
         || record.hydration_dispatched
@@ -66,7 +68,7 @@ pub(super) fn require_vacancy(
         || env.runtime.preflight_implicit_spawn(target)? != NativeSpawnAdmission::NativeVacant
     {
         return Err(LifecycleError::Conflict(
-            "Codex reassignment requires a vacant native Host slot".into(),
+            "Assistant reassignment requires a vacant native Host slot".into(),
         ));
     }
     Ok(())
@@ -107,13 +109,13 @@ pub(super) fn verify_recast<S: StateStore>(
     record.updated_at_ms = now_ms();
     persist_hosted_session(store, record, by)?;
     Err(LifecycleError::Conflict(
-        "Codex reassignment did not acquire a verified writable Host stream. Check the new launch before retrying".into(),
+        "Assistant reassignment did not acquire a verified writable Host stream. Check the new launch before retrying".into(),
     ))
 }
 
 pub(super) fn hold() -> LifecycleError {
     LifecycleError::Conflict(
-        "cannot verify the original writable Codex assistant launch and registration. Recover the original session or explicitly decommission it before a fresh start".into(),
+        "cannot verify the original writable assistant launch and registration. Recover the original session or explicitly decommission it before a fresh start".into(),
     )
 }
 
@@ -135,7 +137,7 @@ pub(super) fn check_request(
         || request.permission != record.launch_permission()
     {
         return Err(LifecycleError::Conflict(
-            "the requested settings differ from the existing Codex assistant launch".into(),
+            "the requested settings differ from the existing assistant launch".into(),
         ));
     }
     Ok(())
@@ -159,11 +161,11 @@ pub(super) fn reattach<S: StateStore + AgentRegistry>(
         .filter(|g| is_valid_hydration_generation(g))
         .ok_or_else(hold)?;
     let stream = state.exit_evidence.bound_stream(record).ok_or_else(hold)?;
-    let target = hosted_tmux_target(VENDOR_ID, &record.persona);
+    let target = hosted_tmux_target(&record.vendor, &record.persona);
     if !env.spawn_runtime
         || record.status != STATUS_RUNNING
         || !record.runtime_spawned
-        || *session_id != format!("{VENDOR_ID}:{}", record.persona)
+        || *session_id != format!("{}:{}", record.vendor, record.persona)
         || record.tmux_target.as_deref() != Some(&target)
         || record.host_session_id.as_deref() != Some(stream.session.as_str())
         || exact_host_unit(&target, session_id).as_ref() != Some(&stream.session)
@@ -180,22 +182,17 @@ pub(super) fn reattach<S: StateStore + AgentRegistry>(
     )
     .map_err(|err| LifecycleError::Store(err.to_string()))?;
     let entry = table.get(&record.persona).ok_or_else(hold)?;
-    let binding = entry.route.codex_binding().ok_or_else(hold)?;
-    let thread = binding.raw_thread_id();
+    let verify = assistant_route_verifier(&record.vendor).ok_or_else(hold)?;
+    let native_id = verify(&entry.route, record.cwd.as_deref().map(Path::new)).ok_or_else(hold)?;
     if entry.registered_hosted_launch(&record.persona) != Some((session_id, generation))
-        || thread.len() != 36
-        || !uuid::Uuid::parse_str(thread).is_ok_and(|id| !id.is_nil())
         || record
             .vendor_session_id
             .as_deref()
-            .is_some_and(|id| id != thread)
+            .is_some_and(|id| id != native_id)
         || record
             .tombstone_ids
             .iter()
-            .any(|id| id.eq_ignore_ascii_case(thread))
-        || binding
-            .cwd()
-            .is_some_and(|cwd| Some(cwd) != record.cwd.as_deref().map(Path::new))
+            .any(|id| id.eq_ignore_ascii_case(native_id))
         || !env.runtime.owns_writable_host_stream(stream, session_id)
     {
         return Err(hold());
@@ -215,7 +212,7 @@ pub(super) fn reattach<S: StateStore + AgentRegistry>(
     }
 
     let mut current = record.clone();
-    current.vendor_session_id = Some(thread.into());
+    current.vendor_session_id = Some(native_id.into());
     if restart {
         current.restart_count += 1;
     }
