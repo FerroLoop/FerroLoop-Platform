@@ -1182,7 +1182,7 @@ pub(crate) fn lookup_one_route_session_with_routes(
             continue;
         }
         let matches = id == requested
-            || persona == requested
+            || persona.eq_ignore_ascii_case(requested)
             || hosted_query
                 .as_ref()
                 .is_some_and(|(vendor, target_persona)| {
@@ -3216,16 +3216,37 @@ pub(crate) fn context_usage_for_adapter_from_sessions(
         return None;
     }
     let expected_canonical = expected_adapter.map(fl_wire::identity::canonical_vendor_id);
-    let mut tpath_opt = sessions
-        .iter()
-        .find(|s| {
-            (s.id == trimmed || s.persona.as_deref() == Some(trimmed))
-                && expected_canonical.is_none_or(|expected| {
-                    fl_wire::identity::canonical_vendor_id(&s.adapter)
-                        .eq_ignore_ascii_case(expected)
-                })
+    let adapter_matches = |adapter: &str| {
+        expected_canonical.is_none_or(|expected| {
+            fl_wire::identity::canonical_vendor_id(adapter).eq_ignore_ascii_case(expected)
         })
-        .and_then(|s| s.transcript_path.clone());
+    };
+    let mut has_id_match = false;
+    let mut tpath_opt = None;
+    for s in sessions {
+        if s.empty_id_placeholder || !adapter_matches(&s.adapter) {
+            continue;
+        }
+        if s.id == trimmed {
+            has_id_match = true;
+            if tpath_opt.is_none() && s.transcript_path.is_some() {
+                tpath_opt = s.transcript_path.clone();
+            }
+        }
+    }
+    if !has_id_match {
+        tpath_opt = sessions
+            .iter()
+            .find(|s| {
+                !s.empty_id_placeholder
+                    && adapter_matches(&s.adapter)
+                    && s.persona
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(trimmed))
+                    && s.transcript_path.is_some()
+            })
+            .and_then(|s| s.transcript_path.clone());
+    }
 
     if tpath_opt.is_none() {
         let home = home_override
@@ -3521,25 +3542,45 @@ pub(crate) fn observe_transcript_for_adapter_from_sessions(
         })
     };
     let mut observed_source = false;
+    let mut has_id_match = false;
+    let mut inspect_session = |s: &DiscoveredSessionSummary| -> Option<TranscriptObservation> {
+        let tpath = s.transcript_path.as_ref()?;
+        // Discovery supplies a path only after finding a file. If it disappears,
+        // its previous contents are unknown; it is not a new empty transcript.
+        if fs::metadata(tpath).is_err() {
+            return Some(TranscriptObservation::Unavailable);
+        }
+        let Some(turns) = files.turns(tpath) else {
+            return Some(TranscriptObservation::Unavailable);
+        };
+        observed_source = true;
+        if !turns.is_empty() {
+            return Some(TranscriptObservation::Observed(turns.to_vec()));
+        }
+        None
+    };
     for s in sessions {
-        if s.empty_id_placeholder {
+        if s.empty_id_placeholder || !adapter_matches(&s.adapter) {
             continue;
         }
-        if (s.id == trimmed || s.persona.as_deref() == Some(trimmed))
-            && adapter_matches(&s.adapter)
-            && let Some(ref tpath) = s.transcript_path
-        {
-            // Discovery supplies a path only after finding a file. If it disappears,
-            // its previous contents are unknown; it is not a new empty transcript.
-            if fs::metadata(tpath).is_err() {
-                return TranscriptObservation::Unavailable;
+        if s.id == trimmed {
+            has_id_match = true;
+            if let Some(obs) = inspect_session(s) {
+                return obs;
             }
-            let Some(turns) = files.turns(tpath) else {
-                return TranscriptObservation::Unavailable;
-            };
-            observed_source = true;
-            if !turns.is_empty() {
-                return TranscriptObservation::Observed(turns.to_vec());
+        }
+    }
+    if !has_id_match {
+        for s in sessions {
+            if s.empty_id_placeholder || !adapter_matches(&s.adapter) {
+                continue;
+            }
+            if s.persona
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(trimmed))
+                && let Some(obs) = inspect_session(s)
+            {
+                return obs;
             }
         }
     }

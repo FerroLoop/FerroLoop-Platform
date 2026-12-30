@@ -5862,12 +5862,13 @@ fn handle_dynamic_api_routes(
                 let hosted_resolved = fl_wire::identity::parse_hosted_identity(&session_id)
                     .is_ok_and(|(vendor, _)| vendor != ANTIGRAVITY_VENDOR)
                     && canonical_id != session_id.trim();
-                let transcript_target = if legacy.is_some() || hosted_resolved {
-                    canonical_id.as_str()
-                } else {
-                    session_id.as_str()
-                };
                 let matched_session = discovered_session_target(&sessions, session_id.trim());
+                let transcript_target =
+                    if legacy.is_some() || hosted_resolved || matched_session.is_some() {
+                        canonical_id.as_str()
+                    } else {
+                        session_id.as_str()
+                    };
                 let matched_persona = matched_session.and_then(|session| session.persona.clone());
                 let resolved_session_id = if legacy.is_some() {
                     Some(canonical_id.as_str())
@@ -5903,7 +5904,10 @@ fn handle_dynamic_api_routes(
                 };
                 let canonical_observation = if is_empty_id_placeholder {
                     Some(Vec::new())
-                } else if canonical_id != transcript_target.trim() {
+                } else if canonical_id != transcript_target.trim()
+                    || (canonical_id != session_id.trim()
+                        && matches!(all_observation, TranscriptObservation::Unavailable))
+                {
                     transcript_observation_for_adapter_from_sessions(
                         &canonical_id,
                         expected_adapter,
@@ -5968,11 +5972,20 @@ fn handle_dynamic_api_routes(
                 } else {
                     expected_adapter.or(explicit_draft_adapter.as_deref())
                 };
+                let foreign_pinned_native_ids = is_empty_id_placeholder.then(|| {
+                    foreign_concrete_native_ids_for_placeholder(
+                        &saved_routes,
+                        &snap,
+                        expected_adapter,
+                        matched_persona.as_deref().or(persona.as_deref()),
+                    )
+                });
                 let queue_scope = crate::QueueDestinationScope {
                     canonical_id: Some(canonical_id.as_str()),
                     owner_persona: matched_persona.as_deref(),
                     is_empty_id_placeholder,
                     confirmed_concrete_route,
+                    foreign_pinned_native_ids: foreign_pinned_native_ids.as_ref(),
                 };
                 let (queue, is_busy, in_flight_unconfirmed) = if let Some(legacy) = legacy {
                     let view = codex_queue_read_view(
@@ -6203,11 +6216,20 @@ fn handle_dynamic_api_routes(
                         persona.as_deref(),
                         &canonical_id,
                     );
+                let foreign_pinned_native_ids = is_empty_id_placeholder.then(|| {
+                    foreign_concrete_native_ids_for_placeholder(
+                        &saved_routes,
+                        &snap,
+                        expected_adapter,
+                        matched_persona.as_deref().or(persona.as_deref()),
+                    )
+                });
                 let queue_scope = crate::QueueDestinationScope {
                     canonical_id: Some(resolved_id.as_str()),
                     owner_persona: matched_persona.as_deref(),
                     is_empty_id_placeholder,
                     confirmed_concrete_route,
+                    foreign_pinned_native_ids: foreign_pinned_native_ids.as_ref(),
                 };
                 let queue = state.session_prompt_queue_view_for_request(
                     &canonical_id,
@@ -6626,33 +6648,42 @@ pub(crate) fn discovered_session_target<'a>(
     sessions: &'a [DiscoveredSessionSummary],
     trimmed: &str,
 ) -> Option<&'a DiscoveredSessionSummary> {
-    let mut matched_placeholder: Option<&'a DiscoveredSessionSummary> = None;
-    for s in sessions {
-        if s.id != trimmed && s.persona.as_deref() != Some(trimmed) {
-            continue;
-        }
-        if !s.empty_id_placeholder {
-            if let Some(ph) = matched_placeholder {
-                if fl_wire::identity::canonical_vendor_id(&ph.adapter)
-                    .eq_ignore_ascii_case(fl_wire::identity::canonical_vendor_id(&s.adapter))
-                    && ph.id == s.id
-                {
+    let select_with_concrete_priority =
+        |predicate: &dyn Fn(&DiscoveredSessionSummary) -> bool| -> Option<&'a DiscoveredSessionSummary> {
+            let mut matched_placeholder: Option<&'a DiscoveredSessionSummary> = None;
+            for s in sessions {
+                if !predicate(s) {
+                    continue;
+                }
+                if !s.empty_id_placeholder {
+                    if let Some(ph) = matched_placeholder {
+                        if fl_wire::identity::canonical_vendor_id(&ph.adapter).eq_ignore_ascii_case(
+                            fl_wire::identity::canonical_vendor_id(&s.adapter),
+                        ) && ph.id == s.id
+                        {
+                            return Some(s);
+                        }
+                        continue;
+                    }
                     return Some(s);
                 }
-                continue;
+                if matched_placeholder.is_none() {
+                    matched_placeholder = Some(s);
+                }
             }
-            return Some(s);
-        }
-        if matched_placeholder.is_none() {
-            matched_placeholder = Some(s);
-        }
-    }
-    if let Some(ph) = matched_placeholder {
-        return Some(ph);
+            matched_placeholder
+        };
+    if let Some(matched) = select_with_concrete_priority(&|s| {
+        s.id == trimmed
+            || s.persona
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(trimmed))
+    }) {
+        return Some(matched);
     }
     if let Ok((vendor, persona)) = fl_wire::identity::parse_hosted_identity(trimmed)
         && vendor != ANTIGRAVITY_VENDOR
-        && let Some(matched) = sessions.iter().find(|session| {
+        && let Some(matched) = select_with_concrete_priority(&|session| {
             fl_wire::identity::canonical_vendor_id(&session.adapter).eq_ignore_ascii_case(&vendor)
                 && session
                     .persona
@@ -6890,6 +6921,7 @@ struct ResolvedQueuedTarget {
     has_multi_adapter_collision: bool,
     confirmed_concrete_route: bool,
     is_empty_id_placeholder: bool,
+    foreign_pinned_native_ids: BTreeSet<String>,
 }
 
 fn is_empty_id_placeholder_target(
@@ -6964,6 +6996,100 @@ fn has_confirmed_concrete_route(
         })
 }
 
+fn live_concrete_route_persona<'a>(
+    routes: &'a fl_wire::identity::RouteTable,
+    sessions: &'a [DiscoveredSessionSummary],
+    adapter: Option<&str>,
+    canonical_id: &str,
+) -> Option<&'a str> {
+    let canonical_id = canonical_id.trim();
+    if canonical_id.is_empty() {
+        return None;
+    }
+    let expected_adapter = adapter.map(fl_wire::identity::canonical_vendor_id);
+    let route_matches_concrete = |route_persona: &str, entry: &fl_wire::identity::RouteEntry| {
+        !crate::lifecycle::is_empty_id_placeholder_route(&entry.route)
+            && entry
+                .route
+                .session_identity()
+                .is_some_and(|(_, native_id)| native_id == canonical_id)
+            && expected_adapter.is_none_or(|expected| {
+                fl_wire::identity::canonical_vendor_id(entry.route.canonical_vendor())
+                    .eq_ignore_ascii_case(expected)
+            })
+            && !route_persona.trim().is_empty()
+    };
+    if let Some(persona) = sessions.iter().find_map(|session| {
+        if session.id != canonical_id || session.source != "route" || session.empty_id_placeholder {
+            return None;
+        }
+        if !expected_adapter.is_none_or(|expected| {
+            fl_wire::identity::canonical_vendor_id(&session.adapter).eq_ignore_ascii_case(expected)
+        }) {
+            return None;
+        }
+        let session_persona = session
+            .persona
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())?;
+        routes
+            .entries
+            .iter()
+            .any(|(rp, entry)| {
+                rp.eq_ignore_ascii_case(session_persona) && route_matches_concrete(rp, entry)
+            })
+            .then_some(session_persona)
+    }) {
+        return Some(persona);
+    }
+    if sessions.is_empty() {
+        return routes
+            .entries
+            .iter()
+            .filter(|(rp, entry)| route_matches_concrete(rp, entry))
+            .max_by_key(|(rp, entry)| (entry.updated_at.unix_millis(), *rp))
+            .map(|(rp, _)| rp.as_str());
+    }
+    None
+}
+
+fn foreign_concrete_native_ids_for_placeholder(
+    routes: &fl_wire::identity::RouteTable,
+    snap: &DiscoveryStoreSnapshot,
+    expected_adapter: Option<&str>,
+    target_persona: Option<&str>,
+) -> BTreeSet<String> {
+    let expected_adapter = expected_adapter.map(fl_wire::identity::canonical_vendor_id);
+    let target_persona = target_persona.map(str::trim).filter(|p| !p.is_empty());
+    let mut ids = BTreeSet::new();
+    for (route_persona, entry) in &routes.entries {
+        if !entry.explicit
+            && snap
+                .retired_names
+                .contains(&route_persona.to_ascii_lowercase())
+        {
+            continue;
+        }
+        if crate::lifecycle::is_empty_id_placeholder_route(&entry.route) {
+            continue;
+        }
+        if !expected_adapter.is_none_or(|expected| {
+            fl_wire::identity::canonical_vendor_id(entry.route.canonical_vendor())
+                .eq_ignore_ascii_case(expected)
+        }) {
+            continue;
+        }
+        if target_persona.is_some_and(|tp| route_persona.eq_ignore_ascii_case(tp)) {
+            continue;
+        }
+        if let Some((_, native_id)) = entry.route.session_identity() {
+            ids.insert(native_id.to_owned());
+        }
+    }
+    ids
+}
+
 fn is_requested_session_persona(sessions: &[DiscoveredSessionSummary], requested: &str) -> bool {
     let trimmed = requested.trim();
     fl_wire::identity::parse_hosted_identity(trimmed).is_err()
@@ -7004,6 +7130,16 @@ fn resolve_queued_prompt_target(state: &HubState, requested: &str) -> ResolvedQu
             persona.as_deref(),
             &canonical_id,
         );
+    let foreign_pinned_native_ids = if is_empty_id_placeholder {
+        foreign_concrete_native_ids_for_placeholder(
+            &saved_routes,
+            &snap,
+            expected_adapter.exact(),
+            matched_persona.as_deref().or(persona.as_deref()),
+        )
+    } else {
+        BTreeSet::new()
+    };
     ResolvedQueuedTarget {
         canonical_id,
         persona,
@@ -7014,6 +7150,7 @@ fn resolve_queued_prompt_target(state: &HubState, requested: &str) -> ResolvedQu
         has_multi_adapter_collision,
         confirmed_concrete_route,
         is_empty_id_placeholder,
+        foreign_pinned_native_ids,
     }
 }
 
@@ -7129,6 +7266,39 @@ fn filter_queue_for_adapter(
         .iter()
         .filter(|item| {
             crate::item_matches_adapter_with_unscoped(item, expected_adapter, allow_unscoped)
+        })
+        .cloned()
+        .collect()
+}
+
+fn filter_queue_for_destination(
+    queue: &[crate::QueuedOperatorPrompt],
+    expected_adapter: Option<&str>,
+    has_collision: bool,
+    target_canonical: Option<&str>,
+    target_persona: Option<&str>,
+    target_is_empty_id_placeholder: bool,
+    foreign_pinned_native_ids: Option<&BTreeSet<String>>,
+) -> Vec<crate::QueuedOperatorPrompt> {
+    let allow_unscoped = !has_collision && !queue_has_multi_adapter_items(queue);
+    let effective_canonical = (!target_is_empty_id_placeholder)
+        .then_some(target_canonical)
+        .flatten();
+    let foreign_pins = target_is_empty_id_placeholder
+        .then_some(foreign_pinned_native_ids)
+        .flatten();
+    queue
+        .iter()
+        .filter(|item| {
+            crate::item_matches_adapter_with_unscoped(item, expected_adapter, allow_unscoped)
+                && crate::queued_item_applies_to_target_with_foreign_pins(
+                    item,
+                    expected_adapter,
+                    effective_canonical,
+                    target_persona,
+                    target_is_empty_id_placeholder,
+                    foreign_pins,
+                )
         })
         .cloned()
         .collect()
@@ -9005,8 +9175,17 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                 claim.finish();
                 let has_collision = queue_has_multi_adapter_items(&current_queue)
                     || queue_has_multi_adapter_items(&queue);
-                let filtered =
-                    filter_queue_for_adapter(&queue, claimed.item_adapter(), has_collision);
+                let filtered = filter_queue_for_destination(
+                    &queue,
+                    claimed.item_adapter(),
+                    has_collision,
+                    claimed
+                        .explicit_pinned_destination()
+                        .or(Some(claimed.session_id.as_str())),
+                    claimed.item_owner_persona(),
+                    claimed.empty_id_placeholder,
+                    None,
+                );
                 let broadcast_session = broadcast_queue_session_id(
                     &claimed.session_id,
                     claimed.item_adapter(),
@@ -9093,29 +9272,54 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
         }
         let mut files = TranscriptReads::default();
         let prompt_id = head.id.clone();
+        let live_concrete_persona = (!head.empty_id_placeholder)
+            .then(|| {
+                live_concrete_route_persona(
+                    &saved_routes,
+                    &sessions,
+                    expected_adapter.as_deref(),
+                    &canonical_id,
+                )
+            })
+            .flatten();
+        let active_target_persona = if head.empty_id_placeholder {
+            head.item_owner_persona()
+        } else {
+            live_concrete_persona
+        };
+        let foreign_pinned_native_ids = head.empty_id_placeholder.then(|| {
+            foreign_concrete_native_ids_for_placeholder(
+                &saved_routes,
+                &snap,
+                expected_adapter.as_deref(),
+                head.item_owner_persona(),
+            )
+        });
         let target_for_queue = (!head.empty_id_placeholder || session_id != canonical_id)
             .then_some(canonical_id.as_str());
         if current_queue
             .iter()
             .find(|item| {
-                crate::queued_item_applies_to_target(
+                crate::queued_item_applies_to_target_with_foreign_pins(
                     item,
                     expected_adapter.as_deref(),
                     target_for_queue,
-                    head.item_owner_persona(),
+                    active_target_persona,
                     head.empty_id_placeholder,
+                    foreign_pinned_native_ids.as_ref(),
                 )
             })
             .is_none_or(|item| item.id != prompt_id)
         {
             continue;
         }
-        if !state.is_oldest_queue_head_among_for_adapter(
+        if !state.is_oldest_queue_head_among_for_adapter_with_foreign_pins(
             &sibling_keys,
             expected_adapter.as_deref(),
             Some(&canonical_id),
             head.empty_id_placeholder,
-            head.item_owner_persona(),
+            active_target_persona,
+            foreign_pinned_native_ids.as_ref(),
             &prompt_id,
         ) {
             continue;
@@ -9179,10 +9383,18 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                 );
                 claim.finish();
                 let item_adapter = item.item_adapter().or(expected_adapter.as_deref());
-                let filtered = filter_queue_for_adapter(
+                let filtered = filter_queue_for_destination(
                     &queue,
                     item_adapter,
                     has_collision || queue_has_multi_adapter_items(&queue),
+                    Some(&canonical_id),
+                    if item.empty_id_placeholder {
+                        item.item_owner_persona()
+                    } else {
+                        active_target_persona
+                    },
+                    item.empty_id_placeholder,
+                    foreign_pinned_native_ids.as_ref(),
                 );
                 let broadcast_session = broadcast_queue_session_id(
                     &item.session_id,
@@ -9314,10 +9526,18 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                     event["queue"] = json!(view.queue);
                 } else {
                     let raw_queue = state.session_queue(&session_id);
-                    let filtered = filter_queue_for_adapter(
+                    let filtered = filter_queue_for_destination(
                         &raw_queue,
                         item_adapter,
                         has_collision || queue_has_multi_adapter_items(&raw_queue),
+                        Some(&canonical_id),
+                        if held.empty_id_placeholder {
+                            held.item_owner_persona()
+                        } else {
+                            active_target_persona
+                        },
+                        held.empty_id_placeholder,
+                        foreign_pinned_native_ids.as_ref(),
                     );
                     let broadcast_session = broadcast_queue_session_id(
                         &session_id,
@@ -9372,13 +9592,17 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
             expected_adapter.as_deref(),
             !has_collision,
             crate::FlightLane::for_placeholder(canonical_is_empty_id_placeholder),
-            head.item_owner_persona(),
+            if canonical_is_empty_id_placeholder {
+                head.item_owner_persona()
+            } else {
+                active_target_persona
+            },
         );
         let placeholder_for_canonical = head.empty_id_placeholder
             || head.pinned_native_id.as_deref() == Some(canonical_id.as_str());
         let canonical_is_concrete = crate::is_concrete_native_target_with_route_proof(
             expected_adapter.as_deref(),
-            head.persona.as_deref(),
+            active_target_persona,
             &canonical_id,
             confirmed_concrete_route,
         );
@@ -9388,14 +9612,14 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                 &canonical_id,
                 turns.as_deref(),
                 expected_adapter.as_deref(),
-                head.item_owner_persona(),
+                active_target_persona,
             )
         } else {
             false
         };
         let persona_placeholder_busy = if !canonical_is_empty_id_placeholder {
             state.reconcile_persona_placeholder_flights_for_adapter(
-                head.persona.as_deref(),
+                active_target_persona,
                 &canonical_id,
                 turns.as_deref(),
                 expected_adapter.as_deref(),
@@ -9437,7 +9661,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
         }
         let claimed = (!session_busy)
             .then(|| {
-                state.claim_queued_for_dispatch_with_siblings(
+                state.claim_queued_for_dispatch_with_siblings_for_persona(
                     &canonical_id,
                     &session_id,
                     codex_legacy,
@@ -9445,6 +9669,8 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                     expected_adapter.as_deref(),
                     &prompt_id,
                     true,
+                    crate::ClaimConcretePersona::Resolved(live_concrete_persona),
+                    foreign_pinned_native_ids.as_ref(),
                 )
             })
             .flatten();
@@ -9466,9 +9692,14 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
             } else {
                 canonical_id.as_str()
             };
+            let dispatch_persona = if item.empty_id_placeholder {
+                item.persona.as_deref()
+            } else {
+                live_concrete_persona.or(item.persona.as_deref())
+            };
             let delivery_res = dispatch_queued_operator_prompt_with_intent_for_session(
                 state,
-                item.persona.as_deref(),
+                dispatch_persona,
                 dispatch_session_id,
                 &item.by,
                 &item.effective_body,
@@ -9647,12 +9878,22 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                 state.codex_queue_view_for_collision(native, legacy, has_collision)
             });
             let item_adapter = item.item_adapter().or(expected_adapter.as_deref());
-            let filtered_queue = filter_queue_for_adapter(
+            let filtered_queue = filter_queue_for_destination(
                 paired
                     .as_ref()
                     .map_or(completed_queue.as_slice(), |view| view.queue.as_slice()),
                 item_adapter,
                 has_collision || queue_has_multi_adapter_items(&completed_queue),
+                Some(flight_session_id),
+                if is_placeholder_flight {
+                    item.item_owner_persona()
+                } else {
+                    live_concrete_persona.or_else(|| item.item_owner_persona())
+                },
+                is_placeholder_flight,
+                is_placeholder_flight
+                    .then_some(foreign_pinned_native_ids.as_ref())
+                    .flatten(),
             );
             let queue = filtered_queue.as_slice();
             let event_session = pair
@@ -9778,6 +10019,7 @@ fn handle_post_queued_prompt_send_now(
         has_multi_adapter_collision,
         mut confirmed_concrete_route,
         is_empty_id_placeholder,
+        foreign_pinned_native_ids,
     } = if let Some(item) = pinned.as_ref() {
         let pinned_canonical = item
             .claude_binding
@@ -9828,6 +10070,7 @@ fn handle_post_queued_prompt_send_now(
             has_multi_adapter_collision: collision || raw_ambiguous,
             confirmed_concrete_route: false,
             is_empty_id_placeholder: item.empty_id_placeholder,
+            foreign_pinned_native_ids: BTreeSet::new(),
         }
     } else {
         match state.prompt_queue_target(raw_session_id) {
@@ -9874,6 +10117,7 @@ fn handle_post_queued_prompt_send_now(
                     has_multi_adapter_collision: has_collision || raw_ambiguous,
                     confirmed_concrete_route: false,
                     is_empty_id_placeholder: false,
+                    foreign_pinned_native_ids: BTreeSet::new(),
                 }
             }
             Ok(None) => resolve_queued_prompt_target(state, raw_session_id),
@@ -9889,11 +10133,14 @@ fn handle_post_queued_prompt_send_now(
     let address_legacy = codex_legacy
         .as_deref()
         .filter(|legacy| is_exact_codex_queue_request(&canonical_id, legacy, raw_session_id));
+    let foreign_pins =
+        (!foreign_pinned_native_ids.is_empty()).then_some(&foreign_pinned_native_ids);
     let initial_scope = crate::QueueDestinationScope {
         canonical_id: Some(canonical_id.as_str()),
         owner_persona: matched_persona.as_deref(),
         is_empty_id_placeholder,
         confirmed_concrete_route,
+        foreign_pinned_native_ids: foreign_pins,
     };
     let queued_item = state.find_queued_prompt(
         &canonical_id,
@@ -10037,6 +10284,9 @@ fn handle_post_queued_prompt_send_now(
             owner_persona: matched_persona.as_deref(),
             is_empty_id_placeholder: !confirmed_concrete_route && is_empty_id_placeholder,
             confirmed_concrete_route,
+            foreign_pinned_native_ids: (!confirmed_concrete_route)
+                .then_some(foreign_pins)
+                .flatten(),
         };
         if authority.is_owner()
             && state
@@ -10095,9 +10345,17 @@ fn handle_post_queued_prompt_send_now(
     } else {
         retry_on_transient_busy(|| {
             codex_evidence.reset_attempt();
+            let dispatch_persona = if !item.empty_id_placeholder && confirmed_concrete_route {
+                matched_persona
+                    .as_deref()
+                    .or(item.persona.as_deref())
+                    .or(target_persona.as_deref())
+            } else {
+                item.persona.as_deref().or(target_persona.as_deref())
+            };
             dispatch_queued_operator_prompt_with_intent_for_session(
                 state,
-                item.persona.as_deref().or(target_persona.as_deref()),
+                dispatch_persona,
                 dispatch_session_id,
                 &item.by,
                 &item.effective_body,
@@ -10268,6 +10526,9 @@ fn handle_post_queued_prompt_send_now(
         owner_persona: matched_persona.as_deref(),
         is_empty_id_placeholder: !confirmed_concrete_route && is_empty_id_placeholder,
         confirmed_concrete_route,
+        foreign_pinned_native_ids: (!confirmed_concrete_route)
+            .then_some(foreign_pins)
+            .flatten(),
     };
     let filtered_queue = filter_queue_for_request(
         paired
@@ -10372,6 +10633,7 @@ fn handle_patch_queued_prompt(
         has_multi_adapter_collision,
         confirmed_concrete_route,
         is_empty_id_placeholder,
+        foreign_pinned_native_ids,
     } = resolve_queued_prompt_target(state, raw_session_id);
     if expected_adapter.is_ambiguous() {
         return ambiguous_session_queue_refusal();
@@ -10385,6 +10647,8 @@ fn handle_patch_queued_prompt(
         owner_persona: matched_persona.as_deref(),
         is_empty_id_placeholder,
         confirmed_concrete_route,
+        foreign_pinned_native_ids: (!foreign_pinned_native_ids.is_empty())
+            .then_some(&foreign_pinned_native_ids),
     };
     let queued_item = state.find_queued_prompt(
         &canonical_id,
@@ -10509,6 +10773,7 @@ fn handle_delete_queued_prompt(
         has_multi_adapter_collision,
         confirmed_concrete_route,
         is_empty_id_placeholder,
+        foreign_pinned_native_ids,
     } = if raw_antigravity {
         ResolvedQueuedTarget {
             canonical_id: raw_session_id.to_owned(),
@@ -10520,6 +10785,7 @@ fn handle_delete_queued_prompt(
             has_multi_adapter_collision: false,
             confirmed_concrete_route: false,
             is_empty_id_placeholder: false,
+            foreign_pinned_native_ids: BTreeSet::new(),
         }
     } else {
         resolve_queued_prompt_target(state, raw_session_id)
@@ -10543,6 +10809,8 @@ fn handle_delete_queued_prompt(
         owner_persona: matched_persona.as_deref(),
         is_empty_id_placeholder,
         confirmed_concrete_route,
+        foreign_pinned_native_ids: (!foreign_pinned_native_ids.is_empty())
+            .then_some(&foreign_pinned_native_ids),
     };
     let queued_item = if ambiguous_unscoped_delete {
         let Some(item) = state.find_unscoped_queued_prompt(raw_trimmed, prompt_id) else {
@@ -10786,15 +11054,24 @@ fn operator_prompt_queued(
     queue: &[crate::QueuedOperatorPrompt],
     codex_legacy: Option<&str>,
     has_collision: bool,
+    foreign_pinned_native_ids: Option<&BTreeSet<String>>,
 ) -> HttpResponse {
     let paired = codex_legacy.map(|legacy| {
         state.codex_queue_view_for_collision(&item.session_id, legacy, has_collision)
     });
     let raw_multi_adapter = queue_has_multi_adapter_items(queue);
-    let filtered_queue = filter_queue_for_adapter(
+    let target_canonical = (!item.empty_id_placeholder).then(|| {
+        item.explicit_pinned_destination()
+            .unwrap_or(item.session_id.as_str())
+    });
+    let filtered_queue = filter_queue_for_destination(
         paired.as_ref().map_or(queue, |view| view.queue.as_slice()),
         item.item_adapter(),
         has_collision || raw_multi_adapter,
+        target_canonical,
+        item.item_owner_persona(),
+        item.empty_id_placeholder,
+        foreign_pinned_native_ids,
     );
     let queue = filtered_queue.as_slice();
     let unconfirmed = state.session_in_flight_unconfirmed_for_adapter_in_lane(
@@ -11480,6 +11757,18 @@ fn handle_post_session_prompt(
     if let Some(hook) = BEFORE_PROMPT_ADMISSION.with(|hook| hook.borrow_mut().take()) {
         hook();
     }
+    let foreign_pinned_native_ids = target_empty_id_placeholder
+        .then(|| {
+            routes.as_ref().map(|table| {
+                foreign_concrete_native_ids_for_placeholder(
+                    table,
+                    &snap,
+                    expected_adapter.as_deref(),
+                    target_persona.as_deref(),
+                )
+            })
+        })
+        .flatten();
     let admit = |activity| {
         let raw_key = qualified_antigravity_persona.unwrap_or(session_id);
         let sibling_keys = matching_sibling_queued_keys(
@@ -11491,7 +11780,7 @@ fn handle_post_session_prompt(
             expected_adapter.as_deref(),
         );
         let sibling_refs: Vec<&str> = sibling_keys.iter().map(String::as_str).collect();
-        state.admit_direct_prompt_with_codex_alias(
+        state.admit_direct_prompt_with_codex_alias_and_foreign_pins(
             &canonical_session_id,
             raw_key,
             codex_legacy,
@@ -11502,6 +11791,7 @@ fn handle_post_session_prompt(
             payload.send_now,
             activity,
             input.clone(),
+            foreign_pinned_native_ids.as_ref(),
         )
     };
     // A busy qualified prompt may only enqueue while its registration is current.
@@ -11552,7 +11842,14 @@ fn handle_post_session_prompt(
             return direct_prompt_queue_refusal(&canonical_session_id, error);
         }
         crate::DirectPromptDecision::Queued(item, queue) => {
-            return operator_prompt_queued(state, &item, &queue, codex_legacy, has_collision);
+            return operator_prompt_queued(
+                state,
+                &item,
+                &queue,
+                codex_legacy,
+                has_collision,
+                foreign_pinned_native_ids.as_ref(),
+            );
         }
     };
 
@@ -11611,7 +11908,7 @@ fn handle_post_session_prompt(
         return match deferred {
             Ok((item, queue)) => {
                 let legacy = format!("{}{thread}", codex_route::LEGACY_SESSION_ID_PREFIX);
-                operator_prompt_queued(state, &item, &queue, Some(&legacy), has_collision)
+                operator_prompt_queued(state, &item, &queue, Some(&legacy), has_collision, None)
             }
             Err(error) => {
                 cleanup_undelivered_attachments();
@@ -11630,7 +11927,9 @@ fn handle_post_session_prompt(
         let parked = claim.park_claude_prompt(input, reason.clone(), stream.clone());
         claim.finish();
         return match parked {
-            Ok((item, queue)) => operator_prompt_queued(state, &item, &queue, None, has_collision),
+            Ok((item, queue)) => {
+                operator_prompt_queued(state, &item, &queue, None, has_collision, None)
+            }
             Err(error) => {
                 cleanup_undelivered_attachments();
                 direct_prompt_queue_refusal(&canonical_session_id, error)
@@ -11754,10 +12053,16 @@ fn handle_post_session_prompt(
         (view.queue, view.in_flight_unconfirmed)
     } else {
         (
-            filter_queue_for_adapter(
+            filter_queue_for_destination(
                 &state.session_queue(&canonical_session_id),
                 expected_adapter.as_deref(),
                 has_collision,
+                Some(flight_session_id),
+                target_persona.as_deref(),
+                is_placeholder_flight,
+                is_placeholder_flight
+                    .then_some(foreign_pinned_native_ids.as_ref())
+                    .flatten(),
             ),
             state.session_in_flight_unconfirmed_for_adapter_in_lane(
                 flight_session_id,

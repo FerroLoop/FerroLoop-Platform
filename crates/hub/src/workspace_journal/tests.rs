@@ -16390,3 +16390,977 @@ fn check_766_concrete_interrupt_preserves_unrelated_placeholder_concrete_id_and_
         );
     }
 }
+
+#[test]
+fn check_766_pinned_rename_fresh_placeholder_isolation_and_send_now_merge() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let write_routes = |hub: &HubState, entries: &[(&str, &str)]| {
+        let path = hub.route_files().primary();
+        let mut table = RouteTable::default();
+        for (name, id) in entries {
+            table.upsert_explicit_with_meta(
+                name,
+                VendorRoute::Muse {
+                    session_id: (*id).into(),
+                    cwd: hub.config.home_override.clone(),
+                    tmux_target: Some(format!("{name}:muse")),
+                    tmux_pane: Some("%9".into()),
+                },
+                stamp::now(),
+                Some(format!("muse:{name}")),
+                None,
+                false,
+            );
+        }
+        table.save(Some(&path)).unwrap();
+        crate::discovery::invalidate_route_discovery_cache();
+    };
+
+    // Part A: `ada` pins `"" -> native_id` (both OTHER and colliding `"muse-ada"`), renames to
+    // `beta`, and fresh `ada` registers `""`. Fresh `ada` interrupt, queue read, unconfirmed row
+    // delete, and ordinary POST must neither drop nor block on `beta`'s pinned flight; `beta`
+    // stays busy until `native_id` grows idle.
+    for native_id in [OTHER, "muse-ada"] {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        let _d = api::stub_direct_delivery_success();
+        let _q = api::stub_queued_delivery_success();
+        api::reset_direct_delivery_calls();
+        api::reset_queued_delivery_calls();
+
+        write_routes(&hub, &[("ada", "")]);
+        assert_eq!(post(&hub, "muse:ada", false, false)["delivered"], true);
+
+        write_routes(&hub, &[("ada", native_id)]);
+        let pin_q = handle_http_request(
+            &hub,
+            &extra_owner_req("GET", "/api/v1/sessions/muse:ada/queue"),
+        )
+        .json_value()
+        .unwrap();
+        assert_eq!(pin_q["is_busy"], true, "{native_id}: {pin_q}");
+
+        write_routes(&hub, &[("beta", native_id), ("ada", "")]);
+
+        // 1) POST /muse:ada/interrupt must NOT drop beta's pinned placeholder flight.
+        let int_ada = handle_http_request(
+            &hub,
+            &extra_owner_req("POST", "/api/v1/sessions/muse:ada/interrupt")
+                .with_json_body(&json!({})),
+        );
+        assert_eq!(
+            int_ada.status,
+            200,
+            "{native_id}: {:?}",
+            int_ada.json_value()
+        );
+        {
+            let guard = hub.prompt_queues.lock().unwrap();
+            let pinned = guard
+                .in_flight
+                .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Placeholder)
+                .expect("fresh ada interrupt must preserve beta's pinned placeholder flight");
+            assert_eq!(pinned.origin.placeholder_first_native(), Some(native_id));
+        }
+
+        // 2) GET /muse:ada/queue must report fresh ada as NOT busy behind beta's pinned flight.
+        let ada_q = handle_http_request(
+            &hub,
+            &extra_owner_req("GET", "/api/v1/sessions/muse:ada/queue"),
+        )
+        .json_value()
+        .unwrap();
+        assert_eq!(
+            ada_q["is_busy"], false,
+            "{native_id}: fresh ada must not appear busy behind beta's pinned flight: {ada_q}"
+        );
+
+        // 3) Deleting an unconfirmed placeholder row for fresh ada must NOT unwind beta's pinned
+        //    placeholder flight.
+        let unconfirmed_id = {
+            let mut guard = hub.prompt_queues.lock().unwrap();
+            let (mut item, _) = guard
+                .enqueue_direct_prompt(
+                    "muse-ada",
+                    crate::DirectPromptInput {
+                        queue_target: None,
+                        claude_terminal: false,
+                        claude_binding: None,
+                        intended_vendor: Some("muse".into()),
+                        empty_id_placeholder: true,
+                        pinned_native_session: false,
+                        intended_codex_thread_id: None,
+                        codex_registration: None,
+                        persona: Some("ada".into()),
+                        prompt: "fresh ada unconfirmed".into(),
+                        effective_body: "fresh ada unconfirmed".into(),
+                        by: "owner".into(),
+                        attachments: vec![],
+                    },
+                    None,
+                    None,
+                )
+                .ok()
+                .expect("enqueue fresh ada placeholder row");
+            item.delivery_state = crate::QueuedDeliveryState::Unconfirmed;
+            let row = guard
+                .queues
+                .get_mut("muse-ada")
+                .unwrap()
+                .iter_mut()
+                .find(|r| r.id == item.id)
+                .unwrap();
+            row.delivery_state = crate::QueuedDeliveryState::Unconfirmed;
+            assert!(guard.checkpoint());
+            if let Some(flight) = guard.in_flight.get_exact_key_mut(&(
+                "muse-ada".into(),
+                Some("muse".into()),
+                crate::FlightLane::Placeholder,
+            )) {
+                flight.require_observed_completion = true;
+                flight.unwind_queue_keys = Some(("muse-ada".into(), "muse-ada".into()));
+            }
+            item.id
+        };
+        let del = handle_http_request(
+            &hub,
+            &extra_owner_req(
+                "DELETE",
+                &format!("/api/v1/sessions/muse:ada/queue/{unconfirmed_id}"),
+            ),
+        );
+        assert_eq!(del.status, 200, "{native_id}: {:?}", del.json_value());
+        {
+            let mut guard = hub.prompt_queues.lock().unwrap();
+            let flight = guard
+                .in_flight
+                .get_exact_key_mut(&(
+                    "muse-ada".into(),
+                    Some("muse".into()),
+                    crate::FlightLane::Placeholder,
+                ))
+                .expect("deleting fresh ada unconfirmed row must NOT unwind beta's pinned flight");
+            assert_eq!(flight.origin.placeholder_first_native(), Some(native_id));
+            // Restore clean completion flags for step 4's idle-growth control check.
+            flight.require_observed_completion = false;
+            flight.unwind_queue_keys = None;
+        }
+
+        // 4) Ordinary POST /muse:ada/prompt must deliver directly (not block behind beta's pinned
+        //    flight), promoting beta's flight to Concrete on `native_id` while beta stays busy
+        //    until `native_id` grows idle.
+        let ada_send = post(&hub, "muse:ada", false, false);
+        assert_eq!(
+            ada_send["delivered"], true,
+            "{native_id}: fresh ada ordinary POST must deliver: {ada_send}"
+        );
+        assert_eq!(ada_send["queued"], false, "{native_id}: {ada_send}");
+        assert_eq!(api::direct_delivery_calls(), 2, "{native_id}");
+        {
+            let guard = hub.prompt_queues.lock().unwrap();
+            assert!(
+                guard
+                    .in_flight
+                    .get_in_lane(native_id, Some("muse"), crate::FlightLane::Concrete)
+                    .is_some(),
+                "{native_id}: beta's pinned flight must promote to Concrete on {native_id}"
+            );
+            let fresh_flight = guard
+                .in_flight
+                .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Placeholder)
+                .expect("fresh ada must hold its own unpinned placeholder flight");
+            assert_eq!(fresh_flight.origin.placeholder_first_native(), None);
+        }
+
+        let beta_q = post(&hub, "muse:beta", false, false);
+        assert_eq!(
+            beta_q["queued"], true,
+            "{native_id}: beta must remain busy until {native_id} grows idle: {beta_q}"
+        );
+        extra_write_idle_muse_transcript(tmp.path(), native_id);
+        let beta_after_idle = handle_http_request(
+            &hub,
+            &extra_owner_req("GET", "/api/v1/sessions/muse:beta/queue"),
+        )
+        .json_value()
+        .unwrap();
+        assert_eq!(
+            api::queued_delivery_calls(),
+            1,
+            "{native_id}: beta's queued prompt must drain once {native_id} grows idle: {beta_after_idle}"
+        );
+        {
+            let guard = hub.prompt_queues.lock().unwrap();
+            assert!(
+                guard
+                    .in_flight
+                    .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Placeholder)
+                    .is_some(),
+                "{native_id}: beta's idle growth must preserve fresh ada's placeholder flight"
+            );
+        }
+    }
+
+    // Part B (Finding #4): `ada` pins `"" -> OTHER` with dispatch uncertainty, renames to `beta`,
+    // and `beta` dispatches `send_now` on `OTHER`. `("muse-ada", Placeholder)` must be removed
+    // and merged into `(OTHER, Concrete)` via `merge_promoted_flight_into`, preserving uncertainty.
+    {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        let _d = api::stub_direct_delivery_success();
+        api::reset_direct_delivery_calls();
+
+        write_routes(&hub, &[("ada", "")]);
+        {
+            let decision = hub.admit_direct_prompt_with_codex_alias(
+                "muse-ada",
+                "muse:ada",
+                None,
+                &[],
+                Some("muse"),
+                false,
+                false,
+                false,
+                crate::DirectPromptActivity::Idle,
+                crate::DirectPromptInput {
+                    queue_target: None,
+                    claude_terminal: false,
+                    claude_binding: None,
+                    intended_vendor: Some("muse".into()),
+                    empty_id_placeholder: true,
+                    pinned_native_session: false,
+                    intended_codex_thread_id: None,
+                    codex_registration: None,
+                    persona: Some("ada".into()),
+                    prompt: "unwound placeholder".into(),
+                    effective_body: "unwound placeholder".into(),
+                    by: "owner".into(),
+                    attachments: vec![],
+                },
+            );
+            let crate::DirectPromptDecision::Dispatch(claim) = decision else {
+                panic!("empty-id ada admission must dispatch");
+            };
+            drop(claim);
+        }
+        write_routes(&hub, &[("ada", OTHER)]);
+        let pin_q = handle_http_request(
+            &hub,
+            &extra_owner_req("GET", "/api/v1/sessions/muse:ada/queue"),
+        )
+        .json_value()
+        .unwrap();
+        assert_eq!(pin_q["is_busy"], true, "{pin_q}");
+        {
+            let guard = hub.prompt_queues.lock().unwrap();
+            let pinned = guard
+                .in_flight
+                .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Placeholder)
+                .expect("pinned placeholder must exist before rename");
+            assert_eq!(pinned.origin.placeholder_first_native(), Some(OTHER));
+            assert!(pinned.require_observed_completion);
+        }
+
+        write_routes(&hub, &[("beta", OTHER), ("ada", "")]);
+        let beta_send_now = post(&hub, "muse:beta", true, false);
+        assert_eq!(beta_send_now["delivered"], true, "{beta_send_now}");
+        {
+            let guard = hub.prompt_queues.lock().unwrap();
+            assert!(
+                guard
+                    .in_flight
+                    .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Placeholder)
+                    .is_none(),
+                "beta send_now on OTHER must promote and remove pinned (muse-ada, Placeholder)"
+            );
+            let concrete = guard
+                .in_flight
+                .get_in_lane(OTHER, Some("muse"), crate::FlightLane::Concrete)
+                .expect("beta send_now must merge pinned flight into (OTHER, Concrete)");
+            assert!(concrete.origin.is_concrete());
+            assert!(
+                concrete.require_observed_completion && concrete.unknown_overridden,
+                "merged flight must preserve uncertainty (require_observed_completion={}, unknown_overridden={})",
+                concrete.require_observed_completion,
+                concrete.unknown_overridden
+            );
+        }
+        // Non-vacuous control: idle growth on OTHER cannot clear the merged uncertain flight.
+        extra_write_idle_muse_transcript(tmp.path(), OTHER);
+        let after_idle = handle_http_request(
+            &hub,
+            &extra_owner_req("GET", "/api/v1/sessions/muse:beta/queue"),
+        )
+        .json_value()
+        .unwrap();
+        assert_eq!(after_idle["is_busy"], true, "{after_idle}");
+        assert_eq!(after_idle["in_flight_unconfirmed"], true, "{after_idle}");
+    }
+}
+
+#[test]
+fn check_766_concrete_drain_after_rename_preserves_fresh_placeholder_flight() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let write_routes = |entries: &[(&str, &str)]| {
+        let path = hub.route_files().primary();
+        let mut table = RouteTable::default();
+        for (name, id) in entries {
+            table.upsert_explicit_with_meta(
+                name,
+                VendorRoute::Muse {
+                    session_id: (*id).into(),
+                    cwd: hub.config.home_override.clone(),
+                    tmux_target: Some(format!("{name}:muse")),
+                    tmux_pane: Some("%9".into()),
+                },
+                stamp::now(),
+                Some(format!("muse:{name}")),
+                None,
+                false,
+            );
+        }
+        table.save(Some(&path)).unwrap();
+        crate::discovery::invalidate_route_discovery_cache();
+    };
+
+    let _d = api::stub_direct_delivery_success();
+    let _q = api::stub_queued_delivery_success();
+    api::reset_direct_delivery_calls();
+    api::reset_queued_delivery_calls();
+
+    // Concrete `ada` on OTHER delivers p1 and queues p2 (`!empty_id_placeholder`, `persona = ada`).
+    write_routes(&[("ada", OTHER)]);
+    extra_write_idle_muse_transcript(tmp.path(), OTHER);
+    assert_eq!(post(&hub, "muse:ada", false, false)["delivered"], true);
+    let p2 = post(&hub, "muse:ada", false, false);
+    assert_eq!(p2["queued"], true, "{p2}");
+    assert_eq!(hub.session_queue(OTHER).len(), 1);
+    assert!(!hub.session_queue(OTHER)[0].empty_id_placeholder);
+    assert_eq!(hub.session_queue(OTHER)[0].persona.as_deref(), Some("ada"));
+
+    // `ada` renames to `beta` (OTHER), and fresh `ada` ("") starts an active placeholder flight on
+    // `"muse-ada"`.
+    write_routes(&[("beta", OTHER), ("ada", "")]);
+    let fresh_ada = post(&hub, "muse:ada", false, false);
+    assert_eq!(fresh_ada["delivered"], true, "{fresh_ada}");
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        let ph = guard
+            .in_flight
+            .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Placeholder)
+            .expect("fresh ada must have an active placeholder flight");
+        assert_eq!(ph.origin.owner_persona(), Some("ada"));
+        assert_eq!(ph.origin.placeholder_first_native(), None);
+    }
+
+    // OTHER grows idle (new user+assistant turn beyond p1's baseline). Draining p2 must deliver p2
+    // on OTHER WITHOUT pinning or deleting fresh `ada`'s active placeholder flight!
+    let other_path = ferrohost_muse_route_evidence::default_transcript_path(tmp.path(), OTHER);
+    let grown = concat!(
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"muse question\"}}\n",
+        "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"muse answer\"}}\n",
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"follow-up\"}}\n",
+        "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"done\"}}\n",
+    );
+    fs::write(&other_path, grown).unwrap();
+    api::drain_ready_session_queues(&hub);
+
+    assert_eq!(
+        api::queued_delivery_calls(),
+        1,
+        "p2 must drain on OTHER without blocking on fresh ada's placeholder flight"
+    );
+    assert!(
+        hub.session_queue(OTHER).is_empty(),
+        "OTHER queue must be drained"
+    );
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        let ph = guard
+            .in_flight
+            .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Placeholder)
+            .expect("draining renamed concrete p2 must NOT delete fresh ada's placeholder flight");
+        assert_eq!(ph.origin.owner_persona(), Some("ada"));
+        assert_eq!(
+            ph.origin.placeholder_first_native(),
+            None,
+            "draining renamed concrete p2 must NOT pin fresh ada's placeholder flight to OTHER"
+        );
+    }
+    let ada_queue = handle_http_request(
+        &hub,
+        &extra_owner_req("GET", "/api/v1/sessions/muse:ada/queue"),
+    )
+    .json_value()
+    .unwrap();
+    assert_eq!(
+        ada_queue["is_busy"], true,
+        "fresh ada must remain busy on its untouched placeholder flight: {ada_queue}"
+    );
+}
+
+#[test]
+fn resolution_766_queue_isolation_broadcasts_and_renamed_concrete_placeholder() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let write_routes = |hub: &HubState, entries: &[(&str, &str)]| {
+        let path = hub.route_files().primary();
+        let mut table = RouteTable::default();
+        for (name, id) in entries {
+            table.upsert_explicit_with_meta(
+                name,
+                VendorRoute::Muse {
+                    session_id: (*id).into(),
+                    cwd: hub.config.home_override.clone(),
+                    tmux_target: Some(format!("{name}:muse")),
+                    tmux_pane: Some("%9".into()),
+                },
+                stamp::now(),
+                Some(format!("muse:{name}")),
+                None,
+                false,
+            );
+        }
+        table.save(Some(&path)).unwrap();
+        crate::discovery::invalidate_route_discovery_cache();
+    };
+    let drain_frames =
+        |rx: &mut tokio::sync::broadcast::Receiver<crate::HubWsFrame>| -> Vec<crate::HubWsFrame> {
+            let mut out = Vec::new();
+            while let Ok(frame) = rx.try_recv() {
+                out.push(frame);
+            }
+            out
+        };
+
+    // Part A: `ada` ("") + `lyra` ("muse-ada") — direct POST, queued POST, and drain broadcasts
+    // must never leak the other lane's queued rows in either HTTP responses or WebSocket events.
+    {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        let _d = api::stub_direct_delivery_success();
+        let _q = api::stub_queued_delivery_success();
+        api::reset_direct_delivery_calls();
+        api::reset_queued_delivery_calls();
+
+        write_routes(&hub, &[("ada", ""), ("lyra", "muse-ada")]);
+        extra_write_idle_muse_transcript(tmp.path(), "muse-ada");
+        assert_eq!(post(&hub, "muse:lyra", false, false)["delivered"], true);
+        let lyra_q1 = post(&hub, "muse:lyra", false, false);
+        assert_eq!(lyra_q1["queued"], true, "{lyra_q1}");
+        let lyra_pid1 = lyra_q1["prompt_id"].as_str().unwrap().to_owned();
+
+        let mut frames = hub.subscribe();
+        // Direct POST /muse:ada/prompt must not leak lyra_pid1 in response or WS broadcast.
+        let ada_direct = post(&hub, "muse:ada", false, false);
+        assert_eq!(ada_direct["delivered"], true, "{ada_direct}");
+        assert!(
+            !ada_direct["queue"].to_string().contains(&lyra_pid1),
+            "direct POST /muse:ada/prompt response leaked lyra row: {ada_direct}"
+        );
+        let direct_frames = drain_frames(&mut frames);
+        assert!(
+            direct_frames.iter().any(|f| f.event == "prompt_sent"),
+            "expected prompt_sent frame for direct ada dispatch"
+        );
+        for frame in &direct_frames {
+            assert!(
+                !frame.data.to_string().contains(&lyra_pid1),
+                "direct POST /muse:ada/prompt WS frame leaked lyra row: {frame:?}"
+            );
+        }
+
+        // Queued POST /muse:ada/prompt must include ada_pid and exclude lyra_pid1 in response & WS.
+        let ada_queued = post(&hub, "muse:ada", false, false);
+        assert_eq!(ada_queued["queued"], true, "{ada_queued}");
+        let ada_pid = ada_queued["prompt_id"].as_str().unwrap().to_owned();
+        assert!(ada_queued["queue"].to_string().contains(&ada_pid));
+        assert!(
+            !ada_queued["queue"].to_string().contains(&lyra_pid1),
+            "queued POST /muse:ada/prompt response leaked lyra row: {ada_queued}"
+        );
+        let ada_q_frames = drain_frames(&mut frames);
+        assert!(ada_q_frames.iter().any(|f| f.event == "queue_updated"));
+        for frame in &ada_q_frames {
+            assert!(
+                !frame.data.to_string().contains(&lyra_pid1),
+                "queued POST /muse:ada/prompt WS frame leaked lyra row: {frame:?}"
+            );
+        }
+
+        // Reverse: queued POST /muse:lyra/prompt must exclude ada_pid in response & WS.
+        let lyra_q2 = post(&hub, "muse:lyra", false, false);
+        assert_eq!(lyra_q2["queued"], true, "{lyra_q2}");
+        let lyra_pid2 = lyra_q2["prompt_id"].as_str().unwrap().to_owned();
+        assert!(lyra_q2["queue"].to_string().contains(&lyra_pid1));
+        assert!(lyra_q2["queue"].to_string().contains(&lyra_pid2));
+        assert!(
+            !lyra_q2["queue"].to_string().contains(&ada_pid),
+            "queued POST /muse:lyra/prompt response leaked ada row: {lyra_q2}"
+        );
+        let lyra_q_frames = drain_frames(&mut frames);
+        assert!(lyra_q_frames.iter().any(|f| f.event == "queue_updated"));
+        for frame in &lyra_q_frames {
+            assert!(
+                !frame.data.to_string().contains(&ada_pid),
+                "queued POST /muse:lyra/prompt WS frame leaked ada row: {frame:?}"
+            );
+        }
+
+        // Drain broadcast for lyra must include remaining lyra_pid2 and exclude ada_pid.
+        let muse_ada_path =
+            ferrohost_muse_route_evidence::default_transcript_path(tmp.path(), "muse-ada");
+        let grown = concat!(
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"muse question\"}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"muse answer\"}}\n",
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"turn 2\"}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"done 2\"}}\n",
+        );
+        fs::write(&muse_ada_path, grown).unwrap();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(api::queued_delivery_calls(), 1);
+        let drain_ws = drain_frames(&mut frames);
+        assert!(drain_ws.iter().any(|f| f.event == "prompt_sent"));
+        assert!(drain_ws.iter().any(|f| f.event == "queue_updated"));
+        for frame in &drain_ws {
+            assert!(
+                !frame.data.to_string().contains(&ada_pid),
+                "lyra drain WS frame leaked ada placeholder row: {frame:?}"
+            );
+        }
+
+        // Direct POST /muse:lyra/prompt (after clearing lyra's remaining queue & concrete flight
+        // while ada_pid stays queued) must not leak ada_pid in response or prompt_sent WS frame.
+        assert!(hub.remove_queued_prompt("muse-ada", &lyra_pid2).is_some());
+        hub.clear_session_in_flight_for_adapter_in_lane(
+            "muse-ada",
+            Some("muse"),
+            crate::FlightLane::Concrete,
+            Some("lyra"),
+            false,
+        );
+        let _ = drain_frames(&mut frames);
+        let lyra_direct = post(&hub, "muse:lyra", false, false);
+        assert_eq!(lyra_direct["delivered"], true, "{lyra_direct}");
+        assert!(
+            !lyra_direct["queue"].to_string().contains(&ada_pid),
+            "direct POST /muse:lyra/prompt response leaked ada row: {lyra_direct}"
+        );
+        for frame in &drain_frames(&mut frames) {
+            assert!(
+                !frame.data.to_string().contains(&ada_pid),
+                "direct POST /muse:lyra/prompt WS frame leaked ada row: {frame:?}"
+            );
+        }
+    }
+
+    // Part B: Concrete `ada` ("muse-ada") queues a direct concrete row -> renames to `beta`
+    // ("muse-ada") + fresh `ada` (""). Even though the concrete row has historical `persona = ada`,
+    // fresh `ada` must NOT see, PATCH, DELETE, Send Now, block behind, or receive it in POST/WS.
+    {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        let _d = api::stub_direct_delivery_success();
+        let _q = api::stub_queued_delivery_success();
+        api::reset_direct_delivery_calls();
+        api::reset_queued_delivery_calls();
+
+        write_routes(&hub, &[("ada", "muse-ada")]);
+        extra_write_idle_muse_transcript(tmp.path(), "muse-ada");
+        assert_eq!(post(&hub, "muse:ada", false, false)["delivered"], true);
+        let concrete_q = post(&hub, "muse:ada", false, false);
+        assert_eq!(concrete_q["queued"], true, "{concrete_q}");
+        let concrete_pid = concrete_q["prompt_id"].as_str().unwrap().to_owned();
+
+        write_routes(&hub, &[("beta", "muse-ada"), ("ada", "")]);
+
+        let ada_get = handle_http_request(
+            &hub,
+            &extra_owner_req("GET", "/api/v1/sessions/muse:ada/queue"),
+        )
+        .json_value()
+        .unwrap();
+        assert_eq!(ada_get["is_busy"], false, "{ada_get}");
+        assert!(
+            !ada_get.to_string().contains(&concrete_pid),
+            "fresh ada GET /queue must not see beta's renamed concrete row: {ada_get}"
+        );
+        assert_eq!(
+            handle_http_request(
+                &hub,
+                &extra_owner_req(
+                    "PATCH",
+                    &format!("/api/v1/sessions/muse:ada/queue/{concrete_pid}"),
+                )
+                .with_json_body(&json!({ "prompt": "tamper" })),
+            )
+            .status,
+            404
+        );
+        assert_eq!(
+            handle_http_request(
+                &hub,
+                &extra_owner_req(
+                    "DELETE",
+                    &format!("/api/v1/sessions/muse:ada/queue/{concrete_pid}"),
+                ),
+            )
+            .status,
+            404
+        );
+        assert_eq!(
+            handle_http_request(
+                &hub,
+                &extra_owner_req(
+                    "POST",
+                    &format!("/api/v1/sessions/muse:ada/queue/{concrete_pid}/send-now"),
+                )
+                .with_json_body(&json!({})),
+            )
+            .status,
+            404
+        );
+        assert_eq!(api::queued_delivery_calls(), 0);
+
+        let mut frames = hub.subscribe();
+        let ada_post = post(&hub, "muse:ada", false, false);
+        assert_eq!(
+            ada_post["delivered"], true,
+            "fresh ada must not block behind beta's renamed concrete row: {ada_post}"
+        );
+        assert!(!ada_post["queue"].to_string().contains(&concrete_pid));
+        for frame in &drain_frames(&mut frames) {
+            assert!(
+                !frame.data.to_string().contains(&concrete_pid),
+                "fresh ada direct POST WS frame leaked beta's concrete row: {frame:?}"
+            );
+        }
+
+        let ada_q = post(&hub, "muse:ada", false, false);
+        assert_eq!(ada_q["queued"], true, "{ada_q}");
+        let ada_pid = ada_q["prompt_id"].as_str().unwrap().to_owned();
+        assert!(ada_q["queue"].to_string().contains(&ada_pid));
+        assert!(!ada_q["queue"].to_string().contains(&concrete_pid));
+        for frame in &drain_frames(&mut frames) {
+            assert!(
+                !frame.data.to_string().contains(&concrete_pid),
+                "fresh ada queued POST WS frame leaked beta's concrete row: {frame:?}"
+            );
+        }
+
+        let beta_get = handle_http_request(
+            &hub,
+            &extra_owner_req("GET", "/api/v1/sessions/muse:beta/queue"),
+        )
+        .json_value()
+        .unwrap();
+        assert!(beta_get.to_string().contains(&concrete_pid));
+        assert!(!beta_get.to_string().contains(&ada_pid));
+    }
+
+    // Part C: Former empty-ID placeholder row pinned to `OTHER` (keyed under `"muse-ada"` with
+    // `persona = ada`) now owned by live concrete `beta` (`OTHER`). Fresh `ada` (`""`) must NOT
+    // see, mutate, or block behind `beta`'s pinned-to-OTHER row.
+    {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        let _d = api::stub_direct_delivery_success();
+        api::reset_direct_delivery_calls();
+
+        write_routes(&hub, &[("ada", "")]);
+        assert_eq!(post(&hub, "muse:ada", false, false)["delivered"], true);
+        let pinned_row = post(&hub, "muse:ada", false, false);
+        assert_eq!(pinned_row["queued"], true, "{pinned_row}");
+        let pinned_pid = pinned_row["prompt_id"].as_str().unwrap().to_owned();
+
+        // Transition ada to OTHER so GET /queue drains and pins the placeholder row to OTHER.
+        write_routes(&hub, &[("ada", OTHER)]);
+        let _ = handle_http_request(
+            &hub,
+            &extra_owner_req("GET", "/api/v1/sessions/muse:ada/queue"),
+        );
+        assert_eq!(
+            hub.session_queue("muse-ada")[0].pinned_native_id.as_deref(),
+            Some(OTHER)
+        );
+
+        write_routes(&hub, &[("beta", OTHER), ("ada", "")]);
+        let ada_get = handle_http_request(
+            &hub,
+            &extra_owner_req("GET", "/api/v1/sessions/muse:ada/queue"),
+        )
+        .json_value()
+        .unwrap();
+        assert!(
+            !ada_get.to_string().contains(&pinned_pid),
+            "fresh ada must not see beta's live-owned pinned_native_id row: {ada_get}"
+        );
+        assert_eq!(
+            handle_http_request(
+                &hub,
+                &extra_owner_req(
+                    "DELETE",
+                    &format!("/api/v1/sessions/muse:ada/queue/{pinned_pid}"),
+                ),
+            )
+            .status,
+            404
+        );
+        let ada_send = post(&hub, "muse:ada", false, false);
+        assert_eq!(
+            ada_send["delivered"], true,
+            "fresh ada must not block on beta's live-owned pinned_native_id row: {ada_send}"
+        );
+        assert!(!ada_send["queue"].to_string().contains(&pinned_pid));
+    }
+}
+
+#[test]
+fn resolution_766_transcript_isolation_and_case_insensitive_parity() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let register = |hub: &HubState, name: &str, id: &str| {
+        let path = hub.route_files().primary();
+        let mut table = RouteTable::load(Some(&path));
+        table.upsert_explicit_with_meta(
+            name,
+            VendorRoute::Muse {
+                session_id: id.into(),
+                cwd: hub.config.home_override.clone(),
+                tmux_target: Some(format!("{name}:muse")),
+                tmux_pane: Some("%9".into()),
+            },
+            stamp::now(),
+            Some(format!("muse:{name}")),
+            None,
+            false,
+        );
+        table.save(Some(&path)).unwrap();
+        crate::discovery::invalidate_route_discovery_cache();
+    };
+
+    // Part A & B: `beth` ("lyra") selected over `lyra` ("muse-ada"). Only "muse-ada" has turns.
+    // Neither missing nor empty transcript for "lyra" may return "muse-ada"'s turns under "lyra".
+    {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        register(&hub, "lyra", "muse-ada");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        register(&hub, "beth", "lyra");
+
+        let muse_ada_path =
+            ferrohost_muse_route_evidence::default_transcript_path(tmp.path(), "muse-ada");
+        fs::create_dir_all(muse_ada_path.parent().unwrap()).unwrap();
+        fs::write(
+            &muse_ada_path,
+            json!({"type":"user","message":{"role":"user","content":"turn for muse-ada"}})
+                .to_string(),
+        )
+        .unwrap();
+        crate::discovery::invalidate_route_discovery_cache();
+
+        // A: beth ("lyra") has NO transcript file -> must return 503, not lyra's turns.
+        let missing = handle_http_request(
+            &hub,
+            &extra_owner_req("GET", "/api/v1/sessions/lyra/transcript"),
+        );
+        let missing_body = missing.json_value().unwrap();
+        assert_eq!(
+            missing.status, 503,
+            "missing transcript for beth (lyra) must return 503, not lyra's turns: {missing_body}"
+        );
+        assert!(!missing_body.to_string().contains("turn for muse-ada"));
+
+        // B: beth ("lyra") has an EMPTY transcript file -> must NOT return lyra's turns.
+        let lyra_path = ferrohost_muse_route_evidence::default_transcript_path(tmp.path(), "lyra");
+        fs::create_dir_all(lyra_path.parent().unwrap()).unwrap();
+        fs::write(&lyra_path, "").unwrap();
+        crate::discovery::invalidate_route_discovery_cache();
+        let empty = handle_http_request(
+            &hub,
+            &extra_owner_req("GET", "/api/v1/sessions/lyra/transcript"),
+        );
+        let empty_body = empty.json_value().unwrap();
+        assert!(
+            !empty_body.to_string().contains("turn for muse-ada"),
+            "empty transcript for beth (lyra) must NOT return lyra's turns: {empty_body}"
+        );
+        if empty.status == 200 {
+            assert_eq!(empty_body["resolved_session_id"], "lyra");
+            assert_eq!(empty_body["turns"], json!([]));
+        }
+    }
+
+    // Part C: Reverse order (`beth` registered first, `lyra` registered second) -> bare "lyra"
+    // resolves to canonical "muse-ada". Must observe "muse-ada" (not "lyra"), and case-insensitive
+    // bare "LYRA" must resolve identically in both HTTP and `lookup_one_route_session_with_routes`.
+    {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        register(&hub, "beth", "lyra");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        register(&hub, "lyra", "muse-ada");
+
+        let lyra_path = ferrohost_muse_route_evidence::default_transcript_path(tmp.path(), "lyra");
+        fs::create_dir_all(lyra_path.parent().unwrap()).unwrap();
+        fs::write(
+            &lyra_path,
+            json!({"type":"user","message":{"role":"user","content":"turn for lyra"}}).to_string(),
+        )
+        .unwrap();
+        crate::discovery::invalidate_route_discovery_cache();
+
+        let missing = handle_http_request(
+            &hub,
+            &extra_owner_req("GET", "/api/v1/sessions/lyra/transcript"),
+        );
+        let missing_body = missing.json_value().unwrap();
+        assert_eq!(
+            missing.status, 503,
+            "bare lyra resolving to muse-ada with no transcript must return 503, not beth's turns: {missing_body}"
+        );
+        assert!(!missing_body.to_string().contains("turn for lyra"));
+
+        let muse_ada_path =
+            ferrohost_muse_route_evidence::default_transcript_path(tmp.path(), "muse-ada");
+        fs::create_dir_all(muse_ada_path.parent().unwrap()).unwrap();
+        fs::write(
+            &muse_ada_path,
+            json!({"type":"user","message":{"role":"user","content":"turn for muse-ada"}})
+                .to_string(),
+        )
+        .unwrap();
+        crate::discovery::invalidate_route_discovery_cache();
+
+        for req_id in ["lyra", "LYRA"] {
+            let resp = handle_http_request(
+                &hub,
+                &extra_owner_req("GET", &format!("/api/v1/sessions/{req_id}/transcript")),
+            );
+            assert_eq!(resp.status, 200, "{req_id}: {:?}", resp.json_value());
+            let body = resp.json_value().unwrap();
+            assert_eq!(body["resolved_session_id"], "muse-ada", "{req_id}: {body}");
+            assert!(
+                body["turns"].to_string().contains("turn for muse-ada"),
+                "{req_id}: {body}"
+            );
+            assert!(
+                !body["turns"].to_string().contains("turn for lyra"),
+                "{req_id}: {body}"
+            );
+        }
+
+        let snap = crate::discovery::DiscoveryStoreSnapshot::default();
+        let (one_upper, _) = crate::discovery::lookup_one_route_session_with_routes(
+            &snap,
+            hub.route_files(),
+            "LYRA",
+        )
+        .expect("case-insensitive bare lookup must find lyra");
+        assert_eq!(one_upper.id, "muse-ada");
+        assert_eq!(one_upper.persona.as_deref(), Some("lyra"));
+    }
+
+    // Part D (Finding #6 & #7): Hosted `<vendor>:<persona>` lookup in `discovered_session_target`
+    // prefers a concrete route over a colliding placeholder on the same `(adapter, id)`, and
+    // `context_usage_for_adapter_from_sessions` skips `empty_id_placeholder` entries and prefers
+    // `s.id == trimmed` over `s.persona == trimmed`.
+    {
+        let make_summary = |id: &str,
+                            persona: &str,
+                            empty_id_placeholder: bool,
+                            transcript_path: Option<String>| {
+            crate::discovery::DiscoveredSessionSummary {
+                id: id.into(),
+                source: "route".into(),
+                adapter: "muse".into(),
+                persona: Some(persona.into()),
+                hosted_launch: None,
+                status: "active".into(),
+                updated_at: None,
+                cwd: None,
+                record_id: None,
+                transcript_path,
+                quota_usage: None,
+                model: None,
+                thinking_level: None,
+                available_models: Vec::new(),
+                context_usage: None,
+                execution_mode: None,
+                model_is_default: false,
+                empty_id_placeholder,
+            }
+        };
+        let sessions = vec![
+            make_summary("muse-ada", "ada", true, None),
+            make_summary("muse-ada", "Ada", false, None),
+        ];
+        let selected = api::discovered_session_target(&sessions, "muse:ada")
+            .expect("hosted lookup must select colliding concrete route over placeholder");
+        assert!(!selected.empty_id_placeholder);
+        assert_eq!(selected.persona.as_deref(), Some("Ada"));
+
+        // Verify `context_usage_for_adapter_from_sessions` skips `empty_id_placeholder` entries
+        // and does not fall back from an `s.id == trimmed` concrete match to `s.persona == trimmed`.
+        let tmp_ctx = private_dir();
+        let grok_dir = tmp_ctx
+            .path()
+            .join(".grok")
+            .join("sessions")
+            .join("workspace")
+            .join("grok-other");
+        fs::create_dir_all(&grok_dir).unwrap();
+        let chat = grok_dir.join("chat_history.jsonl");
+        fs::write(&chat, "").unwrap();
+        fs::write(
+            grok_dir.join("signals.json"),
+            json!({ "contextTokensUsed": 42, "contextWindowTokens": 128_000 }).to_string(),
+        )
+        .unwrap();
+        let mut ph_entry = make_summary("grok-ada", "ada", true, Some(chat.display().to_string()));
+        ph_entry.adapter = "grok".into();
+        let mut beth_entry = make_summary("lyra", "beth", false, None);
+        beth_entry.adapter = "grok".into();
+        let mut lyra_entry = make_summary(
+            "grok-other",
+            "lyra",
+            false,
+            Some(chat.display().to_string()),
+        );
+        lyra_entry.adapter = "grok".into();
+
+        let mut reads = crate::discovery::TranscriptReads::default();
+        assert!(
+            crate::discovery::context_usage_for_adapter_from_sessions(
+                "grok-ada",
+                Some("grok"),
+                std::slice::from_ref(&ph_entry),
+                Some(tmp_ctx.path()),
+                &mut reads,
+            )
+            .is_none(),
+            "context_usage must skip empty_id_placeholder entries"
+        );
+        let colliding_ctx = vec![beth_entry, lyra_entry.clone()];
+        assert!(
+            crate::discovery::context_usage_for_adapter_from_sessions(
+                "lyra",
+                Some("grok"),
+                &colliding_ctx,
+                Some(tmp_ctx.path()),
+                &mut reads,
+            )
+            .is_none(),
+            "context_usage must not fall back to persona match when concrete s.id == trimmed exists"
+        );
+        let concrete_usage = crate::discovery::context_usage_for_adapter_from_sessions(
+            "grok-other",
+            Some("grok"),
+            &colliding_ctx,
+            Some(tmp_ctx.path()),
+            &mut reads,
+        )
+        .expect("non-vacuous control: concrete session context usage must be read");
+        assert_eq!(concrete_usage.used_tokens, 42);
+    }
+}
