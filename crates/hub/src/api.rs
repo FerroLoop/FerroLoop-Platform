@@ -5846,7 +5846,10 @@ fn handle_dynamic_api_routes(
                 let mut files = TranscriptReads::default();
                 let (canonical_id, persona) = resolve_session_target_in(&sessions, &session_id);
                 let legacy = exact_codex_legacy_queue_key(state, &sessions, &canonical_id);
-                let transcript_target = if legacy.is_some() {
+                let codex_hosted_resolved = fl_wire::identity::parse_hosted_identity(&session_id)
+                    .is_ok_and(|(vendor, _)| vendor == codex_route::VENDOR_ID)
+                    && canonical_id != session_id.trim();
+                let transcript_target = if legacy.is_some() || codex_hosted_resolved {
                     canonical_id.as_str()
                 } else {
                     session_id.as_str()
@@ -5854,12 +5857,7 @@ fn handle_dynamic_api_routes(
                 let resolved_session_id = if legacy.is_some() {
                     Some(canonical_id.as_str())
                 } else {
-                    sessions
-                        .iter()
-                        .find(|session| {
-                            session.id == session_id.trim()
-                                || session.persona.as_deref() == Some(session_id.trim())
-                        })
+                    discovered_session_target(&sessions, session_id.trim())
                         .map(|session| session.id.as_str())
                 };
                 let all_observation = observe_transcript_from_sessions(
@@ -6008,7 +6006,10 @@ fn handle_dynamic_api_routes(
                 let sessions = lookup_sessions(&snap, state.route_files());
                 let (resolved_id, persona) = resolve_session_target_in(&sessions, &session_id);
                 let draft_persona = queue_view_persona(&session_id, persona.as_deref());
-                if let Some(legacy) = exact_codex_legacy_queue_key(state, &sessions, &resolved_id) {
+                if let Some(legacy) = exact_codex_legacy_queue_key(state, &sessions, &resolved_id)
+                    && (is_exact_codex_queue_request(&resolved_id, &legacy, &session_id)
+                        || state.session_queue(&session_id).is_empty())
+                {
                     let turns = transcript_observation_from_sessions(
                         &resolved_id,
                         &sessions,
@@ -6409,12 +6410,45 @@ fn discovered_session_target<'a>(
     {
         return Some(matched);
     }
+    if let Ok((vendor, persona)) = fl_wire::identity::parse_hosted_identity(trimmed)
+        && vendor == codex_route::VENDOR_ID
+        && let Some(matched) = sessions.iter().find(|session| {
+            fl_wire::identity::canonical_vendor_id(&session.adapter)
+                .eq_ignore_ascii_case(codex_route::VENDOR_ID)
+                && session
+                    .persona
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(&persona))
+        })
+    {
+        return Some(matched);
+    }
     let native = trimmed.strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)?;
     uuid::Uuid::parse_str(native).ok()?;
     sessions
         .iter()
         .find(|session| session.id == native)
         .filter(|session| session.adapter == codex_route::VENDOR_ID)
+}
+
+fn has_other_vendor_session_for_persona(
+    sessions: &[DiscoveredSessionSummary],
+    routes: Option<&RouteTable>,
+    snap: &DiscoveryStoreSnapshot,
+    home: Option<&Path>,
+    persona: &str,
+    vendor: &str,
+) -> bool {
+    sessions.iter().any(|session| {
+        session
+            .persona
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(persona))
+            && !fl_wire::identity::canonical_vendor_id(&session.adapter)
+                .eq_ignore_ascii_case(vendor)
+    }) || routes.is_some_and(|routes| {
+        crate::discovery::routes_have_other_vendor_persona(routes, snap, home, persona, vendor)
+    })
 }
 
 fn exact_codex_legacy_queue_key(
@@ -6451,6 +6485,11 @@ fn is_exact_codex_queue_request(canonical: &str, legacy: &str, requested: &str) 
     requested == canonical || requested == legacy
 }
 
+fn is_codex_hosted_queue_request(requested: &str) -> bool {
+    fl_wire::identity::parse_hosted_identity(requested.trim())
+        .is_ok_and(|(vendor, _)| vendor == codex_route::VENDOR_ID)
+}
+
 fn resolve_queued_prompt_target(
     state: &HubState,
     requested: &str,
@@ -6480,6 +6519,18 @@ fn queue_view_persona(raw: &str, resolved: Option<&str>) -> Option<String> {
         })
 }
 
+fn is_bare_persona_session_id(persona: Option<&str>, session_id: &str) -> bool {
+    let trimmed = session_id.trim();
+    persona.is_some_and(|p| p.eq_ignore_ascii_case(trimmed))
+}
+
+fn concrete_non_alias_session_id(persona: Option<&str>, session_id: &str) -> bool {
+    let trimmed = session_id.trim();
+    !trimmed.is_empty()
+        && !is_bare_persona_session_id(persona, trimmed)
+        && fl_wire::identity::parse_hosted_identity(trimmed).is_err()
+}
+
 /// The route lookup for a session a request resolved: `canonical_id` is the id discovery gave
 /// the session (or the raw id when discovery found none), so a saved route that names another
 /// vendor session is stale and the host is scanned again.
@@ -6487,10 +6538,11 @@ fn session_route_query<'a>(
     persona: Option<&'a str>,
     canonical_id: &'a str,
 ) -> crate::lifecycle::RouteQuery<'a> {
+    let bare_persona = is_bare_persona_session_id(persona, canonical_id);
     crate::lifecycle::RouteQuery {
         persona,
         fallback_session_id: canonical_id,
-        session_id: Some(canonical_id),
+        session_id: (!bare_persona).then_some(canonical_id),
     }
 }
 
@@ -6754,6 +6806,8 @@ enum OperatorPromptError {
     Push(PushError),
     #[error("resolved route does not match the requested vendor")]
     VendorMismatch,
+    #[error("resolved route does not serve the requested session")]
+    SessionReplaced,
     #[error("{0}")]
     Steer(CodexSteerError),
     #[error("{}", diagnosis.map(|detail| detail.to_string()).unwrap_or_else(|| refusal.to_string()))]
@@ -7103,7 +7157,12 @@ fn dispatch_operator_prompt_with_intent_for_session(
     {
         Ok(codex_evidence.registration.clone())
     } else {
-        capture_codex_prompt_registration(state.route_files(), intended_codex_thread_id, None)
+        let captured =
+            capture_codex_prompt_registration(state.route_files(), intended_codex_thread_id, None);
+        if let Ok(Some(registration)) = &captured {
+            codex_evidence.registration = Some(registration.clone());
+        }
+        captured
     };
     let codex_route_refusal = || {
         OperatorPromptError::Steer(CodexSteerError::Refused {
@@ -7291,6 +7350,20 @@ fn dispatch_operator_prompt_with_intent_for_session(
                 terminal_error = Some(error);
                 return Err(PushError::Failed(message));
             }
+            if actual_thread.is_none()
+                && matches!(
+                    route,
+                    fl_wire::identity::VendorRoute::Codex { .. }
+                        | fl_wire::identity::VendorRoute::Agy { .. }
+                )
+                && concrete_non_alias_session_id(persona, session_id)
+                && !crate::lifecycle::route_serves_session(route, session_id)
+            {
+                let error = OperatorPromptError::SessionReplaced;
+                let message = error.to_string();
+                terminal_error = Some(error);
+                return Err(PushError::Failed(message));
+            }
             if let Some(thread) = actual_thread
                 && !codex_evidence.from_queue
                 && matches!(observed_codex, Ok(None))
@@ -7446,6 +7519,31 @@ fn dispatch_operator_prompt_with_intent_for_session(
             error
         } else if intended_codex_thread_id.is_some() {
             codex_route_refusal()
+        } else if concrete_non_alias_session_id(persona, session_id)
+            && let Some(entry) =
+                persona.and_then(|name| state.route_files().load().get(name).cloned())
+        {
+            if entry.route.codex_binding().is_some()
+                && !entry.route.matches_session_id(session_id)
+                && (intent == OperatorPromptIntent::OwnerSendNow
+                    || require_intended_vendor(&entry.route, intended_vendor).is_ok())
+            {
+                codex_route_refusal()
+            } else if let Err(error) = require_intended_vendor(&entry.route, intended_vendor) {
+                error
+            } else if matches!(
+                entry.route,
+                fl_wire::identity::VendorRoute::Codex { .. }
+                    | fl_wire::identity::VendorRoute::Agy { .. }
+            ) && entry.route.session_identity().is_some()
+                && !crate::lifecycle::route_serves_session(&entry.route, session_id)
+            {
+                OperatorPromptError::SessionReplaced
+            } else {
+                OperatorPromptError::Push(PushError::NotConnected(no_route_error(
+                    persona, session_id,
+                )))
+            }
         } else {
             OperatorPromptError::Push(PushError::NotConnected(no_route_error(persona, session_id)))
         }
@@ -7549,6 +7647,7 @@ fn with_operator_delivery(
                 | OperatorPromptError::ClaudeRefused(_)
                 | OperatorPromptError::ClaudePeerRefused(_)
                 | OperatorPromptError::VendorMismatch
+                | OperatorPromptError::SessionReplaced
                 | OperatorPromptError::CodexJournal(_)
                 | OperatorPromptError::AntigravityResetRefused { .. } => "refused",
                 OperatorPromptError::Push(PushError::NotConnected(message))
@@ -7573,6 +7672,8 @@ fn with_operator_delivery(
                     _ => crate::composer_hold_reason(&error.to_string()),
                 };
                 fields["hold_reason"] = json!(reason);
+            } else if stage == "refused" && matches!(error, OperatorPromptError::SessionReplaced) {
+                fields["refusal_reason"] = json!("session_replaced");
             } else if stage == "refused"
                 && matches!(
                     error,
@@ -7756,65 +7857,100 @@ fn complete_operator_queue_item(
     item: &crate::QueuedOperatorPrompt,
     result: &Result<OperatorPromptOutcome, OperatorPromptError>,
     auto_drain: bool,
-) -> Vec<crate::QueuedOperatorPrompt> {
+    pre_claim: Option<&crate::PreClaimHoldState>,
+) -> (Vec<crate::QueuedOperatorPrompt>, bool) {
     let (key, id) = (item.session_id.as_str(), item.id.as_str());
     match result {
-        Err(OperatorPromptError::Held { reason, stream }) => {
-            state.finish_bound_claude_hold(key, id, reason.clone(), stream.clone())
-        }
+        Err(OperatorPromptError::Held { reason, stream }) => (
+            state.finish_bound_claude_hold(key, id, reason.clone(), stream.clone()),
+            true,
+        ),
+        Err(error @ OperatorPromptError::SessionReplaced) => (
+            state.hold_refused_queued_prompt(
+                key,
+                id,
+                error.to_string(),
+                Some("session_replaced"),
+                None,
+                None,
+            ),
+            true,
+        ),
         Err(
             error @ (OperatorPromptError::ClaudeRefused(_)
             | OperatorPromptError::ClaudePeerRefused(_)
             | OperatorPromptError::VendorMismatch),
-        ) => state.hold_refused_queued_prompt(
-            key,
-            id,
-            error.to_string(),
-            Some("target_unverified"),
-            None,
-            None,
+        ) => (
+            state.hold_refused_queued_prompt(
+                key,
+                id,
+                error.to_string(),
+                Some("target_unverified"),
+                None,
+                None,
+            ),
+            true,
         ),
         Err(
             error @ (OperatorPromptError::ClaudeUnconfirmed
             | OperatorPromptError::CodexQueueUnconfirmed(_)
             | OperatorPromptError::AntigravityUnconfirmed(_)),
-        ) => state.finish_unconfirmed_queued_prompt(key, id, error.to_string()),
+        ) => (
+            state.finish_unconfirmed_queued_prompt(key, id, error.to_string()),
+            true,
+        ),
         Err(OperatorPromptError::Push(
             PushError::NotConnected(message) | PushError::Failed(message),
-        )) if message.contains("re-register and resubmit") => state.hold_refused_queued_prompt(
-            key,
-            id,
-            message.clone(),
-            Some("target_unverified"),
-            None,
-            None,
+        )) if message.contains("re-register and resubmit") => (
+            state.hold_refused_queued_prompt(
+                key,
+                id,
+                message.clone(),
+                Some("target_unverified"),
+                None,
+                None,
+            ),
+            true,
         ),
         Err(error) if transient_queue_hold_reason(error).is_some() => {
             let hold_reason = transient_queue_hold_reason(error).unwrap();
-            state.finish_transient_busy_queued_prompt(key, id, error.to_string(), hold_reason)
+            state.finish_transient_busy_queued_prompt(
+                key,
+                id,
+                error.to_string(),
+                hold_reason,
+                auto_drain,
+                pre_claim,
+            )
         }
         Err(OperatorPromptError::AntigravityResetRefused {
             code: ANTIGRAVITY_REGISTRATION_UNVERIFIED | ANTIGRAVITY_ROUTE_MISSING,
             message,
-        }) if auto_drain => {
-            state.finish_queued_prompt(key, id, Err(PushError::NotConnected((*message).into())))
-        }
-        Err(OperatorPromptError::AntigravityResetRefused { code, message }) => {
-            state.hold_refused_queued_prompt(key, id, (*message).into(), Some(code), None, None)
-        }
-        Err(OperatorPromptError::CodexJournal(refusal)) => state.hold_refused_queued_prompt(
-            key,
-            id,
-            refusal.to_string(),
-            Some(refusal.code()),
-            None,
-            None,
+        }) if auto_drain => (
+            state.finish_queued_prompt(key, id, Err(PushError::NotConnected((*message).into()))),
+            true,
         ),
-        Err(error @ OperatorPromptError::CodexSteerNotLoaded { diagnosis, .. }) => {
-            state.hold_refused_queued_prompt(key, id, error.to_string(), None, None, *diagnosis)
-        }
-        Err(error @ OperatorPromptError::CodexQueueNotSpawned { diagnosis, .. }) => state
-            .hold_refused_queued_prompt(
+        Err(OperatorPromptError::AntigravityResetRefused { code, message }) => (
+            state.hold_refused_queued_prompt(key, id, (*message).into(), Some(code), None, None),
+            true,
+        ),
+        Err(OperatorPromptError::CodexJournal(refusal)) => (
+            state.hold_refused_queued_prompt(
+                key,
+                id,
+                refusal.to_string(),
+                Some(refusal.code()),
+                None,
+                None,
+            ),
+            true,
+        ),
+        Err(error @ OperatorPromptError::CodexSteerNotLoaded { diagnosis, .. }) => (
+            state.hold_refused_queued_prompt(key, id, error.to_string(), None, None, *diagnosis),
+            true,
+        ),
+        Err(error @ OperatorPromptError::CodexQueueNotSpawned { diagnosis, .. }) => (
+            state.hold_refused_queued_prompt(
                 key,
                 id,
                 error.to_string(),
@@ -7822,19 +7958,25 @@ fn complete_operator_queue_item(
                 Some(QueuedPromptFailureStage::QueueSpawn),
                 *diagnosis,
             ),
-        Err(OperatorPromptError::Steer(error @ CodexSteerError::Refused { .. })) => {
-            state.hold_refused_queued_prompt(key, id, error.to_string(), None, None, None)
-        }
-        _ => state.finish_queued_prompt(
-            key,
-            id,
-            result.clone().map(|_| ()).map_err(|error| match error {
-                OperatorPromptError::Push(error) => error,
-                error @ OperatorPromptError::CodexClaimDeferred { .. } => {
-                    PushError::NotConnected(error.to_string())
-                }
-                other => PushError::Failed(other.to_string()),
-            }),
+            true,
+        ),
+        Err(OperatorPromptError::Steer(error @ CodexSteerError::Refused { .. })) => (
+            state.hold_refused_queued_prompt(key, id, error.to_string(), None, None, None),
+            true,
+        ),
+        _ => (
+            state.finish_queued_prompt(
+                key,
+                id,
+                result.clone().map(|_| ()).map_err(|error| match error {
+                    OperatorPromptError::Push(error) => error,
+                    error @ OperatorPromptError::CodexClaimDeferred { .. } => {
+                        PushError::NotConnected(error.to_string())
+                    }
+                    other => PushError::Failed(other.to_string()),
+                }),
+            ),
+            true,
         ),
     }
 }
@@ -8146,6 +8288,12 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
             }
         }
         let codex_rollout = crate::discovery::codex_rollout_path(&canonical_id, &sessions);
+        if next
+            .as_deref()
+            .is_some_and(|id| state.is_transient_busy_auto_retry_deferred(id))
+        {
+            continue;
+        }
         if !state.is_session_busy_for_prompt(
             &canonical_id,
             turns.as_deref(),
@@ -8180,7 +8328,13 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                 &mut codex_evidence,
                 Some(&mut claim),
             );
-            let completed_queue = complete_operator_queue_item(state, &item, &delivery_res, true);
+            let (completed_queue, queue_state_changed) = complete_operator_queue_item(
+                state,
+                &item,
+                &delivery_res,
+                true,
+                claim.pre_claim_hold(),
+            );
             if !state.queue_available() {
                 // Drop the unfinished claim with its uncertainty intact.
                 state.broadcast(
@@ -8212,6 +8366,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                     Err(OperatorPromptError::ClaudeRefused(_)
                         | OperatorPromptError::ClaudePeerRefused(_)
                         | OperatorPromptError::VendorMismatch
+                        | OperatorPromptError::SessionReplaced
                         | OperatorPromptError::CodexJournal(_)
                         | OperatorPromptError::AntigravityResetRefused { .. }
                         | OperatorPromptError::Steer(CodexSteerError::Refused { .. })
@@ -8267,7 +8422,10 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                     state.associate_unconfirmed_queue(&canonical_id, &session_id, &item.id);
                 }
             }
-            let pair = dispatch_codex_queue_pair(&claim, &delivery_res);
+            let pair =
+                dispatch_codex_queue_pair(&claim, &delivery_res).filter(|(native, legacy)| {
+                    item.session_id == *native || item.session_id == *legacy
+                });
             claim.finish();
             let paired = pair
                 .as_ref()
@@ -8309,14 +8467,16 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
             if !operator_prompt_rejected(&sent_data) {
                 state.broadcast("session", "prompt_sent", sent_data);
             }
-            let mut event = json!({
-                "session_id": event_session,
-                "persona": item.persona,
-                "is_busy": true,
-                "queue": queue.iter().filter(|item| !item.retained_as_draft).collect::<Vec<_>>(),
-            });
-            record_paired_queue_uncertainty(&mut event, paired.as_ref());
-            state.broadcast("session", "queue_updated", event);
+            if queue_state_changed {
+                let mut event = json!({
+                    "session_id": event_session,
+                    "persona": item.persona,
+                    "is_busy": true,
+                    "queue": queue.iter().filter(|item| !item.retained_as_draft).collect::<Vec<_>>(),
+                });
+                record_paired_queue_uncertainty(&mut event, paired.as_ref());
+                state.broadcast("session", "queue_updated", event);
+            }
         }
     }
 }
@@ -8395,14 +8555,17 @@ fn handle_post_queued_prompt_send_now(
             }
         }
     };
-    let address_legacy = codex_legacy
-        .as_deref()
-        .filter(|legacy| is_exact_codex_queue_request(&canonical_id, legacy, raw_session_id));
+    let address_legacy = codex_legacy.as_deref().filter(|legacy| {
+        is_exact_codex_queue_request(&canonical_id, legacy, raw_session_id)
+            || is_codex_hosted_queue_request(raw_session_id)
+    });
     let queued_item =
         state.find_queued_prompt(&canonical_id, raw_session_id, address_legacy, prompt_id);
     if let Some(refusal) = queued_prompt_refusal(authority, queued_item.as_ref()) {
         return refusal;
     }
+    // Explicit Send Now bypasses any automatic transient-busy backoff immediately.
+    state.clear_transient_busy_auto_retry(prompt_id);
     // The claim must remember the physical row key so unwind and cancellation
     // preserve evidence for a legacy item selected through the native URL.
     let claim_raw = address_legacy
@@ -8496,13 +8659,15 @@ fn handle_post_queued_prompt_send_now(
             Err(OperatorPromptError::ClaudeRefused(_)
                 | OperatorPromptError::ClaudePeerRefused(_)
                 | OperatorPromptError::VendorMismatch
+                | OperatorPromptError::SessionReplaced
                 | OperatorPromptError::CodexJournal(_)
                 | OperatorPromptError::AntigravityResetRefused { .. }
                 | OperatorPromptError::CodexSteerNotLoaded { .. }
                 | OperatorPromptError::CodexQueueNotSpawned { .. }
                 | OperatorPromptError::Steer(CodexSteerError::Refused { .. }))
         ) || matches!(&delivery_res, Err(OperatorPromptError::Push(PushError::NotConnected(message) | PushError::Failed(message))) if message.contains("re-register and resubmit")));
-    let completed_queue = complete_operator_queue_item(state, &item, &delivery_res, false);
+    let (completed_queue, queue_state_changed) =
+        complete_operator_queue_item(state, &item, &delivery_res, false, claim.pre_claim_hold());
     if !state.queue_available() {
         return HttpResponse::json(
             503,
@@ -8572,7 +8737,8 @@ fn handle_post_queued_prompt_send_now(
             state.associate_unconfirmed_queue(&canonical_id, &queue_key, prompt_id);
         }
     }
-    let pair = dispatch_codex_queue_pair(&claim, &delivery_res);
+    let pair = dispatch_codex_queue_pair(&claim, &delivery_res)
+        .filter(|(native, legacy)| item.session_id == *native || item.session_id == *legacy);
     claim.finish();
     let paired = pair
         .as_ref()
@@ -8580,9 +8746,19 @@ fn handle_post_queued_prompt_send_now(
     let queue = paired
         .as_ref()
         .map_or(completed_queue.as_slice(), |view| view.queue.as_slice());
-    let event_session = pair
-        .as_ref()
-        .map_or(canonical_id.as_str(), |(native, _)| native);
+    let raw_codex_alias = codex_legacy
+        .as_deref()
+        .is_some_and(|legacy| item.session_id != canonical_id && item.session_id != legacy);
+    let event_session = pair.as_ref().map_or_else(
+        || {
+            if raw_codex_alias {
+                item.session_id.as_str()
+            } else {
+                canonical_id.as_str()
+            }
+        },
+        |(native, _)| native.as_str(),
+    );
 
     let mut data = with_operator_delivery(
         json!({
@@ -8612,15 +8788,17 @@ fn handle_post_queued_prompt_send_now(
     if !operator_prompt_rejected(&data) {
         state.broadcast("session", "prompt_sent", data.clone());
     }
-    let mut event = json!({
-        "session_id": event_session,
-        "persona": item.persona.or(target_persona),
-        "is_busy": true,
-        "in_flight_unconfirmed": state.session_in_flight_unconfirmed(&canonical_id),
-        "queue": queue.iter().filter(|item| !item.retained_as_draft).collect::<Vec<_>>(),
-    });
-    record_paired_queue_uncertainty(&mut event, paired.as_ref());
-    state.broadcast("session", "queue_updated", event);
+    if queue_state_changed {
+        let mut event = json!({
+            "session_id": event_session,
+            "persona": item.persona.or(target_persona),
+            "is_busy": true,
+            "in_flight_unconfirmed": state.session_in_flight_unconfirmed(&canonical_id),
+            "queue": queue.iter().filter(|item| !item.retained_as_draft).collect::<Vec<_>>(),
+        });
+        record_paired_queue_uncertainty(&mut event, paired.as_ref());
+        state.broadcast("session", "queue_updated", event);
+    }
     HttpResponse::json(200, data)
 }
 
@@ -8639,9 +8817,10 @@ fn handle_patch_queued_prompt(
 
     let (canonical_id, target_persona, codex_legacy) =
         resolve_queued_prompt_target(state, raw_session_id);
-    let address_legacy = codex_legacy
-        .as_deref()
-        .filter(|legacy| is_exact_codex_queue_request(&canonical_id, legacy, raw_session_id));
+    let address_legacy = codex_legacy.as_deref().filter(|legacy| {
+        is_exact_codex_queue_request(&canonical_id, legacy, raw_session_id)
+            || is_codex_hosted_queue_request(raw_session_id)
+    });
     let queued_item =
         state.find_queued_prompt(&canonical_id, raw_session_id, address_legacy, prompt_id);
     if let Some(refusal) = queued_prompt_refusal(authority, queued_item.as_ref()) {
@@ -8672,13 +8851,19 @@ fn handle_patch_queued_prompt(
     let is_busy = state.is_session_busy_released(&canonical_id);
     let paired = codex_legacy
         .as_deref()
+        .filter(|legacy| item.session_id == canonical_id || item.session_id == *legacy)
         .map(|legacy| state.codex_queue_view(&canonical_id, legacy));
     let is_busy = is_busy || paired.as_ref().is_some_and(|view| view.is_busy);
+    let response_session_id = if paired.is_some() {
+        canonical_id.as_str()
+    } else {
+        item.session_id.as_str()
+    };
     let queue = paired
         .as_ref()
         .map_or(queue.as_slice(), |view| view.queue.as_slice());
     let mut event = json!({
-        "session_id": canonical_id,
+        "session_id": response_session_id,
         "persona": item.persona.clone().or(target_persona),
         "is_busy": is_busy,
         "queue": queue,
@@ -8686,7 +8871,7 @@ fn handle_patch_queued_prompt(
     record_paired_queue_uncertainty(&mut event, paired.as_ref());
     state.broadcast("session", "queue_updated", event);
     let mut response = json!({
-        "session_id": canonical_id,
+        "session_id": response_session_id,
         "status": "updated",
         "prompt_id": prompt_id,
         "queued_prompt": item,
@@ -8710,9 +8895,10 @@ fn handle_delete_queued_prompt(
     } else {
         resolve_queued_prompt_target(state, raw_session_id)
     };
-    let address_legacy = codex_legacy
-        .as_deref()
-        .filter(|legacy| is_exact_codex_queue_request(&canonical_id, legacy, raw_session_id));
+    let address_legacy = codex_legacy.as_deref().filter(|legacy| {
+        is_exact_codex_queue_request(&canonical_id, legacy, raw_session_id)
+            || is_codex_hosted_queue_request(raw_session_id)
+    });
     let queued_item =
         state.find_queued_prompt(&canonical_id, raw_session_id, address_legacy, prompt_id);
     if raw_antigravity && queued_item.is_none() {
@@ -8746,16 +8932,24 @@ fn handle_delete_queued_prompt(
     } else {
         state.is_session_busy_released(&canonical_id)
     };
-    let paired = codex_legacy.as_deref().map(|legacy| {
-        codex_queue_read_view(
-            state,
-            authority,
-            &canonical_id,
-            legacy,
-            draft_persona.as_deref(),
-        )
-    });
+    let paired = codex_legacy
+        .as_deref()
+        .filter(|legacy| item.session_id == canonical_id || item.session_id == *legacy)
+        .map(|legacy| {
+            codex_queue_read_view(
+                state,
+                authority,
+                &canonical_id,
+                legacy,
+                draft_persona.as_deref(),
+            )
+        });
     let is_busy = is_busy || paired.as_ref().is_some_and(|view| view.is_busy);
+    let response_session_id = if paired.is_some() || item.retained_as_draft {
+        canonical_id.as_str()
+    } else {
+        item.session_id.as_str()
+    };
     let archived_queue =
         (paired.is_none() && authority.is_owner() && !raw_antigravity).then(|| {
             let key = if item.retained_as_draft {
@@ -8766,7 +8960,7 @@ fn handle_delete_queued_prompt(
             state.session_prompt_queue_view(key, draft_persona.as_deref(), true)
         });
     let mut event = json!({
-        "session_id": canonical_id,
+        "session_id": response_session_id,
         "persona": item.persona.or(target_persona),
         "is_busy": is_busy,
     });
@@ -8786,7 +8980,7 @@ fn handle_delete_queued_prompt(
     record_paired_queue_uncertainty(&mut event, paired.as_ref());
     state.broadcast("session", "queue_updated", event);
     let mut response = json!({
-        "session_id": canonical_id,
+        "session_id": response_session_id,
         "status": "cancelled",
         "prompt_id": prompt_id,
         "is_busy": is_busy,
@@ -9145,14 +9339,18 @@ fn handle_post_session_prompt(
         .map(|store| snapshot_discovery_names(&store))
         .unwrap_or_default();
     // Discovery indexes persona names, so retain the requested vendor through dispatch.
+    // Codex hosted identities resolve directly with strict vendor isolation.
+    let codex_hosted_identity = hosted_identity
+        .as_ref()
+        .filter(|(vendor, _)| vendor == codex_route::VENDOR_ID);
     let peer_persona = hosted_identity
         .as_ref()
-        .filter(|_| !authority.is_owner())
+        .filter(|(vendor, _)| !authority.is_owner() && vendor != codex_route::VENDOR_ID)
         .map(|(_, persona)| persona.as_str());
     let lookup_target = qualified_antigravity_persona
         .or(peer_persona)
         .unwrap_or(session_id);
-    let (snap, sessions, one_route, routes) = if claude_binding.is_some() {
+    let (snap, sessions, one_route, mut routes) = if claude_binding.is_some() {
         // Transcript lookup can use the pinned native UUID directly. Do not merge
         // passive/legacy route discoveries into this authority path.
         (names, Vec::new(), false, None)
@@ -9205,7 +9403,7 @@ fn handle_post_session_prompt(
     // Match the selected summary to its row in the same discovery snapshot.
     let selected_codex_registration = observed_target
         .filter(|session| session.source == "route")
-        .and_then(|session| routes?.entries.remove(session.persona.as_deref()?))
+        .and_then(|session| routes.as_mut()?.entries.remove(session.persona.as_deref()?))
         .filter(|entry| entry.route.codex_binding().is_some());
     if let Some(persona) = legacy_codex_persona.as_deref()
         && !observed_target.is_some_and(|session| {
@@ -9253,6 +9451,52 @@ fn handle_post_session_prompt(
             "no_active_route",
             "No active vendor route for the queued session. Reconnect the session and try again.",
         );
+    }
+    if let Some((vendor, persona)) = codex_hosted_identity
+        && claude_binding.is_none()
+        && observed_target.is_none()
+        && antigravity_target.is_none()
+        && retained_target.is_none()
+    {
+        let wrong_vendor = has_other_vendor_session_for_persona(
+            &sessions,
+            routes.as_ref(),
+            &snap,
+            home,
+            persona,
+            vendor,
+        );
+        if wrong_vendor || payload.send_now || state.session_queue(session_id.trim()).is_empty() {
+            cleanup_undelivered_attachments();
+            let accepted_at = stamp::now().to_string();
+            let delivery_res: Result<OperatorPromptOutcome, OperatorPromptError> = if wrong_vendor {
+                Err(OperatorPromptError::VendorMismatch)
+            } else {
+                Err(OperatorPromptError::Push(PushError::NotConnected(
+                    no_route_error(Some(persona), session_id.trim()),
+                )))
+            };
+            let data = with_operator_delivery(
+                json!({
+                    "session_id": session_id.trim(),
+                    "persona": Some(persona.clone()),
+                    "status": "delivery_failed",
+                    "queued": false,
+                    "is_busy": false,
+                    "accepted_at": accepted_at,
+                    "prompt_id": uuid::Uuid::now_v7().to_string(),
+                    "in_flight_unconfirmed": false,
+                    "prompt": prompt_text,
+                    "effective_body": effective_body,
+                    "by": sender_name,
+                    "queue": Vec::<crate::QueuedOperatorPrompt>::new(),
+                    "attachments": Vec::<SavedPromptAttachment>::new(),
+                }),
+                &delivery_res,
+            );
+            log_operator_prompt_delivery(&data, "unknown");
+            return HttpResponse::json(200, data);
+        }
     }
     let (canonical_session_id, target_persona) = claude_binding
         .as_ref()
@@ -9514,6 +9758,7 @@ fn handle_post_session_prompt(
             | OperatorPromptError::ClaudeRefused(_)
             | OperatorPromptError::ClaudePeerRefused(_)
             | OperatorPromptError::VendorMismatch
+            | OperatorPromptError::SessionReplaced
             | OperatorPromptError::CodexJournal(_)
             | OperatorPromptError::AntigravityResetRefused { .. }
             | OperatorPromptError::CodexSteerNotLoaded { .. }
@@ -9529,7 +9774,9 @@ fn handle_post_session_prompt(
             cleanup_undelivered_attachments();
         }
         Err(OperatorPromptError::Push(PushError::NotConnected(_)))
-            if claude_binding.is_some() || qualified_antigravity_binding.is_some() =>
+            if claude_binding.is_some()
+                || qualified_antigravity_binding.is_some()
+                || codex_hosted_identity.is_some() =>
         {
             cleanup_undelivered_attachments();
         }
@@ -9629,8 +9876,9 @@ fn handle_post_session_prompt(
     );
     log_operator_prompt_delivery(&data, "unknown");
     let rejected = operator_prompt_rejected(&data);
-    let legacy_not_connected =
-        claude_binding.is_none() && data["delivery_stage"] == "not_connected";
+    let legacy_not_connected = claude_binding.is_none()
+        && codex_hosted_identity.is_none()
+        && data["delivery_stage"] == "not_connected";
     if (qualified_antigravity_binding.is_some() && delivery_res.is_err())
         || (rejected && !legacy_not_connected)
         || matches!(
@@ -11743,7 +11991,18 @@ fn compact_session(
             push_operator_prompt_to_route(route, actor, "/compact")
         },
     )
-    .ok_or_else(|| no_route_error(persona, session_id))?
+    .ok_or_else(|| {
+        if let Some(entry) = persona.and_then(|name| state.route_files().load().get(name).cloned())
+        {
+            if entry.route.codex_binding().is_some() {
+                return prompt_delivery::Refusal::Route.to_string();
+            }
+            if entry.route.canonical_vendor() == ANTIGRAVITY_VENDOR {
+                return antigravity_prompt_target_refused().to_string();
+            }
+        }
+        no_route_error(persona, session_id)
+    })?
     .map_err(String::from)?;
     state.mark_session_in_flight_released(session_id);
     Ok(())
@@ -17965,6 +18224,171 @@ default_target = "session:{native}"
     }
 
     #[test]
+    fn antigravity_hosted_aliases_do_not_bypass_verified_lookup_or_transcript() {
+        let tmp = TempDir::new().unwrap();
+        let state = hosted_agy_prompt_fixture(&tmp);
+
+        let snap = load_discovery_snapshot(&state);
+        let sessions = lookup_sessions(&snap, state.route_files());
+        assert!(
+            discovered_session_target(&sessions, HOSTED_AGY_NATIVE)
+                .is_some_and(|session| session.id == HOSTED_AGY_NATIVE)
+        );
+        assert!(
+            discovered_session_target(&sessions, "ferris")
+                .is_some_and(|session| session.id == HOSTED_AGY_NATIVE)
+        );
+
+        let agy_legacy = format!(
+            "{}:ferris",
+            ferrohost_antigravity_route_evidence::LEGACY_ROUTE_ID
+        );
+        let agy_dot = format!("Ferris.{ANTIGRAVITY_VENDOR}");
+        let agy_legacy_dot = format!(
+            "Ferris.{}",
+            ferrohost_antigravity_route_evidence::LEGACY_ROUTE_ID
+        );
+        for alias in [
+            HOSTED_AGY_ALIAS,
+            agy_legacy.as_str(),
+            agy_dot.as_str(),
+            agy_legacy_dot.as_str(),
+        ] {
+            assert!(
+                discovered_session_target(&sessions, alias).is_none(),
+                "{alias} must not match through discovered_session_target"
+            );
+        }
+
+        // Only Codex hosted identities resolve through `discovered_session_target`, while
+        // Antigravity (including legacy adapter spelling) and other vendors stay excluded.
+        let mut custom_sessions = sessions.clone();
+        let mut legacy_agy_summary = custom_sessions[0].clone();
+        legacy_agy_summary.id = "legacy-agy-conv".into();
+        legacy_agy_summary.adapter =
+            ferrohost_antigravity_route_evidence::LEGACY_ROUTE_ID.to_string();
+        legacy_agy_summary.persona = Some("legacy-ferris".into());
+        let mut codex_summary = custom_sessions[0].clone();
+        codex_summary.id = "73000000-0000-4000-8000-000000000099".into();
+        codex_summary.adapter = codex_route::VENDOR_ID.to_ascii_uppercase();
+        codex_summary.persona = Some("seat".into());
+        let mut grok_summary = custom_sessions[0].clone();
+        grok_summary.id = "grok-native-99".into();
+        grok_summary.adapter = "grok".into();
+        grok_summary.persona = Some("spark".into());
+        custom_sessions.push(legacy_agy_summary);
+        custom_sessions.push(codex_summary);
+        custom_sessions.push(grok_summary);
+        assert!(
+            discovered_session_target(
+                &custom_sessions,
+                &format!("{ANTIGRAVITY_VENDOR}:legacy-ferris")
+            )
+            .is_none()
+        );
+        assert!(
+            discovered_session_target(
+                &custom_sessions,
+                &format!(
+                    "{}:legacy-ferris",
+                    ferrohost_antigravity_route_evidence::LEGACY_ROUTE_ID
+                )
+            )
+            .is_none()
+        );
+        assert!(discovered_session_target(&custom_sessions, "grok:spark").is_none());
+        assert_eq!(
+            discovered_session_target(
+                &custom_sessions,
+                &format!("{}:seat", codex_route::VENDOR_ID)
+            )
+            .map(|session| session.id.as_str()),
+            Some("73000000-0000-4000-8000-000000000099")
+        );
+
+        // Unverified GET /transcript must not resolve antigravity:<persona> or agy:<persona>.
+        for alias in [HOSTED_AGY_ALIAS, agy_legacy.as_str()] {
+            let resp = handle_http_request(
+                &state,
+                &HttpRequest::new("GET", format!("/api/v1/sessions/{alias}/transcript"))
+                    .with_header("Authorization", "Bearer owner-tok-secret"),
+            );
+            assert_eq!(resp.status, 503, "{alias}: {:?}", resp.json_value());
+            let body = resp.json_value().unwrap();
+            assert_eq!(body["code"], "transcript_unavailable", "{alias}: {body}");
+            assert!(body.get("resolved_session_id").is_none(), "{alias}: {body}");
+        }
+
+        // Native GET /transcript and dedicated verified GET /queue continue to work.
+        let native_tx = handle_http_request(
+            &state,
+            &HttpRequest::new(
+                "GET",
+                format!("/api/v1/sessions/{HOSTED_AGY_NATIVE}/transcript"),
+            )
+            .with_header("Authorization", "Bearer owner-tok-secret"),
+        );
+        assert_eq!(native_tx.status, 200, "{:?}", native_tx.json_value());
+        assert_eq!(
+            native_tx.json_value().unwrap()["resolved_session_id"],
+            HOSTED_AGY_NATIVE
+        );
+
+        let verified_queue = get_hosted_agy_queue(&state);
+        assert_eq!(
+            verified_queue.status,
+            200,
+            "{:?}",
+            verified_queue.json_value()
+        );
+        assert_eq!(
+            verified_queue.json_value().unwrap()["session_id"],
+            HOSTED_AGY_NATIVE
+        );
+
+        // compact_session refuses a replaced Antigravity or Codex route when rescan filters it out.
+        let compact_agy_err = compact_session(
+            &state,
+            "owner",
+            "88000000-0000-4000-8000-0000000000ff",
+            Some("ferris"),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(
+            compact_agy_err,
+            antigravity_prompt_target_refused().to_string()
+        );
+
+        let primary = state.route_files().primary();
+        let mut routes = RouteTable::load(Some(&primary));
+        routes.upsert_explicit_with_meta(
+            "seat",
+            fl_wire::identity::VendorRoute::codex(
+                "73000000-0000-4000-8000-000000000008".into(),
+                Some(tmp.path().to_path_buf()),
+            ),
+            stamp::now(),
+            Some("codex:seat".into()),
+            Some("gen-2".into()),
+            false,
+        );
+        routes.save(Some(&primary)).unwrap();
+        let compact_codex_err = compact_session(
+            &state,
+            "owner",
+            "73000000-0000-4000-8000-000000000007",
+            Some("seat"),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(
+            compact_codex_err,
+            prompt_delivery::Refusal::Route.to_string()
+        );
+    }
+
+    #[test]
     fn antigravity_hosted_alias_recovers_exact_prepare_queue_item() {
         let tmp = TempDir::new().unwrap();
         let state = hosted_agy_prompt_fixture(&tmp);
@@ -22853,13 +23277,26 @@ mod claude_registration_binding_tests {
         fs::write(&transcript, format!("{user}\n")).unwrap();
         assert!(state.is_session_busy_released(&native));
 
+        let primary = tmp.path().join(".cache/agent-bus/routes.json");
+        let claude = RouteTable::load(Some(&primary)).get("ada").unwrap().clone();
+        let mut codex = claude.clone();
+        codex.route = VendorRoute::Codex {
+            thread_id: native.clone(),
+            cwd: Some(tmp.path().into()),
+        };
+        codex.hosted_id = None;
+        codex.hydration_generation = None;
+        codex.updated_at = stamp::now();
+        write(&primary, &codex);
+
         let request = HttpRequest::new("POST", "/unused")
             .with_json_body(&json!({"prompt":"second", "send_now":!queued}));
-        let submitted = handle_post_session_prompt(&state, &peer, "codex:ada", &request);
-        assert_eq!(submitted.status, 200, "{:?}", submitted.json_value());
         let response = if queued {
+            let submitted = handle_post_session_prompt(&state, &peer, "codex:ada", &request);
+            assert_eq!(submitted.status, 200, "{:?}", submitted.json_value());
             let body = submitted.json_value().unwrap();
             assert_eq!(body["queued"], true, "{body}");
+            write(&primary, &claude);
             handle_post_queued_prompt_send_now(
                 &state,
                 &peer,
@@ -22867,7 +23304,8 @@ mod claude_registration_binding_tests {
                 body["prompt_id"].as_str().unwrap(),
             )
         } else {
-            submitted
+            before_next_prompt_dispatch(move || write(&primary, &claude));
+            handle_post_session_prompt(&state, &peer, "codex:ada", &request)
         };
         assert_eq!(response.status, 200);
         let body = response.json_value().unwrap();
@@ -22886,6 +23324,101 @@ mod claude_registration_binding_tests {
             assert_eq!(queue.len(), 1);
             assert_eq!(queue[0].delivery_state, crate::QueuedDeliveryState::Refused);
         }
+    }
+
+    #[test]
+    fn direct_peer_hosted_mismatch_refuses_immediately_without_disturbing_claude_uncertainty() {
+        assert_direct_peer_hosted_mismatch_preserves_claude_uncertainty(true);
+    }
+
+    #[test]
+    fn ordinary_peer_hosted_mismatch_refuses_immediately_without_disturbing_claude_uncertainty() {
+        assert_direct_peer_hosted_mismatch_preserves_claude_uncertainty(false);
+    }
+
+    fn assert_direct_peer_hosted_mismatch_preserves_claude_uncertainty(send_now: bool) {
+        let (tmp, state, native, _stream) = parking_fixture();
+        let listener = listen_for_claude_peer(tmp.path());
+        let peer = HubAuthority::Peer {
+            agent: Some("fiona".into()),
+        };
+        let first_dispatch = stub_claude_dispatch(|_, body| {
+            assert_eq!(body, "first");
+            Err(ClaudeBoundError::Delivery(CLAUDE_CHANGED_AFTER_KEYS.into()))
+        });
+        let first = owner_post(&state, "first").json_value().unwrap();
+        assert_eq!(first["delivery_stage"], "unconfirmed");
+        drop(first_dispatch);
+
+        let project = tmp.path().join(".claude/projects/fixture");
+        fs::create_dir_all(&project).unwrap();
+        let transcript = project.join(format!("{native}.jsonl"));
+        let user = json!({"type":"user", "message":{"role":"user", "content":"first"}});
+        fs::write(&transcript, format!("{user}\n")).unwrap();
+        assert!(state.is_session_busy_released(&native));
+
+        let older = state.prompt_queues.lock().unwrap().in_flight[&native]
+            .direct_unconfirmed
+            .unwrap();
+        let mut events = state.subscribe();
+
+        // `ada` is already registered on Claude. Posting `codex:ada` directly must refuse
+        // immediately before admission on every attempt (including consecutive ordinary POSTs).
+        let attempts = if send_now { 1 } else { 2 };
+        for attempt in 0..attempts {
+            let request = HttpRequest::new("POST", "/unused").with_json_body(&json!({
+                "prompt": format!("wrong vendor attempt {attempt}"),
+                "send_now": send_now,
+                "attachments": [{"name": "leak.txt", "data_base64": "aGVsbG8="}],
+            }));
+            let response = handle_post_session_prompt(&state, &peer, "codex:ada", &request);
+            assert_eq!(response.status, 200, "{:?}", response.json_value());
+            let body = response.json_value().unwrap();
+            assert_eq!(body["session_id"], "codex:ada", "{body}");
+            assert_eq!(body["persona"], "ada", "{body}");
+            assert_eq!(body["status"], "delivery_failed", "{body}");
+            assert_eq!(body["delivered"], false, "{body}");
+            assert_eq!(body["delivery_stage"], "refused", "{body}");
+            assert_eq!(body["refusal_reason"], "target_unverified", "{body}");
+            assert_eq!(
+                body["delivery_error"], "resolved route does not match the requested vendor",
+                "{body}"
+            );
+            assert_eq!(body["queued"], false, "{body}");
+            assert_eq!(body["is_busy"], false, "{body}");
+            assert_eq!(body["in_flight_unconfirmed"], false, "{body}");
+            assert_eq!(body["queue"], json!([]), "{body}");
+            assert_eq!(body["attachments"], json!([]), "{body}");
+        }
+
+        assert!(state.session_queue("codex:ada").is_empty());
+        assert!(state.session_queue(&native).is_empty());
+        assert!(!state.is_session_busy_released("codex:ada"));
+        let att_dir = crate::attachments::attachments_dir(&state);
+        if att_dir.exists() {
+            assert_eq!(fs::read_dir(&att_dir).unwrap().count(), 0);
+        }
+        while let Ok(frame) = events.try_recv() {
+            assert_ne!(frame.event, "prompt_sent");
+        }
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+
+        {
+            let guard = state.prompt_queues.lock().unwrap();
+            assert!(!guard.in_flight.contains_key("codex:ada"));
+            let flight = &guard.in_flight[&native];
+            assert!(!flight.unknown_overridden);
+            assert_eq!(flight.direct_unconfirmed.unwrap().id, older.id);
+            assert_eq!(
+                flight.direct_unconfirmed.unwrap().started_at,
+                older.started_at
+            );
+        }
+
+        let reply = json!({"type":"assistant", "message":{"role":"assistant", "content":"done"}});
+        fs::write(&transcript, format!("{user}\n{reply}\n")).unwrap();
+        assert!(!state.is_session_busy_released(&native));
+        assert!(!state.session_in_flight_unconfirmed(&native));
     }
 
     enum PeerAcceptancePath {

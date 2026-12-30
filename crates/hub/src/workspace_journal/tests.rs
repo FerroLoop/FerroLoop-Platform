@@ -19,6 +19,7 @@ use fl_wire::{
 use serde_json::{Value, json};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::Arc;
 use tempfile::TempDir;
 
 const THREAD: &str = "73000000-0000-4000-8000-000000000007";
@@ -4471,5 +4472,807 @@ fn workspace_admission_keeps_send_now_and_automatic_drain_retryable_on_lock_cont
         }
         crate::api::drain_ready_session_queues(&hub);
         assert_fixture_idle(&listener);
+    }
+}
+
+#[test]
+fn late_captured_codex_registration_stays_pinned_across_busy_retry() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let legacy = format!("codex-{THREAD}");
+    let home = tmp.path().join(".codex");
+    let _home = RestoreEnv::set("CODEX_HOME", &home);
+    let (_socket, listener) = queue_listener(&tmp);
+    let original_hub = hub.clone();
+    api::before_next_prompt_admission(move || {
+        install_route(&original_hub, THREAD, Uuid::now_v7());
+    });
+    let holder_hub = hub.clone();
+    let replacement_hub = hub.clone();
+    api::before_next_prompt_dispatch(move || {
+        let (ready, wait) = std::sync::mpsc::channel();
+        let (release, done) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let mut env = api::lifecycle_env(&holder_hub);
+            env.runtime = &lifecycle::TmuxRuntime;
+            lifecycle::with_lifecycle_fence(&env, "seat", "prepare", |_| {
+                ready.send(()).unwrap();
+                let _ = done.recv_timeout(Duration::from_secs(2));
+                Ok(())
+            })
+            .unwrap();
+        });
+        wait.recv().unwrap();
+        api::before_next_transient_busy_retry(move || {
+            release.send(()).unwrap();
+            holder.join().unwrap();
+            install_route(&replacement_hub, THREAD, Uuid::now_v7());
+        });
+    });
+    let server = std::thread::spawn(move || {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) {
+            if let Ok((stream, _)) = listener.accept() {
+                serve_queue_add_stream(stream, THREAD, |params| {
+                    Some(crate::tests::codex_queue_add_ack(params))
+                });
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        false
+    });
+    api::reset_transient_busy_attempts();
+    let response = post(&hub, &legacy, false, false);
+    let sent = server.join().unwrap();
+    assert!(api::transient_busy_attempts() > 1, "{response}");
+    assert!(!sent, "new generation must not receive the old prompt");
+    assert_eq!(response["delivery_stage"], "refused", "{response}");
+}
+
+#[test]
+fn codex_route_replacement_refuses_rescan_send_now_and_automatic_drain() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let codex_home = tmp.path().join(".codex");
+    fs::create_dir_all(&codex_home).unwrap();
+    let _codex_home = RestoreEnv::set("CODEX_HOME", &codex_home);
+    let index_path = codex_home.join("session_index.jsonl");
+    let third = "73000000-0000-4000-8000-000000000009";
+    let write_index = |thread_id: &str| {
+        let row = json!({"id": thread_id, "agentName": "seat", "cwd": tmp.path()});
+        fs::write(&index_path, format!("{row}\n")).unwrap();
+    };
+
+    // 1. Explicit Send Now refuses when Codex route switches from THREAD to OTHER (even
+    // when session_index rescan advertises OTHER for the same persona).
+    install_route(&hub, THREAD, Uuid::now_v7());
+    write_index(THREAD);
+    crate::discovery::note_route_file_scan(hub.route_files(), Instant::now());
+    hub.mark_session_in_flight_from_turns(THREAD, &[]);
+    let queued = post(&hub, "codex:seat", false, false);
+    assert_eq!(queued["queued"], true, "{queued}");
+    assert_eq!(queued["session_id"], THREAD, "{queued}");
+    let item_id = queued["prompt_id"].as_str().unwrap().to_owned();
+
+    let _stub = api::stub_queued_delivery_success();
+    api::reset_queued_delivery_calls();
+    let next_hub = hub.clone();
+    let next_index = index_path.clone();
+    let next_cwd = tmp.path().to_path_buf();
+    api::before_next_prompt_dispatch(move || {
+        install_route(&next_hub, OTHER, Uuid::now_v7());
+        let row = json!({"id": OTHER, "agentName": "seat", "cwd": next_cwd});
+        fs::write(&next_index, format!("{row}\n")).unwrap();
+    });
+    let send_now = handle_http_request(
+        &hub,
+        &HttpRequest::new(
+            "POST",
+            format!("/api/v1/sessions/codex:seat/queue/{item_id}/send-now"),
+        )
+        .with_header("Authorization", format!("Bearer {OWNER}"))
+        .with_json_body(&json!({})),
+    )
+    .json_value()
+    .unwrap();
+    assert_eq!(api::queued_delivery_calls(), 0);
+    assert_eq!(send_now["delivery_stage"], "refused", "{send_now}");
+    assert_eq!(
+        hub.session_queue(THREAD)[0].delivery_state,
+        crate::QueuedDeliveryState::Refused
+    );
+
+    // Rescan for the old Codex thread must filter out the replacement Codex route.
+    assert!(
+        lifecycle::rescan_route(
+            hub.route_files(),
+            lifecycle::RouteQuery {
+                persona: Some("seat"),
+                fallback_session_id: THREAD,
+                session_id: Some(THREAD),
+            }
+        )
+        .is_none(),
+        "RouteScan::rescan must filter replaced Codex routes"
+    );
+
+    // 2. Automatic drain refuses (zero writes) when Codex route switches from OTHER to THIRD.
+    crate::discovery::note_route_file_scan(hub.route_files(), Instant::now());
+    hub.mark_session_in_flight_from_turns(OTHER, &[]);
+    let queued_other = post(&hub, OTHER, false, false);
+    assert_eq!(queued_other["queued"], true, "{queued_other}");
+    assert_eq!(hub.session_queue(OTHER).len(), 1);
+    install_route(&hub, third, Uuid::now_v7());
+    write_index(third);
+    hub.clear_session_in_flight(OTHER);
+    api::reset_queued_delivery_calls();
+    api::drain_ready_session_queues(&hub);
+    assert_eq!(api::queued_delivery_calls(), 0);
+    let after_drain = hub.session_queue(OTHER);
+    assert_eq!(after_drain.len(), 1);
+    assert_eq!(
+        after_drain[0].delivery_state,
+        crate::QueuedDeliveryState::Refused
+    );
+
+    // 3. Concrete replacement fallback without `intended_codex_thread_id` refuses with
+    // `SessionReplaced` (`delivery_stage: "refused"`, `refusal_reason: "session_replaced"`)
+    // instead of delivering to a successor route on rescan.
+    let agy_old = "88000000-0000-4000-8000-000000000011";
+    let agy_new = "88000000-0000-4000-8000-000000000012";
+    let path = hub.route_files().primary();
+    let mut table = RouteTable::load(Some(&path));
+    table.upsert_explicit_with_meta(
+        "feira",
+        VendorRoute::Agy {
+            conversation_id: agy_new.into(),
+            ls_pid: None,
+            ls_address: None,
+            csrf_token: None,
+            agentapi_exe: None,
+        },
+        stamp::now(),
+        Some("antigravity:feira".into()),
+        Some("gen-agy-2".into()),
+        false,
+    );
+    table.save(Some(&path)).unwrap();
+    let _ = fs::remove_file(&index_path);
+    crate::discovery::note_route_file_scan(hub.route_files(), Instant::now());
+    assert!(
+        lifecycle::rescan_route(
+            hub.route_files(),
+            lifecycle::RouteQuery {
+                persona: Some("feira"),
+                fallback_session_id: agy_old,
+                session_id: Some(agy_old),
+            }
+        )
+        .is_none(),
+        "RouteScan::rescan must filter replaced Antigravity routes"
+    );
+    let (legacy_agy_item, _) = hub.enqueue_session_prompt(
+        agy_old,
+        Some("feira".into()),
+        "stale concrete prompt".into(),
+        "stale concrete prompt".into(),
+        "owner".into(),
+        vec![],
+    );
+    assert!(legacy_agy_item.intended_codex_thread_id.is_none());
+    assert!(legacy_agy_item.antigravity_target.is_none());
+    api::reset_queued_delivery_calls();
+    let replaced_resp = handle_http_request(
+        &hub,
+        &HttpRequest::new(
+            "POST",
+            format!(
+                "/api/v1/sessions/{agy_old}/queue/{}/send-now",
+                legacy_agy_item.id
+            ),
+        )
+        .with_header("Authorization", format!("Bearer {OWNER}"))
+        .with_json_body(&json!({})),
+    )
+    .json_value()
+    .unwrap();
+    assert_eq!(api::queued_delivery_calls(), 0);
+    assert_eq!(
+        replaced_resp["delivery_stage"], "refused",
+        "{replaced_resp}"
+    );
+    assert_eq!(
+        replaced_resp["refusal_reason"], "session_replaced",
+        "{replaced_resp}"
+    );
+    assert_eq!(
+        hub.session_queue(agy_old)[0].delivery_state,
+        crate::QueuedDeliveryState::Refused
+    );
+    assert_eq!(
+        hub.session_queue(agy_old)[0].refusal_reason.as_deref(),
+        Some("session_replaced")
+    );
+}
+
+#[test]
+fn unchanged_transient_busy_hold_suppresses_queue_updates_and_paces_auto_drain() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    install_route(&hub, THREAD, Uuid::now_v7());
+    hub.mark_session_in_flight_from_turns(THREAD, &[]);
+    let item = post(&hub, THREAD, false, false)["queue"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    hub.clear_session_in_flight(THREAD);
+    let mut env = api::lifecycle_env(&hub);
+    env.runtime = &lifecycle::TmuxRuntime;
+    lifecycle::with_lifecycle_fence(&env, "seat", "prepare", |_| {
+        let res = send_queued_now(&hub, &item);
+        assert_eq!(res["delivery_stage"], "held", "{res}");
+        let mut frames = hub.subscribe();
+        for _ in 0..3 {
+            api::drain_ready_session_queues(&hub);
+        }
+        let mut n = 0;
+        while let Ok(f) = frames.try_recv() {
+            if f.event == "queue_updated" {
+                n += 1;
+            }
+        }
+        assert_eq!(n, 0, "unchanged holds must not re-broadcast queue_updated");
+
+        // Paced auto-drain skips repeated attempts while inside the backoff window.
+        assert!(hub.is_transient_busy_auto_retry_deferred(&item));
+        let dispatches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&dispatches);
+        api::before_next_prompt_dispatch(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(
+            dispatches.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "paced auto-drain must skip while backed off"
+        );
+
+        // Explicit Send Now bypasses automatic backoff immediately and emits no extra
+        // queue_updated frame when the transient hold is unchanged.
+        let explicit = send_queued_now(&hub, &item);
+        assert_eq!(explicit["delivery_stage"], "held", "{explicit}");
+        assert_eq!(
+            dispatches.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "explicit Send Now must retry immediately despite auto-drain backoff"
+        );
+        while let Ok(f) = frames.try_recv() {
+            assert_ne!(f.event, "queue_updated", "{f:?}");
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    // Once the lifecycle fence releases, the held prompt recovers immediately on drain.
+    let _stub = api::stub_queued_delivery_success();
+    api::reset_queued_delivery_calls();
+    api::drain_ready_session_queues(&hub);
+    assert_eq!(api::queued_delivery_calls(), 1);
+    assert!(hub.session_queue(THREAD).is_empty());
+}
+
+#[test]
+fn codex_hosted_alias_parity_legacy_rows_and_raw_scope() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let codex_home = tmp.path().join(".codex");
+    let sessions_dir = codex_home.join("sessions/2026/12/07");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    let _codex_home = RestoreEnv::set("CODEX_HOME", &codex_home);
+
+    let rollout = sessions_dir.join(format!("rollout-2026-12-07T01-00-00-{THREAD}.jsonl"));
+    let meta = json!({"type":"session_meta","payload":{"id":THREAD,"cwd":tmp.path()}});
+    let mut turn = crate::prompt_completion::test_turn(
+        &stamp::now().to_string(),
+        "active",
+        "earlier active turn",
+    );
+    turn[2]["payload"]["phase"] = json!("commentary");
+    let transcript = std::iter::once(&meta)
+        .chain(turn[..3].iter())
+        .map(|row| format!("{row}\n"))
+        .collect::<String>();
+    fs::write(&rollout, transcript).unwrap();
+
+    install_route(&hub, THREAD, Uuid::now_v7());
+    crate::discovery::note_route_file_scan(hub.route_files(), Instant::now());
+    let (_socket, listener) = queue_listener(&tmp);
+
+    let owner_req = |method: &str, path: String| {
+        HttpRequest::new(method, path).with_header("Authorization", format!("Bearer {OWNER}"))
+    };
+    let enqueue = |target: &str, prompt: &str, attach: bool| {
+        let mut payload = json!({"prompt": prompt, "send_now": false});
+        if attach {
+            payload["attachments"] = json!([{"name": "note.txt", "data_base64": "aGVsbG8="}]);
+        }
+        let resp = handle_http_request(
+            &hub,
+            &owner_req("POST", format!("/api/v1/sessions/{target}/prompt"))
+                .with_json_body(&payload),
+        );
+        assert_eq!(resp.status, 200, "{:?}", resp.json_value());
+        resp.json_value().unwrap()
+    };
+
+    // 1. Queue via native UUID and via `codex:seat` (with and without attachment).
+    let first = enqueue(THREAD, "first via native", true);
+    assert_eq!(first["queued"], true, "{first}");
+    assert_eq!(first["session_id"], THREAD, "{first}");
+    let id1 = first["prompt_id"].as_str().unwrap().to_owned();
+
+    let second = enqueue("codex:seat", "second via alias", true);
+    assert_eq!(second["queued"], true, "{second}");
+    assert_eq!(second["session_id"], THREAD, "{second}");
+    let id2 = second["prompt_id"].as_str().unwrap().to_owned();
+
+    let third = enqueue("codex:seat", "third to cancel", false);
+    assert_eq!(third["queued"], true, "{third}");
+    assert_eq!(third["session_id"], THREAD, "{third}");
+    let id3 = third["prompt_id"].as_str().unwrap().to_owned();
+
+    assert!(hub.session_queue("codex:seat").is_empty());
+    assert_eq!(hub.session_queue(THREAD).len(), 3);
+
+    // Hold workspace authority while calling send-now via `codex:seat`.
+    let opened = journal(&hub);
+    drop(opened);
+    let workspace = Workspace::from_hub(&hub).unwrap();
+    let exclusive = workspace.lock_authority(LockMode::Exclusive).unwrap();
+    let held_resp = handle_http_request(
+        &hub,
+        &owner_req(
+            "POST",
+            format!("/api/v1/sessions/codex:seat/queue/{id1}/send-now"),
+        )
+        .with_json_body(&json!({})),
+    );
+    assert_eq!(held_resp.status, 200);
+    let held_body = held_resp.json_value().unwrap();
+    assert_eq!(held_body["session_id"], THREAD, "{held_body}");
+    assert_eq!(held_body["delivery_stage"], "held", "{held_body}");
+    assert_eq!(held_body["hold_reason"], "workspace_busy", "{held_body}");
+    drop(exclusive);
+
+    // 2. GET /queue via `codex:seat` matches native `THREAD`.
+    let native_queue = handle_http_request(
+        &hub,
+        &owner_req("GET", format!("/api/v1/sessions/{THREAD}/queue")),
+    );
+    let alias_queue = handle_http_request(
+        &hub,
+        &owner_req("GET", "/api/v1/sessions/codex:seat/queue".into()),
+    );
+    assert_eq!(native_queue.status, 200);
+    assert_eq!(alias_queue.status, 200);
+    let native_body = native_queue.json_value().unwrap();
+    let alias_body = alias_queue.json_value().unwrap();
+    assert_eq!(alias_body, native_body);
+    assert_eq!(alias_body["session_id"], THREAD, "{alias_body}");
+    assert_eq!(alias_body["is_busy"], true, "{alias_body}");
+    assert_eq!(alias_body["is_working"], true, "{alias_body}");
+    let items = alias_body["queue"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["id"], id1);
+    assert_eq!(items[0]["hold_reason"], "workspace_busy");
+    assert_eq!(items[0]["delivery_state"], "pending");
+
+    // 3. GET /transcript via `codex:seat` resolves to `THREAD` with real turns and queue.
+    let alias_tx = handle_http_request(
+        &hub,
+        &owner_req("GET", "/api/v1/sessions/codex:seat/transcript".into()),
+    );
+    assert_eq!(alias_tx.status, 200, "{:?}", alias_tx.json_value());
+    let tx_body = alias_tx.json_value().unwrap();
+    assert_eq!(tx_body["session_id"], "codex:seat", "{tx_body}");
+    assert_eq!(tx_body["resolved_session_id"], THREAD, "{tx_body}");
+    assert_eq!(tx_body["is_working"], true, "{tx_body}");
+    assert!(
+        !tx_body["turns"].as_array().unwrap().is_empty(),
+        "{tx_body}"
+    );
+    assert_eq!(tx_body["queue"], native_body["queue"]);
+
+    // 4. PATCH, DELETE, and Send Now via `codex:seat` on native `THREAD` rows.
+    let patch_resp = handle_http_request(
+        &hub,
+        &owner_req("PATCH", format!("/api/v1/sessions/codex:seat/queue/{id2}"))
+            .with_json_body(&json!({"prompt": "second edited via alias"})),
+    );
+    assert_eq!(patch_resp.status, 200, "{:?}", patch_resp.json_value());
+    assert_eq!(patch_resp.json_value().unwrap()["session_id"], THREAD);
+    assert_eq!(
+        hub.session_queue(THREAD)[1].prompt,
+        "second edited via alias"
+    );
+
+    let delete_resp = handle_http_request(
+        &hub,
+        &owner_req("DELETE", format!("/api/v1/sessions/codex:seat/queue/{id3}")),
+    );
+    assert_eq!(delete_resp.status, 200, "{:?}", delete_resp.json_value());
+    assert_eq!(delete_resp.json_value().unwrap()["session_id"], THREAD);
+    assert_eq!(hub.session_queue(THREAD).len(), 2);
+
+    let serve_one_ack = |listener: &UnixListener| {
+        let listener = listener.try_clone().unwrap();
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("Send Now via alias did not reach socket: {error}"),
+                }
+            };
+            serve_queue_add_stream(stream, THREAD, |params| {
+                Some(crate::tests::codex_queue_add_ack(params))
+            });
+            assert_fixture_idle(&listener);
+        })
+    };
+
+    let server = serve_one_ack(&listener);
+    let send_resp = handle_http_request(
+        &hub,
+        &owner_req(
+            "POST",
+            format!("/api/v1/sessions/codex:seat/queue/{id1}/send-now"),
+        )
+        .with_json_body(&json!({})),
+    );
+    server.join().unwrap();
+    assert_eq!(send_resp.status, 200, "{:?}", send_resp.json_value());
+    let send_body = send_resp.json_value().unwrap();
+    assert_eq!(send_body["session_id"], THREAD, "{send_body}");
+    assert_eq!(send_body["delivered"], true, "{send_body}");
+    assert_eq!(hub.session_queue(THREAD).len(), 1);
+    assert_eq!(hub.session_queue(THREAD)[0].id, id2);
+
+    // 5. Legacy `codex-<uuid>` rows are also addressable via `/api/v1/sessions/codex:seat/queue/{id}`
+    // for PATCH, DELETE, and Send Now, returning the paired Codex view with `session_id: THREAD`.
+    let legacy = format!("codex-{THREAD}");
+    let (leg1, _) = hub.enqueue_session_prompt(
+        &legacy,
+        Some("seat".into()),
+        "legacy one".into(),
+        "legacy one".into(),
+        "owner".into(),
+        vec![],
+    );
+    let (leg2, _) = hub.enqueue_session_prompt(
+        &legacy,
+        Some("seat".into()),
+        "legacy two".into(),
+        "legacy two".into(),
+        "owner".into(),
+        vec![],
+    );
+    let (leg3, _) = hub.enqueue_session_prompt(
+        &legacy,
+        Some("seat".into()),
+        "legacy three".into(),
+        "legacy three".into(),
+        "owner".into(),
+        vec![],
+    );
+    let patch_leg = handle_http_request(
+        &hub,
+        &owner_req(
+            "PATCH",
+            format!("/api/v1/sessions/codex:seat/queue/{}", leg2.id),
+        )
+        .with_json_body(&json!({"prompt": "legacy two edited"})),
+    );
+    assert_eq!(patch_leg.status, 200, "{:?}", patch_leg.json_value());
+    assert_eq!(patch_leg.json_value().unwrap()["session_id"], THREAD);
+    assert_eq!(hub.session_queue(&legacy)[1].prompt, "legacy two edited");
+
+    let delete_leg = handle_http_request(
+        &hub,
+        &owner_req(
+            "DELETE",
+            format!("/api/v1/sessions/codex:seat/queue/{}", leg3.id),
+        ),
+    );
+    assert_eq!(delete_leg.status, 200, "{:?}", delete_leg.json_value());
+    assert_eq!(delete_leg.json_value().unwrap()["session_id"], THREAD);
+    assert_eq!(hub.session_queue(&legacy).len(), 2);
+
+    let server = serve_one_ack(&listener);
+    let send_leg = handle_http_request(
+        &hub,
+        &owner_req(
+            "POST",
+            format!("/api/v1/sessions/codex:seat/queue/{}/send-now", leg1.id),
+        )
+        .with_json_body(&json!({})),
+    );
+    server.join().unwrap();
+    assert_eq!(send_leg.status, 200, "{:?}", send_leg.json_value());
+    let send_leg_body = send_leg.json_value().unwrap();
+    assert_eq!(send_leg_body["session_id"], THREAD, "{send_leg_body}");
+    assert_eq!(send_leg_body["delivered"], true, "{send_leg_body}");
+    assert_eq!(hub.session_queue(&legacy).len(), 1);
+    assert_eq!(hub.session_queue(&legacy)[0].id, leg2.id);
+
+    // 6. Raw `codex:seat` queue rows stay scoped to `codex:seat` across GET, PATCH, DELETE,
+    // and Send Now without bleeding native `THREAD` rows into `codex:seat` responses.
+    let (raw1, _) = hub.enqueue_session_prompt(
+        "codex:seat",
+        Some("seat".into()),
+        "raw one".into(),
+        "raw one".into(),
+        "owner".into(),
+        vec![],
+    );
+    let (raw2, _) = hub.enqueue_session_prompt(
+        "codex:seat",
+        Some("seat".into()),
+        "raw two".into(),
+        "raw two".into(),
+        "owner".into(),
+        vec![],
+    );
+    let raw_get = handle_http_request(
+        &hub,
+        &owner_req("GET", "/api/v1/sessions/codex:seat/queue".into()),
+    );
+    assert_eq!(raw_get.status, 200);
+    let raw_get_body = raw_get.json_value().unwrap();
+    assert_eq!(raw_get_body["session_id"], "codex:seat", "{raw_get_body}");
+    assert_eq!(raw_get_body["queue"].as_array().unwrap().len(), 2);
+
+    let mut frames = hub.subscribe();
+    let patch_raw = handle_http_request(
+        &hub,
+        &owner_req(
+            "PATCH",
+            format!("/api/v1/sessions/codex:seat/queue/{}", raw1.id),
+        )
+        .with_json_body(&json!({"prompt": "raw one edited"})),
+    );
+    assert_eq!(patch_raw.status, 200);
+    let patch_raw_body = patch_raw.json_value().unwrap();
+    assert_eq!(
+        patch_raw_body["session_id"], "codex:seat",
+        "{patch_raw_body}"
+    );
+    assert_eq!(
+        patch_raw_body["queue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec![raw1.id.as_str(), raw2.id.as_str()]
+    );
+    let frame = frames.try_recv().unwrap();
+    assert_eq!(frame.event, "queue_updated");
+    assert_eq!(frame.data["session_id"], "codex:seat");
+
+    let delete_raw = handle_http_request(
+        &hub,
+        &owner_req(
+            "DELETE",
+            format!("/api/v1/sessions/codex:seat/queue/{}", raw1.id),
+        ),
+    );
+    assert_eq!(delete_raw.status, 200);
+    let delete_raw_body = delete_raw.json_value().unwrap();
+    assert_eq!(
+        delete_raw_body["session_id"], "codex:seat",
+        "{delete_raw_body}"
+    );
+    assert_eq!(
+        delete_raw_body["queue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec![raw2.id.as_str()]
+    );
+    let frame = frames.try_recv().unwrap();
+    assert_eq!(frame.event, "queue_updated");
+    assert_eq!(frame.data["session_id"], "codex:seat");
+
+    let server = serve_one_ack(&listener);
+    let send_raw = handle_http_request(
+        &hub,
+        &owner_req(
+            "POST",
+            format!("/api/v1/sessions/codex:seat/queue/{}/send-now", raw2.id),
+        )
+        .with_json_body(&json!({})),
+    );
+    server.join().unwrap();
+    assert_eq!(send_raw.status, 200, "{:?}", send_raw.json_value());
+    let send_raw_body = send_raw.json_value().unwrap();
+    assert_eq!(send_raw_body["session_id"], "codex:seat", "{send_raw_body}");
+    assert_eq!(send_raw_body["delivered"], true, "{send_raw_body}");
+    assert_eq!(send_raw_body["queue"], json!([]), "{send_raw_body}");
+    assert!(hub.session_queue("codex:seat").is_empty());
+    let mut saw_raw_queue_updated = false;
+    while let Ok(frame) = frames.try_recv() {
+        if frame.event == "queue_updated" {
+            assert_eq!(frame.data["session_id"], "codex:seat", "{frame:?}");
+            saw_raw_queue_updated = true;
+        }
+    }
+    assert!(saw_raw_queue_updated);
+}
+
+#[test]
+fn codex_hosted_alias_wrong_vendor_and_absent_route_fail_closed_pre_admission() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let path = hub.route_files().primary();
+    let mut table = RouteTable::load(Some(&path));
+    table.upsert_explicit_with_meta(
+        "spark",
+        VendorRoute::Grok {
+            session_id: "grok-native-42".into(),
+            cwd: hub.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("grok:spark".into()),
+        None,
+        false,
+    );
+    table.save(Some(&path)).unwrap();
+    crate::discovery::note_route_file_scan(hub.route_files(), Instant::now());
+
+    let auth_req = |method: &str, path: &str, token: &str| {
+        HttpRequest::new(method, path).with_header("Authorization", format!("Bearer {token}"))
+    };
+    let att_dir = crate::attachments::attachments_dir(&hub);
+    let mut frames = hub.subscribe();
+
+    // Wrong-vendor GET /queue and GET /transcript must never bleed Grok's session.
+    let wrong_q = handle_http_request(
+        &hub,
+        &auth_req("GET", "/api/v1/sessions/codex:spark/queue", OWNER),
+    )
+    .json_value()
+    .unwrap();
+    assert_eq!(wrong_q["session_id"], "codex:spark", "{wrong_q}");
+    assert_eq!(wrong_q["queue"], json!([]), "{wrong_q}");
+
+    let wrong_tx = handle_http_request(
+        &hub,
+        &auth_req("GET", "/api/v1/sessions/codex:spark/transcript", OWNER),
+    );
+    assert_eq!(wrong_tx.status, 503, "{:?}", wrong_tx.json_value());
+    assert_eq!(wrong_tx.json_value().unwrap()["queue"], json!([]));
+
+    // Wrong-vendor POST /prompt (Owner + Peer, consecutive send_now=false and send_now=true,
+    // with attachments) fails closed pre-admission with attachment cleanup and zero phantom queue.
+    let dispatches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for (token, send_now) in [
+        (OWNER, false),
+        (OWNER, false),
+        (OWNER, true),
+        ("peer-tok-secret", false),
+        ("peer-tok-secret", false),
+        ("peer-tok-secret", true),
+    ] {
+        let counter = Arc::clone(&dispatches);
+        api::before_next_prompt_dispatch(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let resp = handle_http_request(
+            &hub,
+            &auth_req("POST", "/api/v1/sessions/codex:spark/prompt", token).with_json_body(
+                &json!({
+                    "prompt": "wrong vendor codex prompt",
+                    "send_now": send_now,
+                    "attachments": [{"name": "wrong.txt", "data_base64": "aGVsbG8="}],
+                }),
+            ),
+        );
+        assert_eq!(
+            resp.status,
+            200,
+            "{token}/{send_now}: {:?}",
+            resp.json_value()
+        );
+        let body = resp.json_value().unwrap();
+        assert_eq!(body["session_id"], "codex:spark", "{body}");
+        assert_eq!(body["persona"], "spark", "{body}");
+        assert_eq!(body["status"], "delivery_failed", "{body}");
+        assert_eq!(body["delivered"], false, "{body}");
+        assert_eq!(body["delivery_stage"], "refused", "{body}");
+        assert_eq!(body["refusal_reason"], "target_unverified", "{body}");
+        assert_eq!(body["queued"], false, "{body}");
+        assert_eq!(body["is_busy"], false, "{body}");
+        assert_eq!(body["in_flight_unconfirmed"], false, "{body}");
+        assert_eq!(body["queue"], json!([]), "{body}");
+        assert_eq!(body["attachments"], json!([]), "{body}");
+        assert!(hub.session_queue("codex:spark").is_empty());
+        assert!(hub.session_queue("grok-native-42").is_empty());
+        assert!(!hub.is_session_busy_released("codex:spark"));
+        if att_dir.exists() {
+            assert_eq!(fs::read_dir(&att_dir).unwrap().count(), 0);
+        }
+    }
+
+    // Absent-route `codex:absent` fails closed pre-admission with `not_connected`, cleans up
+    // attachments, and never queues phantom prompts across consecutive Owner + Peer POSTs.
+    for (token, send_now) in [
+        (OWNER, false),
+        (OWNER, false),
+        (OWNER, true),
+        ("peer-tok-secret", false),
+        ("peer-tok-secret", true),
+    ] {
+        let counter = Arc::clone(&dispatches);
+        api::before_next_prompt_dispatch(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let resp = handle_http_request(
+            &hub,
+            &auth_req("POST", "/api/v1/sessions/codex:absent/prompt", token).with_json_body(
+                &json!({
+                    "prompt": "absent codex prompt",
+                    "send_now": send_now,
+                    "attachments": [{"name": "absent.txt", "data_base64": "aGVsbG8="}],
+                }),
+            ),
+        );
+        assert_eq!(
+            resp.status,
+            200,
+            "{token}/{send_now}: {:?}",
+            resp.json_value()
+        );
+        let body = resp.json_value().unwrap();
+        assert_eq!(body["session_id"], "codex:absent", "{body}");
+        assert_eq!(body["persona"], "absent", "{body}");
+        assert_eq!(body["status"], "delivery_failed", "{body}");
+        assert_eq!(body["delivered"], false, "{body}");
+        assert_eq!(body["delivery_stage"], "not_connected", "{body}");
+        assert_eq!(body["queued"], false, "{body}");
+        assert_eq!(body["is_busy"], false, "{body}");
+        assert_eq!(body["in_flight_unconfirmed"], false, "{body}");
+        assert_eq!(body["queue"], json!([]), "{body}");
+        assert_eq!(body["attachments"], json!([]), "{body}");
+        assert!(hub.session_queue("codex:absent").is_empty());
+        assert!(!hub.is_session_busy_released("codex:absent"));
+        if att_dir.exists() {
+            assert_eq!(fs::read_dir(&att_dir).unwrap().count(), 0);
+        }
+    }
+    assert_eq!(
+        dispatches.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "wrong-vendor and absent codex:<persona> prompts must fail closed before dispatch"
+    );
+    while let Ok(frame) = frames.try_recv() {
+        assert_ne!(frame.event, "prompt_sent", "{frame:?}");
+        assert_ne!(frame.event, "queue_updated", "{frame:?}");
     }
 }

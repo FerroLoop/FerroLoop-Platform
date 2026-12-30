@@ -1074,6 +1074,36 @@ fn route_was_decommissioned(banned: &BTreeSet<String>, route: &VendorRoute) -> b
     )
 }
 
+/// Whether `routes` contains a live (non-retired, non-decommissioned) entry for
+/// `persona` (ASCII case-insensitive) whose canonical vendor differs from `vendor`.
+pub(crate) fn routes_have_other_vendor_persona(
+    routes: &RouteTable,
+    snap: &DiscoveryStoreSnapshot,
+    home: Option<&Path>,
+    persona: &str,
+    vendor: &str,
+) -> bool {
+    let mut candidates = routes.entries.iter().filter(|(route_persona, entry)| {
+        route_persona.eq_ignore_ascii_case(persona)
+            && (entry.explicit
+                || !snap
+                    .retired_names
+                    .contains(&route_persona.to_ascii_lowercase()))
+            && !fl_wire::identity::canonical_vendor_id(entry.route.canonical_vendor())
+                .eq_ignore_ascii_case(vendor)
+    });
+    let Some((_, first)) = candidates.next() else {
+        return false;
+    };
+    let file_decommissioned = fl_wire::identity::load_decommissioned_session_ids(home);
+    std::iter::once(first)
+        .chain(candidates.map(|(_, entry)| entry))
+        .any(|entry| {
+            !route_was_decommissioned(&snap.decommissioned_session_ids, &entry.route)
+                && !route_was_decommissioned(&file_decommissioned, &entry.route)
+        })
+}
+
 /// The canonical ID used both for fast resolution and complete discovery.
 fn route_session_id(persona: &str, route: &VendorRoute) -> String {
     match route {
@@ -1132,13 +1162,26 @@ pub(crate) fn lookup_one_route_session_with_routes(
     });
     let mut seen = BTreeSet::new();
     let requested = requested.trim();
+    let codex_hosted_persona = fl_wire::identity::parse_hosted_identity(requested)
+        .ok()
+        .filter(|(vendor, _)| vendor == codex_route::VENDOR_ID)
+        .map(|(_, persona)| persona);
     let persona = ordered.into_iter().find_map(|(persona, entry)| {
         if !entry.explicit && snap.retired_names.contains(&persona.to_ascii_lowercase()) {
             return None;
         }
         let id = route_session_id(persona, &entry.route);
-        (seen.insert(id.clone()) && (id == requested || persona == requested))
-            .then(|| persona.clone())
+        (seen.insert(id.clone())
+            && (id == requested
+                || persona == requested
+                || codex_hosted_persona
+                    .as_deref()
+                    .is_some_and(|target_persona| {
+                        fl_wire::identity::canonical_vendor_id(entry.route.canonical_vendor())
+                            .eq_ignore_ascii_case(codex_route::VENDOR_ID)
+                            && persona.eq_ignore_ascii_case(target_persona)
+                    })))
+        .then(|| persona.clone())
     })?;
     let session =
         discover_sessions_from_routes(snap, files.home_override, false, &routes, Some(&persona))
@@ -15803,5 +15846,134 @@ not json
             assert_eq!(role, "user", "{peer_sender} wrapped");
             assert_eq!(content, peer_msg, "{peer_sender} wrapped");
         }
+    }
+
+    #[test]
+    fn lookup_one_route_session_matches_only_codex_hosted_aliases_and_excludes_others() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let primary = tmp.path().join(".cache/agent-bus/routes.json");
+        std::fs::create_dir_all(primary.parent().unwrap()).unwrap();
+
+        let now = stamp::now().unix_millis();
+        let agy_native = "88000000-0000-4000-8000-000000000001";
+        let agy_hosted_id = format!("{}:feira", agy_route::VENDOR_ID);
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit_with_meta(
+            "seat",
+            VendorRoute::codex(
+                "73000000-0000-4000-8000-000000000007".into(),
+                Some(tmp.path().to_path_buf()),
+            ),
+            fl_core::at::At::from_unix_millis(now),
+            Some("codex:seat".into()),
+            Some("gen-1".into()),
+            false,
+        );
+        // Lower-priority duplicate pointing at the same native thread ID must stay
+        // deduplicated just like `discover_sessions_from_routes`.
+        routes.upsert(
+            "shadow",
+            VendorRoute::codex(
+                "73000000-0000-4000-8000-000000000007".into(),
+                Some(tmp.path().to_path_buf()),
+            ),
+            fl_core::at::At::from_unix_millis(now.saturating_sub(100)),
+        );
+        routes.upsert_explicit_with_meta(
+            "feira",
+            VendorRoute::Agy {
+                conversation_id: agy_native.into(),
+                ls_pid: None,
+                ls_address: None,
+                csrf_token: None,
+                agentapi_exe: None,
+            },
+            fl_core::at::At::from_unix_millis(now.saturating_sub(20)),
+            Some(agy_hosted_id.clone()),
+            Some("gen-agy-1".into()),
+            false,
+        );
+        routes.upsert_explicit_with_meta(
+            "spark",
+            VendorRoute::Grok {
+                session_id: "grok-native-42".into(),
+                cwd: Some(tmp.path().to_path_buf()),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            fl_core::at::At::from_unix_millis(now.saturating_sub(50)),
+            Some("grok:spark".into()),
+            None,
+            false,
+        );
+        routes.upsert_explicit_with_meta(
+            "lyra",
+            VendorRoute::Muse {
+                session_id: "muse-native-77".into(),
+                cwd: Some(tmp.path().to_path_buf()),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            fl_core::at::At::from_unix_millis(now.saturating_sub(80)),
+            Some("muse:lyra".into()),
+            None,
+            false,
+        );
+        routes.save(Some(&primary)).unwrap();
+
+        let files = RouteFiles::for_home(Some(tmp.path()));
+        note_route_file_scan(files, std::time::Instant::now());
+        let mut snap = DiscoveryStoreSnapshot::default();
+        snap.registered_names.insert("seat".into());
+        snap.registered_names.insert("feira".into());
+
+        // `codex:<persona>` resolves strictly (ASCII case-insensitive) and respects dedup.
+        let (codex, _) =
+            lookup_one_route_session_with_routes(&snap, files, "codex:seat").expect("codex:seat");
+        assert_eq!(codex.id, "73000000-0000-4000-8000-000000000007");
+        assert_eq!(codex.adapter, codex_route::VENDOR_ID);
+        assert_eq!(codex.persona.as_deref(), Some("seat"));
+
+        let (codex_case, _) = lookup_one_route_session_with_routes(&snap, files, "Codex:Seat")
+            .expect("case-insensitive Codex:Seat");
+        assert_eq!(codex_case.id, codex.id);
+
+        let full = discover_sessions_from_routes(&snap, Some(tmp.path()), false, &routes, None);
+        assert!(!full.iter().any(|s| s.persona.as_deref() == Some("shadow")));
+        assert!(lookup_one_route_session_with_routes(&snap, files, "codex:shadow").is_none());
+
+        // Cross-vendor and non-Codex hosted aliases (including Antigravity/agy) must not match.
+        for alias in [
+            "codex:spark",
+            "codex:lyra",
+            "codex:feira",
+            "grok:seat",
+            "grok:spark",
+            "muse:lyra",
+            "claude:seat",
+            agy_hosted_id.as_str(),
+            &format!("{}:feira", agy_route::LEGACY_ROUTE_ID),
+            &format!("Feira.{}", agy_route::VENDOR_ID),
+            &format!("Feira.{}", agy_route::LEGACY_ROUTE_ID),
+        ] {
+            assert!(
+                lookup_one_route_session_with_routes(&snap, files, alias).is_none(),
+                "{alias} should not resolve via lookup_one_route_session_with_routes"
+            );
+        }
+
+        // Native Antigravity conversation ID, bare persona, and verified saved-route path still work.
+        let (by_native, _) =
+            lookup_one_route_session_with_routes(&snap, files, agy_native).expect("native agy id");
+        assert_eq!(by_native.id, agy_native);
+        assert_eq!(by_native.adapter, agy_route::VENDOR_ID);
+
+        let (by_persona, _) =
+            lookup_one_route_session_with_routes(&snap, files, "feira").expect("bare persona");
+        assert_eq!(by_persona.id, agy_native);
+
+        let (by_saved, _) =
+            lookup_one_saved_persona_route(&snap, files, "feira").expect("saved persona route");
+        assert_eq!(by_saved.id, agy_native);
     }
 }
