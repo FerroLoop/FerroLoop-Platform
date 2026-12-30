@@ -844,6 +844,8 @@ pub(crate) struct SessionDispatchGuard<'a> {
     require_idle: bool,
     direct_admission_seq: Option<u64>,
     claude_dispatch: bool,
+    owns_direct_park_reservation: bool,
+    owns_claude_clear: bool,
     completed: bool,
 }
 
@@ -930,7 +932,7 @@ impl SessionDispatchGuard<'_> {
     }
 
     pub(crate) fn park_claude_prompt(
-        &self,
+        &mut self,
         input: DirectPromptInput,
         reason: String,
         stream: fl_host_proto::StreamId,
@@ -940,9 +942,13 @@ impl SessionDispatchGuard<'_> {
             .prompt_queues
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let reservation = queues
-            .direct_park_reservations
-            .remove(&self.canonical)
+        let reservation = self
+            .owns_direct_park_reservation
+            .then(|| {
+                self.owns_direct_park_reservation = false;
+                queues.direct_park_reservations.remove(&self.canonical)
+            })
+            .flatten()
             .expect("direct Claude park has reserved capacity");
         let mut item = queues.make_item(&self.canonical, input, reservation.admission_seq);
         item.claude_stream = Some(stream);
@@ -1051,7 +1057,9 @@ impl Drop for SessionDispatchGuard<'_> {
                 );
             }
         }
-        queues.direct_park_reservations.remove(&self.canonical);
+        if self.owns_direct_park_reservation {
+            queues.direct_park_reservations.remove(&self.canonical);
+        }
         queues
             .active_queue_sends
             .remove(&self.canonical, self.adapter.as_deref());
@@ -1063,7 +1071,9 @@ impl Drop for SessionDispatchGuard<'_> {
                 .active_queue_sends
                 .remove(key, self.adapter.as_deref());
         }
-        queues.active_claude_clears.remove(&self.canonical);
+        if self.owns_claude_clear {
+            queues.active_claude_clears.remove(&self.canonical);
+        }
     }
 }
 
@@ -2607,6 +2617,8 @@ impl HubState {
                 require_idle,
                 direct_admission_seq: None,
                 claude_dispatch: false,
+                owns_direct_park_reservation: false,
+                owns_claude_clear: false,
                 completed: false,
             },
         ))
@@ -2675,6 +2687,8 @@ impl HubState {
             require_idle: false,
             direct_admission_seq: None,
             claude_dispatch: false,
+            owns_direct_park_reservation: false,
+            owns_claude_clear: false,
             completed: false,
         })
     }
@@ -2711,6 +2725,8 @@ impl HubState {
             require_idle: false,
             direct_admission_seq: None,
             claude_dispatch: false,
+            owns_direct_park_reservation: false,
+            owns_claude_clear: true,
             completed: false,
         })
     }
@@ -2943,6 +2959,7 @@ impl HubState {
                 );
             }
         }
+        let mut owns_direct_park_reservation = false;
         if !force && let Some(binding) = &input.claude_binding {
             if !guard.has_room(canonical) {
                 return Some(DirectPromptDecision::QueueRefused(
@@ -2960,6 +2977,7 @@ impl HubState {
                     invalidated: false,
                 },
             );
+            owns_direct_park_reservation = true;
         }
         let direct_admission_seq = (!force
             && codex_legacy.is_none()
@@ -2987,6 +3005,8 @@ impl HubState {
             require_idle: !force,
             direct_admission_seq,
             claude_dispatch: false,
+            owns_direct_park_reservation,
+            owns_claude_clear: false,
             completed: false,
         }))
     }

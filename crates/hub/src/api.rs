@@ -8642,10 +8642,10 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
             continue;
         }
         let pinned = head.claude_binding.as_ref();
-        let sessions = if pinned.is_some() {
-            Vec::new()
+        let (sessions, saved_routes) = if pinned.is_some() {
+            (Vec::new(), state.route_files().load())
         } else {
-            lookup_sessions(&snap, state.route_files())
+            lookup_sessions_with_routes(&snap, state.route_files())
         };
         let canonical_id = match queued_item_canonical_id(state, &sessions, &head) {
             Ok(id) => id,
@@ -8669,10 +8669,17 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
         } else {
             resolved_session_adapter(&sessions, &session_id, &canonical_id)
         };
+        if resolved_adapter.is_ambiguous() {
+            continue;
+        }
         let expected_adapter = resolved_adapter.exact().map(str::to_owned);
         let is_codex_adapter = resolved_adapter.is_codex_compatible();
-        let has_collision = resolved_adapter.is_ambiguous()
-            || has_multi_adapter_id_collision(&sessions, &canonical_id)
+        let has_collision = has_multi_adapter_id_collision(&sessions, &canonical_id)
+            || crate::discovery::routes_have_multi_adapter_id_collision(
+                &saved_routes,
+                &snap,
+                &canonical_id,
+            )
             || queue_has_multi_adapter_items(&current_queue);
         let codex_legacy_key = is_codex_adapter
             .then(|| exact_codex_legacy_queue_key(state, &sessions, &canonical_id))
@@ -8725,18 +8732,14 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
         } else {
             sessions.as_slice()
         };
-        let turns = if resolved_adapter.is_ambiguous() {
-            None
-        } else {
-            transcript_observation_for_adapter_from_sessions(
-                &canonical_id,
-                expected_adapter.as_deref(),
-                transcript_sessions,
-                &snap,
-                home,
-                &mut files,
-            )
-        };
+        let turns = transcript_observation_for_adapter_from_sessions(
+            &canonical_id,
+            expected_adapter.as_deref(),
+            transcript_sessions,
+            &snap,
+            home,
+            &mut files,
+        );
         // Old or deserialized Claude items do not carry registration authority.
         // Keep them visible; never auto-bind them from the current route.
         let old_unbound_claude = head.claude_binding.is_none()
@@ -8920,18 +8923,14 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
         if state.is_transient_busy_auto_retry_deferred(&prompt_id) {
             continue;
         }
-        let session_busy = if resolved_adapter.is_ambiguous() {
-            state.has_any_in_flight_or_active_send(&canonical_id)
-        } else {
-            state.is_session_busy_for_prompt_for_adapter(
-                &canonical_id,
-                turns.as_deref(),
-                codex_rollout,
-                codex_legacy,
-                expected_adapter.as_deref(),
-                !has_collision,
-            )
-        };
+        let session_busy = state.is_session_busy_for_prompt_for_adapter(
+            &canonical_id,
+            turns.as_deref(),
+            codex_rollout,
+            codex_legacy,
+            expected_adapter.as_deref(),
+            !has_collision,
+        );
         if !session_busy
             && let Some((item, mut claim)) = state.claim_queued_for_dispatch_with_siblings(
                 &canonical_id,
@@ -9245,19 +9244,39 @@ fn handle_post_queued_prompt_send_now(
         }
     } else {
         match state.prompt_queue_target(raw_session_id) {
-            Ok(Some(target)) => ResolvedQueuedTarget {
-                canonical_id: target.session_id.clone(),
-                persona: target.persona.clone(),
-                codex_legacy: None,
-                expected_adapter: ResolvedSessionAdapter::Exact(
-                    fl_wire::identity::canonical_vendor_id(target.adapter()).to_owned(),
-                ),
-                requested_is_persona: target
+            Ok(Some(target)) => {
+                let requested_is_persona = target
                     .persona
                     .as_deref()
-                    .is_some_and(|p| p.eq_ignore_ascii_case(raw_session_id.trim())),
-                has_multi_adapter_collision: false,
-            },
+                    .is_some_and(|p| p.eq_ignore_ascii_case(raw_session_id.trim()));
+                let bare_id_request = fl_wire::identity::parse_hosted_identity(raw_session_id)
+                    .is_err()
+                    && !requested_is_persona;
+                let saved_routes = state.route_files().load();
+                let has_collision = crate::discovery::routes_have_multi_adapter_id_collision(
+                    &saved_routes,
+                    &DiscoveryStoreSnapshot::default(),
+                    &target.session_id,
+                );
+                let expected_adapter = if bare_id_request
+                    && has_collision
+                    && !saved_routes.entries.contains_key(raw_session_id.trim())
+                {
+                    ResolvedSessionAdapter::Ambiguous
+                } else {
+                    ResolvedSessionAdapter::Exact(
+                        fl_wire::identity::canonical_vendor_id(target.adapter()).to_owned(),
+                    )
+                };
+                ResolvedQueuedTarget {
+                    canonical_id: target.session_id.clone(),
+                    persona: target.persona.clone(),
+                    codex_legacy: None,
+                    expected_adapter,
+                    requested_is_persona,
+                    has_multi_adapter_collision: has_collision,
+                }
+            }
             Ok(None) => resolve_queued_prompt_target(state, raw_session_id),
             Err(()) => {
                 return HttpResponse::json(409, json!({"error": "ambiguous queued session alias"}));
@@ -10487,13 +10506,18 @@ fn handle_post_session_prompt(
     let expected_adapter = resolved_adapter.exact().map(str::to_owned);
     let is_codex_adapter = resolved_adapter.is_codex_compatible();
     let has_collision = has_multi_adapter_id_collision(&sessions, &canonical_session_id)
-        || routes.as_ref().is_some_and(|table| {
-            crate::discovery::routes_have_multi_adapter_id_collision(
+        || match routes.as_ref() {
+            Some(table) => crate::discovery::routes_have_multi_adapter_id_collision(
                 table,
                 &snap,
                 &canonical_session_id,
-            )
-        });
+            ),
+            None => crate::discovery::routes_have_multi_adapter_id_collision(
+                &state.route_files().load(),
+                &snap,
+                &canonical_session_id,
+            ),
+        };
     let codex_rollout = is_codex_adapter
         .then(|| crate::discovery::codex_rollout_path(&canonical_session_id, &sessions))
         .flatten();

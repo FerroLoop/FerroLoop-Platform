@@ -7540,7 +7540,7 @@ fn extra_766_try_enqueue_pins_vendor_and_refused_claude_drafts_filter_adapter() 
         by: "owner".into(),
         attachments: vec![],
     };
-    let claim =
+    let mut claim =
         match hub_b.admit_direct_prompt(claude_native, "claude:ada", false, false, input.clone()) {
             crate::DirectPromptDecision::Dispatch(claim) => claim,
             _ => panic!("expected direct dispatch claim for bound Claude draft fixture"),
@@ -7662,4 +7662,509 @@ fn extra_766_try_enqueue_pins_vendor_and_refused_claude_drafts_filter_adapter() 
     .json_value()
     .unwrap();
     assert!(claude_q_after["queue"].as_array().unwrap().is_empty());
+}
+
+fn extra_install_bound_claude(
+    hub: &HubState,
+    tmp: &Path,
+) -> fl_wire::vendor_adapter::ClaudeRegistrationBinding {
+    let primary = hub.route_files().primary();
+    let pid = std::process::id();
+    let mut table = RouteTable::default();
+    table.entries.insert(
+        "ada".into(),
+        fl_wire::identity::RouteEntry {
+            persona: "ada".into(),
+            route: VendorRoute::Claude {
+                pid,
+                session_id: THREAD.into(),
+                socket_path: tmp.join("claude.sock"),
+                key_path: Some(tmp.join("claude.key")),
+            },
+            updated_at: stamp::now(),
+            identity_at: None,
+            explicit: true,
+            hosted_id: Some("claude:ada".into()),
+            hydration_generation: Some("gen-claude".into()),
+            registered_hosted_native_id: None,
+            external_rebind_from: None,
+            pid_start_time: fl_wire::identity::proc_start_time_ticks(pid),
+        },
+    );
+    table.save(Some(&primary)).unwrap();
+    fl_wire::vendor_adapter::ClaudeRegistrationBinding::from_intent(primary, "claude:ada")
+        .unwrap()
+        .expect("bound Claude registration")
+}
+
+fn extra_add_co_resident_grok(hub: &HubState) {
+    let primary = hub.route_files().primary();
+    let mut table = RouteTable::load(Some(&primary));
+    table.upsert_explicit_with_meta(
+        "spark",
+        VendorRoute::Grok {
+            session_id: THREAD.into(),
+            cwd: hub.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("grok:spark".into()),
+        None,
+        false,
+    );
+    table.save(Some(&primary)).unwrap();
+}
+
+#[test]
+fn extra_766_co_resident_dispatch_guard_drop_preserves_claude_park_and_clear() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let binding = extra_install_bound_claude(&hub, tmp.path());
+    extra_add_co_resident_grok(&hub);
+
+    let claude_input = crate::DirectPromptInput {
+        queue_target: None,
+        claude_terminal: true,
+        claude_binding: Some(binding),
+        intended_vendor: Some("claude".into()),
+        empty_id_placeholder: false,
+        pinned_native_session: true,
+        intended_codex_thread_id: None,
+        codex_registration: None,
+        persona: Some("ada".into()),
+        prompt: "claude prompt".into(),
+        effective_body: "claude prompt".into(),
+        by: "owner".into(),
+        attachments: vec![],
+    };
+    let grok_input = crate::DirectPromptInput {
+        queue_target: None,
+        claude_terminal: false,
+        claude_binding: None,
+        intended_vendor: Some("grok".into()),
+        empty_id_placeholder: false,
+        pinned_native_session: true,
+        intended_codex_thread_id: None,
+        codex_registration: None,
+        persona: Some("spark".into()),
+        prompt: "grok prompt".into(),
+        effective_body: "grok prompt".into(),
+        by: "owner".into(),
+        attachments: vec![],
+    };
+
+    // Part A: Co-resident non-Claude SessionDispatchGuard acquiring and dropping on THREAD
+    // must NOT remove Claude's direct_park_reservations entry, so park_claude_prompt succeeds.
+    let mut claude_claim =
+        match hub.admit_direct_prompt(THREAD, "claude:ada", false, false, claude_input.clone()) {
+            crate::DirectPromptDecision::Dispatch(claim) => claim,
+            _ => panic!("expected direct dispatch claim for bound Claude"),
+        };
+    assert!(
+        hub.prompt_queues
+            .lock()
+            .unwrap()
+            .direct_park_reservations
+            .contains_key(THREAD)
+    );
+
+    let grok_claim =
+        match hub.admit_direct_prompt(THREAD, "grok:spark", false, false, grok_input.clone()) {
+            crate::DirectPromptDecision::Dispatch(claim) => claim,
+            _ => panic!("expected concurrent direct dispatch claim for co-resident Grok"),
+        };
+    grok_claim.finish();
+
+    assert!(
+        hub.prompt_queues
+            .lock()
+            .unwrap()
+            .direct_park_reservations
+            .contains_key(THREAD),
+        "dropping co-resident Grok guard must not remove Claude's direct park reservation"
+    );
+
+    let stream = fl_host_proto::StreamId {
+        host: fl_host_proto::HostInstance::new([7; 16]),
+        session: fl_host_proto::SessionId::new("claude-ada").unwrap(),
+        epoch: fl_host_proto::SessionEpoch(1),
+    };
+    let (parked, _) = claude_claim
+        .park_claude_prompt(
+            claude_input.clone(),
+            "session_busy: zero keys sent".into(),
+            stream,
+        )
+        .ok()
+        .expect("park_claude_prompt must succeed after co-resident guard drop");
+    claude_claim.finish();
+    assert!(
+        !hub.prompt_queues
+            .lock()
+            .unwrap()
+            .direct_park_reservations
+            .contains_key(THREAD)
+    );
+    assert_eq!(hub.session_queue(THREAD).len(), 1);
+    assert_eq!(hub.session_queue(THREAD)[0].id, parked.id);
+    hub.remove_queued_prompt(THREAD, &parked.id).unwrap();
+
+    // Claude's own owning guard still cleans up its reservation on drop when not parked.
+    {
+        let owned_claim =
+            match hub.admit_direct_prompt(THREAD, "claude:ada", false, false, claude_input.clone())
+            {
+                crate::DirectPromptDecision::Dispatch(claim) => claim,
+                _ => panic!("expected second direct dispatch claim for bound Claude"),
+            };
+        assert!(
+            hub.prompt_queues
+                .lock()
+                .unwrap()
+                .direct_park_reservations
+                .contains_key(THREAD)
+        );
+        owned_claim.finish();
+    }
+    assert!(
+        !hub.prompt_queues
+            .lock()
+            .unwrap()
+            .direct_park_reservations
+            .contains_key(THREAD)
+    );
+
+    // Part B: Co-resident non-Claude SessionDispatchGuard acquiring and dropping on THREAD
+    // must NOT remove Claude's active_claude_clears fence.
+    let claude_clear = hub
+        .claim_claude_clear(THREAD, "claude:ada")
+        .expect("claim Claude clear");
+    assert!(
+        hub.prompt_queues
+            .lock()
+            .unwrap()
+            .active_claude_clears
+            .contains(THREAD)
+    );
+
+    let grok_claim_during_clear =
+        match hub.admit_direct_prompt(THREAD, "grok:spark", false, false, grok_input) {
+            crate::DirectPromptDecision::Dispatch(claim) => claim,
+            _ => panic!("expected co-resident Grok dispatch claim during Claude clear"),
+        };
+    grok_claim_during_clear.finish();
+
+    assert!(
+        hub.prompt_queues
+            .lock()
+            .unwrap()
+            .active_claude_clears
+            .contains(THREAD),
+        "dropping co-resident Grok guard must not clear Claude's active_claude_clears fence"
+    );
+    assert!(
+        matches!(
+            hub.admit_direct_prompt(THREAD, "claude:ada", false, false, claude_input),
+            crate::DirectPromptDecision::DispatchBusy
+        ),
+        "Claude clear fence must continue blocking Claude direct admission"
+    );
+
+    claude_clear.finish();
+    assert!(
+        !hub.prompt_queues
+            .lock()
+            .unwrap()
+            .active_claude_clears
+            .contains(THREAD),
+        "Claude clear guard drop must release its own active_claude_clears fence"
+    );
+}
+
+#[test]
+fn extra_766_ambiguous_unscoped_queue_item_does_not_auto_drain() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    extra_install_grok_and_muse_collision(&hub);
+
+    // Insert an unscoped (item_adapter() == None) queued item on colliding bare UUID THREAD
+    // with no active send and no in-flight marker.
+    let unscoped_id = {
+        let mut guard = hub.prompt_queues.lock().unwrap();
+        let seq = guard.next_admission_seq();
+        let input = crate::DirectPromptInput {
+            queue_target: None,
+            claude_terminal: false,
+            claude_binding: None,
+            intended_vendor: None,
+            empty_id_placeholder: false,
+            pinned_native_session: false,
+            intended_codex_thread_id: None,
+            codex_registration: None,
+            persona: None,
+            prompt: "ambiguous unscoped item".into(),
+            effective_body: "ambiguous unscoped item".into(),
+            by: "peer-agent".into(),
+            attachments: vec![],
+        };
+        let item = guard.make_item(THREAD, input, seq);
+        assert!(item.item_adapter().is_none());
+        let id = item.id.clone();
+        guard.queues.entry(THREAD.into()).or_default().push(item);
+        id
+    };
+
+    assert!(!hub.has_any_in_flight_or_active_send(THREAD));
+    {
+        let _queued = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(
+            api::queued_delivery_calls(),
+            0,
+            "ambiguous unscoped queued item must never auto-drain to an arbitrary route"
+        );
+    }
+    let remaining = hub.session_queue(THREAD);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, unscoped_id);
+    assert_eq!(
+        remaining[0].delivery_state,
+        crate::QueuedDeliveryState::Pending
+    );
+}
+
+#[test]
+fn extra_766_antigravity_send_now_enforces_bare_uuid_409_and_scoped_broadcast() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let primary = hub.route_files().primary();
+
+    // Co-locate hosted Antigravity ("ada") and Grok ("spark") on the SAME bare UUID THREAD.
+    let mut table = RouteTable::default();
+    table.upsert_explicit_with_meta(
+        "ada",
+        VendorRoute::Agy {
+            conversation_id: THREAD.into(),
+            ls_pid: None,
+            ls_address: None,
+            csrf_token: None,
+            agentapi_exe: Some(tmp.path().join(".local/bin/agy")),
+        },
+        stamp::now(),
+        Some("antigravity:ada".into()),
+        Some("gen-agy".into()),
+        false,
+    );
+    table.upsert_explicit_with_meta(
+        "spark",
+        VendorRoute::Grok {
+            session_id: THREAD.into(),
+            cwd: hub.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("grok:spark".into()),
+        None,
+        false,
+    );
+    table.save(Some(&primary)).unwrap();
+
+    let hosted_agy: crate::lifecycle::HostedSessionRecord = serde_json::from_value(json!({
+        "session_id": "antigravity:ada",
+        "persona": "ada",
+        "project": "one",
+        "role": "assistant",
+        "vendor": "antigravity",
+        "node_id": "fixture",
+        "hosted": true,
+        "status": crate::lifecycle::STATUS_RUNNING,
+        "restart_policy": "manual",
+        "restart_count": 0,
+        "hydration_dispatched": true,
+        "created_at_ms": 1,
+        "updated_at_ms": 1,
+        "hydration_generation": "gen-agy",
+        "vendor_session_id": THREAD,
+    }))
+    .unwrap();
+    crate::lifecycle::persist_hosted_session(&*hub.open_store().unwrap(), &hosted_agy, "test")
+        .unwrap();
+
+    // Queue an Antigravity prompt on THREAD (Grok has NO queued rows), populating prompt_queue_target.
+    hub.mark_session_in_flight_from_turns_for_adapter(THREAD, &[], Some("antigravity"));
+    let queued = post(&hub, "antigravity:ada", false, false);
+    assert_eq!(queued["queued"], true, "{queued}");
+    let agy_id = queued["queued_prompt"]["id"].as_str().unwrap().to_owned();
+    assert!(
+        matches!(hub.prompt_queue_target(THREAD), Ok(Some(_))),
+        "Antigravity queue admission must retain prompt_queue_target for bare THREAD"
+    );
+    assert!(
+        matches!(hub.prompt_queue_target("ada"), Ok(Some(_))),
+        "Antigravity queue admission must retain prompt_queue_target for persona alias"
+    );
+    assert!(
+        matches!(hub.prompt_queue_target("antigravity:ada"), Ok(Some(_))),
+        "Antigravity queue admission must retain prompt_queue_target for antigravity:ada"
+    );
+
+    // Bare-UUID send-now hits prompt_queue_target Ok(Some(target)) and must refuse with 409.
+    {
+        let _queued = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        let bare = handle_http_request(
+            &hub,
+            &extra_owner_req(
+                "POST",
+                &format!("/api/v1/sessions/{THREAD}/queue/{agy_id}/send-now"),
+            )
+            .with_json_body(&json!({})),
+        );
+        assert_eq!(bare.status, 409, "{:?}", bare.json_value());
+        assert!(
+            bare.json_value().unwrap()["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("<vendor>:<persona>")),
+            "{:?}",
+            bare.json_value()
+        );
+        assert_eq!(api::queued_delivery_calls(), 0);
+    }
+    assert_eq!(hub.session_queue(THREAD).len(), 1);
+
+    // Unique-persona send-now ("ada") hits prompt_queue_target Ok(Some(target)), succeeds,
+    // and broadcasts scoped session_id ("antigravity:ada") rather than bare THREAD even though
+    // completed_queue is empty and Grok has no queued rows.
+    let mut events = hub.subscribe();
+    {
+        let _queued = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        let persona_send_now = handle_http_request(
+            &hub,
+            &extra_owner_req(
+                "POST",
+                &format!("/api/v1/sessions/ada/queue/{agy_id}/send-now"),
+            )
+            .with_json_body(&json!({})),
+        );
+        assert_eq!(
+            persona_send_now.status,
+            200,
+            "{:?}",
+            persona_send_now.json_value()
+        );
+        assert_eq!(persona_send_now.json_value().unwrap()["status"], "sent");
+        assert_eq!(api::queued_delivery_calls(), 1);
+    }
+    let mut saw_scoped_update = false;
+    while let Ok(frame) = events.try_recv() {
+        if frame.event == "queue_updated" {
+            assert_eq!(
+                frame.data["session_id"], "antigravity:ada",
+                "Antigravity send-now must broadcast scoped session_id: {:?}",
+                frame.data
+            );
+            assert_eq!(frame.data["queue"], json!([]), "{:?}", frame.data);
+            saw_scoped_update = true;
+        }
+    }
+    assert!(
+        saw_scoped_update,
+        "expected queue_updated broadcast after Antigravity send-now"
+    );
+}
+
+#[test]
+fn extra_766_bound_claude_route_collision_protects_unscoped_flight_and_scopes_broadcasts() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let _binding = extra_install_bound_claude(&hub, tmp.path());
+
+    // Idle Claude transcript on THREAD; Grok has NO queued rows.
+    let claude_dir = tmp.path().join(".claude/projects/fixture");
+    fs::create_dir_all(&claude_dir).unwrap();
+    let idle_turns = concat!(
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"q1\"}}\n",
+        "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"a1\"}}\n",
+    );
+    fs::write(claude_dir.join(format!("{THREAD}.jsonl")), idle_turns).unwrap();
+
+    // Seed an unscoped in-flight marker on THREAD.
+    hub.mark_session_in_flight_from_turns(THREAD, &[]);
+
+    // 1. Co-resident Grok joins saved routes on THREAD after Claude binds; bound Claude POST
+    // must still detect the route-level collision (zero host scan), NOT clear unscoped flight
+    // via Claude's idle transcript, queue, and broadcast scoped "claude:ada".
+    let hub_for_hook = hub.clone();
+    api::before_next_prompt_codex_capture(move || {
+        extra_add_co_resident_grok(&hub_for_hook);
+    });
+    let mut events = hub.subscribe();
+    let queued = {
+        let _direct = api::stub_direct_delivery_success();
+        api::reset_direct_delivery_calls();
+        let body = post(&hub, "claude:ada", false, false);
+        assert_eq!(api::direct_delivery_calls(), 0, "{body}");
+        body
+    };
+    assert_eq!(queued["queued"], true, "{queued}");
+    assert!(
+        hub.has_in_flight_session(THREAD),
+        "bound Claude POST must not clear unscoped in_flight on route-colliding THREAD"
+    );
+    let mut saw_post_queue_update = false;
+    while let Ok(frame) = events.try_recv() {
+        if frame.event == "queue_updated" {
+            assert_eq!(
+                frame.data["session_id"], "claude:ada",
+                "bound Claude POST queue_updated must use scoped session_id: {:?}",
+                frame.data
+            );
+            saw_post_queue_update = true;
+        }
+    }
+    assert!(saw_post_queue_update);
+
+    // 2. Bound Claude drain_ready_session_queues must NOT clear unscoped flight via
+    // Claude's idle transcript while Grok shares THREAD in saved routes (even with no Grok rows).
+    api::drain_ready_session_queues(&hub);
+    assert!(
+        hub.has_in_flight_session(THREAD),
+        "bound Claude drain must preserve unscoped in_flight on route-colliding THREAD"
+    );
+    let pending_after_blocked_drain = hub.session_queue(THREAD);
+    assert_eq!(pending_after_blocked_drain.len(), 1);
+    assert_eq!(
+        pending_after_blocked_drain[0].delivery_state,
+        crate::QueuedDeliveryState::Pending,
+        "bound Claude item must stay pending while unscoped flight is protected"
+    );
+
+    // 3. Once unscoped flight is cleared, bound Claude drain processes the item (refusing on
+    // route revalidation and archiving the draft, leaving live queue empty) and broadcasts
+    // scoped "claude:ada" even though live queue is [] and Grok has no queued rows.
+    hub.clear_session_in_flight(THREAD);
+    while events.try_recv().is_ok() {}
+    api::drain_ready_session_queues(&hub);
+    assert!(hub.session_queue(THREAD).is_empty());
+    let mut saw_drain_queue_update = false;
+    while let Ok(frame) = events.try_recv() {
+        if frame.event == "queue_updated" {
+            assert_eq!(
+                frame.data["session_id"], "claude:ada",
+                "bound Claude drain queue_updated must use scoped session_id: {:?}",
+                frame.data
+            );
+            assert_eq!(frame.data["queue"], json!([]), "{:?}", frame.data);
+            saw_drain_queue_update = true;
+        }
+    }
+    assert!(saw_drain_queue_update);
 }
