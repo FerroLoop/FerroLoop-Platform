@@ -11439,17 +11439,20 @@ fn lifecycle_candidate(
     state: &HubState,
     session_id: &str,
 ) -> Result<SessionTarget, LifecycleError> {
-    let (saved, snap) = {
+    let snap = {
         let store = state.try_open_lifecycle_store()?;
-        let saved = lifecycle::find_hosted_session(&*store, &[session_id])?;
+        if let Some(record) = lifecycle::find_hosted_session(&*store, &[session_id])? {
+            // Capture the stream while the selected record is still under the same guard.
+            return SessionTarget::from_hosted(
+                &*store,
+                session_id,
+                record.session_id.clone(),
+                record,
+            );
+        }
         // Unmanaged discovery must reuse this nonblocking read, never reopen through
         // the generic blocking discovery helper after another operation can take the store.
-        let snap = if saved.is_none() {
-            snapshot_discovery_store(&store)
-        } else {
-            DiscoveryStoreSnapshot::default()
-        };
-        (saved, snap)
+        snapshot_discovery_store(&store)
     };
     #[cfg(test)]
     AFTER_LIFECYCLE_CANDIDATE_READ.with_borrow_mut(|hook| {
@@ -11457,9 +11460,7 @@ fn lifecycle_candidate(
             f();
         }
     });
-    let discovered = saved
-        .map(|record| (record.session_id, Some(record.persona)))
-        .unwrap_or_else(|| resolve_session_target_from_snapshot(state, &snap, session_id));
+    let discovered = resolve_session_target_from_snapshot(state, &snap, session_id);
     let store = state.try_open_lifecycle_store()?;
     SessionTarget::resolve(&*store, session_id, Some(discovered))
 }

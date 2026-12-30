@@ -1543,6 +1543,7 @@ thread_local! {
     static TEST_RESPAWN_SAVE_FAILURE_SESSION: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static TEST_RECOVERY_ATTACHMENT_FAILURE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
     static TEST_RESPAWN_SAVE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_DECOMMISSIONED_SAVE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TEST_RUNNING_RECORD_SAVE_FAILURE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     static TEST_CLEAN_EXIT_RECORD_SAVE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TEST_CODEX_HOME: std::cell::RefCell<Option<Option<std::ffi::OsString>>> = const { std::cell::RefCell::new(None) };
@@ -5858,6 +5859,12 @@ pub fn persist_hosted_session<S: StateStore>(
     by: &str,
 ) -> Result<(), LifecycleError> {
     #[cfg(test)]
+    if is_decommissioned(record) && TEST_DECOMMISSIONED_SAVE_FAILURE.replace(false) {
+        return Err(LifecycleError::Store(
+            "injected final record failure".into(),
+        ));
+    }
+    #[cfg(test)]
     if record.status.eq_ignore_ascii_case(STATUS_RUNNING)
         && TEST_RUNNING_RECORD_SAVE_FAILURE.with(|fail| {
             fail.get()
@@ -9200,9 +9207,28 @@ pub struct SessionTarget {
     /// `session_id`; queues and routes may be keyed by it.
     pub discovered_id: String,
     pub hosted: Option<HostedSessionRecord>,
+    /// Captured before waiting for the lifecycle fence. A resume can reuse the
+    /// hydration generation and conversation while changing the Host epoch.
+    selected_stream: Option<fl_host_proto::StreamId>,
 }
 
 impl SessionTarget {
+    pub(crate) fn from_hosted<S: StateStore>(
+        store: &S,
+        raw_id: &str,
+        discovered_id: String,
+        record: HostedSessionRecord,
+    ) -> Result<Self, LifecycleError> {
+        Ok(Self {
+            raw_id: raw_id.trim().to_string(),
+            session_id: record.session_id.clone(),
+            persona: record.persona.clone(),
+            discovered_id,
+            selected_stream: native_teardown::selected_stream(store, &record)?,
+            hosted: Some(record),
+        })
+    }
+
     /// `discovered` is the caller's `(canonical id, persona)` for `raw_id`, when it has one.
     pub fn resolve<S: StateStore>(
         store: &S,
@@ -9224,13 +9250,7 @@ impl SessionTarget {
         }
         let hosted = find_hosted_session(store, &keys)?;
         Ok(match hosted {
-            Some(rec) => Self {
-                raw_id: raw.to_string(),
-                session_id: rec.session_id.clone(),
-                persona: rec.persona.clone(),
-                discovered_id: disc_id,
-                hosted: Some(rec),
-            },
+            Some(rec) => Self::from_hosted(store, raw, disc_id, rec)?,
             None => {
                 // Reject a guess no agent can have, before anything looks it up or acts on it.
                 if validate_slug(&persona_guess).is_err() {
@@ -9243,6 +9263,7 @@ impl SessionTarget {
                     session_id: disc_id.clone(),
                     persona: persona_guess,
                     discovered_id: disc_id,
+                    selected_stream: None,
                     hosted: None,
                 }
             }
@@ -9420,6 +9441,7 @@ fn adopted_target(target: &SessionTarget) -> SessionTarget {
     SessionTarget {
         session_id,
         hosted: None,
+        selected_stream: None,
         ..target.clone()
     }
 }
@@ -9670,10 +9692,9 @@ fn is_same_vendor_sibling(a: &HostedSessionRecord, b: &HostedSessionRecord) -> b
         && a.persona.eq_ignore_ascii_case(&b.persona)
         && a.vendor != "unknown"
         && b.vendor.eq_ignore_ascii_case(&a.vendor)
-        && (!a.vendor.eq_ignore_ascii_case("antigravity")
-            || agy_record_native_id(a)
-                .zip(agy_record_native_id(b))
-                .is_some_and(|(left, right)| left == right))
+        && record_native_id(a)
+            .zip(record_native_id(b))
+            .is_some_and(|(left, right)| left == right)
 }
 
 fn infer_vendor_from_hosted_siblings<S: StateStore>(
@@ -9697,9 +9718,8 @@ fn infer_vendor_from_hosted_siblings<S: StateStore>(
 /// The other live hosted records whose runtime is `record`'s runtime unit ([`runtime_unit`]).
 /// The tmux session name is the capitalised persona, so `claude:ada` and `codex:ada` share
 /// session `Ada`; killing it would end the other, still-live session. A Muse window is its own
-/// unit: another persona's window in the shared `muse` session is not a sharer. Same-vendor
-/// sibling records of the same persona (such as `codex:ada` alongside an adopted `<uuid>` record)
-/// represent the same session rather than a second vendor.
+/// unit: another persona's window in the shared `muse` session is not a sharer. A second
+/// record for this persona is an alias only when its vendor and native identity also match.
 fn runtime_sharers<S: StateStore>(
     store: &S,
     runtime: &dyn SessionRuntime,
@@ -9791,7 +9811,7 @@ fn push_tombstone(ids: &mut Vec<String>, id: &str) {
     ids.push(id.to_string());
 }
 
-fn agy_record_native_id(record: &HostedSessionRecord) -> Option<&str> {
+fn record_native_id(record: &HostedSessionRecord) -> Option<&str> {
     record
         .vendor_session_id
         .as_deref()
@@ -9817,7 +9837,7 @@ fn agy_teardown_id(
             })
     };
     let mut ids = Vec::new();
-    if let Some(id) = agy_record_native_id(record) {
+    if let Some(id) = record_native_id(record) {
         push_tombstone(&mut ids, id);
     }
     for id in [&target.raw_id, &target.discovered_id] {
@@ -10474,6 +10494,7 @@ fn preflight_teardown_runtime<S: AgentRegistry + StateStore>(
             &runtime_owner_id,
             &all_hosted,
             !sharing.is_empty(),
+            target.selected_stream.as_ref(),
         )?)
     } else {
         None
@@ -10629,7 +10650,7 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
     let antigravity = record
         .vendor
         .eq_ignore_ascii_case(ferrohost_antigravity_route_evidence::VENDOR_ID);
-    let (selected_routes, agy_cascade, surviving_agy_route, native_stop) = edit_saved_routes(
+    let (selected_routes, native_id, surviving_agy_route, native_stop) = edit_saved_routes(
         env.route_files(),
         |files| {
             let agy_cascade = if antigravity {
@@ -10646,7 +10667,7 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
                     })
                 });
             if let Some(plan) = &native {
-                plan.verify_routes(&record, files)?;
+                plan.verify_routes(&record, files, route_ids)?;
             }
             if native.is_some()
                 && (surviving_agy_route
@@ -10667,22 +10688,29 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
             }
             let mut selected_routes = Vec::new();
             for file in files {
-                let matches = |key: &str, route: &VendorRoute| {
+                let matches = |key: &str, entry: &fl_wire::identity::RouteEntry| {
+                    let route = &entry.route;
+                    if native.is_some() && !NativeTeardown::route_for_persona(&record, key, entry) {
+                        return false;
+                    }
                     if antigravity {
                         return matches!(route, VendorRoute::Agy { conversation_id, .. }
                         if agy_cascade.as_deref() == Some(conversation_id.as_str()));
                     }
-                    (native.is_none() || route.matches_hosted_vendor(&record.vendor))
-                        && route_matches_removal(key, route, route_personas, route_ids)
+                    route_matches_removal(key, route, route_personas, route_ids)
+                        || (native.is_some()
+                            && bound.is_none()
+                            && record_native_id(&record)
+                                .is_some_and(|id| route.matches_session_id(id)))
                 };
-                // Other vendors still use their existing lifecycle route selection.
-                if !antigravity {
+                // Legacy runtime teardown may also select a route by its native alias.
+                if native.is_none() && !antigravity {
                     selected_routes.extend(route_for_teardown(&file.table, &record, target));
                 }
                 for (key, entry) in &file.table.entries {
-                    if matches(key, &entry.route) {
+                    if matches(key, entry) {
                         session_history::preserve_route_owner(store, &all_hosted, entry)?;
-                        if antigravity {
+                        if native.is_some() || antigravity {
                             selected_routes.push(entry.route.clone());
                         }
                     } else if !antigravity && key.eq_ignore_ascii_case(&record.persona) {
@@ -10691,9 +10719,7 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
                     }
                 }
                 let before = file.table.entries.len();
-                file.table
-                    .entries
-                    .retain(|key, entry| !matches(key, &entry.route));
+                file.table.entries.retain(|key, entry| !matches(key, entry));
                 file.changed = file.table.entries.len() != before;
             }
             if shared_runtime {
@@ -10707,27 +10733,34 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
             }
             // Keep the route writer locks until the exact child has stopped. A failed
             // stop leaves the saved routes and their queued work available for retry.
+            // Verification above requires all native snapshots to agree. Persist that
+            // identity in both the pending and final records, even on route-only launches.
+            let native_id = agy_cascade.or_else(|| {
+                native.as_ref()?;
+                selected_routes.iter().find_map(|route| {
+                    let (_, id) = route.session_identity()?;
+                    is_native_session_id(id).then(|| id.to_owned())
+                })
+            });
             let native_stop = native
                 .as_ref()
                 .map(|plan| {
-                    let owner = all_hosted.iter().find(|r| r.session_id == runtime_owner_id);
-                    plan.stop(env.runtime, store, owner, agy_cascade.as_deref(), by)
+                    let owner = all_hosted
+                        .iter()
+                        .find(|r| r.session_id == runtime_owner_id)
+                        .unwrap_or(&record);
+                    plan.stop(env.runtime, store, owner, native_id.as_deref(), by)
                 })
                 .transpose()?;
-            Ok((
-                selected_routes,
-                agy_cascade,
-                surviving_agy_route,
-                native_stop,
-            ))
+            Ok((selected_routes, native_id, surviving_agy_route, native_stop))
         },
     )?;
     let persona_still_running = persona_still_running || surviving_agy_route;
+    if native.is_some() && native_id.is_some() {
+        record.vendor_session_id.clone_from(&native_id);
+    }
     let mut tombstone_ids = if antigravity {
-        if native.is_some() && agy_cascade.is_some() {
-            record.vendor_session_id.clone_from(&agy_cascade);
-        }
-        agy_cascade.iter().cloned().collect()
+        native_id.iter().cloned().collect()
     } else {
         teardown_route_ids(&record, target, &selected_routes)
     };
@@ -10883,7 +10916,7 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
         persona: &record.persona,
     });
     if surviving_agy_route {
-        if let Some(cascade_id) = agy_cascade.as_deref() {
+        if let Some(cascade_id) = native_id.as_deref() {
             cleanup_queue(TeardownQueueCleanup::Key(cascade_id));
         }
     } else {
@@ -16595,12 +16628,15 @@ mod tests {
                     })
                     .unwrap();
                 let before = get_hosted_session_by_id(&store, "claude:ada").unwrap();
+                // Select before fault injection so the test exercises the fenced
+                // reload even though selection itself now reads launch evidence.
+                let target =
+                    teardown.then(|| SessionTarget::resolve(&store, "claude:ada", None).unwrap());
                 if read_error {
                     TEST_RESPAWN_LOAD_FAILURE_SESSION
                         .with(|v| *v.borrow_mut() = Some("claude:ada".into()));
                 }
-                let result = if teardown {
-                    let target = SessionTarget::resolve(&store, "claude:ada", None).unwrap();
+                let result = if let Some(target) = target {
                     teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {})
                         .map(|_| ())
                 } else {
@@ -18194,6 +18230,7 @@ mod tests {
             persona: "ada".into(),
             discovered_id: "legacy-ada".into(),
             hosted: None,
+            selected_stream: None,
         };
         let unknown = hosted_record("unknown", "ada", STATUS_RUNNING, true);
         for (fixture, raw_vendor, matching, rejected) in cases {
@@ -19636,6 +19673,7 @@ mod tests {
             persona: "ada".into(),
             discovered_id: "claude:ada".into(),
             hosted: None,
+            selected_stream: None,
         };
         assert_eq!(target.keys(), vec!["claude:ada", "ada"]);
     }
@@ -19673,6 +19711,7 @@ mod tests {
             persona: "bad name".into(),
             discovered_id: "claude:Bad Name".into(),
             hosted: None,
+            selected_stream: None,
         };
         let mut cleared = Vec::new();
         let err = teardown_session(&store, &env, &target, "owner", Caller::Owner, |k| {
@@ -20371,9 +20410,10 @@ mod tests {
         let mut original = get_hosted_session_by_id(&store, "codex:fiona")
             .unwrap()
             .unwrap();
+        let native_id = "019d8f34-89cd-7e43-8a66-31f3b49788b7";
+        original.vendor_session_id = Some(native_id.into());
         original.launch_prerequisite_detail = Some("stale socket detail".into());
         persist_hosted_session(&store, &original, "owner").unwrap();
-        let native_id = "019d8f34-89cd-7e43-8a66-31f3b49788b7";
         let mut routes = RouteTable::default();
         routes.upsert(
             "fiona",

@@ -192,6 +192,13 @@ impl HostedExitIncident {
         .then_some(launch.generation.as_str())
     }
 
+    pub(super) fn teardown_stream(&self, record: &HostedSessionRecord) -> Option<&StreamId> {
+        if self.prepared_generation(record).is_some() {
+            return self.launch.as_ref().map(|launch| &launch.stream);
+        }
+        self.bound_stream(record)
+    }
+
     pub(super) fn startup(
         &self,
         record: &HostedSessionRecord,

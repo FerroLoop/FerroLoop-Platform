@@ -1,5 +1,28 @@
 //! Native teardown operates on a single recorded launch, including across Prepare and retries.
 use super::*;
+use fl_host_proto::StreamId;
+use fl_wire::identity::RouteEntry;
+
+/// Capture the exact launch, including a canonical slot selected through a
+/// matching adopted record. Prepared launches are never eligible for hydration.
+pub(super) fn selected_stream<S: StateStore>(
+    store: &S,
+    record: &HostedSessionRecord,
+) -> Result<Option<StreamId>, LifecycleError> {
+    let slot = format!("{}:{}", record.vendor, record.persona);
+    let alias_owner = if !record.runtime_spawned && slot != record.session_id {
+        get_hosted_session_record(store, &slot)?.filter(|owner| {
+            owner.runtime_spawned && is_live_hosted(owner) && is_same_vendor_sibling(record, owner)
+        })
+    } else {
+        None
+    };
+    let owner = alias_owner.as_ref().unwrap_or(record);
+    // Candidate selection also serves explicit cleanup of malformed recovery
+    // state. Preflight still requires valid evidence before stopping any child.
+    let state = load_hosted_respawn_state_policy(store, &owner.session_id, true)?;
+    Ok(state.exit_evidence.teardown_stream(owner).cloned())
+}
 
 pub(crate) fn ensure_teardown_selection<S: StateStore>(
     store: &S,
@@ -7,7 +30,9 @@ pub(crate) fn ensure_teardown_selection<S: StateStore>(
     current: &SessionTarget,
 ) -> Result<(), LifecycleError> {
     let changed = || LifecycleError::Conflict("the selected launch changed before teardown".into());
-    if selected.session_id != current.session_id {
+    if selected.session_id != current.session_id
+        || selected.selected_stream != current.selected_stream
+    {
         return Err(changed());
     }
     match (&selected.hosted, &current.hosted) {
@@ -41,7 +66,8 @@ pub(crate) fn ensure_teardown_selection<S: StateStore>(
 pub(super) struct NativeTeardown {
     host: fl_host_proto::HostInstance,
     hosted_id: String,
-    stream: Option<fl_host_proto::StreamId>,
+    stream: Option<StreamId>,
+    generation: Option<String>,
 }
 
 impl NativeTeardown {
@@ -52,6 +78,7 @@ impl NativeTeardown {
         runtime_owner_id: &str,
         all_hosted: &[HostedSessionRecord],
         shared: bool,
+        selected: Option<&StreamId>,
     ) -> Result<Self, LifecycleError> {
         let owner = all_hosted
             .iter()
@@ -71,7 +98,11 @@ impl NativeTeardown {
             && binding.vendor_session_id.as_deref().is_none_or(|id| {
                 id != record.session_id && record.vendor_session_id.as_deref() != Some(id)
             });
-        if shared || unrelated_alias || (record.runtime_spawned && stream.is_none()) {
+        if shared
+            || unrelated_alias
+            || stream.as_ref() != selected
+            || (record.runtime_spawned && stream.is_none())
+        {
             return Err(LifecycleError::Conflict(format!(
                 "cannot identify a unique Host launch for `{runtime_owner_id}`; inspect the session before teardown"
             )));
@@ -101,21 +132,34 @@ impl NativeTeardown {
             host,
             hosted_id: slot_owner,
             stream,
+            generation: binding.hydration_generation,
         };
         plan.check(env.runtime)?;
         Ok(plan)
+    }
+
+    // The native ID alone may also be registered by an unrelated persona.
+    // Use this same scope for verification, history capture and removal.
+    pub(super) fn route_for_persona(
+        record: &HostedSessionRecord,
+        key: &str,
+        entry: &RouteEntry,
+    ) -> bool {
+        key.eq_ignore_ascii_case(&record.persona)
+            && entry.persona.eq_ignore_ascii_case(&record.persona)
+            && entry.route.matches_hosted_vendor(&record.vendor)
     }
 
     pub(super) fn verify_routes(
         &self,
         record: &HostedSessionRecord,
         files: &[LockedRouteFile],
+        route_ids: &[&str],
     ) -> Result<(), LifecycleError> {
-        for entry in files
-            .iter()
-            .filter_map(|file| file.table.get(&record.persona))
-        {
-            if !entry.route.matches_hosted_vendor(&record.vendor) {
+        let entries = || files.iter().flat_map(|file| &file.table.entries);
+        let mut conversation = record_native_id(record);
+        for (key, entry) in entries() {
+            if !Self::route_for_persona(record, key, entry) {
                 continue;
             }
             let owner_changed = entry
@@ -125,17 +169,15 @@ impl NativeTeardown {
                 || entry
                     .hydration_generation
                     .as_deref()
-                    .is_some_and(|generation| {
-                        Some(generation) != record.hydration_generation.as_deref()
-                    });
-            let conversation_changed = record
-                .vendor_session_id
-                .as_deref()
-                .zip(entry.route.session_identity())
-                .is_some_and(|(expected, (_, actual))| expected != actual);
+                    .is_some_and(|generation| Some(generation) != self.generation.as_deref());
+            let route_id = entry.route.session_identity().map(|(_, id)| id);
+            let conversation_changed = conversation
+                .zip(route_id)
+                .is_some_and(|(expected, actual)| expected != actual);
+            conversation = conversation.or(route_id);
             let unbound_route = self.stream.is_some()
-                && record.vendor_session_id.is_none()
-                && entry.route.session_identity().is_some()
+                && record_native_id(record).is_none()
+                && route_id.is_some()
                 && entry.registered_hosted_launch(&record.persona).is_none();
             if owner_changed || conversation_changed || unbound_route {
                 return Err(LifecycleError::Conflict(
@@ -143,6 +185,22 @@ impl NativeTeardown {
                         .into(),
                 ));
             }
+        }
+        // Both Hub and Wire tombstones apply to a native ID across all personas.
+        // Leaving a foreign row in the file would still hide it on the next scan.
+        if entries().any(|(key, entry)| {
+            !Self::route_for_persona(record, key, entry)
+                && entry.route.session_identity().is_some_and(|(_, id)| {
+                    is_native_session_id(id)
+                        && (Some(id) == conversation
+                            || route_ids
+                                .iter()
+                                .any(|alias| entry.route.matches_session_id(alias)))
+                })
+        }) {
+            return Err(LifecycleError::Conflict(
+                "another route shares the selected conversation; keep both routes and retry teardown".into()
+            ));
         }
         Ok(())
     }
@@ -174,14 +232,14 @@ impl NativeTeardown {
         &self,
         runtime: &dyn SessionRuntime,
         store: &S,
-        owner: Option<&HostedSessionRecord>,
+        owner: &HostedSessionRecord,
         native_id: Option<&str>,
         by: &str,
     ) -> Result<bool, LifecycleError> {
         let running = self.check(runtime)?;
         // A timeout can arrive after Host accepted the stop. Keep the exact binding
         // and inhibit automatic restart until an operator can retry cleanup.
-        if let Some(owner) = owner.filter(|owner| !is_decommissioned(owner)) {
+        if !is_decommissioned(owner) {
             let mut pending = owner.clone();
             pending.status = STATUS_DECOMMISSIONING.into();
             if let Some(id) = native_id {

@@ -1385,28 +1385,61 @@ fn host_list_reports_standalone_launch_and_restart_versions_from_the_workspace_s
 }
 
 #[test]
-fn stale_record_stops_owned_vendor_then_spawns_new_vendor() {
+fn stale_spawn_flag_still_stops_the_verified_stream_then_spawns_new_vendor() {
     let f = Fixture::new();
-    f.spin("antigravity", true); // Recorded target, but runtime_spawned=false.
-    f.raw_spawn("Ada.antigravity", Some("antigravity:ada"));
-    let out = f.teardown("antigravity");
-    assert_eq!(out["runtime_stopped"], true);
+    assert_eq!(f.spin("antigravity", false)["runtime_spawned"], true);
+    {
+        // Retain the launch evidence written by spin-up and model a registered
+        // conversation whose runtime flag was cleared independently.
+        let store = fl_store::open_store(&f.root.path().join("fl.fls")).unwrap();
+        let mut record = fl_hub::lifecycle::get_hosted_session_by_id(&store, "antigravity:ada")
+            .unwrap()
+            .unwrap();
+        record.runtime_spawned = false;
+        record.vendor_session_id = Some("conv-ada".into());
+        fl_hub::lifecycle::persist_hosted_session(&store, &record, "owner").unwrap();
+    }
+    assert!(f.running("Ada.antigravity"));
+    assert_eq!(f.teardown("antigravity")["runtime_stopped"], true);
     assert!(!f.running("Ada.antigravity"));
-    let out = f.spin("claude", false);
-    assert_eq!(out["runtime_spawned"], true);
+    assert_eq!(f.spin("claude", false)["runtime_spawned"], true);
     assert!(f.running("Ada.claude"));
     assert_eq!(f.teardown("claude")["runtime_stopped"], true);
     assert!(!f.running("Ada.claude"));
 }
 
 #[test]
-fn stale_record_preserves_foreign_or_unmarked_vendor() {
-    for owner in [None, Some("foreign:ada")] {
+fn stale_record_preserves_every_unpinned_child_even_with_the_same_owner() {
+    for owner in [None, Some("foreign:ada"), Some("antigravity:ada")] {
         let f = Fixture::new();
         f.spin("antigravity", true);
         f.raw_spawn("Ada.antigravity", owner);
-        assert_eq!(f.teardown("antigravity")["runtime_stopped"], false);
+        let before = f.json(&["state", "list", "--scope", "workspace", "--json"], true);
+        let out = f
+            .command()
+            .args([
+                "agent",
+                "decommission",
+                "antigravity:ada",
+                "--mode",
+                "teardown",
+                "--by",
+                "owner",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "owner={owner:?}");
+        assert!(
+            error.contains("cannot confirm the exact Host launch for `antigravity:ada`"),
+            "{error}"
+        );
         assert!(f.running("Ada.antigravity"));
+        assert_eq!(
+            before,
+            f.json(&["state", "list", "--scope", "workspace", "--json"], true)
+        );
     }
 }
 
@@ -1582,7 +1615,7 @@ fn recorded_spawn_does_not_kill_a_foreign_replacement() {
         assert!(!out.status.success());
         let error = String::from_utf8_lossy(&out.stderr);
         assert!(
-            error.contains("Ada.claude") && error.contains("fl host kill"),
+            error.contains("cannot identify a unique Host launch for `claude:ada`"),
             "{error}"
         );
         assert!(f.running("Ada.claude"));
@@ -1702,6 +1735,12 @@ async fn old_host(
     let mut cfg = HostConfig::new(endpoint);
     cfg.minor = 1;
     let listener = HostListener::bind(cfg).await.unwrap();
+    // A recorded stream must fail specifically for the missing ownership
+    // capability, even when the fixture advertises the correct Host instance.
+    let instance = sessions
+        .first()
+        .map(|s| s.stream.host.clone())
+        .unwrap_or_else(|| HostInstance::new([1; 16]));
     let sessions = std::sync::Arc::new(std::sync::Mutex::new(sessions));
     let killed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = killed.clone();
@@ -1709,12 +1748,13 @@ async fn old_host(
         let mut listener = listener;
         while let Ok(mut conn) = listener.accept().await {
             let sessions = sessions.clone();
+            let instance = instance.clone();
             let killed = killed.clone();
             tokio::spawn(async move {
                 while let Ok(HostRequest::Extended { id, request }) = conn.recv().await {
                     let response = match request {
                         Req::Capabilities => Resp::Capabilities {
-                            host: HostInstance::new([1; 16]),
+                            host: instance.clone(),
                             features: fl_host_proto::RELIABLE_FEATURE,
                             limits: Default::default(),
                         },
@@ -1750,7 +1790,7 @@ async fn old_host(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn old_host_stops_only_exact_recorded_unit_and_refuses_unproven_adoption() {
+async fn old_host_refuses_cleanup_until_writable_ownership_can_be_verified() {
     for recorded in [true, false] {
         let (f, summaries) = tokio::task::spawn_blocking(move || {
             let f = Fixture::new();
@@ -1765,12 +1805,6 @@ async fn old_host_stops_only_exact_recorded_unit_and_refuses_unproven_adoption()
         .await
         .unwrap();
         let endpoint = HostEndpoint::unix(f.root.path().join("old.sock")).unwrap();
-        let wanted = summaries
-            .iter()
-            .find(|s| s.stream.session.as_str() == "Ada.claude")
-            .unwrap()
-            .stream
-            .clone();
         let (server, killed) = old_host(endpoint.clone(), summaries).await;
         tokio::task::spawn_blocking(move || {
             let before = f.json(&["state", "list", "--scope", "workspace", "--json"], true);
@@ -1789,24 +1823,25 @@ async fn old_host_stops_only_exact_recorded_unit_and_refuses_unproven_adoption()
                 ])
                 .output()
                 .unwrap();
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "recorded={recorded}");
+            assert!(
+                error.contains("cannot confirm the exact Host launch for `claude:ada`"),
+                "{error}"
+            );
+            assert!(killed.lock().unwrap().is_empty());
+            assert_eq!(
+                before,
+                f.json(&["state", "list", "--scope", "workspace", "--json"], true)
+            );
             if recorded {
-                assert!(
-                    out.status.success(),
-                    "{}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                let json: Value = serde_json::from_slice(&out.stdout).unwrap();
-                assert_eq!(json["runtime_stopped"], true);
-                assert_eq!(*killed.lock().unwrap(), vec![wanted]);
+                // The same durable selection succeeds against its original capable Host.
+                assert_eq!(f.teardown("claude")["runtime_stopped"], true);
+                assert!(!f.running("Ada.claude"));
             } else {
-                assert!(!out.status.success());
-                assert!(String::from_utf8_lossy(&out.stderr).contains("SESSION_OWNER_FEATURE"));
-                assert!(killed.lock().unwrap().is_empty());
-                assert_eq!(
-                    before,
-                    f.json(&["state", "list", "--scope", "workspace", "--json"], true)
-                );
+                assert!(f.running("Ada.claude"));
             }
+            assert!(f.running("Ada.antigravity"));
         })
         .await
         .unwrap();
@@ -2007,7 +2042,7 @@ fn hub_remodel_owner_refusal_child() {
     );
     let error = String::from_utf8_lossy(&response.body);
     assert!(
-        error.contains("Ada.claude") && error.contains("fl host kill"),
+        error.contains("cannot identify a unique Host launch for `claude:ada`"),
         "{error}"
     );
     // Includes hosted records and the durable remodel handoff: no rollback/restore revisions.
