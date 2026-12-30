@@ -7588,14 +7588,78 @@ impl<'a> RouteQuery<'a> {
     }
 }
 
+/// `true` when `session_id` (trimmed) equals `{vendor}-{persona}` (ASCII case-insensitive on
+/// both `vendor` and `persona`), matching the placeholder synthesized by
+/// `discovery::route_session_id` for live empty-id routes.
+pub(crate) fn matches_route_placeholder(
+    vendor: &str,
+    persona: Option<&str>,
+    session_id: &str,
+) -> bool {
+    let vendor = vendor.trim();
+    let Some(persona) = persona.map(str::trim).filter(|p| !p.is_empty()) else {
+        return false;
+    };
+    if vendor.is_empty() {
+        return false;
+    }
+    let trimmed = session_id.trim();
+    let Some(split_at) = trimmed.len().checked_sub(persona.len() + 1) else {
+        return false;
+    };
+    if split_at == 0 || !trimmed.is_char_boundary(split_at) {
+        return false;
+    }
+    let (prefix, rest) = trimmed.split_at(split_at);
+    let Some(suffix) = rest.strip_prefix('-') else {
+        return false;
+    };
+    suffix.eq_ignore_ascii_case(persona) && prefix.eq_ignore_ascii_case(vendor)
+}
+
+/// `true` when `route` is a live empty-id Grok, Muse, or HostCli route whose discovery
+/// placeholder `{vendor}-{persona}` matches `session_id`.
+pub(crate) fn is_empty_id_placeholder_route(
+    route: &VendorRoute,
+    persona: Option<&str>,
+    session_id: &str,
+) -> bool {
+    match route {
+        VendorRoute::Grok {
+            session_id: own, ..
+        }
+        | VendorRoute::Muse {
+            session_id: own, ..
+        }
+        | VendorRoute::HostCli {
+            session_id: own, ..
+        } => {
+            own.trim().is_empty()
+                && matches_route_placeholder(route.canonical_vendor(), persona, session_id)
+        }
+        _ => false,
+    }
+}
+
 /// `false` when `route` names a vendor session other than `session_id`. A route that names no
-/// session (a webhook route, a Claude route with no session id) serves any.
-pub(crate) fn route_serves_session(route: &VendorRoute, session_id: &str) -> bool {
+/// session (a webhook route, a Claude route with no session id) serves any; a Grok, Muse, or
+/// HostCli route also serves its own persona-matched `{vendor}-{persona}` discovery placeholder
+/// (covering both live empty-id routes and first-transcript arrival on the same vendor).
+pub(crate) fn route_serves_session(
+    route: &VendorRoute,
+    persona: Option<&str>,
+    session_id: &str,
+) -> bool {
     match route {
         VendorRoute::Webhook { .. } => true,
         VendorRoute::Claude {
             session_id: own, ..
         } if own.trim().is_empty() => true,
+        VendorRoute::Grok { .. } | VendorRoute::Muse { .. } | VendorRoute::HostCli { .. }
+            if matches_route_placeholder(route.canonical_vendor(), persona, session_id) =>
+        {
+            true
+        }
         _ => route.matches_session_id(session_id),
     }
 }
@@ -7639,7 +7703,7 @@ pub(crate) fn lookup_saved_route(
         .filter(|route| {
             query
                 .session_id
-                .is_none_or(|id| route_serves_session(route, id))
+                .is_none_or(|id| route_serves_session(route, query.persona, id))
         })
         .filter(|route| route_looks_live(route, files.home_override))
 }
@@ -7656,7 +7720,7 @@ pub(crate) fn lookup_reset_route_read_only(
     let serves_query = |route: &VendorRoute| {
         query
             .session_id
-            .is_none_or(|id| route_serves_session(route, id))
+            .is_none_or(|id| route_serves_session(route, query.persona, id))
     };
     if let Some(route) = route_in(&saved, query.persona, query.fallback_session_id)
         && (fl_wire::dispatcher::preflight_session_reset(&route).is_err()
@@ -7693,7 +7757,7 @@ impl RouteScan {
         route_in(&scanned, query.persona, query.fallback_session_id).filter(|route| {
             query
                 .session_id
-                .is_none_or(|id| route_serves_session(route, id))
+                .is_none_or(|id| route_serves_session(route, query.persona, id))
         })
     }
 }
@@ -14592,7 +14656,7 @@ mod tests {
                     "lookup of {query:?} on {route:?}",
                 );
                 assert_eq!(
-                    route_serves_session(&route, query),
+                    route_serves_session(&route, None, query),
                     serves,
                     "session guard for {query:?} on {route:?}",
                 );
@@ -14705,6 +14769,115 @@ mod tests {
             },
             &[("", false, true), ("webhook-Native", false, true)],
         );
+    }
+
+    #[test]
+    fn route_serves_session_matches_only_own_vendor_placeholder_for_grok_muse_hostcli() {
+        let grok_empty = VendorRoute::Grok {
+            session_id: String::new(),
+            cwd: None,
+            tmux_target: None,
+            tmux_pane: None,
+        };
+        let grok_first = VendorRoute::Grok {
+            session_id: "first-transcript-1".into(),
+            cwd: None,
+            tmux_target: None,
+            tmux_pane: None,
+        };
+        let muse_empty = VendorRoute::Muse {
+            session_id: String::new(),
+            cwd: None,
+            tmux_target: None,
+            tmux_pane: None,
+        };
+        let host_cli_custom = VendorRoute::HostCli {
+            vendor: "custom_cli".into(),
+            session_id: String::new(),
+            cwd: None,
+            tmux_target: None,
+            tmux_pane: None,
+        };
+        let host_cli_other = VendorRoute::HostCli {
+            vendor: "other_cli".into(),
+            session_id: String::new(),
+            cwd: None,
+            tmux_target: None,
+            tmux_pane: None,
+        };
+        let claude_other = VendorRoute::Claude {
+            pid: 1,
+            session_id: "claude-native-2".into(),
+            socket_path: "/fixture.sock".into(),
+            key_path: None,
+        };
+        let claude_named = VendorRoute::Claude {
+            pid: 1,
+            session_id: "claude-ada".into(),
+            socket_path: "/fixture.sock".into(),
+            key_path: None,
+        };
+
+        assert!(route_serves_session(
+            &grok_empty,
+            Some("spark"),
+            "grok-spark"
+        ));
+        assert!(route_serves_session(
+            &grok_empty,
+            Some("Spark"),
+            "GROK-spark"
+        ));
+        assert!(route_serves_session(
+            &grok_first,
+            Some("spark"),
+            "grok-spark"
+        ));
+        assert!(route_serves_session(&muse_empty, Some("ada"), "muse-ada"));
+        assert!(route_serves_session(
+            &host_cli_custom,
+            Some("vega"),
+            "custom_cli-vega"
+        ));
+
+        // Cross-vendor placeholders are rejected on every vendor.
+        assert!(!route_serves_session(
+            &muse_empty,
+            Some("spark"),
+            "grok-spark"
+        ));
+        assert!(!route_serves_session(&grok_empty, Some("ada"), "muse-ada"));
+        assert!(!route_serves_session(
+            &host_cli_other,
+            Some("vega"),
+            "custom_cli-vega"
+        ));
+
+        // Concrete `{slug}-{persona}` native IDs are never treated as placeholders.
+        assert!(!route_serves_session(
+            &grok_first,
+            Some("spark"),
+            "session-spark"
+        ));
+        assert!(!route_serves_session(
+            &muse_empty,
+            Some("ada"),
+            "thread-ada"
+        ));
+        assert!(!route_serves_session(
+            &claude_other,
+            Some("ada"),
+            "claude-ada"
+        ));
+        assert!(route_serves_session(
+            &claude_named,
+            Some("ada"),
+            "claude-ada"
+        ));
+
+        // Without persona, placeholders never match.
+        assert!(!route_serves_session(&grok_empty, None, "grok-spark"));
+        assert!(!route_serves_session(&grok_empty, Some(""), "grok-spark"));
     }
 
     #[test]

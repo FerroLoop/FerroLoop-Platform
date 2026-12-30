@@ -5231,6 +5231,36 @@ fn review_766_rescan_muse() {
 
 #[test]
 fn review_766_placeholder_classification_and_route_query() {
+    // Only bare persona aliases drop RouteQuery.session_id to None.
+    for (persona, id) in [(Some("spark"), "spark"), (Some("Spark"), "spark")] {
+        assert!(
+            !api::concrete_non_alias_session_id(persona, id),
+            "expected non-concrete for bare persona={persona:?} id={id:?}"
+        );
+        let query = api::session_route_query(persona, id);
+        assert_eq!(
+            query.session_id, None,
+            "expected session_id=None for bare persona={persona:?} id={id:?}"
+        );
+    }
+
+    // Hosted identities and empty IDs are non-concrete but still keep session_id pinned in
+    // session_route_query so non-prompt endpoints cannot bleed cross-vendor.
+    for (persona, id) in [(Some("spark"), "grok:spark"), (Some("spark"), "")] {
+        assert!(
+            !api::concrete_non_alias_session_id(persona, id),
+            "expected non-concrete for persona={persona:?} id={id:?}"
+        );
+        let query = api::session_route_query(persona, id);
+        assert_eq!(
+            query.session_id,
+            Some(id),
+            "expected pinned session_id for persona={persona:?} id={id:?}"
+        );
+    }
+
+    // Placeholders AND concrete native IDs (including `{slug}-{persona}` shapes like
+    // `session-spark`, `thread-ada`, `claude-ada`) stay concrete and pinned in RouteQuery.
     for (persona, id) in [
         (Some("spark"), "grok-spark"),
         (Some("Spark"), "grok-spark"),
@@ -5240,22 +5270,9 @@ fn review_766_placeholder_classification_and_route_query() {
         (Some("nova"), "host_cli-nova"),
         (Some("nova"), "custom_cli-nova"),
         (Some("code-reviewer"), "my-cli-code-reviewer"),
-        (Some("spark"), "spark"),
-        (Some("spark"), "grok:spark"),
-        (Some("spark"), ""),
-    ] {
-        assert!(
-            !api::concrete_non_alias_session_id(persona, id),
-            "expected non-concrete for persona={persona:?} id={id:?}"
-        );
-        let query = api::session_route_query(persona, id);
-        assert_eq!(
-            query.session_id, None,
-            "expected session_id=None for persona={persona:?} id={id:?}"
-        );
-    }
-
-    for (persona, id) in [
+        (Some("spark"), "session-spark"),
+        (Some("ada"), "thread-ada"),
+        (Some("ada"), "claude-ada"),
         (Some("spark"), "grok-native-42"),
         (Some("spark"), "native-first"),
         (Some("lyra"), "muse-native-1"),
@@ -5414,11 +5431,18 @@ fn review_766_empty_id_grok_muse_hostcli_delivery_and_isolation() {
             table.save(Some(&path)).unwrap();
         };
 
-        // 1. Live empty-session_id route resolves via find_route / rescan (used by
-        //    composer probes, interrupt, /compact, and dispatch).
+        // 1. Live empty-session_id route keeps RouteQuery.session_id pinned AND resolves via
+        //    find_route / rescan (used by composer probes, interrupt, /compact, and dispatch),
+        //    both while empty-id and after first transcript arrives on the same vendor, while
+        //    returning None after a cross-vendor swap.
         save_route(&hub, (case.make_route)(&hub, ""), case.hosted_id);
         let query = api::session_route_query(Some(case.persona), case.placeholder_id);
-        assert_eq!(query.session_id, None, "{}", case.label);
+        assert_eq!(
+            query.session_id,
+            Some(case.placeholder_id),
+            "{}",
+            case.label
+        );
         assert!(
             crate::lifecycle::find_route(hub.route_files(), query).is_some(),
             "{}: empty-id route must be findable",
@@ -5429,6 +5453,67 @@ fn review_766_empty_id_grok_muse_hostcli_delivery_and_isolation() {
             "{}: empty-id route must survive rescan",
             case.label
         );
+        save_route(
+            &hub,
+            (case.make_route)(&hub, "first-transcript-0"),
+            case.hosted_id,
+        );
+        assert!(
+            crate::lifecycle::find_route(hub.route_files(), query).is_some(),
+            "{}: same-vendor first transcript must remain findable via placeholder",
+            case.label
+        );
+        save_route(&hub, (case.make_wrong_vendor_route)(&hub), None);
+        assert!(
+            crate::lifecycle::find_route(hub.route_files(), query).is_none(),
+            "{}: cross-vendor swap must refuse non-prompt find_route lookup",
+            case.label
+        );
+        assert!(
+            crate::lifecycle::rescan_route(hub.route_files(), query).is_none(),
+            "{}: cross-vendor swap must refuse non-prompt rescan_route lookup",
+            case.label
+        );
+        // Non-prompt HTTP interrupt also refuses cross-vendor swap between discovery and dispatch.
+        save_route(&hub, (case.make_route)(&hub, ""), case.hosted_id);
+        {
+            let next = hub.clone();
+            let make_wrong = case.make_wrong_vendor_route;
+            let persona = case.persona;
+            api::BEFORE_INTERRUPT_DISPATCH.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let path = next.route_files().primary();
+                    let mut table = RouteTable::load(Some(&path));
+                    table.upsert_explicit_with_meta(
+                        persona,
+                        make_wrong(&next),
+                        stamp::now(),
+                        None,
+                        None,
+                        false,
+                    );
+                    table.save(Some(&path)).unwrap();
+                }));
+            });
+            let interrupt_resp = handle_http_request(
+                &hub,
+                &HttpRequest::new(
+                    "POST",
+                    format!("/api/v1/sessions/{}/interrupt", case.request_target),
+                )
+                .with_header("Authorization", format!("Bearer {OWNER}"))
+                .with_json_body(&json!({})),
+            );
+            assert_eq!(
+                interrupt_resp.status,
+                404,
+                "{}: cross-vendor interrupt must be fenced (got {} {:?})",
+                case.label,
+                interrupt_resp.status,
+                interrupt_resp.json_value()
+            );
+        }
+        save_route(&hub, (case.make_route)(&hub, ""), case.hosted_id);
 
         // 2. Direct dispatch succeeds while the route still has an empty session_id.
         api::reset_direct_delivery_calls();
@@ -5691,6 +5776,228 @@ fn review_766_empty_id_grok_muse_hostcli_delivery_and_isolation() {
             "{}",
             case.label
         );
+    }
+}
+
+#[test]
+fn review_766_slug_persona_concrete_native_ids_enforce_session_replaced() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _direct_stub = api::stub_direct_delivery_success();
+    let _queued_stub = api::stub_queued_delivery_success();
+
+    struct NativeCase {
+        label: &'static str,
+        persona: &'static str,
+        initial_id: &'static str,
+        replacement_id: &'static str,
+        request_target: &'static str,
+        hosted_id: Option<&'static str>,
+        token: &'static str,
+        make_route: fn(&HubState, &str) -> VendorRoute,
+    }
+
+    const PEER: &str = "peer-tok-secret";
+
+    let cases = [
+        NativeCase {
+            label: "grok session-spark via native id",
+            persona: "spark",
+            initial_id: "session-spark",
+            replacement_id: "grok-native-2",
+            request_target: "session-spark",
+            hosted_id: Some("grok:spark"),
+            token: OWNER,
+            make_route: |h, id| VendorRoute::Grok {
+                session_id: id.into(),
+                cwd: h.config.home_override.clone(),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+        },
+        NativeCase {
+            label: "grok session-spark via hosted id",
+            persona: "spark",
+            initial_id: "session-spark",
+            replacement_id: "grok-native-2",
+            request_target: "grok:spark",
+            hosted_id: Some("grok:spark"),
+            token: OWNER,
+            make_route: |h, id| VendorRoute::Grok {
+                session_id: id.into(),
+                cwd: h.config.home_override.clone(),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+        },
+        NativeCase {
+            label: "muse thread-ada via native id",
+            persona: "ada",
+            initial_id: "thread-ada",
+            replacement_id: "muse-native-2",
+            request_target: "thread-ada",
+            hosted_id: Some("muse:ada"),
+            token: OWNER,
+            make_route: |h, id| VendorRoute::Muse {
+                session_id: id.into(),
+                cwd: h.config.home_override.clone(),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+        },
+        NativeCase {
+            label: "claude claude-ada via peer prompt",
+            persona: "ada",
+            initial_id: "claude-ada",
+            replacement_id: "claude-native-2",
+            request_target: "claude-ada",
+            hosted_id: Some("claude:ada"),
+            token: PEER,
+            make_route: |h, id| VendorRoute::Claude {
+                pid: 1,
+                session_id: id.into(),
+                socket_path: h.config.repo_root.join("never-connect.sock"),
+                key_path: None,
+            },
+        },
+    ];
+
+    for case in cases {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        let save_route = |h: &HubState, id: &str| {
+            let path = h.route_files().primary();
+            let mut table = RouteTable::load(Some(&path));
+            table.upsert_explicit_with_meta(
+                case.persona,
+                (case.make_route)(h, id),
+                stamp::now(),
+                case.hosted_id.map(str::to_owned),
+                None,
+                false,
+            );
+            table.save(Some(&path)).unwrap();
+        };
+
+        assert!(
+            api::concrete_non_alias_session_id(Some(case.persona), case.initial_id),
+            "{}: must stay concrete",
+            case.label
+        );
+        let query = api::session_route_query(Some(case.persona), case.initial_id);
+        assert_eq!(query.session_id, Some(case.initial_id), "{}", case.label);
+
+        save_route(&hub, case.initial_id);
+        assert!(
+            crate::lifecycle::find_route(hub.route_files(), query).is_some(),
+            "{}: initial native route must resolve",
+            case.label
+        );
+
+        // Direct dispatch refuses with SessionReplaced (0 delivery calls) when replaced by
+        // a different same-vendor native ID between discovery and dispatch.
+        api::reset_direct_delivery_calls();
+        let next = hub.clone();
+        let make_route = case.make_route;
+        let persona = case.persona;
+        let hosted_id = case.hosted_id;
+        let replacement_id = case.replacement_id;
+        api::before_next_prompt_dispatch(move || {
+            let path = next.route_files().primary();
+            let mut table = RouteTable::load(Some(&path));
+            table.upsert_explicit_with_meta(
+                persona,
+                make_route(&next, replacement_id),
+                stamp::now(),
+                hosted_id.map(str::to_owned),
+                None,
+                false,
+            );
+            table.save(Some(&path)).unwrap();
+        });
+        let direct = handle_http_request(
+            &hub,
+            &HttpRequest::new(
+                "POST",
+                format!("/api/v1/sessions/{}/prompt", case.request_target),
+            )
+            .with_header("Authorization", format!("Bearer {}", case.token))
+            .with_json_body(&json!({"prompt": PROMPT, "send_now": false})),
+        )
+        .json_value()
+        .unwrap();
+        assert_eq!(api::direct_delivery_calls(), 0, "{}", case.label);
+        assert_eq!(
+            direct["delivery_stage"], "refused",
+            "{}: {direct}",
+            case.label
+        );
+        assert_eq!(
+            direct["refusal_reason"], "session_replaced",
+            "{}: {direct}",
+            case.label
+        );
+
+        // Non-prompt lookup also refuses once replaced by a different same-vendor native ID.
+        assert!(
+            crate::lifecycle::find_route(hub.route_files(), query).is_none(),
+            "{}: replaced native route must not match old session_id",
+            case.label
+        );
+        assert!(
+            crate::lifecycle::rescan_route(hub.route_files(), query).is_none(),
+            "{}: replaced native route must not match on rescan",
+            case.label
+        );
+
+        // Queued Send Now & automatic drain also refuse with SessionReplaced (0 delivery calls)
+        // when replaced by a different same-vendor native ID.
+        if case.token == OWNER {
+            save_route(&hub, case.initial_id);
+            hub.mark_session_in_flight_from_turns(case.initial_id, &[]);
+            let queued = post(&hub, case.request_target, false, false);
+            assert_eq!(queued["queued"], true, "{}: {queued}", case.label);
+            let item_id = queued["queue"][0]["id"].as_str().unwrap().to_owned();
+            api::reset_queued_delivery_calls();
+            let next = hub.clone();
+            api::before_next_prompt_dispatch(move || {
+                let path = next.route_files().primary();
+                let mut table = RouteTable::load(Some(&path));
+                table.upsert_explicit_with_meta(
+                    persona,
+                    make_route(&next, replacement_id),
+                    stamp::now(),
+                    hosted_id.map(str::to_owned),
+                    None,
+                    false,
+                );
+                table.save(Some(&path)).unwrap();
+            });
+            let send_now = handle_http_request(
+                &hub,
+                &HttpRequest::new(
+                    "POST",
+                    format!(
+                        "/api/v1/sessions/{}/queue/{item_id}/send-now",
+                        case.request_target
+                    ),
+                )
+                .with_header("Authorization", format!("Bearer {OWNER}"))
+                .with_json_body(&json!({})),
+            )
+            .json_value()
+            .unwrap();
+            assert_eq!(api::queued_delivery_calls(), 0, "{}", case.label);
+            assert_eq!(
+                send_now["delivery_stage"], "refused",
+                "{}: {send_now}",
+                case.label
+            );
+            assert_eq!(
+                send_now["refusal_reason"], "session_replaced",
+                "{}: {send_now}",
+                case.label
+            );
+        }
     }
 }
 

@@ -6555,44 +6555,11 @@ fn is_bare_persona_session_id(persona: Option<&str>, session_id: &str) -> bool {
     persona.is_some_and(|p| p.eq_ignore_ascii_case(trimmed))
 }
 
-fn is_valid_host_cli_vendor_slug(prefix: &str) -> bool {
-    !prefix.is_empty() && !prefix.ends_with('-') && fl_core::state::validate_slug(prefix).is_ok()
-}
-
-/// Recognize a persona-matched `{vendor}-{persona}` placeholder synthesized by
-/// `discovery::route_session_id` for a live route without a transcript session ID yet,
-/// returning its vendor prefix.
-fn empty_id_discovery_placeholder_vendor<'a>(
-    persona: Option<&str>,
-    session_id: &'a str,
-) -> Option<&'a str> {
-    let persona = persona?.trim();
-    let trimmed = session_id.trim();
-    if persona.is_empty() {
-        return None;
-    }
-    let split_at = trimmed.len().checked_sub(persona.len() + 1)?;
-    if split_at == 0 || !trimmed.is_char_boundary(split_at) {
-        return None;
-    }
-    let (prefix, rest) = trimmed.split_at(split_at);
-    let suffix = rest.strip_prefix('-')?;
-    if !suffix.eq_ignore_ascii_case(persona) {
-        return None;
-    }
-    let is_known_hosted =
-        fl_wire::identity::parse_hosted_identity(&format!("{prefix}:{persona}")).is_ok();
-    let is_host_cli = is_valid_host_cli_vendor_slug(prefix)
-        && fl_wire::identity::normalize_persona(persona).is_some();
-    (is_known_hosted || is_host_cli).then_some(prefix)
-}
-
 pub(crate) fn concrete_non_alias_session_id(persona: Option<&str>, session_id: &str) -> bool {
     let trimmed = session_id.trim();
     !trimmed.is_empty()
         && !is_bare_persona_session_id(persona, trimmed)
         && fl_wire::identity::parse_hosted_identity(trimmed).is_err()
-        && empty_id_discovery_placeholder_vendor(persona, trimmed).is_none()
 }
 
 /// The route lookup for a session a request resolved: `canonical_id` is the id discovery gave
@@ -6605,7 +6572,7 @@ pub(crate) fn session_route_query<'a>(
     crate::lifecycle::RouteQuery {
         persona,
         fallback_session_id: canonical_id,
-        session_id: concrete_non_alias_session_id(persona, canonical_id).then_some(canonical_id),
+        session_id: (!is_bare_persona_session_id(persona, canonical_id)).then_some(canonical_id),
     }
 }
 
@@ -7416,18 +7383,7 @@ fn dispatch_operator_prompt_with_intent_for_session(
                 terminal_error = Some(error);
                 return Err(PushError::Failed(message));
             }
-            let placeholder_vendor_mismatch = intended_vendor.is_none()
-                && !crate::lifecycle::route_serves_session(route, session_id)
-                && empty_id_discovery_placeholder_vendor(persona, session_id).is_some_and(
-                    |prefix| {
-                        route.canonical_vendor() != fl_wire::identity::canonical_vendor_id(prefix)
-                    },
-                );
-            let vendor_check = if placeholder_vendor_mismatch {
-                Err(OperatorPromptError::VendorMismatch)
-            } else {
-                require_intended_vendor(route, intended_vendor)
-            };
+            let vendor_check = require_intended_vendor(route, intended_vendor);
             // Owners and the observer can rescan for the exact thread before
             // applying the vendor fence. An authenticated peer request must
             // refuse a different vendor immediately.
@@ -7453,7 +7409,7 @@ fn dispatch_operator_prompt_with_intent_for_session(
             }
             if actual_thread.is_none()
                 && concrete_non_alias_session_id(persona, session_id)
-                && !crate::lifecycle::route_serves_session(route, session_id)
+                && !crate::lifecycle::route_serves_session(route, persona, session_id)
             {
                 let error = OperatorPromptError::SessionReplaced;
                 let message = error.to_string();
@@ -7636,7 +7592,7 @@ fn dispatch_operator_prompt_with_intent_for_session(
             } else if let Err(error) = require_intended_vendor(&entry.route, intended_vendor) {
                 error
             } else if entry.route.session_identity().is_some()
-                && !crate::lifecycle::route_serves_session(&entry.route, session_id)
+                && !crate::lifecycle::route_serves_session(&entry.route, persona, session_id)
             {
                 OperatorPromptError::SessionReplaced
             } else {
@@ -9560,9 +9516,11 @@ fn handle_post_session_prompt(
         None
     };
     // Match the selected summary to its row in the same discovery snapshot.
-    let selected_codex_registration = observed_target
+    let selected_route_entry = observed_target
         .filter(|session| session.source == "route")
-        .and_then(|session| routes.as_mut()?.entries.remove(session.persona.as_deref()?))
+        .and_then(|session| routes.as_mut()?.entries.remove(session.persona.as_deref()?));
+    let selected_codex_registration = selected_route_entry
+        .as_ref()
         .filter(|entry| entry.route.codex_binding().is_some());
     if let Some(persona) = legacy_codex_persona.as_deref()
         && !observed_target.is_some_and(|session| {
@@ -9697,13 +9655,11 @@ fn handle_post_session_prompt(
             observed_target
                 .filter(|session| {
                     session.id == canonical_session_id
-                        && empty_id_discovery_placeholder_vendor(
-                            target_persona.as_deref(),
-                            &canonical_session_id,
-                        )
-                        .is_some_and(|prefix| {
-                            fl_wire::identity::canonical_vendor_id(prefix).eq_ignore_ascii_case(
-                                fl_wire::identity::canonical_vendor_id(&session.adapter),
+                        && selected_route_entry.as_ref().is_some_and(|entry| {
+                            crate::lifecycle::is_empty_id_placeholder_route(
+                                &entry.route,
+                                target_persona.as_deref(),
+                                &canonical_session_id,
                             )
                         })
                 })
@@ -9716,7 +9672,7 @@ fn handle_post_session_prompt(
     let codex_registration = match capture_codex_prompt_registration(
         files,
         intended_codex_thread_id.as_deref(),
-        selected_codex_registration.as_ref(),
+        selected_codex_registration,
     ) {
         Ok(route) => route,
         Err(error) => {
@@ -9862,7 +9818,7 @@ fn handle_post_session_prompt(
 
     let accepted_at = stamp::now().to_string();
     let mut codex_evidence = CodexDispatchEvidence::new(&canonical_session_id, codex_rollout);
-    codex_evidence.selected_registration = selected_codex_registration.as_ref();
+    codex_evidence.selected_registration = selected_codex_registration;
     codex_evidence.registration = codex_registration;
     let delivery_res = retry_on_transient_busy(|| {
         codex_evidence.reset_attempt();
