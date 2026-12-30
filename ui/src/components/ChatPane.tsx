@@ -1,3 +1,4 @@
+import { NativeMenu, type NativeMenuTarget } from "./NativeMenu";
 import { QueueAge } from "./QueueAge";
 import React from "react";
 import { HubApiError, type HubApiClient } from "../api/client";
@@ -38,8 +39,11 @@ import {
 } from "../lib/transcriptReadGuard";
 import { formatTimestamp, useActiveTimeZone } from "../lib/datetime";
 import {
+  FILE_ONLY_PROMPT,
+  matchesQueuedPrompt,
   parkedPromptDraftScope,
   readParkedPromptDrafts,
+  sameParkedPrompt,
   writeParkedPromptDraft,
   type ParkedPromptDraft,
 } from "../lib/parkedPromptDrafts";
@@ -1239,6 +1243,7 @@ export interface ChatPaneProps {
   hydrationWarnings?: string[];
   /** A null observation means the hosted launch version is unknown. */
   hostedVendorVersions?: HostedVendorVersions | null;
+  terminalTarget?: NativeMenuTarget;
   sessionId?: string | null;
   turns?: TranscriptTurn[];
   /** Server-measured context usage; estimates apply when absent. */
@@ -1341,6 +1346,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   hydrationDispatched,
   hydrationWarnings,
   hostedVendorVersions,
+  terminalTarget,
   sessionId,
   turns,
   contextUsage = null,
@@ -1642,8 +1648,15 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       recovery: item.refusal_reason === "session_replaced" ? "session_replaced" : "refused",
       retainedByHub: true,
     }));
-  const recoverableDrafts = [...retainedDrafts, ...parkedDrafts.filter((draft) => draft.recovery &&
-    !retainedDrafts.some((item) => item.id === draft.id && item.epoch === draft.epoch))];
+  const recoverableDrafts = [...retainedDrafts];
+  for (const draft of parkedDrafts) {
+    if (!draft.recovery || recoverableDrafts.some((item) => sameParkedPrompt(item, draft))) continue;
+    // A durable pending or unconfirmed row is still actionable in the queue.
+    const beforeRestart = draft.recovery === "hub_restarted" && queueEpochEvidence === draft.epoch;
+    if (!beforeRestart && effectiveQueue.some((item) =>
+      item.delivery_state !== "refused" && matchesQueuedPrompt(draft, item))) continue;
+    recoverableDrafts.push(draft);
+  }
   const waitingDrafts = parkedDrafts.filter((draft) => !draft.recovery);
   const waitingDraftKey = JSON.stringify(waitingDrafts.map((draft) => [draft.epoch, draft.id]));
   const queueEvidence = JSON.stringify(waitingDrafts.map((draft) => {
@@ -1668,11 +1681,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         for (const draft of drafts.filter((entry) => entry.sessionId === nativeId)) {
           const current = currentDrafts.find((entry) => entry.id === draft.id && entry.epoch === draft.epoch);
           if (!current || current.recovery || current.queuedText !== draft.queuedText) continue;
-          const item = response.queue.find((row) => row.id === draft.id);
-          if (response.queue_epoch !== draft.epoch) {
-            writeParkedPromptDraft(recoveryScope, { ...draft, recovery: "hub_restarted" });
-          } else if (!item) {
-            writeParkedPromptDraft(recoveryScope, draft, true);
+          const item = response.queue.find((row) => row.id === draft.id && row.session_id === nativeId);
+          if (!item || item.retained_as_draft || (response.queue_epoch !== draft.epoch && item.prompt !== draft.queuedText)) {
+            // Absence is not a delivery receipt. A recovered queue can also contain an older edit.
+            const recovery = response.queue_epoch !== draft.epoch ? "hub_restarted" : "submission_unconfirmed";
+            writeParkedPromptDraft(recoveryScope, { ...draft, recovery });
           } else if ((item.delivery_state === "refused" && !item.retained_as_draft) || item.prompt !== draft.queuedText) {
             const refusal = item.refusal_reason === "session_replaced" ? "session_replaced" : "refused";
             writeParkedPromptDraft(recoveryScope, {
@@ -2732,11 +2745,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     if (restore && ((!sessionId && draft.epoch !== "local") || !composerAvailable())) return;
     setRecovering(true);
     try {
-      const stagedAttachments = restore && draft.retainedByHub
-        ? readParkedPromptDrafts(recoveryScope)
-          .find((item) => item.id === draft.id && item.epoch === draft.epoch)?.attachments
-        : undefined;
-      const savedAttachments = draft.attachments ?? stagedAttachments;
+      const backups = readParkedPromptDrafts(recoveryScope);
+      const staged = backups.find((item) => sameParkedPrompt(item, draft));
+      const savedAttachments = draft.attachments ?? staged?.attachments;
       let files = savedAttachments ?? [];
       if (restore && !savedAttachments) {
         const restored = await Promise.allSettled(draft.files.map(async (file) => {
@@ -2748,14 +2759,27 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       if (!accepts() || (restore && !composerAvailable())) return;
       if (restore && draft.retainedByHub) {
         // A DELETE can succeed even if its reply is lost or the composer changes while waiting.
-        writeParkedPromptDraft(recoveryScope, { ...draft, attachments: files, retainedByHub: undefined });
+        // Reuse a matching backup. Never overwrite a different edit in the same epoch.
+        const collision = backups.some((item) => item.id === draft.id && item.epoch === draft.epoch);
+        const epoch = staged?.epoch ?? (collision ? "restore-" + Date.now() + "-" + ++submissionDraftSequence : draft.epoch);
+        writeParkedPromptDraft(recoveryScope, { ...draft, epoch, attachments: files, retainedByHub: undefined });
         refreshPendingPrompts();
       }
       if (draft.recovery === "session_replaced" || draft.recovery === "refused") {
         try {
+          // A staged browser copy may survive a lost DELETE reply. Its ID alone
+          // cannot authorize removing a different edit, even on the old session.
+          const matchesRefusal = (row: QueuedOperatorPrompt) =>
+            row.delivery_state === "refused" && matchesQueuedPrompt(draft, row);
+          let shouldCancel = draft.retainedByHub === true;
+          if (!shouldCancel && !observedQueue.some((row) => row.id === draft.id && !matchesRefusal(row))) {
+            const current = await apiClient.getSessionQueue(draft.sessionId);
+            if (!accepts() || (restore && !composerAvailable())) return;
+            shouldCancel = current.session_id === draft.sessionId && current.queue.some(matchesRefusal);
+          }
           if (draft.retainedByHub && onCancelQueued) {
             await onCancelQueued(draft.id);
-          } else {
+          } else if (shouldCancel) {
             const target = draft.retainedByHub ? targetSessionOrAgent : draft.sessionId;
             const response = await apiClient.cancelQueuedPrompt(target, draft.id);
             if (accepts() && !onCancelQueued && target === targetSessionOrAgent) {
@@ -2779,7 +2803,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           setSubmitError("Reattach any unavailable files before sending this draft.");
         }
       }
-      writeParkedPromptDraft(recoveryScope, draft, true);
+      for (const copy of readParkedPromptDrafts(recoveryScope)) {
+        if (sameParkedPrompt(copy, draft)) writeParkedPromptDraft(recoveryScope, copy, true);
+      }
       refreshPendingPrompts();
       onRefresh?.();
     } catch (error) {
@@ -2792,10 +2818,13 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const updateParkedBackup = (promptId: string, authEpoch: number | null | undefined, edited?: string) => {
     if (!recoveryScope || authEpoch === null || authEpoch !== getAuthEpochRef.current?.() ||
       owner.authEpoch !== ownerRef.current.authEpoch || apiClient?.getToken() !== token) return;
-    const draft = readParkedPromptDrafts(recoveryScope).find((entry) => entry.id === promptId);
-    if (!draft) return;
-    if (edited === undefined) writeParkedPromptDraft(recoveryScope, draft, true);
-    else writeParkedPromptDraft(recoveryScope, { ...draft, text: edited, queuedText: edited });
+    const item = effectiveQueue.find((row) => row.id === promptId);
+    if (!item) return;
+    for (const draft of readParkedPromptDrafts(recoveryScope)) {
+      if (!matchesQueuedPrompt(draft, item)) continue;
+      if (edited === undefined) writeParkedPromptDraft(recoveryScope, draft, true);
+      else writeParkedPromptDraft(recoveryScope, { ...draft, text: edited, queuedText: edited });
+    }
     refreshPendingPrompts();
   };
 
@@ -2976,7 +3005,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     const sameSubmissionAuth = () => submittedAuthEpoch === getAuthEpochRef.current?.() &&
       owner.authEpoch === ownerRef.current.authEpoch && submittedToken === apiClient?.getToken();
     const submittedDraft = { promptText, attachments: [...attachments] };
-    const content = trimmedPrompt || "Attached file(s).";
+    const content = trimmedPrompt || FILE_ONLY_PROMPT;
     const backUpSubmission = (scope: string, recovery: "submission_refused" | "submission_unconfirmed") => {
       writeParkedPromptDraft(scope, {
         id: globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${++submissionDraftSequence}`,
@@ -3391,6 +3420,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
       {hostedVendorVersions !== undefined && (
         <div className="fd-hosted-vendor-versions fd-mono">
+          {terminalTarget && authority?.tier === "owner" && apiClient && (
+            <NativeMenu key={JSON.stringify([owner, terminalTarget])} target={terminalTarget} apiClient={apiClient} />
+          )}
           <span>CLI version {hostedVendorVersions?.cli ?? "unknown"}</span>
           {hostedVendorVersions?.daemon_expected && (
             <span>Daemon version {hostedVendorVersions.daemon ?? "unknown"}</span>
@@ -4373,7 +4405,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           </div>
         )}
         {recoverableDrafts.map((draft) => (
-          <div role="status" className="fd-composer-delivery-receipt" key={`${draft.epoch}.${draft.id}`}>
+          <div role="status" className="fd-composer-delivery-receipt" key={JSON.stringify([draft.epoch, draft.id, draft.retainedByHub])}>
             <div>{draft.recovery === "hub_restarted"
               ? "The Hub restarted before FerroDeck could verify this queued prompt. Check the session before resending."
               : draft.recovery === "session_replaced"
@@ -4384,6 +4416,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                     ? "Delivery unconfirmed. Check the session and queue before resending."
                     : "The original session refused this queued prompt. Its draft is available to restore."}</div>
             <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={draft.text}>{draft.text || "Attached files"}</div>
+            <div style={{ overflowWrap: "anywhere" }}>
+              {(draft.files.length ? draft.files : draft.attachments ?? []).map((file) => file.name).join(", ")}
+            </div>
             <button type="button" className="fd-btn" disabled={(!sessionId && draft.epoch !== "local") || recovering || Boolean(promptText || attachments.length) || submitting}
               onClick={() => void handleRecoverParkedPrompt(draft, true)}>
               Restore draft

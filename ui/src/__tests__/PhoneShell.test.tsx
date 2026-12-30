@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App, { THEME_STORAGE_KEY } from "../App";
-import { HubApiClient } from "../api/client";
+import { HubApiClient, HubApiError } from "../api/client";
 import type { HubWsClient, WsFrameHandler } from "../api/ws";
 import { PhoneBottomNav } from "../components/phone/PhoneBottomNav";
 import { PhoneMoreSheet } from "../components/phone/PhoneMoreSheet";
@@ -285,6 +285,47 @@ describe("Phone shell (< 768px)", () => {
     expect(screen.getByTestId("chat-pane")).toBeInTheDocument();
     expect(screen.queryByTestId("roster-sidebar")).toBeNull();
     expect(screen.getByTestId("phone-tab-chat")).toHaveAttribute("aria-current", "page");
+  });
+
+  it.each([
+    [390, "antigravity", "owner", true], [1280, "codex", "owner", true],
+    [1280, "codex", "peer", false], [390, "claude", "owner", false],
+  ] as const)("gates terminal review before native registration at %ipx for %s as %s", async (width, vendor, tier, visible) => {
+    setViewport(width, 844);
+    const hosted: HostedSessionSummary = {
+      session_id: vendor + ":jarvis", vendor, status: "running", hosted: true, persona: "jarvis",
+      project: "AI-Lab-AMD", role: "lab_manager", node_id: "lab", hydration_dispatched: false,
+      hydration_generation: "01a218bb-a7e5-7000-8000-7219bb6a4f89",
+    };
+    const endpoint = "/api/v1/hosted-sessions/" + encodeURIComponent(hosted.session_id) +
+      "/native-menu?generation=" + hosted.hydration_generation;
+    const apiClient = makeRoutedApiClient({
+      "/api/v1/auth/session": { authenticated: true, authority: tier === "owner" ? { tier, login: "owner" } : { tier, agent: "jarvis" } },
+      "/api/v1/agents": { agents: TEST_WORKSPACE_AGENTS, routes: [] },
+      "/api/v1/projects": { projects: TEST_PROJECTS },
+      [endpoint]: {
+        session_id: hosted.session_id, generation: hosted.hydration_generation, view_id: "view-1",
+        contents: "Ready for review", rows: 16, cols: 80, cursor_row: 0, cursor_col: 0,
+        expires_in_ms: 30_000, actions: ["up", "down", "confirm", "cancel"],
+      },
+      "/api/v1/hosted-sessions": { sessions: [hosted] },
+      "/api/v1/sessions": { sessions: [] },
+    });
+    vi.spyOn(apiClient, "getSessionTranscript").mockRejectedValue(new HubApiError(503, "Transcript unavailable"));
+    const request = vi.spyOn(apiClient, "request");
+    render(<App apiClient={apiClient} wsClient={makeStubWsClient()} />);
+    if (width < 768) fireEvent.click(screen.getByTestId("phone-tab-agents"));
+    fireEvent.click(await screen.findByTestId("agent-row-jarvis"));
+    await screen.findByText("CLI version unknown");
+    const button = screen.queryByRole("button", { name: "Review terminal" });
+    expect(Boolean(button)).toBe(visible);
+    if (button) {
+      const dialog = document.querySelector<HTMLDialogElement>("dialog.fd-native-menu")!;
+      dialog.showModal = () => dialog.setAttribute("open", "");
+      fireEvent.click(button);
+      expect(await screen.findByText("Ready for review")).toBeVisible();
+      expect(request.mock.calls.filter(([path]) => path.includes("/native-menu")).map(([path]) => path)).toEqual([endpoint]);
+    }
   });
 
   it.each([390, 1280])("shows live hosted version observations at %ipx", async (width) => {

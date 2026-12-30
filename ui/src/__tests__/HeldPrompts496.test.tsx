@@ -247,6 +247,130 @@ describe("held operator prompts (#496 defect 1)", () => {
     },
   );
 
+  it.each(["same", "changed text", "changed files"] as const)(
+    "reconciles a durable refusal across epochs with %s in the browser", async (difference) => {
+      const target = "durable-" + difference;
+      const client = new HubApiClient({ fetchImpl: async () => new Response("{}") });
+      const item = heldItem({ session_id: target, retained_as_draft: true, delivery_state: "refused" });
+      const scope = parkedPromptDraftScope(client.getBaseUrl(), "owner", target);
+      const backup: ParkedPromptDraft = {
+        sessionId: target, epoch: "old", id: item.id, queuedText: item.prompt, recovery: "hub_restarted",
+        text: difference === "changed text" ? "My separate edit" : item.prompt,
+        files: difference === "changed files" ? [{ name: "extra", media_type: "text/plain", url: "/extra" }] : [],
+      };
+      writeParkedPromptDraft(scope, backup);
+      const cancel = vi.spyOn(client, "cancelQueuedPrompt").mockResolvedValue({
+        session_id: target, prompt_id: item.id, status: "cancelled", queue: [],
+      });
+      const props = { sessionId: target, agentName: target, turns: [], apiClient: client,
+        authority: { tier: "owner", login: "owner" } as const, queueEpoch: "new" };
+      const { rerender } = render(<ChatPane {...props} queue={[item]} />);
+      const buttons = screen.getAllByRole("button", { name: "Restore draft" });
+      expect(buttons).toHaveLength(difference === "same" ? 1 : 2);
+      fireEvent.click(buttons[0]);
+      await waitFor(() => expect(screen.getByLabelText("Message")).toHaveValue(item.prompt));
+      rerender(<ChatPane {...props} queue={[]} />);
+      expect(cancel).toHaveBeenCalledExactlyOnceWith(target, item.id);
+      expect(readParkedPromptDrafts(scope)).toHaveLength(difference === "same" ? 0 : 1);
+    },
+  );
+
+  it("deduplicates a file-only backup and removes it with the matching Hub draft", async () => {
+    const target = "file-only";
+    const client = new HubApiClient({ fetchImpl: async () => new Response("{}") });
+    const scope = parkedPromptDraftScope(client.getBaseUrl(), "owner", target);
+    const file = { name: "only.txt", media_type: "text/plain", url: "/api/v1/attachments/only.txt", path: "only.txt" };
+    const item = heldItem({ session_id: target, prompt: "Attached file(s).", attachments: [file],
+      retained_as_draft: true, delivery_state: "refused" });
+    writeParkedPromptDraft(scope, { sessionId: target, epoch: "old", id: item.id, queuedText: item.prompt,
+      recovery: "hub_restarted", text: "", files: [file] });
+    const cancel = vi.spyOn(client, "cancelQueuedPrompt").mockResolvedValue({
+      session_id: target, prompt_id: item.id, status: "cancelled", queue: [],
+    });
+    render(<ChatPane sessionId={target} agentName={target} turns={[]} apiClient={client}
+      authority={{ tier: "owner", login: "owner" }} queueEpoch="new" queue={[item]} />);
+    fireEvent.click(screen.getByRole("button", { name: "Discard draft" }));
+    await waitFor(() => expect(readParkedPromptDrafts(scope)).toHaveLength(0));
+    expect(cancel).toHaveBeenCalledExactlyOnceWith(target, item.id);
+  });
+
+  it.each([
+    ["Restore draft", "session_replaced"],
+    ["Discard draft", "refused"],
+  ] as const)("keeps the separate Hub edit when choosing %s on a staged browser copy", async (action, recovery) => {
+    const target = "different-" + recovery;
+    const client = new HubApiClient({ fetchImpl: async () => new Response("{}") });
+    const scope = parkedPromptDraftScope(client.getBaseUrl(), "owner", target);
+    const file = (name: string) => ({ name, media_type: "text/plain", url: "/api/v1/attachments/" + name, path: name });
+    const item = heldItem({ session_id: target, attachments: [file("hub.txt")], retained_as_draft: true,
+      delivery_state: "refused", refusal_reason: recovery });
+    writeParkedPromptDraft(scope, { sessionId: target, epoch: "old", id: item.id, queuedText: item.prompt,
+      recovery, text: item.prompt, files: [file("staged.txt")] });
+    vi.spyOn(client, "getQueuedPromptAttachment").mockResolvedValue(new Blob(["staged"]));
+    vi.spyOn(client, "getSessionQueue").mockResolvedValue({ session_id: target, is_busy: false,
+      queue_epoch: "new", queue: [item] });
+    const cancel = vi.spyOn(client, "cancelQueuedPrompt").mockResolvedValue({
+      session_id: target, prompt_id: item.id, status: "cancelled", queue: [],
+    });
+    render(<ChatPane sessionId={target} agentName={target} turns={[]} apiClient={client}
+      authority={{ tier: "owner", login: "owner" }} queueEpoch="new" queue={[item]} />);
+    const buttons = screen.getAllByRole("button", { name: action });
+    expect(buttons).toHaveLength(2);
+    fireEvent.click(buttons[1]);
+    await waitFor(() => expect(readParkedPromptDrafts(scope)).toHaveLength(0));
+    expect(cancel).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Discard draft" })).toBeEnabled();
+    if (action === "Restore draft") expect(screen.getByTestId("attachment-chip-list")).toHaveTextContent("staged.txt");
+  });
+
+  it("checks the original session before cancelling a browser copy after switching transcripts", async () => {
+    const target = "replacement-seat";
+    const client = new HubApiClient({ fetchImpl: async () => new Response("{}") });
+    const scope = parkedPromptDraftScope(client.getBaseUrl(), "owner", target);
+    const item = heldItem({ session_id: "original", prompt: "Changed in the original queue", delivery_state: "refused" });
+    writeParkedPromptDraft(scope, { sessionId: item.session_id, epoch: "old", id: item.id,
+      queuedText: "Staged", recovery: "session_replaced", text: "Staged", files: [] });
+    const read = vi.spyOn(client, "getSessionQueue").mockResolvedValue({ session_id: item.session_id, is_busy: false,
+      queue_epoch: "new", queue: [item] });
+    const cancel = vi.spyOn(client, "cancelQueuedPrompt");
+    render(<ChatPane sessionId={target} agentName={target} turns={[]} apiClient={client}
+      authority={{ tier: "owner", login: "owner" }} queueEpoch="new" queue={[]} />);
+    fireEvent.click(screen.getByRole("button", { name: "Restore draft" }));
+    await waitFor(() => expect(screen.getByLabelText("Message")).toHaveValue("Staged"));
+    expect(read).toHaveBeenCalledWith(item.session_id);
+    expect(cancel).not.toHaveBeenCalled();
+  });
+
+  it("labels drafts with the names of their files before an operator discards one", () => {
+    const target = "same-text";
+    const client = new HubApiClient({ fetchImpl: async () => new Response("{}") });
+    const scope = parkedPromptDraftScope(client.getBaseUrl(), "owner", target);
+    const file = (name: string) => ({ name, media_type: "text/plain", url: "/api/v1/attachments/" + name, path: name });
+    const item = heldItem({ session_id: target, attachments: [file("hub.txt")],
+      retained_as_draft: true, delivery_state: "refused" });
+    writeParkedPromptDraft(scope, { sessionId: target, epoch: "old", id: item.id, queuedText: item.prompt,
+      recovery: "refused", text: item.prompt, files: [file("local.txt")] });
+    render(<ChatPane sessionId={target} agentName={target} turns={[]} apiClient={client}
+      authority={{ tier: "owner", login: "owner" }} queueEpoch="new" queue={[item]} />);
+    const buttons = screen.getAllByRole("button", { name: "Discard draft" });
+    expect(buttons[0].closest('[role="status"]')).toHaveTextContent("hub.txt");
+    expect(buttons[1].closest('[role="status"]')).toHaveTextContent("local.txt");
+  });
+
+  it("keeps a missing queue row available as unconfirmed without resending", async () => {
+    const target = "missing-queue-row";
+    const client = new HubApiClient({ fetchImpl: async () => new Response("{}") });
+    const scope = parkedPromptDraftScope(client.getBaseUrl(), "owner", target);
+    writeParkedPromptDraft(scope, { sessionId: target, epoch: "one", id: "lost", text: "Check this", queuedText: "Check this", files: [] });
+    vi.spyOn(client, "getSessionQueue").mockResolvedValue({ session_id: target, is_busy: false, queue: [], queue_epoch: "one" });
+    const send = vi.spyOn(client, "sendSessionPrompt");
+    render(<ChatPane sessionId={target} agentName={target} turns={[]} apiClient={client}
+      authority={{ tier: "owner", login: "owner" }} queueEpoch="one" queue={[]} />);
+    expect(await screen.findByText(/Delivery unconfirmed/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Restore draft" })).toBeEnabled();
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it("bounds recovery records across seats and clears only parked drafts on sign-out", () => {
     clearParkedPromptDrafts();
     const scope = parkedPromptDraftScope("", "owner", "seat-one");

@@ -697,6 +697,7 @@ button.fd-badge:hover:not(:disabled) {
 
 .fd-hosted-vendor-versions {
   display: flex;
+  align-items: center;
   flex-wrap: wrap;
   gap: 2px 12px;
   padding: 3px clamp(8px, 1.4vw, 14px);
@@ -1292,3 +1293,59 @@ button.fd-badge:hover:not(:disabled) {
 .fd-git-subview-tooltip { display: none; position: absolute; top: 100%; left: 0; z-index: 20; white-space: nowrap; padding: 5px 8px; background: var(--bg-surface); color: var(--text-primary); border: 1px solid var(--border-subtle); border-radius: 4px; font-size: 12px; }
 .fd-git-subview-icon:hover .fd-git-subview-tooltip, .fd-git-subview-icon:focus-visible .fd-git-subview-tooltip { display: block; }
 @media (max-width: 767px) { .fd-git-subview-select { display: block; } .fd-git-subview-icons { display: none; } }
+
+.fd-native-menu {
+  margin: auto;
+  padding: clamp(12px, 3vw, 24px);
+  width: min(84ch, 94vw);
+  max-height: 92dvh;
+  overflow: auto;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font: 14px/1.5 var(--font-sans);
+}
+
+.fd-native-menu::backdrop {
+  background: rgb(0 0 0 / 65%);
+}
+
+.fd-native-menu header, .fd-native-menu footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.fd-native-menu h2 {
+  margin: 0;
+  font-size: 16px;
+  color: var(--text-primary);
+}
+
+.fd-native-menu pre {
+  max-height: 48dvh;
+  padding: 12px;
+  white-space: pre;
+  overflow: auto;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  font: 13px/1.4 var(--font-mono);
+}
+
+.fd-native-menu footer {
+  justify-content: flex-start;
+  margin-top: 12px;
+}
+
+.fd-native-menu .fd-btn {
+  min-height: 44px;
+}
+
+.fd-native-menu :focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
