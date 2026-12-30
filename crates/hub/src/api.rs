@@ -13858,6 +13858,7 @@ pub(crate) fn run_remodel(
     let mut cleared_overrides: Vec<(String, ModelOverride)> = Vec::new();
     let queue_watermark = state.queued_prompt_admission_watermark();
     let mut teardown_vendor = target.hosted.as_ref().map(|r| r.vendor.clone());
+    let mut teardown_cleared_persona = false;
     let result = lifecycle::remodel_session_with_auth(
         store,
         env,
@@ -13882,6 +13883,7 @@ pub(crate) fn run_remodel(
                     }
                 }
                 let scope = if key.eq_ignore_ascii_case(&target.persona) {
+                    teardown_cleared_persona = true;
                     None
                 } else {
                     teardown_vendor.as_deref()
@@ -13950,14 +13952,19 @@ pub(crate) fn run_remodel(
         }
         RemodelMode::Execute => {
             // Nothing queued for, or chosen for, the old run applies to the new one: the old
-            // vendor's model override must never mask the new vendor's model.
+            // vendor's model override must never mask the new vendor's model. Only clear the
+            // bare persona key when teardown owned and cleared it; otherwise a co-resident
+            // session, surviving native route, or supervisor transfer still owns that key.
             for (key, scope) in [
                 (&out.previous_session_id, teardown_vendor.as_deref()),
                 (&out.session_id, Some(out.vendor.as_str())),
-                (&out.persona, None),
             ] {
                 state.clear_legacy_session_prompt_queue_for_adapter(key, scope);
                 state.clear_session_model_override(key);
+            }
+            if teardown_cleared_persona {
+                state.clear_legacy_session_prompt_queue_for_adapter(&out.persona, None);
+                state.clear_session_model_override(&out.persona);
             }
             if let Some(model) = &out.model {
                 // Keyed by the persona (and the hosted id): discovery does not know the new

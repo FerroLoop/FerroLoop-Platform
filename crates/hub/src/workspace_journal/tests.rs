@@ -9511,3 +9511,284 @@ fn r3_766_teardown_clears_bare_persona_webhook_while_scoping_colliding_uuid() {
         );
     }
 }
+
+#[test]
+fn r3_766_remodel_execute_respects_teardown_persona_ownership() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let push_scoped_row = |hub: &HubState, key: &str, vendor: &str, persona: &str, body: &str| {
+        let mut guard = hub.prompt_queues.lock().unwrap();
+        let seq = guard.next_admission_seq();
+        let input = crate::DirectPromptInput {
+            queue_target: None,
+            claude_terminal: false,
+            claude_binding: None,
+            intended_vendor: Some(vendor.into()),
+            empty_id_placeholder: false,
+            pinned_native_session: false,
+            intended_codex_thread_id: None,
+            codex_registration: None,
+            persona: Some(persona.into()),
+            prompt: body.into(),
+            effective_body: body.into(),
+            by: "owner".into(),
+            attachments: vec![],
+        };
+        let item = guard.make_item(key, input, seq);
+        let id = item.id.clone();
+        guard.queues.entry(key.into()).or_default().push(item);
+        id
+    };
+
+    // Part A: single-session RemodelMode::Execute owns the bare persona key, so it clears
+    // bare-persona webhook-queued rows (plus in-flight marker and model override) and clears
+    // `out.session_id` scoped strictly to `out.vendor`.
+    let tmp_a = private_dir();
+    let hub_a = state(&tmp_a);
+    let spin_a = handle_http_request(
+        &hub_a,
+        &extra_owner_req("POST", "/api/v1/sessions/spin-up").with_json_body(&json!({
+            "persona": "felicity",
+            "project": "FerroLoop",
+            "role": "assistant",
+            "vendor": "claude",
+        })),
+    );
+    assert_eq!(
+        spin_a.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&spin_a.body)
+    );
+    let route_path_a = hub_a.route_files().primary();
+    let mut table_a = RouteTable::load(Some(&route_path_a));
+    table_a.upsert(
+        "felicity",
+        VendorRoute::Webhook {
+            socket_path: tmp_a.path().join("felicity.sock"),
+        },
+        stamp::now(),
+    );
+    table_a.save(Some(&route_path_a)).unwrap();
+    crate::discovery::invalidate_route_discovery_cache();
+
+    hub_a.enqueue_session_prompt(
+        "claude:felicity",
+        Some("felicity".into()),
+        "old hosted stale".into(),
+        "old hosted stale".into(),
+        "owner".into(),
+        Vec::new(),
+    );
+    hub_a.enqueue_session_prompt(
+        "felicity",
+        Some("felicity".into()),
+        "webhook stale".into(),
+        "webhook stale".into(),
+        "owner".into(),
+        Vec::new(),
+    );
+    assert_eq!(
+        hub_a.session_queue("felicity")[0]
+            .intended_vendor
+            .as_deref(),
+        Some("webhook")
+    );
+    hub_a.mark_session_in_flight_from_turns_for_adapter("felicity", &[], Some("webhook"));
+    hub_a.set_session_model_override(
+        "felicity",
+        crate::session_actions::ModelOverride::new("old-persona-model".into(), None),
+    );
+    hub_a.set_session_model_override(
+        "muse:felicity",
+        crate::session_actions::ModelOverride::new("old-target-model".into(), None),
+    );
+
+    let _muse_stale_id = push_scoped_row(
+        &hub_a,
+        "muse:felicity",
+        "muse",
+        "felicity",
+        "stale muse row",
+    );
+    let foreign_id = push_scoped_row(
+        &hub_a,
+        "muse:felicity",
+        "grok",
+        "felicity",
+        "foreign row on target id",
+    );
+    hub_a.mark_session_in_flight_from_turns_for_adapter("muse:felicity", &[], Some("muse"));
+    hub_a.mark_session_in_flight_from_turns_for_adapter("muse:felicity", &[], Some("grok"));
+
+    let remodel_a = handle_http_request(
+        &hub_a,
+        &extra_owner_req("POST", "/api/v1/sessions/claude%3Afelicity/remodel")
+            .with_json_body(&json!({ "vendor": "muse" })),
+    );
+    assert_eq!(
+        remodel_a.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&remodel_a.body)
+    );
+    let out_a = remodel_a.json_value().unwrap();
+    assert_eq!(out_a["mode"], "execute");
+    assert_eq!(out_a["previous_session_id"], "claude:felicity");
+    assert_eq!(out_a["session_id"], "muse:felicity");
+    assert_eq!(out_a["vendor"], "muse");
+
+    assert!(hub_a.session_queue("claude:felicity").is_empty());
+    assert!(hub_a.session_queue("felicity").is_empty());
+    assert!(hub_a.session_model_override("felicity").is_none());
+    assert!(hub_a.session_model_override("muse:felicity").is_none());
+    let remaining_target = hub_a.session_queue("muse:felicity");
+    assert_eq!(
+        remaining_target.len(),
+        1,
+        "out.session_id must be cleared scoped to out.vendor (muse): {remaining_target:?}"
+    );
+    assert_eq!(remaining_target[0].id, foreign_id);
+    assert_eq!(remaining_target[0].intended_vendor.as_deref(), Some("grok"));
+    {
+        let guard = hub_a.prompt_queues.lock().unwrap();
+        assert!(
+            guard
+                .in_flight
+                .get_exact(&("felicity".to_owned(), Some("webhook".to_owned())))
+                .is_none(),
+            "single-session remodel must clear bare persona webhook in-flight marker"
+        );
+        assert!(
+            guard
+                .in_flight
+                .get_exact(&("muse:felicity".to_owned(), Some("muse".to_owned())))
+                .is_none(),
+            "single-session remodel must clear out.vendor in-flight marker on out.session_id"
+        );
+        assert!(
+            guard
+                .in_flight
+                .get_exact(&("muse:felicity".to_owned(), Some("grok".to_owned())))
+                .is_some(),
+            "single-session remodel must scope out.session_id clearing to out.vendor"
+        );
+    }
+
+    // Part B: co-resident `persona_still_running` RemodelMode::Execute (remodeling
+    // `claude:ada` -> `muse:ada` while co-resident `grok:ada` is still running) must
+    // preserve the co-resident vendor's bare-persona queue, in-flight marker, and model override.
+    let tmp_b = private_dir();
+    let hub_b = state(&tmp_b);
+    for vendor in ["claude", "grok"] {
+        let spin = handle_http_request(
+            &hub_b,
+            &extra_owner_req("POST", "/api/v1/sessions/spin-up").with_json_body(&json!({
+                "persona": "ada",
+                "project": "FerroLoop",
+                "role": "assistant",
+                "vendor": vendor,
+            })),
+        );
+        assert_eq!(spin.status, 200, "{}", String::from_utf8_lossy(&spin.body));
+    }
+    let route_path_b = hub_b.route_files().primary();
+    let mut table_b = RouteTable::load(Some(&route_path_b));
+    table_b.upsert_explicit_with_meta(
+        "ada",
+        VendorRoute::Grok {
+            session_id: THREAD.into(),
+            cwd: hub_b.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("grok:ada".into()),
+        None,
+        false,
+    );
+    table_b.save(Some(&route_path_b)).unwrap();
+    crate::discovery::invalidate_route_discovery_cache();
+
+    hub_b.enqueue_session_prompt(
+        "claude:ada",
+        Some("ada".into()),
+        "stale claude hosted".into(),
+        "stale claude hosted".into(),
+        "owner".into(),
+        Vec::new(),
+    );
+    let _muse_ada_stale = push_scoped_row(&hub_b, "muse:ada", "muse", "ada", "stale muse hosted");
+    let (co_resident_item, _) = hub_b.enqueue_session_prompt(
+        "ada",
+        Some("ada".into()),
+        "co-resident grok prompt".into(),
+        "co-resident grok prompt".into(),
+        "owner".into(),
+        Vec::new(),
+    );
+    assert_eq!(co_resident_item.intended_vendor.as_deref(), Some("grok"));
+    hub_b.mark_session_in_flight_from_turns_for_adapter("ada", &[], Some("grok"));
+    hub_b.set_session_model_override(
+        "claude:ada",
+        crate::session_actions::ModelOverride::new("old-claude-model".into(), None),
+    );
+    hub_b.set_session_model_override(
+        "muse:ada",
+        crate::session_actions::ModelOverride::new("old-muse-model".into(), None),
+    );
+    hub_b.set_session_model_override(
+        "ada",
+        crate::session_actions::ModelOverride::new("co-resident-grok-model".into(), None),
+    );
+
+    let remodel_b = handle_http_request(
+        &hub_b,
+        &extra_owner_req("POST", "/api/v1/sessions/claude%3Aada/remodel")
+            .with_json_body(&json!({ "vendor": "muse" })),
+    );
+    assert_eq!(
+        remodel_b.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&remodel_b.body)
+    );
+    let out_b = remodel_b.json_value().unwrap();
+    assert_eq!(out_b["mode"], "execute");
+    assert_eq!(out_b["previous_session_id"], "claude:ada");
+    assert_eq!(out_b["session_id"], "muse:ada");
+    assert_eq!(out_b["persona"], "ada");
+    assert_eq!(out_b["vendor"], "muse");
+
+    assert!(hub_b.session_queue("claude:ada").is_empty());
+    assert!(hub_b.session_queue("muse:ada").is_empty());
+    assert!(hub_b.session_model_override("claude:ada").is_none());
+    assert!(hub_b.session_model_override("muse:ada").is_none());
+
+    let remaining_ada = hub_b.session_queue("ada");
+    assert_eq!(
+        remaining_ada.len(),
+        1,
+        "co-resident bare-persona queue must be preserved when persona_still_running: {remaining_ada:?}"
+    );
+    assert_eq!(remaining_ada[0].id, co_resident_item.id);
+    assert_eq!(remaining_ada[0].intended_vendor.as_deref(), Some("grok"));
+    assert_eq!(
+        hub_b
+            .session_model_override("ada")
+            .map(|override_val| override_val.model)
+            .as_deref(),
+        Some("co-resident-grok-model"),
+        "co-resident bare-persona model override must be preserved when persona_still_running"
+    );
+    {
+        let guard = hub_b.prompt_queues.lock().unwrap();
+        assert!(
+            guard
+                .in_flight
+                .get_exact(&("ada".to_owned(), Some("grok".to_owned())))
+                .is_some(),
+            "co-resident bare-persona in-flight marker must be preserved when persona_still_running"
+        );
+    }
+}
