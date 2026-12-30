@@ -1989,21 +1989,43 @@ fn route_lock_contention_holds_send_now_and_allows_automatic_retry() {
             let queue = hub.session_queue(THREAD);
             assert_eq!(queue[0].delivery_state, crate::QueuedDeliveryState::Pending);
             assert_eq!(
+                queue[0].hold_reason.as_deref(),
+                Some("route_registration_busy")
+            );
+            assert_eq!(queue[0].refusal_reason, None);
+            assert_eq!(
                 queue[0].delivery_error.as_deref(),
                 Some(Refusal::RouteBusy.to_string().as_str())
             );
+            assert!(!hub.is_composer_held_prompt(THREAD, item));
         } else {
             let response = send_queued_now(&hub, item);
-            assert_eq!(response["delivery_stage"], "refused", "{response}");
-            assert_eq!(response["refusal_reason"], "route_registration_busy");
+            assert_eq!(response["delivery_stage"], "held", "{response}");
             assert_eq!(
-                response["queue"][0]["refusal_reason"],
-                "route_registration_busy"
+                response["hold_reason"], "route_registration_busy",
+                "{response}"
+            );
+            assert!(response.get("refusal_reason").is_none(), "{response}");
+            assert_eq!(
+                response["queue"][0]["delivery_state"], "pending",
+                "{response}"
             );
             assert_eq!(
-                hub.session_queue(THREAD)[0].delivery_state,
-                crate::QueuedDeliveryState::Refused
+                response["queue"][0]["hold_reason"], "route_registration_busy",
+                "{response}"
             );
+            assert!(
+                response["queue"][0].get("refusal_reason").is_none(),
+                "{response}"
+            );
+            let queue = hub.session_queue(THREAD);
+            assert_eq!(queue[0].delivery_state, crate::QueuedDeliveryState::Pending);
+            assert_eq!(
+                queue[0].hold_reason.as_deref(),
+                Some("route_registration_busy")
+            );
+            assert_eq!(queue[0].refusal_reason, None);
+            assert!(!hub.is_composer_held_prompt(THREAD, item));
         }
         let observation = observe(&hub);
         assert!(observation.available);
@@ -2011,7 +2033,7 @@ fn route_lock_contention_holds_send_now_and_allows_automatic_retry() {
         assert_fixture_idle(&listener);
 
         drop(lock);
-        let server = auto_drain.then(|| {
+        let server = {
             let listener = listener.try_clone().unwrap();
             listener.set_nonblocking(false).unwrap();
             std::thread::spawn(move || {
@@ -2019,18 +2041,365 @@ fn route_lock_contention_holds_send_now_and_allows_automatic_retry() {
                     Some(crate::tests::codex_queue_add_ack(params))
                 });
             })
+        };
+        crate::api::drain_ready_session_queues(&hub);
+        assert!(hub.session_queue(THREAD).is_empty());
+        server.join().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_fixture_idle(&listener);
+    }
+}
+
+#[test]
+fn codex_queued_send_now_under_route_lock_preserves_fifo_attachments_and_drains_once() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    install_route(&hub, THREAD, Uuid::now_v7());
+    crate::discovery::note_route_file_scan(hub.route_files(), Instant::now());
+    hub.mark_session_in_flight_from_turns(THREAD, &[]);
+
+    let enqueue_with_attachment = |prompt: &str, name: &str| {
+        handle_http_request(
+            &hub,
+            &HttpRequest::new("POST", format!("/api/v1/sessions/{THREAD}/prompt"))
+                .with_header("Authorization", format!("Bearer {OWNER}"))
+                .with_json_body(&json!({
+                    "prompt": prompt,
+                    "send_now": false,
+                    "attachments": [{"name": name, "data_base64": "aGVsbG8="}],
+                })),
+        )
+        .json_value()
+        .unwrap()
+    };
+
+    let first = enqueue_with_attachment("first queued prompt", "first.txt");
+    let second = enqueue_with_attachment("second queued prompt", "second.txt");
+    let first_id = first["prompt_id"].as_str().unwrap().to_owned();
+    let second_id = second["prompt_id"].as_str().unwrap().to_owned();
+    let before = hub.session_queue(THREAD);
+    assert_eq!(before.len(), 2);
+    assert_eq!(before[0].id, first_id);
+    assert_eq!(before[1].id, second_id);
+    assert_eq!(before[0].attachments.len(), 1);
+    assert_eq!(before[1].attachments.len(), 1);
+    let first_attachment_path = PathBuf::from(&before[0].attachments[0].path);
+    let second_attachment_path = PathBuf::from(&before[1].attachments[0].path);
+    assert!(first_attachment_path.exists());
+    assert!(second_attachment_path.exists());
+
+    let (_socket, listener) = queue_listener(&tmp);
+    let lock = RouteTable::lock_registration_file(&hub.route_files().primary()).unwrap();
+    let held = send_queued_now(&hub, &first_id);
+    assert_eq!(held["delivery_stage"], "held", "{held}");
+    assert_eq!(held["hold_reason"], "route_registration_busy", "{held}");
+    assert!(held.get("refusal_reason").is_none(), "{held}");
+    assert_eq!(held["delivered"], false, "{held}");
+    assert_fixture_idle(&listener);
+
+    let after_hold = hub.session_queue(THREAD);
+    assert_eq!(after_hold.len(), 2);
+    assert_eq!(after_hold[0].id, first_id);
+    assert_eq!(after_hold[1].id, second_id);
+    assert_eq!(
+        after_hold[0].delivery_state,
+        crate::QueuedDeliveryState::Pending
+    );
+    assert_eq!(
+        after_hold[0].hold_reason.as_deref(),
+        Some("route_registration_busy")
+    );
+    assert_eq!(after_hold[0].refusal_reason, None);
+    assert_eq!(after_hold[0].attachments, before[0].attachments);
+    assert_eq!(after_hold[1].attachments, before[1].attachments);
+    assert_eq!(after_hold[0].effective_body, before[0].effective_body);
+    assert_eq!(after_hold[1].effective_body, before[1].effective_body);
+    assert!(first_attachment_path.exists());
+    assert!(second_attachment_path.exists());
+    assert!(!hub.is_composer_held_prompt(THREAD, &first_id));
+
+    drop(lock);
+    hub.clear_session_in_flight(THREAD);
+
+    let drain_one = |expected_prompt: &'static str, expected_attachment: &'static str| {
+        let peer = listener.try_clone().unwrap();
+        peer.set_nonblocking(false).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut captured = None;
+            serve_queue_add(peer, THREAD, |params| {
+                captured = Some(params.to_string());
+                Some(crate::tests::codex_queue_add_ack(params))
+            });
+            captured.unwrap()
         });
         crate::api::drain_ready_session_queues(&hub);
-        if auto_drain {
-            assert!(hub.session_queue(THREAD).is_empty());
-            server.unwrap().join().unwrap();
-        } else {
-            assert_eq!(hub.session_queue(THREAD)[0].id, item);
+        let payload = server.join().unwrap();
+        assert!(payload.contains(expected_prompt), "{payload}");
+        assert!(payload.contains(expected_attachment), "{payload}");
+    };
+
+    drain_one("first queued prompt", "first.txt");
+    let remaining = hub.session_queue(THREAD);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, second_id);
+
+    hub.clear_session_in_flight(THREAD);
+    drain_one("second queued prompt", "second.txt");
+    assert!(hub.session_queue(THREAD).is_empty());
+    hub.clear_session_in_flight(THREAD);
+    crate::api::drain_ready_session_queues(&hub);
+    assert_fixture_idle(&listener);
+
+    // A second Send Now after the route lock drops also delivers cleanly once.
+    hub.mark_session_in_flight_from_turns(THREAD, &[]);
+    let third = enqueue_with_attachment("third queued prompt", "third.txt");
+    let third_id = third["prompt_id"].as_str().unwrap().to_owned();
+    let lock = RouteTable::lock_registration_file(&hub.route_files().primary()).unwrap();
+    let held_again = send_queued_now(&hub, &third_id);
+    assert_eq!(held_again["delivery_stage"], "held", "{held_again}");
+    assert_eq!(
+        held_again["hold_reason"], "route_registration_busy",
+        "{held_again}"
+    );
+    assert_fixture_idle(&listener);
+    drop(lock);
+
+    let peer = listener.try_clone().unwrap();
+    peer.set_nonblocking(false).unwrap();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = peer.accept().unwrap();
+        let mut steered = None;
+        let methods = crate::tests::serve_mock_codex_control(stream, |request| {
+            Some(match request["method"].as_str().unwrap() {
+                "initialize" => json!({}),
+                "thread/read" => json!({"thread":{
+                    "id": THREAD, "status": {"type": "active"}, "canAcceptDirectInput": true
+                }}),
+                "thread/turns/list" => json!({
+                    "data": [{"id": "turn-1", "status": "inProgress", "items": [], "itemsView": "notLoaded"}],
+                    "nextCursor": null, "backwardsCursor": null
+                }),
+                "turn/steer" => {
+                    steered = Some(request["params"].to_string());
+                    json!({"turnId": "turn-1"})
+                }
+                method => panic!("unexpected Codex method {method}"),
+            })
+        });
+        assert_eq!(
+            methods,
+            [
+                "initialize",
+                "initialized",
+                "thread/read",
+                "thread/turns/list",
+                "turn/steer"
+            ]
+        );
+        steered.unwrap()
+    });
+    let sent = send_queued_now(&hub, &third_id);
+    assert_eq!(sent["delivered"], true, "{sent}");
+    assert_eq!(sent["delivery_stage"], "app_server_accepted", "{sent}");
+    let steered = server.join().unwrap();
+    assert!(steered.contains("third queued prompt"), "{steered}");
+    assert!(steered.contains("third.txt"), "{steered}");
+    assert!(hub.session_queue(THREAD).is_empty());
+    listener.set_nonblocking(true).unwrap();
+    assert_fixture_idle(&listener);
+}
+
+#[test]
+fn codex_send_now_absorbs_brief_transient_store_and_fence_contention() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for hold_fence in [false, true] {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        install_route(&hub, THREAD, Uuid::now_v7());
+        crate::discovery::note_route_file_scan(hub.route_files(), Instant::now());
+        hub.mark_session_in_flight_from_turns(THREAD, &[]);
+        let admission = post(&hub, THREAD, false, false);
+        let item = admission["queue"][0]["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{admission}"));
+
+        let (_socket, listener) = queue_listener(&tmp);
+        let peer = listener.try_clone().unwrap();
+        peer.set_nonblocking(false).unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = peer.accept().unwrap();
+            let methods = crate::tests::serve_mock_codex_control(stream, |request| {
+                Some(match request["method"].as_str().unwrap() {
+                    "initialize" => json!({}),
+                    "thread/read" => json!({"thread":{
+                        "id": THREAD, "status": {"type": "active"}, "canAcceptDirectInput": true
+                    }}),
+                    "thread/turns/list" => json!({
+                        "data": [{"id": "turn-1", "status": "inProgress", "items": [], "itemsView": "notLoaded"}],
+                        "nextCursor": null, "backwardsCursor": null
+                    }),
+                    "turn/steer" => json!({"turnId": "turn-1"}),
+                    method => panic!("unexpected Codex method {method}"),
+                })
+            });
             assert_eq!(
-                hub.session_queue(THREAD)[0].delivery_state,
-                crate::QueuedDeliveryState::Refused
+                methods,
+                [
+                    "initialize",
+                    "initialized",
+                    "thread/read",
+                    "thread/turns/list",
+                    "turn/steer"
+                ]
             );
+        });
+
+        let holder_handle = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let holder_slot = holder_handle.clone();
+        let holder_hub = hub.clone();
+        crate::api::before_next_prompt_dispatch(move || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                if hold_fence {
+                    let mut env = api::lifecycle_env(&holder_hub);
+                    env.runtime = &lifecycle::TmuxRuntime;
+                    lifecycle::with_lifecycle_fence(&env, "seat", "prepare", |_| {
+                        tx.send(()).unwrap();
+                        std::thread::sleep(Duration::from_millis(30));
+                        Ok(())
+                    })
+                    .unwrap();
+                } else {
+                    let store = holder_hub.open_store().unwrap();
+                    tx.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(30));
+                    drop(store);
+                }
+            });
+            rx.recv().unwrap();
+            *holder_slot.lock().unwrap() = Some(handle);
+        });
+
+        let response = send_queued_now(&hub, item);
+        if let Some(handle) = holder_handle.lock().unwrap().take() {
+            handle.join().unwrap();
         }
+        assert_eq!(
+            response["delivered"], true,
+            "hold_fence={hold_fence}: {response}"
+        );
+        assert_eq!(
+            response["delivery_stage"], "app_server_accepted",
+            "hold_fence={hold_fence}: {response}"
+        );
+        assert!(hub.session_queue(THREAD).is_empty());
+        server.join().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_fixture_idle(&listener);
+    }
+}
+
+#[test]
+fn codex_transient_held_prompt_refuses_after_registration_replacement_or_tombstone() {
+    #[derive(Clone, Copy)]
+    enum Replacement {
+        Generation,
+        DecommissionedRecord,
+        DecommissionedTombstoneFile,
+    }
+
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (replacement, send_now) in [
+        (Replacement::Generation, false),
+        (Replacement::Generation, true),
+        (Replacement::DecommissionedRecord, false),
+        (Replacement::DecommissionedRecord, true),
+        (Replacement::DecommissionedTombstoneFile, false),
+        (Replacement::DecommissionedTombstoneFile, true),
+    ] {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        let original_gen = Uuid::now_v7();
+        install_route(&hub, THREAD, original_gen);
+        crate::discovery::note_route_file_scan(hub.route_files(), Instant::now());
+        hub.mark_session_in_flight_from_turns(THREAD, &[]);
+        let admission = post(&hub, THREAD, false, false);
+        let item = admission["queue"][0]["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{admission}"));
+        hub.clear_session_in_flight(THREAD);
+
+        let (_socket, listener) = queue_listener(&tmp);
+        let lock = RouteTable::lock_registration_file(&hub.route_files().primary()).unwrap();
+        let held = send_queued_now(&hub, item);
+        assert_eq!(held["delivery_stage"], "held", "{held}");
+        assert_eq!(held["hold_reason"], "route_registration_busy", "{held}");
+        assert_eq!(
+            hub.session_queue(THREAD)[0].delivery_state,
+            crate::QueuedDeliveryState::Pending
+        );
+        drop(lock);
+
+        match replacement {
+            Replacement::Generation => {
+                install_route(&hub, THREAD, Uuid::now_v7());
+            }
+            Replacement::DecommissionedRecord => {
+                let mut record = hosted_record(THREAD, original_gen);
+                record.status = lifecycle::STATUS_DECOMMISSIONED.into();
+                record.runtime_spawned = false;
+                record.hydration_generation = None;
+                record.tombstone_ids.push(THREAD.into());
+                save_record(&hub, &record);
+            }
+            Replacement::DecommissionedTombstoneFile => {
+                fl_wire::identity::ensure_decommissioned_session_id(
+                    hub.config.home_override.as_deref(),
+                    THREAD,
+                )
+                .unwrap();
+            }
+        }
+
+        if send_now {
+            let response = send_queued_now(&hub, item);
+            assert_eq!(response["delivery_stage"], "refused", "{response}");
+            assert_eq!(response["failure_stage"], "Route", "{response}");
+            let rows = hub.session_queue(THREAD);
+            assert_eq!(rows[0].id, item);
+            assert_eq!(rows[0].delivery_state, crate::QueuedDeliveryState::Refused);
+            assert_eq!(rows[0].hold_reason, None);
+        } else {
+            crate::api::drain_ready_session_queues(&hub);
+            let rows = hub.session_queue(THREAD);
+            assert_eq!(rows[0].id, item);
+            if matches!(replacement, Replacement::DecommissionedTombstoneFile) {
+                // Auto-drain skips tombstoned thread queues without replaying;
+                // Send Now still refuses permanently with zero bytes sent.
+                let response = send_queued_now(&hub, item);
+                assert_eq!(response["delivery_stage"], "refused", "{response}");
+                assert_eq!(
+                    hub.session_queue(THREAD)[0].delivery_state,
+                    crate::QueuedDeliveryState::Refused
+                );
+            } else {
+                assert_eq!(rows[0].delivery_state, crate::QueuedDeliveryState::Refused);
+                assert_eq!(rows[0].hold_reason, None);
+                assert!(
+                    rows[0]
+                        .delivery_error
+                        .as_deref()
+                        .is_some_and(|err| err.contains(&Refusal::Route.to_string())),
+                    "{rows:?}"
+                );
+            }
+        }
+        assert_fixture_idle(&listener);
+        assert!(observe(&hub).snapshot.is_none());
+        // Never replayed on later drain ticks.
+        crate::api::drain_ready_session_queues(&hub);
+        assert_fixture_idle(&listener);
     }
 }
 
@@ -3642,10 +4011,17 @@ fn workspace_admission_retries_only_automatic_drain_on_lock_contention() {
 
         let (_socket, listener) = queue_listener(&tmp);
 
+        let retries = matches!(fence, Fence::Locked);
         if send_now {
             let response = send_queued_now(&hub, item);
-            assert_eq!(response["delivery_stage"], "refused", "{response}");
-            assert_eq!(response["refusal_reason"], "codex_journal_unavailable");
+            if retries {
+                assert_eq!(response["delivery_stage"], "held", "{response}");
+                assert_eq!(response["hold_reason"], "workspace_busy", "{response}");
+                assert!(response.get("refusal_reason").is_none(), "{response}");
+            } else {
+                assert_eq!(response["delivery_stage"], "refused", "{response}");
+                assert_eq!(response["refusal_reason"], "codex_journal_unavailable");
+            }
         } else {
             crate::api::drain_ready_session_queues(&hub);
         }
@@ -3655,7 +4031,6 @@ fn workspace_admission_retries_only_automatic_drain_on_lock_contention() {
         assert!(blocked.snapshot.unwrap().pending.is_empty());
         let rows = hub.session_queue(THREAD);
         assert_eq!(rows[0].id, item);
-        let retries = matches!(fence, Fence::Locked) && !send_now;
         assert_eq!(
             rows[0].delivery_state,
             if retries {
@@ -3664,6 +4039,16 @@ fn workspace_admission_retries_only_automatic_drain_on_lock_contention() {
                 crate::QueuedDeliveryState::Refused
             }
         );
+        if retries {
+            assert_eq!(rows[0].hold_reason.as_deref(), Some("workspace_busy"));
+            assert_eq!(rows[0].refusal_reason, None);
+            assert!(!hub.is_composer_held_prompt(THREAD, item));
+        } else {
+            assert_eq!(
+                rows[0].refusal_reason.as_deref(),
+                Some("codex_journal_unavailable")
+            );
+        }
         match fence {
             Fence::Locked => drop(exclusive),
             Fence::CorruptJournal => {

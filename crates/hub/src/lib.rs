@@ -408,6 +408,10 @@ enum QueuedPromptCompletion {
     Delivered,
     NotConnected(String),
     Held(String),
+    DeferredBusy {
+        error: String,
+        hold_reason: &'static str,
+    },
     Unconfirmed(String),
 }
 
@@ -790,7 +794,12 @@ impl QueuedOperatorPrompt {
         match self.delivery_state {
             QueuedDeliveryState::Pending => {
                 self.refuse(PARKED_PROMPT_REPLACED.into(), Some("session_replaced"));
-                api::operator_prompt_delivery_log(&self.id, "refused", "session_replaced");
+                api::operator_prompt_delivery_log(
+                    self.persona.as_deref().unwrap_or(&self.session_id),
+                    &self.id,
+                    "refused",
+                    "session_replaced",
+                );
                 true
             }
             QueuedDeliveryState::Sending => {
@@ -2271,6 +2280,20 @@ impl HubState {
         )
     }
 
+    pub(crate) fn finish_transient_busy_queued_prompt(
+        &self,
+        session_key: &str,
+        prompt_id: &str,
+        error: String,
+        hold_reason: &'static str,
+    ) -> Vec<QueuedOperatorPrompt> {
+        self.complete_queued_prompt(
+            session_key,
+            prompt_id,
+            QueuedPromptCompletion::DeferredBusy { error, hold_reason },
+        )
+    }
+
     fn complete_queued_prompt(
         &self,
         session_key: &str,
@@ -2281,6 +2304,7 @@ impl HubState {
         let Some(queue) = guard.queues.get_mut(session_key) else {
             return Vec::new();
         };
+        let is_deferred_busy = matches!(completion, QueuedPromptCompletion::DeferredBusy { .. });
         let mut finished_ok = false;
         let mut original = None;
         if let Some(pos) = queue
@@ -2300,6 +2324,16 @@ impl HubState {
                 QueuedPromptCompletion::Held(error) => {
                     queue[pos].hold(error);
                 }
+                QueuedPromptCompletion::DeferredBusy { error, hold_reason } => {
+                    let item = &mut queue[pos];
+                    item.delivery_state = QueuedDeliveryState::Pending;
+                    item.delivery_error = Some(error);
+                    item.hold_reason = Some(hold_reason.to_owned());
+                    item.refusal_reason = None;
+                    item.failure_stage = None;
+                    item.codex_thread_unavailable = None;
+                    item.retries_exhausted = false;
+                }
                 QueuedPromptCompletion::Unconfirmed(error) => {
                     queue[pos].mark_unconfirmed();
                     queue[pos].delivery_error = Some(error);
@@ -2307,13 +2341,17 @@ impl HubState {
                 }
             }
         }
-        let composer_held = queue.iter().find(|q| {
-            q.id == prompt_id
-                && q.delivery_state == QueuedDeliveryState::Pending
-                && q.delivery_error
-                    .as_deref()
-                    .is_some_and(is_composer_occupied_error)
-        });
+        let composer_held = (!is_deferred_busy)
+            .then(|| {
+                queue.iter().find(|q| {
+                    q.id == prompt_id
+                        && q.delivery_state == QueuedDeliveryState::Pending
+                        && q.delivery_error
+                            .as_deref()
+                            .is_some_and(is_composer_occupied_error)
+                })
+            })
+            .flatten();
         let busy_hold = composer_held.map(QueuedOperatorPrompt::is_busy_hold);
         let out = queue.clone();
         if finished_ok {
