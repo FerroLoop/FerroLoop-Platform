@@ -16,6 +16,7 @@ const OWNER: &str = "owner-tok-secret";
 const PEER: &str = "peer-tok-secret";
 
 fn hub(tmp: &TempDir) -> HubState {
+    crate::tests::private_workspace(tmp);
     HubState::new(HubServerConfig {
         listen: "127.0.0.1:0".into(),
         store_path: tmp.path().join("store.redb"),

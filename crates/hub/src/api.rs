@@ -5989,6 +5989,9 @@ fn handle_dynamic_api_routes(
                 return HttpResponse::json(200, body);
             }
             ("GET", "queue") => {
+                if !state.queue_available() {
+                    return queue_unavailable(&session_id);
+                }
                 if let Ok((vendor, persona)) = fl_wire::identity::parse_hosted_identity(&session_id)
                     && vendor == ANTIGRAVITY_VENDOR
                 {
@@ -7750,6 +7753,9 @@ pub fn drain_ready_session_queues(state: &HubState) {
 }
 
 fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
+    if !state.queue_available() {
+        return;
+    }
     let keys = state.queued_session_keys();
     if keys.is_empty() {
         return;
@@ -7765,6 +7771,12 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
         // Keep the discovered path across the dispatch: if the file disappears before
         // the post-send observation, it is unknown rather than a new empty transcript.
         let head = state.session_queue(&session_id).into_iter().next();
+        if head
+            .as_ref()
+            .is_some_and(crate::QueuedOperatorPrompt::is_recovered)
+        {
+            continue;
+        }
         if head
             .as_ref()
             .and_then(|item| item.intended_codex_thread_id.as_deref())
@@ -8010,6 +8022,15 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                 Some(&mut claim),
             );
             let completed_queue = complete_operator_queue_item(state, &item, &delivery_res, true);
+            if !state.queue_available() {
+                // Drop the unfinished claim with its uncertainty intact.
+                state.broadcast(
+                    "session",
+                    "queue_updated",
+                    json!({"session_id": item.session_id}),
+                );
+                return;
+            }
             #[cfg(test)]
             AFTER_QUEUE_FINISH.with(|hook| {
                 if let Some(f) = hook.borrow_mut().take() {
@@ -8233,6 +8254,9 @@ fn handle_post_queued_prompt_send_now(
         false,
     );
     let Some((item, mut claim)) = claimed else {
+        if !state.queue_available() {
+            return queue_unavailable(&canonical_id);
+        }
         let draft_persona = queue_view_persona(raw_session_id, target_persona.as_deref());
         if authority.is_owner()
             && state
@@ -8305,6 +8329,18 @@ fn handle_post_queued_prompt_send_now(
             | OperatorPromptError::Steer(CodexSteerError::Refused { .. }))
     ) || matches!(&delivery_res, Err(OperatorPromptError::Push(PushError::NotConnected(message) | PushError::Failed(message))) if message.contains("re-register and resubmit"));
     let completed_queue = complete_operator_queue_item(state, &item, &delivery_res, false);
+    if !state.queue_available() {
+        return HttpResponse::json(
+            503,
+            json!({
+                "session_id": canonical_id,
+                "prompt_id": item.id,
+                "error": "Queue settlement failed. Check the original conversation before taking action.",
+                "code": "queue_settlement_unconfirmed",
+                "delivery_unconfirmed": true,
+            }),
+        );
+    }
     // Owner Send Now can renew the bounded retry budget of an exact held target.
     if !refused && state.is_composer_held_prompt(&queue_key, prompt_id) {
         state.reset_composer_hold_probe(prompt_id, stamp::now().unix_millis() as i64);
@@ -8448,6 +8484,9 @@ fn handle_patch_queued_prompt(
         return oversized_queued_prompt_refusal(&canonical_id);
     };
     let Some((item, queue)) = updated else {
+        if !state.queue_available() {
+            return queue_unavailable(&canonical_id);
+        }
         return HttpResponse::json(404, json!({ "error": "queued prompt not found" }));
     };
 
@@ -8517,6 +8556,9 @@ fn handle_delete_queued_prompt(
             .map(|(item, queue)| (item, Some(queue)))
     });
     let Some((item, queue)) = removed else {
+        if !state.queue_available() {
+            return queue_unavailable(&canonical_id);
+        }
         return HttpResponse::json(404, json!({ "error": "queued prompt not found" }));
     };
 
@@ -8582,8 +8624,18 @@ fn handle_delete_queued_prompt(
     HttpResponse::json(200, response)
 }
 
+fn queue_unavailable(session: &str) -> HttpResponse {
+    operator_prompt_refusal(
+        session,
+        503,
+        "queue_unavailable",
+        "Prompt queue storage is unavailable. Check the original conversation and restore the queue before retrying.",
+    )
+}
+
 fn direct_prompt_queue_refusal(session: &str, error: crate::DirectQueueRefusal) -> HttpResponse {
     match error {
+        crate::DirectQueueRefusal::Unavailable => queue_unavailable(session),
         crate::DirectQueueRefusal::PromptTooLarge => oversized_queued_prompt_refusal(session),
         crate::DirectQueueRefusal::Codex(refusal) => {
             operator_prompt_refusal(session, 409, refusal.code(), &refusal.to_string())
@@ -9254,9 +9306,15 @@ fn handle_post_session_prompt(
             cleanup_undelivered_attachments();
             return oversized_queued_prompt_refusal(&canonical_session_id);
         }
-        let (item, queue) = claim.park_claude_prompt(input, reason.clone(), stream.clone());
+        let parked = claim.park_claude_prompt(input, reason.clone(), stream.clone());
         claim.finish();
-        return operator_prompt_queued(state, &item, &queue, None);
+        return match parked {
+            Ok((item, queue)) => operator_prompt_queued(state, &item, &queue, None),
+            Err(error) => {
+                cleanup_undelivered_attachments();
+                direct_prompt_queue_refusal(&canonical_session_id, error)
+            }
+        };
     }
     let codex_tracked = codex_evidence.handle_prompt_flight(
         state,
@@ -17265,6 +17323,7 @@ default_target = "session:{native}"
     fn antigravity_hosted_alias_reads_wire_registration_before_discovery_expires() {
         const CHILD: &str = "FL_TEST_AGY_ALIAS_WARM_DISCOVERY";
         let tmp = TempDir::new().unwrap();
+        crate::tests::private_workspace(&tmp);
         if std::env::var_os(CHILD).is_none() {
             // Keep the shared cache and default home/runtime isolated from other tests.
             let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -19526,6 +19585,7 @@ mod claude_registration_binding_tests {
         ClaudeRegistrationBinding,
     ) {
         let tmp = tempfile::tempdir().unwrap();
+        crate::tests::private_workspace(&tmp);
         let path = tmp.path().join("routes.json");
         let pid = std::process::id();
         let entry = RouteEntry {

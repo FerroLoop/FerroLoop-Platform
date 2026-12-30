@@ -1,0 +1,268 @@
+use crate::{HubServerConfig, HubState, QueuedDeliveryState};
+use tempfile::TempDir;
+
+fn hub(dir: &TempDir) -> HubState {
+    crate::tests::private_workspace(dir);
+    HubState::new(HubServerConfig {
+        store_path: dir.path().join("state.redb"),
+        home_override: Some(dir.path().to_owned()),
+        ..Default::default()
+    })
+}
+
+fn enqueue(hub: &HubState, key: &str, body: &str) -> String {
+    hub.enqueue_session_prompt(
+        key,
+        Some("ada".into()),
+        body.into(),
+        body.into(),
+        "owner".into(),
+        vec![],
+    )
+    .0
+    .id
+}
+
+#[test]
+fn restart_preserves_fifo_edits_and_cancellation_without_recreating_authority() {
+    let dir = TempDir::new().unwrap();
+    let state = hub(&dir);
+    let first = enqueue(&state, "native", "one");
+    let second = enqueue(&state, "legacy", "two");
+    let removed = enqueue(&state, "native", "three");
+    state
+        .update_queued_prompt("native", &first, "edited".into())
+        .ok()
+        .flatten()
+        .unwrap();
+    state.remove_queued_prompt("native", &removed).unwrap();
+    drop(state);
+    let restarted = hub(&dir);
+    let view = restarted.codex_queue_view("native", "legacy");
+    assert_eq!(view.queue.len(), 2);
+    assert_eq!((&view.queue[0].id, &view.queue[1].id), (&first, &second));
+    assert_eq!(view.queue[0].effective_body, "edited");
+    for item in &view.queue {
+        assert!(!item.admitted_current);
+        assert_eq!(item.delivery_state, QueuedDeliveryState::Refused);
+        assert!(item.retained_as_draft);
+        assert!(
+            item.codex_registration.is_none()
+                && item.claude_binding.is_none()
+                && item.antigravity_target.is_none()
+        );
+        for automatic in [false, true] {
+            assert!(
+                restarted
+                    .claim_queued_for_dispatch(
+                        &item.session_id,
+                        &item.session_id,
+                        &item.id,
+                        automatic
+                    )
+                    .is_none()
+            );
+        }
+    }
+    restarted.remove_queued_prompt("native", &first).unwrap();
+    drop(restarted);
+    let twice = hub(&dir);
+    assert!(twice.session_queue("native").is_empty());
+    assert_eq!(twice.session_queue("legacy").len(), 1);
+}
+
+#[test]
+fn interrupted_claim_is_unconfirmed_and_never_replayed_after_restart() {
+    let dir = TempDir::new().unwrap();
+    let state = hub(&dir);
+    let id = enqueue(&state, "native", "only once");
+    // Simulate abrupt exit after the claim and before any completion or unwind.
+    state
+        .claim_queued_prompt_aliases("native", "native", &id)
+        .unwrap();
+    drop(state);
+    let restarted = hub(&dir);
+    let queue = restarted.session_queue("native");
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].delivery_state, QueuedDeliveryState::Unconfirmed);
+    assert!(restarted.session_in_flight_unconfirmed("native"));
+    assert!(
+        restarted
+            .claim_queued_for_dispatch("native", "native", &id, false)
+            .is_none()
+    );
+    restarted.remove_queued_prompt("native", &id).unwrap();
+    drop(restarted);
+    assert!(hub(&dir).session_queue("native").is_empty());
+}
+
+#[test]
+fn successful_settlement_does_not_resurrect_on_restart() {
+    let dir = TempDir::new().unwrap();
+    let state = hub(&dir);
+    let id = enqueue(&state, "native", "done");
+    let (_, claim) = state
+        .claim_queued_for_dispatch("native", "native", &id, true)
+        .unwrap();
+    state.finish_queued_prompt("native", &id, Ok(()));
+    claim.finish();
+    drop(state);
+    assert!(hub(&dir).session_queue("native").is_empty());
+}
+
+#[test]
+fn unavailable_queue_never_accepts_new_work_or_dispatches() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("state.fls.operator-queue"), b"occupied").unwrap();
+    let state = hub(&dir);
+    assert!(
+        state
+            .try_enqueue_session_prompt(
+                "native",
+                None,
+                "one".into(),
+                "one".into(),
+                "owner".into(),
+                vec![]
+            )
+            .is_none()
+    );
+    assert!(state.session_queue("native").is_empty());
+}
+
+fn input(vendor: &str) -> crate::DirectPromptInput {
+    crate::DirectPromptInput {
+        queue_target: None,
+        claude_terminal: vendor == "claude",
+        claude_binding: None,
+        intended_vendor: Some(vendor.into()),
+        intended_codex_thread_id: None,
+        codex_registration: None,
+        persona: Some("ada".into()),
+        prompt: "review me".into(),
+        effective_body: "review me".into(),
+        by: "owner".into(),
+        attachments: vec![crate::SavedPromptAttachment {
+            name: "review.txt".into(),
+            path: "/fixture/review.txt".into(),
+            url: "/attachments/review.txt".into(),
+            media_type: "text/plain".into(),
+        }],
+    }
+}
+
+#[test]
+fn busy_admission_returns_a_held_draft_with_its_exact_native_id_and_original_alias() {
+    for vendor in ["codex", "claude", "antigravity"] {
+        let dir = TempDir::new().unwrap();
+        let state = hub(&dir);
+        let alias = format!("{vendor}:ada");
+        let id = match state.admit_direct_prompt("original", &alias, false, true, input(vendor)) {
+            crate::DirectPromptDecision::Queued(row, _) => row.id,
+            _ => panic!("busy submission must queue"),
+        };
+        drop(state);
+        let state = hub(&dir);
+        let row = state.session_queue("original").pop().unwrap();
+        assert_eq!(row.id, id);
+        assert_eq!(row.session_id, "original");
+        assert_eq!(row.intended_vendor.as_deref(), Some(vendor));
+        assert_eq!(row.attachments[0].name, "review.txt");
+        assert_eq!(row.refusal_reason.as_deref(), Some("hub_restarted"));
+        assert!(matches!(
+            state.admit_direct_prompt("replacement", &alias, false, false, input(vendor)),
+            crate::DirectPromptDecision::FencedAlias(key) if key == "original"
+        ));
+        assert!(state.session_queue("replacement").is_empty());
+        assert!(state.remove_queued_prompt("original", &id).is_some());
+    }
+}
+
+#[test]
+fn failed_claim_or_settlement_keeps_the_previous_snapshot_without_replay() {
+    for before_transport in [true, false] {
+        let dir = TempDir::new().unwrap();
+        let state = hub(&dir);
+        let id = enqueue(&state, "native", "one");
+        let journal = dir.path().join("state.fls.operator-queue");
+        let disrupt = || std::fs::create_dir(journal.join("write.tmp")).unwrap();
+        if before_transport {
+            disrupt();
+            assert!(
+                state
+                    .claim_queued_for_dispatch("native", "native", &id, true)
+                    .is_none()
+            );
+            assert_eq!(
+                state.session_queue("native")[0].delivery_state,
+                QueuedDeliveryState::Pending
+            );
+        } else {
+            let (_, claim) = state
+                .claim_queued_for_dispatch("native", "native", &id, true)
+                .unwrap();
+            disrupt();
+            let rows = state.finish_queued_prompt("native", &id, Ok(()));
+            claim.finish();
+            assert_eq!(rows[0].delivery_state, QueuedDeliveryState::Unconfirmed);
+        }
+        assert!(!state.queue_available());
+        assert!(state.remove_queued_prompt("native", &id).is_none());
+        drop(state);
+        std::fs::remove_dir(journal.join("write.tmp")).unwrap();
+        let restarted = hub(&dir);
+        assert_eq!(
+            restarted.session_queue("native")[0].delivery_state,
+            if before_transport {
+                QueuedDeliveryState::Refused
+            } else {
+                QueuedDeliveryState::Unconfirmed
+            }
+        );
+        assert!(
+            restarted
+                .claim_queued_for_dispatch("native", "native", &id, false)
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn competing_writer_or_duplicate_image_cannot_replace_accepted_work() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let state = hub(&dir);
+    let stale = hub(&dir);
+    let id = enqueue(&state, "native", "one");
+    let queue = dir.path().join("state.fls.operator-queue/queue.json");
+    assert_eq!(
+        std::fs::metadata(&queue).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let original = std::fs::read(&queue).unwrap();
+    assert!(
+        stale
+            .try_enqueue_session_prompt(
+                "other",
+                None,
+                "two".into(),
+                "two".into(),
+                "owner".into(),
+                vec![]
+            )
+            .is_none()
+    );
+    assert!(!hub(&dir).queue_available());
+    assert_eq!(std::fs::read(&queue).unwrap(), original);
+    drop(state);
+    let mut image: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    let mut duplicate = image["rows"][0].clone();
+    assert_eq!(duplicate["item"]["id"], id);
+    duplicate["seq"] = 2.into();
+    image["next_seq"] = 2.into();
+    image["rows"].as_array_mut().unwrap().push(duplicate);
+    std::fs::write(&queue, serde_json::to_vec(&image).unwrap()).unwrap();
+    let invalid = hub(&dir);
+    assert!(!invalid.queue_available());
+    assert!(invalid.session_queue("native").is_empty());
+}

@@ -146,6 +146,9 @@ pub struct QueuedOperatorPrompt {
     pub id: String,
     #[serde(skip)]
     admission_seq: u64,
+    /// Restart-only negative evidence. These aliases never authorize delivery.
+    #[serde(skip)]
+    recovery_aliases: BTreeSet<String>,
     pub session_id: String,
     /// Captured at admission; persona rediscovery must never retarget an explicit Codex send.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -410,6 +413,7 @@ enum QueuedPromptCompletion {
 
 #[derive(Debug, Default)]
 struct PromptQueueState {
+    journal: workspace_journal::prompt_queue::QueueJournal,
     queues: BTreeMap<String, Vec<QueuedOperatorPrompt>>,
     /// Owner-only recovery drafts, separate from the queue and its delivery fences.
     refused_claude_drafts: BTreeMap<String, (QueuedOperatorPrompt, Instant)>,
@@ -591,7 +595,7 @@ impl SessionDispatchGuard<'_> {
         input: DirectPromptInput,
         reason: String,
         stream: fl_host_proto::StreamId,
-    ) -> (QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>) {
+    ) -> Result<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>), DirectQueueRefusal> {
         let mut queues = self
             .state
             .prompt_queues
@@ -613,7 +617,7 @@ impl SessionDispatchGuard<'_> {
         queue.insert(0, item.clone());
         let snapshot = queue.clone();
         queues.archive_refused_claude_drafts(&self.canonical);
-        (item, snapshot)
+        queues.commit_admission((item, snapshot))
     }
 
     pub(crate) fn begin_claude_dispatch(&mut self) {
@@ -737,12 +741,21 @@ pub(crate) enum DirectPromptDecision<'a> {
 }
 
 pub(crate) enum DirectQueueRefusal {
+    Unavailable,
     Full { refused_drafts_hold_room: bool },
     PromptTooLarge,
     Codex(prompt_delivery::Refusal),
 }
 
 impl QueuedOperatorPrompt {
+    fn is_recovered(&self) -> bool {
+        !self.admitted_current
+            && matches!(
+                self.delivery_state,
+                QueuedDeliveryState::Refused | QueuedDeliveryState::Unconfirmed
+            )
+    }
+
     fn mark_unconfirmed(&mut self) {
         self.delivery_state = QueuedDeliveryState::Unconfirmed;
         self.unconfirmed_since = Some(Instant::now());
@@ -927,7 +940,23 @@ impl PromptQueueState {
             return Err(DirectQueueRefusal::PromptTooLarge);
         }
         let admission_seq = admission_seq.unwrap_or_else(|| self.next_admission_seq());
-        Ok(self.enqueue_at(session_key, input, admission_seq, wait_reason))
+        let admission = self.enqueue_at(session_key, input, admission_seq, wait_reason);
+        self.commit_admission(admission)
+    }
+
+    fn commit_admission(
+        &mut self,
+        admission: (QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>),
+    ) -> Result<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>), DirectQueueRefusal> {
+        if self.checkpoint() {
+            return Ok(admission);
+        }
+        let item = &admission.0;
+        if let Some(queue) = self.queues.get_mut(&item.session_id) {
+            queue.retain(|entry| entry.id != item.id);
+        }
+        self.refused_claude_drafts.remove(&item.id);
+        Err(DirectQueueRefusal::Unavailable)
     }
 
     fn enqueue_at(
@@ -953,9 +982,26 @@ impl PromptQueueState {
     ) -> QueuedOperatorPrompt {
         self.remember_target(input.queue_target.clone());
         let now = stamp::now();
+        let mut recovery_aliases = input
+            .queue_target
+            .as_ref()
+            .map(|target| target.aliases.clone())
+            .unwrap_or_default();
+        if let (Some(vendor), Some(persona)) = (&input.intended_vendor, &input.persona) {
+            recovery_aliases.insert(format!("{vendor}:{persona}"));
+        }
+        if let Some(route) = input.codex_registration.as_ref().or_else(|| {
+            input
+                .queue_target
+                .as_ref()
+                .and_then(|target| target.registration.as_ref())
+        }) {
+            recovery_aliases.extend(route.hosted_id.iter().cloned());
+        }
         QueuedOperatorPrompt {
             id: format!("qp-{}-{admission_seq}", now.unix_millis()),
             admission_seq,
+            recovery_aliases,
             session_id: session_key.to_string(),
             intended_codex_thread_id: input.intended_codex_thread_id,
             codex_registration: input.codex_registration,
@@ -1285,6 +1331,7 @@ impl HubState {
             config.session_ttl_secs,
         );
         let (ws_tx, _rx) = broadcast::channel(256);
+        let prompt_queues = Arc::new(Mutex::new(PromptQueueState::recover(&config.store_path)));
         Self {
             config,
             auth,
@@ -1292,7 +1339,7 @@ impl HubState {
             store_lock: Arc::new(Mutex::new(())),
             balance_apply_lock: Arc::new(Mutex::new(())),
             path_locks: Arc::new(Mutex::new(HashMap::new())),
-            prompt_queues: Arc::new(Mutex::new(PromptQueueState::default())),
+            prompt_queues,
             queue_epoch: uuid::Uuid::now_v7(),
             model_overrides: Arc::new(Mutex::new(BTreeMap::new())),
             login_guard: Arc::new(operators::LoginGuard::default()),
@@ -1462,6 +1509,12 @@ impl HubState {
         guard.in_flight.remove(session_key);
     }
 
+    pub(crate) fn queue_available(&self) -> bool {
+        self.prompt_queues
+            .lock()
+            .is_ok_and(|queue| queue.queue_available())
+    }
+
     pub fn session_queue(&self, session_key: &str) -> Vec<QueuedOperatorPrompt> {
         let Ok(guard) = self.prompt_queues.lock() else {
             return Vec::new();
@@ -1588,7 +1641,13 @@ impl HubState {
         if let Some(name) = persona {
             item.claude_binding
                 .as_ref()
-                .is_some_and(|binding| binding.persona_name().eq_ignore_ascii_case(name))
+                .map(|binding| binding.persona_name())
+                .or_else(|| {
+                    item.is_recovered()
+                        .then_some(item.persona.as_deref())
+                        .flatten()
+                })
+                .is_some_and(|persona| persona.eq_ignore_ascii_case(name))
         } else {
             item.session_id == session_key
         }
@@ -1606,10 +1665,14 @@ impl HubState {
         if !Self::matches_refused_claude_draft(item, session_key, persona) {
             return None;
         }
-        guard
-            .refused_claude_drafts
-            .remove(prompt_id)
-            .map(|(item, _)| item)
+        let draft = guard.refused_claude_drafts.remove(prompt_id)?;
+        if !guard.checkpoint() {
+            guard
+                .refused_claude_drafts
+                .insert(prompt_id.to_owned(), draft);
+            return None;
+        }
+        Some(draft.0)
     }
 
     /// Account quota for `session_id`, including the 60-second direct vendor probe cache.
@@ -1685,7 +1748,7 @@ impl HubState {
         if !guard.has_room(session_key) || effective_body.len() > MAX_QUEUED_PROMPT_BYTES {
             return None;
         }
-        Some(guard.enqueue(
+        let admission = guard.enqueue(
             session_key,
             DirectPromptInput {
                 queue_target: observed_route.as_ref().and_then(|(session, routes)| {
@@ -1704,7 +1767,8 @@ impl HubState {
                 by,
                 attachments,
             },
-        ))
+        );
+        guard.commit_admission(admission).ok()
     }
 
     /// Claim against both names under one lock so an alias cannot bypass the send fence.
@@ -1728,10 +1792,16 @@ impl HubState {
     ) -> Option<QueuedOperatorPrompt> {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         let keys = [Some(canonical), Some(raw), codex_legacy];
-        if keys.into_iter().flatten().any(|key| {
-            guard.active_queue_sends.contains(key)
-                || guard.antigravity_reset_holds.contains_key(key)
-        }) {
+        if !guard.queue_available()
+            || keys.into_iter().flatten().any(|key| {
+                guard.active_queue_sends.contains(key)
+                    || guard
+                        .queues
+                        .get(key)
+                        .is_some_and(|queue| queue.iter().any(|item| item.is_recovered()))
+                    || guard.antigravity_reset_holds.contains_key(key)
+            })
+        {
             return None;
         }
         if require_idle
@@ -1749,7 +1819,7 @@ impl HubState {
         {
             return None;
         }
-        let item = {
+        let (previous, item) = {
             let queue_key = if guard
                 .queues
                 .get(canonical)
@@ -1767,11 +1837,23 @@ impl HubState {
             if item.delivery_state != QueuedDeliveryState::Pending {
                 return None;
             }
+            let previous = item.clone();
             item.delivery_state = QueuedDeliveryState::Sending;
             item.delivery_error = None;
             item.hold_reason = None;
-            item.clone()
+            (previous, item.clone())
         };
+        // Never start transport until the exact claim is durable.
+        if !guard.checkpoint() {
+            if let Some(row) = guard
+                .queues
+                .get_mut(&item.session_id)
+                .and_then(|queue| queue.iter_mut().find(|row| row.id == item.id))
+            {
+                *row = previous;
+            }
+            return None;
+        }
         guard
             .active_queue_sends
             .extend(keys.into_iter().flatten().map(str::to_owned));
@@ -1995,6 +2077,28 @@ impl HubState {
         codex_queue_verified: bool,
     ) -> Option<DirectPromptDecision<'a>> {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.queue_available() || !guard.journal.current_writer() {
+            return Some(DirectPromptDecision::QueueRefused(
+                DirectQueueRefusal::Unavailable,
+            ));
+        }
+        // Recovery knows enough to refuse a retargeted alias, never enough to route it.
+        if let Some(item) = guard.queues.values().flatten().find(|item| {
+            item.is_recovered()
+                && (item
+                    .recovery_aliases
+                    .iter()
+                    .any(|alias| alias.eq_ignore_ascii_case(raw.trim()))
+                    || item
+                        .persona
+                        .as_deref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(raw.trim()))
+                    || item.session_id == raw
+                    || item.session_id == canonical
+                    || codex_legacy == Some(item.session_id.as_str()))
+        }) {
+            return Some(DirectPromptDecision::FencedAlias(item.session_id.clone()));
+        }
         // Discovery can change while a prompt is being admitted. Check retained ownership
         // under the same lock as enqueue/claim so a persona cannot overtake its old queue.
         // An exact native session ID is an intentional, independent destination.
@@ -2175,10 +2279,12 @@ impl HubState {
             return Vec::new();
         };
         let mut finished_ok = false;
+        let mut original = None;
         if let Some(pos) = queue
             .iter()
             .position(|q| q.id == prompt_id && q.delivery_state == QueuedDeliveryState::Sending)
         {
+            original = Some((pos, queue[pos].clone()));
             match completion {
                 QueuedPromptCompletion::Delivered => {
                     queue.remove(pos);
@@ -2227,6 +2333,24 @@ impl HubState {
                 })
                 .or_insert(fresh);
         }
+        if let Some((pos, mut row)) = original
+            && !guard.checkpoint()
+        {
+            // The transport may have accepted the write. Keep that uncertainty
+            // visible until the owner checks the conversation and journal.
+            row.mark_unconfirmed();
+            row.delivery_error = Some(
+                "Queue settlement unavailable. Verify the original conversation before retrying."
+                    .into(),
+            );
+            let queue = guard.queues.entry(session_key.to_owned()).or_default();
+            if finished_ok {
+                queue.insert(pos, row);
+            } else {
+                queue[pos] = row;
+            }
+            return queue.clone();
+        }
         out
     }
 
@@ -2264,6 +2388,7 @@ impl HubState {
             queues.composer_hold_probes.remove(prompt_id);
         }
         queues.archive_refused_claude_drafts(session_key);
+        queues.checkpoint();
         snapshot
     }
 
@@ -2453,6 +2578,7 @@ impl HubState {
         let remaining = queue.clone();
         guard.composer_hold_probes.remove(prompt_id);
         guard.archive_refused_claude_drafts(session_key);
+        guard.checkpoint();
         remaining
     }
 
@@ -2489,9 +2615,14 @@ impl HubState {
                 }
             }
         }
-        for key in invalidated {
-            guard.archive_refused_claude_drafts(&key);
-            self.broadcast_queue_invalidation(&key, Some(persona));
+        if !invalidated.is_empty() {
+            for key in &invalidated {
+                guard.archive_refused_claude_drafts(key);
+            }
+            guard.checkpoint();
+            for key in invalidated {
+                self.broadcast_queue_invalidation(&key, Some(persona));
+            }
         }
     }
 
@@ -2518,6 +2649,7 @@ impl HubState {
 
     fn clear_session_prompt_queue_entries(&self, session_key: &str, include_bound_claude: bool) {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        let had_queue = guard.queues.contains_key(session_key);
         if include_bound_claude
             && let Some(reservation) = guard.direct_park_reservations.get_mut(session_key)
         {
@@ -2545,7 +2677,11 @@ impl HubState {
                 guard.composer_hold_probes.remove(&id);
             }
         }
-        if guard.archive_refused_claude_drafts(session_key) {
+        let archived = guard.archive_refused_claude_drafts(session_key);
+        if had_queue {
+            guard.checkpoint();
+        }
+        if archived {
             self.broadcast_queue_invalidation(session_key, None);
         }
         if include_bound_claude
@@ -2574,6 +2710,10 @@ impl HubState {
         })?;
         let item = queue.remove(pos);
         let remaining = queue.clone();
+        if !guard.checkpoint() {
+            guard.queues.get_mut(session_key)?.insert(pos, item);
+            return None;
+        }
         if remaining.is_empty() {
             guard.queues.remove(session_key);
         }
@@ -2637,10 +2777,21 @@ impl HubState {
         if effective_body.len() > MAX_QUEUED_PROMPT_BYTES {
             return Err(QueuedPromptTooLarge);
         }
+        let previous = item.clone();
         item.prompt = new_prompt;
         item.effective_body = effective_body;
         let updated = item.clone();
         let snapshot = queue.clone();
+        if !guard.checkpoint() {
+            if let Some(row) = guard
+                .queues
+                .get_mut(session_key)
+                .and_then(|queue| queue.iter_mut().find(|row| row.id == prompt_id))
+            {
+                *row = previous;
+            }
+            return Ok(None);
+        }
         Ok(Some((updated, snapshot)))
     }
 
@@ -2651,14 +2802,14 @@ impl HubState {
 
     /// Whether a send's completion cannot yet be established from a reliable baseline.
     pub(crate) fn session_in_flight_unconfirmed(&self, session_id: &str) -> bool {
-        self.prompt_queues
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .in_flight
-            .get(session_id)
-            .is_some_and(|flight| {
-                flight.require_observed_completion && flight.codex_completion.is_none()
+        let queues = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        queues.queues.get(session_id).is_some_and(|queue| {
+            queue.iter().any(|item| {
+                item.delivery_state == QueuedDeliveryState::Unconfirmed && item.is_recovered()
             })
+        }) || queues.in_flight.get(session_id).is_some_and(|flight| {
+            flight.require_observed_completion && flight.codex_completion.is_none()
+        })
     }
 
     pub(crate) fn has_unconfirmed_claude_dispatch(&self, session_id: &str) -> bool {
@@ -4387,6 +4538,15 @@ mod tests {
         }
     }
 
+    /// Prompt journals require a private workspace, independent of the host umask.
+    pub(crate) fn private_workspace(tmp: &TempDir) {
+        std::fs::set_permissions(
+            tmp.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+    }
+
     fn test_hub_state(tmp: &TempDir) -> HubState {
         test_hub_state_at(tmp, tmp.path(), tmp.path())
     }
@@ -4404,6 +4564,7 @@ mod tests {
         repo_root: &std::path::Path,
         home: &std::path::Path,
     ) -> HubState {
+        crate::tests::private_workspace(tmp);
         let ui_dir = tmp.path().join("ui_dist");
         fs::create_dir_all(&ui_dir).unwrap();
         fs::write(

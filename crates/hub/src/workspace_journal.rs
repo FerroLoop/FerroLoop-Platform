@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::{HubState, lifecycle::LifecycleError, stamp};
 
 mod handoff;
+pub(crate) mod prompt_queue;
 pub use handoff::{CodexJournalAction, CodexJournalStatus, codex_journal};
 
 const VERSION: u8 = 1;

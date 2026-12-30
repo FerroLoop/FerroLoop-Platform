@@ -1,0 +1,274 @@
+//! The Hub owns one operator FIFO per workspace, independent of the Codex
+//! direct-attempt ledger. A snapshot is a record of intent, never authority
+//! to write to a vendor. The queue mutex serializes writes within this Hub.
+//! A private directory lock excludes a second Hub for the lifetime of the writer.
+
+use super::{
+    LockMode, PrivateDirectory, Workspace, append_suffix, check_restore_guard,
+    verify_private_ancestors,
+};
+use crate::{
+    MAX_HUB_QUEUED_PROMPTS, MAX_QUEUED_PROMPT_BYTES, MAX_SESSION_QUEUED_PROMPTS, PromptQueueState,
+    QueuedDeliveryState, QueuedOperatorPrompt, REFUSED_PROMPT_RETENTION, stamp,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::ffi::CStr;
+use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const FILE: &CStr = c"queue.json";
+const VERSION: u8 = 1;
+// Two copies of each prompt (display and effective text), plus JSON and metadata.
+// Refuse unusually large encodings before acknowledging an admission.
+const MAX_BYTES: usize = 3 * MAX_HUB_QUEUED_PROMPTS * MAX_QUEUED_PROMPT_BYTES;
+
+#[derive(Default)]
+pub(crate) struct QueueJournal {
+    slot: PathBuf,
+    writer: Option<PrivateDirectory>,
+    failed: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Image<T> {
+    version: u8,
+    slot: Vec<u8>,
+    next_seq: u64,
+    rows: Vec<Row<T>>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Row<T> {
+    seq: u64,
+    item: T,
+    archived_until_ms: Option<u64>,
+    // These may fence alias reuse. Never turn these names back into a registration.
+    aliases: BTreeSet<String>,
+}
+
+fn invalid() -> io::Error {
+    io::Error::other("invalid operator queue snapshot")
+}
+
+fn now_ms() -> u64 {
+    stamp::now().unix_millis() as u64
+}
+
+impl std::fmt::Debug for QueueJournal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueueJournal")
+            .field("writer", &self.writer.is_some())
+            .field("failed", &self.failed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl QueueJournal {
+    fn path(&self) -> PathBuf {
+        append_suffix(&self.slot, ".operator-queue")
+    }
+
+    fn open(&mut self, store_path: &Path) -> io::Result<Option<Image<QueuedOperatorPrompt>>> {
+        // Both recognized Store names denote the same workspace. Resolve the
+        // parent only so a later Store checkpoint or replacement keeps the FIFO.
+        let store = fl_store::physical_path(store_path, fl_store::BackendKind::Ferro);
+        self.slot = match Workspace::logical_path(&store) {
+            Ok(slot) => slot,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => std::path::absolute(store)?,
+            Err(err) => return Err(err),
+        };
+        let Some((writer, _)) = PrivateDirectory::open(self.path(), false)? else {
+            return Ok(None);
+        };
+        verify_private_ancestors(self.slot.parent().ok_or_else(invalid)?)?;
+        writer.lock(LockMode::Exclusive)?;
+        let file = writer.open_private(FILE)?;
+        let mut bytes = Vec::new();
+        file.take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_BYTES {
+            return Err(invalid());
+        }
+        let image: Image<QueuedOperatorPrompt> = serde_json::from_slice(&bytes)?;
+        if image.version != VERSION || image.slot != self.slot.as_os_str().as_bytes() {
+            return Err(invalid());
+        }
+        self.writer = Some(writer);
+        Ok(Some(image))
+    }
+
+    /// A Hub started before another writer's first admission must not send
+    /// straight past its unseen queue, even on an otherwise idle session.
+    pub(crate) fn current_writer(&self) -> bool {
+        match &self.writer {
+            Some(writer) => writer.verify_link().is_ok(),
+            None => {
+                matches!(self.path().symlink_metadata(), Err(error) if error.kind() == io::ErrorKind::NotFound)
+            }
+        }
+    }
+
+    /// Do not take over an image another Hub published after our startup.
+    fn writer(&mut self) -> io::Result<&PrivateDirectory> {
+        if self.failed {
+            return Err(invalid());
+        }
+        if self.writer.is_none() {
+            let parent = self.slot.parent().ok_or_else(invalid)?;
+            if !parent.exists() {
+                fl_store::private::create_private_dir_all(parent)?;
+            }
+            if Workspace::logical_path(&self.slot)? != self.slot {
+                return Err(invalid());
+            }
+            let (writer, created) =
+                PrivateDirectory::open(self.path(), true)?.ok_or_else(invalid)?;
+            if !created {
+                return Err(invalid());
+            }
+            writer.lock(LockMode::Exclusive)?;
+            self.writer = Some(writer);
+        }
+        let writer = self.writer.as_ref().ok_or_else(invalid)?;
+        writer.verify_link()?;
+        check_restore_guard(&self.slot)?;
+        Ok(writer)
+    }
+}
+
+impl PromptQueueState {
+    pub(crate) fn recover(store: &Path) -> Self {
+        let mut queue = Self::default();
+        let recovered = queue.journal.open(store).and_then(|image| {
+            if let Some(image) = image {
+                queue.restore_rows(image)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = recovered {
+            // A corrupt tail must not expose a valid-looking prefix.
+            queue = Self::default();
+            queue.fail_closed(error);
+        }
+        queue
+    }
+
+    fn restore_rows(&mut self, mut image: Image<QueuedOperatorPrompt>) -> io::Result<()> {
+        if image.rows.len() > MAX_HUB_QUEUED_PROMPTS || image.next_seq > u64::MAX / 2 {
+            return Err(invalid());
+        }
+        self.next_seq = image.next_seq;
+        image.rows.sort_by_key(|row| row.seq);
+        let mut ids = BTreeSet::new();
+        let mut previous = 0;
+        let now = now_ms();
+        for row in image.rows {
+            let mut item = row.item;
+            if row.seq <= previous
+                || row.seq > self.next_seq
+                || !ids.insert(item.id.clone())
+                || item.id.is_empty()
+                || item.session_id.is_empty()
+                || item.effective_body.len() > MAX_QUEUED_PROMPT_BYTES
+            {
+                return Err(invalid());
+            }
+            previous = row.seq;
+            item.admission_seq = row.seq;
+            item.recovery_aliases = row.aliases;
+            if let Some(expiry) = row.archived_until_ms {
+                if !item.retained_as_draft || item.delivery_state != QueuedDeliveryState::Refused {
+                    return Err(invalid());
+                }
+                if expiry > now {
+                    let elapsed = REFUSED_PROMPT_RETENTION
+                        .saturating_sub(Duration::from_millis(expiry - now));
+                    let at = Instant::now().checked_sub(elapsed).ok_or_else(invalid)?;
+                    self.refused_claude_drafts
+                        .insert(item.id.clone(), (item, at));
+                }
+                continue;
+            }
+            match item.delivery_state {
+                QueuedDeliveryState::Sending | QueuedDeliveryState::Unconfirmed => {
+                    item.mark_unconfirmed();
+                    item.retained_as_draft = false;
+                    item.delivery_error = Some("Delivery is unconfirmed after a Hub restart. Inspect the original conversation before dismissing this prompt.".into());
+                }
+                QueuedDeliveryState::Pending => {
+                    item.refuse("Hub restarted. Review this draft and its destination before submitting again.".into(), Some("hub_restarted"));
+                    item.retained_as_draft = true;
+                }
+                QueuedDeliveryState::Refused => {}
+            }
+            let queue = self.queues.entry(item.session_id.clone()).or_default();
+            if queue.len() >= MAX_SESSION_QUEUED_PROMPTS {
+                return Err(invalid());
+            }
+            queue.push(item);
+        }
+        Ok(())
+    }
+
+    fn fail_closed(&mut self, error: io::Error) {
+        if !self.journal.failed {
+            eprintln!("fl-hub: operator queue unavailable, dispatch paused: {error}");
+        }
+        self.journal.failed = true;
+    }
+
+    pub(crate) fn queue_available(&self) -> bool {
+        !self.journal.failed
+    }
+
+    /// The caller holds the queue mutex through publication. Once a write fails,
+    /// including a parent sync after rename, no further dispatch is safe until
+    /// restart. The last durable Sending image protects an interrupted settlement.
+    pub(crate) fn checkpoint(&mut self) -> bool {
+        if !self.queue_available() {
+            return false;
+        }
+        if let Err(error) = self.write_snapshot() {
+            self.fail_closed(error);
+            return false;
+        }
+        true
+    }
+
+    fn write_snapshot(&mut self) -> io::Result<()> {
+        let now = now_ms();
+        let rows = self
+            .queues
+            .values()
+            .flatten()
+            .map(|item| (item, None))
+            .chain(self.refused_claude_drafts.values().map(|(item, at)| {
+                let remaining = REFUSED_PROMPT_RETENTION.saturating_sub(at.elapsed());
+                (item, Some(now.saturating_add(remaining.as_millis() as u64)))
+            }))
+            .map(|(item, archived_until_ms)| Row {
+                seq: item.admission_seq,
+                aliases: item.recovery_aliases.clone(),
+                item,
+                archived_until_ms,
+            })
+            .collect();
+        let bytes = serde_json::to_vec(&Image {
+            version: VERSION,
+            slot: self.journal.slot.as_os_str().as_bytes().to_vec(),
+            next_seq: self.next_seq,
+            rows,
+        })?;
+        if bytes.len() > MAX_BYTES {
+            return Err(invalid());
+        }
+        self.journal.writer()?.write_json_bytes(FILE, &bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests;

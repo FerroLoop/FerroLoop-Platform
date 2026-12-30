@@ -48,6 +48,7 @@ impl Env {
 
 fn env() -> Env {
     let tmp = TempDir::new().unwrap();
+    crate::tests::private_workspace(&tmp);
     let base = fs::canonicalize(tmp.path()).unwrap();
     for dir in ["data", "repo", "ui"] {
         fs::create_dir_all(base.join(dir)).unwrap();
