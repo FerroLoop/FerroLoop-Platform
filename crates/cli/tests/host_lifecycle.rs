@@ -572,10 +572,12 @@ fn hosted_vendor_path_launch_preserves_explicit_home_and_reused_slots() {
         later_binary.parent().unwrap(),
     ])
     .unwrap();
+    let routes_path = root.join("routes.json");
     let launch = |persona: &str, path: &std::ffi::OsStr, configured: Option<&Path>| -> Value {
         let mut command = f.command();
         command
             .env_remove("FL_WIRE_AGY_BIN")
+            .env("FL_WIRE_ROUTES", &routes_path)
             .env("PATH", path)
             .current_dir(&project);
         if let Some(binary) = configured {
@@ -616,6 +618,24 @@ fn hosted_vendor_path_launch_preserves_explicit_home_and_reused_slots() {
     let started = launch("from-path", &path, None);
     assert_executable("from-path", &path_binary, &started);
     let stream = f.rpc().list_sessions().unwrap()[0].stream.clone();
+    // The occupied stream can only be reused after that launch has reported
+    // its native conversation. Preserve the original generation and epoch.
+    let mut routes = fl_wire::identity::RouteTable::default();
+    routes.upsert_explicit_with_meta(
+        "from-path",
+        fl_wire::identity::VendorRoute::Agy {
+            conversation_id: "019a0000-0000-7000-8000-000000000111".into(),
+            agentapi_exe: None,
+            ls_pid: None,
+            ls_address: None,
+            csrf_token: None,
+        },
+        fl_exec::stamp::now(),
+        Some(started["session_id"].as_str().unwrap().into()),
+        Some(started["hydration_generation"].as_str().unwrap().into()),
+        false,
+    );
+    routes.save(Some(&routes_path)).unwrap();
     let reused = launch("from-path", std::ffi::OsStr::new(""), None);
     assert_eq!(reused["runtime_spawned"], false, "{reused}");
     assert!(f.running(stream.session.as_str()));
@@ -1293,24 +1313,42 @@ fn host_list_reports_standalone_launch_and_restart_versions_from_the_workspace_s
 
     let versions = root.join(".local/share/claude/versions");
     std::fs::create_dir_all(&versions).unwrap();
-    let install = |version: &str| {
+    let workspace_store = root.join("data/fl/fl.fls");
+    let install = |version: &str, resume: bool| {
         let executable = versions.join(version);
-        std::fs::copy("/bin/sh", &executable).unwrap();
-        std::fs::write(
-            root.join("vendor"),
-            format!("#!/bin/sh\nexec {executable:?} -c 'while IFS= read -r line; do :; done'\n"),
-        )
-        .unwrap();
+        let script = if resume {
+            // Keep the versioned /proc/exe path while the CLI fixture runs a
+            // real SessionStart hook from the process that owns its socket.
+            std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+            std::os::unix::fs::symlink(&executable, root.join("claude")).unwrap();
+            format!(
+                "#!/bin/sh\nexport FL_TEST_CLAUDE_RESUME_ROOT={root:?} FL_TEST_CLAUDE_RESUME_DB={workspace_store:?}\nexec {root:?}/claude --exact hosted_claude_resume_hook_child --nocapture\n"
+            )
+        } else {
+            std::fs::copy("/bin/sh", &executable).unwrap();
+            format!("#!/bin/sh\nexec {executable:?} -c 'while IFS= read -r line; do :; done'\n")
+        };
+        std::fs::write(root.join("vendor"), script).unwrap();
     };
     let run = |mut command: Command, args: &[&str]| -> (Value, String) {
-        let output = command.args(args).output().unwrap();
+        // Host discovery is disabled in this fixture, so Hub and the hook must
+        // explicitly agree on the same private route file.
+        let output = command
+            .env("FL_WIRE_ROUTES", root.join(".cache/agent-bus/routes.json"))
+            .args(args)
+            .output()
+            .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        assert!(output.status.success(), "{args:?}: {stderr}");
+        assert!(
+            output.status.success(),
+            "{args:?}: {stderr}; hook: {:?}",
+            std::fs::read_to_string(root.join("hook_stderr"))
+        );
         (serde_json::from_slice(&output.stdout).unwrap(), stderr)
     };
     let list = |command| run(command, &["host", "list", "--json"]).0;
 
-    install("1.2.3");
+    install("1.2.3", false);
     let (started, warnings) = run(
         f.command_without_db(),
         &[
@@ -1347,6 +1385,11 @@ fn host_list_reports_standalone_launch_and_restart_versions_from_the_workspace_s
     assert_eq!(list(confined)[0]["vendor_versions"], Value::Null);
     assert!(!project_store.exists());
 
+    let native = prepare_claude_resume(
+        root,
+        &workspace_store,
+        started["hydration_generation"].as_str().unwrap(),
+    );
     let mut rpc = f.rpc();
     let stream = rpc.list_sessions().unwrap().remove(0).stream;
     let grant = rpc.claim_controller(stream.clone()).unwrap();
@@ -1362,12 +1405,47 @@ fn host_list_reports_standalone_launch_and_restart_versions_from_the_workspace_s
         std::thread::sleep(Duration::from_millis(10));
     }
 
-    install("1.2.4");
-    let (restart, warnings) = run(
-        f.command_without_db(),
-        &["agent", "restart", "claude:ada", "--by", "owner", "--json"],
+    install("1.2.4", true);
+    // Direct launch holds the exclusive assignment guard through the
+    // survival watch. The real hook can register only after that operation
+    // releases the guard. An explicit retry must reattach without relaunch.
+    let args = ["agent", "restart", "claude:ada", "--by", "owner", "--json"];
+    let first = f
+        .command_without_db()
+        .env("FL_WIRE_ROUTES", root.join(".cache/agent-bus/routes.json"))
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(!first.status.success());
+    let warnings = String::from_utf8_lossy(&first.stderr);
+    assert!(
+        warnings.contains("Resume pending exact native registration"),
+        "{warnings}"
     );
+    wait_for_fixture_outcome(&root.join("hook_status"), "0");
+    let replacement = f.rpc().list_sessions().unwrap().remove(0).stream;
+    assert_ne!(replacement, stream);
+    let (restart, retry_stderr) = run(f.command_without_db(), &args);
+    assert_eq!(
+        f.rpc().list_sessions().unwrap().remove(0).stream,
+        replacement
+    );
+    assert!(!retry_stderr.contains("version changed"));
     assert_eq!(restart["runtime_live"], true);
+    let store = fl_store::open_store(&workspace_store).unwrap();
+    let resumed = fl_hub::lifecycle::find_hosted_session(&store, &["claude:ada"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.vendor_session_id.as_deref(), Some(native.as_str()));
+    assert_eq!(
+        resumed.hydration_generation.as_deref(),
+        started["hydration_generation"].as_str()
+    );
+    assert_eq!(
+        resumed.hydration_status,
+        fl_hub::lifecycle::HydrationStatus::Confirmed
+    );
+    drop(store);
     assert_eq!(
         warnings
             .matches("version changed from 1.2.3 to 1.2.4")
@@ -2125,6 +2203,52 @@ fn publish_fixture_file(root: &Path, name: &str, contents: impl AsRef<[u8]>) {
     temporary.persist(root.join(name)).unwrap();
 }
 
+/// Record the launch receipt and the corresponding Claude transcript. The
+/// replacement CLI still has to publish its own exact SessionStart route.
+fn prepare_claude_resume(root: &Path, db_path: &Path, ada_gen: &str) -> String {
+    let ada_sid = {
+        let store = fl_store::open_store(db_path).unwrap();
+        let rec = fl_hub::lifecycle::find_hosted_session(&store, &["claude:ada"])
+            .unwrap()
+            .unwrap();
+        let sid = rec.vendor_session_id.clone().unwrap();
+        assert!(
+            fl_hub::lifecycle::record_hydration_ack(
+                &store,
+                "ada",
+                true,
+                Some(ada_gen),
+                Some("claude:ada"),
+            )
+            .unwrap()
+        );
+        sid
+    };
+
+    // Write active transcript `<ada_sid>.jsonl` under `<home>/.claude/projects/ferroloop/`.
+    let proj_dir = root.join(".claude/projects/ferroloop");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    std::fs::write(
+        proj_dir.join(format!("{ada_sid}.jsonl")),
+        format!(
+            "{{\"type\":\"user\",\"sessionId\":\"{ada_sid}\",\"uuid\":\"u1\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n\
+             {{\"type\":\"assistant\",\"sessionId\":\"{ada_sid}\",\"uuid\":\"a1\",\"message\":{{\"model\":\"claude-opus-5-5\",\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"usage\":{{\"input_tokens\":2,\"cache_creation_input_tokens\":10,\"cache_read_input_tokens\":100}},\"content\":[{{\"type\":\"text\",\"text\":\"ready\"}}]}}}}\n\
+             {{\"type\":\"bridge-session\",\"sessionId\":\"{ada_sid}\",\"bridgeSessionId\":\"cse_01SP4ortBQU3hQGNi4NtM8pN\"}}\n"
+        ),
+    )
+    .unwrap();
+
+    let hook_payload = serde_json::json!({
+        "hook_event_name": "SessionStart",
+        "source": "resume",
+        "session_id": ada_sid,
+        "cwd": root,
+    });
+    std::fs::write(root.join("hook_payload.json"), hook_payload.to_string()).unwrap();
+
+    ada_sid
+}
+
 #[test]
 fn hosted_claude_resume_hook_child() {
     let Some(root) = std::env::var_os("FL_TEST_CLAUDE_RESUME_ROOT").map(std::path::PathBuf::from)
@@ -2135,7 +2259,11 @@ fn hosted_claude_resume_hook_child() {
     let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_fl"))
         .arg("--db")
-        .arg(root.join("fl.fls"))
+        .arg(
+            std::env::var_os("FL_TEST_CLAUDE_RESUME_DB")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| root.join("fl.fls")),
+        )
         .args(["wire", "hook", "claude"])
         .env("CLAUDE_CODE_MESSAGING_SOCKET", socket)
         .env("FL_WIRE_ROUTES", root.join(".cache/agent-bus/routes.json"))
@@ -2261,37 +2389,7 @@ fn claude_resume_and_child_env_isolation_prevent_session_start_hook_from_hijacki
         "spawned child process on spin_up must receive ada's identity and never polluted parent feira vars"
     );
 
-    let ada_sid = {
-        let store = fl_store::open_store(&db_path).unwrap();
-        let rec = fl_hub::lifecycle::find_hosted_session(&store, &["claude:ada"])
-            .unwrap()
-            .unwrap();
-        let sid = rec.vendor_session_id.clone().unwrap();
-        assert!(
-            fl_hub::lifecycle::record_hydration_ack(
-                &store,
-                "ada",
-                true,
-                Some(&ada_gen),
-                Some("claude:ada"),
-            )
-            .unwrap()
-        );
-        sid
-    };
-
-    // Write active transcript `<ada_sid>.jsonl` under `<home>/.claude/projects/ferroloop/`.
-    let proj_dir = f.root.path().join(".claude/projects/ferroloop");
-    std::fs::create_dir_all(&proj_dir).unwrap();
-    std::fs::write(
-        proj_dir.join(format!("{ada_sid}.jsonl")),
-        format!(
-            "{{\"type\":\"user\",\"sessionId\":\"{ada_sid}\",\"uuid\":\"u1\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n\
-             {{\"type\":\"assistant\",\"sessionId\":\"{ada_sid}\",\"uuid\":\"a1\",\"message\":{{\"model\":\"claude-opus-5-5\",\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"usage\":{{\"input_tokens\":2,\"cache_creation_input_tokens\":10,\"cache_read_input_tokens\":100}},\"content\":[{{\"type\":\"text\",\"text\":\"ready\"}}]}}}}\n\
-             {{\"type\":\"bridge-session\",\"sessionId\":\"{ada_sid}\",\"bridgeSessionId\":\"cse_01SP4ortBQU3hQGNi4NtM8pN\"}}\n"
-        ),
-    )
-    .unwrap();
+    let ada_sid = prepare_claude_resume(f.root.path(), &db_path, &ada_gen);
 
     use fl_core::MessageStore;
     use fl_core::ferrowire::{
@@ -2317,7 +2415,7 @@ fn claude_resume_and_child_env_isolation_prevent_session_start_hook_from_hijacki
         })
         .unwrap();
 
-    // Seed `feira`'s route in routes.json and write hook_payload.json before restarting `ada`.
+    // Seed `feira`'s route in routes.json before restarting `ada`.
     let feira_route = fl_wire::identity::VendorRoute::Agy {
         conversation_id: "019a0000-0000-7000-8000-000000000111".into(),
         agentapi_exe: None,
@@ -2332,18 +2430,6 @@ fn claude_resume_and_child_env_isolation_prevent_session_start_hook_from_hijacki
         fl_core::At::from_unix_millis(100),
     );
     routes.save(Some(&routes_path)).unwrap();
-
-    let hook_payload = serde_json::json!({
-        "hook_event_name": "SessionStart",
-        "source": "resume",
-        "session_id": ada_sid,
-        "cwd": f.root.path(),
-    });
-    std::fs::write(
-        f.root.path().join("hook_payload.json"),
-        hook_payload.to_string(),
-    )
-    .unwrap();
 
     // 2. Kill `Ada.claude` on private fl-host and restart `claude:ada` via `restart_hosted_session`
     //    while parent caller environment is polluted with `feira` identity vars ->
@@ -2554,6 +2640,15 @@ impl fl_hub::lifecycle::SessionRuntime for EarlyClaudeHook<'_> {
 
     fn owns(&self, unit: &str, id: &str) -> bool {
         self.host.owns(unit, id)
+    }
+
+    fn resume_leader_pid(
+        &self,
+        unit: &str,
+        id: &str,
+        stream: Option<&fl_host_proto::StreamId>,
+    ) -> Option<u32> {
+        self.host.resume_leader_pid(unit, id, stream)
     }
 
     fn recorded_pid(&self, unit: &str, id: &str) -> Option<u32> {
