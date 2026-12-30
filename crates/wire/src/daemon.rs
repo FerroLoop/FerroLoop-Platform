@@ -1131,6 +1131,7 @@ pub struct DaemonConfig {
 }
 
 struct Subscriber {
+    started_at: Instant,
     recipient: Option<String>,
     correlation_id: Option<MessageId>,
     tx: SyncSender<LocalEvent>,
@@ -1138,6 +1139,7 @@ struct Subscriber {
 
 enum MessageAudience {
     All,
+    SubscribedBefore(Instant),
     Unfiltered,
     Recipients,
 }
@@ -1938,6 +1940,9 @@ where
     ) {
         let mut subs = lock(&self.subscribers);
         subs.retain(|sub| {
+            if matches!(audience, MessageAudience::SubscribedBefore(cutoff) if sub.started_at >= cutoff) {
+                return true;
+            }
             let matches_corr = sub
                 .correlation_id
                 .as_ref()
@@ -2172,7 +2177,8 @@ where
                                 .as_ref()
                                 .map(|receipt| &receipt.recipient_id)
                         })
-                        .or(report.required_receipt_id.as_ref());
+                        .or(report.required_receipt_id.as_ref())
+                        .or(report.assignment_eligible_receipt_id.as_ref());
                     receipt.recipient_name.eq_ignore_ascii_case(recipient)
                         && recipient_id.is_none_or(|id| id == &receipt.recipient_id)
                 });
@@ -6302,6 +6308,7 @@ where
                 let (tx, rx) = mpsc::sync_channel(MAX_SUBSCRIBER_BUFFER);
                 let norm_rcpt = recipient.as_deref().and_then(normalize_persona);
                 lock(&self.subscribers).push(Subscriber {
+                    started_at: Instant::now(),
                     recipient: norm_rcpt,
                     correlation_id,
                     tx,
@@ -7170,7 +7177,6 @@ where
         let now = now_at();
         let routed_snapshot: BTreeSet<String> =
             lock(&self.routes).entries.keys().cloned().collect();
-        let mut assignments = None;
 
         for marker in &awaiting {
             let mid = &marker.message_id;
@@ -7264,28 +7270,30 @@ where
                         && marker.hosted.as_ref().is_none_or(|proof| proof.matches(r))
                 })
                 .collect();
+            // A subscriber that joins after checking this marker may belong
+            // to a replacement assignment that this registry read did not see.
+            let subscriber_cutoff = Instant::now();
+            let mut preserve_admission = false;
             if !pending_receipts.is_empty() {
-                let assignments = match &assignments {
-                    Some(assignments) => assignments,
-                    None => assignments.insert(RecipientAssignments::read(self.store.as_ref())?),
-                };
+                let assignments = RecipientAssignments::read(self.store.as_ref())?;
                 pending_receipts.retain(|receipt| {
-                    !matches!(
-                        assignments.classify(
-                            &msg,
-                            receipt,
-                            receipt_admission_time(receipt, marker)
-                        ),
-                        RecipientAssignment::Retired | RecipientAssignment::PriorAssignment
-                    )
+                    let held = assignments.held_assignment(
+                        &msg,
+                        receipt,
+                        receipt_admission_time(receipt, marker),
+                    );
+                    preserve_admission |= held == Some(RecipientAssignment::Unresolved);
+                    held.is_none()
                 });
             }
             if pending_receipts.is_empty() {
                 if let Some((name, denial)) = wait {
                     self.invalidate_hosted_wait(name, denial);
                 }
-                let _ = self.store.clear_wire_awaiting_daemon(mid);
-                lock(&self.awaiting_daemon_state).remove(mid);
+                if !preserve_admission {
+                    let _ = self.store.clear_wire_awaiting_daemon(mid);
+                    lock(&self.awaiting_daemon_state).remove(mid);
+                }
                 continue;
             }
 
@@ -7352,7 +7360,11 @@ where
                 self.admit_pending_receipts(&msg, &pending_receipts);
 
                 if should_notify {
-                    self.notify_subscribers_message(&msg, &pending_receipts);
+                    self.notify_subscribers_message_scoped(
+                        &msg,
+                        &pending_receipts,
+                        MessageAudience::SubscribedBefore(subscriber_cutoff),
+                    );
                     self.broadcast_to_peers(
                         None,
                         &PeerFrame::Publish {
@@ -7425,7 +7437,7 @@ where
 
                 // The worker claims a direct marker immediately before
                 // transport. Until then this singleton can resume after restart.
-                all_routed && schedule_ok && !direct_singleton
+                all_routed && schedule_ok && !direct_singleton && !preserve_admission
             };
 
             log_first_holds(first_holds);
@@ -8253,6 +8265,7 @@ mod tests {
         after_awaiting_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         after_inbox_snapshot: SnapshotHook,
         after_queue_guard_inventory: SnapshotHook,
+        after_registry_snapshot: SnapshotHook,
         at_delivery_claim: SnapshotHook,
         before_delivery_runtime_lookup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         fail_delivery_admission_reads: AtomicBool,
@@ -8551,7 +8564,12 @@ mod tests {
             self.inner.list_agents(project, retired)
         }
         fn registry_events_after(&self, seq: u64) -> Result<Vec<(u64, RegistryEvent)>, StoreError> {
-            self.inner.registry_events_after(seq)
+            let events = self.inner.registry_events_after(seq);
+            let after_snapshot = lock(&self.after_registry_snapshot).take();
+            if let Some(after_snapshot) = after_snapshot {
+                after_snapshot();
+            }
+            events
         }
         fn import_registry_events(&self, events: &[RegistryEvent]) -> Result<(), StoreError> {
             self.inner.import_registry_events(events)
@@ -8579,6 +8597,7 @@ mod tests {
             after_awaiting_snapshot: Mutex::new(None),
             after_inbox_snapshot: Mutex::new(None),
             after_queue_guard_inventory: Mutex::new(None),
+            after_registry_snapshot: Mutex::new(None),
             at_delivery_claim: Mutex::new(None),
             before_delivery_runtime_lookup: Mutex::new(None),
             fail_delivery_admission_reads: AtomicBool::new(false),
@@ -17815,6 +17834,7 @@ printf '%s\n' "$3" >> '{}'
     fn subscribe_all(rig: &Rig) -> Receiver<LocalEvent> {
         let (tx, rx) = mpsc::sync_channel(MAX_SUBSCRIBER_BUFFER);
         lock(&rig.inner.subscribers).push(Subscriber {
+            started_at: Instant::now(),
             recipient: None,
             correlation_id: None,
             tx,
@@ -17907,6 +17927,7 @@ printf '%s\n' "$3" >> '{}'
         let (known, late) = tree_delivery(&rig.source, DeliveryStatus::Delivered, 10);
         let (tx, recipient_events) = mpsc::sync_channel(MAX_SUBSCRIBER_BUFFER);
         lock(&rig.inner.subscribers).push(Subscriber {
+            started_at: Instant::now(),
             recipient: Some(late.recipient_name.clone()),
             correlation_id: None,
             tx,
@@ -18485,6 +18506,7 @@ printf '%s\n' "$3" >> '{}'
         let live = make_receipt("left", ROWS);
         let (events, observed) = mpsc::sync_channel(ROWS + 4);
         lock(&right.subscribers).push(Subscriber {
+            started_at: Instant::now(),
             recipient: None,
             correlation_id: None,
             tx: events,
@@ -18776,6 +18798,7 @@ printf '%s\n' "$3" >> '{}'
         assert!(matches!(response, LocalResponse::RouteRegistered));
         let (tx, events) = mpsc::sync_channel(MAX_SUBSCRIBER_BUFFER);
         lock(&downstream.inner.subscribers).push(Subscriber {
+            started_at: Instant::now(),
             recipient: Some(pending.recipient_name.clone()),
             correlation_id: None,
             tx,
@@ -21993,6 +22016,189 @@ printf '%s\n' "$3" >> '{}'
             inner.store.list_wire_receipts(&obsolete.id).unwrap(),
             obsolete_receipts
         );
+    }
+
+    #[test]
+    fn recipient_assignment_mixed_same_name_ids_reconcile_the_eligible_receipt() {
+        let (tmp, inner) = fault_rig();
+        let at = At::from_unix_millis;
+        let retired = register_backlog_recipient(inner.store.as_ref(), "alias", false, at(1));
+        let mut args = mail("alias", "mixed exact recipients");
+        args.to = WireAddress::All;
+        let (message, receipts) = inner.store.send_wire(args).unwrap();
+        let obsolete = &receipts[0];
+        assert_eq!(obsolete.recipient_id, retired.id.0);
+        let eligible = DeliveryReceipt {
+            recipient_id: Iri::parse("urn:zz:synthetic:eligible").unwrap(),
+            ..obsolete.clone()
+        };
+        assert!(obsolete.recipient_id < eligible.recipient_id);
+        let settled = DeliveryReceipt {
+            recipient_id: Iri::parse("urn:zy:synthetic:settled").unwrap(),
+            status: DeliveryStatus::Acked,
+            acked_at: Some(at(11)),
+            ..eligible.clone()
+        };
+        inner
+            .store
+            .import_wire_batch(&[], &[eligible.clone(), settled.clone()])
+            .unwrap();
+        inner
+            .store
+            .retire_agent(&retired.id, at(20), "test")
+            .unwrap();
+
+        let dispatch = |report: &mut DispatchReport| {
+            inner
+                .dispatch_and_propagate(
+                    &message,
+                    "alias",
+                    at(30),
+                    None,
+                    &DirectDispatchAttempt::new(DirectDispatch::Existing),
+                    report,
+                )
+                .unwrap()
+                .0
+        };
+        let mut no_route_report = DispatchReport::default();
+        let no_route = assert_no_ordinary_transport(|| dispatch(&mut no_route_report));
+        assert!(matches!(no_route, DispatchOutcome::NoRoute));
+
+        lock(&inner.routes).upsert_explicit(
+            "alias",
+            VendorRoute::Webhook {
+                socket_path: tmp.path().join("unused.sock"),
+            },
+            at(30),
+        );
+        inner
+            .store
+            .fail_queue_guard_reads
+            .store(true, Ordering::SeqCst);
+        let mut guard_report = DispatchReport::default();
+        let deferred = assert_no_ordinary_transport(|| dispatch(&mut guard_report));
+        assert!(matches!(deferred, DispatchOutcome::QueueGuardDeferred));
+        assert_eq!(guard_report.queue_guard_deferred.as_ref(), Some(&eligible));
+        inner
+            .store
+            .fail_queue_guard_reads
+            .store(false, Ordering::SeqCst);
+        inner
+            .store
+            .fail_runtime_reads
+            .store(false, Ordering::SeqCst);
+
+        let mut report = DispatchReport::default();
+        let outcome = with_transport(Ok(()), || dispatch(&mut report));
+        assert!(matches!(outcome, DispatchOutcome::Resolved));
+        assert_eq!(report.route_dispatch_calls, 1);
+        let rows = inner.store.list_wire_receipts(&message.id).unwrap();
+        assert_eq!(&rows[0], obsolete);
+        assert_eq!(rows[1], settled);
+        assert_eq!(rows[2].recipient_id, eligible.recipient_id);
+        assert!(is_confirmed_receipt(&rows[2]));
+    }
+
+    #[test]
+    fn recipient_assignment_ambiguous_admissions_remain_available() {
+        for (retired_at, resumed_at, admitted_at) in [(20, 20, 10), (30, 20, 25), (20, 30, 30)] {
+            let (_tmp, inner) = fault_rig();
+            let base = now_at().unix_millis() - 100;
+            let at = |offset| At::from_unix_millis(base + offset);
+            let agent = register_backlog_recipient(inner.store.as_ref(), "held", false, at(1));
+            let mut old = mail("held", "old assignment");
+            old.at = at(admitted_at);
+            let (old, receipts) = inner.store.send_wire_awaiting_daemon(old).unwrap();
+            inner
+                .store
+                .retire_agent(&agent.id, at(retired_at), "test")
+                .unwrap();
+            assert_eq!(
+                register_backlog_recipient(inner.store.as_ref(), "held", true, at(resumed_at)).id,
+                agent.id
+            );
+            assert_no_ordinary_transport(|| {
+                let result = inner
+                    .dispatch_and_propagate(
+                        &old,
+                        "held",
+                        at(40),
+                        None,
+                        &DirectDispatchAttempt {
+                            locally_admitted_at: Some(at(admitted_at)),
+                            ..DirectDispatchAttempt::new(DirectDispatch::Existing)
+                        },
+                        &mut DispatchReport::default(),
+                    )
+                    .unwrap();
+                assert!(matches!(result.0, DispatchOutcome::Resolved));
+            });
+            let (_, subscription) = inner.handle_local_request(LocalRequest::Subscribe {
+                recipient: Some("held".into()),
+                correlation_id: None,
+            });
+            let subscription = subscription.unwrap();
+            inner.drain_awaiting_daemon_messages_inner(true).unwrap();
+            assert!(subscription.try_recv().is_err());
+            assert_eq!(inner.store.list_wire_receipts(&old.id).unwrap(), receipts);
+            assert!(
+                inner
+                    .store
+                    .list_wire_delivery_admissions()
+                    .unwrap()
+                    .iter()
+                    .any(|marker| marker.message_id == old.id)
+            );
+            let mut fresh = mail("held", "current assignment");
+            fresh.at = at(40);
+            let (fresh, receipts) = inner.store.send_wire(fresh).unwrap();
+            assert!(
+                allows_daemon_dispatch(inner.store.as_ref(), &fresh, &receipts[0], Some(&at(40)),)
+                    .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn recipient_assignment_notification_uses_the_checked_subscriber_audience() {
+        let (_tmp, inner) = fault_rig();
+        let base = now_at().unix_millis() - 100;
+        let at = move |offset| At::from_unix_millis(base + offset);
+        let first = register_backlog_recipient(inner.store.as_ref(), "first", false, at(1));
+        let second = register_backlog_recipient(inner.store.as_ref(), "second", false, at(1));
+        for name in ["first", "second"] {
+            let mut args = mail(name, "old assignment");
+            args.at = at(2);
+            inner.store.send_wire_awaiting_daemon(args).unwrap();
+        }
+        let during_drain = Arc::clone(&inner);
+        let views = Arc::new(Mutex::new(Vec::new()));
+        let replacement_views = Arc::clone(&views);
+        *lock(&inner.store.after_registry_snapshot) = Some(Box::new(move || {
+            for agent in [first, second] {
+                during_drain
+                    .store
+                    .retire_agent(&agent.id, at(3), "test")
+                    .unwrap();
+                register_backlog_recipient(
+                    during_drain.store.as_ref(),
+                    &agent.name_key,
+                    true,
+                    at(4),
+                );
+                let (_, subscription) =
+                    during_drain.handle_local_request(LocalRequest::Subscribe {
+                        recipient: Some(agent.name_key),
+                        correlation_id: None,
+                    });
+                lock(&replacement_views).push(subscription.unwrap());
+            }
+        }));
+        inner.drain_awaiting_daemon_messages_inner(true).unwrap();
+        for subscription in lock(&views).iter() {
+            assert!(subscription.try_recv().is_err());
+        }
     }
 
     #[test]

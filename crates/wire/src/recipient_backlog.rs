@@ -49,6 +49,7 @@ pub struct RecipientBacklog {
 #[derive(Default)]
 struct AssignmentHistory {
     last_at: Option<At>,
+    max_at: Option<At>,
     last_status: Option<AgentStatus>,
     retired_at: Option<At>,
     resumed_at: Option<At>,
@@ -59,6 +60,9 @@ impl AssignmentHistory {
     fn record(&mut self, status: AgentStatus, at: At) {
         if self.last_at.as_ref().is_some_and(|last_at| &at < last_at) {
             self.ambiguous = true;
+        }
+        if self.max_at.as_ref().is_none_or(|max_at| &at > max_at) {
+            self.max_at = Some(at.clone());
         }
         match status {
             AgentStatus::Retired => {
@@ -82,14 +86,26 @@ impl AssignmentHistory {
         envelope_at: &At,
         locally_admitted_at: Option<&At>,
     ) -> RecipientAssignment {
-        if self.ambiguous
-            || self.last_status == Some(AgentStatus::Retired)
+        if self.last_status == Some(AgentStatus::Retired)
             || self
                 .last_at
                 .as_ref()
                 .is_some_and(|last_at| last_at != &agent.updated_at)
         {
             return RecipientAssignment::Unresolved;
+        }
+        if self.ambiguous {
+            // A trusted admission strictly after every observed event still
+            // belongs to the current assignment when earlier clocks disagree.
+            return if locally_admitted_at.is_some_and(|admitted_at| {
+                self.max_at
+                    .as_ref()
+                    .is_some_and(|max_at| admitted_at > max_at)
+            }) {
+                RecipientAssignment::Active
+            } else {
+                RecipientAssignment::Unresolved
+            };
         }
         let Some(resumed_at) = &self.resumed_at else {
             return RecipientAssignment::Active;
@@ -190,11 +206,23 @@ impl RecipientAssignments {
         receipt: &DeliveryReceipt,
         locally_admitted_at: Option<&At>,
     ) -> bool {
-        match self.classify(message, receipt, locally_admitted_at) {
-            RecipientAssignment::Retired | RecipientAssignment::PriorAssignment => true,
+        self.held_assignment(message, receipt, locally_admitted_at)
+            .is_some()
+    }
+
+    pub(crate) fn held_assignment(
+        &self,
+        message: &WireMessage,
+        receipt: &DeliveryReceipt,
+        locally_admitted_at: Option<&At>,
+    ) -> Option<RecipientAssignment> {
+        let assignment = self.classify(message, receipt, locally_admitted_at);
+        match assignment {
+            RecipientAssignment::Retired | RecipientAssignment::PriorAssignment => Some(assignment),
             RecipientAssignment::Unresolved => normalize_persona(&receipt.recipient_name)
-                .is_some_and(|name| self.exact_agent(receipt, &name).is_some()),
-            RecipientAssignment::Active | RecipientAssignment::Reserved => false,
+                .filter(|name| self.exact_agent(receipt, name).is_some())
+                .map(|_| assignment),
+            RecipientAssignment::Active | RecipientAssignment::Reserved => None,
         }
     }
 
@@ -236,20 +264,10 @@ pub(crate) fn allows_daemon_dispatch(
     if agent.status == AgentStatus::Retired {
         return Ok(false);
     }
-    // If the exact active record already existed at local admission, there is
-    // no later registry transition to inspect on the normal dispatch path.
-    if locally_admitted_at.is_some_and(|at| at > &agent.updated_at) {
-        return Ok(true);
-    }
     let assignments = RecipientAssignments::with_agents(store, [agent])?;
-    Ok(if locally_admitted_at.is_some() {
-        !matches!(
-            assignments.classify(message, receipt, locally_admitted_at),
-            RecipientAssignment::PriorAssignment
-        )
-    } else {
-        !assignments.requires_explicit_ack(message, receipt, None)
-    })
+    Ok(assignments
+        .held_assignment(message, receipt, locally_admitted_at)
+        .is_none())
 }
 
 /// Recover the locally stored admission time. Hosted imports bind an exact

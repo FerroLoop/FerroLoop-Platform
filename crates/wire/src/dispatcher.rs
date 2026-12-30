@@ -8825,6 +8825,8 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         return (Vec::new(), None);
     }
     let exact_direct_receipt = msg.to.is_direct() && receipts.len() == 1;
+    let same_name_receipts =
+        check_assignment.is_some() && recipient.is_some() && receipts.len() > 1;
     let deliverable = |rcpt: &DeliveryReceipt| {
         !matches!(
             rcpt.status,
@@ -8851,6 +8853,8 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
     let admit_direct = admit_direct.filter(|_| msg.to.is_direct() || report.rechecking_queue_guard);
     let mut updated = Vec::new();
     let mut attempted = false;
+    let mut assignment_eligible = None;
+    let mut assignment_skipped = false;
     #[cfg(test)]
     let allow_format_raise = report
         .allow_queue_guard_raise
@@ -8868,9 +8872,13 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         };
         if let Some(check) = check_assignment {
             match check(&rcpt) {
-                Ok(true) => (),
+                Ok(true) => {
+                    if assignment_eligible.is_none() {
+                        assignment_eligible = Some(rcpt.recipient_id.clone());
+                    }
+                }
                 Ok(false) => {
-                    report.recipient_assignment_inbox_only = true;
+                    assignment_skipped = true;
                     continue;
                 }
                 Err(_) => {
@@ -9069,7 +9077,7 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         };
         let receipt_update = write_receipt(
             &rcpt,
-            guard.armed.get() || report.required_receipt_id.is_some(),
+            guard.armed.get() || report.required_receipt_id.is_some() || same_name_receipts,
             target_status,
             increment_attempts,
             now.clone(),
@@ -9115,6 +9123,11 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
             Ok(None) => report.record_failure(FailureStage::ReceiptWriteMissing),
             Err(_) => report.record_failure(FailureStage::ReceiptWriteError),
         }
+    }
+    if assignment_skipped {
+        report.recipient_assignment_inbox_only =
+            assignment_eligible.is_none() && !report.assignment_check_deferred;
+        report.assignment_eligible_receipt_id = assignment_eligible;
     }
     (updated, Some(attempted))
 }
