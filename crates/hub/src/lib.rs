@@ -408,7 +408,53 @@ enum QueuedPromptCompletion {
     Delivered,
     NotConnected(String),
     Held(String),
+    DeferredBusy {
+        error: String,
+        hold_reason: &'static str,
+    },
     Unconfirmed(String),
+}
+
+const TRANSIENT_BUSY_AUTO_RETRY_BACKOFFS: &[Duration] = &[
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_millis(1_000),
+    Duration::from_millis(2_000),
+];
+
+/// Visible hold fields captured before a queued prompt transitions to `Sending`,
+/// so an unchanged transient busy hold can be recognized when settling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PreClaimHoldState {
+    pub(crate) was_pending: bool,
+    pub(crate) hold_reason: Option<String>,
+    pub(crate) delivery_error: Option<String>,
+    pub(crate) refusal_reason: Option<String>,
+    pub(crate) failure_stage: Option<QueuedPromptFailureStage>,
+    pub(crate) retries_exhausted: bool,
+}
+
+impl PreClaimHoldState {
+    pub(crate) fn from_item(item: &QueuedOperatorPrompt) -> Self {
+        Self {
+            was_pending: item.delivery_state == QueuedDeliveryState::Pending,
+            hold_reason: item.hold_reason.clone(),
+            delivery_error: item.delivery_error.clone(),
+            refusal_reason: item.refusal_reason.clone(),
+            failure_stage: item.failure_stage,
+            retries_exhausted: item.retries_exhausted,
+        }
+    }
+
+    fn matches_settled(&self, item: &QueuedOperatorPrompt) -> bool {
+        self.was_pending
+            && item.delivery_state == QueuedDeliveryState::Pending
+            && self.hold_reason == item.hold_reason
+            && self.delivery_error == item.delivery_error
+            && self.refusal_reason == item.refusal_reason
+            && self.failure_stage == item.failure_stage
+            && self.retries_exhausted == item.retries_exhausted
+    }
 }
 
 #[derive(Debug, Default)]
@@ -429,6 +475,9 @@ struct PromptQueueState {
     targets: BTreeMap<String, PromptQueueTarget>,
     /// Per-prompt `(probes_run, next_probe_at_ms, session_busy)` for zero-key holds.
     composer_hold_probes: BTreeMap<String, (u32, i64, bool)>,
+    /// Per-prompt `(unchanged_retries, next_retry_at)` pacing repeated unchanged
+    /// transient busy holds during automatic drains.
+    transient_busy_auto_retries: BTreeMap<String, (u32, Instant)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -509,6 +558,7 @@ pub(crate) struct SessionDispatchGuard<'a> {
     raw: String,
     codex_peer: Option<String>,
     prompt_id: Option<String>,
+    pre_claim_hold: Option<PreClaimHoldState>,
     require_idle: bool,
     direct_admission_seq: Option<u64>,
     claude_dispatch: bool,
@@ -516,6 +566,10 @@ pub(crate) struct SessionDispatchGuard<'a> {
 }
 
 impl SessionDispatchGuard<'_> {
+    pub(crate) fn pre_claim_hold(&self) -> Option<&PreClaimHoldState> {
+        self.pre_claim_hold.as_ref()
+    }
+
     pub(crate) fn codex_queue_pair(&self) -> Option<(&str, &str)> {
         let peer = self.codex_peer.as_deref()?;
         let canonical = self.canonical.as_str();
@@ -790,7 +844,12 @@ impl QueuedOperatorPrompt {
         match self.delivery_state {
             QueuedDeliveryState::Pending => {
                 self.refuse(PARKED_PROMPT_REPLACED.into(), Some("session_replaced"));
-                api::operator_prompt_delivery_log(&self.id, "refused", "session_replaced");
+                api::operator_prompt_delivery_log(
+                    self.persona.as_deref().unwrap_or(&self.session_id),
+                    &self.id,
+                    "refused",
+                    "session_replaced",
+                );
                 true
             }
             QueuedDeliveryState::Sending => {
@@ -832,6 +891,26 @@ impl PromptQueueState {
             .min_by_key(|item| item.admission_seq)
     }
 
+    fn clear_transient_busy_retries_for_session(&mut self, session_key: &str) {
+        let ids: Vec<String> = self
+            .queues
+            .iter()
+            .flat_map(|(key, queue)| {
+                queue
+                    .iter()
+                    .filter(move |item| {
+                        key == session_key
+                            || item.session_id == session_key
+                            || item.intended_codex_thread_id.as_deref() == Some(session_key)
+                    })
+                    .map(|item| item.id.clone())
+            })
+            .collect();
+        for id in ids {
+            self.transient_busy_auto_retries.remove(&id);
+        }
+    }
+
     fn codex_queue_has_unconfirmed(
         &self,
         canonical: &str,
@@ -868,6 +947,7 @@ impl PromptQueueState {
         queue.retain(|item| {
             if item.claude_binding.is_some() && item.retained_as_draft {
                 self.composer_hold_probes.remove(&item.id);
+                self.transient_busy_auto_retries.remove(&item.id);
                 self.refused_claude_drafts
                     .insert(item.id.clone(), (item.clone(), Instant::now()));
                 changed = true;
@@ -968,6 +1048,7 @@ impl PromptQueueState {
     ) -> (QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>) {
         let mut item = self.make_item(session_key, input, admission_seq);
         item.admission_wait_reason = wait_reason;
+        self.clear_transient_busy_retries_for_session(session_key);
         let queue = self.queues.entry(session_key.to_string()).or_default();
         let index = queue.partition_point(|pending| pending.admission_seq < admission_seq);
         queue.insert(index, item.clone());
@@ -1509,6 +1590,7 @@ impl HubState {
     pub fn clear_session_in_flight(&self, session_key: &str) {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         guard.in_flight.remove(session_key);
+        guard.clear_transient_busy_retries_for_session(session_key);
     }
 
     pub(crate) fn queue_available(&self) -> bool {
@@ -1782,6 +1864,7 @@ impl HubState {
         prompt_id: &str,
     ) -> Option<QueuedOperatorPrompt> {
         self.claim_queued_prompt_aliases_inner(canonical, raw, None, prompt_id, false)
+            .map(|(item, _)| item)
     }
 
     fn claim_queued_prompt_aliases_inner(
@@ -1791,7 +1874,7 @@ impl HubState {
         codex_legacy: Option<&str>,
         prompt_id: &str,
         require_idle: bool,
-    ) -> Option<QueuedOperatorPrompt> {
+    ) -> Option<(QueuedOperatorPrompt, PreClaimHoldState)> {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         let keys = [Some(canonical), Some(raw), codex_legacy];
         if !guard.queue_available()
@@ -1821,7 +1904,7 @@ impl HubState {
         {
             return None;
         }
-        let (previous, item) = {
+        let (previous, pre_claim, item) = {
             let queue_key = if guard
                 .queues
                 .get(canonical)
@@ -1840,10 +1923,11 @@ impl HubState {
                 return None;
             }
             let previous = item.clone();
+            let pre_claim = PreClaimHoldState::from_item(&previous);
             item.delivery_state = QueuedDeliveryState::Sending;
             item.delivery_error = None;
             item.hold_reason = None;
-            (previous, item.clone())
+            (previous, pre_claim, item.clone())
         };
         // Never start transport until the exact claim is durable.
         if !guard.checkpoint() {
@@ -1859,7 +1943,7 @@ impl HubState {
         guard
             .active_queue_sends
             .extend(keys.into_iter().flatten().map(str::to_owned));
-        Some(item)
+        Some((item, pre_claim))
     }
 
     pub(crate) fn is_oldest_codex_queue_head(
@@ -1873,6 +1957,23 @@ impl HubState {
             .unwrap_or_else(|e| e.into_inner())
             .oldest_codex_queue_head(canonical, legacy)
             .is_some_and(|item| item.id == prompt_id)
+    }
+
+    pub(crate) fn is_transient_busy_auto_retry_deferred(&self, prompt_id: &str) -> bool {
+        self.prompt_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .transient_busy_auto_retries
+            .get(prompt_id)
+            .is_some_and(|(_, next_retry_at)| Instant::now() < *next_retry_at)
+    }
+
+    pub(crate) fn clear_transient_busy_auto_retry(&self, prompt_id: &str) {
+        self.prompt_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .transient_busy_auto_retries
+            .remove(prompt_id);
     }
 
     /// Claim a queued item and keep its session fenced until the returned guard drops.
@@ -1900,7 +2001,7 @@ impl HubState {
         prompt_id: &str,
         require_idle: bool,
     ) -> Option<(QueuedOperatorPrompt, SessionDispatchGuard<'a>)> {
-        let item = self.claim_queued_prompt_aliases_inner(
+        let (item, pre_claim) = self.claim_queued_prompt_aliases_inner(
             canonical,
             raw,
             codex_legacy,
@@ -1915,6 +2016,7 @@ impl HubState {
                 raw: raw.into(),
                 codex_peer: codex_legacy.map(str::to_owned),
                 prompt_id: Some(prompt_id.to_owned()),
+                pre_claim_hold: Some(pre_claim),
                 require_idle,
                 direct_admission_seq: None,
                 claude_dispatch: false,
@@ -1971,6 +2073,7 @@ impl HubState {
             raw: native.into(),
             codex_peer: None,
             prompt_id: None,
+            pre_claim_hold: None,
             require_idle: false,
             direct_admission_seq: None,
             claude_dispatch: false,
@@ -1998,6 +2101,7 @@ impl HubState {
             raw: requested.into(),
             codex_peer: None,
             prompt_id: None,
+            pre_claim_hold: None,
             require_idle: false,
             direct_admission_seq: None,
             claude_dispatch: false,
@@ -2201,6 +2305,7 @@ impl HubState {
             raw: raw.into(),
             codex_peer: codex_legacy.map(str::to_owned),
             prompt_id: None,
+            pre_claim_hold: None,
             require_idle: !force,
             direct_admission_seq,
             claude_dispatch: false,
@@ -2271,17 +2376,49 @@ impl HubState {
         )
     }
 
+    pub(crate) fn finish_transient_busy_queued_prompt(
+        &self,
+        session_key: &str,
+        prompt_id: &str,
+        error: String,
+        hold_reason: &'static str,
+        auto_drain: bool,
+        pre_claim: Option<&PreClaimHoldState>,
+    ) -> (Vec<QueuedOperatorPrompt>, bool) {
+        self.complete_queued_prompt_with_change(
+            session_key,
+            prompt_id,
+            QueuedPromptCompletion::DeferredBusy { error, hold_reason },
+            auto_drain,
+            pre_claim,
+        )
+    }
+
     fn complete_queued_prompt(
         &self,
         session_key: &str,
         prompt_id: &str,
         completion: QueuedPromptCompletion,
     ) -> Vec<QueuedOperatorPrompt> {
+        self.complete_queued_prompt_with_change(session_key, prompt_id, completion, false, None)
+            .0
+    }
+
+    fn complete_queued_prompt_with_change(
+        &self,
+        session_key: &str,
+        prompt_id: &str,
+        completion: QueuedPromptCompletion,
+        auto_drain: bool,
+        pre_claim: Option<&PreClaimHoldState>,
+    ) -> (Vec<QueuedOperatorPrompt>, bool) {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         let Some(queue) = guard.queues.get_mut(session_key) else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
+        let is_deferred_busy = matches!(completion, QueuedPromptCompletion::DeferredBusy { .. });
         let mut finished_ok = false;
+        let mut state_changed = true;
         let mut original = None;
         if let Some(pos) = queue
             .iter()
@@ -2300,6 +2437,17 @@ impl HubState {
                 QueuedPromptCompletion::Held(error) => {
                     queue[pos].hold(error);
                 }
+                QueuedPromptCompletion::DeferredBusy { error, hold_reason } => {
+                    let item = &mut queue[pos];
+                    item.delivery_state = QueuedDeliveryState::Pending;
+                    item.delivery_error = Some(error);
+                    item.hold_reason = Some(hold_reason.to_owned());
+                    item.refusal_reason = None;
+                    item.failure_stage = None;
+                    item.codex_thread_unavailable = None;
+                    item.retries_exhausted = false;
+                    state_changed = pre_claim.is_none_or(|before| !before.matches_settled(item));
+                }
                 QueuedPromptCompletion::Unconfirmed(error) => {
                     queue[pos].mark_unconfirmed();
                     queue[pos].delivery_error = Some(error);
@@ -2307,17 +2455,42 @@ impl HubState {
                 }
             }
         }
-        let composer_held = queue.iter().find(|q| {
-            q.id == prompt_id
-                && q.delivery_state == QueuedDeliveryState::Pending
-                && q.delivery_error
-                    .as_deref()
-                    .is_some_and(is_composer_occupied_error)
-        });
+        let composer_held = (!is_deferred_busy)
+            .then(|| {
+                queue.iter().find(|q| {
+                    q.id == prompt_id
+                        && q.delivery_state == QueuedDeliveryState::Pending
+                        && q.delivery_error
+                            .as_deref()
+                            .is_some_and(is_composer_occupied_error)
+                })
+            })
+            .flatten();
         let busy_hold = composer_held.map(QueuedOperatorPrompt::is_busy_hold);
         let out = queue.clone();
+        if is_deferred_busy {
+            if auto_drain && !state_changed {
+                let count = guard
+                    .transient_busy_auto_retries
+                    .get(prompt_id)
+                    .map_or(0, |(retries, _)| *retries)
+                    .saturating_add(1);
+                let idx = (count as usize - 1).min(TRANSIENT_BUSY_AUTO_RETRY_BACKOFFS.len() - 1);
+                let next_retry_at = Instant::now() + TRANSIENT_BUSY_AUTO_RETRY_BACKOFFS[idx];
+                guard
+                    .transient_busy_auto_retries
+                    .insert(prompt_id.to_owned(), (count, next_retry_at));
+            } else {
+                // Leave the initial transition into transient hold and explicit Send Now unthrottled
+                // so recovery is immediate as soon as contention clears.
+                guard.transient_busy_auto_retries.remove(prompt_id);
+            }
+        } else {
+            guard.transient_busy_auto_retries.remove(prompt_id);
+        }
         if finished_ok {
             guard.composer_hold_probes.remove(prompt_id);
+            guard.clear_transient_busy_retries_for_session(session_key);
             if out.is_empty() {
                 guard.queues.remove(session_key);
             }
@@ -2352,9 +2525,9 @@ impl HubState {
             } else {
                 queue[pos] = row;
             }
-            return queue.clone();
+            return (queue.clone(), true);
         }
-        out
+        (out, state_changed)
     }
 
     pub(crate) fn finish_bound_claude_hold(
@@ -2390,6 +2563,7 @@ impl HubState {
         if probe.is_none() {
             queues.composer_hold_probes.remove(prompt_id);
         }
+        queues.transient_busy_auto_retries.remove(prompt_id);
         queues.archive_refused_claude_drafts(session_key);
         queues.checkpoint();
         snapshot
@@ -2580,6 +2754,7 @@ impl HubState {
         }
         let remaining = queue.clone();
         guard.composer_hold_probes.remove(prompt_id);
+        guard.transient_busy_auto_retries.remove(prompt_id);
         guard.archive_refused_claude_drafts(session_key);
         guard.checkpoint();
         remaining
@@ -2715,6 +2890,7 @@ impl HubState {
         }
         for id in invalidated {
             guard.composer_hold_probes.remove(&id);
+            guard.transient_busy_auto_retries.remove(&id);
         }
         for &key in keys {
             if include_bound_claude
@@ -2762,6 +2938,8 @@ impl HubState {
             guard.queues.remove(session_key);
         }
         guard.composer_hold_probes.remove(prompt_id);
+        guard.transient_busy_auto_retries.remove(prompt_id);
+        guard.clear_transient_busy_retries_for_session(session_key);
         if item.delivery_state == QueuedDeliveryState::Unconfirmed {
             // Only unwind-owned fences carry queue aliases. Do not clear a later direct
             // dispatch's unrelated unknown fence, or another alias's unresolved item.
@@ -2836,6 +3014,8 @@ impl HubState {
             }
             return Ok(None);
         }
+        guard.transient_busy_auto_retries.remove(prompt_id);
+        guard.clear_transient_busy_retries_for_session(session_key);
         Ok(Some((updated, snapshot)))
     }
 
@@ -3287,6 +3467,28 @@ impl HubState {
                 }),
             },
         );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_in_flight_session(&self, session_key: &str) -> bool {
+        self.prompt_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight
+            .contains_key(session_key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn codex_in_flight_completion(
+        &self,
+        session_key: &str,
+    ) -> Option<Arc<prompt_completion::Completion>> {
+        self.prompt_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight
+            .get(session_key)
+            .and_then(|flight| flight.codex_completion.clone())
     }
 
     pub(crate) fn mark_codex_prompt_in_flight(

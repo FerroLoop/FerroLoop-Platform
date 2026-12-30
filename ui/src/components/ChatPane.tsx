@@ -1027,6 +1027,10 @@ export const sessionDeliveryReceipts = new Map<string, {
   text: string;
   promptId?: string;
   diagnosticScope?: string;
+  unconfirmedPromptId?: string;
+  recordedAtSeq?: number;
+  attemptSeq?: number;
+  apiClient?: HubApiClient;
 }>();
 /** A prompt held because the vendor composer holds non-wire input or a dialog (#496). Zero keys were sent, so it is known not to have landed and stays retryable. */
 export function isComposerHeldPrompt(item: QueuedOperatorPrompt): boolean {
@@ -1035,11 +1039,24 @@ export function isComposerHeldPrompt(item: QueuedOperatorPrompt): boolean {
     || item.hold_reason === "composer_suggestion"
     || item.hold_reason === "session_busy";
 }
+/** A pending prompt held transiently while session registration or the delivery journal is busy. Zero keys were sent, so it stays retryable. */
+export function isTransientBusyHold(item: QueuedOperatorPrompt): boolean {
+  return (!item.delivery_state || item.delivery_state === "pending")
+    && (item.hold_reason === "route_registration_busy"
+      || item.hold_reason === "workspace_busy");
+}
+function isRetryableHeldPrompt(item: QueuedOperatorPrompt): boolean {
+  return isComposerHeldPrompt(item) || isTransientBusyHold(item);
+}
 export function composerHoldText(item: QueuedOperatorPrompt): string {
   const reason = composerHoldDetail(item.hold_reason);
   return item.retries_exhausted
     ? `Held: ${reason}, so nothing was sent. Automatic retries have stopped. You can use Send Now or remove this item.`
     : `Held: ${reason}, so nothing was sent. It will retry automatically when the session is ready.`;
+}
+export function transientBusyHoldText(item: QueuedOperatorPrompt): string {
+  const reason = composerHoldDetail(item.hold_reason);
+  return `Held: ${reason}, so nothing was sent. It will retry automatically when ready, or you can use Send Now.`;
 }
 
 function codexThreadUnavailableMessage(reason: PromptResponse["codex_thread_unavailable"]): string {
@@ -1080,6 +1097,7 @@ function queuedPromptStatus(item: QueuedOperatorPrompt, hasUnconfirmedReceipt: b
         : "Delivery unconfirmed. Check the session before removing this item.";
     default:
       if (isComposerHeldPrompt(item)) return composerHoldText(item);
+      if (isTransientBusyHold(item)) return transientBusyHoldText(item);
       if (item.hold_reason) return "Held by the Hub. Wait reason unavailable.";
       if (item.delivery_error) return "Queued with a delivery issue.";
       if (item.admission_wait_reason === "awaiting_confirmed_idle") {
@@ -1107,7 +1125,7 @@ function PromptQueueDiagnostics({
       setLast(null);
     }
   }, [epoch, epochChanged, status]);
-  const isHeld = observed && isComposerHeldPrompt(item);
+  const isHeld = observed && isRetryableHeldPrompt(item);
 
   return (
     <div
@@ -1127,16 +1145,231 @@ function PromptQueueDiagnostics({
   );
 }
 
-// A lost Send Now reply must also hold its queue item against another click.
-const unconfirmedQueuedPrompts = new Map<string, Set<string>>();
+interface UnconfirmedQueuedPromptGuard {
+  apiClient?: HubApiClient;
+  attemptSeq?: number;
+  recordedAtSeq: number;
+}
+
+function sendNowInFlightKey(target: string, promptId: string): string {
+  return JSON.stringify([target, promptId]);
+}
+
+interface AuthoritativeQueueObservation {
+  owner: TranscriptReadOwner;
+  target: string;
+  startedSeq: number;
+  completedSeq: number;
+}
+
+type GuardResolution = "active" | "retire" | "retire_and_clear_receipt";
+
+// A lost Send Now reply must also hold its queue item against another click
+// until fresh post-attempt authoritative Hub evidence resolves it. Isolate
+// guards per apiClient so a stale client's late failure can never overwrite or
+// collide with a replacement client's newer guard.
+type TargetUnconfirmedGuardMap = Map<string, Map<string, UnconfirmedQueuedPromptGuard>>;
+let unconfirmedQueuedPromptsByClient = new WeakMap<HubApiClient, TargetUnconfirmedGuardMap>();
+const unconfirmedQueuedPromptsWithoutClient: TargetUnconfirmedGuardMap = new Map();
+let queueTimelineSeq = 0;
+export function allocateQueueTimelineSeq(): number {
+  return ++queueTimelineSeq;
+}
 const deliveryReceiptListeners = new Set<() => void>();
-function recordUnconfirmedDelivery(target: string, promptId?: string) {
-  if (promptId) {
-    const ids = unconfirmedQueuedPrompts.get(target) ?? new Set<string>();
-    ids.add(promptId);
-    unconfirmedQueuedPrompts.set(target, ids);
+function notifyDeliveryReceipts() {
+  for (const listener of deliveryReceiptListeners) listener();
+}
+function getClientUnconfirmedTargets(
+  client: HubApiClient | undefined,
+  create = false,
+): TargetUnconfirmedGuardMap | undefined {
+  if (!client) return unconfirmedQueuedPromptsWithoutClient;
+  let byTarget = unconfirmedQueuedPromptsByClient.get(client);
+  if (!byTarget && create) {
+    byTarget = new Map();
+    unconfirmedQueuedPromptsByClient.set(client, byTarget);
   }
-  recordPromptDelivery(target, { session_id: target, delivery_stage: "unconfirmed" });
+  return byTarget;
+}
+function getUnconfirmedGuards(
+  target: string,
+  client: HubApiClient | undefined,
+  create = false,
+): Map<string, UnconfirmedQueuedPromptGuard> | undefined {
+  const byTarget = getClientUnconfirmedTargets(client, create);
+  if (!byTarget) return undefined;
+  let guards = byTarget.get(target);
+  if (!guards && create) {
+    guards = new Map();
+    byTarget.set(target, guards);
+  }
+  return guards;
+}
+export function clearUnconfirmedQueuedPrompts(): void {
+  unconfirmedQueuedPromptsByClient = new WeakMap<HubApiClient, TargetUnconfirmedGuardMap>();
+  unconfirmedQueuedPromptsWithoutClient.clear();
+}
+function recordUnconfirmedDelivery(
+  target: string,
+  promptId?: string,
+  guardMeta?: Omit<UnconfirmedQueuedPromptGuard, "recordedAtSeq">,
+) {
+  const client = guardMeta?.apiClient;
+  const attemptSeq = guardMeta?.attemptSeq;
+  if (promptId) {
+    const guards = getUnconfirmedGuards(target, client, true)!;
+    const existing = guards.get(promptId);
+    if (
+      existing &&
+      attemptSeq !== undefined &&
+      existing.attemptSeq !== undefined &&
+      attemptSeq < existing.attemptSeq
+    ) {
+      return;
+    }
+    const recordedAtSeq = allocateQueueTimelineSeq();
+    guards.set(promptId, { ...guardMeta, recordedAtSeq });
+    const updatedReceipt = recordPromptDelivery(
+      target,
+      { session_id: target, delivery_stage: "unconfirmed" },
+      undefined,
+      promptId,
+      attemptSeq,
+      recordedAtSeq,
+      client,
+    );
+    if (!updatedReceipt) notifyDeliveryReceipts();
+    return;
+  }
+  const recordedAtSeq = allocateQueueTimelineSeq();
+  recordPromptDelivery(
+    target,
+    { session_id: target, delivery_stage: "unconfirmed" },
+    undefined,
+    undefined,
+    attemptSeq,
+    recordedAtSeq,
+    client,
+  );
+}
+function retireUnconfirmedGuard(
+  target: string,
+  promptId: string,
+  clearReceipt: boolean,
+  client?: HubApiClient,
+  matchClient = false,
+  observationSeq?: number,
+): boolean {
+  let changed = false;
+  const guards = getUnconfirmedGuards(target, client);
+  const existing = guards?.get(promptId);
+  if (existing && observationSeq !== undefined && observationSeq <= existing.recordedAtSeq) {
+    return false;
+  }
+  if (existing && (!matchClient || existing.apiClient === client)) {
+    guards!.delete(promptId);
+    if (guards!.size === 0) {
+      const byTarget = getClientUnconfirmedTargets(client);
+      byTarget?.delete(target);
+      if (client && byTarget && byTarget.size === 0) {
+        unconfirmedQueuedPromptsByClient.delete(client);
+      }
+    }
+    changed = true;
+  }
+  if (clearReceipt) {
+    const receipt = sessionDeliveryReceipts.get(target);
+    if (
+      receipt?.stage === "unconfirmed" &&
+      receipt.unconfirmedPromptId === promptId &&
+      (!matchClient || receipt.apiClient === client) &&
+      (observationSeq === undefined || receipt.recordedAtSeq === undefined || observationSeq > receipt.recordedAtSeq)
+    ) {
+      const remainingGuards = getUnconfirmedGuards(target, client);
+      const remainingPromptId = remainingGuards
+        ? Array.from(remainingGuards.entries()).find(([, guard]) => !matchClient || guard.apiClient === client)?.[0]
+        : undefined;
+      if (remainingPromptId) {
+        const remainingGuard = remainingGuards!.get(remainingPromptId);
+        sessionDeliveryReceipts.set(target, {
+          ...receipt,
+          unconfirmedPromptId: remainingPromptId,
+          recordedAtSeq: remainingGuard?.recordedAtSeq ?? receipt.recordedAtSeq,
+          attemptSeq: remainingGuard?.attemptSeq ?? receipt.attemptSeq,
+          apiClient: remainingGuard?.apiClient,
+        });
+      } else {
+        sessionDeliveryReceipts.delete(target);
+      }
+      changed = true;
+    }
+  }
+  return changed;
+}
+function resolveUnconfirmedGuard(
+  guard: UnconfirmedQueuedPromptGuard,
+  item: QueuedOperatorPrompt | undefined,
+  opts: {
+    controlled: boolean;
+    observationCurrent: boolean;
+    observationStartedSeq?: number;
+    internalObservation: AuthoritativeQueueObservation | null;
+    owner: TranscriptReadOwner;
+    target: string;
+  },
+): GuardResolution {
+  // Require positive evidence of a current observation started strictly after
+  // the lost attempt before retiring any lost-reply guard (including refusal,
+  // absence, or transient busy holds).
+  const isFreshObservation = opts.controlled
+    ? opts.observationCurrent &&
+      opts.observationStartedSeq !== undefined &&
+      opts.observationStartedSeq > guard.recordedAtSeq
+    : Boolean(
+        opts.internalObservation &&
+          sameTranscriptOwner(opts.internalObservation.owner, opts.owner) &&
+          opts.internalObservation.target === opts.target &&
+          opts.internalObservation.startedSeq > guard.recordedAtSeq &&
+          opts.internalObservation.completedSeq > guard.recordedAtSeq,
+      );
+  if (!isFreshObservation) {
+    return "active";
+  }
+  if (item?.delivery_state === "refused") {
+    return "retire_and_clear_receipt";
+  }
+  if (!item) {
+    return "retire";
+  }
+  if (isTransientBusyHold(item)) {
+    return "retire_and_clear_receipt";
+  }
+  return "active";
+}
+function reconcileApiUnconfirmedGuards(
+  target: string,
+  nextQueue: QueuedOperatorPrompt[],
+  client: HubApiClient | undefined,
+  startedSeq: number,
+  completedSeq: number,
+) {
+  const guards = getUnconfirmedGuards(target, client);
+  if (!guards || guards.size === 0) return;
+  let changed = false;
+  for (const [promptId, guard] of Array.from(guards.entries())) {
+    if (guard.apiClient !== client) continue;
+    const isFresh = startedSeq > guard.recordedAtSeq && completedSeq > guard.recordedAtSeq;
+    if (!isFresh) continue;
+    const item = nextQueue.find((row) => row.id === promptId);
+    if (item?.delivery_state === "refused") {
+      if (retireUnconfirmedGuard(target, promptId, true, client, true, startedSeq)) changed = true;
+    } else if (!item) {
+      if (retireUnconfirmedGuard(target, promptId, false, client, true, startedSeq)) changed = true;
+    } else if (isTransientBusyHold(item)) {
+      if (retireUnconfirmedGuard(target, promptId, true, client, true, startedSeq)) changed = true;
+    }
+  }
+  if (changed) notifyDeliveryReceipts();
 }
 
 function isKnownPromptRefusal(error: unknown): boolean {
@@ -1145,22 +1378,103 @@ function isKnownPromptRefusal(error: unknown): boolean {
   return error instanceof HubApiError &&
     [400, 401, 403, 404, 409, 413, 415].includes(error.status);
 }
-function recordPromptDelivery(target: string, response?: PromptResponse, diagnosticScope?: string) {
+function maxDefinedSeq(a?: number, b?: number): number | undefined {
+  if (a === undefined) return b;
+  if (b === undefined) return a;
+  return Math.max(a, b);
+}
+function recordPromptDelivery(
+  target: string,
+  response?: PromptResponse,
+  diagnosticScope?: string,
+  unconfirmedPromptId?: string,
+  attemptSeq?: number,
+  recordedAtSeqOverride?: number,
+  client?: HubApiClient,
+): boolean {
   const text = promptDeliveryStatus(response);
   const promptId = diagnosticScope && !response?.queued ? response?.prompt_id : undefined;
+  const existing = sessionDeliveryReceipts.get(target);
+  const isUnconfirmed = response?.delivery_stage === "unconfirmed";
+  const promoteQueuedToNonQueuedUnconfirmed = isUnconfirmed &&
+    !unconfirmedPromptId &&
+    existing?.stage === "unconfirmed" &&
+    existing.apiClient === client &&
+    Boolean(existing.unconfirmedPromptId);
+  if (
+    existing &&
+    attemptSeq !== undefined &&
+    existing.attemptSeq !== undefined &&
+    attemptSeq < existing.attemptSeq &&
+    (!isUnconfirmed || existing.stage === "unconfirmed" || existing.apiClient !== client) &&
+    !promoteQueuedToNonQueuedUnconfirmed
+  ) {
+    return false;
+  }
+  if (attemptSeq !== undefined && !isUnconfirmed) {
+    if (
+      existing?.stage === "unconfirmed" &&
+      existing.apiClient === client &&
+      existing.recordedAtSeq !== undefined &&
+      attemptSeq <= existing.recordedAtSeq
+    ) {
+      return false;
+    }
+    const targetGuards = getUnconfirmedGuards(target, client);
+    if (targetGuards) {
+      for (const guard of targetGuards.values()) {
+        if (guard.recordedAtSeq >= attemptSeq) {
+          return false;
+        }
+      }
+    }
+  }
+  const preserveNonQueuedUnconfirmed = isUnconfirmed &&
+    existing?.stage === "unconfirmed" &&
+    existing.apiClient === client &&
+    !existing.unconfirmedPromptId;
+  const effectiveUnconfirmedPromptId =
+    isUnconfirmed && !preserveNonQueuedUnconfirmed
+      ? unconfirmedPromptId : undefined;
+  const sameClientUnconfirmedMerge =
+    promoteQueuedToNonQueuedUnconfirmed || preserveNonQueuedUnconfirmed;
+  const incomingRecordedAtSeq = isUnconfirmed
+    ? (recordedAtSeqOverride ?? allocateQueueTimelineSeq())
+    : undefined;
+  const recordedAtSeq = sameClientUnconfirmedMerge
+    ? maxDefinedSeq(existing?.recordedAtSeq, incomingRecordedAtSeq)
+    : incomingRecordedAtSeq;
+  const effectiveAttemptSeq = isUnconfirmed && existing && existing.apiClient === client
+    ? maxDefinedSeq(existing.attemptSeq, attemptSeq)
+    : attemptSeq;
   if (text || promptId) sessionDeliveryReceipts.set(target, {
     stage: response?.delivery_stage,
     text: text ?? "",
     ...(promptId ? { promptId, diagnosticScope } : {}),
+    ...(effectiveUnconfirmedPromptId ? { unconfirmedPromptId: effectiveUnconfirmedPromptId } : {}),
+    ...(recordedAtSeq !== undefined ? { recordedAtSeq } : {}),
+    ...(effectiveAttemptSeq !== undefined ? { attemptSeq: effectiveAttemptSeq } : {}),
+    ...(client !== undefined ? { apiClient: client } : {}),
   });
   else sessionDeliveryReceipts.delete(target);
-  for (const listener of deliveryReceiptListeners) listener();
+  notifyDeliveryReceipts();
+  return true;
 }
-function recordPromptRefusal(target: string) {
-  // A later refusal supersedes acceptance, but cannot resolve an earlier lost reply.
-  if (sessionDeliveryReceipts.get(target)?.stage !== "unconfirmed") {
-    recordPromptDelivery(target);
+function recordPromptRefusal(target: string, client?: HubApiClient, attemptSeq?: number) {
+  // A later refusal supersedes acceptance, but cannot resolve an earlier lost reply
+  // or erase a newer attempt's receipt.
+  const existing = sessionDeliveryReceipts.get(target);
+  if (existing?.stage === "unconfirmed") return;
+  if (
+    existing &&
+    attemptSeq !== undefined &&
+    existing.attemptSeq !== undefined &&
+    attemptSeq < existing.attemptSeq
+  ) {
+    return;
   }
+  if (existing && existing.apiClient !== client) return;
+  recordPromptDelivery(target, undefined, undefined, undefined, attemptSeq, undefined, client);
 }
 const pendingAttachmentReads = new Map<string, number>();
 const draftListeners = new Set<
@@ -1270,6 +1584,7 @@ export interface ChatPaneProps {
   queue?: QueuedOperatorPrompt[];
   queueEpoch?: string;
   queueObservationCurrent?: boolean;
+  queueObservationStartedSeq?: number;
   queueDiagnosticScope?: string;
   transcriptRefreshState?: TranscriptRefreshState;
   onResetSession?: (targetId: string, mode: ClearSessionMode) => Promise<unknown>;
@@ -1369,6 +1684,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   queue,
   queueEpoch,
   queueObservationCurrent,
+  queueObservationStartedSeq,
   queueDiagnosticScope,
   transcriptRefreshState,
   onResetSession,
@@ -1455,6 +1771,10 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const [internalInFlightUnconfirmed, setInternalInFlightUnconfirmed] = React.useState(false);
   const [internalQueue, setInternalQueue] = React.useState<QueuedOperatorPrompt[]>([]);
   const [internalQueueEpoch, setInternalQueueEpoch] = React.useState<string>();
+  const [internalQueueObservation, setInternalQueueObservation] =
+    React.useState<AuthoritativeQueueObservation | null>(null);
+  const inFlightSendNowRef = React.useRef<Set<string>>(new Set());
+  const [inFlightSendNowKeys, setInFlightSendNowKeys] = React.useState<Set<string>>(() => new Set());
   const [editingQueueId, setEditingQueueId] = React.useState<string | null>(null);
   const [editingQueueText, setEditingQueueText] = React.useState<string>("");
   const [internalLoading, setInternalLoading] = React.useState<boolean>(false);
@@ -1579,10 +1899,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     };
   }, []);
   const submitting = Boolean(targetSessionOrAgent && pendingPrompts.has(targetSessionOrAgent));
-  const deliveryReceipt = sessionDeliveryReceipts.get(targetSessionOrAgent);
-  const deliveryStatus = deliveryReceipt?.text;
+  const rawDeliveryReceipt = sessionDeliveryReceipts.get(targetSessionOrAgent);
+  const deliveryReceipt = rawDeliveryReceipt?.apiClient === apiClient ? rawDeliveryReceipt : undefined;
   const promptDiagnosticScope = JSON.stringify([queueDiagnosticScope ?? owner, apiClient?.getPrincipalKey?.()]);
-  const receiptPromptId = deliveryReceipt?.diagnosticScope === promptDiagnosticScope ? deliveryReceipt?.promptId : undefined;
   const [submitError, setSubmitError] = React.useState<string | null>(null);
   const [sendErrorsByTarget, setSendErrorsByTarget] = React.useState<Record<string, string>>(
     () => Object.fromEntries(sessionSendErrors),
@@ -1635,12 +1954,64 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     : effectiveIsBusy ? "Busy · Waiting for confirmation" : "Idle";
   const observedQueue = queue ?? (metadataMatches ? internalQueue : []);
   const queueEpochEvidence = queueEpoch ?? (metadataMatches ? internalQueueEpoch : undefined);
+  const isQueueObserved = queueObservationCurrent ?? (queue !== undefined || effectiveRefreshState === "ready");
+  const targetUnconfirmedGuards = targetSessionOrAgent ? getUnconfirmedGuards(targetSessionOrAgent, apiClient) : undefined;
+  const activeUnconfirmedIds = new Set<string>();
+  const guardsToRetire: Array<[string, boolean, number | undefined]> = [];
+  if (targetSessionOrAgent && targetUnconfirmedGuards) {
+    for (const [promptId, guard] of targetUnconfirmedGuards) {
+      if (guard.apiClient !== apiClient) continue;
+      const item = observedQueue.find((row) => row.id === promptId);
+      const resolution = resolveUnconfirmedGuard(guard, item, {
+        controlled: queue !== undefined,
+        observationCurrent: queueObservationCurrent === true,
+        observationStartedSeq: queueObservationStartedSeq,
+        internalObservation: internalQueueObservation,
+        owner,
+        target: targetSessionOrAgent,
+      });
+      if (resolution === "active") {
+        activeUnconfirmedIds.add(promptId);
+      } else {
+        const observationSeq = queue !== undefined
+          ? queueObservationStartedSeq
+          : internalQueueObservation?.startedSeq;
+        guardsToRetire.push([promptId, resolution === "retire_and_clear_receipt", observationSeq]);
+      }
+    }
+  }
+  const retireKey = guardsToRetire.length > 0 ? JSON.stringify(guardsToRetire) : "";
+  React.useEffect(() => {
+    if (!targetSessionOrAgent || !retireKey) return;
+    const plan = JSON.parse(retireKey) as Array<[string, boolean, number | undefined]>;
+    let changed = false;
+    for (const [promptId, clearReceipt, observationSeq] of plan) {
+      if (retireUnconfirmedGuard(targetSessionOrAgent, promptId, clearReceipt, apiClient, true, observationSeq)) {
+        changed = true;
+      }
+    }
+    if (changed) notifyDeliveryReceipts();
+  }, [retireKey, targetSessionOrAgent, apiClient]);
+  const clearingCurrentUnconfirmedReceipt = Boolean(
+    deliveryReceipt?.stage === "unconfirmed" &&
+    deliveryReceipt.unconfirmedPromptId &&
+    guardsToRetire.some(([promptId, clearReceipt, observationSeq]) =>
+      clearReceipt &&
+      promptId === deliveryReceipt.unconfirmedPromptId &&
+      (observationSeq === undefined || deliveryReceipt.recordedAtSeq === undefined || observationSeq > deliveryReceipt.recordedAtSeq),
+    ) &&
+    activeUnconfirmedIds.size === 0,
+  );
+  const effectiveDeliveryReceipt = clearingCurrentUnconfirmedReceipt ? undefined : deliveryReceipt;
+  const deliveryStatus = effectiveDeliveryReceipt?.text;
+  const receiptPromptId = effectiveDeliveryReceipt?.diagnosticScope === promptDiagnosticScope
+    ? effectiveDeliveryReceipt?.promptId : undefined;
   const effectiveQueue = observedQueue.filter((item) =>
     !item.retained_as_draft || canRemoveRecoveredPrompt(item, authority),
   ).map((item) =>
     // A composer-held prompt is known not to have landed, so a lost-reply fence must not mask it as unconfirmed (#496).
     item.retained_as_draft || isComposerHeldPrompt(item) ? item :
-    unconfirmedQueuedPrompts.get(targetSessionOrAgent)?.has(item.id)
+    activeUnconfirmedIds.has(item.id)
       ? { ...item, delivery_state: "unconfirmed" as const } : item,
   );
   const effectiveLoading = loading || (turns === undefined && (!readStateMatches || internalLoading));
@@ -1686,9 +2057,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     for (const nativeId of new Set(drafts.map((draft) => draft.sessionId))) {
       // Read after the admission receipt. Transcript snapshots may have been
       // requested before this item entered the queue or under a different alias.
+      const requestStartedSeq = ++queueTimelineSeq;
       void apiClient.getSessionQueue(nativeId).then((response) => {
         if (cancelled || apiClient.getToken() !== token || appAuthEpoch !== getAuthEpochRef.current?.() ||
           response.session_id !== nativeId || !response.queue_epoch || !Array.isArray(response.queue)) return;
+        reconcileApiUnconfirmedGuards(nativeId, response.queue, apiClient, requestStartedSeq, ++queueTimelineSeq);
         let changed = false;
         const currentDrafts = readParkedPromptDrafts(recoveryScope);
         for (const draft of drafts.filter((entry) => entry.sessionId === nativeId)) {
@@ -1750,6 +2123,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       // Hidden values belonging to a previous owner must not reappear with this reply.
       setInternalQueue([]);
       setInternalQueueEpoch(undefined);
+      setInternalQueueObservation(null);
       setInternalIsBusy(false);
       setInternalInFlightUnconfirmed(false);
       setInternalContextUsage(null);
@@ -1757,6 +2131,18 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     }
     setMetadataOwner({ ...owner });
     if (response.queue_epoch) setInternalQueueEpoch(response.queue_epoch);
+  };
+
+  const applyAuthoritativeInternalQueue = (
+    target: string,
+    nextQueue: QueuedOperatorPrompt[],
+    obsOwner: TranscriptReadOwner,
+    startedSeq: number,
+  ) => {
+    const completedSeq = ++queueTimelineSeq;
+    setInternalQueue(nextQueue);
+    setInternalQueueObservation({ owner: obsOwner, target, startedSeq, completedSeq });
+    reconcileApiUnconfirmedGuards(target, nextQueue, apiClient, startedSeq, completedSeq);
   };
 
   const displayTarget = agentDisplayName || agentName || sessionId || "Agent";
@@ -2332,6 +2718,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           if (mode === "teardown") {
             setConfirmedPrompts(null);
             setInternalQueue([]);
+            setInternalQueueObservation(null);
             setInternalIsBusy(false);
           } else if (turns === undefined) {
             void fetchTranscript();
@@ -2395,11 +2782,12 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       if (onSendPrompt) {
         await onSendPrompt(submittedTarget, payload);
       } else if (apiClient) {
+        const requestStartedSeq = ++queueTimelineSeq;
         const res = await apiClient.sendSessionPrompt(submittedTarget, payload);
         if (isCurrentOperation()) {
           adoptPromptMetadata(res);
           if (Array.isArray(res.queue)) {
-            setInternalQueue(res.queue);
+            applyAuthoritativeInternalQueue(submittedTarget, res.queue, owner, requestStartedSeq);
           }
           if (typeof res.is_busy === "boolean") {
             setInternalIsBusy(res.is_busy);
@@ -2494,6 +2882,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     setReadState({ owner: readOwner, status: "loading" });
     setInternalLoading(true);
     setInternalError(null);
+    const requestStartedSeq = ++queueTimelineSeq;
     try {
       const response = await apiClient.getSessionTranscript(targetId);
       if (!accepts()) return;
@@ -2509,7 +2898,15 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       setMetadataOwner(readOwner);
       setInternalIsBusy(Boolean(response.is_busy));
       setInternalInFlightUnconfirmed(Boolean(response.in_flight_unconfirmed));
-      setInternalQueue(response.queue ?? []);
+      if (Array.isArray(response.queue)) {
+        const completedSeq = ++queueTimelineSeq;
+        setInternalQueue(response.queue);
+        setInternalQueueObservation({ owner: readOwner, target: targetId, startedSeq: requestStartedSeq, completedSeq });
+        reconcileApiUnconfirmedGuards(targetId, response.queue, apiClient, requestStartedSeq, completedSeq);
+      } else {
+        setInternalQueue([]);
+        setInternalQueueObservation(null);
+      }
       setInternalQueueEpoch(response.queue_epoch);
       setInternalContextUsage(response.context_usage ?? null);
       setInternalQuotaUsage(response.quota_usage ?? null);
@@ -2520,8 +2917,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       if (err instanceof HubApiError && err.details?.code === "transcript_unavailable") {
         const queue = err.details.queue;
         if (Array.isArray(queue)) {
+          const completedSeq = ++queueTimelineSeq;
           setMetadataOwner(readOwner);
           setInternalQueue(queue);
+          setInternalQueueObservation({ owner: readOwner, target: targetId, startedSeq: requestStartedSeq, completedSeq });
+          reconcileApiUnconfirmedGuards(targetId, queue, apiClient, requestStartedSeq, completedSeq);
           setInternalQueueEpoch(typeof err.details.queue_epoch === "string" ? err.details.queue_epoch : undefined);
           setInternalIsBusy(Boolean(err.details.is_busy));
           setInternalInFlightUnconfirmed(Boolean(err.details.in_flight_unconfirmed));
@@ -2794,10 +3194,13 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             await onCancelQueued(draft.id);
           } else if (shouldCancel) {
             const target = draft.retainedByHub ? targetSessionOrAgent : draft.sessionId;
+            const requestStartedSeq = ++queueTimelineSeq;
             const response = await apiClient.cancelQueuedPrompt(target, draft.id);
             if (accepts() && !onCancelQueued && target === targetSessionOrAgent) {
               adoptPromptMetadata(response);
-              setInternalQueue(response.queue);
+              if (Array.isArray(response.queue)) {
+                applyAuthoritativeInternalQueue(target, response.queue, owner, requestStartedSeq);
+              }
             }
           }
         } catch (error) {
@@ -2844,12 +3247,23 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const handleSendQueuedNow = async (promptId: string) => {
     if (!targetSessionOrAgent) return;
     const submittedTarget = targetSessionOrAgent;
+    const sendKey = sendNowInFlightKey(submittedTarget, promptId);
+    if (inFlightSendNowRef.current.has(sendKey)) return;
     const authEpoch = getAuthEpochRef.current?.();
-    // Composer-held prompts are known not to have landed; Send Now goes through the hub send-now endpoint, which re-runs the clean-composer check and fails closed over non-wire input (#496).
-    const heldItem = effectiveQueue.find((queued) => queued.id === promptId);
-    if (!heldItem || !isComposerHeldPrompt(heldItem)) {
-      if (unconfirmedQueuedPrompts.get(submittedTarget)?.has(promptId)) return;
+    // Composer-held prompts are known not to have landed; Send Now goes through the hub send-now endpoint, which re-runs composer checks safely (#496).
+    const observedItem = observedQueue.find((queued) => queued.id === promptId);
+    const effectiveItem = effectiveQueue.find((queued) => queued.id === promptId);
+    if (!observedItem || !isComposerHeldPrompt(observedItem)) {
+      if (activeUnconfirmedIds.has(promptId) || effectiveItem?.delivery_state === "unconfirmed") return;
     }
+    inFlightSendNowRef.current.add(sendKey);
+    setInFlightSendNowKeys((prev) => {
+      if (prev.has(sendKey)) return prev;
+      const next = new Set(prev);
+      next.add(sendKey);
+      return next;
+    });
+    const attemptSeq = allocateQueueTimelineSeq();
     const codexSendNow = adapter === "codex" && authority?.tier !== "peer";
     let response: PromptResponse | undefined;
     let attempted = false;
@@ -2866,10 +3280,19 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         response = (await onSendQueuedNow(promptId)) as PromptResponse | undefined;
         const res = codexSendNow ? codexSendNowReceipt(submittedTarget, response) : response;
         if (isPromptDeliveryFailure(res)) {
+          if (res?.delivery_stage === "refused" && retireUnconfirmedGuard(submittedTarget, promptId, true, apiClient, true, attemptSeq)) {
+            notifyDeliveryReceipts();
+          }
           throw new Error(res?.delivery_error || "Queued message delivery could not be confirmed");
         }
-        if (codexSendNow && res?.delivery_stage === "unconfirmed") recordUnconfirmedDelivery(submittedTarget, promptId);
-        else recordPromptDelivery(submittedTarget, res);
+        if (codexSendNow && res?.delivery_stage === "unconfirmed") {
+          recordUnconfirmedDelivery(submittedTarget, promptId, { apiClient, attemptSeq });
+        } else {
+          if (res?.delivery_stage === "held" || res?.delivered === true) {
+            retireUnconfirmedGuard(submittedTarget, promptId, true, apiClient, true, attemptSeq);
+          }
+          recordPromptDelivery(submittedTarget, res, undefined, undefined, attemptSeq, undefined, apiClient);
+        }
       } else if (apiClient) {
         attempted = true;
         response = await apiClient.sendQueuedPromptNow(submittedTarget, promptId);
@@ -2877,17 +3300,26 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         if (isCurrentOperation()) {
           adoptPromptMetadata(res);
           if (Array.isArray(res.queue)) {
-            setInternalQueue(res.queue);
+            applyAuthoritativeInternalQueue(submittedTarget, res.queue, owner, attemptSeq);
           }
           if (typeof res.is_busy === "boolean") {
             setInternalIsBusy(res.is_busy);
           }
         }
         if (isPromptDeliveryFailure(res)) {
+          if (res.delivery_stage === "refused" && retireUnconfirmedGuard(submittedTarget, promptId, true, apiClient, true, attemptSeq)) {
+            notifyDeliveryReceipts();
+          }
           throw new Error(res.delivery_error || "Queued message delivery could not be confirmed");
         }
-        if (codexSendNow && res.delivery_stage === "unconfirmed") recordUnconfirmedDelivery(submittedTarget, promptId);
-        else recordPromptDelivery(submittedTarget, res);
+        if (codexSendNow && res.delivery_stage === "unconfirmed") {
+          recordUnconfirmedDelivery(submittedTarget, promptId, { apiClient, attemptSeq });
+        } else {
+          if (res.delivery_stage === "held" || res.delivered === true) {
+            retireUnconfirmedGuard(submittedTarget, promptId, true, apiClient, true, attemptSeq);
+          }
+          recordPromptDelivery(submittedTarget, res, undefined, undefined, attemptSeq, undefined, apiClient);
+        }
         if (isCurrentOperation()) {
           const content = res.effective_body || res.prompt;
           if (content && res.delivery_stage !== "unconfirmed" && res.delivery_stage !== "held") {
@@ -2901,13 +3333,23 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       }
     } catch (err) {
       if (codexSendNow && attempted && !isPromptDeliveryFailure(response) && !isKnownPromptRefusal(err)) {
-        recordUnconfirmedDelivery(submittedTarget, promptId);
+        recordUnconfirmedDelivery(submittedTarget, promptId, { apiClient, attemptSeq });
         return;
       }
-      if (codexSendNow && attempted) recordPromptRefusal(submittedTarget);
+      if (codexSendNow && attempted) recordPromptRefusal(submittedTarget, apiClient, attemptSeq);
       const message = err instanceof Error ? err.message : "Failed to send queued message";
       sessionSendErrors.set(defaultDraftKey, message);
       notifyDraft(defaultDraftKey, null, message);
+    } finally {
+      inFlightSendNowRef.current.delete(sendKey);
+      if (mountedRef.current) {
+        setInFlightSendNowKeys((prev) => {
+          if (!prev.has(sendKey)) return prev;
+          const next = new Set(prev);
+          next.delete(sendKey);
+          return next;
+        });
+      }
     }
   };
 
@@ -2927,18 +3369,21 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       if (onCancelQueued) {
         await onCancelQueued(promptId);
       } else if (apiClient) {
+        const requestStartedSeq = ++queueTimelineSeq;
         const res = await apiClient.cancelQueuedPrompt(submittedTarget, promptId);
         if (isCurrentOperation()) {
           adoptPromptMetadata(res);
           if (Array.isArray(res.queue)) {
-            setInternalQueue(res.queue);
+            applyAuthoritativeInternalQueue(submittedTarget, res.queue, owner, requestStartedSeq);
           }
           if (typeof res.is_busy === "boolean") {
             setInternalIsBusy(res.is_busy);
           }
         }
       }
-      unconfirmedQueuedPrompts.get(submittedTarget)?.delete(promptId);
+      if (retireUnconfirmedGuard(submittedTarget, promptId, false, apiClient, true)) {
+        notifyDeliveryReceipts();
+      }
       updateParkedBackup(promptId, authEpoch);
     } catch (err) {
       if (isCurrentOperation()) {
@@ -2958,6 +3403,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       if (onUpdateQueued) {
         await onUpdateQueued(promptId, trimmed);
       } else if (apiClient) {
+        const requestStartedSeq = ++queueTimelineSeq;
         const res = await apiClient.updateQueuedPrompt(
           submittedTarget,
           promptId,
@@ -2966,7 +3412,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         if (isCurrentOperation()) {
           adoptPromptMetadata(res);
           if (Array.isArray(res.queue)) {
-            setInternalQueue(res.queue);
+            applyAuthoritativeInternalQueue(submittedTarget, res.queue, owner, requestStartedSeq);
           }
           if (typeof res.is_busy === "boolean") {
             setInternalIsBusy(res.is_busy);
@@ -3060,6 +3506,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     setAttachments([]);
     scrollToBottom("smooth");
     const codexSendNow = adapter === "codex" && authority?.tier !== "peer" && payload.send_now === true;
+    const attemptSeq = allocateQueueTimelineSeq();
     let res: PromptResponse | undefined;
     let attempted = false;
     try {
@@ -3095,7 +3542,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         (!deliveryFailed || res.delivery_stage === "held")
       ) {
         adoptPromptMetadata(res);
-        if (Array.isArray(res.queue)) setInternalQueue(res.queue);
+        if (Array.isArray(res.queue)) {
+          applyAuthoritativeInternalQueue(submittedTarget, res.queue, owner, attemptSeq);
+        }
         if (typeof res.is_busy === "boolean") setInternalIsBusy(res.is_busy);
         if (!wasQueued && res.delivery_stage !== "unconfirmed" && res.delivery_stage !== "held") {
           const body = res.effective_body || payload.prompt;
@@ -3110,7 +3559,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           : "";
         throw new Error(detail ? `${message} ${detail}` : message);
       }
-      recordPromptDelivery(submittedTarget, backupParked ? undefined : res, sameSubmissionAuth() ? promptDiagnosticScope : undefined);
+      recordPromptDelivery(submittedTarget, backupParked ? undefined : res, sameSubmissionAuth() ? promptDiagnosticScope : undefined, undefined, attemptSeq, undefined, apiClient);
       if (mountedRef.current && currentTargetRef.current === submittedTarget && !wasQueued) {
         scrollToBottom("smooth");
         requestAnimationFrame(() => scrollToBottom("smooth"));
@@ -3123,11 +3572,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         return;
       }
       if (codexSendNow && attempted && !isPromptDeliveryFailure(res) && !isKnownPromptRefusal(err)) {
-        recordUnconfirmedDelivery(submittedTarget);
+        recordUnconfirmedDelivery(submittedTarget, undefined, { apiClient, attemptSeq });
         return;
       }
       if ((codexSendNow && attempted) || res?.delivery_stage === "held") {
-        recordPromptRefusal(submittedTarget);
+        recordPromptRefusal(submittedTarget, apiClient, attemptSeq);
       }
       const message = err instanceof Error ? err.message : "Failed to send message";
       sessionSendErrors.set(submittedDraftKey, message);
@@ -4486,10 +4935,12 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
               {effectiveQueue.map((item, idx) => {
                 const isEditing = !item.retained_as_draft && editingQueueId === item.id;
-                const isHeld = isComposerHeldPrompt(item);
-                const sendNowDisabled = isHeld
+                const isHeld = isRetryableHeldPrompt(item);
+                const sendNowKey = targetSessionOrAgent ? sendNowInFlightKey(targetSessionOrAgent, item.id) : "";
+                const isSendingNow = Boolean(sendNowKey && inFlightSendNowKeys.has(sendNowKey));
+                const sendNowDisabled = isSendingNow || (isHeld
                   ? item.delivery_state === "sending"
-                  : Boolean(item.delivery_state && item.delivery_state !== "pending");
+                  : Boolean(item.delivery_state && item.delivery_state !== "pending"));
                 const deleteDisabled = isHeld ? false : item.delivery_state === "sending";
                 return (
                   <div
@@ -4631,8 +5082,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                     key={JSON.stringify([queueDiagnosticScope ?? owner, item.session_id, item.id])}
                     item={item}
                     epoch={queueEpochEvidence}
-                    observed={queueObservationCurrent ?? (queue !== undefined || effectiveRefreshState === "ready")}
-                    hasUnconfirmedReceipt={deliveryReceipt?.stage === "unconfirmed"}
+                    observed={isQueueObserved}
+                    hasUnconfirmedReceipt={effectiveDeliveryReceipt?.stage === "unconfirmed"}
                   />
                   {effectiveQueue.some((q) => q.retries_exhausted) && idx === 0 && (
                     <div role="status" data-testid="queued-retries-exhausted" style={{ color: "#FBBF24", fontSize: "11px", paddingLeft: "34px" }}>

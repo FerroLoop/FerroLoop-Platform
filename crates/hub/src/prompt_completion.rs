@@ -113,6 +113,11 @@ impl Completion {
             .is_some_and(|submission| matches!(&submission.baseline, Baseline::Existing(_)))
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_native_queue_receipt(&self) -> bool {
+        self.native_queue().is_some()
+    }
+
     fn native_queue(&self) -> Option<&Arc<CodexNativeQueueReceipt>> {
         match &self.expected {
             Expected::Queued { receipt, .. } => receipt.as_ref(),
