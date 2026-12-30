@@ -304,3 +304,61 @@ fn stale_and_failed_recovery_never_publish_an_empty_queue() {
         }
     }
 }
+
+#[test]
+fn clear_publication_sync_failure_recovers_aliases_before_a_new_write() {
+    use super::super::{FAIL_SYNC_AFTER, STAGING};
+    use super::{BEFORE_CLEAR, FILE};
+
+    for fault in [Some(BEFORE_CLEAR), Some(FILE), Some(STAGING), None] {
+        let fail = fault.is_some();
+        let dir = TempDir::new().unwrap();
+        let state = hub(&dir);
+        let keys = ["native", "alias"];
+        let ids = keys.map(|key| enqueue(&state, key, key));
+        let sent = enqueue(&state, "other", "in flight");
+        state
+            .claim_queued_prompt_aliases("other", "other", &sent)
+            .unwrap();
+        FAIL_SYNC_AFTER.set(fault);
+        assert_eq!(
+            state.clear_session_prompt_queue_entries(&keys.into(), true),
+            !fail
+        );
+        assert!(FAIL_SYNC_AFTER.get().is_none());
+        assert_eq!(state.queue_available(), !fail);
+        drop(state);
+        if fault == Some(STAGING) {
+            // Even an interrupted recovery must leave the old image readable.
+            FAIL_SYNC_AFTER.set(Some(FILE));
+            assert!(!hub(&dir).queue_available());
+            assert!(FAIL_SYNC_AFTER.get().is_none());
+        }
+        let recovered = hub(&dir);
+        assert!(recovered.queue_available());
+        for (key, id) in keys.into_iter().zip(&ids) {
+            let items = recovered.session_queue(key);
+            assert_eq!(items.len(), usize::from(fail));
+            if fail {
+                assert_eq!(&items[0].id, id);
+                assert!(items[0].retained_as_draft);
+                for automatic in [false, true] {
+                    assert!(
+                        recovered
+                            .claim_queued_for_dispatch(key, key, id, automatic)
+                            .is_none()
+                    );
+                }
+                recovered.remove_queued_prompt(key, id).unwrap();
+            }
+        }
+        drop(recovered);
+        let twice = hub(&dir);
+        assert!(twice.queue_available());
+        assert!(keys.iter().all(|key| twice.session_queue(key).is_empty()));
+        assert_eq!(
+            twice.session_queue("other")[0].delivery_state,
+            QueuedDeliveryState::Unconfirmed
+        );
+    }
+}

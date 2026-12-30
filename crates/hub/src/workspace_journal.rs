@@ -849,6 +849,11 @@ struct PrivateDirectory {
     directory: File,
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_SYNC_AFTER: std::cell::Cell<Option<&'static CStr>> = const { std::cell::Cell::new(None) };
+}
+
 impl PrivateDirectory {
     fn open(path: PathBuf, create: bool) -> io::Result<Option<(Self, bool)>> {
         let parent = path.parent().ok_or_else(unsafe_journal)?;
@@ -976,10 +981,10 @@ impl PrivateDirectory {
         Ok(())
     }
 
-    fn publish(&self, name: &CStr) -> io::Result<()> {
+    fn rename(&self, from: &CStr, name: &CStr) -> io::Result<()> {
         let fd = self.directory.as_raw_fd();
         // SAFETY: both names are NUL-terminated leaves in the same live directory.
-        let result = unsafe { libc::renameat(fd, STAGING.as_ptr(), fd, name.as_ptr()) };
+        let result = unsafe { libc::renameat(fd, from.as_ptr(), fd, name.as_ptr()) };
         if result < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -1017,7 +1022,16 @@ impl PrivateDirectory {
 
     fn publish_bytes(&self, name: &CStr, bytes: &[u8]) -> io::Result<()> {
         self.create_synced_file(STAGING, bytes)?;
-        self.publish(name)?;
+        self.rename(STAGING, name)?;
+        self.sync_after_rename(name)
+    }
+
+    fn sync_after_rename(&self, _name: &CStr) -> io::Result<()> {
+        #[cfg(test)]
+        if FAIL_SYNC_AFTER.get() == Some(_name) {
+            FAIL_SYNC_AFTER.set(None);
+            return Err(io::Error::other("injected directory sync failure"));
+        }
         self.directory.sync_all()
     }
 

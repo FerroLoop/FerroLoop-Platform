@@ -4,7 +4,7 @@
 //! A private directory lock excludes a second Hub for the lifetime of the writer.
 
 use super::{
-    LockMode, PrivateDirectory, Workspace, append_suffix, check_restore_guard,
+    LockMode, PrivateDirectory, STAGING, Workspace, append_suffix, check_restore_guard,
     verify_private_ancestors,
 };
 use crate::{
@@ -19,6 +19,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+const BEFORE_CLEAR: &CStr = c"before-clear.json";
 const FILE: &CStr = c"queue.json";
 const VERSION: u8 = 1;
 // Two copies of each prompt (display and effective text), plus JSON and metadata.
@@ -73,7 +74,10 @@ impl QueueJournal {
         append_suffix(&self.slot, ".operator-queue")
     }
 
-    fn open(&mut self, store_path: &Path) -> io::Result<Option<Image<QueuedOperatorPrompt>>> {
+    fn open(
+        &mut self,
+        store_path: &Path,
+    ) -> io::Result<Option<(Image<QueuedOperatorPrompt>, bool)>> {
         // Both recognized Store names denote the same workspace. Resolve the
         // parent only so a later Store checkpoint or replacement keeps the FIFO.
         let store = fl_store::physical_path(store_path, fl_store::BackendKind::Ferro);
@@ -87,7 +91,13 @@ impl QueueJournal {
         };
         verify_private_ancestors(self.slot.parent().ok_or_else(invalid)?)?;
         writer.lock(LockMode::Exclusive)?;
-        let file = writer.open_private(FILE)?;
+        let (file, interrupted) = match writer.open_private(BEFORE_CLEAR) {
+            Ok(file) => (file, true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                (writer.open_private(FILE)?, false)
+            }
+            Err(error) => return Err(error),
+        };
         let mut bytes = Vec::new();
         file.take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes)?;
         if bytes.len() > MAX_BYTES {
@@ -98,7 +108,7 @@ impl QueueJournal {
             return Err(invalid());
         }
         self.writer = Some(writer);
-        Ok(Some(image))
+        Ok(Some((image, interrupted)))
     }
 
     /// A Hub started before another writer's first admission must not send
@@ -144,8 +154,15 @@ impl PromptQueueState {
     pub(crate) fn recover(store: &Path) -> Self {
         let mut queue = Self::default();
         let recovered = queue.journal.open(store).and_then(|image| {
-            if let Some(image) = image {
+            if let Some((image, interrupted)) = image {
                 queue.restore_rows(image)?;
+                if interrupted {
+                    // Validate every row before replacing the primary image. A crash
+                    // during this rename leaves the old queue under either name.
+                    let writer = queue.journal.writer()?;
+                    writer.rename(BEFORE_CLEAR, FILE)?;
+                    writer.sync_after_rename(FILE)?;
+                }
             }
             Ok(())
         });
@@ -232,14 +249,47 @@ impl PromptQueueState {
         if !self.queue_available() {
             return false;
         }
-        if let Err(error) = self.write_snapshot() {
+        if let Err(error) = self.write_snapshot(FILE) {
             self.fail_closed(error);
             return false;
         }
         true
     }
 
-    fn write_snapshot(&mut self) -> io::Result<()> {
+    /// The queue lock spans both calls. Keep the old image recoverable until
+    /// the cleared image and its directory entry are durable.
+    pub(crate) fn begin_clear(&mut self) -> bool {
+        if let Err(error) = self.write_snapshot(BEFORE_CLEAR) {
+            self.fail_closed(error);
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn finish_clear(&mut self) -> bool {
+        let result = self.write_snapshot(FILE).and_then(|()| {
+            let writer = self.journal.writer()?;
+            // Rename the rollback image into staging. A failed
+            // directory sync can then restore it without allocating space.
+            writer.rename(BEFORE_CLEAR, STAGING)?;
+            if let Err(error) = writer.sync_after_rename(STAGING) {
+                writer.rename(STAGING, BEFORE_CLEAR)?;
+                writer.sync_after_rename(BEFORE_CLEAR)?;
+                return Err(error);
+            }
+            // The clear is durable. Any leftover staging file is ignored on
+            // restart and discarded by the next write.
+            let _ = writer.remove_file(STAGING);
+            Ok(())
+        });
+        if let Err(error) = result {
+            self.fail_closed(error);
+            return false;
+        }
+        true
+    }
+
+    fn write_snapshot(&mut self, name: &CStr) -> io::Result<()> {
         let now = now_ms();
         let rows = self
             .queues
@@ -266,7 +316,7 @@ impl PromptQueueState {
         if bytes.len() > MAX_BYTES {
             return Err(invalid());
         }
-        self.journal.writer()?.write_json_bytes(FILE, &bytes)
+        self.journal.writer()?.write_json_bytes(name, &bytes)
     }
 }
 

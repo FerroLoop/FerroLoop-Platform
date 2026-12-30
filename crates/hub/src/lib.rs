@@ -2674,6 +2674,9 @@ impl HubState {
             .iter()
             .filter_map(|&key| guard.queues.get(key).map(|items| (key, items.clone())))
             .collect();
+        if !originals.is_empty() && !guard.begin_clear() {
+            return false;
+        }
         let mut archived = Vec::new();
         let mut invalidated = Vec::new();
         let probes = guard.composer_hold_probes.clone();
@@ -2697,7 +2700,7 @@ impl HubState {
                 archived.push(key);
             }
         }
-        if !originals.is_empty() && !guard.checkpoint() {
+        if !originals.is_empty() && !guard.finish_clear() {
             for (key, items) in originals {
                 for item in &items {
                     guard.refused_claude_drafts.remove(&item.id);
