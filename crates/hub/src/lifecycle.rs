@@ -10698,10 +10698,13 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
                         if agy_cascade.as_deref() == Some(conversation_id.as_str()));
                     }
                     route_matches_removal(key, route, route_personas, route_ids)
-                        || (native.is_some()
-                            && bound.is_none()
-                            && record_native_id(&record)
-                                .is_some_and(|id| route.matches_session_id(id)))
+                        || (bound.is_none()
+                            && native.as_ref().is_some_and(|plan| {
+                                record_native_id(&record).map_or_else(
+                                    || plan.owns_registration(&record.persona, entry),
+                                    |id| route.matches_session_id(id),
+                                )
+                            }))
                 };
                 // Legacy runtime teardown may also select a route by its native alias.
                 if native.is_none() && !antigravity {

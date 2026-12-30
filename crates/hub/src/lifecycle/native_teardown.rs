@@ -150,6 +150,17 @@ impl NativeTeardown {
             && entry.route.matches_hosted_vendor(&record.vendor)
     }
 
+    // While another conversation keeps the persona, only this exact registration
+    // can identify a launch whose native ID has not yet reached the hosted record.
+    pub(super) fn owns_registration(&self, persona: &str, entry: &RouteEntry) -> bool {
+        self.stream.is_some()
+            && entry
+                .registered_hosted_launch(persona)
+                .is_some_and(|(owner, generation)| {
+                    owner == self.hosted_id && Some(generation) == self.generation.as_deref()
+                })
+    }
+
     pub(super) fn verify_routes(
         &self,
         record: &HostedSessionRecord,
@@ -178,7 +189,7 @@ impl NativeTeardown {
             let unbound_route = self.stream.is_some()
                 && record_native_id(record).is_none()
                 && route_id.is_some()
-                && entry.registered_hosted_launch(&record.persona).is_none();
+                && !self.owns_registration(&record.persona, entry);
             if owner_changed || conversation_changed || unbound_route {
                 return Err(LifecycleError::Conflict(
                     "the saved route belongs to a different launch; keep it and retry teardown"

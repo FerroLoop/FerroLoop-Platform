@@ -409,10 +409,23 @@ fn teardown_keeps_distinct_adopted_conversation_and_recovery_state() {
 
 #[test]
 fn teardown_retry_retains_route_only_conversation_after_route_save() {
-    for vendor in [CLAUDE, CODEX] {
+    for (vendor, with_sibling) in [
+        (CLAUDE, false),
+        (CODEX, false),
+        (CLAUDE, true),
+        (CODEX, true),
+    ] {
         let store = MemStore::default();
         let home = TempDir::new().unwrap();
         let (record, runtime) = native_fixture(&store, vendor, false);
+        let sibling = with_sibling.then(|| {
+            let mut adopted = hosted_record(vendor, "ada", STATUS_RUNNING, false);
+            adopted.session_id = OTHER_ID.into();
+            adopted.tmux_target = None;
+            adopted.host_session_id = None;
+            persist_hosted_session(&store, &adopted, "owner").unwrap();
+            adopted
+        });
         let fake = FakeRuntime::default();
         let env = LifecycleEnv {
             runtime: &runtime,
@@ -431,8 +444,26 @@ fn teardown_retry_retains_route_only_conversation_after_route_save() {
         route.hosted_id = Some(record.session_id.clone());
         route.hydration_generation = record.hydration_generation.clone();
         route.registered_hosted_native_id = Some(NATIVE_ID.into());
-        table.save(Some(&path)).unwrap();
         let target = SessionTarget::resolve(&store, &record.session_id, None).unwrap();
+        if with_sibling {
+            let mut successor = table.clone();
+            successor
+                .entries
+                .get_mut("ada")
+                .unwrap()
+                .hydration_generation = Some("successor".into());
+            successor.save(Some(&path)).unwrap();
+            let result = teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {
+                panic!("cleared a successor queue")
+            });
+            assert!(matches!(result, Err(LifecycleError::Conflict(_))));
+            assert!(runtime.stopped.borrow().is_empty());
+            assert_eq!(
+                RouteTable::load(Some(&path)).get("ada"),
+                successor.get("ada")
+            );
+        }
+        table.save(Some(&path)).unwrap();
         TEST_DECOMMISSIONED_SAVE_FAILURE.set(true);
         let result = teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {
             panic!("queue cleared before durable completion")
@@ -443,8 +474,18 @@ fn teardown_retry_retains_route_only_conversation_after_route_save() {
         );
         assert!(RouteTable::load(Some(&path)).get("ada").is_none());
         assert_eq!(runtime.stopped.borrow().len(), 1);
+        let pending = get_hosted_session_by_id(&store, &record.session_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.status, STATUS_DECOMMISSIONING);
+        assert_eq!(pending.vendor_session_id.as_deref(), Some(NATIVE_ID));
+        assert_eq!(get_hosted_session_by_id(&store, OTHER_ID).unwrap(), sibling);
         let retry = SessionTarget::resolve(&store, &record.session_id, None).unwrap();
-        teardown_session(&store, &env, &retry, "owner", Caller::Owner, |_| {}).unwrap();
+        teardown_session(&store, &env, &retry, "owner", Caller::Owner, |key| {
+            assert!(!with_sibling || (key != "ada" && key != OTHER_ID));
+        })
+        .unwrap();
+        assert_eq!(get_hosted_session_by_id(&store, OTHER_ID).unwrap(), sibling);
         assert_eq!(runtime.stopped.borrow().len(), 1);
         assert_eq!(
             get_hosted_session_by_id(&store, &record.session_id)
