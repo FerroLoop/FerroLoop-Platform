@@ -5043,6 +5043,77 @@ fn codex_hosted_alias_parity_legacy_rows_and_raw_scope() {
     assert_eq!(raw_get_body["session_id"], "codex:seat", "{raw_get_body}");
     assert_eq!(raw_get_body["queue"].as_array().unwrap().len(), 2);
 
+    // Mark `leg2` unconfirmed temporarily so GET /transcript proves it keeps raw `codex:seat`
+    // queue rows on both 200 and 503 while preserving canonical turns and paired busy/unconfirmed.
+    {
+        let mut queues = hub.prompt_queues.lock().unwrap();
+        queues.queues.get_mut(&legacy).unwrap()[0].delivery_state =
+            crate::QueuedDeliveryState::Unconfirmed;
+    }
+
+    let raw_tx = handle_http_request(
+        &hub,
+        &owner_req("GET", "/api/v1/sessions/codex:seat/transcript".into()),
+    );
+    assert_eq!(raw_tx.status, 200, "{:?}", raw_tx.json_value());
+    let raw_tx_body = raw_tx.json_value().unwrap();
+    assert_eq!(raw_tx_body["session_id"], "codex:seat", "{raw_tx_body}");
+    assert_eq!(raw_tx_body["resolved_session_id"], THREAD, "{raw_tx_body}");
+    assert_eq!(raw_tx_body["is_busy"], true, "{raw_tx_body}");
+    assert_eq!(raw_tx_body["in_flight_unconfirmed"], true, "{raw_tx_body}");
+    assert!(
+        !raw_tx_body["turns"].as_array().unwrap().is_empty(),
+        "{raw_tx_body}"
+    );
+    assert_eq!(raw_tx_body["queue"], raw_get_body["queue"], "{raw_tx_body}");
+    assert_eq!(
+        raw_tx_body["queue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["prompt"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["raw one", "raw two"]
+    );
+
+    let saved_rollout = fs::read(&rollout).unwrap();
+    fs::remove_file(&rollout).unwrap();
+    let raw_tx_503 = handle_http_request(
+        &hub,
+        &owner_req("GET", "/api/v1/sessions/codex:seat/transcript".into()),
+    );
+    fs::write(&rollout, saved_rollout).unwrap();
+    assert_eq!(raw_tx_503.status, 503, "{:?}", raw_tx_503.json_value());
+    let raw_tx_503_body = raw_tx_503.json_value().unwrap();
+    assert_eq!(
+        raw_tx_503_body["code"], "transcript_unavailable",
+        "{raw_tx_503_body}"
+    );
+    assert_eq!(raw_tx_503_body["is_busy"], true, "{raw_tx_503_body}");
+    assert_eq!(
+        raw_tx_503_body["in_flight_unconfirmed"], true,
+        "{raw_tx_503_body}"
+    );
+    assert_eq!(
+        raw_tx_503_body["queue"], raw_get_body["queue"],
+        "{raw_tx_503_body}"
+    );
+    assert_eq!(
+        raw_tx_503_body["queue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["prompt"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["raw one", "raw two"]
+    );
+
+    {
+        let mut queues = hub.prompt_queues.lock().unwrap();
+        queues.queues.get_mut(&legacy).unwrap()[0].delivery_state =
+            crate::QueuedDeliveryState::Pending;
+    }
+
     let mut frames = hub.subscribe();
     let patch_raw = handle_http_request(
         &hub,
@@ -5121,6 +5192,147 @@ fn codex_hosted_alias_parity_legacy_rows_and_raw_scope() {
         }
     }
     assert!(saw_raw_queue_updated);
+}
+
+#[test]
+fn codex_hosted_alias_raw_send_now_without_legacy_pair_keeps_raw_session_id() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    const NON_UUID_THREAD: &str = "codex-thread-non-uuid";
+    install_route(&hub, NON_UUID_THREAD, Uuid::now_v7());
+    crate::discovery::note_route_file_scan(hub.route_files(), Instant::now());
+    let (_socket, listener) = queue_listener(&tmp);
+
+    let owner_req = |method: &str, path: String| {
+        HttpRequest::new(method, path).with_header("Authorization", format!("Bearer {OWNER}"))
+    };
+
+    // Keep a native row so raw alias operations prove they never bleed native rows.
+    let (native_row, _) = hub.enqueue_session_prompt(
+        NON_UUID_THREAD,
+        Some("seat".into()),
+        "native untouched".into(),
+        "native untouched".into(),
+        "owner".into(),
+        vec![],
+    );
+    let (raw1, _) = hub.enqueue_session_prompt(
+        "codex:seat",
+        Some("seat".into()),
+        "raw one".into(),
+        "raw one".into(),
+        "owner".into(),
+        vec![],
+    );
+    let (raw2, _) = hub.enqueue_session_prompt(
+        "codex:seat",
+        Some("seat".into()),
+        "raw two".into(),
+        "raw two".into(),
+        "owner".into(),
+        vec![],
+    );
+    let (raw3, _) = hub.enqueue_session_prompt(
+        "codex:seat",
+        Some("seat".into()),
+        "raw three".into(),
+        "raw three".into(),
+        "owner".into(),
+        vec![],
+    );
+
+    let mut frames = hub.subscribe();
+    let patch_resp = handle_http_request(
+        &hub,
+        &owner_req(
+            "PATCH",
+            format!("/api/v1/sessions/codex:seat/queue/{}", raw1.id),
+        )
+        .with_json_body(&json!({"prompt": "raw one edited"})),
+    );
+    assert_eq!(patch_resp.status, 200, "{:?}", patch_resp.json_value());
+    let patch_body = patch_resp.json_value().unwrap();
+    assert_eq!(patch_body["session_id"], "codex:seat", "{patch_body}");
+    assert_eq!(frames.try_recv().unwrap().data["session_id"], "codex:seat");
+
+    let delete_resp = handle_http_request(
+        &hub,
+        &owner_req(
+            "DELETE",
+            format!("/api/v1/sessions/codex:seat/queue/{}", raw3.id),
+        ),
+    );
+    assert_eq!(delete_resp.status, 200, "{:?}", delete_resp.json_value());
+    let delete_body = delete_resp.json_value().unwrap();
+    assert_eq!(delete_body["session_id"], "codex:seat", "{delete_body}");
+    assert_eq!(frames.try_recv().unwrap().data["session_id"], "codex:seat");
+
+    let listener_clone = listener.try_clone().unwrap();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stream = loop {
+            match listener_clone.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => {
+                    panic!("Send Now via non-UUID codex alias did not reach socket: {error}")
+                }
+            }
+        };
+        serve_queue_add_stream(stream, NON_UUID_THREAD, |params| {
+            Some(crate::tests::codex_queue_add_ack(params))
+        });
+        assert_fixture_idle(&listener_clone);
+    });
+
+    let send_resp = handle_http_request(
+        &hub,
+        &owner_req(
+            "POST",
+            format!("/api/v1/sessions/codex:seat/queue/{}/send-now", raw1.id),
+        )
+        .with_json_body(&json!({})),
+    );
+    server.join().unwrap();
+    assert_eq!(send_resp.status, 200, "{:?}", send_resp.json_value());
+    let send_body = send_resp.json_value().unwrap();
+    assert_eq!(send_body["session_id"], "codex:seat", "{send_body}");
+    assert_eq!(send_body["delivered"], true, "{send_body}");
+    assert_eq!(
+        send_body["queue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec![raw2.id.as_str()],
+        "{send_body}"
+    );
+    let mut saw_prompt_sent = false;
+    let mut saw_queue_updated = false;
+    while let Ok(frame) = frames.try_recv() {
+        if frame.event == "prompt_sent" {
+            assert_eq!(frame.data["session_id"], "codex:seat", "{frame:?}");
+            saw_prompt_sent = true;
+        } else if frame.event == "queue_updated" {
+            assert_eq!(frame.data["session_id"], "codex:seat", "{frame:?}");
+            saw_queue_updated = true;
+        }
+    }
+    assert!(saw_prompt_sent);
+    assert!(saw_queue_updated);
+    assert_eq!(
+        hub.session_queue(NON_UUID_THREAD)
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect::<Vec<_>>(),
+        vec![native_row.id.as_str()]
+    );
 }
 
 #[test]

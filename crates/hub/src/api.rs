@@ -5890,7 +5890,37 @@ fn handle_dynamic_api_routes(
                     legacy.as_deref(),
                 );
                 let draft_persona = queue_view_persona(&session_id, persona.as_deref());
-                let (queue, is_busy, in_flight_unconfirmed) = if let Some(legacy) = legacy {
+                let use_raw_queue = (codex_hosted_resolved || legacy.is_some())
+                    && legacy.as_deref().is_none_or(|legacy| {
+                        !is_exact_codex_queue_request(&canonical_id, legacy, &session_id)
+                    })
+                    && !state.session_queue(&session_id).is_empty();
+                let (queue, is_busy, in_flight_unconfirmed) = if use_raw_queue {
+                    let paired_view = legacy.as_deref().map(|legacy| {
+                        codex_queue_read_view(
+                            state,
+                            authority,
+                            &canonical_id,
+                            legacy,
+                            draft_persona.as_deref(),
+                        )
+                    });
+                    (
+                        state.session_prompt_queue_view(
+                            &session_id,
+                            draft_persona.as_deref(),
+                            authority.is_owner(),
+                        ),
+                        is_busy
+                            || state.is_session_busy_released(&session_id)
+                            || paired_view.as_ref().is_some_and(|view| view.is_busy),
+                        state.session_in_flight_unconfirmed(&session_id)
+                            || state.session_in_flight_unconfirmed(&canonical_id)
+                            || paired_view
+                                .as_ref()
+                                .is_some_and(|view| view.in_flight_unconfirmed),
+                    )
+                } else if let Some(legacy) = legacy {
                     let view = codex_queue_read_view(
                         state,
                         authority,
@@ -8746,9 +8776,12 @@ fn handle_post_queued_prompt_send_now(
     let queue = paired
         .as_ref()
         .map_or(completed_queue.as_slice(), |view| view.queue.as_slice());
-    let raw_codex_alias = codex_legacy
-        .as_deref()
-        .is_some_and(|legacy| item.session_id != canonical_id && item.session_id != legacy);
+    let raw_codex_alias = item.session_id != canonical_id
+        && (codex_legacy
+            .as_deref()
+            .is_some_and(|legacy| item.session_id != legacy)
+            || fl_wire::identity::parse_hosted_identity(&item.session_id)
+                .is_ok_and(|(vendor, _)| vendor == codex_route::VENDOR_ID));
     let event_session = pair.as_ref().map_or_else(
         || {
             if raw_codex_alias {
@@ -8932,9 +8965,16 @@ fn handle_delete_queued_prompt(
     } else {
         state.is_session_busy_released(&canonical_id)
     };
+    let raw_queue_empty = state.session_queue(raw_session_id).is_empty();
     let paired = codex_legacy
         .as_deref()
-        .filter(|legacy| item.session_id == canonical_id || item.session_id == *legacy)
+        .filter(|legacy| {
+            item.session_id == canonical_id
+                || item.session_id == *legacy
+                || (item.retained_as_draft
+                    && (is_exact_codex_queue_request(&canonical_id, legacy, raw_session_id)
+                        || raw_queue_empty))
+        })
         .map(|legacy| {
             codex_queue_read_view(
                 state,
@@ -8945,17 +8985,22 @@ fn handle_delete_queued_prompt(
             )
         });
     let is_busy = is_busy || paired.as_ref().is_some_and(|view| view.is_busy);
-    let response_session_id = if paired.is_some() || item.retained_as_draft {
+    let scoped_raw_draft = item.retained_as_draft && paired.is_none() && !raw_queue_empty;
+    let response_session_id = if scoped_raw_draft {
+        raw_session_id
+    } else if paired.is_some() || item.retained_as_draft {
         canonical_id.as_str()
     } else {
         item.session_id.as_str()
     };
     let archived_queue =
         (paired.is_none() && authority.is_owner() && !raw_antigravity).then(|| {
-            let key = if item.retained_as_draft {
-                &canonical_id
+            let key = if scoped_raw_draft {
+                raw_session_id
+            } else if item.retained_as_draft {
+                canonical_id.as_str()
             } else {
-                &item.session_id
+                item.session_id.as_str()
             };
             state.session_prompt_queue_view(key, draft_persona.as_deref(), true)
         });
@@ -22236,6 +22281,161 @@ mod claude_registration_binding_tests {
         let frame = events.try_recv().unwrap();
         assert_eq!(frame.event, "queue_updated");
         assert!(frame.data.get("queue").is_none());
+    }
+
+    #[test]
+    fn dismissing_recast_claude_draft_keeps_codex_legacy_queue_and_uncertainty() {
+        let (tmp, state, claude, stream) = parking_fixture();
+        let _dispatch = stub_claude_dispatch(move |_, _| Err(busy_hold(&stream)));
+        let mut drafts = Vec::new();
+        for prompt in ["draft zero", "draft one", "draft two", "draft three"] {
+            let receipt = owner_post(&state, prompt);
+            assert_eq!(receipt.status, 200);
+            let row = receipt.json_value().unwrap()["queued_prompt"].clone();
+            drafts.push(row["id"].as_str().unwrap().to_owned());
+            state.clear_session_prompt_queue(&claude);
+        }
+
+        let native = "73000000-0000-4000-8000-000000000009";
+        let legacy = format!("codex-{native}");
+        let route = RouteEntry {
+            persona: "ada".into(),
+            route: VendorRoute::Codex {
+                thread_id: native.into(),
+                cwd: Some(tmp.path().into()),
+            },
+            updated_at: stamp::now(),
+            identity_at: None,
+            explicit: true,
+            hosted_id: Some("codex:ada".into()),
+            hydration_generation: None,
+            registered_hosted_native_id: None,
+            external_rebind_from: None,
+            pid_start_time: None,
+        };
+        write(&tmp.path().join(".cache/agent-bus/routes.json"), &route);
+        crate::discovery::note_route_file_scan(
+            RouteFiles::for_home(Some(tmp.path())),
+            std::time::Instant::now(),
+        );
+        let sessions = tmp.path().join(".codex/sessions/2026/12/07");
+        fs::create_dir_all(&sessions).unwrap();
+        let rollout = sessions.join(format!("rollout-2026-12-07T01-00-00-{native}.jsonl"));
+        let header = json!({"type":"session_meta","payload":{"id":native,"cwd":tmp.path()}});
+        let completed = crate::prompt_completion::test_turn(
+            &stamp::now().to_string(),
+            "native-turn",
+            "completed input",
+        );
+        fs::write(
+            rollout,
+            std::iter::once(header)
+                .chain(completed)
+                .map(|row| format!("{row}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+
+        let (legacy_unconfirmed, _) = state.enqueue_session_prompt(
+            &legacy,
+            Some("ada".into()),
+            "legacy unconfirmed".into(),
+            "legacy unconfirmed".into(),
+            "owner".into(),
+            vec![],
+        );
+        let (legacy_pending, _) = state.enqueue_session_prompt(
+            &legacy,
+            Some("ada".into()),
+            "legacy pending".into(),
+            "legacy pending".into(),
+            "owner".into(),
+            vec![],
+        );
+        state
+            .prompt_queues
+            .lock()
+            .unwrap()
+            .queues
+            .get_mut(&legacy)
+            .unwrap()[0]
+            .delivery_state = crate::QueuedDeliveryState::Unconfirmed;
+
+        let owner = HubAuthority::Owner {
+            login: "owner".into(),
+        };
+        let mut events = state.subscribe();
+
+        for (index, target) in [
+            (0usize, "codex:ada".to_owned()),
+            (1usize, native.to_owned()),
+            (2usize, legacy.clone()),
+        ] {
+            let request = HttpRequest::new(
+                "DELETE",
+                format!("/api/v1/sessions/{target}/queue/{}", drafts[index]),
+            );
+            let response = handle_dynamic_api_routes(&state, &owner, &request);
+            assert_eq!(
+                response.status,
+                200,
+                "{target}: {:?}",
+                response.json_value()
+            );
+            let body = response.json_value().unwrap();
+            assert_eq!(body["session_id"], native, "{target}: {body}");
+            assert_eq!(body["is_busy"], true, "{target}: {body}");
+            assert_eq!(body["in_flight_unconfirmed"], true, "{target}: {body}");
+            let ids: Vec<_> = body["queue"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["id"].as_str().unwrap())
+                .collect();
+            let mut expected = vec![legacy_unconfirmed.id.as_str(), legacy_pending.id.as_str()];
+            expected.extend(drafts[index + 1..].iter().map(String::as_str));
+            assert_eq!(ids, expected, "{target}: {body}");
+
+            let frame = events.try_recv().unwrap();
+            assert_eq!(frame.event, "queue_updated");
+            assert_eq!(frame.data["session_id"], native, "{target}: {frame:?}");
+            assert_eq!(frame.data["is_busy"], true, "{target}: {frame:?}");
+            assert_eq!(
+                frame.data["in_flight_unconfirmed"], true,
+                "{target}: {frame:?}"
+            );
+            assert!(frame.data.get("queue").is_none(), "{target}: {frame:?}");
+        }
+
+        // When raw `codex:ada` rows exist, dismissing the final draft via `codex:ada` stays
+        // scoped to `codex:ada` (matching GET /queue) without bleeding `codex-<uuid>` rows.
+        let (raw_row, _) = state.enqueue_session_prompt(
+            "codex:ada",
+            Some("ada".into()),
+            "raw alias row".into(),
+            "raw alias row".into(),
+            "owner".into(),
+            vec![],
+        );
+        let request = HttpRequest::new(
+            "DELETE",
+            format!("/api/v1/sessions/codex:ada/queue/{}", drafts[3]),
+        );
+        let response = handle_dynamic_api_routes(&state, &owner, &request);
+        assert_eq!(response.status, 200, "{:?}", response.json_value());
+        let body = response.json_value().unwrap();
+        assert_eq!(body["session_id"], "codex:ada", "{body}");
+        let ids: Vec<_> = body["queue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec![raw_row.id.as_str()], "{body}");
+        let frame = events.try_recv().unwrap();
+        assert_eq!(frame.event, "queue_updated");
+        assert_eq!(frame.data["session_id"], "codex:ada", "{frame:?}");
+        assert!(frame.data.get("queue").is_none(), "{frame:?}");
     }
 
     #[test]
