@@ -3783,6 +3783,22 @@ impl HubState {
         queue
     }
 
+    pub(crate) fn cross_bucket_pinned_items(
+        &self,
+        canonical: &str,
+        exclude_buckets: &[&str],
+    ) -> Vec<QueuedOperatorPrompt> {
+        let guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .queues
+            .iter()
+            .filter(|(key, _)| !exclude_buckets.contains(&key.as_str()))
+            .flat_map(|(_, items)| items.iter())
+            .filter(|item| item.pinned_native_id.as_deref() == Some(canonical))
+            .cloned()
+            .collect()
+    }
+
     fn matching_refused_claude_drafts(
         queues: &PromptQueueState,
         session_key: &str,

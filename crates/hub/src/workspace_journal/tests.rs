@@ -18494,3 +18494,967 @@ fn retained_766_cancel_patch_send_now_after_pin_isolates_colliding_route() {
         assert_eq!(sent_frames[0].data["prompt"], "ada-third-native");
     }
 }
+
+#[test]
+fn retained_766_native_bucket_actions_merge_pinned_and_report_placeholder_busy() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _d = api::stub_direct_delivery_success();
+    let _q = api::stub_queued_delivery_success();
+
+    let post_text = |hub: &HubState, target: &str, text: &str| -> Value {
+        handle_http_request(
+            hub,
+            &extra_owner_req("POST", &format!("/api/v1/sessions/{target}/prompt"))
+                .with_json_body(&json!({ "prompt": text, "send_now": false })),
+        )
+        .json_value()
+        .unwrap()
+    };
+    let register = |hub: &HubState, name: &str, id: &str| {
+        let path = hub.route_files().primary();
+        let mut table = RouteTable::load(Some(&path));
+        table.upsert_explicit_with_meta(
+            name,
+            VendorRoute::Muse {
+                session_id: id.into(),
+                cwd: hub.config.home_override.clone(),
+                tmux_target: Some(format!("{name}:muse")),
+                tmux_pane: Some("%9".into()),
+            },
+            stamp::now(),
+            Some(format!("muse:{name}")),
+            None,
+            false,
+        );
+        table.save(Some(&path)).unwrap();
+        crate::discovery::invalidate_route_discovery_cache();
+    };
+    let queue_ids = |val: &Value| -> Vec<String> {
+        val["queue"]
+            .as_array()
+            .unwrap_or_else(|| panic!("expected queue array in {val}"))
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let drain_frames = |rx: &mut tokio::sync::broadcast::Receiver<crate::HubWsFrame>| {
+        let mut out = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            out.push(frame);
+        }
+        out
+    };
+    // Sets up Ada with turn #1 still in flight in Placeholder("muse-ada") and NO disk
+    // transcript on OTHER yet, `id` pinned to OTHER under "muse-ada", and `third` in OTHER.
+    let setup_no_transcript_fixture = || {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        register(&hub, "ada", "");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        register(&hub, "lyra", "muse-ada");
+        api::reset_direct_delivery_calls();
+        api::reset_queued_delivery_calls();
+
+        let first = post_text(&hub, "muse:ada", "ada-turn-1");
+        assert_eq!(first["delivered"], true, "{first}");
+        let second = post_text(&hub, "muse:ada", "ada-second-pinned");
+        assert_eq!(second["queued"], true, "{second}");
+        let id = second["prompt_id"].as_str().unwrap().to_owned();
+
+        // Register OTHER WITHOUT writing any disk transcript on OTHER.
+        register(&hub, "ada", OTHER);
+        let mut frames = hub.subscribe();
+        let third = post_text(&hub, OTHER, "ada-third-native");
+        assert_eq!(third["queued"], true, "{third}");
+        let third_id = third["prompt_id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            queue_ids(&third),
+            vec![id.clone(), third_id.clone()],
+            "POST /sessions/{{OTHER}}/prompt must merge cross-bucket pinned [id, third]: {third}"
+        );
+        let post_ws = drain_frames(&mut frames);
+        assert!(
+            post_ws.iter().any(|f| {
+                f.event == "queue_updated"
+                    && f.data["session_id"] == OTHER
+                    && f.data["is_busy"] == true
+                    && queue_ids(&f.data) == vec![id.clone(), third_id.clone()]
+            }),
+            "POST /sessions/{{OTHER}}/prompt WS queue_updated must include [id, third]: {post_ws:?}"
+        );
+        assert!(
+            post_ws.iter().all(|f| f.data["session_id"] != "muse-ada"),
+            "POST on OTHER must not broadcast on colliding muse-ada: {post_ws:?}"
+        );
+
+        let raw_pinned = hub
+            .session_queue("muse-ada")
+            .into_iter()
+            .find(|item| item.id == id)
+            .expect("pinned placeholder row must remain physically under muse-ada");
+        assert_eq!(raw_pinned.pinned_native_id.as_deref(), Some(OTHER));
+        assert!(
+            hub.session_queue(OTHER)
+                .iter()
+                .any(|item| item.id == third_id),
+            "third must live physically in OTHER"
+        );
+        (tmp, hub, id, third_id, frames)
+    };
+
+    // 1. PATCH third and DELETE third (and DELETE id) while OTHER has NO disk transcript yet:
+    //    is_busy stays true (from Placeholder("muse-ada")) AND HTTP + WS keep [id] consistent.
+    {
+        let (_tmp, hub, id, third_id, mut frames) = setup_no_transcript_fixture();
+
+        let patch = handle_http_request(
+            &hub,
+            &extra_owner_req(
+                "PATCH",
+                &format!("/api/v1/sessions/{OTHER}/queue/{third_id}"),
+            )
+            .with_json_body(&json!({ "prompt": "ada-third-edited" })),
+        );
+        assert_eq!(patch.status, 200, "{:?}", patch.json_value());
+        let patch_body = patch.json_value().unwrap();
+        assert_eq!(patch_body["session_id"], OTHER, "{patch_body}");
+        assert_eq!(
+            patch_body["is_busy"], true,
+            "PATCH third must reflect placeholder flight before OTHER transcript exists: {patch_body}"
+        );
+        assert_eq!(
+            queue_ids(&patch_body),
+            vec![id.clone(), third_id.clone()],
+            "PATCH third must retain pinned id alongside third: {patch_body}"
+        );
+        assert_eq!(patch_body["queue"][1]["prompt"], "ada-third-edited");
+        let patch_ws = drain_frames(&mut frames);
+        assert!(
+            patch_ws.iter().any(|f| {
+                f.event == "queue_updated"
+                    && f.data["session_id"] == OTHER
+                    && f.data["is_busy"] == true
+                    && queue_ids(&f.data) == vec![id.clone(), third_id.clone()]
+            }),
+            "PATCH third WS queue_updated must have is_busy=true and [id, third]: {patch_ws:?}"
+        );
+
+        let del = handle_http_request(
+            &hub,
+            &extra_owner_req(
+                "DELETE",
+                &format!("/api/v1/sessions/{OTHER}/queue/{third_id}"),
+            ),
+        );
+        assert_eq!(del.status, 200, "{:?}", del.json_value());
+        let del_body = del.json_value().unwrap();
+        assert_eq!(del_body["session_id"], OTHER, "{del_body}");
+        assert_eq!(
+            del_body["is_busy"], true,
+            "DELETE third must reflect placeholder flight before OTHER transcript exists: {del_body}"
+        );
+        assert_eq!(
+            queue_ids(&del_body),
+            vec![id.clone()],
+            "DELETE third HTTP queue must retain pinned [id]: {del_body}"
+        );
+        let del_ws = drain_frames(&mut frames);
+        assert!(
+            del_ws.iter().any(|f| {
+                f.event == "queue_updated"
+                    && f.data["session_id"] == OTHER
+                    && f.data["is_busy"] == true
+                    && queue_ids(&f.data) == vec![id.clone()]
+            }),
+            "DELETE third WS queue_updated must match HTTP with is_busy=true and [id] (not []): {del_ws:?}"
+        );
+
+        // Deleting cross-bucket `id` before OTHER has a transcript must also keep is_busy=true.
+        let del_pinned = handle_http_request(
+            &hub,
+            &extra_owner_req("DELETE", &format!("/api/v1/sessions/muse:ada/queue/{id}")),
+        );
+        assert_eq!(del_pinned.status, 200, "{:?}", del_pinned.json_value());
+        let del_pinned_body = del_pinned.json_value().unwrap();
+        assert_eq!(del_pinned_body["is_busy"], true, "{del_pinned_body}");
+        assert!(queue_ids(&del_pinned_body).is_empty(), "{del_pinned_body}");
+        let del_pinned_ws = drain_frames(&mut frames);
+        assert!(
+            del_pinned_ws.iter().any(|f| {
+                f.event == "queue_updated"
+                    && f.data["session_id"] == OTHER
+                    && f.data["is_busy"] == true
+                    && queue_ids(&f.data).is_empty()
+            }),
+            "DELETE pinned id WS must keep is_busy=true: {del_pinned_ws:?}"
+        );
+    }
+
+    // 2. Send Now on native-bucket `third` while `id` sits pinned under "muse-ada":
+    //    HTTP, WS prompt_sent, and WS queue_updated all retain [id].
+    {
+        let (_tmp, hub, id, third_id, mut frames) = setup_no_transcript_fixture();
+        api::reset_queued_delivery_calls();
+        let send_now = handle_http_request(
+            &hub,
+            &extra_owner_req(
+                "POST",
+                &format!("/api/v1/sessions/{OTHER}/queue/{third_id}/send-now"),
+            )
+            .with_json_body(&json!({})),
+        );
+        assert_eq!(send_now.status, 200, "{:?}", send_now.json_value());
+        let body = send_now.json_value().unwrap();
+        assert_eq!(body["status"], "sent", "{body}");
+        assert_eq!(body["session_id"], OTHER, "{body}");
+        assert_eq!(body["prompt_id"], third_id, "{body}");
+        assert_eq!(
+            queue_ids(&body),
+            vec![id.clone()],
+            "Send Now third HTTP response must keep pinned [id]: {body}"
+        );
+        assert_eq!(api::queued_delivery_calls(), 1);
+        let ws = drain_frames(&mut frames);
+        assert!(
+            ws.iter().any(|f| {
+                f.event == "prompt_sent"
+                    && f.data["session_id"] == OTHER
+                    && f.data["prompt_id"] == third_id
+                    && queue_ids(&f.data) == vec![id.clone()]
+            }),
+            "Send Now third WS prompt_sent must retain pinned [id]: {ws:?}"
+        );
+        assert!(
+            ws.iter().any(|f| {
+                f.event == "queue_updated"
+                    && f.data["session_id"] == OTHER
+                    && queue_ids(&f.data) == vec![id.clone()]
+            }),
+            "Send Now third WS queue_updated must retain pinned [id]: {ws:?}"
+        );
+        assert!(
+            ws.iter().all(|f| f.data["session_id"] != "muse-ada"),
+            "Send Now third must never broadcast on muse-ada: {ws:?}"
+        );
+    }
+
+    // 3. Draining native-bucket `first_native` (seq 1 in OTHER) while `id` (seq 2) sits pinned
+    //    to OTHER under "muse-ada": WS prompt_sent and queue_updated both include pinned [id].
+    {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        register(&hub, "ada", OTHER);
+        let first_direct = post_text(&hub, OTHER, "ada-turn-1");
+        assert_eq!(first_direct["delivered"], true, "{first_direct}");
+        let native_row = post_text(&hub, OTHER, "ada-first-native");
+        assert_eq!(native_row["queued"], true, "{native_row}");
+        let native_row_id = native_row["prompt_id"].as_str().unwrap().to_owned();
+
+        // Queue a later placeholder row under "muse-ada", then re-register OTHER and pin it.
+        register(&hub, "ada", "");
+        hub.mark_session_in_flight_from_turns_for_adapter("muse-ada", &[], Some("muse"));
+        let later_pinned = post_text(&hub, "muse:ada", "ada-later-pinned");
+        assert_eq!(later_pinned["queued"], true, "{later_pinned}");
+        let later_pinned_id = later_pinned["prompt_id"].as_str().unwrap().to_owned();
+
+        register(&hub, "ada", OTHER);
+        hub.clear_session_in_flight_for_adapter("muse-ada", Some("muse"));
+        assert!(hub.pin_matching_placeholders_to_native_session(Some("muse"), Some("ada"), OTHER));
+        extra_write_idle_muse_transcript(tmp.path(), OTHER);
+        crate::discovery::invalidate_route_discovery_cache();
+
+        let mut frames = hub.subscribe();
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(api::queued_delivery_calls(), 1);
+        let ws = drain_frames(&mut frames);
+        assert!(
+            ws.iter().any(|f| {
+                f.event == "prompt_sent"
+                    && f.data["session_id"] == OTHER
+                    && f.data["prompt_id"] == native_row_id
+                    && queue_ids(&f.data) == vec![later_pinned_id.clone()]
+            }),
+            "drain native row WS prompt_sent must include pinned [later_pinned_id]: {ws:?}"
+        );
+        assert!(
+            ws.iter().any(|f| {
+                f.event == "queue_updated"
+                    && f.data["session_id"] == OTHER
+                    && queue_ids(&f.data) == vec![later_pinned_id.clone()]
+            }),
+            "drain native row WS queue_updated must include pinned [later_pinned_id]: {ws:?}"
+        );
+    }
+}
+
+#[test]
+fn retained_766_renamed_multi_adapter_broadcasts_live_persona_not_stale() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _d = api::stub_direct_delivery_success();
+    let _q = api::stub_queued_delivery_success();
+
+    let post_text = |hub: &HubState, target: &str, text: &str| -> Value {
+        handle_http_request(
+            hub,
+            &extra_owner_req("POST", &format!("/api/v1/sessions/{target}/prompt"))
+                .with_json_body(&json!({ "prompt": text, "send_now": false })),
+        )
+        .json_value()
+        .unwrap()
+    };
+    let write_busy_muse_transcript = |home: &Path, session_id: &str| {
+        let path = ferrohost_muse_route_evidence::default_transcript_path(home, session_id);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(
+            path,
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"muse still working\"}}\n",
+        )
+        .unwrap();
+    };
+    let queue_ids = |val: &Value| -> Vec<String> {
+        val["queue"]
+            .as_array()
+            .unwrap_or_else(|| panic!("expected queue array in {val}"))
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let drain_frames = |rx: &mut tokio::sync::broadcast::Receiver<crate::HubWsFrame>| {
+        let mut out = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            out.push(frame);
+        }
+        out
+    };
+    let setup_renamed_collision = || {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        let save_muse = |name: &str, id: &str| {
+            let path = hub.route_files().primary();
+            let mut table = RouteTable::load(Some(&path));
+            table.upsert_explicit_with_meta(
+                name,
+                VendorRoute::Muse {
+                    session_id: id.into(),
+                    cwd: hub.config.home_override.clone(),
+                    tmux_target: Some(format!("{name}:muse")),
+                    tmux_pane: Some("%9".into()),
+                },
+                stamp::now(),
+                Some(format!("muse:{name}")),
+                None,
+                false,
+            );
+            table.save(Some(&path)).unwrap();
+            crate::discovery::invalidate_route_discovery_cache();
+        };
+
+        save_muse("ada", "");
+        assert_eq!(post_text(&hub, "muse:ada", "ada-turn-1")["delivered"], true);
+        let second = post_text(&hub, "muse:ada", "ada-second-pinned");
+        assert_eq!(second["queued"], true, "{second}");
+        let id = second["prompt_id"].as_str().unwrap().to_owned();
+
+        save_muse("ada", OTHER);
+        write_busy_muse_transcript(tmp.path(), OTHER);
+        let third = post_text(&hub, OTHER, "ada-third-native");
+        assert_eq!(third["queued"], true, "{third}");
+        let third_id = third["prompt_id"].as_str().unwrap().to_owned();
+
+        // Rename OTHER from `ada` -> `beta`, add colliding Grok route on OTHER, and
+        // register a fresh empty-ID `muse:ada` on "muse-ada".
+        {
+            let path = hub.route_files().primary();
+            let mut table = RouteTable::default();
+            table.upsert_explicit_with_meta(
+                "beta",
+                VendorRoute::Muse {
+                    session_id: OTHER.into(),
+                    cwd: hub.config.home_override.clone(),
+                    tmux_target: Some("beta:muse".into()),
+                    tmux_pane: Some("%9".into()),
+                },
+                stamp::now(),
+                Some("muse:beta".into()),
+                None,
+                false,
+            );
+            table.upsert_explicit_with_meta(
+                "g1",
+                VendorRoute::Grok {
+                    session_id: OTHER.into(),
+                    cwd: hub.config.home_override.clone(),
+                    tmux_target: Some("g1:grok".into()),
+                    tmux_pane: Some("%8".into()),
+                },
+                stamp::now(),
+                Some("grok:g1".into()),
+                None,
+                false,
+            );
+            table.upsert_explicit_with_meta(
+                "ada",
+                VendorRoute::Muse {
+                    session_id: String::new(),
+                    cwd: hub.config.home_override.clone(),
+                    tmux_target: Some("ada:muse".into()),
+                    tmux_pane: Some("%7".into()),
+                },
+                stamp::now(),
+                Some("muse:ada".into()),
+                None,
+                false,
+            );
+            table.save(Some(&path)).unwrap();
+            crate::discovery::invalidate_route_discovery_cache();
+        }
+        (tmp, hub, id, third_id)
+    };
+
+    // 1. PATCH and DELETE `id` via muse:beta must broadcast on "muse:beta", never "muse:ada".
+    {
+        let (_tmp, hub, id, third_id) = setup_renamed_collision();
+        let mut frames = hub.subscribe();
+
+        let patch = handle_http_request(
+            &hub,
+            &extra_owner_req("PATCH", &format!("/api/v1/sessions/muse:beta/queue/{id}"))
+                .with_json_body(&json!({ "prompt": "beta-edited-id" })),
+        );
+        assert_eq!(patch.status, 200, "{:?}", patch.json_value());
+        let patch_ws = drain_frames(&mut frames);
+        assert!(
+            patch_ws.iter().any(|f| {
+                f.event == "queue_updated"
+                    && f.data["session_id"] == "muse:beta"
+                    && queue_ids(&f.data) == vec![id.clone(), third_id.clone()]
+            }),
+            "PATCH via muse:beta must broadcast on muse:beta: {patch_ws:?}"
+        );
+        assert!(
+            patch_ws
+                .iter()
+                .all(|f| f.data["session_id"] != "muse:ada" && f.data["session_id"] != OTHER),
+            "PATCH under collision must never broadcast on stale muse:ada or bare OTHER: {patch_ws:?}"
+        );
+
+        let del = handle_http_request(
+            &hub,
+            &extra_owner_req("DELETE", &format!("/api/v1/sessions/muse:beta/queue/{id}")),
+        );
+        assert_eq!(del.status, 200, "{:?}", del.json_value());
+        let del_ws = drain_frames(&mut frames);
+        assert!(
+            del_ws.iter().any(|f| {
+                f.event == "queue_updated"
+                    && f.data["session_id"] == "muse:beta"
+                    && queue_ids(&f.data) == vec![third_id.clone()]
+            }),
+            "DELETE via muse:beta must broadcast on muse:beta: {del_ws:?}"
+        );
+        assert!(
+            del_ws
+                .iter()
+                .all(|f| f.data["session_id"] != "muse:ada" && f.data["session_id"] != OTHER),
+            "DELETE under collision must never broadcast on stale muse:ada or bare OTHER: {del_ws:?}"
+        );
+    }
+
+    // 2. Send Now `id` via muse:beta must broadcast queue_updated on "muse:beta", never "muse:ada".
+    {
+        let (_tmp, hub, id, third_id) = setup_renamed_collision();
+        let mut frames = hub.subscribe();
+        api::reset_queued_delivery_calls();
+        let send_now = handle_http_request(
+            &hub,
+            &extra_owner_req(
+                "POST",
+                &format!("/api/v1/sessions/muse:beta/queue/{id}/send-now"),
+            )
+            .with_json_body(&json!({})),
+        );
+        assert_eq!(send_now.status, 200, "{:?}", send_now.json_value());
+        assert_eq!(api::queued_delivery_calls(), 1);
+        let ws = drain_frames(&mut frames);
+        assert!(
+            ws.iter().any(|f| {
+                f.event == "queue_updated"
+                    && f.data["session_id"] == "muse:beta"
+                    && queue_ids(&f.data) == vec![third_id.clone()]
+            }),
+            "Send Now via muse:beta must broadcast queue_updated on muse:beta: {ws:?}"
+        );
+        assert!(
+            ws.iter()
+                .filter(|f| f.event == "queue_updated")
+                .all(|f| f.data["session_id"] != "muse:ada" && f.data["session_id"] != OTHER),
+            "Send Now queue_updated must never broadcast on stale muse:ada or bare OTHER: {ws:?}"
+        );
+    }
+
+    // 3. Draining `id` after OTHER becomes idle must broadcast queue_updated on "muse:beta".
+    {
+        let (tmp, hub, id, third_id) = setup_renamed_collision();
+        extra_write_idle_muse_transcript(tmp.path(), OTHER);
+        crate::discovery::invalidate_route_discovery_cache();
+        let mut frames = hub.subscribe();
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(api::queued_delivery_calls(), 1);
+        let ws = drain_frames(&mut frames);
+        assert!(
+            ws.iter().any(|f| {
+                f.event == "prompt_sent"
+                    && f.data["prompt_id"] == id
+                    && queue_ids(&f.data) == vec![third_id.clone()]
+            }),
+            "drain must dispatch id with [third] remaining: {ws:?}"
+        );
+        assert!(
+            ws.iter().any(|f| {
+                f.event == "queue_updated"
+                    && f.data["session_id"] == "muse:beta"
+                    && queue_ids(&f.data) == vec![third_id.clone()]
+            }),
+            "drain queue_updated must broadcast on live muse:beta: {ws:?}"
+        );
+        assert!(
+            ws.iter()
+                .filter(|f| f.event == "queue_updated")
+                .all(|f| f.data["session_id"] != "muse:ada" && f.data["session_id"] != OTHER),
+            "drain queue_updated must never broadcast on stale muse:ada or bare OTHER: {ws:?}"
+        );
+    }
+
+    // 4. When OTHER has no live muse route and fresh empty-ID `muse:ada` owns "ada",
+    //    mutating `id` must never fall back to historical persona "muse:ada".
+    {
+        let (_tmp, hub, id, _third_id) = setup_renamed_collision();
+        // Queue an absent-route grok row on OTHER, then remove beta & g1 leaving only fresh muse:ada.
+        hub.mark_session_in_flight_from_turns_for_adapter(OTHER, &[], Some("grok"));
+        let grok_q = post_text(&hub, "grok:g1", "grok-other");
+        assert_eq!(grok_q["queued"], true, "{grok_q}");
+        {
+            let path = hub.route_files().primary();
+            let mut table = RouteTable::default();
+            table.upsert_explicit_with_meta(
+                "ada",
+                VendorRoute::Muse {
+                    session_id: String::new(),
+                    cwd: hub.config.home_override.clone(),
+                    tmux_target: Some("ada:muse".into()),
+                    tmux_pane: Some("%7".into()),
+                },
+                stamp::now(),
+                Some("muse:ada".into()),
+                None,
+                false,
+            );
+            table.save(Some(&path)).unwrap();
+            crate::discovery::invalidate_route_discovery_cache();
+        }
+        let mut frames = hub.subscribe();
+        let del = handle_http_request(
+            &hub,
+            &extra_owner_req("DELETE", &format!("/api/v1/sessions/{OTHER}/queue/{id}")),
+        );
+        assert_eq!(del.status, 200, "{:?}", del.json_value());
+        let ws = drain_frames(&mut frames);
+        assert!(
+            ws.iter()
+                .filter(|f| f.event == "queue_updated")
+                .all(|f| f.data["session_id"] != "muse:ada"),
+            "DELETE with absent concrete route must not broadcast on fresh muse:ada: {ws:?}"
+        );
+    }
+}
+
+#[test]
+fn retained_766_absent_route_multi_adapter_and_physical_bucket_isolation() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _d = api::stub_direct_delivery_success();
+    let _q = api::stub_queued_delivery_success();
+
+    let post_text = |hub: &HubState, target: &str, text: &str| -> Value {
+        handle_http_request(
+            hub,
+            &extra_owner_req("POST", &format!("/api/v1/sessions/{target}/prompt"))
+                .with_json_body(&json!({ "prompt": text, "send_now": false })),
+        )
+        .json_value()
+        .unwrap()
+    };
+    let save_routes = |hub: &HubState, entries: &[(&str, VendorRoute, &str)]| {
+        let path = hub.route_files().primary();
+        let mut table = RouteTable::default();
+        for (name, route, hosted) in entries {
+            table.upsert_explicit_with_meta(
+                name,
+                route.clone(),
+                stamp::now(),
+                Some((*hosted).into()),
+                None,
+                false,
+            );
+        }
+        table.save(Some(&path)).unwrap();
+        crate::discovery::invalidate_route_discovery_cache();
+    };
+    let muse_route = |hub: &HubState, name: &str, id: &str| VendorRoute::Muse {
+        session_id: id.into(),
+        cwd: hub.config.home_override.clone(),
+        tmux_target: Some(format!("{name}:muse")),
+        tmux_pane: Some("%9".into()),
+    };
+    let grok_route = |hub: &HubState, name: &str, id: &str| VendorRoute::Grok {
+        session_id: id.into(),
+        cwd: hub.config.home_override.clone(),
+        tmux_target: Some(format!("{name}:grok")),
+        tmux_pane: Some("%8".into()),
+    };
+    let queue_ids = |val: &Value| -> Vec<String> {
+        val["queue"]
+            .as_array()
+            .unwrap_or_else(|| panic!("expected queue array in {val}"))
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let drain_frames = |rx: &mut tokio::sync::broadcast::Receiver<crate::HubWsFrame>| {
+        let mut out = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            out.push(frame);
+        }
+        out
+    };
+    // Sets up: `id` (last muse row) pinned to OTHER in "muse-ada", and `grok_id` sitting
+    // in bucket OTHER with NO active Grok route registered.
+    let setup_absent_grok_on_other = || {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        save_routes(
+            &hub,
+            &[
+                ("ada", muse_route(&hub, "ada", ""), "muse:ada"),
+                ("g1", grok_route(&hub, "g1", OTHER), "grok:g1"),
+            ],
+        );
+        api::reset_direct_delivery_calls();
+        api::reset_queued_delivery_calls();
+
+        assert_eq!(post_text(&hub, "muse:ada", "ada-turn-1")["delivered"], true);
+        let second = post_text(&hub, "muse:ada", "ada-pinned-last-muse");
+        assert_eq!(second["queued"], true, "{second}");
+        let id = second["prompt_id"].as_str().unwrap().to_owned();
+
+        hub.mark_session_in_flight_from_turns_for_adapter(OTHER, &[], Some("grok"));
+        let grok_q = post_text(&hub, "grok:g1", "grok-absent-route-row");
+        assert_eq!(grok_q["queued"], true, "{grok_q}");
+        let grok_id = grok_q["prompt_id"].as_str().unwrap().to_owned();
+
+        // Remove the Grok route so Grok is absent-route while Muse owns OTHER.
+        save_routes(&hub, &[("ada", muse_route(&hub, "ada", OTHER), "muse:ada")]);
+        assert!(hub.pin_matching_placeholders_to_native_session(Some("muse"), Some("ada"), OTHER));
+        assert_eq!(
+            hub.session_queue(OTHER)
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![grok_id.as_str()]
+        );
+        assert_eq!(
+            hub.session_queue("muse-ada")[0].pinned_native_id.as_deref(),
+            Some(OTHER)
+        );
+        (tmp, hub, id, grok_id)
+    };
+
+    // 1. DELETE last muse pinned row (via muse:ada AND via bare OTHER) must NOT broadcast
+    //    bare OTHER with queue: [] wiping absent-route grok_id.
+    for target in ["muse:ada", OTHER] {
+        let (_tmp, hub, id, grok_id) = setup_absent_grok_on_other();
+        let mut frames = hub.subscribe();
+        let del = handle_http_request(
+            &hub,
+            &extra_owner_req("DELETE", &format!("/api/v1/sessions/{target}/queue/{id}")),
+        );
+        assert_eq!(del.status, 200, "target={target}: {:?}", del.json_value());
+        let body = del.json_value().unwrap();
+        assert!(
+            queue_ids(&body).is_empty(),
+            "target={target} HTTP queue must be empty (not leak grok): {body}"
+        );
+        let ws = drain_frames(&mut frames);
+        assert!(
+            ws.iter().any(|f| {
+                f.event == "queue_updated"
+                    && f.data["session_id"] == "muse:ada"
+                    && queue_ids(&f.data).is_empty()
+            }),
+            "target={target} DELETE must broadcast on muse:ada: {ws:?}"
+        );
+        assert!(
+            ws.iter()
+                .filter(|f| f.event == "queue_updated")
+                .all(|f| f.data["session_id"] != OTHER),
+            "target={target} DELETE must never broadcast bare OTHER wiping grok: {ws:?}"
+        );
+        assert_eq!(
+            hub.session_queue(OTHER)
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![grok_id.as_str()]
+        );
+    }
+
+    // 2. Send Now last muse pinned row must broadcast queue_updated on muse:ada, never bare OTHER.
+    {
+        let (_tmp, hub, id, grok_id) = setup_absent_grok_on_other();
+        let mut frames = hub.subscribe();
+        api::reset_queued_delivery_calls();
+        let send_now = handle_http_request(
+            &hub,
+            &extra_owner_req(
+                "POST",
+                &format!("/api/v1/sessions/muse:ada/queue/{id}/send-now"),
+            )
+            .with_json_body(&json!({})),
+        );
+        assert_eq!(send_now.status, 200, "{:?}", send_now.json_value());
+        assert_eq!(api::queued_delivery_calls(), 1);
+        let ws = drain_frames(&mut frames);
+        assert!(
+            ws.iter().any(|f| {
+                f.event == "queue_updated"
+                    && f.data["session_id"] == "muse:ada"
+                    && queue_ids(&f.data).is_empty()
+            }),
+            "Send Now last muse pinned row must broadcast queue_updated on muse:ada: {ws:?}"
+        );
+        assert!(
+            ws.iter()
+                .filter(|f| f.event == "queue_updated")
+                .all(|f| f.data["session_id"] != OTHER),
+            "Send Now must never broadcast bare OTHER wiping grok: {ws:?}"
+        );
+        assert_eq!(hub.session_queue(OTHER)[0].id, grok_id);
+    }
+
+    // 3. Drain last muse pinned row must broadcast queue_updated on muse:ada, never bare OTHER.
+    {
+        let (tmp, hub, id, grok_id) = setup_absent_grok_on_other();
+        extra_write_idle_muse_transcript(tmp.path(), OTHER);
+        crate::discovery::invalidate_route_discovery_cache();
+        let mut frames = hub.subscribe();
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(api::queued_delivery_calls(), 1);
+        let ws = drain_frames(&mut frames);
+        assert!(
+            ws.iter().any(|f| {
+                f.event == "prompt_sent"
+                    && f.data["prompt_id"] == id
+                    && queue_ids(&f.data).is_empty()
+            }),
+            "drain must dispatch id with empty muse queue: {ws:?}"
+        );
+        assert!(
+            ws.iter().any(|f| {
+                f.event == "queue_updated"
+                    && f.data["session_id"] == "muse:ada"
+                    && queue_ids(&f.data).is_empty()
+            }),
+            "drain last muse pinned row must broadcast queue_updated on muse:ada: {ws:?}"
+        );
+        assert!(
+            ws.iter()
+                .filter(|f| f.event == "queue_updated")
+                .all(|f| f.data["session_id"] != OTHER),
+            "drain must never broadcast bare OTHER wiping grok: {ws:?}"
+        );
+        assert_eq!(hub.session_queue(OTHER)[0].id, grok_id);
+    }
+
+    // 4. Converse (api.rs:9258): a foreign Grok row in physical "muse-ada" must NOT taint
+    //    OTHER's has_collision when draining Ada's pinned row onto single-adapter OTHER.
+    {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        save_routes(
+            &hub,
+            &[
+                ("ada", muse_route(&hub, "ada", ""), "muse:ada"),
+                ("g2", grok_route(&hub, "g2", "muse-ada"), "grok:g2"),
+            ],
+        );
+        assert_eq!(post_text(&hub, "muse:ada", "ada-turn-1")["delivered"], true);
+        let second = post_text(&hub, "muse:ada", "ada-pinned-row");
+        assert_eq!(second["queued"], true, "{second}");
+        let id = second["prompt_id"].as_str().unwrap().to_owned();
+
+        hub.mark_session_in_flight_from_turns_for_adapter("muse-ada", &[], Some("grok"));
+        let grok_phys = post_text(&hub, "grok:g2", "grok-on-physical-muse-ada");
+        assert_eq!(grok_phys["queued"], true, "{grok_phys}");
+        let grok_phys_id = grok_phys["prompt_id"].as_str().unwrap().to_owned();
+
+        save_routes(
+            &hub,
+            &[
+                ("ada", muse_route(&hub, "ada", OTHER), "muse:ada"),
+                ("g2", grok_route(&hub, "g2", "muse-ada"), "grok:g2"),
+            ],
+        );
+        assert!(hub.pin_matching_placeholders_to_native_session(Some("muse"), Some("ada"), OTHER));
+        extra_write_idle_muse_transcript(tmp.path(), OTHER);
+        crate::discovery::invalidate_route_discovery_cache();
+
+        let mut frames = hub.subscribe();
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(api::queued_delivery_calls(), 1);
+        let ws = drain_frames(&mut frames);
+        assert!(
+            ws.iter().any(|f| {
+                f.event == "prompt_sent"
+                    && f.data["session_id"] == OTHER
+                    && f.data["prompt_id"] == id
+                    && queue_ids(&f.data).is_empty()
+            }),
+            "drain on single-adapter OTHER must dispatch id on OTHER: {ws:?}"
+        );
+        assert!(
+            ws.iter().any(|f| {
+                f.event == "queue_updated"
+                    && f.data["session_id"] == OTHER
+                    && queue_ids(&f.data).is_empty()
+            }),
+            "drain on single-adapter OTHER must broadcast bare OTHER (not tainted by physical muse-ada): {ws:?}"
+        );
+        assert_eq!(
+            hub.session_queue("muse-ada")
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![grok_phys_id.as_str()]
+        );
+    }
+}
+
+#[test]
+fn retained_766_composer_hold_exhausted_pinned_broadcasts_on_destination() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _d = api::stub_direct_delivery_success();
+    let _q = api::stub_queued_delivery_success();
+
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let register = |name: &str, id: &str| {
+        let path = hub.route_files().primary();
+        let mut table = RouteTable::load(Some(&path));
+        table.upsert_explicit_with_meta(
+            name,
+            VendorRoute::Muse {
+                session_id: id.into(),
+                cwd: hub.config.home_override.clone(),
+                tmux_target: Some(format!("{name}:muse")),
+                tmux_pane: Some("%9".into()),
+            },
+            stamp::now(),
+            Some(format!("muse:{name}")),
+            None,
+            false,
+        );
+        table.save(Some(&path)).unwrap();
+        crate::discovery::invalidate_route_discovery_cache();
+    };
+    let post_text = |target: &str, text: &str| -> Value {
+        handle_http_request(
+            &hub,
+            &extra_owner_req("POST", &format!("/api/v1/sessions/{target}/prompt"))
+                .with_json_body(&json!({ "prompt": text, "send_now": false })),
+        )
+        .json_value()
+        .unwrap()
+    };
+    let queue_ids = |val: &Value| -> Vec<String> {
+        val["queue"]
+            .as_array()
+            .unwrap_or_else(|| panic!("expected queue array in {val}"))
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    register("ada", "");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    register("lyra", "muse-ada");
+    assert_eq!(post_text("muse:ada", "ada-turn-1")["delivered"], true);
+    let second = post_text("muse:ada", "ada-held-pinned");
+    assert_eq!(second["queued"], true, "{second}");
+    let id = second["prompt_id"].as_str().unwrap().to_owned();
+
+    register("ada", OTHER);
+    let third = post_text(OTHER, "ada-third-native");
+    assert_eq!(third["queued"], true, "{third}");
+    let third_id = third["prompt_id"].as_str().unwrap().to_owned();
+
+    assert_eq!(post_text("muse:lyra", "lyra-turn-1")["delivered"], true);
+    let lyra_q = post_text("muse:lyra", "lyra-queued");
+    assert_eq!(lyra_q["queued"], true, "{lyra_q}");
+    let lyra_id = lyra_q["prompt_id"].as_str().unwrap().to_owned();
+
+    // Mark Ada's cross-bucket pinned row as composer-held and advance probes to final retry.
+    {
+        let mut guard = hub.prompt_queues.lock().unwrap();
+        let row = guard
+            .queues
+            .get_mut("muse-ada")
+            .unwrap()
+            .iter_mut()
+            .find(|entry| entry.id == id)
+            .unwrap();
+        row.hold_reason = Some("composer_occupied".into());
+        row.delivery_error = Some(
+            "composer_occupied_by_non_wire_input: composer holds non-wire input; holding delivery without sending keys"
+                .into(),
+        );
+    }
+    assert!(hub.is_composer_held_prompt("muse-ada", &id));
+    for index in 0..(crate::COMPOSER_HELD_MAX_PROBES - 1) {
+        assert_eq!(
+            hub.note_composer_hold_probe(&id, i64::from(index) * 120_000),
+            Some(index + 1)
+        );
+    }
+
+    let mut frames = hub.subscribe();
+    api::drain_ready_session_queues(&hub);
+    let mut ws = Vec::new();
+    while let Ok(frame) = frames.try_recv() {
+        ws.push(frame);
+    }
+    assert!(
+        ws.iter().any(|f| {
+            f.event == "queue_updated"
+                && f.data["session_id"] == OTHER
+                && queue_ids(&f.data) == vec![id.clone(), third_id.clone()]
+        }),
+        "composer-hold exhaustion on pinned row must broadcast on OTHER with [id, third]: {ws:?}"
+    );
+    assert!(
+        ws.iter()
+            .all(|f| f.data["session_id"] != "muse-ada" && !f.data.to_string().contains(&lyra_id)),
+        "composer-hold exhaustion must never broadcast on colliding muse-ada or leak Lyra: {ws:?}"
+    );
+    let lyra_view = handle_http_request(
+        &hub,
+        &extra_owner_req("GET", "/api/v1/sessions/muse:lyra/queue"),
+    )
+    .json_value()
+    .unwrap();
+    assert_eq!(queue_ids(&lyra_view), vec![lyra_id], "{lyra_view}");
+}
