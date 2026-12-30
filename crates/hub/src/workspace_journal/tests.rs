@@ -4772,31 +4772,112 @@ fn hosted_alias_cross_vendor_isolation_blocks_queue_transcript_and_prompt_bleed(
         );
     }
 
-    // Wrong-vendor POST /prompt (both Owner and Peer, ordinary and send_now) must never
-    // match `THREAD`, enqueue into Codex's queue, or return Codex's queued items.
+    // Wrong-vendor POST /prompt (both Owner and Peer, ordinary and send_now, including
+    // consecutive ordinary POSTs and attachments) must refuse immediately before admission
+    // without touching Codex's queue, queueing under the literal alias, or leaking attachments.
+    let att_dir = crate::attachments::attachments_dir(&hub);
+    let mut events = hub.subscribe();
     for (token, send_now) in [
+        (OWNER, false),
         (OWNER, false),
         (OWNER, true),
         ("peer-tok-secret", false),
+        ("peer-tok-secret", false),
         ("peer-tok-secret", true),
     ] {
-        hub.clear_session_in_flight("grok:seat");
         let resp = handle_http_request(
             &hub,
-            &auth_req("POST", "/api/v1/sessions/grok:seat/prompt", token)
-                .with_json_body(&json!({"prompt": "wrong vendor prompt", "send_now": send_now})),
+            &auth_req("POST", "/api/v1/sessions/grok:seat/prompt", token).with_json_body(&json!({
+                "prompt": "wrong vendor prompt",
+                "send_now": send_now,
+                "attachments": [{"name": "wrong-vendor.txt", "data_base64": "aGVsbG8="}],
+            })),
+        );
+        assert_eq!(
+            resp.status,
+            200,
+            "{token}/{send_now}: {:?}",
+            resp.json_value()
         );
         let body = resp.json_value().unwrap();
         assert_eq!(
             body["session_id"], "grok:seat",
             "{token}/{send_now}: {body}"
         );
+        assert_eq!(body["persona"], "seat", "{token}/{send_now}: {body}");
+        assert_eq!(
+            body["status"], "delivery_failed",
+            "{token}/{send_now}: {body}"
+        );
         assert_eq!(body["delivered"], false, "{token}/{send_now}: {body}");
         assert_eq!(
-            body["delivery_stage"], "not_connected",
+            body["delivery_stage"], "refused",
+            "{token}/{send_now}: {body}"
+        );
+        assert_eq!(
+            body["refusal_reason"], "target_unverified",
+            "{token}/{send_now}: {body}"
+        );
+        assert_eq!(
+            body["delivery_error"], "resolved route does not match the requested vendor",
+            "{token}/{send_now}: {body}"
+        );
+        assert_eq!(body["queued"], false, "{token}/{send_now}: {body}");
+        assert_eq!(body["is_busy"], false, "{token}/{send_now}: {body}");
+        assert_eq!(
+            body["in_flight_unconfirmed"], false,
             "{token}/{send_now}: {body}"
         );
         assert_eq!(body["queue"], json!([]), "{token}/{send_now}: {body}");
+        assert_eq!(body["attachments"], json!([]), "{token}/{send_now}: {body}");
+        assert!(hub.session_queue("grok:seat").is_empty());
+        assert!(!hub.is_session_busy_released("grok:seat"));
+        if att_dir.exists() {
+            assert_eq!(
+                fs::read_dir(&att_dir).unwrap().count(),
+                0,
+                "wrong-vendor attachment leaked for {token}/{send_now}"
+            );
+        }
+    }
+
+    // Absent-persona hosted alias must fail with `not_connected` + `delivery_failed`,
+    // clean up uploaded attachments, never mark the literal alias in-flight, and never
+    // queue phantom prompts across consecutive `send_now: false` POSTs.
+    for token in [OWNER, OWNER, "peer-tok-secret"] {
+        let resp = handle_http_request(
+            &hub,
+            &auth_req("POST", "/api/v1/sessions/grok:absent/prompt", token).with_json_body(
+                &json!({
+                    "prompt": "absent persona prompt",
+                    "send_now": false,
+                    "attachments": [{"name": "absent.txt", "data_base64": "aGVsbG8="}],
+                }),
+            ),
+        );
+        assert_eq!(resp.status, 200, "{token}: {:?}", resp.json_value());
+        let body = resp.json_value().unwrap();
+        assert_eq!(body["session_id"], "grok:absent", "{token}: {body}");
+        assert_eq!(body["status"], "delivery_failed", "{token}: {body}");
+        assert_eq!(body["delivered"], false, "{token}: {body}");
+        assert_eq!(body["delivery_stage"], "not_connected", "{token}: {body}");
+        assert_eq!(body["queued"], false, "{token}: {body}");
+        assert_eq!(body["queue"], json!([]), "{token}: {body}");
+        assert!(hub.session_queue("grok:absent").is_empty());
+        assert!(!hub.is_session_busy_released("grok:absent"));
+        if let Some(path) = body["attachments"][0]["path"].as_str() {
+            assert!(!Path::new(path).exists(), "absent attachment not deleted");
+        }
+        if att_dir.exists() {
+            assert_eq!(
+                fs::read_dir(&att_dir).unwrap().count(),
+                0,
+                "absent-persona attachment leaked for {token}"
+            );
+        }
+    }
+    while let Ok(frame) = events.try_recv() {
+        assert_ne!(frame.event, "prompt_sent");
     }
 
     // Owner `claude:seat` still enforces `ClaudeRegistrationBinding::from_intent` (409).

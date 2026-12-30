@@ -5846,7 +5846,8 @@ fn handle_dynamic_api_routes(
                 let mut files = TranscriptReads::default();
                 let (canonical_id, persona) = resolve_session_target_in(&sessions, &session_id);
                 let legacy = exact_codex_legacy_queue_key(state, &sessions, &canonical_id);
-                let hosted_resolved = fl_wire::identity::parse_hosted_identity(&session_id).is_ok()
+                let hosted_resolved = fl_wire::identity::parse_hosted_identity(&session_id)
+                    .is_ok_and(|(vendor, _)| vendor != ANTIGRAVITY_VENDOR)
                     && canonical_id != session_id.trim();
                 let transcript_target = if legacy.is_some() || hosted_resolved {
                     canonical_id.as_str()
@@ -6410,8 +6411,9 @@ fn discovered_session_target<'a>(
         return Some(matched);
     }
     if let Ok((vendor, persona)) = fl_wire::identity::parse_hosted_identity(trimmed)
+        && vendor != ANTIGRAVITY_VENDOR
         && let Some(matched) = sessions.iter().find(|session| {
-            session.adapter.eq_ignore_ascii_case(&vendor)
+            fl_wire::identity::canonical_vendor_id(&session.adapter).eq_ignore_ascii_case(&vendor)
                 && session
                     .persona
                     .as_deref()
@@ -6426,6 +6428,26 @@ fn discovered_session_target<'a>(
         .iter()
         .find(|session| session.id == native)
         .filter(|session| session.adapter == codex_route::VENDOR_ID)
+}
+
+fn has_other_vendor_session_for_persona(
+    sessions: &[DiscoveredSessionSummary],
+    routes: Option<&RouteTable>,
+    snap: &DiscoveryStoreSnapshot,
+    home: Option<&Path>,
+    persona: &str,
+    vendor: &str,
+) -> bool {
+    sessions.iter().any(|session| {
+        session
+            .persona
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(persona))
+            && !fl_wire::identity::canonical_vendor_id(&session.adapter)
+                .eq_ignore_ascii_case(vendor)
+    }) || routes.is_some_and(|routes| {
+        crate::discovery::routes_have_other_vendor_persona(routes, snap, home, persona, vendor)
+    })
 }
 
 fn exact_codex_legacy_queue_key(
@@ -9143,7 +9165,7 @@ fn handle_post_session_prompt(
     // Match hosted `<vendor>:<persona>` identities with strict vendor isolation;
     // Antigravity keeps its dedicated verified lookup path below.
     let lookup_target = qualified_antigravity_persona.unwrap_or(session_id);
-    let (snap, sessions, one_route, routes) = if claude_binding.is_some() {
+    let (snap, sessions, one_route, mut routes) = if claude_binding.is_some() {
         // Transcript lookup can use the pinned native UUID directly. Do not merge
         // passive/legacy route discoveries into this authority path.
         (names, Vec::new(), false, None)
@@ -9196,7 +9218,7 @@ fn handle_post_session_prompt(
     // Match the selected summary to its row in the same discovery snapshot.
     let selected_codex_registration = observed_target
         .filter(|session| session.source == "route")
-        .and_then(|session| routes?.entries.remove(session.persona.as_deref()?))
+        .and_then(|session| routes.as_mut()?.entries.remove(session.persona.as_deref()?))
         .filter(|entry| entry.route.codex_binding().is_some());
     if let Some(persona) = legacy_codex_persona.as_deref()
         && !observed_target.is_some_and(|session| {
@@ -9244,6 +9266,45 @@ fn handle_post_session_prompt(
             "no_active_route",
             "No active vendor route for the queued session. Reconnect the session and try again.",
         );
+    }
+    if let Some((vendor, persona)) = hosted_identity.as_ref()
+        && qualified_antigravity_persona.is_none()
+        && claude_binding.is_none()
+        && observed_target.is_none()
+        && retained_target.is_none()
+        && has_other_vendor_session_for_persona(
+            &sessions,
+            routes.as_ref(),
+            &snap,
+            home,
+            persona,
+            vendor,
+        )
+    {
+        cleanup_undelivered_attachments();
+        let accepted_at = stamp::now().to_string();
+        let delivery_res: Result<OperatorPromptOutcome, OperatorPromptError> =
+            Err(OperatorPromptError::VendorMismatch);
+        let data = with_operator_delivery(
+            json!({
+                "session_id": session_id.trim(),
+                "persona": Some(persona.clone()),
+                "status": "delivery_failed",
+                "queued": false,
+                "is_busy": false,
+                "accepted_at": accepted_at,
+                "prompt_id": uuid::Uuid::now_v7().to_string(),
+                "in_flight_unconfirmed": false,
+                "prompt": prompt_text,
+                "effective_body": effective_body,
+                "by": sender_name,
+                "queue": Vec::<crate::QueuedOperatorPrompt>::new(),
+                "attachments": Vec::<SavedPromptAttachment>::new(),
+            }),
+            &delivery_res,
+        );
+        log_operator_prompt_delivery(&data, "unknown");
+        return HttpResponse::json(200, data);
     }
     let (canonical_session_id, target_persona) = claude_binding
         .as_ref()
@@ -9520,7 +9581,9 @@ fn handle_post_session_prompt(
             cleanup_undelivered_attachments();
         }
         Err(OperatorPromptError::Push(PushError::NotConnected(_)))
-            if claude_binding.is_some() || qualified_antigravity_binding.is_some() =>
+            if claude_binding.is_some()
+                || qualified_antigravity_binding.is_some()
+                || hosted_identity.is_some() =>
         {
             cleanup_undelivered_attachments();
         }
@@ -9620,8 +9683,9 @@ fn handle_post_session_prompt(
     );
     log_operator_prompt_delivery(&data, "unknown");
     let rejected = operator_prompt_rejected(&data);
-    let legacy_not_connected =
-        claude_binding.is_none() && data["delivery_stage"] == "not_connected";
+    let legacy_not_connected = claude_binding.is_none()
+        && hosted_identity.is_none()
+        && data["delivery_stage"] == "not_connected";
     if (qualified_antigravity_binding.is_some() && delivery_res.is_err())
         || (rejected && !legacy_not_connected)
         || matches!(
@@ -18148,6 +18212,124 @@ default_target = "session:{native}"
     }
 
     #[test]
+    fn antigravity_hosted_aliases_do_not_bypass_verified_lookup_or_transcript() {
+        let tmp = TempDir::new().unwrap();
+        let state = hosted_agy_prompt_fixture(&tmp);
+
+        let snap = load_discovery_snapshot(&state);
+        let sessions = lookup_sessions(&snap, state.route_files());
+        assert!(
+            discovered_session_target(&sessions, HOSTED_AGY_NATIVE)
+                .is_some_and(|session| session.id == HOSTED_AGY_NATIVE)
+        );
+        assert!(
+            discovered_session_target(&sessions, "ferris")
+                .is_some_and(|session| session.id == HOSTED_AGY_NATIVE)
+        );
+
+        let agy_legacy = format!(
+            "{}:ferris",
+            ferrohost_antigravity_route_evidence::LEGACY_ROUTE_ID
+        );
+        let agy_dot = format!("Ferris.{ANTIGRAVITY_VENDOR}");
+        let agy_legacy_dot = format!(
+            "Ferris.{}",
+            ferrohost_antigravity_route_evidence::LEGACY_ROUTE_ID
+        );
+        for alias in [
+            HOSTED_AGY_ALIAS,
+            agy_legacy.as_str(),
+            agy_dot.as_str(),
+            agy_legacy_dot.as_str(),
+        ] {
+            assert!(
+                discovered_session_target(&sessions, alias).is_none(),
+                "{alias} must not match through discovered_session_target"
+            );
+        }
+
+        // Canonical adapter comparison still works for non-Antigravity sessions, while an
+        // Antigravity session with legacy adapter spelling remains excluded.
+        let mut custom_sessions = sessions.clone();
+        let mut legacy_agy_summary = custom_sessions[0].clone();
+        legacy_agy_summary.id = "legacy-agy-conv".into();
+        legacy_agy_summary.adapter =
+            ferrohost_antigravity_route_evidence::LEGACY_ROUTE_ID.to_string();
+        legacy_agy_summary.persona = Some("legacy-ferris".into());
+        let mut codex_summary = custom_sessions[0].clone();
+        codex_summary.id = "73000000-0000-4000-8000-000000000099".into();
+        codex_summary.adapter = codex_route::VENDOR_ID.to_ascii_uppercase();
+        codex_summary.persona = Some("seat".into());
+        custom_sessions.push(legacy_agy_summary);
+        custom_sessions.push(codex_summary);
+        assert!(
+            discovered_session_target(
+                &custom_sessions,
+                &format!("{ANTIGRAVITY_VENDOR}:legacy-ferris")
+            )
+            .is_none()
+        );
+        assert!(
+            discovered_session_target(
+                &custom_sessions,
+                &format!(
+                    "{}:legacy-ferris",
+                    ferrohost_antigravity_route_evidence::LEGACY_ROUTE_ID
+                )
+            )
+            .is_none()
+        );
+        assert_eq!(
+            discovered_session_target(
+                &custom_sessions,
+                &format!("{}:seat", codex_route::VENDOR_ID)
+            )
+            .map(|session| session.id.as_str()),
+            Some("73000000-0000-4000-8000-000000000099")
+        );
+
+        // Unverified GET /transcript must not resolve antigravity:<persona> or agy:<persona>.
+        for alias in [HOSTED_AGY_ALIAS, agy_legacy.as_str()] {
+            let resp = handle_http_request(
+                &state,
+                &HttpRequest::new("GET", format!("/api/v1/sessions/{alias}/transcript"))
+                    .with_header("Authorization", "Bearer owner-tok-secret"),
+            );
+            assert_eq!(resp.status, 503, "{alias}: {:?}", resp.json_value());
+            let body = resp.json_value().unwrap();
+            assert_eq!(body["code"], "transcript_unavailable", "{alias}: {body}");
+            assert!(body.get("resolved_session_id").is_none(), "{alias}: {body}");
+        }
+
+        // Native GET /transcript and dedicated verified GET /queue continue to work.
+        let native_tx = handle_http_request(
+            &state,
+            &HttpRequest::new(
+                "GET",
+                format!("/api/v1/sessions/{HOSTED_AGY_NATIVE}/transcript"),
+            )
+            .with_header("Authorization", "Bearer owner-tok-secret"),
+        );
+        assert_eq!(native_tx.status, 200, "{:?}", native_tx.json_value());
+        assert_eq!(
+            native_tx.json_value().unwrap()["resolved_session_id"],
+            HOSTED_AGY_NATIVE
+        );
+
+        let verified_queue = get_hosted_agy_queue(&state);
+        assert_eq!(
+            verified_queue.status,
+            200,
+            "{:?}",
+            verified_queue.json_value()
+        );
+        assert_eq!(
+            verified_queue.json_value().unwrap()["session_id"],
+            HOSTED_AGY_NATIVE
+        );
+    }
+
+    #[test]
     fn antigravity_queued_send_now_under_lock_stays_pending_then_drains_or_refuses_replacement() {
         for (hold_route_lock, replace_after_unlock) in
             [(false, false), (true, false), (false, true)]
@@ -22833,6 +23015,101 @@ mod claude_registration_binding_tests {
             assert_eq!(queue.len(), 1);
             assert_eq!(queue[0].delivery_state, crate::QueuedDeliveryState::Refused);
         }
+    }
+
+    #[test]
+    fn direct_peer_hosted_mismatch_refuses_immediately_without_disturbing_claude_uncertainty() {
+        assert_direct_peer_hosted_mismatch_preserves_claude_uncertainty(true);
+    }
+
+    #[test]
+    fn ordinary_peer_hosted_mismatch_refuses_immediately_without_disturbing_claude_uncertainty() {
+        assert_direct_peer_hosted_mismatch_preserves_claude_uncertainty(false);
+    }
+
+    fn assert_direct_peer_hosted_mismatch_preserves_claude_uncertainty(send_now: bool) {
+        let (tmp, state, native, _stream) = parking_fixture();
+        let listener = listen_for_claude_peer(tmp.path());
+        let peer = HubAuthority::Peer {
+            agent: Some("fiona".into()),
+        };
+        let first_dispatch = stub_claude_dispatch(|_, body| {
+            assert_eq!(body, "first");
+            Err(ClaudeBoundError::Delivery(CLAUDE_CHANGED_AFTER_KEYS.into()))
+        });
+        let first = owner_post(&state, "first").json_value().unwrap();
+        assert_eq!(first["delivery_stage"], "unconfirmed");
+        drop(first_dispatch);
+
+        let project = tmp.path().join(".claude/projects/fixture");
+        fs::create_dir_all(&project).unwrap();
+        let transcript = project.join(format!("{native}.jsonl"));
+        let user = json!({"type":"user", "message":{"role":"user", "content":"first"}});
+        fs::write(&transcript, format!("{user}\n")).unwrap();
+        assert!(state.is_session_busy_released(&native));
+
+        let older = state.prompt_queues.lock().unwrap().in_flight[&native]
+            .direct_unconfirmed
+            .unwrap();
+        let mut events = state.subscribe();
+
+        // `ada` is already registered on Claude. Posting `codex:ada` directly must refuse
+        // immediately before admission on every attempt (including consecutive ordinary POSTs).
+        let attempts = if send_now { 1 } else { 2 };
+        for attempt in 0..attempts {
+            let request = HttpRequest::new("POST", "/unused").with_json_body(&json!({
+                "prompt": format!("wrong vendor attempt {attempt}"),
+                "send_now": send_now,
+                "attachments": [{"name": "leak.txt", "data_base64": "aGVsbG8="}],
+            }));
+            let response = handle_post_session_prompt(&state, &peer, "codex:ada", &request);
+            assert_eq!(response.status, 200, "{:?}", response.json_value());
+            let body = response.json_value().unwrap();
+            assert_eq!(body["session_id"], "codex:ada", "{body}");
+            assert_eq!(body["persona"], "ada", "{body}");
+            assert_eq!(body["status"], "delivery_failed", "{body}");
+            assert_eq!(body["delivered"], false, "{body}");
+            assert_eq!(body["delivery_stage"], "refused", "{body}");
+            assert_eq!(body["refusal_reason"], "target_unverified", "{body}");
+            assert_eq!(
+                body["delivery_error"], "resolved route does not match the requested vendor",
+                "{body}"
+            );
+            assert_eq!(body["queued"], false, "{body}");
+            assert_eq!(body["is_busy"], false, "{body}");
+            assert_eq!(body["in_flight_unconfirmed"], false, "{body}");
+            assert_eq!(body["queue"], json!([]), "{body}");
+            assert_eq!(body["attachments"], json!([]), "{body}");
+        }
+
+        assert!(state.session_queue("codex:ada").is_empty());
+        assert!(state.session_queue(&native).is_empty());
+        assert!(!state.is_session_busy_released("codex:ada"));
+        let att_dir = crate::attachments::attachments_dir(&state);
+        if att_dir.exists() {
+            assert_eq!(fs::read_dir(&att_dir).unwrap().count(), 0);
+        }
+        while let Ok(frame) = events.try_recv() {
+            assert_ne!(frame.event, "prompt_sent");
+        }
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+
+        {
+            let guard = state.prompt_queues.lock().unwrap();
+            assert!(!guard.in_flight.contains_key("codex:ada"));
+            let flight = &guard.in_flight[&native];
+            assert!(!flight.unknown_overridden);
+            assert_eq!(flight.direct_unconfirmed.unwrap().id, older.id);
+            assert_eq!(
+                flight.direct_unconfirmed.unwrap().started_at,
+                older.started_at
+            );
+        }
+
+        let reply = json!({"type":"assistant", "message":{"role":"assistant", "content":"done"}});
+        fs::write(&transcript, format!("{user}\n{reply}\n")).unwrap();
+        assert!(!state.is_session_busy_released(&native));
+        assert!(!state.session_in_flight_unconfirmed(&native));
     }
 
     enum PeerAcceptancePath {

@@ -1074,6 +1074,36 @@ fn route_was_decommissioned(banned: &BTreeSet<String>, route: &VendorRoute) -> b
     )
 }
 
+/// Whether `routes` contains a live (non-retired, non-decommissioned) entry for
+/// `persona` (ASCII case-insensitive) whose canonical vendor differs from `vendor`.
+pub(crate) fn routes_have_other_vendor_persona(
+    routes: &RouteTable,
+    snap: &DiscoveryStoreSnapshot,
+    home: Option<&Path>,
+    persona: &str,
+    vendor: &str,
+) -> bool {
+    let mut candidates = routes.entries.iter().filter(|(route_persona, entry)| {
+        route_persona.eq_ignore_ascii_case(persona)
+            && (entry.explicit
+                || !snap
+                    .retired_names
+                    .contains(&route_persona.to_ascii_lowercase()))
+            && !fl_wire::identity::canonical_vendor_id(entry.route.canonical_vendor())
+                .eq_ignore_ascii_case(vendor)
+    });
+    let Some((_, first)) = candidates.next() else {
+        return false;
+    };
+    let file_decommissioned = fl_wire::identity::load_decommissioned_session_ids(home);
+    std::iter::once(first)
+        .chain(candidates.map(|(_, entry)| entry))
+        .any(|entry| {
+            !route_was_decommissioned(&snap.decommissioned_session_ids, &entry.route)
+                && !route_was_decommissioned(&file_decommissioned, &entry.route)
+        })
+}
+
 /// The canonical ID used both for fast resolution and complete discovery.
 fn route_session_id(persona: &str, route: &VendorRoute) -> String {
     match route {
@@ -1132,7 +1162,9 @@ pub(crate) fn lookup_one_route_session_with_routes(
     });
     let mut seen = BTreeSet::new();
     let requested = requested.trim();
-    let hosted_query = fl_wire::identity::parse_hosted_identity(requested).ok();
+    let hosted_query = fl_wire::identity::parse_hosted_identity(requested)
+        .ok()
+        .filter(|(vendor, _)| vendor != agy_route::VENDOR_ID);
     let persona = ordered.into_iter().find_map(|(persona, entry)| {
         if !entry.explicit && snap.retired_names.contains(&persona.to_ascii_lowercase()) {
             return None;
@@ -15907,5 +15939,64 @@ not json
         let full = discover_sessions_from_routes(&snap, Some(tmp.path()), false, &routes, None);
         assert!(!full.iter().any(|s| s.persona.as_deref() == Some("shadow")));
         assert!(lookup_one_route_session_with_routes(&snap, files, "codex:shadow").is_none());
+    }
+
+    #[test]
+    fn lookup_one_route_session_excludes_antigravity_hosted_aliases() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let primary = tmp.path().join(".cache/agent-bus/routes.json");
+        std::fs::create_dir_all(primary.parent().unwrap()).unwrap();
+
+        let native = "88000000-0000-4000-8000-000000000001";
+        let hosted_id = format!("{}:feira", agy_route::VENDOR_ID);
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit_with_meta(
+            "feira",
+            VendorRoute::Agy {
+                conversation_id: native.into(),
+                ls_pid: None,
+                ls_address: None,
+                csrf_token: None,
+                agentapi_exe: None,
+            },
+            stamp::now(),
+            Some(hosted_id.clone()),
+            Some("gen-agy-1".into()),
+            false,
+        );
+        routes.save(Some(&primary)).unwrap();
+
+        let files = RouteFiles::for_home(Some(tmp.path()));
+        note_route_file_scan(files, std::time::Instant::now());
+        let mut snap = DiscoveryStoreSnapshot::default();
+        snap.registered_names.insert("feira".into());
+
+        // Antigravity hosted aliases (canonical and legacy shorthand, both separators) must
+        // never resolve via the generic single-route lookup path.
+        for alias in [
+            hosted_id,
+            format!("{}:feira", agy_route::LEGACY_ROUTE_ID),
+            format!("Feira.{}", agy_route::VENDOR_ID),
+            format!("Feira.{}", agy_route::LEGACY_ROUTE_ID),
+        ] {
+            assert!(
+                lookup_one_route_session_with_routes(&snap, files, &alias).is_none(),
+                "{alias} should not resolve via lookup_one_route_session_with_routes"
+            );
+        }
+
+        // Native conversation ID, bare persona, and Antigravity's saved-route path still work.
+        let (by_native, _) =
+            lookup_one_route_session_with_routes(&snap, files, native).expect("native agy id");
+        assert_eq!(by_native.id, native);
+        assert_eq!(by_native.adapter, agy_route::VENDOR_ID);
+
+        let (by_persona, _) =
+            lookup_one_route_session_with_routes(&snap, files, "feira").expect("bare persona");
+        assert_eq!(by_persona.id, native);
+
+        let (by_saved, _) =
+            lookup_one_saved_persona_route(&snap, files, "feira").expect("saved persona route");
+        assert_eq!(by_saved.id, native);
     }
 }
