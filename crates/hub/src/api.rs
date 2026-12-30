@@ -8665,15 +8665,31 @@ fn dispatch_unpinned_bridge_prompt(
     body: &str,
 ) -> bool {
     let mut dispatched_vendor: Option<String> = None;
+    let mut dispatched_placeholder = false;
+    let mut dispatched_concrete_id: Option<String> = None;
     let result = dispatch_to_session_route(state, persona, session_id, |route| {
         let vendor = route.canonical_vendor();
         if vendor == ANTIGRAVITY_VENDOR {
             dispatched_vendor = None;
+            dispatched_placeholder = false;
+            dispatched_concrete_id = None;
             return Err(PushError::Failed(
                 antigravity_prompt_target_refused().to_string(),
             ));
         }
+        let is_placeholder = crate::lifecycle::is_empty_id_placeholder_route(route);
+        let concrete_id = (!is_placeholder)
+            .then(|| {
+                route
+                    .session_identity()
+                    .map(|(_, id)| id.trim())
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+            })
+            .flatten();
         dispatched_vendor = Some(vendor.to_owned());
+        dispatched_placeholder = is_placeholder;
+        dispatched_concrete_id = concrete_id;
         if route.codex_binding().is_some()
             && ferrohost_codex_terminal::delivery::is_compact_command(body)
         {
@@ -8695,10 +8711,16 @@ fn dispatch_unpinned_bridge_prompt(
     // An unpinned Antigravity refusal or absent route reached no receiver and
     // must leave any previous dispatch baseline in place.
     if let Some(vendor) = dispatched_vendor.as_deref() {
+        let flight_session_id = dispatched_concrete_id.as_deref().unwrap_or(session_id);
+        let flight_origin = if dispatched_placeholder {
+            crate::FlightOrigin::placeholder(persona.map(str::to_owned))
+        } else {
+            crate::FlightOrigin::concrete(persona.map(str::to_owned))
+        };
         state.mark_session_in_flight_released_for_adapter_with_origin(
-            session_id,
+            flight_session_id,
             Some(vendor),
-            crate::FlightOrigin::concrete(persona.map(str::to_owned)),
+            flight_origin,
         );
     }
     result.is_ok()
@@ -8929,14 +8951,15 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
         }
         let mut files = TranscriptReads::default();
         let prompt_id = head.id.clone();
-        let foreign_target = (session_id != canonical_id).then_some(canonical_id.as_str());
+        let target_for_queue = (!head.empty_id_placeholder || session_id != canonical_id)
+            .then_some(canonical_id.as_str());
         if current_queue
             .iter()
             .find(|item| {
                 crate::queued_item_applies_to_target(
                     item,
                     expected_adapter.as_deref(),
-                    foreign_target,
+                    target_for_queue,
                 )
             })
             .is_none_or(|item| item.id != prompt_id)
@@ -8947,6 +8970,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
             &sibling_keys,
             expected_adapter.as_deref(),
             Some(&canonical_id),
+            head.empty_id_placeholder,
             &prompt_id,
         ) {
             continue;
@@ -9216,7 +9240,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
         );
         let session_busy = canonical_busy || direct_placeholder_busy || persona_placeholder_busy;
         let pin_adapter = head.item_adapter().or(expected_adapter.as_deref());
-        let pin_persona = head.persona.as_deref().or_else(|| {
+        let pin_persona = head.item_owner_persona().or_else(|| {
             sessions
                 .iter()
                 .find(|session| session.id == canonical_id)
@@ -9297,7 +9321,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
             if let Some(native_first) = codex_evidence.observed_first_native.as_deref()
                 && state.pin_matching_placeholders_to_native_session(
                     item.item_adapter().or(expected_adapter.as_deref()),
-                    item.persona.as_deref().or(pin_persona),
+                    item.item_owner_persona().or(pin_persona),
                     native_first,
                 )
             {
@@ -9329,10 +9353,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
             ) || state.is_composer_held_prompt(&session_id, &item.id);
             let observed_first_native = codex_evidence.observed_first_native.clone();
             let flight_session_id = observed_first_native.as_deref().unwrap_or(&canonical_id);
-            let flight_owner_persona = item
-                .persona
-                .clone()
-                .or_else(|| pin_persona.map(str::to_owned));
+            let flight_owner_persona = item.item_owner_persona().or(pin_persona).map(str::to_owned);
             let is_placeholder_flight = item.empty_id_placeholder
                 && observed_first_native.is_none()
                 && !crate::is_concrete_native_target_with_route_proof(
@@ -9918,7 +9939,7 @@ fn handle_post_queued_prompt_send_now(
     if let Some(native_first) = codex_evidence.observed_first_native.as_deref()
         && state.pin_matching_placeholders_to_native_session(
             item.item_adapter().or(expected_adapter_ref),
-            item.persona.as_deref().or(target_persona.as_deref()),
+            item.item_owner_persona().or(target_persona.as_deref()),
             native_first,
         )
     {
@@ -9947,7 +9968,10 @@ fn handle_post_queued_prompt_send_now(
     }
     let observed_first_native = codex_evidence.observed_first_native.clone();
     let flight_session_id = observed_first_native.as_deref().unwrap_or(&canonical_id);
-    let flight_owner_persona = item.persona.clone().or_else(|| target_persona.clone());
+    let flight_owner_persona = item
+        .item_owner_persona()
+        .or(target_persona.as_deref())
+        .map(str::to_owned);
     let is_placeholder_flight = item.empty_id_placeholder
         && observed_first_native.is_none()
         && !crate::is_concrete_native_target_with_route_proof(
@@ -11894,17 +11918,26 @@ fn reset_queue_unavailable() -> (u16, Value) {
     )
 }
 
+fn should_keep_session_model_override_for_owner(
+    state: &HubState,
+    saved_routes: &fl_wire::identity::RouteTable,
+    key: &str,
+    owner: crate::QueueClearOwner<'_>,
+) -> bool {
+    let empty_snap = DiscoveryStoreSnapshot::default();
+    crate::discovery::routes_have_multi_adapter_id_collision(saved_routes, &empty_snap, key)
+        || crate::key_has_foreign_route(saved_routes, key, owner)
+        || state.queue_has_foreign_persona_item_for_owner(key, owner)
+        || state.in_flight_has_foreign_persona_for_owner(key, owner)
+}
+
 fn clear_session_model_override_for_owner(
     state: &HubState,
     key: &str,
     owner: crate::QueueClearOwner<'_>,
 ) {
     let saved_routes = state.route_files().load();
-    let empty_snap = DiscoveryStoreSnapshot::default();
-    if !crate::discovery::routes_have_multi_adapter_id_collision(&saved_routes, &empty_snap, key)
-        && !crate::key_has_foreign_route(&saved_routes, key, owner)
-        && !state.queue_has_foreign_persona_item_for_owner(key, owner)
-    {
+    if !should_keep_session_model_override_for_owner(state, &saved_routes, key, owner) {
         state.clear_session_model_override(key);
     }
 }
@@ -11919,18 +11952,8 @@ fn clear_reset_queue_state(
     if !state.clear_session_prompt_queue_entries_for_owner(keys, true, owner) {
         return Err(reset_queue_unavailable());
     }
-    let saved_routes = state.route_files().load();
-    let empty_snap = DiscoveryStoreSnapshot::default();
     for &key in keys {
-        if !crate::discovery::routes_have_multi_adapter_id_collision(
-            &saved_routes,
-            &empty_snap,
-            key,
-        ) && !crate::key_has_foreign_route(&saved_routes, key, owner)
-            && !state.queue_has_foreign_persona_item_for_owner(key, owner)
-        {
-            state.clear_session_model_override(key);
-        }
+        clear_session_model_override_for_owner(state, key, owner);
     }
     Ok(())
 }
@@ -12457,6 +12480,7 @@ fn with_antigravity_prompt<T>(
 fn dispatch_bound_antigravity_prompt(
     state: &HubState,
     observed: &RouteEntry,
+    persona: Option<&str>,
     session_id: &str,
     actor: &str,
     body: &str,
@@ -12465,7 +12489,13 @@ fn dispatch_bound_antigravity_prompt(
         .hosted_id
         .as_deref()
         .and_then(|id| fl_wire::identity::parse_hosted_identity(id).ok())
-        .map(|(_, persona)| persona);
+        .map(|(_, persona)| persona)
+        .or_else(|| {
+            persona
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned)
+        });
     with_antigravity_prompt(state, observed, session_id, false, false, |route| {
         match push_operator_prompt_with_intent(route, actor, body, OperatorPromptIntent::Ordinary) {
             Ok(_) => {
@@ -13703,7 +13733,7 @@ fn compact_session(
     if let Some(observed) = registration {
         if observed.route.canonical_vendor() == ANTIGRAVITY_VENDOR {
             return dispatch_bound_antigravity_prompt(
-                state, observed, session_id, actor, "/compact",
+                state, observed, persona, session_id, actor, "/compact",
             )
             .map_err(|error| error.to_string());
         }
@@ -13727,6 +13757,8 @@ fn compact_session(
     // Bulk selection already saved discovery. Generic fallback must leave the
     // registrations selected for other targets alone.
     let mut dispatched_vendor: Option<String> = None;
+    let mut dispatched_placeholder = false;
+    let mut dispatched_concrete_id: Option<String> = None;
     crate::lifecycle::dispatch_with_route_scan(
         state.route_files(),
         session_route_query_for_saved_route(state.route_files(), persona, session_id),
@@ -13734,6 +13766,9 @@ fn compact_session(
         |route| {
             if route.codex_binding().is_some() {
                 // A newly discovered Codex route has no registration pinned by bulk selection.
+                dispatched_vendor = None;
+                dispatched_placeholder = false;
+                dispatched_concrete_id = None;
                 return Err(PushError::Failed(
                     prompt_delivery::Refusal::Route.to_string(),
                 ));
@@ -13741,11 +13776,25 @@ fn compact_session(
             let vendor = route.canonical_vendor();
             if vendor == ANTIGRAVITY_VENDOR {
                 dispatched_vendor = None;
+                dispatched_placeholder = false;
+                dispatched_concrete_id = None;
                 return Err(PushError::Failed(
                     antigravity_prompt_target_refused().to_string(),
                 ));
             }
+            let is_placeholder = crate::lifecycle::is_empty_id_placeholder_route(route);
+            let concrete_id = (!is_placeholder)
+                .then(|| {
+                    route
+                        .session_identity()
+                        .map(|(_, id)| id.trim())
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned)
+                })
+                .flatten();
             dispatched_vendor = Some(vendor.to_owned());
+            dispatched_placeholder = is_placeholder;
+            dispatched_concrete_id = concrete_id;
             push_operator_prompt_to_route(route, actor, "/compact")
         },
     )
@@ -13762,10 +13811,16 @@ fn compact_session(
         no_route_error(persona, session_id)
     })?
     .map_err(String::from)?;
+    let flight_session_id = dispatched_concrete_id.as_deref().unwrap_or(session_id);
+    let flight_origin = if dispatched_placeholder {
+        crate::FlightOrigin::placeholder(persona.map(str::to_owned))
+    } else {
+        crate::FlightOrigin::concrete(persona.map(str::to_owned))
+    };
     state.mark_session_in_flight_released_for_adapter_with_origin(
-        session_id,
+        flight_session_id,
         dispatched_vendor.as_deref(),
-        crate::FlightOrigin::concrete(persona.map(str::to_owned)),
+        flight_origin,
     );
     Ok(())
 }
@@ -14327,13 +14382,8 @@ pub(crate) fn run_remodel(
                     allow_same_persona_webhook: is_persona,
                 };
                 let saved_routes = state.route_files().load();
-                let empty_snap = DiscoveryStoreSnapshot::default();
-                let keep_override = crate::discovery::routes_have_multi_adapter_id_collision(
-                    &saved_routes,
-                    &empty_snap,
-                    key,
-                ) || crate::key_has_foreign_route(&saved_routes, key, owner)
-                    || state.queue_has_foreign_persona_item_for_owner(key, owner);
+                let keep_override =
+                    should_keep_session_model_override_for_owner(state, &saved_routes, key, owner);
                 if !keep_override {
                     for k in [key.to_string(), key.to_ascii_lowercase()] {
                         if let Some(o) = state.session_model_override(&k)
@@ -15736,6 +15786,7 @@ fn handle_post_gate_bridge_webhook(
                     Some(observed) => match dispatch_bound_antigravity_prompt(
                         state,
                         observed,
+                        target_persona.as_deref().or(Some(persona.as_str())),
                         &canonical_id,
                         &sender_label,
                         &plan.prompt_body,

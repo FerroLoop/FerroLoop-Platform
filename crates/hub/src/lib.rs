@@ -342,6 +342,72 @@ impl FlightOrigin {
             Self::Concrete { .. } => {}
         }
     }
+
+    pub(crate) fn merge_overlapping(&self, incoming: &Self) -> Self {
+        match (self, incoming) {
+            (
+                Self::Concrete {
+                    owner_persona: existing,
+                },
+                Self::Concrete { owner_persona: inc },
+            ) => Self::Concrete {
+                owner_persona: existing.clone().or_else(|| inc.clone()),
+            },
+            (
+                Self::Concrete {
+                    owner_persona: existing,
+                },
+                _,
+            ) => Self::Concrete {
+                owner_persona: existing
+                    .clone()
+                    .or_else(|| incoming.owner_persona().map(str::to_owned)),
+            },
+            (_, Self::Concrete { owner_persona: inc }) => Self::Concrete {
+                owner_persona: inc
+                    .clone()
+                    .or_else(|| self.owner_persona().map(str::to_owned)),
+            },
+            (
+                Self::Placeholder {
+                    owner_persona: eo,
+                    first_native: ef,
+                },
+                Self::Placeholder {
+                    owner_persona: io,
+                    first_native: ifn,
+                },
+            ) => Self::Placeholder {
+                owner_persona: eo.clone().or_else(|| io.clone()),
+                first_native: ef.clone().or_else(|| ifn.clone()),
+            },
+            (
+                Self::Placeholder {
+                    owner_persona: eo,
+                    first_native: ef,
+                },
+                Self::Unspecified { first_native: ifn },
+            ) => Self::Placeholder {
+                owner_persona: eo.clone(),
+                first_native: ef.clone().or_else(|| ifn.clone()),
+            },
+            (
+                Self::Unspecified { first_native: ef },
+                Self::Placeholder {
+                    owner_persona: io,
+                    first_native: ifn,
+                },
+            ) => Self::Placeholder {
+                owner_persona: io.clone(),
+                first_native: ef.clone().or_else(|| ifn.clone()),
+            },
+            (Self::Unspecified { first_native: ef }, Self::Unspecified { first_native: ifn }) => {
+                Self::Unspecified {
+                    first_native: ef.clone().or_else(|| ifn.clone()),
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1140,31 +1206,45 @@ impl Drop for SessionDispatchGuard<'_> {
             };
             let existing_key = queues
                 .in_flight
-                .resolve_mutable_key(&self.canonical, effective_adapter.as_deref());
+                .resolve_mutable_key(&self.canonical, effective_adapter.as_deref())
+                .filter(|(_, existing_adapter)| {
+                    !(existing_adapter.is_none()
+                        && effective_adapter.is_some()
+                        && queues
+                            .queue_has_other_adapter(&self.canonical, effective_adapter.as_deref()))
+                });
+            let mut merged_origin = self.origin.clone();
+            let mut overlapping_claude = false;
+            let mut insert_adapter = effective_adapter.clone();
             if let Some(flight_key) = existing_key.as_ref()
                 && let Some(flight) = queues.in_flight.get_exact_mut(flight_key)
-                && (flight.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed
-                    || (self.claude_dispatch
-                        && flight.dispatch == ObservedPromptDispatch::ClaudeAccepted))
             {
-                flight.record_overlapping_dispatch(
-                    ObservedPromptDispatch::ClaudeUnconfirmed,
-                    self.prompt_id
-                        .is_none()
-                        .then_some(UnconfirmedOrigin::Direct),
-                );
-            } else {
+                merged_origin = flight.origin.merge_overlapping(&self.origin);
+                if flight.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed
+                    || (self.claude_dispatch
+                        && flight.dispatch == ObservedPromptDispatch::ClaudeAccepted)
+                {
+                    flight.origin = merged_origin.clone();
+                    flight.record_overlapping_dispatch(
+                        ObservedPromptDispatch::ClaudeUnconfirmed,
+                        self.prompt_id
+                            .is_none()
+                            .then_some(UnconfirmedOrigin::Direct),
+                    );
+                    overlapping_claude = true;
+                } else if insert_adapter.is_none() {
+                    insert_adapter = flight_key.1.clone();
+                }
+            }
+            if !overlapping_claude {
                 if let Some(old_key) = existing_key
-                    && old_key.1.is_none()
-                    && effective_adapter.is_some()
-                    && !queues
-                        .queue_has_other_adapter(&self.canonical, effective_adapter.as_deref())
+                    && old_key.1 != insert_adapter
                 {
                     queues.in_flight.remove_exact(&old_key);
                 }
                 queues.in_flight.insert_exact(
                     self.canonical.clone(),
-                    effective_adapter,
+                    insert_adapter,
                     InFlightPrompt {
                         baseline_turn_count: None,
                         baseline_busy: false,
@@ -1178,7 +1258,7 @@ impl Drop for SessionDispatchGuard<'_> {
                         unknown_overridden: false,
                         unwind_queue_keys: has_queue_evidence
                             .then(|| (self.canonical.clone(), self.raw.clone())),
-                        origin: self.origin.clone(),
+                        origin: merged_origin,
                         dispatched_at_ms: stamp::now().unix_millis() as i64,
                         evidence_updated_at: Instant::now(),
                         direct_unconfirmed: self
@@ -1230,6 +1310,18 @@ impl DirectPromptInput {
     pub(crate) fn fits_queue(&self) -> bool {
         self.effective_body.len() <= MAX_QUEUED_PROMPT_BYTES
     }
+
+    pub(crate) fn owner_persona(&self) -> Option<&str> {
+        self.persona
+            .as_deref()
+            .map(str::trim)
+            .filter(|persona| !persona.is_empty())
+            .or_else(|| {
+                self.claude_binding
+                    .as_ref()
+                    .map(|binding| binding.persona_name())
+            })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1265,7 +1357,23 @@ impl QueuedOperatorPrompt {
             .unwrap_or(self.session_id.as_str())
     }
 
-    fn item_owner_persona(&self) -> Option<&str> {
+    pub(crate) fn explicit_pinned_destination(&self) -> Option<&str> {
+        self.claude_binding
+            .as_ref()
+            .map(|binding| binding.native_session())
+            .or(self.intended_codex_thread_id.as_deref())
+            .or(self
+                .antigravity_target
+                .as_ref()
+                .map(|target| target.session_id.as_str()))
+            .or(self.pinned_native_id.as_deref())
+            .or_else(|| {
+                self.pinned_native_session
+                    .then(|| self.pinned_target_session_id())
+            })
+    }
+
+    pub(crate) fn item_owner_persona(&self) -> Option<&str> {
         self.persona
             .as_deref()
             .map(str::trim)
@@ -1367,17 +1475,28 @@ impl QueuedOperatorPrompt {
     }
 }
 
+fn target_canonical_for_key<'a>(
+    key: &str,
+    target_canonical: Option<&'a str>,
+    target_is_placeholder: bool,
+) -> Option<&'a str> {
+    target_canonical.filter(|&canonical| !target_is_placeholder || key != canonical)
+}
+
 impl PromptQueueState {
     fn item_applies_to_target(
         item: &QueuedOperatorPrompt,
         expected_adapter: Option<&str>,
-        foreign_key_target_canonical: Option<&str>,
+        target_canonical: Option<&str>,
     ) -> bool {
         item_matches_adapter(item, expected_adapter)
-            && foreign_key_target_canonical.is_none_or(|canonical| {
-                item.pinned_native_id
-                    .as_deref()
-                    .is_none_or(|pinned| pinned == canonical)
+            && target_canonical.is_none_or(|canonical| {
+                item.explicit_pinned_destination().is_none_or(|dest| {
+                    dest == canonical
+                        || (item.intended_codex_thread_id.as_deref() == Some(dest)
+                            && canonical.strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)
+                                == Some(dest))
+                })
             })
     }
 
@@ -1385,13 +1504,14 @@ impl PromptQueueState {
         &self,
         key: &str,
         expected_adapter: Option<&str>,
-        target_canonical_if_foreign_key: Option<&str>,
+        target_canonical: Option<&str>,
+        target_is_placeholder: bool,
     ) -> Option<&QueuedOperatorPrompt> {
-        let foreign_target = target_canonical_if_foreign_key.filter(|&canonical| key != canonical);
+        let target = target_canonical_for_key(key, target_canonical, target_is_placeholder);
         self.queues
             .get(key)?
             .iter()
-            .find(|item| Self::item_applies_to_target(item, expected_adapter, foreign_target))
+            .find(|item| Self::item_applies_to_target(item, expected_adapter, target))
     }
 
     fn pin_matching_placeholders_in_memory(
@@ -1531,10 +1651,16 @@ impl PromptQueueState {
         keys: &[&str],
         expected_adapter: Option<&str>,
         target_canonical: Option<&str>,
+        target_is_placeholder: bool,
     ) -> Option<&QueuedOperatorPrompt> {
         keys.iter()
             .filter_map(|key| {
-                self.queue_head_for_adapter_and_target(key, expected_adapter, target_canonical)
+                self.queue_head_for_adapter_and_target(
+                    key,
+                    expected_adapter,
+                    target_canonical,
+                    target_is_placeholder,
+                )
             })
             .min_by_key(|item| item.admission_seq)
     }
@@ -1544,7 +1670,7 @@ impl PromptQueueState {
         keys: &[&str],
         expected_adapter: Option<&str>,
     ) -> Option<&QueuedOperatorPrompt> {
-        self.oldest_queue_head_among_for_adapter_and_target(keys, expected_adapter, None)
+        self.oldest_queue_head_among_for_adapter_and_target(keys, expected_adapter, None, false)
     }
 
     fn clear_transient_busy_retries_for_session(&mut self, session_key: &str) {
@@ -2000,9 +2126,9 @@ fn queue_has_foreign_item_in_state(
 pub(crate) fn queued_item_applies_to_target(
     item: &QueuedOperatorPrompt,
     expected_adapter: Option<&str>,
-    foreign_key_target_canonical: Option<&str>,
+    target_canonical: Option<&str>,
 ) -> bool {
-    PromptQueueState::item_applies_to_target(item, expected_adapter, foreign_key_target_canonical)
+    PromptQueueState::item_applies_to_target(item, expected_adapter, target_canonical)
 }
 
 fn owner_matches_item(
@@ -3215,7 +3341,7 @@ impl HubState {
         } else {
             raw
         };
-        let (item_adapter, item_persona) = guard
+        let (item_adapter, item_persona, item_empty_id_placeholder) = guard
             .queues
             .get(queue_key)
             .and_then(|q| q.iter().find(|item| item.id == prompt_id))
@@ -3223,9 +3349,10 @@ impl HubState {
                 (
                     item.item_adapter().map(str::to_owned),
                     item.item_owner_persona().map(str::to_owned),
+                    item.empty_id_placeholder,
                 )
             })
-            .unwrap_or((None, None));
+            .unwrap_or((None, None, false));
         let effective_adapter =
             canonical_adapter_scope(expected_adapter.or(item_adapter.as_deref()));
         let effective_adapter_ref = effective_adapter.as_deref();
@@ -3240,10 +3367,17 @@ impl HubState {
             .is_none_or(|adapter| adapter.eq_ignore_ascii_case(antigravity_route::VENDOR_ID));
         if !guard.queue_available()
             || all_keys.iter().any(|key| {
+                let target_for_key =
+                    target_canonical_for_key(key, Some(canonical), item_empty_id_placeholder);
                 guard.active_queue_sends.blocks(key, effective_adapter_ref)
                     || guard.queues.get(*key).is_some_and(|queue| {
                         queue.iter().any(|item| {
-                            item.is_recovered() && item_matches_adapter(item, effective_adapter_ref)
+                            item.is_recovered()
+                                && PromptQueueState::item_applies_to_target(
+                                    item,
+                                    effective_adapter_ref,
+                                    target_for_key,
+                                )
                         })
                     })
                     || (is_agy_scope && guard.antigravity_reset_holds.contains_key(*key))
@@ -3258,10 +3392,12 @@ impl HubState {
                     .matching(key, effective_adapter_ref)
                     .any(|flight| {
                         *key == canonical
-                            || (flight
-                                .origin
-                                .placeholder_first_native()
-                                .is_none_or(|first| first == canonical)
+                            || (codex_legacy == Some(*key) && flight.origin.is_concrete())
+                            || (!flight.origin.is_concrete()
+                                && flight
+                                    .origin
+                                    .placeholder_first_native()
+                                    .is_none_or(|first| first == canonical)
                                 && match (item_persona.as_deref(), flight.origin.owner_persona()) {
                                     (Some(want), Some(actual)) => want.eq_ignore_ascii_case(actual),
                                     _ => true,
@@ -3273,16 +3409,21 @@ impl HubState {
                         &all_keys,
                         effective_adapter_ref,
                         Some(canonical),
+                        item_empty_id_placeholder,
                     )
                     .is_none_or(|item| item.id != prompt_id)
                     || all_keys.iter().any(|key| {
-                        let foreign_target = (*key != canonical).then_some(canonical);
+                        let target_for_key = target_canonical_for_key(
+                            key,
+                            Some(canonical),
+                            item_empty_id_placeholder,
+                        );
                         guard.queues.get(*key).is_some_and(|queue| {
                             queue.iter().any(|item| {
                                 PromptQueueState::item_applies_to_target(
                                     item,
                                     effective_adapter_ref,
-                                    foreign_target,
+                                    target_for_key,
                                 ) && matches!(
                                     item.delivery_state,
                                     QueuedDeliveryState::Sending | QueuedDeliveryState::Unconfirmed
@@ -3301,7 +3442,8 @@ impl HubState {
             return None;
         }
         let (previous, pre_claim, item) = {
-            let foreign_target = (queue_key != canonical).then_some(canonical);
+            let target_for_key =
+                target_canonical_for_key(queue_key, Some(canonical), item_empty_id_placeholder);
             let queue = guard.queues.get_mut(queue_key)?;
             if require_idle
                 && queue
@@ -3310,7 +3452,7 @@ impl HubState {
                         PromptQueueState::item_applies_to_target(
                             item,
                             effective_adapter_ref,
-                            foreign_target,
+                            target_for_key,
                         )
                     })
                     .is_none_or(|item| item.id != prompt_id)
@@ -3352,6 +3494,7 @@ impl HubState {
         keys: &[&str],
         expected_adapter: Option<&str>,
         target_canonical: Option<&str>,
+        target_is_placeholder: bool,
         prompt_id: &str,
     ) -> bool {
         self.prompt_queues
@@ -3361,6 +3504,7 @@ impl HubState {
                 keys,
                 expected_adapter,
                 target_canonical,
+                target_is_placeholder,
             )
             .is_some_and(|item| item.id == prompt_id)
     }
@@ -3441,10 +3585,11 @@ impl HubState {
             prompt_id,
             require_idle,
         )?;
+        let owner_persona = item.item_owner_persona().map(str::to_owned);
         let origin = if item.empty_id_placeholder {
-            FlightOrigin::placeholder(item.persona.clone())
+            FlightOrigin::placeholder(owner_persona)
         } else {
-            FlightOrigin::concrete(item.persona.clone())
+            FlightOrigin::concrete(owner_persona)
         };
         Some((
             item,
@@ -3708,6 +3853,7 @@ impl HubState {
         );
         let effective_adapter_ref = effective_adapter.as_deref();
         // Recovery knows enough to refuse a retargeted alias, never enough to route it.
+        let direct_target_canonical = (!input.empty_id_placeholder).then_some(canonical);
         if let Some(item) = guard.queues.values().flatten().find(|item| {
             item.is_recovered()
                 && item_matches_adapter(item, effective_adapter_ref)
@@ -3719,9 +3865,14 @@ impl HubState {
                         .persona
                         .as_deref()
                         .is_some_and(|name| name.eq_ignore_ascii_case(raw.trim()))
-                    || item.session_id == raw
-                    || item.session_id == canonical
-                    || codex_legacy == Some(item.session_id.as_str()))
+                    || (PromptQueueState::item_applies_to_target(
+                        item,
+                        effective_adapter_ref,
+                        direct_target_canonical,
+                    ) && (item.session_id == raw
+                        || item.session_id == canonical
+                        || item.pinned_target_session_id() == canonical
+                        || codex_legacy == Some(item.session_id.as_str()))))
         }) {
             return Some(DirectPromptDecision::FencedAlias(item.session_id.clone()));
         }
@@ -3768,11 +3919,7 @@ impl HubState {
         {
             return Some(DirectPromptDecision::DispatchBusy);
         }
-        let input_persona = input
-            .persona
-            .as_deref()
-            .map(str::trim)
-            .filter(|p| !p.is_empty());
+        let input_persona = input.owner_persona();
         if !force {
             let prior_queue_or_claim = active
                 || all_keys.iter().any(|key| {
@@ -3781,6 +3928,7 @@ impl HubState {
                             key,
                             effective_adapter_ref,
                             Some(canonical),
+                            input.empty_id_placeholder,
                         )
                         .is_some()
                 });
@@ -3788,15 +3936,18 @@ impl HubState {
                 .iter()
                 .flat_map(|key| {
                     let is_canonical = *key == canonical;
+                    let is_codex_legacy = codex_legacy == Some(*key);
                     guard
                         .in_flight
                         .matching_for_admission(key, effective_adapter_ref, !has_collision)
                         .filter(move |flight| {
                             is_canonical
-                                || (flight
-                                    .origin
-                                    .placeholder_first_native()
-                                    .is_none_or(|first| first == canonical)
+                                || (is_codex_legacy && flight.origin.is_concrete())
+                                || (!flight.origin.is_concrete()
+                                    && flight
+                                        .origin
+                                        .placeholder_first_native()
+                                        .is_none_or(|first| first == canonical)
                                     && match (input_persona, flight.origin.owner_persona()) {
                                         (Some(want), Some(actual)) => {
                                             want.eq_ignore_ascii_case(actual)
@@ -3953,10 +4104,11 @@ impl HubState {
                 .active_queue_sends
                 .insert(key.to_owned(), effective_adapter.clone());
         }
+        let origin_persona = input.owner_persona().map(str::to_owned);
         let origin = if input.empty_id_placeholder {
-            FlightOrigin::placeholder(input.persona.clone())
+            FlightOrigin::placeholder(origin_persona)
         } else {
-            FlightOrigin::concrete(input.persona.clone())
+            FlightOrigin::concrete(origin_persona)
         };
         Some(DirectPromptDecision::Dispatch(Box::new(
             SessionDispatchGuard {
@@ -4521,6 +4673,57 @@ impl HubState {
                     .is_some_and(|persona| !persona.eq_ignore_ascii_case(owner_persona))
             })
         })
+    }
+
+    pub(crate) fn in_flight_has_foreign_persona_for_owner(
+        &self,
+        key: &str,
+        owner: QueueClearOwner<'_>,
+    ) -> bool {
+        let owner = owner.canonical();
+        if !owner.is_scoped() {
+            return false;
+        }
+        let key_lower = key.to_ascii_lowercase();
+        let key_is_owners_hosted_id =
+            fl_wire::identity::parse_hosted_identity(key).is_ok_and(|(vendor, persona)| {
+                owner
+                    .adapter
+                    .is_some_and(|oa| vendor.eq_ignore_ascii_case(oa))
+                    && owner
+                        .owner_persona
+                        .is_some_and(|op| persona.eq_ignore_ascii_case(op))
+            });
+        let guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .in_flight
+            .iter()
+            .any(|((flight_key, stored_adapter), flight)| {
+                if flight_key != key && *flight_key != key_lower {
+                    return false;
+                }
+                let foreign_persona = owner.owner_persona.is_some_and(|owner_persona| {
+                    flight
+                        .origin
+                        .owner_persona()
+                        .is_some_and(|fp| !fp.eq_ignore_ascii_case(owner_persona))
+                });
+                let foreign_adapter = !key_is_owners_hosted_id
+                    && owner.adapter.is_some_and(|owner_adapter| {
+                        stored_adapter.as_deref().is_some_and(|actual| {
+                            !actual.eq_ignore_ascii_case(owner_adapter)
+                                && !(owner.allow_same_persona_webhook
+                                    && owner.owner_persona.is_some_and(|owner_persona| {
+                                        flight
+                                            .origin
+                                            .owner_persona()
+                                            .is_none_or(|fp| fp.eq_ignore_ascii_case(owner_persona))
+                                    })
+                                    && actual.eq_ignore_ascii_case("webhook"))
+                        })
+                    });
+                foreign_persona || foreign_adapter
+            })
     }
 
     /// Clear any empty-id placeholder queues and in-flight markers matching `(vendor, persona)`
@@ -5893,9 +6096,11 @@ impl HubState {
                     && guard.queue_has_other_adapter(session_key, adapter_scope.as_deref()))
             });
         let mut insert_adapter = adapter_scope.clone();
+        let mut merged_origin = flight_origin.clone();
         if let Some(flight_key) = existing_key.as_ref()
             && let Some(flight) = guard.in_flight.get_exact_mut(flight_key)
         {
+            merged_origin = flight.origin.merge_overlapping(&flight_origin);
             if codex_dispatch_unconfirmed {
                 // Two unresolved dispatches cannot be attributed by transcript growth.
                 unknown_overridden =
@@ -5906,6 +6111,7 @@ impl HubState {
                 }
             } else {
                 if flight.codex_completion.is_some() {
+                    flight.origin = merged_origin;
                     return;
                 }
                 if dispatch == ObservedPromptDispatch::ClaudeUnconfirmed
@@ -5914,16 +6120,19 @@ impl HubState {
                     || (dispatch == ObservedPromptDispatch::Generic
                         && (flight.has_dispatch_uncertainty() || unconfirmed_origin.is_some()))
                 {
+                    flight.origin = merged_origin;
                     flight.record_overlapping_dispatch(dispatch, unconfirmed_origin);
                     return;
                 }
                 if flight.unknown_overridden {
+                    flight.origin = merged_origin;
                     return;
                 }
                 if flight.dispatch == ObservedPromptDispatch::CodexUnconfirmed
                     || (dispatch == ObservedPromptDispatch::CodexAccepted
                         && flight.require_observed_completion)
                 {
+                    flight.origin = merged_origin;
                     flight.unknown_overridden = true;
                     flight.evidence_updated_at = Instant::now();
                     return;
@@ -5950,7 +6159,7 @@ impl HubState {
                 dispatch,
                 unknown_overridden,
                 unwind_queue_keys: None,
-                origin: flight_origin,
+                origin: merged_origin,
                 dispatched_at_ms: now_ms,
                 evidence_updated_at: Instant::now(),
                 direct_unconfirmed: direct_unconfirmed.or_else(|| {
@@ -6011,26 +6220,26 @@ impl HubState {
                 !(existing_adapter.is_none()
                     && guard.queue_has_other_adapter(session_key, codex_scope))
             });
+        let mut merged_origin = flight_origin.clone();
         if let Some(flight_key) = existing_key.as_ref()
             && let Some(flight) = guard.in_flight.get_exact_mut(flight_key)
-            && flight.require_observed_completion
-            && flight.codex_completion.is_none()
         {
-            // An explicit override may be accepted while a previous write remains unknown.
-            flight.unknown_overridden = true;
-            flight.evidence_updated_at = Instant::now();
-            return;
-        }
-        if let Some(earlier) = existing_key
-            .as_ref()
-            .and_then(|flight_key| guard.in_flight.get_exact(flight_key))
-            .and_then(|flight| flight.codex_completion.as_ref())
-        {
-            if !completion.is_queued() && earlier.is_queued() {
-                // A steer acknowledges an active turn and says nothing about the vendor queue.
+            merged_origin = flight.origin.merge_overlapping(&flight_origin);
+            if flight.require_observed_completion && flight.codex_completion.is_none() {
+                // An explicit override may be accepted while a previous write remains unknown.
+                flight.origin = merged_origin;
+                flight.unknown_overridden = true;
+                flight.evidence_updated_at = Instant::now();
                 return;
             }
-            completion.retain_earlier_queue(earlier);
+            if let Some(earlier) = flight.codex_completion.as_ref() {
+                if !completion.is_queued() && earlier.is_queued() {
+                    // A steer acknowledges an active turn and says nothing about the vendor queue.
+                    flight.origin = merged_origin;
+                    return;
+                }
+                completion.retain_earlier_queue(earlier);
+            }
         }
         if let Some(old_key) = existing_key
             && old_key.1.is_none()
@@ -6048,7 +6257,7 @@ impl HubState {
                 dispatch: ObservedPromptDispatch::Generic,
                 unknown_overridden: false,
                 unwind_queue_keys: None,
-                origin: flight_origin,
+                origin: merged_origin,
                 dispatched_at_ms: stamp::now().unix_millis() as i64,
                 evidence_updated_at: Instant::now(),
                 direct_unconfirmed: None,

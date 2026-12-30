@@ -12280,3 +12280,798 @@ fn timing_766_remodel_and_reset_preserve_foreign_concrete_flight_with_absent_rou
         "HTTP /clear of claude:ada must preserve claude:lyra's concrete flight on `ada` even with absent route"
     );
 }
+
+#[test]
+fn timing_766_concrete_pinned_row_and_recovered_row_do_not_deadlock_other_destination() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let route_path = hub.route_files().primary();
+
+    // Register grok:lyra with a concrete native ID literally named "grok-spark", while grok:spark
+    // starts on an empty-ID placeholder route.
+    let set_routes = |spark_id: &str, include_lyra: bool| {
+        let mut table = RouteTable::default();
+        table.upsert_explicit_with_meta(
+            "spark",
+            VendorRoute::Grok {
+                session_id: spark_id.into(),
+                cwd: hub.config.home_override.clone(),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            stamp::now(),
+            Some("grok:spark".into()),
+            None,
+            false,
+        );
+        if include_lyra {
+            table.upsert_explicit_with_meta(
+                "lyra",
+                VendorRoute::Grok {
+                    session_id: "grok-spark".into(),
+                    cwd: hub.config.home_override.clone(),
+                    tmux_target: None,
+                    tmux_pane: None,
+                },
+                stamp::now(),
+                Some("grok:lyra".into()),
+                None,
+                false,
+            );
+        }
+        table.save(Some(&route_path)).unwrap();
+        crate::discovery::invalidate_route_discovery_cache();
+    };
+
+    // 1) grok:lyra is live on a concrete native ID literally named "grok-spark", is busy, and
+    //    queues a concrete row directly on "grok-spark" (pinned_native_session=true,
+    //    pinned_native_id=None).
+    {
+        let mut table = RouteTable::default();
+        table.upsert_explicit_with_meta(
+            "lyra",
+            VendorRoute::Grok {
+                session_id: "grok-spark".into(),
+                cwd: hub.config.home_override.clone(),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            stamp::now(),
+            Some("grok:lyra".into()),
+            None,
+            false,
+        );
+        table.save(Some(&route_path)).unwrap();
+        crate::discovery::invalidate_route_discovery_cache();
+    }
+    hub.mark_session_in_flight_from_observation_for_adapter_with_origin(
+        "grok-spark",
+        Some(&[]),
+        Some("grok"),
+        crate::FlightOrigin::concrete(Some("lyra".into())),
+    );
+    let lyra_queued = post(&hub, "grok:lyra", false, false);
+    assert_eq!(lyra_queued["queued"], true, "{lyra_queued}");
+    let lyra_id = lyra_queued["prompt_id"].as_str().unwrap().to_owned();
+
+    // 2) While lyra's route is temporarily absent, grok:spark runs on an empty-ID placeholder
+    //    route ("grok-spark") and queues two rows before the earlier row becomes a recovered
+    //    refused row pinned to "native-first" and the newer row pins to OTHER.
+    set_routes("", false);
+    let spark_recovered = post(&hub, "grok:spark", false, false);
+    assert_eq!(spark_recovered["queued"], true, "{spark_recovered}");
+    let recovered_id = spark_recovered["prompt_id"].as_str().unwrap().to_owned();
+
+    let spark_other = post(&hub, "grok:spark", false, false);
+    assert_eq!(spark_other["queued"], true, "{spark_other}");
+    let other_id = spark_other["prompt_id"].as_str().unwrap().to_owned();
+    {
+        let mut guard = hub.prompt_queues.lock().unwrap();
+        let row = guard
+            .queues
+            .get_mut("grok-spark")
+            .unwrap()
+            .iter_mut()
+            .find(|r| r.id == recovered_id)
+            .unwrap();
+        row.empty_id_placeholder = false;
+        row.pinned_native_session = true;
+        row.pinned_native_id = Some("native-first".into());
+        row.delivery_state = crate::QueuedDeliveryState::Refused;
+        row.refusal_reason = Some("session_replaced".into());
+        row.admitted_current = false;
+        assert!(guard.checkpoint());
+    }
+
+    // 3) Now grok:spark has concrete native ID OTHER and grok:lyra is live on "grok-spark".
+    set_routes(OTHER, true);
+    assert!(hub.pin_matching_placeholders_to_native_session(Some("grok"), Some("spark"), OTHER));
+
+    let before = hub.session_queue("grok-spark");
+    assert_eq!(before.len(), 3);
+    assert_eq!(before[0].id, lyra_id);
+    assert!(before[0].pinned_native_session && before[0].pinned_native_id.is_none());
+    assert_eq!(before[1].id, recovered_id);
+    assert!(before[1].is_recovered());
+    assert_eq!(before[1].pinned_native_id.as_deref(), Some("native-first"));
+    assert_eq!(before[2].id, other_id);
+    assert_eq!(before[2].pinned_native_id.as_deref(), Some(OTHER));
+
+    // Draining must deliver grok:spark's OTHER row despite grok:lyra's busy concrete row at [0]
+    // and the recovered "native-first" row at [1] on the same physical key "grok-spark".
+    {
+        let _q = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(
+            api::queued_delivery_calls(),
+            1,
+            "grok:spark's OTHER row must drain past grok:lyra's concrete row and recovered native-first row"
+        );
+    }
+    let after_other = hub.session_queue("grok-spark");
+    assert_eq!(after_other.len(), 2);
+    assert_eq!(after_other[0].id, lyra_id);
+    assert_eq!(after_other[1].id, recovered_id);
+
+    // Same-key concrete test: move the recovered "native-first" row ahead of grok:lyra's pending
+    // concrete row on "grok-spark", clear grok:lyra's flight, and verify grok:lyra STILL drains
+    // on key == canonical == "grok-spark" and is NOT deadlocked or fenced by the recovered row.
+    {
+        let mut guard = hub.prompt_queues.lock().unwrap();
+        let queue = guard.queues.get_mut("grok-spark").unwrap();
+        queue.swap(0, 1);
+        assert!(guard.checkpoint());
+    }
+    hub.clear_session_in_flight("grok-spark");
+    {
+        let _q = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(
+            api::queued_delivery_calls(),
+            1,
+            "grok:lyra's concrete row on same-key `grok-spark` must drain past recovered native-first row"
+        );
+    }
+    let after_lyra = hub.session_queue("grok-spark");
+    assert_eq!(after_lyra.len(), 1);
+    assert_eq!(after_lyra[0].id, recovered_id);
+
+    // With only the recovered "native-first" row left on "grok-spark", direct POST to grok:lyra
+    // (confirmed concrete native ID "grok-spark") dispatches immediately without being fenced or
+    // queued behind "native-first".
+    hub.clear_session_in_flight("grok-spark");
+    {
+        let _d = api::stub_direct_delivery_success();
+        api::reset_direct_delivery_calls();
+        let direct = post(&hub, "grok:lyra", false, false);
+        assert_eq!(direct["queued"], false, "{direct}");
+        assert_eq!(direct["delivered"], true, "{direct}");
+        assert_eq!(api::direct_delivery_calls(), 1);
+    }
+}
+
+#[test]
+fn timing_766_concrete_flight_on_non_canonical_key_does_not_deadlock_replacement() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    r3_grok(&hub, "");
+
+    // Queue a grok:spark placeholder on "grok-spark", then move spark to concrete replacement OTHER
+    // and pin the row to OTHER.
+    hub.mark_session_in_flight_from_turns_for_adapter("grok-spark", &[], Some("grok"));
+    let queued = post(&hub, "grok:spark", false, false);
+    assert_eq!(queued["queued"], true, "{queued}");
+    let prompt_id = queued["prompt_id"].as_str().unwrap().to_owned();
+    hub.clear_session_in_flight("grok-spark");
+
+    r3_grok(&hub, OTHER);
+    crate::discovery::invalidate_route_discovery_cache();
+    assert!(hub.pin_matching_placeholders_to_native_session(Some("grok"), Some("spark"), OTHER));
+
+    // Seed a Concrete flight on non-canonical key "grok-spark" (even with matching owner_persona
+    // "spark"!). Because FlightOrigin::Concrete.placeholder_first_native() is None, non-canonical
+    // checks must NOT treat it as an unpinned placeholder flight for OTHER.
+    hub.mark_session_in_flight_from_observation_for_adapter_with_origin(
+        "grok-spark",
+        Some(&[]),
+        Some("grok"),
+        crate::FlightOrigin::concrete(Some("spark".into())),
+    );
+
+    // 1) Drain/claim for OTHER's row stored on "grok-spark" must NOT be blocked by the Concrete
+    //    flight on "grok-spark".
+    {
+        let _q = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(
+            api::queued_delivery_calls(),
+            1,
+            "Concrete flight on non-canonical `grok-spark` must not block claiming OTHER's row `{prompt_id}`"
+        );
+    }
+    assert!(hub.session_queue("grok-spark").is_empty());
+    hub.clear_session_in_flight(OTHER);
+
+    // 2) Direct admission to OTHER with "grok-spark" passed as raw/sibling key must Dispatch
+    //    immediately (not Queue behind the Concrete flight on "grok-spark").
+    let decision = hub.admit_direct_prompt_with_codex_alias(
+        OTHER,
+        "grok-spark",
+        None,
+        &["grok-spark"],
+        Some("grok"),
+        false,
+        true,
+        false,
+        crate::DirectPromptActivity::Idle,
+        crate::DirectPromptInput {
+            queue_target: None,
+            claude_terminal: false,
+            claude_binding: None,
+            intended_vendor: Some("grok".into()),
+            empty_id_placeholder: false,
+            pinned_native_session: true,
+            intended_codex_thread_id: None,
+            codex_registration: None,
+            persona: Some("spark".into()),
+            prompt: "direct replacement".into(),
+            effective_body: "direct replacement".into(),
+            by: "owner".into(),
+            attachments: vec![],
+        },
+    );
+    match decision {
+        crate::DirectPromptDecision::Dispatch(claim) => claim.finish(),
+        _ => panic!(
+            "Concrete flight on non-canonical `grok-spark` must not block direct admission to OTHER"
+        ),
+    }
+
+    // 3) Non-vacuous control: a Concrete flight on codex_legacy (`codex-thread-{THREAD}`) STILL
+    //    blocks direct admission for Codex THREAD.
+    install_route(&hub, THREAD, Uuid::now_v7());
+    let legacy = format!("codex-thread-{THREAD}");
+    hub.mark_session_in_flight_from_observation_for_adapter_with_origin(
+        &legacy,
+        Some(&[]),
+        Some("codex"),
+        crate::FlightOrigin::concrete(Some("seat".into())),
+    );
+    let codex_reg = capture(hub.route_files(), Some(THREAD))
+        .unwrap()
+        .map(Arc::new);
+    let codex_decision = hub.admit_direct_prompt_with_codex_alias(
+        THREAD,
+        THREAD,
+        Some(&legacy),
+        &[],
+        Some("codex"),
+        false,
+        true,
+        false,
+        crate::DirectPromptActivity::Idle,
+        crate::DirectPromptInput {
+            queue_target: None,
+            claude_terminal: false,
+            claude_binding: None,
+            intended_vendor: Some("codex".into()),
+            empty_id_placeholder: false,
+            pinned_native_session: true,
+            intended_codex_thread_id: Some(THREAD.into()),
+            codex_registration: codex_reg,
+            persona: Some("seat".into()),
+            prompt: "must queue behind codex legacy concrete flight".into(),
+            effective_body: "must queue behind codex legacy concrete flight".into(),
+            by: "owner".into(),
+            attachments: vec![],
+        },
+    );
+    assert!(
+        matches!(codex_decision, crate::DirectPromptDecision::Queued(..)),
+        "Concrete flight on codex_legacy must still block admission for THREAD"
+    );
+}
+
+#[test]
+fn timing_766_overlapping_dispatch_preserves_concrete_origin_and_first_native_pin() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+
+    // 1) mark_observed_prompt_dispatch fallthrough + early-return branches:
+    //    Concrete(lyra) must never be downgraded to Placeholder(spark) or stolen by Concrete(spark).
+    hub.mark_session_in_flight_from_observation_for_adapter_with_origin(
+        "muse-ada",
+        Some(&[]),
+        Some("muse"),
+        crate::FlightOrigin::concrete(Some("lyra".into())),
+    );
+    hub.mark_session_in_flight_from_observation_for_adapter_with_origin(
+        "muse-ada",
+        Some(&[]),
+        Some("muse"),
+        crate::FlightOrigin::placeholder(Some("spark".into())),
+    );
+    hub.mark_session_in_flight_from_observation_for_adapter_with_origin(
+        "muse-ada",
+        Some(&[]),
+        Some("muse"),
+        crate::FlightOrigin::concrete(Some("ada".into())),
+    );
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        let flight = guard
+            .in_flight
+            .get_for_adapter("muse-ada", Some("muse"))
+            .unwrap();
+        assert!(flight.origin.is_concrete());
+        assert_eq!(flight.origin.owner_persona(), Some("lyra"));
+    }
+
+    // 2) Placeholder with first_native pin overlapped by another Placeholder/Unspecified dispatch
+    //    must preserve its existing first_native pin, and overlapping with Concrete must upgrade.
+    hub.mark_session_in_flight_from_observation_for_adapter_with_origin(
+        "grok-spark",
+        Some(&[]),
+        Some("grok"),
+        crate::FlightOrigin::placeholder(Some("spark".into())),
+    );
+    assert!(hub.pin_matching_placeholders_to_native_session(Some("grok"), Some("spark"), THREAD));
+    // Overlapping unpinned placeholder dispatch (fallthrough insert_exact):
+    hub.mark_session_in_flight_from_observation_for_adapter_with_origin(
+        "grok-spark",
+        Some(&[]),
+        Some("grok"),
+        crate::FlightOrigin::placeholder(Some("spark".into())),
+    );
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        let flight = guard
+            .in_flight
+            .get_for_adapter("grok-spark", Some("grok"))
+            .unwrap();
+        assert!(flight.origin.is_placeholder());
+        assert_eq!(flight.origin.owner_persona(), Some("spark"));
+        assert_eq!(flight.origin.placeholder_first_native(), Some(THREAD));
+    }
+    // Overlapping SessionDispatchGuard::drop unwind with an unpinned Placeholder guard must also
+    // preserve first_native == Some(THREAD):
+    {
+        let decision = hub.admit_direct_prompt_with_codex_alias(
+            "grok-spark",
+            "grok:spark",
+            None,
+            &[],
+            Some("grok"),
+            false,
+            false,
+            true,
+            crate::DirectPromptActivity::Idle,
+            crate::DirectPromptInput {
+                queue_target: None,
+                claude_terminal: false,
+                claude_binding: None,
+                intended_vendor: Some("grok".into()),
+                empty_id_placeholder: true,
+                pinned_native_session: false,
+                intended_codex_thread_id: None,
+                codex_registration: None,
+                persona: Some("spark".into()),
+                prompt: "unwind placeholder".into(),
+                effective_body: "unwind placeholder".into(),
+                by: "owner".into(),
+                attachments: vec![],
+            },
+        );
+        let crate::DirectPromptDecision::Dispatch(claim) = decision else {
+            panic!("force send_now must dispatch");
+        };
+        drop(claim);
+    }
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        let flight = guard
+            .in_flight
+            .get_for_adapter("grok-spark", Some("grok"))
+            .unwrap();
+        assert!(flight.origin.is_placeholder());
+        assert_eq!(flight.origin.placeholder_first_native(), Some(THREAD));
+    }
+    // Overlapping Concrete dispatch upgrades Placeholder -> Concrete(lyra), and a subsequent
+    // Placeholder unwind cannot downgrade Concrete(lyra):
+    hub.mark_session_in_flight_from_observation_for_adapter_with_origin(
+        "grok-spark",
+        Some(&[]),
+        Some("grok"),
+        crate::FlightOrigin::concrete(Some("lyra".into())),
+    );
+    {
+        let decision = hub.admit_direct_prompt_with_codex_alias(
+            "grok-spark",
+            "grok:spark",
+            None,
+            &[],
+            Some("grok"),
+            false,
+            false,
+            true,
+            crate::DirectPromptActivity::Idle,
+            crate::DirectPromptInput {
+                queue_target: None,
+                claude_terminal: false,
+                claude_binding: None,
+                intended_vendor: Some("grok".into()),
+                empty_id_placeholder: true,
+                pinned_native_session: false,
+                intended_codex_thread_id: None,
+                codex_registration: None,
+                persona: Some("spark".into()),
+                prompt: "unwind cannot downgrade concrete".into(),
+                effective_body: "unwind cannot downgrade concrete".into(),
+                by: "owner".into(),
+                attachments: vec![],
+            },
+        );
+        let crate::DirectPromptDecision::Dispatch(claim) = decision else {
+            panic!("force send_now must dispatch");
+        };
+        drop(claim);
+    }
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        let flight = guard
+            .in_flight
+            .get_for_adapter("grok-spark", Some("grok"))
+            .unwrap();
+        assert!(flight.origin.is_concrete());
+        assert_eq!(flight.origin.owner_persona(), Some("lyra"));
+    }
+
+    // 3) CodexUnconfirmed + mark_codex_prompt_in_flight_with_origin (both early-return and
+    //    insert_exact paths) must preserve Concrete and existing owner persona:
+    hub.mark_codex_dispatch_unconfirmed_with_origin(
+        THREAD,
+        crate::UnconfirmedOrigin::Direct,
+        crate::FlightOrigin::placeholder(Some("seat".into())),
+    );
+    hub.mark_codex_prompt_in_flight_with_origin(
+        THREAD,
+        crate::prompt_completion::Completion::queued(None, "concrete override", None),
+        crate::FlightOrigin::concrete(Some("lyra".into())),
+    );
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        let flight = guard
+            .in_flight
+            .get_for_adapter(THREAD, Some("codex"))
+            .unwrap();
+        assert!(flight.origin.is_concrete());
+        assert_eq!(flight.origin.owner_persona(), Some("lyra"));
+    }
+    // Overlapping Codex queued completion followed by steer (early return) and queued (insert_exact)
+    // with None persona must preserve Concrete(lyra):
+    hub.clear_session_in_flight(THREAD);
+    hub.mark_codex_prompt_in_flight_with_origin(
+        THREAD,
+        crate::prompt_completion::Completion::queued(None, "first", None),
+        crate::FlightOrigin::concrete(Some("lyra".into())),
+    );
+    hub.mark_codex_prompt_in_flight_with_origin(
+        THREAD,
+        crate::prompt_completion::Completion::steered(None, "turn-1".into()),
+        crate::FlightOrigin::concrete(Some("other".into())),
+    );
+    hub.mark_codex_prompt_in_flight_with_origin(
+        THREAD,
+        crate::prompt_completion::Completion::queued(None, "second", None),
+        crate::FlightOrigin::placeholder(Some("other".into())),
+    );
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        let flight = guard
+            .in_flight
+            .get_for_adapter(THREAD, Some("codex"))
+            .unwrap();
+        assert!(flight.origin.is_concrete());
+        assert_eq!(flight.origin.owner_persona(), Some("lyra"));
+    }
+}
+
+#[test]
+fn timing_766_absent_route_teardown_and_reset_preserve_foreign_concrete_flight_model_override() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let spin = handle_http_request(
+        &hub,
+        &extra_owner_req("POST", "/api/v1/sessions/spin-up").with_json_body(&json!({
+            "persona": "ada",
+            "project": "FerroLoop",
+            "role": "assistant",
+            "vendor": "muse",
+        })),
+    );
+    assert_eq!(spin.status, 200, "{}", String::from_utf8_lossy(&spin.body));
+
+    // Start muse:ada on THREAD and muse:lyra on concrete native ID "muse-ada", dispatch to
+    // muse:lyra so a Concrete flight exists on "muse-ada" with an empty queue, set Lyra's model
+    // override on "muse-ada", then remove Lyra's route and switch muse:ada to empty-ID so Ada's
+    // teardown/remodel key sets explicitly include "muse-ada".
+    let route_path = hub.route_files().primary();
+    let mut table = RouteTable::load(Some(&route_path));
+    table.upsert_explicit_with_meta(
+        "ada",
+        VendorRoute::Muse {
+            session_id: THREAD.into(),
+            cwd: hub.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("muse:ada".into()),
+        None,
+        false,
+    );
+    table.upsert_explicit_with_meta(
+        "lyra",
+        VendorRoute::Muse {
+            session_id: "muse-ada".into(),
+            cwd: hub.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("muse:lyra".into()),
+        None,
+        false,
+    );
+    table.save(Some(&route_path)).unwrap();
+    crate::discovery::invalidate_route_discovery_cache();
+
+    // Record a Concrete flight for muse:lyra on "muse-ada" with an empty queue, set a model
+    // override on "muse-ada", remove Lyra's route, and give muse:ada an empty-ID route.
+    extra_write_idle_muse_transcript(tmp.path(), "muse-ada");
+    {
+        let _d = api::stub_direct_delivery_success();
+        api::reset_direct_delivery_calls();
+        let first = post(&hub, "muse:lyra", false, false);
+        assert_eq!(first["delivered"], true, "{first}");
+    }
+    assert!(hub.session_queue("muse-ada").is_empty());
+    hub.set_session_model_override(
+        "muse-ada",
+        crate::session_actions::ModelOverride::new("lyra-pinned-model".into(), None),
+    );
+    let mut absent = RouteTable::load(Some(&route_path));
+    absent.entries.remove("lyra").unwrap();
+    absent.upsert_explicit_with_meta(
+        "ada",
+        VendorRoute::Muse {
+            session_id: String::new(),
+            cwd: hub.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("muse:ada".into()),
+        None,
+        false,
+    );
+    absent.save(Some(&route_path)).unwrap();
+    crate::discovery::invalidate_route_discovery_cache();
+
+    // 1) Reset queue clear for muse:ada including "muse-ada" must preserve Lyra's model override.
+    let reset_keys = std::collections::BTreeSet::from(["muse:ada", "ada", "muse-ada"]);
+    api::clear_reset_queue_state_for_test(&hub, &reset_keys, Some("muse"), Some("ada")).unwrap();
+    assert_eq!(
+        hub.session_model_override("muse-ada").map(|o| o.model),
+        Some("lyra-pinned-model".to_owned()),
+        "reset for muse:ada must preserve Lyra's model override when Lyra's concrete flight exists"
+    );
+
+    // 2) Teardown of muse:ada (whose teardown key set includes "muse-ada") must preserve Lyra's
+    //    model override and concrete flight on "muse-ada".
+    let torn = handle_http_request(
+        &hub,
+        &extra_owner_req("POST", "/api/v1/sessions/muse:ada/decommission")
+            .with_json_body(&json!({"mode": "teardown"})),
+    );
+    assert_eq!(torn.status, 200, "{:?}", torn.json_value());
+    assert!(hub.has_in_flight_session("muse-ada"));
+    assert_eq!(
+        hub.session_model_override("muse-ada").map(|o| o.model),
+        Some("lyra-pinned-model".to_owned()),
+        "teardown for muse:ada must preserve Lyra's model override when Lyra's concrete flight exists"
+    );
+
+    // 3) Re-spin muse:ada (empty-ID) and remodel execute muse:ada -> grok: must ALSO preserve
+    //    Lyra's model override on "muse-ada".
+    let respin = handle_http_request(
+        &hub,
+        &extra_owner_req("POST", "/api/v1/sessions/spin-up").with_json_body(&json!({
+            "persona": "ada",
+            "project": "FerroLoop",
+            "role": "assistant",
+            "vendor": "muse",
+        })),
+    );
+    assert_eq!(
+        respin.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&respin.body)
+    );
+    let mut table2 = RouteTable::load(Some(&route_path));
+    table2.upsert_explicit_with_meta(
+        "ada",
+        VendorRoute::Muse {
+            session_id: String::new(),
+            cwd: hub.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("muse:ada".into()),
+        None,
+        false,
+    );
+    table2.save(Some(&route_path)).unwrap();
+    crate::discovery::invalidate_route_discovery_cache();
+    let remodel = handle_http_request(
+        &hub,
+        &extra_owner_req("POST", "/api/v1/sessions/muse%3Aada/remodel")
+            .with_json_body(&json!({"vendor": "grok"})),
+    );
+    assert_eq!(
+        remodel.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&remodel.body)
+    );
+    assert_eq!(
+        hub.session_model_override("muse-ada").map(|o| o.model),
+        Some("lyra-pinned-model".to_owned()),
+        "remodel for muse:ada must preserve Lyra's model override when Lyra's concrete flight exists"
+    );
+
+    // 4) Non-vacuous control: once Lyra's concrete flight is gone, Ada's reset clears "muse-ada".
+    hub.clear_session_in_flight("muse-ada");
+    api::clear_reset_queue_state_for_test(&hub, &reset_keys, Some("muse"), Some("ada")).unwrap();
+    assert!(
+        hub.session_model_override("muse-ada").is_none(),
+        "without foreign flight/queue/route, reset must clear the model override"
+    );
+}
+
+#[test]
+fn timing_766_compact_on_empty_id_route_records_placeholder_flight() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+
+    // Fake tmux binary that cleanly accepts display-message / list-panes / buffer / send-keys
+    // / capture-pane so bulk compact dispatches `/compact` to the empty-ID Grok route.
+    let tmux_pasted_flag = tmp.path().join("tmux.pasted");
+    let tmux_bin = tmp.path().join("fake-tmux.sh");
+    fs::write(
+        &tmux_bin,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"display-message\" ] || [ \"$1\" = \"list-panes\" ]; then\n  echo \"%9\"\nelif [ \"$1\" = \"load-buffer\" ]; then\n  cat > /dev/null\nelif [ \"$1\" = \"paste-buffer\" ]; then\n  touch \"{}\"\nelif [ \"$1\" = \"send-keys\" ]; then\n  rm -f \"{}\"\nelif [ \"$1\" = \"capture-pane\" ]; then\n  if [ -f \"{}\" ]; then echo \"[Pasted Content 8 chars]\"; fi\nfi\n",
+            tmux_pasted_flag.display(),
+            tmux_pasted_flag.display(),
+            tmux_pasted_flag.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&tmux_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let _tmux = RestoreEnv::set("FL_WIRE_TMUX_BIN", &tmux_bin);
+
+    let set_grok_tmux_route = |session_id: &str| {
+        let path = hub.route_files().primary();
+        let mut table = RouteTable::default();
+        table.upsert_explicit_with_meta(
+            "spark",
+            VendorRoute::Grok {
+                session_id: session_id.into(),
+                cwd: hub.config.home_override.clone(),
+                tmux_target: Some("spark:grok".into()),
+                tmux_pane: Some("%9".into()),
+            },
+            stamp::now(),
+            Some("grok:spark".into()),
+            None,
+            false,
+        );
+        table.save(Some(&path)).unwrap();
+        crate::discovery::invalidate_route_discovery_cache();
+    };
+
+    // 1) Compact on an empty-ID route records a Placeholder flight on "grok-spark".
+    set_grok_tmux_route("");
+    let compact_empty = CompactEntry::Bulk.call(&hub);
+    assert_eq!(compact_empty["succeeded"], 1, "{compact_empty}");
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        let flight = guard
+            .in_flight
+            .get_for_adapter("grok-spark", Some("grok"))
+            .expect("compact on empty-ID route must record flight on grok-spark");
+        assert!(
+            flight.origin.is_placeholder(),
+            "compact on empty-ID route must record FlightOrigin::Placeholder, got {:?}",
+            flight.origin
+        );
+        assert_eq!(flight.origin.owner_persona(), Some("spark"));
+        assert_eq!(flight.origin.placeholder_first_native(), None);
+    }
+
+    // 2) First concrete native ID arrives with an idle Grok transcript -> reconciles & clears
+    //    the placeholder flight cleanly.
+    set_grok_tmux_route(THREAD);
+    let grok_dir = tmp
+        .path()
+        .join(".grok")
+        .join("sessions")
+        .join("workspace")
+        .join(THREAD);
+    fs::create_dir_all(&grok_dir).unwrap();
+    let jsonl = [
+        json!({
+            "type": "user",
+            "prompt_index": 0,
+            "content": [{"type": "text", "text": "<user_query>\ncompact\n</user_query>"}]
+        })
+        .to_string(),
+        json!({"type": "assistant", "content": "compacted"}).to_string(),
+    ]
+    .join("\n");
+    fs::write(grok_dir.join("chat_history.jsonl"), jsonl).unwrap();
+    let queue_resp = handle_http_request(
+        &hub,
+        &extra_owner_req("GET", "/api/v1/sessions/grok:spark/queue"),
+    );
+    assert_eq!(queue_resp.status, 200, "{:?}", queue_resp.json_value());
+    assert_eq!(
+        queue_resp.json_value().unwrap()["is_busy"],
+        false,
+        "placeholder compact flight must reconcile and clear when first concrete native ID completes"
+    );
+    assert!(!hub.has_in_flight_session("grok-spark"));
+
+    // 3) Re-run compact on empty-ID route -> teardown's placeholder sweep clears it.
+    set_grok_tmux_route("");
+    let compact_again = CompactEntry::Bulk.call(&hub);
+    assert_eq!(compact_again["succeeded"], 1, "{compact_again}");
+    assert!(hub.has_in_flight_session("grok-spark"));
+    hub.clear_placeholder_prompt_queues_for_owner("grok", "spark", true);
+    assert!(
+        !hub.has_in_flight_session("grok-spark"),
+        "placeholder flight from empty-ID compact must clear on teardown sweep"
+    );
+
+    // 4) Non-vacuous control: compacting on a concrete route records a Concrete flight on the
+    //    observed concrete native ID (THREAD), not on "grok-spark".
+    set_grok_tmux_route(THREAD);
+    let compact_concrete = CompactEntry::Bulk.call(&hub);
+    assert_eq!(compact_concrete["succeeded"], 1, "{compact_concrete}");
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        assert!(
+            guard
+                .in_flight
+                .get_for_adapter("grok-spark", Some("grok"))
+                .is_none()
+        );
+        let flight = guard
+            .in_flight
+            .get_for_adapter(THREAD, Some("grok"))
+            .expect("compact on concrete route must record flight on THREAD");
+        assert!(flight.origin.is_concrete());
+        assert_eq!(flight.origin.owner_persona(), Some("spark"));
+    }
+}
