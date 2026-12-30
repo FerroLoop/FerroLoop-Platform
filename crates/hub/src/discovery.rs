@@ -1132,13 +1132,22 @@ pub(crate) fn lookup_one_route_session_with_routes(
     });
     let mut seen = BTreeSet::new();
     let requested = requested.trim();
+    let hosted_query = fl_wire::identity::parse_hosted_identity(requested).ok();
     let persona = ordered.into_iter().find_map(|(persona, entry)| {
         if !entry.explicit && snap.retired_names.contains(&persona.to_ascii_lowercase()) {
             return None;
         }
         let id = route_session_id(persona, &entry.route);
-        (seen.insert(id.clone()) && (id == requested || persona == requested))
-            .then(|| persona.clone())
+        (seen.insert(id.clone())
+            && (id == requested
+                || persona == requested
+                || hosted_query
+                    .as_ref()
+                    .is_some_and(|(vendor, target_persona)| {
+                        entry.route.canonical_vendor().eq_ignore_ascii_case(vendor)
+                            && persona.eq_ignore_ascii_case(target_persona)
+                    })))
+        .then(|| persona.clone())
     })?;
     let session =
         discover_sessions_from_routes(snap, files.home_override, false, &routes, Some(&persona))
@@ -15803,5 +15812,100 @@ not json
             assert_eq!(role, "user", "{peer_sender} wrapped");
             assert_eq!(content, peer_msg, "{peer_sender} wrapped");
         }
+    }
+
+    #[test]
+    fn lookup_one_route_session_matches_hosted_identities_without_cross_vendor_bleed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let primary = tmp.path().join(".cache/agent-bus/routes.json");
+        std::fs::create_dir_all(primary.parent().unwrap()).unwrap();
+
+        let now = stamp::now().unix_millis();
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit_with_meta(
+            "seat",
+            VendorRoute::codex(
+                "73000000-0000-4000-8000-000000000007".into(),
+                Some(tmp.path().to_path_buf()),
+            ),
+            fl_core::at::At::from_unix_millis(now),
+            Some("codex:seat".into()),
+            Some("gen-1".into()),
+            false,
+        );
+        // Lower-priority duplicate pointing at the same native thread ID must stay
+        // deduplicated just like `discover_sessions_from_routes`.
+        routes.upsert(
+            "shadow",
+            VendorRoute::codex(
+                "73000000-0000-4000-8000-000000000007".into(),
+                Some(tmp.path().to_path_buf()),
+            ),
+            fl_core::at::At::from_unix_millis(now.saturating_sub(100)),
+        );
+        routes.upsert_explicit_with_meta(
+            "spark",
+            VendorRoute::Grok {
+                session_id: "grok-native-42".into(),
+                cwd: Some(tmp.path().to_path_buf()),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            fl_core::at::At::from_unix_millis(now.saturating_sub(50)),
+            Some("grok:spark".into()),
+            None,
+            false,
+        );
+        routes.upsert_explicit_with_meta(
+            "lyra",
+            VendorRoute::Muse {
+                session_id: "muse-native-77".into(),
+                cwd: Some(tmp.path().to_path_buf()),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            fl_core::at::At::from_unix_millis(now.saturating_sub(80)),
+            Some("muse:lyra".into()),
+            None,
+            false,
+        );
+        routes.save(Some(&primary)).unwrap();
+
+        let files = RouteFiles::for_home(Some(tmp.path()));
+        note_route_file_scan(files, std::time::Instant::now());
+        let mut snap = DiscoveryStoreSnapshot::default();
+        snap.registered_names.insert("seat".into());
+
+        let (codex, _) =
+            lookup_one_route_session_with_routes(&snap, files, "codex:seat").expect("codex:seat");
+        assert_eq!(codex.id, "73000000-0000-4000-8000-000000000007");
+        assert_eq!(codex.adapter, "codex");
+        assert_eq!(codex.persona.as_deref(), Some("seat"));
+
+        let (codex_case, _) = lookup_one_route_session_with_routes(&snap, files, "Codex:Seat")
+            .expect("case-insensitive Codex:Seat");
+        assert_eq!(codex_case.id, codex.id);
+
+        let (grok, _) =
+            lookup_one_route_session_with_routes(&snap, files, "grok:spark").expect("grok:spark");
+        assert_eq!(grok.id, "grok-native-42");
+        assert_eq!(grok.adapter, "grok");
+
+        let (muse, _) =
+            lookup_one_route_session_with_routes(&snap, files, "muse:lyra").expect("muse:lyra");
+        assert_eq!(muse.id, "muse-native-77");
+        assert_eq!(muse.adapter, "muse");
+
+        // Cross-vendor queries must never match a different vendor's route.
+        assert!(lookup_one_route_session_with_routes(&snap, files, "grok:seat").is_none());
+        assert!(lookup_one_route_session_with_routes(&snap, files, "claude:seat").is_none());
+        assert!(lookup_one_route_session_with_routes(&snap, files, "muse:seat").is_none());
+        assert!(lookup_one_route_session_with_routes(&snap, files, "antigravity:seat").is_none());
+        assert!(lookup_one_route_session_with_routes(&snap, files, "codex:spark").is_none());
+
+        // Deduplicated duplicate thread must match `discover_sessions_from_routes` (excluded).
+        let full = discover_sessions_from_routes(&snap, Some(tmp.path()), false, &routes, None);
+        assert!(!full.iter().any(|s| s.persona.as_deref() == Some("shadow")));
+        assert!(lookup_one_route_session_with_routes(&snap, files, "codex:shadow").is_none());
     }
 }

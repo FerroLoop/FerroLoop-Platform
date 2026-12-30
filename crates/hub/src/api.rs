@@ -5846,7 +5846,9 @@ fn handle_dynamic_api_routes(
                 let mut files = TranscriptReads::default();
                 let (canonical_id, persona) = resolve_session_target_in(&sessions, &session_id);
                 let legacy = exact_codex_legacy_queue_key(state, &sessions, &canonical_id);
-                let transcript_target = if legacy.is_some() {
+                let hosted_resolved = fl_wire::identity::parse_hosted_identity(&session_id).is_ok()
+                    && canonical_id != session_id.trim();
+                let transcript_target = if legacy.is_some() || hosted_resolved {
                     canonical_id.as_str()
                 } else {
                     session_id.as_str()
@@ -5854,12 +5856,7 @@ fn handle_dynamic_api_routes(
                 let resolved_session_id = if legacy.is_some() {
                     Some(canonical_id.as_str())
                 } else {
-                    sessions
-                        .iter()
-                        .find(|session| {
-                            session.id == session_id.trim()
-                                || session.persona.as_deref() == Some(session_id.trim())
-                        })
+                    discovered_session_target(&sessions, session_id.trim())
                         .map(|session| session.id.as_str())
                 };
                 let all_observation = observe_transcript_from_sessions(
@@ -6008,7 +6005,10 @@ fn handle_dynamic_api_routes(
                 let sessions = lookup_sessions(&snap, state.route_files());
                 let (resolved_id, persona) = resolve_session_target_in(&sessions, &session_id);
                 let draft_persona = queue_view_persona(&session_id, persona.as_deref());
-                if let Some(legacy) = exact_codex_legacy_queue_key(state, &sessions, &resolved_id) {
+                if let Some(legacy) = exact_codex_legacy_queue_key(state, &sessions, &resolved_id)
+                    && (is_exact_codex_queue_request(&resolved_id, &legacy, &session_id)
+                        || state.session_queue(&session_id).is_empty())
+                {
                     let turns = transcript_observation_from_sessions(
                         &resolved_id,
                         &sessions,
@@ -6406,6 +6406,17 @@ fn discovered_session_target<'a>(
     if let Some(matched) = sessions
         .iter()
         .find(|s| s.id == trimmed || s.persona.as_deref() == Some(trimmed))
+    {
+        return Some(matched);
+    }
+    if let Ok((vendor, persona)) = fl_wire::identity::parse_hosted_identity(trimmed)
+        && let Some(matched) = sessions.iter().find(|session| {
+            session.adapter.eq_ignore_ascii_case(&vendor)
+                && session
+                    .persona
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(&persona))
+        })
     {
         return Some(matched);
     }
@@ -9129,14 +9140,9 @@ fn handle_post_session_prompt(
         .open_store()
         .map(|store| snapshot_discovery_names(&store))
         .unwrap_or_default();
-    // Discovery indexes persona names, so retain the requested vendor through dispatch.
-    let peer_persona = hosted_identity
-        .as_ref()
-        .filter(|_| !authority.is_owner())
-        .map(|(_, persona)| persona.as_str());
-    let lookup_target = qualified_antigravity_persona
-        .or(peer_persona)
-        .unwrap_or(session_id);
+    // Match hosted `<vendor>:<persona>` identities with strict vendor isolation;
+    // Antigravity keeps its dedicated verified lookup path below.
+    let lookup_target = qualified_antigravity_persona.unwrap_or(session_id);
     let (snap, sessions, one_route, routes) = if claude_binding.is_some() {
         // Transcript lookup can use the pinned native UUID directly. Do not merge
         // passive/legacy route discoveries into this authority path.
@@ -22780,13 +22786,26 @@ mod claude_registration_binding_tests {
         fs::write(&transcript, format!("{user}\n")).unwrap();
         assert!(state.is_session_busy_released(&native));
 
+        let primary = tmp.path().join(".cache/agent-bus/routes.json");
+        let claude = RouteTable::load(Some(&primary)).get("ada").unwrap().clone();
+        let mut codex = claude.clone();
+        codex.route = VendorRoute::Codex {
+            thread_id: native.clone(),
+            cwd: Some(tmp.path().into()),
+        };
+        codex.hosted_id = None;
+        codex.hydration_generation = None;
+        codex.updated_at = stamp::now();
+        write(&primary, &codex);
+
         let request = HttpRequest::new("POST", "/unused")
             .with_json_body(&json!({"prompt":"second", "send_now":!queued}));
-        let submitted = handle_post_session_prompt(&state, &peer, "codex:ada", &request);
-        assert_eq!(submitted.status, 200, "{:?}", submitted.json_value());
         let response = if queued {
+            let submitted = handle_post_session_prompt(&state, &peer, "codex:ada", &request);
+            assert_eq!(submitted.status, 200, "{:?}", submitted.json_value());
             let body = submitted.json_value().unwrap();
             assert_eq!(body["queued"], true, "{body}");
+            write(&primary, &claude);
             handle_post_queued_prompt_send_now(
                 &state,
                 &peer,
@@ -22794,7 +22813,8 @@ mod claude_registration_binding_tests {
                 body["prompt_id"].as_str().unwrap(),
             )
         } else {
-            submitted
+            before_next_prompt_dispatch(move || write(&primary, &claude));
+            handle_post_session_prompt(&state, &peer, "codex:ada", &request)
         };
         assert_eq!(response.status, 200);
         let body = response.json_value().unwrap();
