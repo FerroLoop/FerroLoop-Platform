@@ -6598,7 +6598,7 @@ pub(crate) fn resolve_session_target_in(
     (trimmed.to_string(), Some(trimmed.to_ascii_lowercase()))
 }
 
-fn discovered_session_target<'a>(
+pub(crate) fn discovered_session_target<'a>(
     sessions: &'a [DiscoveredSessionSummary],
     trimmed: &str,
 ) -> Option<&'a DiscoveredSessionSummary> {
@@ -8865,7 +8865,10 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
             let adapter_norm = item
                 .item_adapter()
                 .map(|a| fl_wire::identity::canonical_vendor_id(a).to_ascii_lowercase());
-            let owner_norm = item.item_owner_persona().map(str::to_ascii_lowercase);
+            let owner_norm = item
+                .empty_id_placeholder
+                .then(|| item.item_owner_persona().map(str::to_ascii_lowercase))
+                .flatten();
             if seen_destinations.insert((
                 adapter_norm,
                 canonical.clone(),

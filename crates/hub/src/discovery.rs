@@ -1166,7 +1166,7 @@ pub(crate) fn lookup_one_route_session_with_routes(
         .ok()
         .filter(|(vendor, _)| vendor != agy_route::VENDOR_ID);
     let mut matched_concrete: Option<String> = None;
-    let mut matched_placeholder: Option<String> = None;
+    let mut matched_placeholder: Option<(String, &str, String)> = None;
     for (persona, entry) in ordered {
         if !entry.explicit && snap.retired_names.contains(&persona.to_ascii_lowercase()) {
             continue;
@@ -1189,14 +1189,20 @@ pub(crate) fn lookup_one_route_session_with_routes(
             continue;
         }
         if !is_placeholder {
+            if let Some((_, ph_adapter, ph_id)) = matched_placeholder.as_ref()
+                && !(ph_adapter.eq_ignore_ascii_case(adapter) && ph_id == &id)
+            {
+                continue;
+            }
             matched_concrete = Some(persona.clone());
             break;
         }
         if matched_placeholder.is_none() {
-            matched_placeholder = Some(persona.clone());
+            matched_placeholder = Some((persona.clone(), adapter, id));
         }
     }
-    let persona = matched_concrete.or(matched_placeholder)?;
+    let persona =
+        matched_concrete.or_else(|| matched_placeholder.map(|(persona, _, _)| persona))?;
     let session =
         discover_sessions_from_routes(snap, files.home_override, false, &routes, Some(&persona))
             .into_iter()
@@ -16316,5 +16322,136 @@ not json
         let (by_saved, _) =
             lookup_one_saved_persona_route(&snap, files, "feira").expect("saved persona route");
         assert_eq!(by_saved.id, native);
+    }
+
+    #[test]
+    fn jarvis_766_lookup_one_route_session_matches_full_discovery_for_placeholder_and_colliding_concrete()
+     {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let primary = tmp.path().join(".cache/agent-bus/routes.json");
+        std::fs::create_dir_all(primary.parent().unwrap()).unwrap();
+
+        let now = stamp::now().unix_millis();
+        let mut routes = RouteTable::default();
+        // Newer empty-ID placeholder "ada" (id = "muse-ada") coexisting on the same adapter
+        // with older concrete "lyra" whose native session_id is literally "ada".
+        routes.upsert_explicit_with_meta(
+            "ada",
+            VendorRoute::Muse {
+                session_id: String::new(),
+                cwd: Some(tmp.path().to_path_buf()),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            fl_core::at::At::from_unix_millis(now),
+            Some("muse:ada".into()),
+            None,
+            false,
+        );
+        routes.upsert_explicit_with_meta(
+            "lyra",
+            VendorRoute::Muse {
+                session_id: "ada".into(),
+                cwd: Some(tmp.path().to_path_buf()),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            fl_core::at::At::from_unix_millis(now.saturating_sub(100)),
+            Some("muse:lyra".into()),
+            None,
+            false,
+        );
+        routes.save(Some(&primary)).unwrap();
+
+        let files = RouteFiles::for_home(Some(tmp.path()));
+        note_route_file_scan(files, std::time::Instant::now());
+        let mut snap = DiscoveryStoreSnapshot::default();
+        snap.registered_names.insert("ada".into());
+        snap.registered_names.insert("lyra".into());
+
+        // Non-colliding older concrete "lyra" (id = "ada") must NOT override newer placeholder
+        // "ada" (id = "muse-ada"): lookup_one_route_session_with_routes must match full discovery.
+        let full = discover_sessions_from_routes(&snap, Some(tmp.path()), false, &routes, None);
+        let full_ada = crate::api::discovered_session_target(&full, "ada")
+            .expect("full discovery target for ada");
+        let (one_ada, _) =
+            lookup_one_route_session_with_routes(&snap, files, "ada").expect("one route for ada");
+        assert_eq!(full_ada.persona.as_deref(), Some("ada"));
+        assert_eq!(full_ada.id, "muse-ada");
+        assert_eq!(one_ada.persona, full_ada.persona);
+        assert_eq!(one_ada.id, full_ada.id);
+        assert_eq!(one_ada.adapter, full_ada.adapter);
+
+        // Cross-adapter non-colliding concrete on "muse-ada" (grok) must also NOT override
+        // newer muse placeholder "ada" (muse, "muse-ada").
+        routes.upsert_explicit_with_meta(
+            "spark",
+            VendorRoute::Grok {
+                session_id: "muse-ada".into(),
+                cwd: Some(tmp.path().to_path_buf()),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            fl_core::at::At::from_unix_millis(now.saturating_sub(150)),
+            Some("grok:spark".into()),
+            None,
+            false,
+        );
+        routes.save(Some(&primary)).unwrap();
+        invalidate_route_discovery_cache();
+        note_route_file_scan(files, std::time::Instant::now());
+        snap.registered_names.insert("spark".into());
+
+        let full_xadapter =
+            discover_sessions_from_routes(&snap, Some(tmp.path()), false, &routes, None);
+        let full_x_muse_ada = crate::api::discovered_session_target(&full_xadapter, "muse-ada")
+            .expect("full discovery target for muse-ada");
+        let (one_x_muse_ada, _) = lookup_one_route_session_with_routes(&snap, files, "muse-ada")
+            .expect("one route for muse-ada");
+        assert_eq!(full_x_muse_ada.persona.as_deref(), Some("ada"));
+        assert_eq!(full_x_muse_ada.adapter, "muse");
+        assert_eq!(one_x_muse_ada.persona, full_x_muse_ada.persona);
+        assert_eq!(one_x_muse_ada.id, full_x_muse_ada.id);
+        assert_eq!(one_x_muse_ada.adapter, full_x_muse_ada.adapter);
+
+        // Colliding same-adapter concrete ("muse", "muse-ada") STILL beats placeholder "muse-ada"
+        // in both lookup paths, while bare "ada" still resolves to "ada".
+        routes.upsert_explicit_with_meta(
+            "zeta",
+            VendorRoute::Muse {
+                session_id: "muse-ada".into(),
+                cwd: Some(tmp.path().to_path_buf()),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            fl_core::at::At::from_unix_millis(now.saturating_sub(200)),
+            Some("muse:zeta".into()),
+            None,
+            false,
+        );
+        routes.save(Some(&primary)).unwrap();
+        invalidate_route_discovery_cache();
+        note_route_file_scan(files, std::time::Instant::now());
+        snap.registered_names.insert("zeta".into());
+
+        let full_colliding =
+            discover_sessions_from_routes(&snap, Some(tmp.path()), false, &routes, None);
+        let full_muse_ada = crate::api::discovered_session_target(&full_colliding, "muse-ada")
+            .expect("colliding concrete target for muse-ada");
+        let (one_muse_ada, _) = lookup_one_route_session_with_routes(&snap, files, "muse-ada")
+            .expect("one route colliding concrete for muse-ada");
+        assert_eq!(full_muse_ada.persona.as_deref(), Some("zeta"));
+        assert_eq!(full_muse_ada.id, "muse-ada");
+        assert_eq!(one_muse_ada.persona, full_muse_ada.persona);
+        assert_eq!(one_muse_ada.id, full_muse_ada.id);
+        assert_eq!(one_muse_ada.adapter, full_muse_ada.adapter);
+
+        let full_ada_after = crate::api::discovered_session_target(&full_colliding, "ada")
+            .expect("bare ada still resolves to ada");
+        let (one_ada_after, _) = lookup_one_route_session_with_routes(&snap, files, "ada")
+            .expect("one route bare ada still resolves to ada");
+        assert_eq!(full_ada_after.persona.as_deref(), Some("ada"));
+        assert_eq!(one_ada_after.persona, full_ada_after.persona);
+        assert_eq!(one_ada_after.id, full_ada_after.id);
     }
 }

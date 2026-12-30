@@ -15137,3 +15137,512 @@ fn jarvis_766_colliding_key_queue_isolation_interrupt_and_empty_reset_preserve_o
         );
     }
 }
+
+#[test]
+fn jarvis_766_concrete_persona_change_preserves_fifo_and_fences_on_post_and_drain() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let native_id = "muse-concrete-rename-1";
+
+    let set_single_route = |name: &str, id: &str| {
+        let path = hub.route_files().primary();
+        let mut table = RouteTable::default();
+        table.upsert_explicit_with_meta(
+            name,
+            VendorRoute::Muse {
+                session_id: id.into(),
+                cwd: hub.config.home_override.clone(),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            stamp::now(),
+            Some(format!("muse:{name}")),
+            None,
+            false,
+        );
+        table.save(Some(&path)).unwrap();
+        crate::discovery::invalidate_route_discovery_cache();
+    };
+
+    // 1) Queue a concrete row under persona "alpha" on `native_id`, then clear in-flight,
+    //    write an idle transcript, and re-register the same concrete native session under "beta".
+    set_single_route("alpha", native_id);
+    hub.mark_session_in_flight_from_observation_for_adapter_with_origin(
+        native_id,
+        Some(&[]),
+        Some("muse"),
+        crate::FlightOrigin::concrete(Some("alpha".into())),
+    );
+    let p_alpha = post(&hub, "muse:alpha", false, false);
+    assert_eq!(p_alpha["queued"], true, "{p_alpha}");
+    let alpha_id = p_alpha["prompt_id"].as_str().unwrap().to_owned();
+
+    hub.clear_session_in_flight(native_id);
+    extra_write_idle_muse_transcript(tmp.path(), native_id);
+    set_single_route("beta", native_id);
+
+    // Ordinary POST on "muse:beta" must preserve same-session FIFO and queue behind "alpha"'s
+    // concrete row rather than dispatching directly on the idle session.
+    let _d = api::stub_direct_delivery_success();
+    api::reset_direct_delivery_calls();
+    let p_beta = post(&hub, "muse:beta", false, false);
+    assert_eq!(p_beta["queued"], true, "{p_beta}");
+    assert_eq!(
+        api::direct_delivery_calls(),
+        0,
+        "concrete POST after persona rename must not bypass queued row under previous persona"
+    );
+    let beta_id = p_beta["prompt_id"].as_str().unwrap().to_owned();
+
+    // 2) Refused head under "alpha" must fence "beta"'s row during drain (`seen_destinations`
+    //    must keep one concrete head slot per `(adapter, canonical)` regardless of persona).
+    {
+        let mut guard = hub.prompt_queues.lock().unwrap();
+        let row = guard
+            .queues
+            .get_mut(native_id)
+            .unwrap()
+            .iter_mut()
+            .find(|r| r.id == alpha_id)
+            .unwrap();
+        row.delivery_state = crate::QueuedDeliveryState::Refused;
+        row.delivery_error = Some("refused head".into());
+        assert!(guard.checkpoint());
+    }
+    {
+        let _q = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(
+            api::queued_delivery_calls(),
+            0,
+            "beta's concrete row must not bypass alpha's refused head on the same concrete session"
+        );
+    }
+    let q_after_refused = hub.session_queue(native_id);
+    assert_eq!(q_after_refused.len(), 2);
+    assert_eq!(q_after_refused[0].id, alpha_id);
+    assert_eq!(q_after_refused[1].id, beta_id);
+
+    // Non-vacuous drain control: restoring alpha's row to Pending drains alpha FIRST (1 call),
+    // keeping beta queued until alpha completes.
+    {
+        let mut guard = hub.prompt_queues.lock().unwrap();
+        let row = guard
+            .queues
+            .get_mut(native_id)
+            .unwrap()
+            .iter_mut()
+            .find(|r| r.id == alpha_id)
+            .unwrap();
+        row.delivery_state = crate::QueuedDeliveryState::Pending;
+        row.delivery_error = None;
+        assert!(guard.checkpoint());
+    }
+    {
+        let _q = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(
+            api::queued_delivery_calls(),
+            1,
+            "only FIFO head (alpha) may drain while both concrete rows share one head slot"
+        );
+    }
+    let q_after_first = hub.session_queue(native_id);
+    assert_eq!(q_after_first.len(), 1);
+    assert_eq!(q_after_first[0].id, beta_id);
+
+    // 3) Recovered Unconfirmed row queued under bare native ID persona (`Some(native_id)` as
+    //    produced before route registration) must fence both ordinary POST and drain for "beta".
+    hub.clear_session_in_flight(native_id);
+    assert!(hub.remove_queued_prompt(native_id, &beta_id).is_some());
+    let bare_recovered_id = {
+        let mut guard = hub.prompt_queues.lock().unwrap();
+        let (item, _) = guard
+            .enqueue_direct_prompt(
+                native_id,
+                crate::DirectPromptInput {
+                    queue_target: None,
+                    claude_terminal: false,
+                    claude_binding: None,
+                    intended_vendor: Some("muse".into()),
+                    empty_id_placeholder: false,
+                    pinned_native_session: true,
+                    intended_codex_thread_id: None,
+                    codex_registration: None,
+                    persona: Some(native_id.into()),
+                    prompt: "pre-registration bare-id prompt".into(),
+                    effective_body: "pre-registration bare-id prompt".into(),
+                    by: "owner".into(),
+                    attachments: vec![],
+                },
+                None,
+                None,
+            )
+            .ok()
+            .expect("enqueue bare-id concrete item");
+        let row = guard
+            .queues
+            .get_mut(native_id)
+            .unwrap()
+            .iter_mut()
+            .find(|r| r.id == item.id)
+            .unwrap();
+        row.delivery_state = crate::QueuedDeliveryState::Unconfirmed;
+        row.admitted_current = false;
+        assert!(guard.checkpoint());
+        item.id
+    };
+
+    let fenced_resp = handle_http_request(
+        &hub,
+        &extra_owner_req("POST", "/api/v1/sessions/muse:beta/prompt")
+            .with_json_body(&json!({"prompt": "post after bare-id recovery", "send_now": false})),
+    );
+    assert_eq!(
+        fenced_resp.status,
+        409,
+        "recovered bare-id concrete row must fence ordinary POST after persona registration: {:?}",
+        fenced_resp.json_value()
+    );
+    assert_eq!(
+        fenced_resp.json_value().unwrap()["refusal_reason"],
+        "queue_fenced",
+        "{:?}",
+        fenced_resp.json_value()
+    );
+
+    // Enqueue a pending row for "beta" behind the recovered bare-id row and verify drain refuses
+    // to claim or deliver it.
+    let pending_beta_id = {
+        let mut guard = hub.prompt_queues.lock().unwrap();
+        let (item, _) = guard
+            .enqueue_direct_prompt(
+                native_id,
+                crate::DirectPromptInput {
+                    queue_target: None,
+                    claude_terminal: false,
+                    claude_binding: None,
+                    intended_vendor: Some("muse".into()),
+                    empty_id_placeholder: false,
+                    pinned_native_session: true,
+                    intended_codex_thread_id: None,
+                    codex_registration: None,
+                    persona: Some("beta".into()),
+                    prompt: "pending beta behind recovered bare-id".into(),
+                    effective_body: "pending beta behind recovered bare-id".into(),
+                    by: "owner".into(),
+                    attachments: vec![],
+                },
+                None,
+                None,
+            )
+            .ok()
+            .expect("enqueue pending beta item");
+        item.id
+    };
+    {
+        let _q = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(
+            api::queued_delivery_calls(),
+            0,
+            "drain must not claim beta's concrete item behind recovered bare-id concrete row"
+        );
+    }
+    let remaining = hub.session_queue(native_id);
+    assert_eq!(remaining.len(), 2);
+    assert_eq!(remaining[0].id, bare_recovered_id);
+    assert_eq!(remaining[1].id, pending_beta_id);
+
+    // Non-vacuous control: removing the recovered bare-id row lets beta drain immediately.
+    assert!(
+        hub.remove_queued_prompt(native_id, &bare_recovered_id)
+            .is_some()
+    );
+    {
+        let _q = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(api::queued_delivery_calls(), 1);
+    }
+    assert!(hub.session_queue(native_id).is_empty());
+}
+
+#[test]
+fn jarvis_766_recovered_unconfirmed_lane_checks_concrete_destination_not_persona() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+
+    let register = |name: &str, id: &str| {
+        let path = hub.route_files().primary();
+        let mut table = RouteTable::load(Some(&path));
+        table.upsert_explicit_with_meta(
+            name,
+            VendorRoute::Muse {
+                session_id: id.into(),
+                cwd: hub.config.home_override.clone(),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            stamp::now(),
+            Some(format!("muse:{name}")),
+            None,
+            false,
+        );
+        table.save(Some(&path)).unwrap();
+        crate::discovery::invalidate_route_discovery_cache();
+    };
+
+    // Half (a): Concrete session recovered Unconfirmed row owned by "alpha" still reports
+    // `in_flight_unconfirmed = true` for FlightLane::Concrete when queried under persona "beta".
+    let native_concrete = "muse-concrete-unconfirmed-1";
+    let alpha_recovered_id = {
+        let mut guard = hub.prompt_queues.lock().unwrap();
+        let (item, _) = guard
+            .enqueue_direct_prompt(
+                native_concrete,
+                crate::DirectPromptInput {
+                    queue_target: None,
+                    claude_terminal: false,
+                    claude_binding: None,
+                    intended_vendor: Some("muse".into()),
+                    empty_id_placeholder: false,
+                    pinned_native_session: true,
+                    intended_codex_thread_id: None,
+                    codex_registration: None,
+                    persona: Some("alpha".into()),
+                    prompt: "recovered concrete unconfirmed under alpha".into(),
+                    effective_body: "recovered concrete unconfirmed under alpha".into(),
+                    by: "owner".into(),
+                    attachments: vec![],
+                },
+                None,
+                None,
+            )
+            .ok()
+            .expect("enqueue alpha recovered concrete row");
+        let row = guard
+            .queues
+            .get_mut(native_concrete)
+            .unwrap()
+            .iter_mut()
+            .find(|r| r.id == item.id)
+            .unwrap();
+        row.delivery_state = crate::QueuedDeliveryState::Unconfirmed;
+        row.admitted_current = false;
+        assert!(guard.checkpoint());
+        item.id
+    };
+    assert!(
+        hub.session_in_flight_unconfirmed_for_adapter_in_lane(
+            native_concrete,
+            Some("muse"),
+            crate::FlightLane::Concrete,
+            Some("beta"),
+        ),
+        "concrete recovered Unconfirmed row owned by alpha must remain visible when queried with persona beta"
+    );
+    register("beta", native_concrete);
+    let beta_queue = handle_http_request(
+        &hub,
+        &extra_owner_req("GET", "/api/v1/sessions/muse:beta/queue"),
+    )
+    .json_value()
+    .unwrap();
+    assert_eq!(
+        beta_queue["in_flight_unconfirmed"], true,
+        "GET /muse:beta/queue must surface recovered concrete Unconfirmed state after persona rename: {beta_queue}"
+    );
+    assert!(
+        hub.remove_queued_prompt(native_concrete, &alpha_recovered_id)
+            .is_some()
+    );
+
+    // Half (b): Recovered Unconfirmed row pinned to "native-first" sitting under physical key
+    // "muse-ada" owned by "ada" must report `false` for FlightLane::Concrete on "muse-ada"
+    // with owner_persona = Some("ada") (and false for Placeholder since it is pinned).
+    let pinned_first_id = {
+        let mut guard = hub.prompt_queues.lock().unwrap();
+        let (item, _) = guard
+            .enqueue_direct_prompt(
+                "muse-ada",
+                crate::DirectPromptInput {
+                    queue_target: None,
+                    claude_terminal: false,
+                    claude_binding: None,
+                    intended_vendor: Some("muse".into()),
+                    empty_id_placeholder: false,
+                    pinned_native_session: true,
+                    intended_codex_thread_id: None,
+                    codex_registration: None,
+                    persona: Some("ada".into()),
+                    prompt: "recovered row pinned to native-first".into(),
+                    effective_body: "recovered row pinned to native-first".into(),
+                    by: "owner".into(),
+                    attachments: vec![],
+                },
+                None,
+                None,
+            )
+            .ok()
+            .expect("enqueue row under muse-ada");
+        let row = guard
+            .queues
+            .get_mut("muse-ada")
+            .unwrap()
+            .iter_mut()
+            .find(|r| r.id == item.id)
+            .unwrap();
+        row.pinned_native_id = Some("native-first".into());
+        row.delivery_state = crate::QueuedDeliveryState::Unconfirmed;
+        row.admitted_current = false;
+        assert!(guard.checkpoint());
+        item.id
+    };
+    assert!(
+        !hub.session_in_flight_unconfirmed_for_adapter_in_lane(
+            "muse-ada",
+            Some("muse"),
+            crate::FlightLane::Concrete,
+            Some("ada"),
+        ),
+        "recovered Unconfirmed row pinned to native-first under muse-ada must NOT leak in_flight_unconfirmed onto concrete muse-ada"
+    );
+    assert!(
+        !hub.session_in_flight_unconfirmed_for_adapter_in_lane(
+            "muse-ada",
+            Some("muse"),
+            crate::FlightLane::Placeholder,
+            Some("ada"),
+        ),
+        "pinned recovered row must NOT leak into Placeholder lane either"
+    );
+    register("ada", "muse-ada");
+    let ada_concrete_queue = handle_http_request(
+        &hub,
+        &extra_owner_req("GET", "/api/v1/sessions/muse:ada/queue"),
+    )
+    .json_value()
+    .unwrap();
+    assert_eq!(
+        ada_concrete_queue["in_flight_unconfirmed"], false,
+        "GET /muse:ada/queue on concrete muse-ada must not leak native-first's recovered unconfirmed state: {ada_concrete_queue}"
+    );
+    assert!(
+        hub.remove_queued_prompt("muse-ada", &pinned_first_id)
+            .is_some()
+    );
+
+    // Non-vacuous Codex legacy-prefix control: recovered row under `codex-<uuid>` with
+    // `intended_codex_thread_id = Some(<uuid>)` owned by "alpha" still reports `true` for
+    // FlightLane::Concrete when queried on `codex-<uuid>` with persona "beta".
+    let legacy_key = format!("{}{THREAD}", crate::codex_route::LEGACY_SESSION_ID_PREFIX);
+    {
+        let mut guard = hub.prompt_queues.lock().unwrap();
+        let (item, _) = guard
+            .enqueue_direct_prompt(
+                &legacy_key,
+                crate::DirectPromptInput {
+                    queue_target: None,
+                    claude_terminal: false,
+                    claude_binding: None,
+                    intended_vendor: Some("codex".into()),
+                    empty_id_placeholder: false,
+                    pinned_native_session: true,
+                    intended_codex_thread_id: None,
+                    codex_registration: None,
+                    persona: Some("alpha".into()),
+                    prompt: "codex legacy recovered unconfirmed".into(),
+                    effective_body: "codex legacy recovered unconfirmed".into(),
+                    by: "owner".into(),
+                    attachments: vec![],
+                },
+                None,
+                None,
+            )
+            .ok()
+            .expect("enqueue codex legacy row");
+        let row = guard
+            .queues
+            .get_mut(&legacy_key)
+            .unwrap()
+            .iter_mut()
+            .find(|r| r.id == item.id)
+            .unwrap();
+        row.intended_codex_thread_id = Some(THREAD.into());
+        row.delivery_state = crate::QueuedDeliveryState::Unconfirmed;
+        row.admitted_current = false;
+        assert!(guard.checkpoint());
+    }
+    assert!(
+        hub.session_in_flight_unconfirmed_for_adapter_in_lane(
+            &legacy_key,
+            Some("codex"),
+            crate::FlightLane::Concrete,
+            Some("beta"),
+        ),
+        "codex legacy-prefixed recovered row must still match its legacy queue key across persona rename"
+    );
+
+    // Non-vacuous Placeholder lane control: legacy non-pinned recovered row under "muse-ada"
+    // owned by "ada" matches (Placeholder, Some("ada")) and does NOT match (Placeholder, Some("lyra")).
+    {
+        let mut guard = hub.prompt_queues.lock().unwrap();
+        let (item, _) = guard
+            .enqueue_direct_prompt(
+                "muse-ada",
+                crate::DirectPromptInput {
+                    queue_target: None,
+                    claude_terminal: false,
+                    claude_binding: None,
+                    intended_vendor: Some("muse".into()),
+                    empty_id_placeholder: false,
+                    pinned_native_session: false,
+                    intended_codex_thread_id: None,
+                    codex_registration: None,
+                    persona: Some("ada".into()),
+                    prompt: "legacy non-pinned recovered row".into(),
+                    effective_body: "legacy non-pinned recovered row".into(),
+                    by: "owner".into(),
+                    attachments: vec![],
+                },
+                None,
+                None,
+            )
+            .ok()
+            .expect("enqueue legacy non-pinned row");
+        let row = guard
+            .queues
+            .get_mut("muse-ada")
+            .unwrap()
+            .iter_mut()
+            .find(|r| r.id == item.id)
+            .unwrap();
+        row.delivery_state = crate::QueuedDeliveryState::Unconfirmed;
+        row.admitted_current = false;
+        assert!(guard.checkpoint());
+    }
+    assert!(
+        hub.session_in_flight_unconfirmed_for_adapter_in_lane(
+            "muse-ada",
+            Some("muse"),
+            crate::FlightLane::Placeholder,
+            Some("ada"),
+        ),
+        "legacy non-pinned recovered row must match its owner in Placeholder lane"
+    );
+    assert!(
+        !hub.session_in_flight_unconfirmed_for_adapter_in_lane(
+            "muse-ada",
+            Some("muse"),
+            crate::FlightLane::Placeholder,
+            Some("lyra"),
+        ),
+        "legacy non-pinned recovered row must not match a different persona in Placeholder lane"
+    );
+}

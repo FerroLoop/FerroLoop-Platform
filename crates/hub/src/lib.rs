@@ -1891,7 +1891,8 @@ impl PromptQueueState {
         }
         let target_persona = target_persona.map(str::trim).filter(|p| !p.is_empty());
         let item_persona = item.item_owner_persona();
-        if let (Some(ip), Some(tp)) = (item_persona, target_persona)
+        if (target_is_empty_id_placeholder || item.empty_id_placeholder)
+            && let (Some(ip), Some(tp)) = (item_persona, target_persona)
             && !ip.eq_ignore_ascii_case(tp)
         {
             return false;
@@ -5816,14 +5817,29 @@ impl HubState {
                     return false;
                 }
                 let item_lane = FlightLane::for_placeholder(item.empty_id_placeholder);
-                let legacy_non_pinned = !item.empty_id_placeholder && !item.pinned_native_session;
-                let lane_matches = item_lane == target_lane
-                    || (target_lane == FlightLane::Placeholder && legacy_non_pinned);
-                let persona_matches = match (owner_persona, item.item_owner_persona()) {
-                    (Some(want), Some(actual)) => want.eq_ignore_ascii_case(actual),
-                    _ => true,
-                };
-                lane_matches && persona_matches
+                match target_lane {
+                    FlightLane::Concrete => {
+                        item_lane == FlightLane::Concrete
+                            && item.explicit_pinned_destination().is_none_or(|dest| {
+                                dest == session_id
+                                    || (item.intended_codex_thread_id.as_deref() == Some(dest)
+                                        && session_id
+                                            .strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)
+                                            == Some(dest))
+                            })
+                    }
+                    FlightLane::Placeholder => {
+                        let legacy_non_pinned = !item.empty_id_placeholder
+                            && item.explicit_pinned_destination().is_none();
+                        let lane_matches =
+                            item_lane == FlightLane::Placeholder || legacy_non_pinned;
+                        let persona_matches = match (owner_persona, item.item_owner_persona()) {
+                            (Some(want), Some(actual)) => want.eq_ignore_ascii_case(actual),
+                            _ => true,
+                        };
+                        lane_matches && persona_matches
+                    }
+                }
             })
         }) || queues
             .in_flight
