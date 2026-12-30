@@ -2216,7 +2216,7 @@ fn deliver_to_agy_route(
     // A reset shares this conversation lock through rewind and hold finalization.
     // Guardless reforge is sent from inside that reset and already owns its lock.
     let _native_control = guard
-        .map(|_| crate::runtime_context::try_lock_native_control(conversation_id))
+        .map(|_| crate::runtime_context::try_acquire_native_control(conversation_id))
         .transpose()
         .map_err(|_| WirePushError::NativeControlInboxOnly)?;
     let armed = arm_native_submission(guard)?;
@@ -16472,7 +16472,7 @@ mod tests {
         enable_guard_for_test(&store, &busy_receipt);
         let _home_scope = crate::runtime_context::pin_vendor_home(tmp.path());
         let native_lock =
-            crate::runtime_context::try_lock_native_control("other-conversation").unwrap();
+            crate::runtime_context::try_acquire_native_control("other-conversation").unwrap();
         assert!(
             push_to_route_for_receipt(
                 || Ok(&store),
