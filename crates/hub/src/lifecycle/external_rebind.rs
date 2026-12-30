@@ -1473,6 +1473,8 @@ mod tests {
                         claude_terminal: false,
                         claude_binding: None,
                         intended_vendor: Some(codex_route::VENDOR_ID.into()),
+                        empty_id_placeholder: false,
+                        pinned_native_session: false,
                         intended_codex_thread_id: Some(if key == NEW { NEW } else { OLD }.into()),
                         codex_registration: None,
                         persona: Some(PERSONA.into()),

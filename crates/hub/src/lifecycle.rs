@@ -7516,9 +7516,18 @@ fn route_in(
     routes: &RouteTable,
     persona: Option<&str>,
     fallback_session_id: &str,
+    preferred_vendor: Option<&str>,
 ) -> Option<VendorRoute> {
     let lookup_key = persona.unwrap_or(fallback_session_id);
     if let Some(entry) = routes.get(lookup_key) {
+        return Some(entry.route.clone());
+    }
+    if let Some(vendor) = preferred_vendor
+        && let Some(entry) = routes.entries.values().find(|e| {
+            e.route.canonical_vendor().eq_ignore_ascii_case(vendor)
+                && e.route.matches_session_id(fallback_session_id)
+        })
+    {
         return Some(entry.route.clone());
     }
     routes
@@ -7575,6 +7584,13 @@ pub(crate) struct RouteQuery<'a> {
     /// resolved one. A saved route that names another session is stale: the persona opened a new
     /// conversation or thread after the route was saved, and the old one still accepts input.
     pub(crate) session_id: Option<&'a str>,
+    /// `true` only when the target originally resolved from a live empty-id Grok, Muse, or
+    /// HostCli route whose `{vendor}-{persona}` placeholder may match that empty-id route or
+    /// its first transcript on the same vendor.
+    pub(crate) allow_empty_id_placeholder: bool,
+    /// Optional vendor hint used to disambiguate fallback-by-session-id lookups when multiple
+    /// adapters share the same native session id.
+    pub(crate) preferred_vendor: Option<&'a str>,
 }
 
 impl<'a> RouteQuery<'a> {
@@ -7584,18 +7600,81 @@ impl<'a> RouteQuery<'a> {
             persona: Some(persona),
             fallback_session_id,
             session_id: None,
+            allow_empty_id_placeholder: false,
+            preferred_vendor: None,
         }
     }
 }
 
+/// `true` when `session_id` (trimmed) equals `{vendor}-{persona}` (ASCII case-insensitive on
+/// both `vendor` and `persona`), matching the placeholder synthesized by
+/// `discovery::route_session_id` for live empty-id routes, or hosted identity `{vendor}:{persona}`
+/// (matching prepare-handshake queues created before a concrete native ID exists).
+pub(crate) fn matches_route_placeholder(
+    vendor: &str,
+    persona: Option<&str>,
+    session_id: &str,
+) -> bool {
+    let vendor = canonical_vendor_id(vendor.trim());
+    let Some(persona) = persona.map(str::trim).filter(|p| !p.is_empty()) else {
+        return false;
+    };
+    if vendor.is_empty() {
+        return false;
+    }
+    let trimmed = session_id.trim();
+    if fl_wire::identity::parse_hosted_identity(trimmed)
+        .ok()
+        .is_some_and(|(v, p)| v.eq_ignore_ascii_case(vendor) && p.eq_ignore_ascii_case(persona))
+    {
+        return true;
+    }
+    let Some(split_at) = trimmed.len().checked_sub(persona.len() + 1) else {
+        return false;
+    };
+    if split_at == 0 || !trimmed.is_char_boundary(split_at) {
+        return false;
+    }
+    let (prefix, rest) = trimmed.split_at(split_at);
+    let Some(suffix) = rest.strip_prefix('-') else {
+        return false;
+    };
+    suffix.eq_ignore_ascii_case(persona) && prefix.eq_ignore_ascii_case(vendor)
+}
+
+/// `true` when `route` is a live empty-id Grok, Muse, or HostCli route.
+pub(crate) fn is_empty_id_placeholder_route(route: &VendorRoute) -> bool {
+    matches!(
+        route,
+        VendorRoute::Grok { session_id, .. }
+            | VendorRoute::Muse { session_id, .. }
+            | VendorRoute::HostCli { session_id, .. }
+            if session_id.trim().is_empty()
+    )
+}
+
 /// `false` when `route` names a vendor session other than `session_id`. A route that names no
-/// session (a webhook route, a Claude route with no session id) serves any.
-fn route_serves_session(route: &VendorRoute, session_id: &str) -> bool {
+/// session (a webhook route, a Claude route with no session id) serves any; a Grok, Muse, or
+/// HostCli route also serves its own persona-matched `{vendor}-{persona}` discovery placeholder
+/// ONLY when `allow_empty_id_placeholder` is `true` (covering live empty-id routes and
+/// first-transcript arrival on the same vendor, without allowing concrete native IDs to swap).
+pub(crate) fn route_serves_session(
+    route: &VendorRoute,
+    persona: Option<&str>,
+    session_id: &str,
+    allow_empty_id_placeholder: bool,
+) -> bool {
     match route {
         VendorRoute::Webhook { .. } => true,
         VendorRoute::Claude {
             session_id: own, ..
         } if own.trim().is_empty() => true,
+        VendorRoute::Grok { .. } | VendorRoute::Muse { .. } | VendorRoute::HostCli { .. }
+            if allow_empty_id_placeholder
+                && matches_route_placeholder(route.canonical_vendor(), persona, session_id) =>
+        {
+            true
+        }
         _ => route.matches_session_id(session_id),
     }
 }
@@ -7635,13 +7714,18 @@ pub(crate) fn lookup_saved_route(
     if !crate::discovery::saved_routes_fresh(files, Instant::now()) {
         return None;
     }
-    route_in(&files.load(), query.persona, query.fallback_session_id)
-        .filter(|route| {
-            query
-                .session_id
-                .is_none_or(|id| route_serves_session(route, id))
+    route_in(
+        &files.load(),
+        query.persona,
+        query.fallback_session_id,
+        query.preferred_vendor,
+    )
+    .filter(|route| {
+        query.session_id.is_none_or(|id| {
+            route_serves_session(route, query.persona, id, query.allow_empty_id_placeholder)
         })
-        .filter(|route| route_looks_live(route, files.home_override))
+    })
+    .filter(|route| route_looks_live(route, files.home_override))
 }
 
 /// Select a reset route without saving discovery or invalidating its cache. Unsupported saved
@@ -7654,22 +7738,32 @@ pub(crate) fn lookup_reset_route_read_only(
 ) -> Option<VendorRoute> {
     let saved = files.load();
     let serves_query = |route: &VendorRoute| {
-        query
-            .session_id
-            .is_none_or(|id| route_serves_session(route, id))
+        query.session_id.is_none_or(|id| {
+            route_serves_session(route, query.persona, id, query.allow_empty_id_placeholder)
+        })
     };
-    if let Some(route) = route_in(&saved, query.persona, query.fallback_session_id)
-        && (fl_wire::dispatcher::preflight_session_reset(&route).is_err()
-            || (crate::discovery::saved_routes_fresh(files, Instant::now())
-                && serves_query(&route)
-                && route_looks_live(&route, files.home_override)))
+    if let Some(route) = route_in(
+        &saved,
+        query.persona,
+        query.fallback_session_id,
+        query.preferred_vendor,
+    ) && (fl_wire::dispatcher::preflight_session_reset(&route).is_err()
+        || (crate::discovery::saved_routes_fresh(files, Instant::now())
+            && serves_query(&route)
+            && route_looks_live(&route, files.home_override)))
     {
         return Some(route);
     }
     let scanned = crate::discovery::scan_route_table(files);
     // Like lookup_route's rescan path, let dispatch report transport failures (502). Only
     // the resolved session identity is a selection constraint on the freshly scanned route.
-    route_in(&scanned, query.persona, query.fallback_session_id).filter(serves_query)
+    route_in(
+        &scanned,
+        query.persona,
+        query.fallback_session_id,
+        query.preferred_vendor,
+    )
+    .filter(serves_query)
 }
 
 /// Scan the host for the session's route (never from the shared scan cache), save what the scan
@@ -7685,12 +7779,26 @@ pub(crate) enum RouteScan {
 }
 
 impl RouteScan {
-    fn rescan(self, files: RouteFiles<'_>, query: RouteQuery<'_>) -> Option<VendorRoute> {
-        let scanned = match self {
+    fn scan_table(self, files: RouteFiles<'_>) -> RouteTable {
+        match self {
             Self::Persist => crate::discovery::scan_and_save_route_table(files),
             Self::ReadOnly => crate::discovery::scan_route_table(files),
-        };
-        route_in(&scanned, query.persona, query.fallback_session_id)
+        }
+    }
+
+    fn rescan(self, files: RouteFiles<'_>, query: RouteQuery<'_>) -> Option<VendorRoute> {
+        let scanned = self.scan_table(files);
+        route_in(
+            &scanned,
+            query.persona,
+            query.fallback_session_id,
+            query.preferred_vendor,
+        )
+        .filter(|route| {
+            query.session_id.is_none_or(|id| {
+                route_serves_session(route, query.persona, id, query.allow_empty_id_placeholder)
+            })
+        })
     }
 }
 
@@ -7794,29 +7902,135 @@ pub(crate) fn dispatch_with_rediscovery_typed<T>(
     dispatch_with_route_scan(files, query, RouteScan::Persist, send)
 }
 
+pub(crate) struct ObservedRouteDispatch<T> {
+    pub(crate) result: Option<Result<T, PushError>>,
+    pub(crate) observed_saved_native: Option<String>,
+}
+
+pub(crate) fn dispatch_with_rediscovery_observing<T>(
+    files: RouteFiles<'_>,
+    query: RouteQuery<'_>,
+    send: impl FnMut(&VendorRoute) -> Result<T, PushError>,
+) -> ObservedRouteDispatch<T> {
+    let (result, observed_saved_native) =
+        dispatch_with_route_scan_inner(files, query, RouteScan::Persist, send);
+    ObservedRouteDispatch {
+        result,
+        observed_saved_native,
+    }
+}
+
 pub(crate) fn dispatch_with_route_scan<T>(
     files: RouteFiles<'_>,
     query: RouteQuery<'_>,
     scan: RouteScan,
-    mut send: impl FnMut(&VendorRoute) -> Result<T, PushError>,
+    send: impl FnMut(&VendorRoute) -> Result<T, PushError>,
 ) -> Option<Result<T, PushError>> {
-    let rescan = || scan.rescan(files, query);
-    let (route, from_saved) = match lookup_route_with_scan(files, query, scan)? {
-        RouteLookup::Saved(saved) if undeliverable(&saved).is_some() => {
-            (rescan().unwrap_or(saved), false)
-        }
-        RouteLookup::Saved(saved) => (saved, true),
-        RouteLookup::Scanned(scanned) => (scanned, false),
+    dispatch_with_route_scan_inner(files, query, scan, send).0
+}
+
+fn dispatch_with_route_scan_inner<T>(
+    files: RouteFiles<'_>,
+    query: RouteQuery<'_>,
+    scan: RouteScan,
+    mut send: impl FnMut(&VendorRoute) -> Result<T, PushError>,
+) -> (Option<Result<T, PushError>>, Option<String>) {
+    let Some(lookup) = lookup_route_with_scan(files, query, scan) else {
+        return (None, None);
     };
-    Some(match send(&route) {
+    let (route, from_saved, observed_saved) = match lookup {
+        RouteLookup::Saved(saved) if undeliverable(&saved).is_some() => {
+            let observed_saved = if query.allow_empty_id_placeholder
+                && let Some((_, native_id)) = saved.session_identity()
+                && query
+                    .preferred_vendor
+                    .is_none_or(|vendor| saved.canonical_vendor().eq_ignore_ascii_case(vendor))
+            {
+                Some(native_id.to_owned())
+            } else {
+                None
+            };
+            let rescan_query = if let Some(native_id) = observed_saved.as_deref() {
+                RouteQuery {
+                    session_id: Some(native_id),
+                    allow_empty_id_placeholder: false,
+                    ..query
+                }
+            } else {
+                query
+            };
+            let scanned_table = scan.scan_table(files);
+            let scanned_route = route_in(
+                &scanned_table,
+                rescan_query.persona,
+                rescan_query.fallback_session_id,
+                rescan_query.preferred_vendor,
+            );
+            match scanned_route {
+                Some(fresh)
+                    if rescan_query.session_id.is_none_or(|id| {
+                        route_serves_session(
+                            &fresh,
+                            rescan_query.persona,
+                            id,
+                            rescan_query.allow_empty_id_placeholder,
+                        )
+                    }) =>
+                {
+                    (fresh, false, observed_saved)
+                }
+                Some(other)
+                    if rescan_query.session_id.is_some()
+                        && saved.session_identity().is_some()
+                        && other.session_identity().is_some() =>
+                {
+                    return (None, observed_saved);
+                }
+                _ => (saved, false, observed_saved),
+            }
+        }
+        RouteLookup::Saved(saved) => (saved, true, None),
+        RouteLookup::Scanned(scanned) => (scanned, false, None),
+    };
+    let result = match send(&route) {
         Err(PushError::NotConnected(refused)) if from_saved => {
-            match rescan().filter(|fresh| *fresh != route) {
-                Some(fresh) => send(&fresh),
-                None => Err(PushError::NotConnected(refused)),
+            let scanned_table = scan.scan_table(files);
+            let scanned_route = route_in(
+                &scanned_table,
+                query.persona,
+                query.fallback_session_id,
+                query.preferred_vendor,
+            );
+            match scanned_route {
+                Some(fresh)
+                    if query.session_id.is_none_or(|id| {
+                        route_serves_session(
+                            &fresh,
+                            query.persona,
+                            id,
+                            query.allow_empty_id_placeholder,
+                        )
+                    }) =>
+                {
+                    if fresh != route {
+                        send(&fresh)
+                    } else {
+                        Err(PushError::NotConnected(refused))
+                    }
+                }
+                Some(other)
+                    if query.session_id.is_some()
+                        && route.session_identity().is_some()
+                        && other.session_identity().is_some() =>
+                {
+                    return (None, observed_saved);
+                }
+                _ => Err(PushError::NotConnected(refused)),
             }
         }
         sent => sent,
-    })
+    };
+    (Some(result), observed_saved)
 }
 
 pub(crate) fn dispatch_with_rediscovery<T>(
@@ -10568,6 +10782,10 @@ where
     reconcile_dead_hosted_sessions_with_launch_guard(store_guard, reopen_store, env, by, None)
 }
 
+fn is_dead_reconcile_candidate(record: &HostedSessionRecord) -> bool {
+    record.status.eq_ignore_ascii_case(STATUS_RUNNING) && vendor_has_runtime(&record.vendor)
+}
+
 fn reconcile_dead_hosted_sessions_with_launch_guard<S, G, F>(
     store_guard: G,
     mut reopen_store: F,
@@ -10582,7 +10800,7 @@ where
 {
     let records = list_hosted_sessions(&*store_guard)?;
     drop(store_guard);
-    for candidate in records {
+    for candidate in records.into_iter().filter(is_dead_reconcile_candidate) {
         with_background_lifecycle_fence(env, &candidate, "dead-reconcile", |env| {
             let guard = reopen_store()?;
             let _launch = launch_guard.map(|protect| protect(&*guard)).transpose()?;
@@ -10616,7 +10834,7 @@ fn reconcile_dead_hosted_session_fenced<S: StateStore>(
     mut record: HostedSessionRecord,
     by: &str,
 ) -> Result<(), LifecycleError> {
-    if !record.status.eq_ignore_ascii_case(STATUS_RUNNING) || !vendor_has_runtime(&record.vendor) {
+    if !is_dead_reconcile_candidate(&record) {
         return Ok(());
     }
     let mut respawn_state = load_hosted_respawn_state(store, &record.session_id)?;
@@ -12991,6 +13209,21 @@ fn confirm_codex_startup<S: StateStore + AgentRegistry, G: std::ops::Deref<Targe
     });
 }
 
+fn is_auto_respawn_candidate(record: &HostedSessionRecord) -> bool {
+    record.hosted
+        && vendor_has_runtime(&record.vendor)
+        && record.status.eq_ignore_ascii_case(STATUS_STOPPED)
+        && record.restart_policy.eq_ignore_ascii_case("on-failure")
+        && matches!(
+            record.stop_reason.as_deref(),
+            Some(
+                STOP_REASON_RUNTIME_GONE
+                    | STOP_REASON_CRASH_LOOP
+                    | STOP_REASON_PREREQUISITE_UNAVAILABLE
+            )
+        )
+}
+
 fn reconcile_and_respawn_with_launch_guard<S, G, F>(
     store_guard: G,
     mut reopen_store: F,
@@ -13023,7 +13256,7 @@ where
     for record in candidates {
         confirm_codex_startup(&mut reopen_store, env, &record, launch_guard);
         // Startup confirmation only observes an existing runtime. Recovery below can launch one.
-        if auto_respawn == AutoRespawn::Paused {
+        if auto_respawn == AutoRespawn::Paused || !is_auto_respawn_candidate(&record) {
             continue;
         }
         with_background_lifecycle_fence(env, &record, "auto-respawn", |env| {
@@ -13033,19 +13266,7 @@ where
             else {
                 return Ok(());
             };
-            if !fresh.hosted
-                || !vendor_has_runtime(&fresh.vendor)
-                || !fresh.status.eq_ignore_ascii_case(STATUS_STOPPED)
-                || !fresh.restart_policy.eq_ignore_ascii_case("on-failure")
-                || !matches!(
-                    fresh.stop_reason.as_deref(),
-                    Some(
-                        STOP_REASON_RUNTIME_GONE
-                            | STOP_REASON_CRASH_LOOP
-                            | STOP_REASON_PREREQUISITE_UNAVAILABLE
-                    )
-                )
-            {
+            if !is_auto_respawn_candidate(&fresh) {
                 return Ok(());
             }
             if guard
@@ -13332,6 +13553,10 @@ where
     reconcile_running_session_pids_with_launch_guard(store_guard, reopen_store, env, None)
 }
 
+fn is_pid_reconcile_candidate(record: &HostedSessionRecord) -> bool {
+    record.status.eq_ignore_ascii_case(STATUS_RUNNING)
+}
+
 fn reconcile_running_session_pids_with_launch_guard<S, G, F>(
     store_guard: G,
     mut reopen_store: F,
@@ -13346,7 +13571,7 @@ where
     let records = list_hosted_sessions(&*store_guard)?;
     drop(store_guard);
     let mut updated = 0;
-    for candidate in records {
+    for candidate in records.into_iter().filter(is_pid_reconcile_candidate) {
         updated += with_background_lifecycle_fence(env, &candidate, "pid-reconcile", |env| {
             let guard = reopen_store()?;
             let _launch = launch_guard.map(|protect| protect(&*guard)).transpose()?;
@@ -13366,7 +13591,7 @@ fn reconcile_running_session_pid_fenced<S: StateStore>(
     env: &LifecycleEnv<'_>,
     mut record: HostedSessionRecord,
 ) -> Result<usize, LifecycleError> {
-    if !record.status.eq_ignore_ascii_case(STATUS_RUNNING) {
+    if !is_pid_reconcile_candidate(&record) {
         return Ok(0);
     }
     load_hosted_respawn_state(store, &record.session_id)?;
@@ -14572,18 +14797,18 @@ mod tests {
             routes.upsert("saved-persona", route.clone(), At::from_unix_millis(1));
             for &(query, matches, serves) in cases {
                 assert_eq!(
-                    route_in(&routes, None, query).as_ref(),
+                    route_in(&routes, None, query, None).as_ref(),
                     matches.then_some(&route),
                     "lookup of {query:?} on {route:?}",
                 );
                 assert_eq!(
-                    route_serves_session(&route, query),
+                    route_serves_session(&route, None, query, false),
                     serves,
                     "session guard for {query:?} on {route:?}",
                 );
             }
             assert_eq!(
-                route_in(&routes, Some("saved-persona"), "another-session"),
+                route_in(&routes, Some("saved-persona"), "another-session", None),
                 Some(route),
             );
         }
@@ -14690,6 +14915,161 @@ mod tests {
             },
             &[("", false, true), ("webhook-Native", false, true)],
         );
+    }
+
+    #[test]
+    fn route_serves_session_matches_only_own_vendor_placeholder_for_grok_muse_hostcli() {
+        let grok_empty = VendorRoute::Grok {
+            session_id: String::new(),
+            cwd: None,
+            tmux_target: None,
+            tmux_pane: None,
+        };
+        let grok_first = VendorRoute::Grok {
+            session_id: "first-transcript-1".into(),
+            cwd: None,
+            tmux_target: None,
+            tmux_pane: None,
+        };
+        let muse_empty = VendorRoute::Muse {
+            session_id: String::new(),
+            cwd: None,
+            tmux_target: None,
+            tmux_pane: None,
+        };
+        let host_cli_custom = VendorRoute::HostCli {
+            vendor: "custom_cli".into(),
+            session_id: String::new(),
+            cwd: None,
+            tmux_target: None,
+            tmux_pane: None,
+        };
+        let host_cli_other = VendorRoute::HostCli {
+            vendor: "other_cli".into(),
+            session_id: String::new(),
+            cwd: None,
+            tmux_target: None,
+            tmux_pane: None,
+        };
+        let claude_other = VendorRoute::Claude {
+            pid: 1,
+            session_id: "claude-native-2".into(),
+            socket_path: "/fixture.sock".into(),
+            key_path: None,
+        };
+        let claude_named = VendorRoute::Claude {
+            pid: 1,
+            session_id: "claude-ada".into(),
+            socket_path: "/fixture.sock".into(),
+            key_path: None,
+        };
+
+        assert!(route_serves_session(
+            &grok_empty,
+            Some("spark"),
+            "grok-spark",
+            true
+        ));
+        assert!(route_serves_session(
+            &grok_empty,
+            Some("Spark"),
+            "GROK-spark",
+            true
+        ));
+        assert!(route_serves_session(
+            &grok_first,
+            Some("spark"),
+            "grok-spark",
+            true
+        ));
+        assert!(route_serves_session(
+            &muse_empty,
+            Some("ada"),
+            "muse-ada",
+            true
+        ));
+        assert!(route_serves_session(
+            &host_cli_custom,
+            Some("vega"),
+            "custom_cli-vega",
+            true
+        ));
+
+        // When allow_empty_id_placeholder is false, concrete `{vendor}-{persona}` IDs do NOT
+        // match a different session id or an empty-id route.
+        assert!(!route_serves_session(
+            &grok_first,
+            Some("spark"),
+            "grok-spark",
+            false
+        ));
+        assert!(!route_serves_session(
+            &grok_empty,
+            Some("spark"),
+            "grok-spark",
+            false
+        ));
+        assert!(!route_serves_session(
+            &muse_empty,
+            Some("ada"),
+            "muse-ada",
+            false
+        ));
+
+        // Cross-vendor placeholders are rejected on every vendor even when allowed.
+        assert!(!route_serves_session(
+            &muse_empty,
+            Some("spark"),
+            "grok-spark",
+            true
+        ));
+        assert!(!route_serves_session(
+            &grok_empty,
+            Some("ada"),
+            "muse-ada",
+            true
+        ));
+        assert!(!route_serves_session(
+            &host_cli_other,
+            Some("vega"),
+            "custom_cli-vega",
+            true
+        ));
+
+        // Concrete `{slug}-{persona}` native IDs are never treated as placeholders.
+        assert!(!route_serves_session(
+            &grok_first,
+            Some("spark"),
+            "session-spark",
+            true
+        ));
+        assert!(!route_serves_session(
+            &muse_empty,
+            Some("ada"),
+            "thread-ada",
+            true
+        ));
+        assert!(!route_serves_session(
+            &claude_other,
+            Some("ada"),
+            "claude-ada",
+            true
+        ));
+        assert!(route_serves_session(
+            &claude_named,
+            Some("ada"),
+            "claude-ada",
+            false
+        ));
+
+        // Without persona, placeholders never match.
+        assert!(!route_serves_session(&grok_empty, None, "grok-spark", true));
+        assert!(!route_serves_session(
+            &grok_empty,
+            Some(""),
+            "grok-spark",
+            true
+        ));
     }
 
     #[test]
@@ -16908,8 +17288,9 @@ mod tests {
             let mut injected_revision_count = None;
             let mut reopen = || {
                 reopens += 1;
-                // Auto first performs dead reconciliation, then lists respawn candidates.
-                let selected = if operation == "auto" { 3 } else { 1 };
+                // Auto skips the stopped record during dead reconciliation, lists respawn
+                // candidates (reopen 1), then reopens under the persona fence (reopen 2).
+                let selected = if operation == "auto" { 2 } else { 1 };
                 if reopens == selected {
                     assert!(
                         matches!(
@@ -28887,7 +29268,7 @@ mod tests {
             || {
                 let call = reopen_calls.get() + 1;
                 reopen_calls.set(call);
-                if call == 3 {
+                if call == 2 {
                     assert!(
                         manual_after_snapshot.get(),
                         "manual restart followed candidate snapshot"
@@ -28902,7 +29283,7 @@ mod tests {
                     fenced_reread_seen.set(true);
                 }
                 let guard = state.open_store().map_err(LifecycleError::from)?;
-                let after_drop: Option<Box<dyn FnOnce() + '_>> = if call == 2 {
+                let after_drop: Option<Box<dyn FnOnce() + '_>> = if call == 1 {
                     Some(Box::new(|| {
                         // Both the store and any auto lifecycle ownership must be absent.
                         drop(
@@ -32523,6 +32904,335 @@ mod tests {
                 !serde_json::from_value::<RestartResponse>(old)
                     .unwrap()
                     .runtime_live
+            );
+        }
+    }
+
+    fn seed_sentinel_fence(env: &LifecycleEnv<'_>, persona: &str) -> Vec<PathBuf> {
+        let fence = lock::LifecycleFence::acquire(env, persona, "sentinel").unwrap();
+        fence.paths().to_vec()
+    }
+
+    fn assert_fence_operation(paths: &[PathBuf], expected_op: &str, context: &str) {
+        assert!(!paths.is_empty(), "{context}: expected lock paths");
+        for path in paths {
+            let raw = std::fs::read_to_string(path).unwrap();
+            assert!(
+                raw.contains(&format!("\"operation\":\"{expected_op}\"")),
+                "{context}: expected operation `{expected_op}` in {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn reconcile_dead_hosted_sessions_skips_non_candidates_before_fence_and_reopen() {
+        let _reset = RecoveryFixtureReset;
+        let home = TempDir::new().unwrap();
+        let store = MemStore::default();
+        let fake = FakeRuntime::default();
+        let env = fake.env(home.path());
+
+        let decomm = hosted_record("claude", "dr-decomm", STATUS_DECOMMISSIONED, false);
+        let stopped = hosted_record("claude", "dr-stop", STATUS_STOPPED, false);
+        let non_runtime = hosted_record("openai-api", "dr-http", STATUS_RUNNING, false);
+        assert!(!vendor_has_runtime(&non_runtime.vendor));
+        let running = hosted_record("claude", "dr-run", STATUS_RUNNING, true);
+
+        for rec in [&decomm, &stopped, &non_runtime, &running] {
+            persist_hosted_session(&store, rec, "test").unwrap();
+        }
+        fake.presence_of
+            .borrow_mut()
+            .insert(running.tmux_target.clone().unwrap(), RuntimePresence::Gone);
+
+        let decomm_paths = seed_sentinel_fence(&env, &decomm.persona);
+        let stopped_paths = seed_sentinel_fence(&env, &stopped.persona);
+        let non_runtime_paths = seed_sentinel_fence(&env, &non_runtime.persona);
+        let running_paths = seed_sentinel_fence(&env, &running.persona);
+
+        let reopen_calls = std::cell::Cell::new(0usize);
+        TEST_DEAD_STREAK_MIN_SPACING_MS.with(|v| v.set(Some(0)));
+        for _ in 0..2 {
+            reconcile_dead_hosted_sessions_with_store(
+                &store,
+                || {
+                    reopen_calls.set(reopen_calls.get() + 1);
+                    Ok(&store)
+                },
+                &env,
+                "owner",
+            )
+            .unwrap();
+        }
+        TEST_DEAD_STREAK_MIN_SPACING_MS.with(|v| v.set(None));
+
+        assert_eq!(
+            reopen_calls.get(),
+            2,
+            "only the single running runtime candidate should reopen the store across two ticks"
+        );
+        assert_fence_operation(&decomm_paths, "sentinel", "decommissioned skipped");
+        assert_fence_operation(&stopped_paths, "sentinel", "stopped skipped");
+        assert_fence_operation(&non_runtime_paths, "sentinel", "non-runtime skipped");
+        assert_fence_operation(&running_paths, "dead-reconcile", "running reconciled");
+
+        let reconciled = get_hosted_session_by_id(&store, &running.session_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reconciled.status, STATUS_STOPPED);
+        assert_eq!(
+            reconciled.stop_reason.as_deref(),
+            Some(STOP_REASON_RUNTIME_GONE)
+        );
+        assert_eq!(
+            *fake.presence_calls.borrow(),
+            vec![
+                running.tmux_target.clone().unwrap(),
+                running.tmux_target.clone().unwrap()
+            ]
+        );
+
+        // Directly holding a LifecycleFence on skipped personas must not trigger deferral or reopens.
+        let _held_decomm = lock::LifecycleFence::acquire(&env, &decomm.persona, "holder").unwrap();
+        let _held_stopped =
+            lock::LifecycleFence::acquire(&env, &stopped.persona, "holder").unwrap();
+        let _held_http =
+            lock::LifecycleFence::acquire(&env, &non_runtime.persona, "holder").unwrap();
+        reopen_calls.set(0);
+        reconcile_dead_hosted_sessions_with_store(
+            &store,
+            || {
+                reopen_calls.set(reopen_calls.get() + 1);
+                Ok(&store)
+            },
+            &env,
+            "owner",
+        )
+        .unwrap();
+        assert_eq!(
+            reopen_calls.get(),
+            0,
+            "zero reopens once all remaining records are non-candidates"
+        );
+        for skipped in [&decomm, &stopped, &non_runtime] {
+            assert!(
+                should_log_auto_respawn_warning(&skipped.session_id, current_respawn_clock_ms()),
+                "{}: held fence on skipped record must never be contested",
+                skipped.session_id
+            );
+        }
+    }
+
+    #[test]
+    fn reconcile_and_respawn_skips_non_candidates_before_fence_and_reopen() {
+        let _reset = RecoveryFixtureReset;
+        let home = TempDir::new().unwrap();
+        let _trusted = trusted_codex_home(home.path(), home.path());
+        let store = MemStore::default();
+        let fake = FakeRuntime::default();
+        let env = fake.env(home.path());
+
+        let mut decomm = hosted_record("codex", "ar-decomm", STATUS_DECOMMISSIONED, false);
+        decomm.cwd = Some(home.path().display().to_string());
+        decomm.stop_reason = Some(STOP_REASON_RUNTIME_GONE.into());
+
+        let mut manual = hosted_record("codex", "ar-manual", STATUS_STOPPED, false);
+        manual.cwd = Some(home.path().display().to_string());
+        manual.restart_policy = "manual".into();
+        manual.stop_reason = Some(STOP_REASON_RUNTIME_GONE.into());
+
+        let mut clean = hosted_record("codex", "ar-clean", STATUS_STOPPED, false);
+        clean.cwd = Some(home.path().display().to_string());
+        clean.stop_reason = Some(STOP_REASON_CLEAN_EXIT.into());
+
+        let mut unhosted = hosted_record("codex", "ar-unhosted", STATUS_STOPPED, false);
+        unhosted.cwd = Some(home.path().display().to_string());
+        unhosted.hosted = false;
+        unhosted.stop_reason = Some(STOP_REASON_RUNTIME_GONE.into());
+
+        let mut non_runtime = hosted_record("openai-api", "ar-http", STATUS_STOPPED, false);
+        non_runtime.cwd = Some(home.path().display().to_string());
+        non_runtime.stop_reason = Some(STOP_REASON_RUNTIME_GONE.into());
+        assert!(!vendor_has_runtime(&non_runtime.vendor));
+
+        let skipped_records = [&decomm, &manual, &clean, &unhosted, &non_runtime];
+        for rec in skipped_records {
+            persist_hosted_session(&store, rec, "test").unwrap();
+        }
+        let skipped_paths: Vec<(&str, Vec<PathBuf>)> = skipped_records
+            .iter()
+            .map(|rec| {
+                (
+                    rec.persona.as_str(),
+                    seed_sentinel_fence(&env, &rec.persona),
+                )
+            })
+            .collect();
+
+        // Pass 1: only non-candidates exist -> 1 reopen solely to list respawn candidates, 0 fences.
+        let reopen_calls = std::cell::Cell::new(0usize);
+        let first = reconcile_and_respawn_hosted_sessions_with_store(
+            &store,
+            || {
+                reopen_calls.set(reopen_calls.get() + 1);
+                Ok(&store)
+            },
+            &env,
+            |_, _| {},
+        )
+        .unwrap();
+        assert!(first.is_empty());
+        assert_eq!(
+            reopen_calls.get(),
+            1,
+            "only the candidate snapshot read should reopen the store when all records are skipped"
+        );
+        for (persona, paths) in &skipped_paths {
+            assert_fence_operation(paths, "sentinel", persona);
+        }
+
+        // Pass 2: add a live running record (reconciled by dead-reconcile, skipped by auto-respawn)
+        // and an on-failure runtime_gone stopped record (respawned by auto-respawn).
+        let mut running = hosted_record("codex", "ar-run", STATUS_RUNNING, true);
+        running.cwd = Some(home.path().display().to_string());
+        fake.presence_of
+            .borrow_mut()
+            .insert(running.tmux_target.clone().unwrap(), RuntimePresence::Alive);
+        let mut gone = hosted_record("codex", "ar-gone", STATUS_STOPPED, false);
+        gone.cwd = Some(home.path().display().to_string());
+        gone.stop_reason = Some(STOP_REASON_RUNTIME_GONE.into());
+
+        persist_hosted_session(&store, &running, "test").unwrap();
+        persist_hosted_session(&store, &gone, "test").unwrap();
+        let running_paths = seed_sentinel_fence(&env, &running.persona);
+        let gone_paths = seed_sentinel_fence(&env, &gone.persona);
+
+        // Hold fences directly on decommissioned/manual/clean personas during respawn pass.
+        let _held_decomm = lock::LifecycleFence::acquire(&env, &decomm.persona, "holder").unwrap();
+        let _held_manual = lock::LifecycleFence::acquire(&env, &manual.persona, "holder").unwrap();
+        let _held_clean = lock::LifecycleFence::acquire(&env, &clean.persona, "holder").unwrap();
+
+        reopen_calls.set(0);
+        let restarted = reconcile_and_respawn_hosted_sessions_with_store(
+            &store,
+            || {
+                reopen_calls.set(reopen_calls.get() + 1);
+                Ok(&store)
+            },
+            &env,
+            |_, _| {},
+        )
+        .unwrap();
+
+        assert_eq!(restarted.len(), 1);
+        assert_eq!(restarted[0].record.session_id, gone.session_id);
+        assert_eq!(
+            reopen_calls.get(),
+            3,
+            "expected 1 dead-reconcile reopen (running), 1 candidate list reopen, and 1 auto-respawn reopen (runtime_gone)"
+        );
+        // Unheld skipped records (unhosted, non-runtime) must remain untouched at sentinel.
+        for (persona, paths) in skipped_paths
+            .iter()
+            .filter(|(p, _)| *p == "ar-unhosted" || *p == "ar-http")
+        {
+            assert_fence_operation(paths, "sentinel", persona);
+        }
+        // Running record acquired dead-reconcile, never auto-respawn.
+        assert_fence_operation(
+            &running_paths,
+            "dead-reconcile",
+            "running skipped by auto-respawn",
+        );
+        // Stopped on-failure runtime_gone candidate acquired auto-respawn.
+        assert_fence_operation(&gone_paths, "auto-respawn", "runtime_gone respawned");
+        // Held skipped records were never contested by dead-reconcile or auto-respawn.
+        for held in [&decomm, &manual, &clean] {
+            assert!(
+                should_log_auto_respawn_warning(&held.session_id, current_respawn_clock_ms()),
+                "{}: held fence on skipped record must never be contested",
+                held.session_id
+            );
+        }
+    }
+
+    #[test]
+    fn reconcile_running_session_pids_skips_non_running_before_fence_and_reopen() {
+        let _reset = RecoveryFixtureReset;
+        let home = TempDir::new().unwrap();
+        let store = MemStore::default();
+        let fake = FakeRuntime::default();
+        let env = fake.env(home.path());
+
+        let decomm = hosted_record("claude", "pr-decomm", STATUS_DECOMMISSIONED, false);
+        let stopped = hosted_record("claude", "pr-stop", STATUS_STOPPED, false);
+        let running = hosted_record("claude", "pr-run", STATUS_RUNNING, true);
+
+        for rec in [&decomm, &stopped, &running] {
+            persist_hosted_session(&store, rec, "test").unwrap();
+        }
+        fake.live.borrow_mut().insert("Pr-run".into());
+        fake.set_unit_pid("Pr-run", fixture_pid());
+
+        let decomm_paths = seed_sentinel_fence(&env, &decomm.persona);
+        let stopped_paths = seed_sentinel_fence(&env, &stopped.persona);
+        let running_paths = seed_sentinel_fence(&env, &running.persona);
+
+        let reopen_calls = std::cell::Cell::new(0usize);
+        let updated = reconcile_running_session_pids_with_reopen(
+            &store,
+            || {
+                reopen_calls.set(reopen_calls.get() + 1);
+                Ok(&store)
+            },
+            &env,
+        )
+        .unwrap();
+
+        assert_eq!(updated, 1);
+        assert_eq!(
+            reopen_calls.get(),
+            1,
+            "only the running record should reopen the store"
+        );
+        assert_fence_operation(&decomm_paths, "sentinel", "decommissioned skipped");
+        assert_fence_operation(&stopped_paths, "sentinel", "stopped skipped");
+        assert_fence_operation(&running_paths, "pid-reconcile", "running reconciled");
+        assert_eq!(
+            get_hosted_session_by_id(&store, &running.session_id)
+                .unwrap()
+                .unwrap()
+                .pid,
+            Some(fixture_pid())
+        );
+
+        // Directly holding a LifecycleFence on decommissioned/stopped records must not contest or reopen.
+        let mut stopped_run = get_hosted_session_by_id(&store, &running.session_id)
+            .unwrap()
+            .unwrap();
+        stopped_run.status = STATUS_STOPPED.into();
+        persist_hosted_session(&store, &stopped_run, "test").unwrap();
+
+        let _held_decomm = lock::LifecycleFence::acquire(&env, &decomm.persona, "holder").unwrap();
+        let _held_stopped =
+            lock::LifecycleFence::acquire(&env, &stopped.persona, "holder").unwrap();
+        reopen_calls.set(0);
+        let updated_after = reconcile_running_session_pids_with_reopen(
+            &store,
+            || {
+                reopen_calls.set(reopen_calls.get() + 1);
+                Ok(&store)
+            },
+            &env,
+        )
+        .unwrap();
+        assert_eq!(updated_after, 0);
+        assert_eq!(reopen_calls.get(), 0);
+        for skipped in [&decomm, &stopped] {
+            assert!(
+                should_log_auto_respawn_warning(&skipped.session_id, current_respawn_clock_ms()),
+                "{}: held fence on skipped record must never be contested",
+                skipped.session_id
             );
         }
     }

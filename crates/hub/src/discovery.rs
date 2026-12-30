@@ -147,6 +147,10 @@ pub struct DiscoveredSessionSummary {
     /// The model override step ignores such a model as a live report. Never serialized.
     #[serde(skip)]
     pub model_is_default: bool,
+    /// True when this route entry is an empty-ID discovery placeholder (`{vendor}-{persona}`)
+    /// rather than a concrete native session ID. Never serialized.
+    #[serde(skip)]
+    pub empty_id_placeholder: bool,
 }
 
 /// Normalized tool invocation inside a [`TranscriptTurn`] (spec §3.2).
@@ -1074,6 +1078,36 @@ fn route_was_decommissioned(banned: &BTreeSet<String>, route: &VendorRoute) -> b
     )
 }
 
+/// Whether `routes` contains a live (non-retired, non-decommissioned) entry for
+/// `persona` (ASCII case-insensitive) whose canonical vendor differs from `vendor`.
+pub(crate) fn routes_have_other_vendor_persona(
+    routes: &RouteTable,
+    snap: &DiscoveryStoreSnapshot,
+    home: Option<&Path>,
+    persona: &str,
+    vendor: &str,
+) -> bool {
+    let mut candidates = routes.entries.iter().filter(|(route_persona, entry)| {
+        route_persona.eq_ignore_ascii_case(persona)
+            && (entry.explicit
+                || !snap
+                    .retired_names
+                    .contains(&route_persona.to_ascii_lowercase()))
+            && !fl_wire::identity::canonical_vendor_id(entry.route.canonical_vendor())
+                .eq_ignore_ascii_case(vendor)
+    });
+    let Some((_, first)) = candidates.next() else {
+        return false;
+    };
+    let file_decommissioned = fl_wire::identity::load_decommissioned_session_ids(home);
+    std::iter::once(first)
+        .chain(candidates.map(|(_, entry)| entry))
+        .any(|entry| {
+            !route_was_decommissioned(&snap.decommissioned_session_ids, &entry.route)
+                && !route_was_decommissioned(&file_decommissioned, &entry.route)
+        })
+}
+
 /// The canonical ID used both for fast resolution and complete discovery.
 fn route_session_id(persona: &str, route: &VendorRoute) -> String {
     match route {
@@ -1132,19 +1166,177 @@ pub(crate) fn lookup_one_route_session_with_routes(
     });
     let mut seen = BTreeSet::new();
     let requested = requested.trim();
-    let persona = ordered.into_iter().find_map(|(persona, entry)| {
+    let hosted_query = fl_wire::identity::parse_hosted_identity(requested)
+        .ok()
+        .filter(|(vendor, _)| vendor != agy_route::VENDOR_ID);
+    let mut matched_concrete: Option<String> = None;
+    let mut matched_placeholder: Option<(String, &str, String)> = None;
+    for (persona, entry) in ordered {
         if !entry.explicit && snap.retired_names.contains(&persona.to_ascii_lowercase()) {
-            return None;
+            continue;
         }
         let id = route_session_id(persona, &entry.route);
-        (seen.insert(id.clone()) && (id == requested || persona == requested))
-            .then(|| persona.clone())
-    })?;
+        let adapter = fl_wire::identity::canonical_vendor_id(entry.route.canonical_vendor());
+        let is_placeholder = crate::lifecycle::is_empty_id_placeholder_route(&entry.route);
+        if !seen.insert((adapter, id.clone(), is_placeholder)) {
+            continue;
+        }
+        let matches = id == requested
+            || persona.eq_ignore_ascii_case(requested)
+            || hosted_query
+                .as_ref()
+                .is_some_and(|(vendor, target_persona)| {
+                    entry.route.canonical_vendor().eq_ignore_ascii_case(vendor)
+                        && persona.eq_ignore_ascii_case(target_persona)
+                });
+        if !matches {
+            continue;
+        }
+        if !is_placeholder {
+            if let Some((_, ph_adapter, ph_id)) = matched_placeholder.as_ref()
+                && !(ph_adapter.eq_ignore_ascii_case(adapter) && ph_id == &id)
+            {
+                continue;
+            }
+            matched_concrete = Some(persona.clone());
+            break;
+        }
+        if matched_placeholder.is_none() {
+            matched_placeholder = Some((persona.clone(), adapter, id));
+        }
+    }
+    let persona =
+        matched_concrete.or_else(|| matched_placeholder.map(|(persona, _, _)| persona))?;
     let session =
         discover_sessions_from_routes(snap, files.home_override, false, &routes, Some(&persona))
             .into_iter()
             .next()?;
     Some((session, routes))
+}
+
+/// Resolve one route using an explicit persona hint when available.
+///
+/// When `persona_hint` is provided, only the route entry matching that persona (and serving
+/// `requested`) is selected so colliding native IDs across adapters never pick the wrong vendor.
+/// Returns `Err(())` when `requested` is an ambiguous bare target across distinct adapters with no
+/// matching persona disambiguation.
+pub(crate) fn lookup_one_route_session_for_persona_with_routes(
+    snap: &DiscoveryStoreSnapshot,
+    files: RouteFiles<'_>,
+    requested: &str,
+    persona_hint: Option<&str>,
+) -> Result<Option<(DiscoveredSessionSummary, RouteTable)>, ()> {
+    let routes = discovered_route_table(files);
+    let requested = requested.trim();
+    let parsed_hosted = fl_wire::identity::parse_hosted_identity(requested).ok();
+    let hosted_query = parsed_hosted
+        .as_ref()
+        .filter(|(vendor, _)| vendor != agy_route::VENDOR_ID);
+    if let Some(hint) = persona_hint.map(str::trim).filter(|p| !p.is_empty()) {
+        let matched_persona = routes.entries.iter().find_map(|(entry_persona, entry)| {
+            if !entry.explicit
+                && snap
+                    .retired_names
+                    .contains(&entry_persona.to_ascii_lowercase())
+            {
+                return None;
+            }
+            if !entry_persona.eq_ignore_ascii_case(hint) {
+                return None;
+            }
+            let matches_request = if let Some((vendor, target_persona)) = hosted_query {
+                entry.route.canonical_vendor().eq_ignore_ascii_case(vendor)
+                    && entry_persona.eq_ignore_ascii_case(target_persona)
+            } else if parsed_hosted.is_some() {
+                false
+            } else {
+                route_session_id(entry_persona, &entry.route) == requested
+                    || entry_persona.eq_ignore_ascii_case(requested)
+                    || entry.route.matches_session_id(requested)
+            };
+            matches_request.then(|| entry_persona.clone())
+        });
+        if let Some(persona) = matched_persona {
+            let session = discover_sessions_from_routes(
+                snap,
+                files.home_override,
+                false,
+                &routes,
+                Some(&persona),
+            )
+            .into_iter()
+            .next();
+            return Ok(session.map(|session| (session, routes)));
+        }
+        if parsed_hosted.is_none() && routes_ambiguous_bare_target(&routes, snap, requested) {
+            return Err(());
+        }
+        return Ok(None);
+    }
+    if parsed_hosted.is_none() && routes_ambiguous_bare_target(&routes, snap, requested) {
+        return Err(());
+    }
+    Ok(lookup_one_route_session_with_routes(snap, files, requested))
+}
+
+/// `true` when `routes` has at least two non-retired entries from distinct canonical adapters
+/// matching bare target `target` either by `route_session_id` or by persona name.
+pub(crate) fn routes_ambiguous_bare_target(
+    routes: &RouteTable,
+    snap: &DiscoveryStoreSnapshot,
+    target: &str,
+) -> bool {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut first_adapter: Option<&str> = None;
+    for (persona, entry) in &routes.entries {
+        if !entry.explicit && snap.retired_names.contains(&persona.to_ascii_lowercase()) {
+            continue;
+        }
+        if route_session_id(persona, &entry.route) != trimmed
+            && !persona.eq_ignore_ascii_case(trimmed)
+        {
+            continue;
+        }
+        let adapter = fl_wire::identity::canonical_vendor_id(entry.route.canonical_vendor());
+        match first_adapter {
+            None => first_adapter = Some(adapter),
+            Some(first) if !first.eq_ignore_ascii_case(adapter) => return true,
+            Some(_) => {}
+        }
+    }
+    false
+}
+
+/// `true` when `routes` has at least two non-retired entries from distinct canonical adapters
+/// that share bare discovery session ID `session_id`.
+pub(crate) fn routes_have_multi_adapter_id_collision(
+    routes: &RouteTable,
+    snap: &DiscoveryStoreSnapshot,
+    session_id: &str,
+) -> bool {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut first_adapter: Option<&str> = None;
+    for (persona, entry) in &routes.entries {
+        if !entry.explicit && snap.retired_names.contains(&persona.to_ascii_lowercase()) {
+            continue;
+        }
+        if route_session_id(persona, &entry.route) != trimmed {
+            continue;
+        }
+        let adapter = fl_wire::identity::canonical_vendor_id(entry.route.canonical_vendor());
+        match first_adapter {
+            None => first_adapter = Some(adapter),
+            Some(first) if !first.eq_ignore_ascii_case(adapter) => return true,
+            Some(_) => {}
+        }
+    }
+    false
 }
 
 /// Qualified operator requests start from the current saved route. Wire can publish
@@ -1175,6 +1367,7 @@ fn discover_sessions_from_routes(
 ) -> Vec<DiscoveredSessionSummary> {
     let mut out = Vec::new();
     let mut agy_endpoints: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
+    let mut seen_route_ids = BTreeSet::new();
     let mut seen_ids = BTreeSet::new();
 
     let home = home_override
@@ -1210,9 +1403,13 @@ fn discover_sessions_from_routes(
         }
         let (adapter, cwd, transcript_path) = match &entry.route {
             VendorRoute::Claude { .. } => {
-                let tpath = home
-                    .as_deref()
-                    .and_then(|h| find_transcript_file_in_home(h, &raw_id));
+                let tpath = home.as_deref().and_then(|h| {
+                    find_transcript_file_for_adapter_in_home(
+                        h,
+                        &raw_id,
+                        Some(claude_route::VENDOR_ID),
+                    )
+                });
                 ("claude", None, tpath)
             }
             VendorRoute::Agy {
@@ -1243,9 +1440,13 @@ fn discover_sessions_from_routes(
                 ("antigravity", None, tpath)
             }
             VendorRoute::Codex { thread_id, cwd } => {
-                let tpath = home
-                    .as_deref()
-                    .and_then(|h| find_transcript_file_in_home(h, thread_id));
+                let tpath = home.as_deref().and_then(|h| {
+                    find_transcript_file_for_adapter_in_home(
+                        h,
+                        thread_id,
+                        Some(codex_route::VENDOR_ID),
+                    )
+                });
                 (
                     "codex",
                     cwd.as_ref().map(|p| p.display().to_string()),
@@ -1258,7 +1459,13 @@ fn discover_sessions_from_routes(
                 let tpath = home
                     .as_deref()
                     .filter(|_| !session_id.is_empty())
-                    .and_then(|h| find_transcript_file_in_home(h, &raw_id));
+                    .and_then(|h| {
+                        find_transcript_file_for_adapter_in_home(
+                            h,
+                            &raw_id,
+                            Some(muse_route::VENDOR_ID),
+                        )
+                    });
                 ("muse", cwd.as_ref().map(|p| p.display().to_string()), tpath)
             }
             VendorRoute::Grok {
@@ -1268,7 +1475,13 @@ fn discover_sessions_from_routes(
                 let tpath = home
                     .as_deref()
                     .filter(|_| !session_id.is_empty())
-                    .and_then(|h| find_transcript_file_in_home(h, session_id));
+                    .and_then(|h| {
+                        find_transcript_file_for_adapter_in_home(
+                            h,
+                            session_id,
+                            Some(grok_route::VENDOR_ID),
+                        )
+                    });
                 ("grok", cwd.as_ref().map(|p| p.display().to_string()), tpath)
             }
             VendorRoute::HostCli {
@@ -1280,7 +1493,13 @@ fn discover_sessions_from_routes(
                 let tpath = home
                     .as_deref()
                     .filter(|_| !session_id.is_empty())
-                    .and_then(|h| find_transcript_file_in_home(h, session_id));
+                    .and_then(|h| {
+                        find_transcript_file_for_adapter_in_home(
+                            h,
+                            session_id,
+                            Some(vendor.as_str()),
+                        )
+                    });
                 (
                     vendor.as_str(),
                     cwd.as_ref().map(|p| p.display().to_string()),
@@ -1292,9 +1511,12 @@ fn discover_sessions_from_routes(
             }
         };
 
-        if seen_ids.insert(raw_id.clone()) {
-            out.push(DiscoveredSessionSummary {
-                id: raw_id,
+        let canonical_adapter = fl_wire::identity::canonical_vendor_id(adapter);
+        let is_placeholder = crate::lifecycle::is_empty_id_placeholder_route(&entry.route);
+        if seen_route_ids.insert((canonical_adapter, raw_id.clone(), is_placeholder)) {
+            seen_ids.insert((canonical_adapter, raw_id.clone()));
+            let summary = DiscoveredSessionSummary {
+                id: raw_id.clone(),
                 source: "route".to_string(),
                 adapter: adapter.to_string(),
                 persona: Some(persona.clone()),
@@ -1316,12 +1538,15 @@ fn discover_sessions_from_routes(
                 context_usage: None,
                 execution_mode: None,
                 model_is_default: false,
-            });
+                empty_id_placeholder: is_placeholder,
+            };
+            out.push(summary);
         }
     }
 
     for attempt in &snap.attempts {
-        if seen_ids.insert(attempt.id.clone()) {
+        let canonical_adapter = fl_wire::identity::canonical_vendor_id(&attempt.adapter);
+        if seen_ids.insert((canonical_adapter, attempt.id.clone())) {
             out.push(DiscoveredSessionSummary {
                 id: attempt.id.clone(),
                 source: "attempt".to_string(),
@@ -1340,6 +1565,7 @@ fn discover_sessions_from_routes(
                 context_usage: None,
                 execution_mode: None,
                 model_is_default: false,
+                empty_id_placeholder: false,
             });
         }
     }
@@ -1914,11 +2140,68 @@ pub(crate) fn grok_live_model(
 }
 
 fn find_transcript_file_in_home(home: &Path, session_id: &str) -> Option<String> {
+    find_transcript_file_for_adapter_in_home(home, session_id, None)
+}
+
+pub(crate) fn find_transcript_file_for_adapter_in_home(
+    home: &Path,
+    session_id: &str,
+    adapter: Option<&str>,
+) -> Option<String> {
     #[cfg(test)]
     cost_counters::bump(&cost_counters::TRANSCRIPT_FINDS);
     if !is_safe_path_component(session_id) {
         return None;
     }
+    let canonical = adapter.map(fl_wire::identity::canonical_vendor_id);
+    if let Some(canonical) = canonical {
+        if canonical == agy_route::VENDOR_ID {
+            let agy = agy_route::compact_transcript_path(home, session_id);
+            return agy.is_file().then(|| agy.display().to_string());
+        }
+        if canonical == muse_route::VENDOR_ID {
+            let muse = muse_route::default_transcript_path(home, session_id);
+            if muse.is_file() {
+                return Some(muse.display().to_string());
+            }
+            return walk_transcript_dir_for_session(
+                &muse_route::default_data_dir(home),
+                session_id,
+                true,
+                false,
+            );
+        }
+        if canonical == grok_route::VENDOR_ID {
+            if let Some(grok) = grok_route::find_session_transcript(home, session_id) {
+                return Some(grok.display().to_string());
+            }
+            return walk_transcript_dir_for_session(
+                &grok_model_evidence::default_data_dir(home),
+                session_id,
+                false,
+                true,
+            );
+        }
+        if canonical == claude_route::VENDOR_ID {
+            return walk_transcript_dir_for_session(
+                &claude_route::default_data_dir(home),
+                session_id,
+                false,
+                false,
+            );
+        }
+        if canonical == codex_route::VENDOR_ID {
+            return walk_transcript_dir_for_session(
+                &codex_config::default_config_home(home),
+                session_id,
+                false,
+                false,
+            );
+        }
+        // Unknown adapter: never scan foreign vendor directories.
+        return None;
+    }
+
     let agy = agy_route::compact_transcript_path(home, session_id);
     if agy.is_file() {
         return Some(agy.display().to_string());
@@ -1939,49 +2222,62 @@ fn find_transcript_file_in_home(home: &Path, session_id: &str) -> Option<String>
         muse_route::default_data_dir(home),
         grok_model_evidence::default_data_dir(home),
     ] {
-        if !sub.is_dir() {
+        if let Some(found) = walk_transcript_dir_for_session(&sub, session_id, true, true) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn walk_transcript_dir_for_session(
+    sub: &Path,
+    session_id: &str,
+    match_muse: bool,
+    match_grok: bool,
+) -> Option<String> {
+    if !sub.is_dir() {
+        return None;
+    }
+    for entry in WalkDir::new(sub)
+        .max_depth(8)
+        .into_iter()
+        .filter_entry(|e| {
+            if !e.file_type().is_dir() {
+                return true;
+            }
+            let Some(name) = e.file_name().to_str() else {
+                return true;
+            };
+            !matches!(
+                name,
+                ".tmp" | "tmp" | ".git" | "plugins" | "cache" | "node_modules" | "subagents"
+            )
+        })
+        .flatten()
+    {
+        let p = entry.path();
+        if !p.is_file() {
             continue;
         }
-        for entry in WalkDir::new(&sub)
-            .max_depth(8)
-            .into_iter()
-            .filter_entry(|e| {
-                if !e.file_type().is_dir() {
-                    return true;
-                }
-                let Some(name) = e.file_name().to_str() else {
-                    return true;
-                };
-                !matches!(
-                    name,
-                    ".tmp" | "tmp" | ".git" | "plugins" | "cache" | "node_modules" | "subagents"
-                )
-            })
-            .flatten()
+        let Some(ext) = p.extension().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if ext != "jsonl" {
+            continue;
+        }
+        if let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+            && (stem == session_id || stem.ends_with(&format!("-{session_id}")))
         {
-            let p = entry.path();
-            if !p.is_file() {
-                continue;
-            }
-            let Some(ext) = p.extension().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if ext != "jsonl" {
-                continue;
-            }
-            if let Some(stem) = p.file_stem().and_then(|s| s.to_str())
-                && (stem == session_id || stem.ends_with(&format!("-{session_id}")))
-            {
-                return Some(p.display().to_string());
-            }
-            if (muse_route::is_session_transcript(p) || grok_route::is_session_history(p))
-                && p.parent()
-                    .and_then(|parent| parent.file_name())
-                    .and_then(|s| s.to_str())
-                    == Some(session_id)
-            {
-                return Some(p.display().to_string());
-            }
+            return Some(p.display().to_string());
+        }
+        if ((match_muse && muse_route::is_session_transcript(p))
+            || (match_grok && grok_route::is_session_history(p)))
+            && p.parent()
+                .and_then(|parent| parent.file_name())
+                .and_then(|s| s.to_str())
+                == Some(session_id)
+        {
+            return Some(p.display().to_string());
         }
     }
     None
@@ -2905,21 +3201,59 @@ pub(crate) fn context_usage_from_sessions(
     home_override: Option<&Path>,
     files: &mut TranscriptReads,
 ) -> Option<SessionContextUsage> {
+    context_usage_for_adapter_from_sessions(session_id, None, sessions, home_override, files)
+}
+
+pub(crate) fn context_usage_for_adapter_from_sessions(
+    session_id: &str,
+    expected_adapter: Option<&str>,
+    sessions: &[DiscoveredSessionSummary],
+    home_override: Option<&Path>,
+    files: &mut TranscriptReads,
+) -> Option<SessionContextUsage> {
     let trimmed = session_id.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let mut tpath_opt = sessions
-        .iter()
-        .find(|s| s.id == trimmed || s.persona.as_deref() == Some(trimmed))
-        .and_then(|s| s.transcript_path.clone());
+    let expected_canonical = expected_adapter.map(fl_wire::identity::canonical_vendor_id);
+    let adapter_matches = |adapter: &str| {
+        expected_canonical.is_none_or(|expected| {
+            fl_wire::identity::canonical_vendor_id(adapter).eq_ignore_ascii_case(expected)
+        })
+    };
+    let mut has_id_match = false;
+    let mut tpath_opt = None;
+    for s in sessions {
+        if s.empty_id_placeholder || !adapter_matches(&s.adapter) {
+            continue;
+        }
+        if s.id == trimmed {
+            has_id_match = true;
+            if tpath_opt.is_none() && s.transcript_path.is_some() {
+                tpath_opt = s.transcript_path.clone();
+            }
+        }
+    }
+    if !has_id_match {
+        tpath_opt = sessions
+            .iter()
+            .find(|s| {
+                !s.empty_id_placeholder
+                    && adapter_matches(&s.adapter)
+                    && s.persona
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(trimmed))
+                    && s.transcript_path.is_some()
+            })
+            .and_then(|s| s.transcript_path.clone());
+    }
 
     if tpath_opt.is_none() {
         let home = home_override
             .map(Path::to_path_buf)
             .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
         if let Some(ref h) = home {
-            tpath_opt = find_transcript_file_in_home(h, trimmed);
+            tpath_opt = find_transcript_file_for_adapter_in_home(h, trimmed, expected_canonical);
         }
     }
 
@@ -3116,7 +3450,8 @@ pub(crate) fn codex_rollout_path_for_bound_thread(
     let home = home_override
         .map(Path::to_path_buf)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
-    find_transcript_file_in_home(&home, thread).filter(|path| is_codex_rollout(path))
+    find_transcript_file_for_adapter_in_home(&home, thread, Some(codex_route::VENDOR_ID))
+        .filter(|path| is_codex_rollout(path))
 }
 
 fn is_codex_rollout(path: &str) -> bool {
@@ -3154,7 +3489,32 @@ pub(crate) fn transcript_observation_from_sessions(
     home_override: Option<&Path>,
     files: &mut TranscriptReads,
 ) -> Option<Vec<TranscriptTurn>> {
-    match observe_transcript_from_sessions(session_id, sessions, snap, home_override, files) {
+    transcript_observation_for_adapter_from_sessions(
+        session_id,
+        None,
+        sessions,
+        snap,
+        home_override,
+        files,
+    )
+}
+
+pub(crate) fn transcript_observation_for_adapter_from_sessions(
+    session_id: &str,
+    expected_adapter: Option<&str>,
+    sessions: &[DiscoveredSessionSummary],
+    snap: &DiscoveryStoreSnapshot,
+    home_override: Option<&Path>,
+    files: &mut TranscriptReads,
+) -> Option<Vec<TranscriptTurn>> {
+    match observe_transcript_for_adapter_from_sessions(
+        session_id,
+        expected_adapter,
+        sessions,
+        snap,
+        home_override,
+        files,
+    ) {
         TranscriptObservation::Observed(turns) => Some(turns),
         TranscriptObservation::Unavailable => None,
         TranscriptObservation::NoSource => Some(Vec::new()),
@@ -3163,8 +3523,9 @@ pub(crate) fn transcript_observation_from_sessions(
 
 /// Preserve source precedence, including attempt fallback after a successfully read empty
 /// file. An unreadable earlier source cannot be replaced by a later fallback.
-pub(crate) fn observe_transcript_from_sessions(
+pub(crate) fn observe_transcript_for_adapter_from_sessions(
     session_id: &str,
+    expected_adapter: Option<&str>,
     sessions: &[DiscoveredSessionSummary],
     snap: &DiscoveryStoreSnapshot,
     home_override: Option<&Path>,
@@ -3174,22 +3535,52 @@ pub(crate) fn observe_transcript_from_sessions(
     if trimmed.is_empty() {
         return TranscriptObservation::NoSource;
     }
+    let expected_canonical = expected_adapter.map(fl_wire::identity::canonical_vendor_id);
+    let adapter_matches = |adapter: &str| {
+        expected_canonical.is_none_or(|expected| {
+            fl_wire::identity::canonical_vendor_id(adapter).eq_ignore_ascii_case(expected)
+        })
+    };
     let mut observed_source = false;
+    let mut has_id_match = false;
+    let mut inspect_session = |s: &DiscoveredSessionSummary| -> Option<TranscriptObservation> {
+        let tpath = s.transcript_path.as_ref()?;
+        // Discovery supplies a path only after finding a file. If it disappears,
+        // its previous contents are unknown; it is not a new empty transcript.
+        if fs::metadata(tpath).is_err() {
+            return Some(TranscriptObservation::Unavailable);
+        }
+        let Some(turns) = files.turns(tpath) else {
+            return Some(TranscriptObservation::Unavailable);
+        };
+        observed_source = true;
+        if !turns.is_empty() {
+            return Some(TranscriptObservation::Observed(turns.to_vec()));
+        }
+        None
+    };
     for s in sessions {
-        if (s.id == trimmed || s.persona.as_deref() == Some(trimmed))
-            && let Some(ref tpath) = s.transcript_path
-        {
-            // Discovery supplies a path only after finding a file. If it disappears,
-            // its previous contents are unknown; it is not a new empty transcript.
-            if fs::metadata(tpath).is_err() {
-                return TranscriptObservation::Unavailable;
+        if s.empty_id_placeholder || !adapter_matches(&s.adapter) {
+            continue;
+        }
+        if s.id == trimmed {
+            has_id_match = true;
+            if let Some(obs) = inspect_session(s) {
+                return obs;
             }
-            let Some(turns) = files.turns(tpath) else {
-                return TranscriptObservation::Unavailable;
-            };
-            observed_source = true;
-            if !turns.is_empty() {
-                return TranscriptObservation::Observed(turns.to_vec());
+        }
+    }
+    if !has_id_match {
+        for s in sessions {
+            if s.empty_id_placeholder || !adapter_matches(&s.adapter) {
+                continue;
+            }
+            if s.persona
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(trimmed))
+                && let Some(obs) = inspect_session(s)
+            {
+                return obs;
             }
         }
     }
@@ -3197,7 +3588,8 @@ pub(crate) fn observe_transcript_from_sessions(
         .map(Path::to_path_buf)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
     if let Some(ref h) = home
-        && let Some(tpath) = find_transcript_file_in_home(h, trimmed)
+        && let Some(tpath) =
+            find_transcript_file_for_adapter_in_home(h, trimmed, expected_canonical)
     {
         let Some(turns) = files.turns(&tpath) else {
             return TranscriptObservation::Unavailable;
@@ -3208,7 +3600,9 @@ pub(crate) fn observe_transcript_from_sessions(
         }
     }
     for attempt in &snap.attempts {
-        if attempt.id == trimmed || attempt.record_str == trimmed {
+        if (attempt.id == trimmed || attempt.record_str == trimmed)
+            && adapter_matches(&attempt.adapter)
+        {
             return TranscriptObservation::Observed(vec![TranscriptTurn {
                 index: 0,
                 role: "assistant".to_string(),
@@ -3232,9 +3626,19 @@ pub(crate) fn read_session_transcript_observation_from_snapshot(
     snap: &DiscoveryStoreSnapshot,
     files: RouteFiles<'_>,
 ) -> Option<Vec<TranscriptTurn>> {
+    read_session_transcript_observation_for_adapter_from_snapshot(session_id, None, snap, files)
+}
+
+pub(crate) fn read_session_transcript_observation_for_adapter_from_snapshot(
+    session_id: &str,
+    expected_adapter: Option<&str>,
+    snap: &DiscoveryStoreSnapshot,
+    files: RouteFiles<'_>,
+) -> Option<Vec<TranscriptTurn>> {
     let sessions = discover_sessions_impl(snap, files, false);
-    transcript_observation_from_sessions(
+    transcript_observation_for_adapter_from_sessions(
         session_id,
+        expected_adapter,
         &sessions,
         snap,
         files.home_override,
@@ -9539,6 +9943,7 @@ not json
                 context_usage: None,
                 execution_mode: None,
                 model_is_default: info.model_is_default,
+                empty_id_placeholder: false,
             };
         let mut overrides = std::collections::BTreeMap::from([(
             "codex:t-fixture".to_string(),
@@ -12093,6 +12498,7 @@ not json
                 context_usage: None,
                 execution_mode: None,
                 model_is_default: false,
+                empty_id_placeholder: false,
             };
             let source = crate::runtime_matrix::QuotaSource::HOST;
             let quota = (source.session)(&session, None).unwrap();
@@ -15044,6 +15450,7 @@ not json
             context_usage: None,
             execution_mode: None,
             model_is_default: false,
+            empty_id_placeholder: false,
         };
         let usage = |signals: serde_json::Value| {
             fs::write(session_dir.join("signals.json"), signals.to_string()).unwrap();
@@ -15803,5 +16210,290 @@ not json
             assert_eq!(role, "user", "{peer_sender} wrapped");
             assert_eq!(content, peer_msg, "{peer_sender} wrapped");
         }
+    }
+
+    #[test]
+    fn lookup_one_route_session_matches_hosted_identities_without_cross_vendor_bleed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let primary = tmp.path().join(".cache/agent-bus/routes.json");
+        std::fs::create_dir_all(primary.parent().unwrap()).unwrap();
+
+        let now = stamp::now().unix_millis();
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit_with_meta(
+            "seat",
+            VendorRoute::codex(
+                "73000000-0000-4000-8000-000000000007".into(),
+                Some(tmp.path().to_path_buf()),
+            ),
+            fl_core::at::At::from_unix_millis(now),
+            Some("codex:seat".into()),
+            Some("gen-1".into()),
+            false,
+        );
+        // Lower-priority duplicate pointing at the same native thread ID must stay
+        // deduplicated just like `discover_sessions_from_routes`.
+        routes.upsert(
+            "shadow",
+            VendorRoute::codex(
+                "73000000-0000-4000-8000-000000000007".into(),
+                Some(tmp.path().to_path_buf()),
+            ),
+            fl_core::at::At::from_unix_millis(now.saturating_sub(100)),
+        );
+        routes.upsert_explicit_with_meta(
+            "spark",
+            VendorRoute::Grok {
+                session_id: "grok-native-42".into(),
+                cwd: Some(tmp.path().to_path_buf()),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            fl_core::at::At::from_unix_millis(now.saturating_sub(50)),
+            Some("grok:spark".into()),
+            None,
+            false,
+        );
+        routes.upsert_explicit_with_meta(
+            "lyra",
+            VendorRoute::Muse {
+                session_id: "muse-native-77".into(),
+                cwd: Some(tmp.path().to_path_buf()),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            fl_core::at::At::from_unix_millis(now.saturating_sub(80)),
+            Some("muse:lyra".into()),
+            None,
+            false,
+        );
+        routes.save(Some(&primary)).unwrap();
+
+        let files = RouteFiles::for_home(Some(tmp.path()));
+        note_route_file_scan(files, std::time::Instant::now());
+        let mut snap = DiscoveryStoreSnapshot::default();
+        snap.registered_names.insert("seat".into());
+
+        let (codex, _) =
+            lookup_one_route_session_with_routes(&snap, files, "codex:seat").expect("codex:seat");
+        assert_eq!(codex.id, "73000000-0000-4000-8000-000000000007");
+        assert_eq!(codex.adapter, "codex");
+        assert_eq!(codex.persona.as_deref(), Some("seat"));
+
+        let (codex_case, _) = lookup_one_route_session_with_routes(&snap, files, "Codex:Seat")
+            .expect("case-insensitive Codex:Seat");
+        assert_eq!(codex_case.id, codex.id);
+
+        let (grok, _) =
+            lookup_one_route_session_with_routes(&snap, files, "grok:spark").expect("grok:spark");
+        assert_eq!(grok.id, "grok-native-42");
+        assert_eq!(grok.adapter, "grok");
+
+        let (muse, _) =
+            lookup_one_route_session_with_routes(&snap, files, "muse:lyra").expect("muse:lyra");
+        assert_eq!(muse.id, "muse-native-77");
+        assert_eq!(muse.adapter, "muse");
+
+        // Cross-vendor queries must never match a different vendor's route.
+        assert!(lookup_one_route_session_with_routes(&snap, files, "grok:seat").is_none());
+        assert!(lookup_one_route_session_with_routes(&snap, files, "claude:seat").is_none());
+        assert!(lookup_one_route_session_with_routes(&snap, files, "muse:seat").is_none());
+        assert!(lookup_one_route_session_with_routes(&snap, files, "antigravity:seat").is_none());
+        assert!(lookup_one_route_session_with_routes(&snap, files, "codex:spark").is_none());
+
+        // Deduplicated duplicate thread must match `discover_sessions_from_routes` (excluded).
+        let full = discover_sessions_from_routes(&snap, Some(tmp.path()), false, &routes, None);
+        assert!(!full.iter().any(|s| s.persona.as_deref() == Some("shadow")));
+        assert!(lookup_one_route_session_with_routes(&snap, files, "codex:shadow").is_none());
+    }
+
+    #[test]
+    fn lookup_one_route_session_excludes_antigravity_hosted_aliases() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let primary = tmp.path().join(".cache/agent-bus/routes.json");
+        std::fs::create_dir_all(primary.parent().unwrap()).unwrap();
+
+        let native = "88000000-0000-4000-8000-000000000001";
+        let hosted_id = format!("{}:feira", agy_route::VENDOR_ID);
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit_with_meta(
+            "feira",
+            VendorRoute::Agy {
+                conversation_id: native.into(),
+                ls_pid: None,
+                ls_address: None,
+                csrf_token: None,
+                agentapi_exe: None,
+            },
+            stamp::now(),
+            Some(hosted_id.clone()),
+            Some("gen-agy-1".into()),
+            false,
+        );
+        routes.save(Some(&primary)).unwrap();
+
+        let files = RouteFiles::for_home(Some(tmp.path()));
+        note_route_file_scan(files, std::time::Instant::now());
+        let mut snap = DiscoveryStoreSnapshot::default();
+        snap.registered_names.insert("feira".into());
+
+        // Antigravity hosted aliases (canonical and legacy shorthand, both separators) must
+        // never resolve via the generic single-route lookup path.
+        for alias in [
+            hosted_id,
+            format!("{}:feira", agy_route::LEGACY_ROUTE_ID),
+            format!("Feira.{}", agy_route::VENDOR_ID),
+            format!("Feira.{}", agy_route::LEGACY_ROUTE_ID),
+        ] {
+            assert!(
+                lookup_one_route_session_with_routes(&snap, files, &alias).is_none(),
+                "{alias} should not resolve via lookup_one_route_session_with_routes"
+            );
+        }
+
+        // Native conversation ID, bare persona, and Antigravity's saved-route path still work.
+        let (by_native, _) =
+            lookup_one_route_session_with_routes(&snap, files, native).expect("native agy id");
+        assert_eq!(by_native.id, native);
+        assert_eq!(by_native.adapter, agy_route::VENDOR_ID);
+
+        let (by_persona, _) =
+            lookup_one_route_session_with_routes(&snap, files, "feira").expect("bare persona");
+        assert_eq!(by_persona.id, native);
+
+        let (by_saved, _) =
+            lookup_one_saved_persona_route(&snap, files, "feira").expect("saved persona route");
+        assert_eq!(by_saved.id, native);
+    }
+
+    #[test]
+    fn jarvis_766_lookup_one_route_session_matches_full_discovery_for_placeholder_and_colliding_concrete()
+     {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let primary = tmp.path().join(".cache/agent-bus/routes.json");
+        std::fs::create_dir_all(primary.parent().unwrap()).unwrap();
+
+        let now = stamp::now().unix_millis();
+        let mut routes = RouteTable::default();
+        // Newer empty-ID placeholder "ada" (id = "muse-ada") coexisting on the same adapter
+        // with older concrete "lyra" whose native session_id is literally "ada".
+        routes.upsert_explicit_with_meta(
+            "ada",
+            VendorRoute::Muse {
+                session_id: String::new(),
+                cwd: Some(tmp.path().to_path_buf()),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            fl_core::at::At::from_unix_millis(now),
+            Some("muse:ada".into()),
+            None,
+            false,
+        );
+        routes.upsert_explicit_with_meta(
+            "lyra",
+            VendorRoute::Muse {
+                session_id: "ada".into(),
+                cwd: Some(tmp.path().to_path_buf()),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            fl_core::at::At::from_unix_millis(now.saturating_sub(100)),
+            Some("muse:lyra".into()),
+            None,
+            false,
+        );
+        routes.save(Some(&primary)).unwrap();
+
+        let files = RouteFiles::for_home(Some(tmp.path()));
+        note_route_file_scan(files, std::time::Instant::now());
+        let mut snap = DiscoveryStoreSnapshot::default();
+        snap.registered_names.insert("ada".into());
+        snap.registered_names.insert("lyra".into());
+
+        // Non-colliding older concrete "lyra" (id = "ada") must NOT override newer placeholder
+        // "ada" (id = "muse-ada"): lookup_one_route_session_with_routes must match full discovery.
+        let full = discover_sessions_from_routes(&snap, Some(tmp.path()), false, &routes, None);
+        let full_ada = crate::api::discovered_session_target(&full, "ada")
+            .expect("full discovery target for ada");
+        let (one_ada, _) =
+            lookup_one_route_session_with_routes(&snap, files, "ada").expect("one route for ada");
+        assert_eq!(full_ada.persona.as_deref(), Some("ada"));
+        assert_eq!(full_ada.id, "muse-ada");
+        assert_eq!(one_ada.persona, full_ada.persona);
+        assert_eq!(one_ada.id, full_ada.id);
+        assert_eq!(one_ada.adapter, full_ada.adapter);
+
+        // Cross-adapter non-colliding concrete on "muse-ada" (grok) must also NOT override
+        // newer muse placeholder "ada" (muse, "muse-ada").
+        routes.upsert_explicit_with_meta(
+            "spark",
+            VendorRoute::Grok {
+                session_id: "muse-ada".into(),
+                cwd: Some(tmp.path().to_path_buf()),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            fl_core::at::At::from_unix_millis(now.saturating_sub(150)),
+            Some("grok:spark".into()),
+            None,
+            false,
+        );
+        routes.save(Some(&primary)).unwrap();
+        invalidate_route_discovery_cache();
+        note_route_file_scan(files, std::time::Instant::now());
+        snap.registered_names.insert("spark".into());
+
+        let full_xadapter =
+            discover_sessions_from_routes(&snap, Some(tmp.path()), false, &routes, None);
+        let full_x_muse_ada = crate::api::discovered_session_target(&full_xadapter, "muse-ada")
+            .expect("full discovery target for muse-ada");
+        let (one_x_muse_ada, _) = lookup_one_route_session_with_routes(&snap, files, "muse-ada")
+            .expect("one route for muse-ada");
+        assert_eq!(full_x_muse_ada.persona.as_deref(), Some("ada"));
+        assert_eq!(full_x_muse_ada.adapter, "muse");
+        assert_eq!(one_x_muse_ada.persona, full_x_muse_ada.persona);
+        assert_eq!(one_x_muse_ada.id, full_x_muse_ada.id);
+        assert_eq!(one_x_muse_ada.adapter, full_x_muse_ada.adapter);
+
+        // Colliding same-adapter concrete ("muse", "muse-ada") STILL beats placeholder "muse-ada"
+        // in both lookup paths, while bare "ada" still resolves to "ada".
+        routes.upsert_explicit_with_meta(
+            "zeta",
+            VendorRoute::Muse {
+                session_id: "muse-ada".into(),
+                cwd: Some(tmp.path().to_path_buf()),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            fl_core::at::At::from_unix_millis(now.saturating_sub(200)),
+            Some("muse:zeta".into()),
+            None,
+            false,
+        );
+        routes.save(Some(&primary)).unwrap();
+        invalidate_route_discovery_cache();
+        note_route_file_scan(files, std::time::Instant::now());
+        snap.registered_names.insert("zeta".into());
+
+        let full_colliding =
+            discover_sessions_from_routes(&snap, Some(tmp.path()), false, &routes, None);
+        let full_muse_ada = crate::api::discovered_session_target(&full_colliding, "muse-ada")
+            .expect("colliding concrete target for muse-ada");
+        let (one_muse_ada, _) = lookup_one_route_session_with_routes(&snap, files, "muse-ada")
+            .expect("one route colliding concrete for muse-ada");
+        assert_eq!(full_muse_ada.persona.as_deref(), Some("zeta"));
+        assert_eq!(full_muse_ada.id, "muse-ada");
+        assert_eq!(one_muse_ada.persona, full_muse_ada.persona);
+        assert_eq!(one_muse_ada.id, full_muse_ada.id);
+        assert_eq!(one_muse_ada.adapter, full_muse_ada.adapter);
+
+        let full_ada_after = crate::api::discovered_session_target(&full_colliding, "ada")
+            .expect("bare ada still resolves to ada");
+        let (one_ada_after, _) = lookup_one_route_session_with_routes(&snap, files, "ada")
+            .expect("one route bare ada still resolves to ada");
+        assert_eq!(full_ada_after.persona.as_deref(), Some("ada"));
+        assert_eq!(one_ada_after.persona, full_ada_after.persona);
+        assert_eq!(one_ada_after.id, full_ada_after.id);
     }
 }

@@ -11,7 +11,7 @@ import { HubWsClient } from "./api/ws";
 import { clearParkedPromptDrafts } from "./lib/parkedPromptDrafts";
 import { createTranscriptReadGuard, isObservedTranscriptTurns, isTransientTranscriptReadError, type TranscriptReadOwner, type TranscriptReadTicket } from "./lib/transcriptReadGuard";
 import { ArtifactPreviewPane } from "./components/ArtifactPreviewPane";
-import { ChatPane, canonicalAdapter, coalesceTurnsWithToolOutputs, isAntigravityAdapter } from "./components/ChatPane";
+import { ChatPane, allocateQueueTimelineSeq, canonicalAdapter, coalesceTurnsWithToolOutputs, isAntigravityAdapter } from "./components/ChatPane";
 import { ContextHeader, RightPanelHeader } from "./components/ContextHeader";
 import { GitPrPane } from "./components/GitPrPane";
 import {
@@ -1295,7 +1295,11 @@ export const App: React.FC<AppProps> = ({
   }, []);
   const [sessionQueueEpoch, setSessionQueueEpoch] = useState<string>();
   const queueDiagnosticRouteRef = useRef<{ sessionId: string | null; generation: string | null } | null>(null);
-  const [queueObservation, setQueueObservation] = useState<typeof queueDiagnosticRouteRef.current>(null);
+  const [queueObservation, setQueueObservation] = useState<{
+    sessionId: string | null;
+    generation: string | null;
+    startedSeq: number;
+  } | null>(null);
   const [rawIsSessionBusy, setIsSessionBusy] = useState<boolean>(false);
   /** Latest busy-or-unconfirmed flag, for callbacks that keep optimistic prompts alive. */
   const sessionBusyRef = useRef<boolean>(false);
@@ -1548,6 +1552,7 @@ export const App: React.FC<AppProps> = ({
     response: { queue?: unknown; is_busy?: unknown; queue_epoch?: unknown },
     owner: TranscriptReadOwner,
     observedRoute: typeof queueDiagnosticRouteRef.current = null,
+    observationStartedSeq?: number,
   ) => {
     if (!mountedRef.current || loggedOutRef.current || isTranscriptResetPending(ownerRef.current) ||
       !sameTranscriptOwner(owner, ownerRef.current) || queueRefreshPending(owner) ||
@@ -1567,7 +1572,11 @@ export const App: React.FC<AppProps> = ({
       setSessionQuotaUsage(null);
     }
     setSessionMetadataOwner({ ...owner });
-    setQueueObservation(Array.isArray(response.queue) ? observedRoute : null);
+    setQueueObservation(
+      Array.isArray(response.queue) && observedRoute
+        ? { ...observedRoute, startedSeq: observationStartedSeq ?? allocateQueueTimelineSeq() }
+        : null,
+    );
     if (Array.isArray(response.queue)) setSessionQueue(response.queue as QueuedOperatorPrompt[]);
     if (typeof response.queue_epoch === "string") setSessionQueueEpoch(response.queue_epoch);
     if (typeof response.is_busy === "boolean") setIsSessionBusy(response.is_busy);
@@ -1583,6 +1592,7 @@ export const App: React.FC<AppProps> = ({
     const existing = passiveTranscriptReadRef.current;
     if (eligible && existing?.targetId === targetId && transcriptGuard.accepts(existing.ticket, owner)) return existing.promise;
     const ticket = transcriptGuard.begin(owner);
+    const startedSeq = allocateQueueTimelineSeq();
     const accepts = () => mountedRef.current && !loggedOutRef.current && !isTranscriptResetPending(owner) &&
       transcriptGuard.accepts(ticket, ownerRef.current);
     const read = async () => {
@@ -1616,7 +1626,9 @@ export const App: React.FC<AppProps> = ({
         if (!queueRefreshPending(owner, observedSessionId)) {
           const sessionId = owner.sessionId ?? observedSessionId ?? null;
           setQueueObservation(Array.isArray(result.queue) ? {
-            sessionId, generation: routeAtRead?.sessionId === sessionId ? routeAtRead.generation : null,
+            sessionId,
+            generation: routeAtRead?.sessionId === sessionId ? routeAtRead.generation : null,
+            startedSeq,
           } : null);
           if (Array.isArray(result.queue)) setSessionQueue(result.queue);
           setSessionQueueEpoch(result.queue_epoch);
@@ -1640,7 +1652,7 @@ export const App: React.FC<AppProps> = ({
           return { owner, turns: retain ? previous.turns : [], status: retain ? "stale" : denied ? "denied" : "unavailable" };
         });
         if (error instanceof HubApiError && error.details?.code === "transcript_unavailable" && !queueRefreshPending(owner)) {
-          adoptPromptMetadata(error.details, owner, routeAtRead);
+          adoptPromptMetadata(error.details, owner, routeAtRead, startedSeq);
           const unconfirmed = error.details.in_flight_unconfirmed;
           if (typeof unconfirmed === "boolean") {
             setUnconfirmedBySession((previous) => ({ ...previous, [targetId]: unconfirmed }));
@@ -2278,7 +2290,7 @@ export const App: React.FC<AppProps> = ({
           refreshOptimisticView((previous) => previous + 1);
         }
         if (matchesActive && !queueReadTargetsRef.current.has(rawSessionId || rawPersona)) {
-          adoptPromptMetadata(data, { ...ownerRef.current });
+          adoptPromptMetadata(data, { ...ownerRef.current }, null, allocateQueueTimelineSeq());
         }
       }
       void refreshSessionsAndTranscript();
@@ -2986,6 +2998,7 @@ export const App: React.FC<AppProps> = ({
     const submittedAgent = selectedAgentNameRef.current;
     const submittedSession = selectedSessionIdRef.current;
     const submittedActiveSession = activeSessionIdRef.current;
+    const sendStartedSeq = allocateQueueTimelineSeq();
     const response = await apiClient.sendSessionPrompt(targetId, payload);
     const res = activeAdapter === CODEX_ADAPTER && authority?.tier !== "peer" && payload.send_now
       ? codexSendNowReceipt(targetId, response) : response;
@@ -3000,7 +3013,7 @@ export const App: React.FC<AppProps> = ({
       return res;
     }
     if (queueRefreshRef.current === submittedQueueRefresh && !queueRefreshPending(submittedOwner)) {
-      adoptPromptMetadata(res, submittedOwner, routeAtSend);
+      adoptPromptMetadata(res, submittedOwner, routeAtSend, sendStartedSeq);
       if (typeof res.in_flight_unconfirmed === "boolean") {
         const unconfirmed = res.in_flight_unconfirmed;
         setUnconfirmedBySession((prev) => ({ ...prev, [targetId]: unconfirmed }));
@@ -3034,13 +3047,17 @@ export const App: React.FC<AppProps> = ({
     const submittedQueueRefresh = queueRefreshRef.current;
     const submittedSession = activeSessionIdRef.current;
     const submittedAgent = selectedAgentNameRef.current;
+    const sendStartedSeq = allocateQueueTimelineSeq();
+    transcriptGuard.invalidate();
     const response = await apiClient.sendQueuedPromptNow(targetId, promptId);
     const res = activeAdapter === CODEX_ADAPTER && authority?.tier !== "peer" ? codexSendNowReceipt(targetId, response) : response;
     if (!mountedRef.current || loggedOutRef.current || !sameTranscriptOwner(submittedOwner, ownerRef.current) ||
       activeSessionIdRef.current !== submittedSession || selectedAgentNameRef.current !== submittedAgent) {
       return res;
     }
-    if (queueRefreshRef.current === submittedQueueRefresh) adoptPromptMetadata(res, submittedOwner, routeAtSend);
+    if (queueRefreshRef.current === submittedQueueRefresh) {
+      adoptPromptMetadata(res, submittedOwner, routeAtSend, sendStartedSeq);
+    }
     if (isPromptDeliveryFailure(res)) {
       return res;
     }
@@ -3085,6 +3102,7 @@ export const App: React.FC<AppProps> = ({
     queueRefreshRef.current = refresh;
     transcriptGuard.invalidate();
     const routeAtRead = queueDiagnosticRouteRef.current;
+    const startedSeq = allocateQueueTimelineSeq();
     const observation = await apiClient.getSessionQueue(queueTarget).catch(() => null);
     refresh.pending = false;
     if (queueRefreshRef.current !== refresh || !ownsSnapshot(owner.authEpoch) || !ownsSelection()) return;
@@ -3098,7 +3116,7 @@ export const App: React.FC<AppProps> = ({
     adoptPromptMetadata(observation, currentOwner, {
       sessionId: diagnosticSessionId,
       generation: routeAtRead?.sessionId === diagnosticSessionId ? routeAtRead.generation : null,
-    });
+    }, startedSeq);
     setUnconfirmedBySession((previous) => ({
       ...previous, [currentOwner.sessionId ?? targetId]: Boolean(observation.in_flight_unconfirmed),
     }));
@@ -3991,6 +4009,8 @@ export const App: React.FC<AppProps> = ({
     ? activeHostedSession.hydration_generation
     : activeSession?.id === queueDiagnosticSession ? activeSession?.hosted_launch?.hydration_generation : null) ?? null;
   queueDiagnosticRouteRef.current = { sessionId: queueDiagnosticSession, generation: queueDiagnosticGeneration };
+  const queueObservationCurrent = Boolean(metadataMatches && queueObservation &&
+    queueObservation.sessionId === queueDiagnosticSession && queueObservation.generation === queueDiagnosticGeneration);
   const chatPaneElement = (
     <ChatPane
       projects={projects}
@@ -4037,8 +4057,8 @@ export const App: React.FC<AppProps> = ({
       inFlightUnconfirmed={inFlightUnconfirmed}
       queue={metadataMatches ? sessionQueue : []}
       queueEpoch={metadataMatches ? sessionQueueEpoch : undefined}
-      queueObservationCurrent={Boolean(metadataMatches && queueObservation &&
-        queueObservation.sessionId === queueDiagnosticSession && queueObservation.generation === queueDiagnosticGeneration)}
+      queueObservationCurrent={queueObservationCurrent}
+      queueObservationStartedSeq={queueObservationCurrent ? queueObservation?.startedSeq : undefined}
       queueDiagnosticScope={JSON.stringify([ownerRef.current, queueDiagnosticSession, queueDiagnosticGeneration])}
       loading={loading}
       wsConnected={wsConnected}

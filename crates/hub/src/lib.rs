@@ -72,7 +72,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use ferrohost_antigravity_route_evidence as antigravity_route;
+use ferrohost_claude_route_evidence as claude_route;
 use ferrohost_codex_route_evidence as codex_route;
+use ferrohost_muse_route_evidence as muse_route;
 use fl_core::pr_policy::{DEFAULT_OWNER_LOGIN, ReviewerApps};
 use fl_core::store::StoreError;
 use fl_exec::stamp;
@@ -173,6 +176,19 @@ pub struct QueuedOperatorPrompt {
     pub(crate) admitted_current: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) intended_vendor: Option<String>,
+    /// `true` only when this prompt was admitted against a live empty-id Grok, Muse, or
+    /// HostCli route whose discovery ID is `{vendor}-{persona}`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) empty_id_placeholder: bool,
+    /// `true` when this prompt was admitted against a concrete native session ID (even if
+    /// the native ID happens to equal the persona or `{vendor}-{persona}`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) pinned_native_session: bool,
+    /// Concrete native session ID pinned after an empty-id placeholder first observed
+    /// a live concrete route. Kept separate from `session_id` (the physical queue key)
+    /// so queue lookups remain stable across drains and restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pinned_native_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persona: Option<String>,
     pub prompt: String,
@@ -228,6 +244,172 @@ pub enum QueuedPromptFailureStage {
     QueueSpawn,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FlightOrigin {
+    /// Dispatched for a concrete native session (never a placeholder).
+    Concrete { owner_persona: Option<String> },
+    /// Dispatched for an empty-ID placeholder before a concrete native session existed.
+    Placeholder {
+        owner_persona: Option<String>,
+        first_native: Option<String>,
+    },
+    /// Legacy / direct unit-test helper call where dispatch origin was not supplied.
+    Unspecified { first_native: Option<String> },
+}
+
+impl FlightOrigin {
+    pub(crate) fn concrete(owner_persona: Option<String>) -> Self {
+        Self::Concrete {
+            owner_persona: owner_persona
+                .map(|p| p.trim().to_owned())
+                .filter(|p| !p.is_empty()),
+        }
+    }
+
+    pub(crate) fn placeholder(owner_persona: Option<String>) -> Self {
+        Self::Placeholder {
+            owner_persona: owner_persona
+                .map(|p| p.trim().to_owned())
+                .filter(|p| !p.is_empty()),
+            first_native: None,
+        }
+    }
+
+    pub(crate) fn unspecified() -> Self {
+        Self::Unspecified { first_native: None }
+    }
+
+    pub(crate) fn owner_persona(&self) -> Option<&str> {
+        match self {
+            Self::Concrete { owner_persona } | Self::Placeholder { owner_persona, .. } => {
+                owner_persona.as_deref()
+            }
+            Self::Unspecified { .. } => None,
+        }
+    }
+
+    pub(crate) fn is_concrete(&self) -> bool {
+        matches!(self, Self::Concrete { .. })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_placeholder(&self) -> bool {
+        matches!(self, Self::Placeholder { .. })
+    }
+
+    pub(crate) fn placeholder_first_native(&self) -> Option<&str> {
+        match self {
+            Self::Placeholder { first_native, .. } | Self::Unspecified { first_native } => {
+                first_native.as_deref()
+            }
+            Self::Concrete { .. } => None,
+        }
+    }
+
+    pub(crate) fn matches_placeholder_owner(&self, persona: &str) -> bool {
+        match self {
+            Self::Placeholder { owner_persona, .. } => owner_persona
+                .as_deref()
+                .is_none_or(|p| p.eq_ignore_ascii_case(persona)),
+            Self::Unspecified { .. } => true,
+            Self::Concrete { .. } => false,
+        }
+    }
+
+    pub(crate) fn pin_first_native(&mut self, native_id: &str) -> bool {
+        let native_id = native_id.trim();
+        if native_id.is_empty() {
+            return false;
+        }
+        match self {
+            Self::Placeholder { first_native, .. } | Self::Unspecified { first_native } => {
+                if first_native.is_none() {
+                    *first_native = Some(native_id.to_owned());
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::Concrete { .. } => false,
+        }
+    }
+
+    fn unpin_first_native(&mut self) {
+        match self {
+            Self::Placeholder { first_native, .. } | Self::Unspecified { first_native } => {
+                *first_native = None;
+            }
+            Self::Concrete { .. } => {}
+        }
+    }
+
+    pub(crate) fn merge_overlapping(&self, incoming: &Self) -> Self {
+        match (self, incoming) {
+            (
+                Self::Concrete {
+                    owner_persona: existing,
+                },
+                Self::Concrete { owner_persona: inc },
+            ) => Self::Concrete {
+                owner_persona: existing.clone().or_else(|| inc.clone()),
+            },
+            (
+                Self::Concrete {
+                    owner_persona: existing,
+                },
+                _,
+            ) => Self::Concrete {
+                owner_persona: existing
+                    .clone()
+                    .or_else(|| incoming.owner_persona().map(str::to_owned)),
+            },
+            (_, Self::Concrete { owner_persona: inc }) => Self::Concrete {
+                owner_persona: inc
+                    .clone()
+                    .or_else(|| self.owner_persona().map(str::to_owned)),
+            },
+            (
+                Self::Placeholder {
+                    owner_persona: eo,
+                    first_native: ef,
+                },
+                Self::Placeholder {
+                    owner_persona: io,
+                    first_native: ifn,
+                },
+            ) => Self::Placeholder {
+                owner_persona: eo.clone().or_else(|| io.clone()),
+                first_native: ef.clone().or_else(|| ifn.clone()),
+            },
+            (
+                Self::Placeholder {
+                    owner_persona: eo,
+                    first_native: ef,
+                },
+                Self::Unspecified { first_native: ifn },
+            ) => Self::Placeholder {
+                owner_persona: eo.clone(),
+                first_native: ef.clone().or_else(|| ifn.clone()),
+            },
+            (
+                Self::Unspecified { first_native: ef },
+                Self::Placeholder {
+                    owner_persona: io,
+                    first_native: ifn,
+                },
+            ) => Self::Placeholder {
+                owner_persona: io.clone(),
+                first_native: ef.clone().or_else(|| ifn.clone()),
+            },
+            (Self::Unspecified { first_native: ef }, Self::Unspecified { first_native: ifn }) => {
+                Self::Unspecified {
+                    first_native: ef.clone().or_else(|| ifn.clone()),
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct InFlightPrompt {
     baseline_turn_count: Option<usize>,
@@ -239,6 +421,9 @@ struct InFlightPrompt {
     unknown_overridden: bool,
     /// Queue aliases associated with this specific unwound dispatch, if any.
     unwind_queue_keys: Option<(String, String)>,
+    /// Explicit dispatch provenance (concrete vs empty-ID placeholder vs legacy helper),
+    /// owning persona, and first concrete native session ID pinned for placeholder flights.
+    origin: FlightOrigin,
     dispatched_at_ms: i64,
     /// Transcript samples started before this evidence existed cannot reconcile it.
     evidence_updated_at: Instant,
@@ -320,6 +505,10 @@ pub(crate) struct PromptQueueTarget {
 }
 
 impl PromptQueueTarget {
+    pub(crate) fn adapter(&self) -> &str {
+        &self.adapter
+    }
+
     pub(crate) fn observed(session: &DiscoveredSessionSummary, raw: &str) -> Option<Self> {
         // Only passive Antigravity invalidation needs this retained ownership binding.
         if session.adapter != "antigravity" {
@@ -408,7 +597,750 @@ enum QueuedPromptCompletion {
     Delivered,
     NotConnected(String),
     Held(String),
+    DeferredBusy {
+        error: String,
+        hold_reason: &'static str,
+    },
     Unconfirmed(String),
+}
+
+const TRANSIENT_BUSY_AUTO_RETRY_BACKOFFS: &[Duration] = &[
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_millis(1_000),
+    Duration::from_millis(2_000),
+];
+
+/// Visible hold fields captured before a queued prompt transitions to `Sending`,
+/// so an unchanged transient busy hold can be recognized when settling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PreClaimHoldState {
+    pub(crate) was_pending: bool,
+    pub(crate) hold_reason: Option<String>,
+    pub(crate) delivery_error: Option<String>,
+    pub(crate) refusal_reason: Option<String>,
+    pub(crate) failure_stage: Option<QueuedPromptFailureStage>,
+    pub(crate) retries_exhausted: bool,
+}
+
+impl PreClaimHoldState {
+    pub(crate) fn from_item(item: &QueuedOperatorPrompt) -> Self {
+        Self {
+            was_pending: item.delivery_state == QueuedDeliveryState::Pending,
+            hold_reason: item.hold_reason.clone(),
+            delivery_error: item.delivery_error.clone(),
+            refusal_reason: item.refusal_reason.clone(),
+            failure_stage: item.failure_stage,
+            retries_exhausted: item.retries_exhausted,
+        }
+    }
+
+    fn matches_settled(&self, item: &QueuedOperatorPrompt) -> bool {
+        self.was_pending
+            && item.delivery_state == QueuedDeliveryState::Pending
+            && self.hold_reason == item.hold_reason
+            && self.delivery_error == item.delivery_error
+            && self.refusal_reason == item.refusal_reason
+            && self.failure_stage == item.failure_stage
+            && self.retries_exhausted == item.retries_exhausted
+    }
+}
+
+fn canonical_adapter_scope(adapter: Option<&str>) -> Option<String> {
+    adapter
+        .map(fl_wire::identity::canonical_vendor_id)
+        .filter(|vendor| !vendor.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+fn adapter_scope_matches(stored: Option<&str>, expected: Option<&str>) -> bool {
+    match (stored, expected) {
+        (Some(actual), Some(expected)) => actual.eq_ignore_ascii_case(expected),
+        _ => true,
+    }
+}
+
+/// Completion/clearing matching is stricter than read/busy matching: a flight recorded
+/// for a specific adapter (`Some(actual)`) can ONLY be completed or baseline-updated by
+/// an observation explicitly attributed to that same adapter — never by an unscoped
+/// observation (`None`, e.g. when the route disappeared) or by a different adapter.
+fn adapter_scope_can_complete(
+    stored: Option<&str>,
+    expected: Option<&str>,
+    allow_clear_unscoped: bool,
+) -> bool {
+    match (stored, expected) {
+        (Some(actual), Some(expected)) => actual.eq_ignore_ascii_case(expected),
+        (Some(_), None) => false,
+        (None, _) => allow_clear_unscoped,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum FlightLane {
+    Concrete,
+    Placeholder,
+}
+
+impl FlightLane {
+    pub(crate) fn from_origin(origin: &FlightOrigin) -> Self {
+        if matches!(origin, FlightOrigin::Placeholder { .. }) {
+            Self::Placeholder
+        } else {
+            Self::Concrete
+        }
+    }
+
+    pub(crate) fn for_placeholder(is_placeholder: bool) -> Self {
+        if is_placeholder {
+            Self::Placeholder
+        } else {
+            Self::Concrete
+        }
+    }
+}
+
+type FlightEntryKey = (String, Option<String>, FlightLane);
+
+fn flight_matches_target_lane(
+    flight: &InFlightPrompt,
+    stored_lane: FlightLane,
+    target_lane: FlightLane,
+    owner_persona: Option<&str>,
+) -> bool {
+    match target_lane {
+        FlightLane::Concrete => stored_lane == FlightLane::Concrete,
+        FlightLane::Placeholder => match stored_lane {
+            FlightLane::Placeholder => {
+                flight.origin.placeholder_first_native().is_none()
+                    && owner_persona.is_none_or(|want| {
+                        flight
+                            .origin
+                            .owner_persona()
+                            .is_none_or(|actual| want.eq_ignore_ascii_case(actual))
+                    })
+            }
+            FlightLane::Concrete => {
+                matches!(flight.origin, FlightOrigin::Unspecified { .. })
+                    && flight.origin.placeholder_first_native().is_none()
+                    && owner_persona
+                        .is_none_or(|want| flight.origin.matches_placeholder_owner(want))
+            }
+        },
+    }
+}
+
+fn placeholder_flight_matches_concrete_target(
+    key: &str,
+    stored_adapter: Option<&str>,
+    flight: &InFlightPrompt,
+    canonical_native_id: &str,
+    expected_adapter: &str,
+    target_persona: Option<&str>,
+    foreign_queue: bool,
+) -> bool {
+    if flight.origin.is_concrete() {
+        return false;
+    }
+    if !stored_adapter.is_some_and(|actual| actual.eq_ignore_ascii_case(expected_adapter)) {
+        return false;
+    }
+    if let Some(first_native) = flight.origin.placeholder_first_native() {
+        return first_native == canonical_native_id;
+    }
+    let Some(persona) = target_persona.map(str::trim).filter(|p| !p.is_empty()) else {
+        return false;
+    };
+    crate::lifecycle::matches_route_placeholder(expected_adapter, Some(persona), key)
+        && flight.origin.matches_placeholder_owner(persona)
+        && (!matches!(flight.origin, FlightOrigin::Unspecified { .. }) || !foreign_queue)
+}
+
+fn flight_matches_queued_item_lane_and_persona(
+    flight: &InFlightPrompt,
+    flight_lane: FlightLane,
+    queued_item: &QueuedOperatorPrompt,
+) -> bool {
+    let item_lane = FlightLane::for_placeholder(queued_item.empty_id_placeholder);
+    match item_lane {
+        FlightLane::Concrete => match flight_lane {
+            FlightLane::Concrete => true,
+            FlightLane::Placeholder => queued_item
+                .explicit_pinned_destination()
+                .is_some_and(|dest| flight.origin.placeholder_first_native() == Some(dest)),
+        },
+        FlightLane::Placeholder => {
+            let lane_matches = (flight_lane == FlightLane::Placeholder
+                || matches!(flight.origin, FlightOrigin::Unspecified { .. }))
+                && flight.origin.placeholder_first_native().is_none();
+            if !lane_matches {
+                return false;
+            }
+            match (
+                flight.origin.owner_persona(),
+                queued_item.item_owner_persona(),
+            ) {
+                (Some(fp), Some(ip)) => fp.eq_ignore_ascii_case(ip),
+                _ => true,
+            }
+        }
+    }
+}
+
+fn merge_promoted_flight_into(dest: &mut InFlightPrompt, promoted: InFlightPrompt) {
+    let uncertain_overlap = dest.has_dispatch_uncertainty()
+        || promoted.has_dispatch_uncertainty()
+        || dest.dispatch == ObservedPromptDispatch::CodexUnconfirmed
+        || promoted.dispatch == ObservedPromptDispatch::CodexUnconfirmed
+        || dest.unwind_queue_keys.is_some()
+        || promoted.unwind_queue_keys.is_some()
+        || (dest.codex_completion.is_some()
+            && promoted.require_observed_completion
+            && promoted.codex_completion.is_none())
+        || (promoted.codex_completion.is_some()
+            && dest.require_observed_completion
+            && dest.codex_completion.is_none());
+    let (merged_baseline, merged_busy) =
+        match (dest.baseline_turn_count, promoted.baseline_turn_count) {
+            (Some(existing), Some(incoming)) => match existing.cmp(&incoming) {
+                std::cmp::Ordering::Equal => {
+                    (Some(existing), dest.baseline_busy && promoted.baseline_busy)
+                }
+                std::cmp::Ordering::Greater => (Some(existing), dest.baseline_busy),
+                std::cmp::Ordering::Less => (Some(incoming), promoted.baseline_busy),
+            },
+            _ => (None, false),
+        };
+    dest.baseline_turn_count = merged_baseline;
+    dest.baseline_busy = merged_busy;
+    dest.origin = dest.origin.merge_overlapping(&promoted.origin);
+    dest.require_observed_completion |= promoted.require_observed_completion;
+    dest.unknown_overridden |= promoted.unknown_overridden;
+    if (promoted.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed
+        && matches!(
+            dest.dispatch,
+            ObservedPromptDispatch::Generic | ObservedPromptDispatch::ClaudeAccepted
+        ))
+        || (promoted.dispatch == ObservedPromptDispatch::CodexUnconfirmed
+            && matches!(
+                dest.dispatch,
+                ObservedPromptDispatch::Generic | ObservedPromptDispatch::CodexAccepted
+            ))
+    {
+        dest.dispatch = promoted.dispatch;
+    }
+    dest.direct_unconfirmed = dest.direct_unconfirmed.or(promoted.direct_unconfirmed);
+    if uncertain_overlap {
+        dest.require_observed_completion = true;
+        dest.unknown_overridden = true;
+        dest.unwind_queue_keys = None;
+        dest.codex_completion = None;
+        dest.evidence_updated_at = Instant::now();
+    } else {
+        if !dest.unknown_overridden && dest.codex_completion.is_none() {
+            dest.codex_completion = promoted.codex_completion;
+        }
+        dest.evidence_updated_at = dest.evidence_updated_at.max(promoted.evidence_updated_at);
+    }
+    dest.dispatched_at_ms = dest.dispatched_at_ms.max(promoted.dispatched_at_ms);
+}
+
+/// Adapter-scoped in-flight map split into Concrete and Placeholder lanes, each keyed by
+/// `(session_key, canonical_adapter)`.
+/// `concrete` holds `FlightOrigin::Concrete` and legacy test-only `FlightOrigin::Unspecified`;
+/// `placeholders` holds `FlightOrigin::Placeholder`.
+/// `None` adapter entries represent legacy/unscoped flights and remain readable by
+/// single-adapter callers while never colliding across distinct named adapters or lanes.
+#[derive(Debug, Default)]
+struct ScopedInFlightMap {
+    concrete: BTreeMap<(String, Option<String>), InFlightPrompt>,
+    placeholders: BTreeMap<(String, Option<String>), InFlightPrompt>,
+}
+
+impl ScopedInFlightMap {
+    fn lane_map(&self, lane: FlightLane) -> &BTreeMap<(String, Option<String>), InFlightPrompt> {
+        match lane {
+            FlightLane::Concrete => &self.concrete,
+            FlightLane::Placeholder => &self.placeholders,
+        }
+    }
+
+    fn lane_map_mut(
+        &mut self,
+        lane: FlightLane,
+    ) -> &mut BTreeMap<(String, Option<String>), InFlightPrompt> {
+        match lane {
+            FlightLane::Concrete => &mut self.concrete,
+            FlightLane::Placeholder => &mut self.placeholders,
+        }
+    }
+
+    fn count_for_session_in_lane(&self, session_key: &str, lane: FlightLane) -> usize {
+        self.lane_map(lane)
+            .keys()
+            .filter(|(key, _)| key == session_key)
+            .count()
+    }
+
+    fn contains_any(&self, session_key: &str) -> bool {
+        self.concrete
+            .keys()
+            .chain(self.placeholders.keys())
+            .any(|(key, _)| key == session_key)
+    }
+
+    fn has_matching_in_lane(
+        &self,
+        session_key: &str,
+        expected_adapter: Option<&str>,
+        lane: FlightLane,
+    ) -> bool {
+        let expected = canonical_adapter_scope(expected_adapter);
+        self.lane_map(lane).keys().any(|(key, stored)| {
+            key == session_key && adapter_scope_matches(stored.as_deref(), expected.as_deref())
+        })
+    }
+
+    fn has_matching_for_target(
+        &self,
+        session_key: &str,
+        expected_adapter: Option<&str>,
+        target_lane: FlightLane,
+        owner_persona: Option<&str>,
+    ) -> bool {
+        self.matching_for_target(session_key, expected_adapter, target_lane, owner_persona)
+            .next()
+            .is_some()
+    }
+
+    fn matching<'a>(
+        &'a self,
+        session_key: &'a str,
+        expected_adapter: Option<&str>,
+    ) -> impl Iterator<Item = &'a InFlightPrompt> + 'a {
+        let expected = canonical_adapter_scope(expected_adapter);
+        self.iter().filter_map(move |((key, stored), flight)| {
+            (key == session_key && adapter_scope_matches(stored.as_deref(), expected.as_deref()))
+                .then_some(flight)
+        })
+    }
+
+    fn matching_in_lane<'a>(
+        &'a self,
+        session_key: &'a str,
+        expected_adapter: Option<&str>,
+        lane: FlightLane,
+    ) -> impl Iterator<Item = &'a InFlightPrompt> + 'a {
+        let expected = canonical_adapter_scope(expected_adapter);
+        self.lane_map(lane)
+            .iter()
+            .filter_map(move |((key, stored), flight)| {
+                (key == session_key
+                    && adapter_scope_matches(stored.as_deref(), expected.as_deref()))
+                .then_some(flight)
+            })
+    }
+
+    fn matching_for_target<'a>(
+        &'a self,
+        session_key: &'a str,
+        expected_adapter: Option<&str>,
+        target_lane: FlightLane,
+        owner_persona: Option<&'a str>,
+    ) -> impl Iterator<Item = &'a InFlightPrompt> + 'a {
+        let expected = canonical_adapter_scope(expected_adapter);
+        self.iter_with_lane()
+            .filter_map(move |((key, stored), stored_lane, flight)| {
+                (key == session_key
+                    && adapter_scope_matches(stored.as_deref(), expected.as_deref())
+                    && flight_matches_target_lane(flight, stored_lane, target_lane, owner_persona))
+                .then_some(flight)
+            })
+    }
+
+    fn matching_for_admission_with_lane<'a>(
+        &'a self,
+        session_key: &'a str,
+        expected_adapter: Option<&str>,
+        include_unconfirmed_claude: bool,
+    ) -> impl Iterator<Item = (FlightLane, &'a InFlightPrompt)> + 'a {
+        let expected = canonical_adapter_scope(expected_adapter);
+        self.iter_with_lane()
+            .filter_map(move |((key, stored), stored_lane, flight)| {
+                (key == session_key
+                    && (adapter_scope_matches(stored.as_deref(), expected.as_deref())
+                        || (include_unconfirmed_claude
+                            && flight.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed)))
+                    .then_some((stored_lane, flight))
+            })
+    }
+
+    fn matching_keys_in_lane(
+        &self,
+        session_key: &str,
+        expected_adapter: Option<&str>,
+        lane: FlightLane,
+    ) -> Vec<FlightEntryKey> {
+        let expected = canonical_adapter_scope(expected_adapter);
+        self.lane_map(lane)
+            .keys()
+            .filter(|(key, stored)| {
+                key == session_key && adapter_scope_matches(stored.as_deref(), expected.as_deref())
+            })
+            .map(|(key, stored)| (key.clone(), stored.clone(), lane))
+            .collect()
+    }
+
+    fn matching_keys_for_target(
+        &self,
+        session_key: &str,
+        expected_adapter: Option<&str>,
+        target_lane: FlightLane,
+        owner_persona: Option<&str>,
+    ) -> Vec<FlightEntryKey> {
+        let expected = canonical_adapter_scope(expected_adapter);
+        self.iter_with_lane()
+            .filter(|((key, stored), stored_lane, flight)| {
+                key == session_key
+                    && adapter_scope_matches(stored.as_deref(), expected.as_deref())
+                    && flight_matches_target_lane(flight, *stored_lane, target_lane, owner_persona)
+            })
+            .map(|((key, stored), stored_lane, _)| (key.clone(), stored.clone(), stored_lane))
+            .collect()
+    }
+
+    fn get_exact_key(&self, key: &FlightEntryKey) -> Option<&InFlightPrompt> {
+        self.lane_map(key.2).get(&(key.0.clone(), key.1.clone()))
+    }
+
+    fn get_exact_key_mut(&mut self, key: &FlightEntryKey) -> Option<&mut InFlightPrompt> {
+        self.lane_map_mut(key.2)
+            .get_mut(&(key.0.clone(), key.1.clone()))
+    }
+
+    fn insert_exact_in_lane(
+        &mut self,
+        session_key: String,
+        adapter: Option<String>,
+        lane: FlightLane,
+        flight: InFlightPrompt,
+    ) {
+        let scope = canonical_adapter_scope(adapter.as_deref());
+        self.lane_map_mut(lane).insert((session_key, scope), flight);
+    }
+
+    fn remove_exact_key(&mut self, key: &FlightEntryKey) -> Option<InFlightPrompt> {
+        self.lane_map_mut(key.2)
+            .remove(&(key.0.clone(), key.1.clone()))
+    }
+
+    fn remove_for(&mut self, session_key: &str, expected_adapter: Option<&str>) {
+        if let Some(scope) = canonical_adapter_scope(expected_adapter) {
+            let key = (session_key.to_owned(), Some(scope));
+            self.concrete.remove(&key);
+            self.placeholders.remove(&key);
+        } else {
+            self.concrete.retain(|(key, _), _| key != session_key);
+            self.placeholders.retain(|(key, _), _| key != session_key);
+        }
+    }
+
+    fn remove_for_target(
+        &mut self,
+        session_key: &str,
+        expected_adapter: Option<&str>,
+        target_lane: FlightLane,
+        owner_persona: Option<&str>,
+        allow_clear_unscoped: bool,
+    ) {
+        let scope = canonical_adapter_scope(expected_adapter);
+        let owner_persona = owner_persona.map(str::trim).filter(|p| !p.is_empty());
+        let adapter_matches = |stored: Option<&str>| match (stored, scope.as_deref()) {
+            (Some(actual), Some(want)) => actual.eq_ignore_ascii_case(want),
+            (None, Some(_)) => allow_clear_unscoped,
+            (_, None) => true,
+        };
+        match target_lane {
+            FlightLane::Placeholder => {
+                self.placeholders.retain(|(key, stored), flight| {
+                    !(key == session_key
+                        && adapter_matches(stored.as_deref())
+                        && flight.origin.placeholder_first_native().is_none()
+                        && owner_persona
+                            .is_none_or(|want| flight.origin.matches_placeholder_owner(want)))
+                });
+                self.concrete.retain(|(key, stored), flight| {
+                    !(key == session_key
+                        && adapter_matches(stored.as_deref())
+                        && matches!(flight.origin, FlightOrigin::Unspecified { .. })
+                        && flight.origin.placeholder_first_native().is_none()
+                        && allow_clear_unscoped)
+                });
+            }
+            FlightLane::Concrete => {
+                self.concrete.retain(|(key, stored), _| {
+                    !(key == session_key && adapter_matches(stored.as_deref()))
+                });
+                if let Some(adapter) = scope.as_deref() {
+                    self.placeholders.retain(|(key, stored), flight| {
+                        !placeholder_flight_matches_concrete_target(
+                            key,
+                            stored.as_deref(),
+                            flight,
+                            session_key,
+                            adapter,
+                            owner_persona,
+                            false,
+                        )
+                    });
+                }
+            }
+        }
+    }
+
+    fn retain_for_session_with_adapter(
+        &mut self,
+        session_key: &str,
+        mut keep: impl FnMut(Option<&str>, &InFlightPrompt) -> bool,
+    ) {
+        self.concrete
+            .retain(|(key, stored), flight| key != session_key || keep(stored.as_deref(), flight));
+        self.placeholders
+            .retain(|(key, stored), flight| key != session_key || keep(stored.as_deref(), flight));
+    }
+
+    fn resolve_mutable_key_in_lane(
+        &self,
+        session_key: &str,
+        adapter: Option<&str>,
+        lane: FlightLane,
+    ) -> Option<FlightEntryKey> {
+        let map = self.lane_map(lane);
+        let scope = canonical_adapter_scope(adapter);
+        if let Some(want) = scope {
+            let exact = (session_key.to_owned(), Some(want));
+            if map.contains_key(&exact) {
+                return Some((exact.0, exact.1, lane));
+            }
+            let unscoped = (session_key.to_owned(), None);
+            if map.contains_key(&unscoped) && self.count_for_session_in_lane(session_key, lane) == 1
+            {
+                return Some((unscoped.0, unscoped.1, lane));
+            }
+            None
+        } else {
+            let unscoped = (session_key.to_owned(), None);
+            if map.contains_key(&unscoped) {
+                return Some((unscoped.0, unscoped.1, lane));
+            }
+            let mut iter = map.keys().filter(|(k, _)| k == session_key);
+            let first = iter.next()?.clone();
+            iter.next().is_none().then_some((first.0, first.1, lane))
+        }
+    }
+
+    pub(crate) fn iter(
+        &self,
+    ) -> impl Iterator<Item = (&(String, Option<String>), &InFlightPrompt)> {
+        self.concrete.iter().chain(self.placeholders.iter())
+    }
+
+    fn iter_with_lane(
+        &self,
+    ) -> impl Iterator<Item = (&(String, Option<String>), FlightLane, &InFlightPrompt)> {
+        self.concrete
+            .iter()
+            .map(|(k, v)| (k, FlightLane::Concrete, v))
+            .chain(
+                self.placeholders
+                    .iter()
+                    .map(|(k, v)| (k, FlightLane::Placeholder, v)),
+            )
+    }
+
+    fn iter_mut_with_lane(
+        &mut self,
+    ) -> impl Iterator<Item = (&(String, Option<String>), FlightLane, &mut InFlightPrompt)> {
+        self.concrete
+            .iter_mut()
+            .map(|(k, v)| (k, FlightLane::Concrete, v))
+            .chain(
+                self.placeholders
+                    .iter_mut()
+                    .map(|(k, v)| (k, FlightLane::Placeholder, v)),
+            )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.concrete.len() + self.placeholders.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.concrete.is_empty() && self.placeholders.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains_key(&self, session_key: &str) -> bool {
+        self.contains_any(session_key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get(&self, session_key: &str) -> Option<&InFlightPrompt> {
+        let unscoped = (session_key.to_owned(), None);
+        if let Some(flight) = self.concrete.get(&unscoped) {
+            return Some(flight);
+        }
+        if let Some(flight) = self
+            .concrete
+            .iter()
+            .find_map(|((key, _), flight)| (key == session_key).then_some(flight))
+        {
+            return Some(flight);
+        }
+        if let Some(flight) = self.placeholders.get(&unscoped) {
+            return Some(flight);
+        }
+        self.placeholders
+            .iter()
+            .find_map(|((key, _), flight)| (key == session_key).then_some(flight))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_mut(&mut self, session_key: &str) -> Option<&mut InFlightPrompt> {
+        let unscoped = (session_key.to_owned(), None);
+        if self.concrete.contains_key(&unscoped) {
+            return self.concrete.get_mut(&unscoped);
+        }
+        if let Some(key) = self
+            .concrete
+            .keys()
+            .find(|(key, _)| key == session_key)
+            .cloned()
+        {
+            return self.concrete.get_mut(&key);
+        }
+        if self.placeholders.contains_key(&unscoped) {
+            return self.placeholders.get_mut(&unscoped);
+        }
+        let key = self
+            .placeholders
+            .keys()
+            .find(|(key, _)| key == session_key)?
+            .clone();
+        self.placeholders.get_mut(&key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_exact(&self, key: &(String, Option<String>)) -> Option<&InFlightPrompt> {
+        self.concrete
+            .get(key)
+            .or_else(|| self.placeholders.get(key))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_exact_mut(
+        &mut self,
+        key: &(String, Option<String>),
+    ) -> Option<&mut InFlightPrompt> {
+        if self.concrete.contains_key(key) {
+            self.concrete.get_mut(key)
+        } else {
+            self.placeholders.get_mut(key)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_for_adapter(
+        &self,
+        session_key: &str,
+        adapter: Option<&str>,
+    ) -> Option<&InFlightPrompt> {
+        let scope = canonical_adapter_scope(adapter);
+        let key = (session_key.to_owned(), scope);
+        self.concrete
+            .get(&key)
+            .or_else(|| self.placeholders.get(&key))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_in_lane(
+        &self,
+        session_key: &str,
+        adapter: Option<&str>,
+        lane: FlightLane,
+    ) -> Option<&InFlightPrompt> {
+        let scope = canonical_adapter_scope(adapter);
+        self.lane_map(lane).get(&(session_key.to_owned(), scope))
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Index<&str> for ScopedInFlightMap {
+    type Output = InFlightPrompt;
+
+    fn index(&self, key: &str) -> &Self::Output {
+        self.get(key)
+            .unwrap_or_else(|| panic!("no in-flight entry for session `{key}`"))
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Index<&String> for ScopedInFlightMap {
+    type Output = InFlightPrompt;
+
+    fn index(&self, key: &String) -> &Self::Output {
+        self.get(key.as_str())
+            .unwrap_or_else(|| panic!("no in-flight entry for session `{key}`"))
+    }
+}
+
+/// Adapter-scoped active send claims keyed by `(session_key, canonical_adapter)`.
+#[derive(Debug, Default)]
+struct ScopedActiveSends(BTreeSet<(String, Option<String>)>);
+
+impl ScopedActiveSends {
+    fn insert(&mut self, session_key: String, adapter: Option<String>) -> bool {
+        let scope = canonical_adapter_scope(adapter.as_deref());
+        self.0.insert((session_key, scope))
+    }
+
+    fn remove(&mut self, session_key: &str, adapter: Option<&str>) {
+        let scope = canonical_adapter_scope(adapter);
+        self.0.remove(&(session_key.to_owned(), scope));
+    }
+
+    #[cfg(test)]
+    fn remove_all_for_session(&mut self, session_key: &str) {
+        self.0.retain(|(key, _)| key != session_key);
+    }
+
+    fn contains_any(&self, session_key: &str) -> bool {
+        self.0.iter().any(|(key, _)| key == session_key)
+    }
+
+    fn blocks(&self, session_key: &str, expected_adapter: Option<&str>) -> bool {
+        let expected = canonical_adapter_scope(expected_adapter);
+        self.0.iter().any(|(key, active)| {
+            key == session_key && adapter_scope_matches(active.as_deref(), expected.as_deref())
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains(&self, session_key: &str) -> bool {
+        self.contains_any(session_key)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -417,8 +1349,8 @@ struct PromptQueueState {
     queues: BTreeMap<String, Vec<QueuedOperatorPrompt>>,
     /// Owner-only recovery drafts, separate from the queue and its delivery fences.
     refused_claude_drafts: BTreeMap<String, (QueuedOperatorPrompt, Instant)>,
-    in_flight: BTreeMap<String, InFlightPrompt>,
-    active_queue_sends: std::collections::BTreeSet<String>,
+    in_flight: ScopedInFlightMap,
+    active_queue_sends: ScopedActiveSends,
     active_claude_clears: std::collections::BTreeSet<String>,
     active_antigravity_resets: BTreeSet<String>,
     antigravity_reset_holds: BTreeMap<String, AntigravityResetHold>,
@@ -429,6 +1361,9 @@ struct PromptQueueState {
     targets: BTreeMap<String, PromptQueueTarget>,
     /// Per-prompt `(probes_run, next_probe_at_ms, session_busy)` for zero-key holds.
     composer_hold_probes: BTreeMap<String, (u32, i64, bool)>,
+    /// Per-prompt `(unchanged_retries, next_retry_at)` pacing repeated unchanged
+    /// transient busy holds during automatic drains.
+    transient_busy_auto_retries: BTreeMap<String, (u32, Instant)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -496,7 +1431,9 @@ impl Drop for AntigravityResetGuard<'_> {
         }
         for key in &self.keys {
             queues.active_antigravity_resets.remove(*key);
-            queues.active_queue_sends.remove(*key);
+            queues
+                .active_queue_sends
+                .remove(key, Some(antigravity_route::VENDOR_ID));
         }
     }
 }
@@ -508,14 +1445,24 @@ pub(crate) struct SessionDispatchGuard<'a> {
     canonical: String,
     raw: String,
     codex_peer: Option<String>,
+    adapter: Option<String>,
+    origin: FlightOrigin,
+    lane: FlightLane,
     prompt_id: Option<String>,
+    pre_claim_hold: Option<PreClaimHoldState>,
     require_idle: bool,
     direct_admission_seq: Option<u64>,
     claude_dispatch: bool,
+    owns_direct_park_reservation: bool,
+    owns_claude_clear: bool,
     completed: bool,
 }
 
 impl SessionDispatchGuard<'_> {
+    pub(crate) fn pre_claim_hold(&self) -> Option<&PreClaimHoldState> {
+        self.pre_claim_hold.as_ref()
+    }
+
     pub(crate) fn codex_queue_pair(&self) -> Option<(&str, &str)> {
         let peer = self.codex_peer.as_deref()?;
         let canonical = self.canonical.as_str();
@@ -555,17 +1502,21 @@ impl SessionDispatchGuard<'_> {
                     }
                 })
         };
-        if queues.active_queue_sends.contains(&peer)
+        let codex_scope = Some(codex_route::VENDOR_ID);
+        if queues.active_queue_sends.blocks(&peer, codex_scope)
             || (self.require_idle
-                && ([native, legacy]
-                    .iter()
-                    .any(|key| queues.in_flight.contains_key(*key))
-                    || queues.codex_queue_has_unconfirmed(native, legacy, prompt_id)
+                && ([native, legacy].iter().any(|key| {
+                    queues
+                        .in_flight
+                        .has_matching_in_lane(key, codex_scope, FlightLane::Concrete)
+                }) || queues.codex_queue_has_unconfirmed(native, legacy, prompt_id)
                     || older_head()))
         {
             return false;
         }
-        queues.active_queue_sends.insert(peer.clone());
+        queues
+            .active_queue_sends
+            .insert(peer.clone(), self.adapter.clone());
         self.codex_peer = Some(peer);
         true
     }
@@ -591,7 +1542,7 @@ impl SessionDispatchGuard<'_> {
     }
 
     pub(crate) fn park_claude_prompt(
-        &self,
+        &mut self,
         input: DirectPromptInput,
         reason: String,
         stream: fl_host_proto::StreamId,
@@ -601,9 +1552,13 @@ impl SessionDispatchGuard<'_> {
             .prompt_queues
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let reservation = queues
-            .direct_park_reservations
-            .remove(&self.canonical)
+        let reservation = self
+            .owns_direct_park_reservation
+            .then(|| {
+                self.owns_direct_park_reservation = false;
+                queues.direct_park_reservations.remove(&self.canonical)
+            })
+            .flatten()
             .expect("direct Claude park has reserved capacity");
         let mut item = queues.make_item(&self.canonical, input, reservation.admission_seq);
         item.claude_stream = Some(stream);
@@ -657,20 +1612,58 @@ impl Drop for SessionDispatchGuard<'_> {
                     }
                 }
             }
-            if let Some(flight) = queues.in_flight.get_mut(&self.canonical)
-                && (flight.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed
-                    || (self.claude_dispatch
-                        && flight.dispatch == ObservedPromptDispatch::ClaudeAccepted))
-            {
-                flight.record_overlapping_dispatch(
-                    ObservedPromptDispatch::ClaudeUnconfirmed,
-                    self.prompt_id
-                        .is_none()
-                        .then_some(UnconfirmedOrigin::Direct),
-                );
+            let effective_adapter = if self.claude_dispatch {
+                Some(claude_route::VENDOR_ID.to_owned())
             } else {
-                queues.in_flight.insert(
+                self.adapter.clone()
+            };
+            let lane = if self.claude_dispatch {
+                FlightLane::Concrete
+            } else {
+                self.lane
+            };
+            let existing_key = queues
+                .in_flight
+                .resolve_mutable_key_in_lane(&self.canonical, effective_adapter.as_deref(), lane)
+                .filter(|(_, existing_adapter, _)| {
+                    !(existing_adapter.is_none()
+                        && effective_adapter.is_some()
+                        && queues
+                            .queue_has_other_adapter(&self.canonical, effective_adapter.as_deref()))
+                });
+            let mut merged_origin = self.origin.clone();
+            let mut overlapping_claude = false;
+            let mut insert_adapter = effective_adapter.clone();
+            if let Some(flight_key) = existing_key.as_ref()
+                && let Some(flight) = queues.in_flight.get_exact_key_mut(flight_key)
+            {
+                merged_origin = flight.origin.merge_overlapping(&self.origin);
+                if flight.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed
+                    || (self.claude_dispatch
+                        && flight.dispatch == ObservedPromptDispatch::ClaudeAccepted)
+                {
+                    flight.origin = merged_origin.clone();
+                    flight.record_overlapping_dispatch(
+                        ObservedPromptDispatch::ClaudeUnconfirmed,
+                        self.prompt_id
+                            .is_none()
+                            .then_some(UnconfirmedOrigin::Direct),
+                    );
+                    overlapping_claude = true;
+                } else if insert_adapter.is_none() {
+                    insert_adapter = flight_key.1.clone();
+                }
+            }
+            if !overlapping_claude {
+                if let Some(old_key) = existing_key
+                    && old_key.1 != insert_adapter
+                {
+                    queues.in_flight.remove_exact_key(&old_key);
+                }
+                queues.in_flight.insert_exact_in_lane(
                     self.canonical.clone(),
+                    insert_adapter,
+                    lane,
                     InFlightPrompt {
                         baseline_turn_count: None,
                         baseline_busy: false,
@@ -684,6 +1677,7 @@ impl Drop for SessionDispatchGuard<'_> {
                         unknown_overridden: false,
                         unwind_queue_keys: has_queue_evidence
                             .then(|| (self.canonical.clone(), self.raw.clone())),
+                        origin: merged_origin,
                         dispatched_at_ms: stamp::now().unix_millis() as i64,
                         evidence_updated_at: Instant::now(),
                         direct_unconfirmed: self
@@ -694,13 +1688,23 @@ impl Drop for SessionDispatchGuard<'_> {
                 );
             }
         }
-        queues.direct_park_reservations.remove(&self.canonical);
-        queues.active_queue_sends.remove(&self.canonical);
-        queues.active_queue_sends.remove(&self.raw);
-        if let Some(key) = &self.codex_peer {
-            queues.active_queue_sends.remove(key);
+        if self.owns_direct_park_reservation {
+            queues.direct_park_reservations.remove(&self.canonical);
         }
-        queues.active_claude_clears.remove(&self.canonical);
+        queues
+            .active_queue_sends
+            .remove(&self.canonical, self.adapter.as_deref());
+        queues
+            .active_queue_sends
+            .remove(&self.raw, self.adapter.as_deref());
+        if let Some(key) = &self.codex_peer {
+            queues
+                .active_queue_sends
+                .remove(key, self.adapter.as_deref());
+        }
+        if self.owns_claude_clear {
+            queues.active_claude_clears.remove(&self.canonical);
+        }
     }
 }
 
@@ -710,6 +1714,8 @@ pub(crate) struct DirectPromptInput {
     pub claude_terminal: bool,
     pub claude_binding: Option<fl_wire::vendor_adapter::ClaudeRegistrationBinding>,
     pub intended_vendor: Option<String>,
+    pub empty_id_placeholder: bool,
+    pub pinned_native_session: bool,
     pub intended_codex_thread_id: Option<String>,
     pub codex_registration: Option<Arc<fl_wire::identity::RouteEntry>>,
     pub persona: Option<String>,
@@ -723,6 +1729,18 @@ impl DirectPromptInput {
     pub(crate) fn fits_queue(&self) -> bool {
         self.effective_body.len() <= MAX_QUEUED_PROMPT_BYTES
     }
+
+    pub(crate) fn owner_persona(&self) -> Option<&str> {
+        self.persona
+            .as_deref()
+            .map(str::trim)
+            .filter(|persona| !persona.is_empty())
+            .or_else(|| {
+                self.claude_binding
+                    .as_ref()
+                    .map(|binding| binding.persona_name())
+            })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -733,7 +1751,7 @@ pub(crate) enum DirectPromptActivity {
 }
 
 pub(crate) enum DirectPromptDecision<'a> {
-    Dispatch(SessionDispatchGuard<'a>),
+    Dispatch(Box<SessionDispatchGuard<'a>>),
     Queued(Box<QueuedOperatorPrompt>, Vec<QueuedOperatorPrompt>),
     DispatchBusy,
     QueueRefused(DirectQueueRefusal),
@@ -748,6 +1766,75 @@ pub(crate) enum DirectQueueRefusal {
 }
 
 impl QueuedOperatorPrompt {
+    pub(crate) fn admission_seq(&self) -> u64 {
+        self.admission_seq
+    }
+
+    pub(crate) fn pinned_target_session_id(&self) -> &str {
+        self.pinned_native_id
+            .as_deref()
+            .unwrap_or(self.session_id.as_str())
+    }
+
+    pub(crate) fn explicit_pinned_destination(&self) -> Option<&str> {
+        self.claude_binding
+            .as_ref()
+            .map(|binding| binding.native_session())
+            .or(self.intended_codex_thread_id.as_deref())
+            .or(self
+                .antigravity_target
+                .as_ref()
+                .map(|target| target.session_id.as_str()))
+            .or(self.pinned_native_id.as_deref())
+            .or_else(|| {
+                self.pinned_native_session
+                    .then(|| self.pinned_target_session_id())
+            })
+    }
+
+    pub(crate) fn item_owner_persona(&self) -> Option<&str> {
+        self.persona
+            .as_deref()
+            .map(str::trim)
+            .filter(|persona| !persona.is_empty())
+            .or_else(|| {
+                self.claude_binding
+                    .as_ref()
+                    .map(|binding| binding.persona_name())
+            })
+    }
+
+    pub(crate) fn item_adapter(&self) -> Option<&str> {
+        if self.claude_terminal || self.claude_binding.is_some() {
+            return Some(claude_route::VENDOR_ID);
+        }
+        if self.codex_registration.is_some() || self.intended_codex_thread_id.is_some() {
+            return Some(codex_route::VENDOR_ID);
+        }
+        if self.antigravity_target.is_some() {
+            return Some(antigravity_route::VENDOR_ID);
+        }
+        if let Some(vendor) = self.intended_vendor.as_deref() {
+            let canonical = fl_wire::identity::canonical_vendor_id(vendor);
+            if !canonical.is_empty() {
+                return Some(canonical);
+            }
+        }
+        if fl_wire::identity::parse_hosted_identity(&self.session_id).is_ok() {
+            let trimmed = self.session_id.trim();
+            if let Some((vendor_raw, _)) = trimmed.split_once(':') {
+                return Some(fl_wire::identity::canonical_vendor_id(vendor_raw));
+            }
+            if let Some((first_raw, second_raw)) = trimmed.split_once('.') {
+                if first_raw.trim().eq_ignore_ascii_case(muse_route::VENDOR_ID) {
+                    return Some(muse_route::VENDOR_ID);
+                }
+                return Some(fl_wire::identity::canonical_vendor_id(second_raw));
+            }
+        }
+        None
+    }
+
     fn is_recovered(&self) -> bool {
         !self.admitted_current
             && matches!(
@@ -790,7 +1877,12 @@ impl QueuedOperatorPrompt {
         match self.delivery_state {
             QueuedDeliveryState::Pending => {
                 self.refuse(PARKED_PROMPT_REPLACED.into(), Some("session_replaced"));
-                api::operator_prompt_delivery_log(&self.id, "refused", "session_replaced");
+                api::operator_prompt_delivery_log(
+                    self.persona.as_deref().unwrap_or(&self.session_id),
+                    &self.id,
+                    "refused",
+                    "session_replaced",
+                );
                 true
             }
             QueuedDeliveryState::Sending => {
@@ -802,21 +1894,218 @@ impl QueuedOperatorPrompt {
     }
 }
 
+fn target_canonical_for_key<'a>(
+    key: &str,
+    target_canonical: Option<&'a str>,
+    target_is_placeholder: bool,
+) -> Option<&'a str> {
+    target_canonical.filter(|&canonical| !target_is_placeholder || key != canonical)
+}
+
 impl PromptQueueState {
-    fn queue_head(&self, key: &str) -> Option<&QueuedOperatorPrompt> {
-        self.queues.get(key)?.first()
+    fn item_applies_to_target_with_foreign_pins(
+        item: &QueuedOperatorPrompt,
+        expected_adapter: Option<&str>,
+        target_canonical: Option<&str>,
+        target_persona: Option<&str>,
+        target_is_empty_id_placeholder: bool,
+        foreign_pinned_native_ids: Option<&BTreeSet<String>>,
+    ) -> bool {
+        if !item_matches_adapter(item, expected_adapter) {
+            return false;
+        }
+        let target_persona = target_persona.map(str::trim).filter(|p| !p.is_empty());
+        let item_persona = item.item_owner_persona();
+        if (target_is_empty_id_placeholder || item.empty_id_placeholder)
+            && let (Some(ip), Some(tp)) = (item_persona, target_persona)
+            && !ip.eq_ignore_ascii_case(tp)
+        {
+            return false;
+        }
+        if !target_is_empty_id_placeholder && item.empty_id_placeholder {
+            let same_persona = matches!(
+                (item_persona, target_persona),
+                (Some(ip), Some(tp)) if ip.eq_ignore_ascii_case(tp)
+            );
+            if !same_persona {
+                return false;
+            }
+        }
+        if target_is_empty_id_placeholder && !item.empty_id_placeholder {
+            if let Some(pinned_native_id) = item.pinned_native_id.as_deref() {
+                let same_persona = matches!(
+                    (item_persona, target_persona),
+                    (Some(ip), Some(tp)) if ip.eq_ignore_ascii_case(tp)
+                );
+                if !same_persona {
+                    return false;
+                }
+                if foreign_pinned_native_ids
+                    .is_some_and(|foreign| foreign.contains(pinned_native_id))
+                {
+                    return false;
+                }
+            } else if item.explicit_pinned_destination().is_some() {
+                return false;
+            }
+        }
+        target_canonical.is_none_or(|canonical| {
+            item.explicit_pinned_destination().is_none_or(|dest| {
+                dest == canonical
+                    || (item.intended_codex_thread_id.as_deref() == Some(dest)
+                        && canonical.strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)
+                            == Some(dest))
+            })
+        })
     }
 
-    fn has_unresolved_dispatch(&self, key: &str) -> bool {
+    fn queue_head_for_adapter_and_target_with_foreign_pins(
+        &self,
+        key: &str,
+        expected_adapter: Option<&str>,
+        target_canonical: Option<&str>,
+        target_is_placeholder: bool,
+        target_persona: Option<&str>,
+        foreign_pinned_native_ids: Option<&BTreeSet<String>>,
+    ) -> Option<&QueuedOperatorPrompt> {
+        let target = target_canonical_for_key(key, target_canonical, target_is_placeholder);
+        self.queues.get(key)?.iter().find(|item| {
+            Self::item_applies_to_target_with_foreign_pins(
+                item,
+                expected_adapter,
+                target,
+                target_persona,
+                target_is_placeholder,
+                foreign_pinned_native_ids,
+            )
+        })
+    }
+
+    fn pin_matching_placeholders_in_memory(
+        &mut self,
+        adapter: Option<&str>,
+        persona: Option<&str>,
+        native_id: &str,
+    ) -> Vec<(String, String, QueuedOperatorPrompt)> {
+        let native_id = native_id.trim();
+        let (Some(adapter), Some(persona)) = (
+            canonical_adapter_scope(adapter),
+            persona.map(str::trim).filter(|p| !p.is_empty()),
+        ) else {
+            return Vec::new();
+        };
+        if native_id.is_empty() {
+            return Vec::new();
+        }
+        let mut previous = Vec::new();
+        for (key, queue) in &mut self.queues {
+            for item in queue.iter_mut() {
+                if item_matches_placeholder_owner(item, &adapter, persona) {
+                    previous.push((key.clone(), item.id.clone(), item.clone()));
+                    item.empty_id_placeholder = false;
+                    item.pinned_native_session = true;
+                    item.pinned_native_id = Some(native_id.to_owned());
+                }
+            }
+        }
+        previous
+    }
+
+    fn pin_matching_placeholder_flights_in_memory(
+        &mut self,
+        adapter: Option<&str>,
+        persona: Option<&str>,
+        native_id: &str,
+    ) -> Vec<FlightEntryKey> {
+        let native_id = native_id.trim();
+        let (Some(adapter), Some(persona)) = (
+            canonical_adapter_scope(adapter),
+            persona.map(str::trim).filter(|p| !p.is_empty()),
+        ) else {
+            return Vec::new();
+        };
+        if native_id.is_empty() {
+            return Vec::new();
+        }
+        let queues = &self.queues;
+        let mut pinned = Vec::new();
+        for ((key, stored), lane, flight) in self.in_flight.iter_mut_with_lane() {
+            if lane == FlightLane::Concrete
+                && !matches!(flight.origin, FlightOrigin::Unspecified { .. })
+            {
+                continue;
+            }
+            if key == native_id && lane != FlightLane::Placeholder {
+                continue;
+            }
+            if stored
+                .as_deref()
+                .is_some_and(|actual| actual.eq_ignore_ascii_case(&adapter))
+                && crate::lifecycle::matches_route_placeholder(&adapter, Some(persona), key)
+                && flight.origin.matches_placeholder_owner(persona)
+                && (!matches!(flight.origin, FlightOrigin::Unspecified { .. })
+                    || !queue_has_foreign_same_adapter_item_for_persona(
+                        queues, key, &adapter, persona,
+                    ))
+                && flight.origin.placeholder_first_native().is_none()
+                && flight.origin.pin_first_native(native_id)
+            {
+                pinned.push((key.clone(), stored.clone(), lane));
+            }
+        }
+        pinned
+    }
+
+    fn rollback_pinned_placeholder_flights(&mut self, pinned: Vec<FlightEntryKey>) {
+        for key in pinned {
+            if let Some(flight) = self.in_flight.get_exact_key_mut(&key) {
+                flight.origin.unpin_first_native();
+            }
+        }
+    }
+
+    fn rollback_pinned_placeholders(
+        &mut self,
+        previous: Vec<(String, String, QueuedOperatorPrompt)>,
+    ) {
+        for (key, id, old) in previous {
+            if let Some(row) = self
+                .queues
+                .get_mut(&key)
+                .and_then(|queue| queue.iter_mut().find(|q| q.id == id))
+            {
+                *row = old;
+            }
+        }
+    }
+
+    fn queue_has_other_adapter(&self, key: &str, expected_adapter: Option<&str>) -> bool {
+        let Some(expected) = canonical_adapter_scope(expected_adapter) else {
+            return false;
+        };
+        self.queues.get(key).is_some_and(|queue| {
+            queue.iter().any(|item| {
+                item.item_adapter()
+                    .is_some_and(|actual| !actual.eq_ignore_ascii_case(&expected))
+            })
+        })
+    }
+
+    fn has_unresolved_dispatch_for_adapter(
+        &self,
+        key: &str,
+        expected_adapter: Option<&str>,
+    ) -> bool {
         self.in_flight
-            .get(key)
-            .is_some_and(InFlightPrompt::has_dispatch_uncertainty)
+            .matching(key, expected_adapter)
+            .any(InFlightPrompt::has_dispatch_uncertainty)
             || self.queues.get(key).is_some_and(|queue| {
                 queue.iter().any(|item| {
-                    matches!(
-                        item.delivery_state,
-                        QueuedDeliveryState::Sending | QueuedDeliveryState::Unconfirmed
-                    )
+                    item_matches_adapter(item, expected_adapter)
+                        && matches!(
+                            item.delivery_state,
+                            QueuedDeliveryState::Sending | QueuedDeliveryState::Unconfirmed
+                        )
                 })
             })
     }
@@ -826,10 +2115,82 @@ impl PromptQueueState {
         canonical: &str,
         legacy: &str,
     ) -> Option<&QueuedOperatorPrompt> {
-        [canonical, legacy]
-            .into_iter()
-            .filter_map(|key| self.queue_head(key))
+        self.oldest_queue_head_among_for_adapter(&[canonical, legacy], Some(codex_route::VENDOR_ID))
+    }
+
+    fn oldest_queue_head_among_for_adapter_and_target(
+        &self,
+        keys: &[&str],
+        expected_adapter: Option<&str>,
+        target_canonical: Option<&str>,
+        target_is_placeholder: bool,
+        target_persona: Option<&str>,
+    ) -> Option<&QueuedOperatorPrompt> {
+        self.oldest_queue_head_among_for_adapter_and_target_with_foreign_pins(
+            keys,
+            expected_adapter,
+            target_canonical,
+            target_is_placeholder,
+            target_persona,
+            None,
+        )
+    }
+
+    fn oldest_queue_head_among_for_adapter_and_target_with_foreign_pins(
+        &self,
+        keys: &[&str],
+        expected_adapter: Option<&str>,
+        target_canonical: Option<&str>,
+        target_is_placeholder: bool,
+        target_persona: Option<&str>,
+        foreign_pinned_native_ids: Option<&BTreeSet<String>>,
+    ) -> Option<&QueuedOperatorPrompt> {
+        keys.iter()
+            .filter_map(|key| {
+                self.queue_head_for_adapter_and_target_with_foreign_pins(
+                    key,
+                    expected_adapter,
+                    target_canonical,
+                    target_is_placeholder,
+                    target_persona,
+                    foreign_pinned_native_ids,
+                )
+            })
             .min_by_key(|item| item.admission_seq)
+    }
+
+    fn oldest_queue_head_among_for_adapter(
+        &self,
+        keys: &[&str],
+        expected_adapter: Option<&str>,
+    ) -> Option<&QueuedOperatorPrompt> {
+        self.oldest_queue_head_among_for_adapter_and_target(
+            keys,
+            expected_adapter,
+            None,
+            false,
+            None,
+        )
+    }
+
+    fn clear_transient_busy_retries_for_session(&mut self, session_key: &str) {
+        let ids: Vec<String> = self
+            .queues
+            .iter()
+            .flat_map(|(key, queue)| {
+                queue
+                    .iter()
+                    .filter(move |item| {
+                        key == session_key
+                            || item.session_id == session_key
+                            || item.intended_codex_thread_id.as_deref() == Some(session_key)
+                    })
+                    .map(|item| item.id.clone())
+            })
+            .collect();
+        for id in ids {
+            self.transient_busy_auto_retries.remove(&id);
+        }
     }
 
     fn codex_queue_has_unconfirmed(
@@ -841,9 +2202,10 @@ impl PromptQueueState {
         [canonical, legacy].into_iter().any(|key| {
             self.queues.get(key).is_some_and(|queue| {
                 queue.iter().any(|item| {
-                    item.delivery_state == QueuedDeliveryState::Unconfirmed
-                        || (item.delivery_state == QueuedDeliveryState::Sending
-                            && owned_prompt_id != Some(item.id.as_str()))
+                    item_matches_adapter(item, Some(codex_route::VENDOR_ID))
+                        && (item.delivery_state == QueuedDeliveryState::Unconfirmed
+                            || (item.delivery_state == QueuedDeliveryState::Sending
+                                && owned_prompt_id != Some(item.id.as_str())))
                 })
             })
         })
@@ -861,13 +2223,25 @@ impl PromptQueueState {
     }
 
     fn archive_refused_claude_drafts(&mut self, session_key: &str) -> bool {
+        self.archive_refused_claude_drafts_for_persona(session_key, None)
+    }
+
+    fn archive_refused_claude_drafts_for_persona(
+        &mut self,
+        session_key: &str,
+        persona: Option<&str>,
+    ) -> bool {
         let Some(queue) = self.queues.get_mut(session_key) else {
             return false;
         };
         let mut changed = false;
         queue.retain(|item| {
-            if item.claude_binding.is_some() && item.retained_as_draft {
+            if let Some(binding) = item.claude_binding.as_ref()
+                && item.retained_as_draft
+                && persona.is_none_or(|p| binding.persona_name().eq_ignore_ascii_case(p))
+            {
                 self.composer_hold_probes.remove(&item.id);
+                self.transient_busy_auto_retries.remove(&item.id);
                 self.refused_claude_drafts
                     .insert(item.id.clone(), (item.clone(), Instant::now()));
                 changed = true;
@@ -968,6 +2342,7 @@ impl PromptQueueState {
     ) -> (QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>) {
         let mut item = self.make_item(session_key, input, admission_seq);
         item.admission_wait_reason = wait_reason;
+        self.clear_transient_busy_retries_for_session(session_key);
         let queue = self.queues.entry(session_key.to_string()).or_default();
         let index = queue.partition_point(|pending| pending.admission_seq < admission_seq);
         queue.insert(index, item.clone());
@@ -1012,6 +2387,9 @@ impl PromptQueueState {
             claude_invalidated: false,
             admitted_current: true,
             intended_vendor: input.intended_vendor,
+            empty_id_placeholder: input.empty_id_placeholder,
+            pinned_native_session: input.pinned_native_session,
+            pinned_native_id: None,
             persona: input.persona,
             prompt: input.prompt,
             effective_body: input.effective_body,
@@ -1030,6 +2408,561 @@ impl PromptQueueState {
             retries_exhausted: false,
         }
     }
+}
+
+/// Explicit ownership scope for queue, in-flight, reservation, and model-override clearing.
+/// Replacing unscoped bare-persona clearing with an explicit owner prevents teardown/remodel
+/// or reset of persona `P` from wiping a surviving foreign route (even on the same vendor)
+/// whose native session ID or bare persona collides with a cleared key.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct QueueClearOwner<'a> {
+    pub(crate) adapter: Option<&'a str>,
+    pub(crate) owner_persona: Option<&'a str>,
+    pub(crate) allow_same_persona_webhook: bool,
+}
+
+impl<'a> QueueClearOwner<'a> {
+    #[cfg(test)]
+    pub(crate) fn adapter(adapter: Option<&'a str>) -> Self {
+        Self {
+            adapter,
+            owner_persona: None,
+            allow_same_persona_webhook: false,
+        }
+    }
+
+    pub(crate) fn adapter_for_persona(
+        adapter: Option<&'a str>,
+        owner_persona: Option<&'a str>,
+    ) -> Self {
+        Self {
+            adapter,
+            owner_persona,
+            allow_same_persona_webhook: false,
+        }
+    }
+
+    fn canonical(self) -> Self {
+        let owner_persona = self
+            .owner_persona
+            .map(str::trim)
+            .filter(|persona| !persona.is_empty());
+        Self {
+            adapter: self
+                .adapter
+                .map(fl_wire::identity::canonical_vendor_id)
+                .filter(|adapter| !adapter.is_empty()),
+            owner_persona,
+            allow_same_persona_webhook: self.allow_same_persona_webhook && owner_persona.is_some(),
+        }
+    }
+
+    fn is_scoped(self) -> bool {
+        self.adapter.is_some() || self.owner_persona.is_some()
+    }
+}
+
+fn route_is_foreign_to_owner(
+    route: &fl_wire::identity::VendorRoute,
+    route_persona: &str,
+    owner: QueueClearOwner<'_>,
+) -> bool {
+    let owner = owner.canonical();
+    if let Some(owner_persona) = owner.owner_persona
+        && !route_persona.eq_ignore_ascii_case(owner_persona)
+    {
+        return true;
+    }
+    if let Some(owner_adapter) = owner.adapter {
+        let route_adapter = fl_wire::identity::canonical_vendor_id(route.canonical_vendor());
+        if route_adapter.eq_ignore_ascii_case(owner_adapter) {
+            false
+        } else {
+            !(owner.allow_same_persona_webhook
+                && owner
+                    .owner_persona
+                    .is_some_and(|persona| route_persona.eq_ignore_ascii_case(persona))
+                && route_adapter.eq_ignore_ascii_case("webhook"))
+        }
+    } else {
+        false
+    }
+}
+
+pub(crate) fn key_has_foreign_route(
+    saved_routes: &fl_wire::identity::RouteTable,
+    key: &str,
+    owner: QueueClearOwner<'_>,
+) -> bool {
+    let owner = owner.canonical();
+    if !owner.is_scoped() {
+        return false;
+    }
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    saved_routes.entries.iter().any(|(route_persona, entry)| {
+        (entry.route.matches_session_id(trimmed)
+            || route_persona.eq_ignore_ascii_case(trimmed)
+            || entry
+                .hosted_id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(trimmed)))
+            && route_is_foreign_to_owner(&entry.route, route_persona, owner)
+    })
+}
+
+fn key_has_foreign_same_adapter_route(
+    saved_routes: &fl_wire::identity::RouteTable,
+    key: &str,
+    owner: QueueClearOwner<'_>,
+) -> bool {
+    let owner = owner.canonical();
+    let (Some(owner_adapter), Some(owner_persona)) = (owner.adapter, owner.owner_persona) else {
+        return false;
+    };
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    saved_routes.entries.iter().any(|(route_persona, entry)| {
+        (entry.route.matches_session_id(trimmed)
+            || route_persona.eq_ignore_ascii_case(trimmed)
+            || entry
+                .hosted_id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(trimmed)))
+            && !route_persona.eq_ignore_ascii_case(owner_persona)
+            && fl_wire::identity::canonical_vendor_id(entry.route.canonical_vendor())
+                .eq_ignore_ascii_case(owner_adapter)
+    })
+}
+
+fn queue_has_foreign_same_adapter_item_for_persona(
+    queues: &BTreeMap<String, Vec<QueuedOperatorPrompt>>,
+    key: &str,
+    owner_adapter: &str,
+    owner_persona: &str,
+) -> bool {
+    queues.get(key).is_some_and(|queue| {
+        queue.iter().any(|item| {
+            item.item_adapter()
+                .is_some_and(|actual| actual.eq_ignore_ascii_case(owner_adapter))
+                && item
+                    .item_owner_persona()
+                    .is_some_and(|persona| !persona.eq_ignore_ascii_case(owner_persona))
+        })
+    })
+}
+
+fn queue_has_foreign_same_adapter_item(
+    guard: &PromptQueueState,
+    key: &str,
+    owner: QueueClearOwner<'_>,
+) -> bool {
+    let owner = owner.canonical();
+    let (Some(owner_adapter), Some(owner_persona)) = (owner.adapter, owner.owner_persona) else {
+        return false;
+    };
+    queue_has_foreign_same_adapter_item_for_persona(
+        &guard.queues,
+        key,
+        owner_adapter,
+        owner_persona,
+    )
+}
+
+fn flight_has_foreign_same_adapter_persona(
+    guard: &PromptQueueState,
+    key: &str,
+    owner: QueueClearOwner<'_>,
+) -> bool {
+    let owner = owner.canonical();
+    let (Some(owner_adapter), Some(owner_persona)) = (owner.adapter, owner.owner_persona) else {
+        return false;
+    };
+    guard
+        .in_flight
+        .iter()
+        .any(|((flight_key, stored), flight)| {
+            flight_key == key
+                && stored
+                    .as_deref()
+                    .is_some_and(|actual| actual.eq_ignore_ascii_case(owner_adapter))
+                && flight
+                    .origin
+                    .owner_persona()
+                    .is_some_and(|persona| !persona.eq_ignore_ascii_case(owner_persona))
+        })
+}
+
+fn queue_has_foreign_item_in_state(
+    guard: &PromptQueueState,
+    key: &str,
+    owner: QueueClearOwner<'_>,
+) -> bool {
+    let owner = owner.canonical();
+    guard.queues.get(key).is_some_and(|queue| {
+        queue.iter().any(|item| {
+            owner.owner_persona.is_some_and(|persona| {
+                item.item_owner_persona()
+                    .is_some_and(|ip| !ip.eq_ignore_ascii_case(persona))
+            }) || owner.adapter.is_some_and(|owner_adapter| {
+                item.item_adapter().is_some_and(|actual| {
+                    !actual.eq_ignore_ascii_case(owner_adapter)
+                        && !(owner.allow_same_persona_webhook
+                            && owner.owner_persona.is_some_and(|persona| {
+                                item.item_owner_persona()
+                                    .is_some_and(|ip| ip.eq_ignore_ascii_case(persona))
+                            })
+                            && actual.eq_ignore_ascii_case("webhook"))
+                })
+            })
+        })
+    })
+}
+
+pub(crate) fn queued_item_applies_to_target_with_foreign_pins(
+    item: &QueuedOperatorPrompt,
+    expected_adapter: Option<&str>,
+    target_canonical: Option<&str>,
+    target_persona: Option<&str>,
+    target_is_empty_id_placeholder: bool,
+    foreign_pinned_native_ids: Option<&BTreeSet<String>>,
+) -> bool {
+    PromptQueueState::item_applies_to_target_with_foreign_pins(
+        item,
+        expected_adapter,
+        target_canonical,
+        target_persona,
+        target_is_empty_id_placeholder,
+        foreign_pinned_native_ids,
+    )
+}
+
+fn owner_matches_item(
+    item: &QueuedOperatorPrompt,
+    owner: QueueClearOwner<'_>,
+    collides: bool,
+    foreign_route_owns_key: bool,
+    foreign_same_adapter: bool,
+    placeholder_sweep_only: bool,
+) -> bool {
+    let owner = owner.canonical();
+    let item_persona = item.item_owner_persona();
+    if let Some(persona) = owner.owner_persona {
+        if item_persona.is_some_and(|p| !p.eq_ignore_ascii_case(persona)) {
+            return false;
+        }
+        if item_persona.is_none() && (foreign_route_owns_key || foreign_same_adapter) {
+            return false;
+        }
+    }
+    if placeholder_sweep_only
+        && item.pinned_native_session
+        && !item_persona.is_some_and(|p| {
+            owner
+                .owner_persona
+                .is_some_and(|op| p.eq_ignore_ascii_case(op))
+        })
+    {
+        return false;
+    }
+    if let Some(owner_adapter) = owner.adapter {
+        match item.item_adapter() {
+            Some(actual) if actual.eq_ignore_ascii_case(owner_adapter) => true,
+            Some(actual)
+                if !placeholder_sweep_only
+                    && owner.allow_same_persona_webhook
+                    && actual.eq_ignore_ascii_case("webhook")
+                    && (item_persona.is_some() || !collides) =>
+            {
+                true
+            }
+            Some(_) => false,
+            None => !collides,
+        }
+    } else if owner.owner_persona.is_some() {
+        item_persona.is_some() || !collides
+    } else {
+        true
+    }
+}
+
+fn owner_matches_flight(
+    flight_adapter: Option<&str>,
+    flight: &InFlightPrompt,
+    owner: QueueClearOwner<'_>,
+    collides: bool,
+    foreign_route_owns_key: bool,
+    foreign_same_adapter_owns_key: bool,
+    placeholder_sweep_only: bool,
+) -> bool {
+    let owner = owner.canonical();
+    if let (Some(owner_persona), Some(flight_persona)) =
+        (owner.owner_persona, flight.origin.owner_persona())
+        && !flight_persona.eq_ignore_ascii_case(owner_persona)
+    {
+        return false;
+    }
+    if placeholder_sweep_only {
+        if flight.origin.is_concrete() {
+            return false;
+        }
+        if let Some(owner_persona) = owner.owner_persona
+            && !flight.origin.matches_placeholder_owner(owner_persona)
+        {
+            return false;
+        }
+    }
+    if let Some(owner_adapter) = owner.adapter {
+        match flight_adapter {
+            Some(actual) if actual.eq_ignore_ascii_case(owner_adapter) => {
+                let explicit_owner_match = owner.owner_persona.is_some_and(|op| {
+                    flight
+                        .origin
+                        .owner_persona()
+                        .is_some_and(|fp| fp.eq_ignore_ascii_case(op))
+                });
+                explicit_owner_match
+                    || !(owner.owner_persona.is_some() && foreign_same_adapter_owns_key)
+            }
+            Some(actual)
+                if !placeholder_sweep_only
+                    && owner.allow_same_persona_webhook
+                    && !foreign_route_owns_key
+                    && actual.eq_ignore_ascii_case("webhook") =>
+            {
+                true
+            }
+            Some(_) => false,
+            None => !placeholder_sweep_only && !collides && !foreign_route_owns_key,
+        }
+    } else if owner.owner_persona.is_some() {
+        !collides && !foreign_route_owns_key
+    } else {
+        true
+    }
+}
+
+fn item_matches_placeholder_owner(
+    item: &QueuedOperatorPrompt,
+    adapter: &str,
+    persona: &str,
+) -> bool {
+    if !item.empty_id_placeholder {
+        return false;
+    }
+    if !item
+        .item_adapter()
+        .is_some_and(|actual| actual.eq_ignore_ascii_case(adapter))
+    {
+        return false;
+    }
+    match item
+        .persona
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        Some(item_persona) => item_persona.eq_ignore_ascii_case(persona),
+        None => {
+            crate::lifecycle::matches_route_placeholder(adapter, Some(persona), &item.session_id)
+        }
+    }
+}
+
+/// `true` when `session_id` names a concrete native session target rather than an empty string,
+/// a hosted `{vendor}:{persona}` alias, an unconfirmed bare persona name, or an empty-id
+/// `{vendor}-{persona}` discovery placeholder.
+///
+/// When `confirmed_concrete_route` is `true` (the caller already proved `session_id` came from a
+/// live concrete non-empty-ID route where `route.session_identity().is_some()`), a concrete
+/// native session ID that literally equals `persona` or `{vendor}-{persona}` is accepted.
+pub(crate) fn is_concrete_native_target_with_route_proof(
+    adapter: Option<&str>,
+    persona: Option<&str>,
+    session_id: &str,
+    confirmed_concrete_route: bool,
+) -> bool {
+    let trimmed = session_id.trim();
+    !trimmed.is_empty()
+        && fl_wire::identity::parse_hosted_identity(trimmed).is_err()
+        && (confirmed_concrete_route
+            || (!persona.is_some_and(|p| p.eq_ignore_ascii_case(trimmed))
+                && !adapter.is_some_and(|adapter| {
+                    crate::lifecycle::matches_route_placeholder(adapter, persona, trimmed)
+                })))
+}
+
+pub(crate) fn explicit_requested_adapter(requested: &str) -> Option<String> {
+    if let Ok((vendor, _)) = fl_wire::identity::parse_hosted_identity(requested) {
+        return Some(vendor);
+    }
+    let trimmed = requested.trim();
+    if trimmed
+        .strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)
+        .is_some_and(|native| uuid::Uuid::parse_str(native).is_ok())
+    {
+        return Some(codex_route::VENDOR_ID.to_owned());
+    }
+    None
+}
+
+pub(crate) fn item_matches_adapter(
+    item: &QueuedOperatorPrompt,
+    expected_adapter: Option<&str>,
+) -> bool {
+    item_matches_adapter_with_unscoped(item, expected_adapter, true)
+}
+
+pub(crate) fn item_matches_adapter_with_unscoped(
+    item: &QueuedOperatorPrompt,
+    expected_adapter: Option<&str>,
+    allow_unscoped: bool,
+) -> bool {
+    let Some(expected) = expected_adapter.map(fl_wire::identity::canonical_vendor_id) else {
+        return true;
+    };
+    match item.item_adapter() {
+        Some(actual) => actual.eq_ignore_ascii_case(expected),
+        None => allow_unscoped,
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct QueueDestinationScope<'a> {
+    pub canonical_id: Option<&'a str>,
+    pub owner_persona: Option<&'a str>,
+    pub is_empty_id_placeholder: bool,
+    pub confirmed_concrete_route: bool,
+    pub foreign_pinned_native_ids: Option<&'a BTreeSet<String>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ClaimConcretePersona<'a> {
+    FallbackToItem,
+    Resolved(Option<&'a str>),
+}
+
+pub(crate) fn item_matches_queue_request(
+    item: &QueuedOperatorPrompt,
+    requested: &str,
+    resolved_adapter: Option<&str>,
+    requested_is_persona: bool,
+    has_collision: bool,
+    is_ambiguous: bool,
+    scope: QueueDestinationScope<'_>,
+) -> bool {
+    if is_ambiguous {
+        return !requested_is_persona && !item.retained_as_draft;
+    }
+    let allow_unscoped = !has_collision;
+    let parsed_hosted = fl_wire::identity::parse_hosted_identity(requested).ok();
+    let trimmed = requested.trim();
+    let canonical = scope
+        .canonical_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let bare_old_native_key = parsed_hosted.is_none()
+        && item.session_id == trimmed
+        && canonical.is_some_and(|c| c != trimmed);
+    let explicit_adapter = explicit_requested_adapter(requested);
+    let item_persona = item
+        .claude_binding
+        .as_ref()
+        .map(|binding| binding.persona_name())
+        .or(item.persona.as_deref());
+    let base_matches = if let Some((vendor, req_persona)) = parsed_hosted.as_ref() {
+        if !item_matches_adapter_with_unscoped(item, Some(vendor), allow_unscoped) {
+            false
+        } else if item.retained_as_draft
+            && let Some(binding) = item.claude_binding.as_ref()
+        {
+            binding.persona_name().eq_ignore_ascii_case(req_persona)
+        } else {
+            true
+        }
+    } else if requested_is_persona {
+        if item.retained_as_draft {
+            if !item_matches_adapter_with_unscoped(item, resolved_adapter, allow_unscoped) {
+                false
+            } else if let Some(item_persona) = item_persona {
+                item_persona.eq_ignore_ascii_case(trimmed)
+            } else {
+                true
+            }
+        } else if has_collision {
+            item_matches_adapter_with_unscoped(item, resolved_adapter, false)
+        } else if scope.confirmed_concrete_route
+            && !item.empty_id_placeholder
+            && !bare_old_native_key
+        {
+            item_matches_adapter_with_unscoped(item, resolved_adapter, allow_unscoped)
+        } else if let Some(item_persona) = item_persona {
+            if item_persona.eq_ignore_ascii_case(trimmed) {
+                true
+            } else if !item_persona.eq_ignore_ascii_case(&item.session_id) {
+                false
+            } else {
+                item_matches_adapter_with_unscoped(item, resolved_adapter, allow_unscoped)
+            }
+        } else {
+            item_matches_adapter_with_unscoped(item, resolved_adapter, allow_unscoped)
+        }
+    } else if trimmed
+        .strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)
+        .is_some_and(|native| uuid::Uuid::parse_str(native).is_ok())
+    {
+        item_matches_adapter_with_unscoped(item, Some(codex_route::VENDOR_ID), allow_unscoped)
+    } else if item.retained_as_draft || has_collision {
+        item_matches_adapter_with_unscoped(item, resolved_adapter, allow_unscoped)
+    } else {
+        true
+    };
+    if !base_matches || item.retained_as_draft {
+        return base_matches;
+    }
+    let enforce_resolved_adapter = parsed_hosted.is_some()
+        || explicit_adapter.is_some()
+        || has_collision
+        || (requested_is_persona
+            && !item_persona.is_some_and(|persona| persona.eq_ignore_ascii_case(trimmed)));
+    let scope_adapter = if enforce_resolved_adapter {
+        resolved_adapter.or(explicit_adapter.as_deref())
+    } else {
+        None
+    };
+    let target_persona = parsed_hosted
+        .as_ref()
+        .map(|(_, persona)| persona.as_str())
+        .or(scope.owner_persona)
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+    let bare_exact_concrete_pin = parsed_hosted.is_none()
+        && !requested_is_persona
+        && !item.empty_id_placeholder
+        && item.explicit_pinned_destination() == Some(trimmed);
+    if bare_exact_concrete_pin {
+        return item_matches_adapter(item, scope_adapter);
+    }
+    if scope.is_empty_id_placeholder || scope.confirmed_concrete_route || target_persona.is_some() {
+        let target_canonical = (scope.confirmed_concrete_route && !bare_old_native_key)
+            .then_some(canonical)
+            .flatten();
+        if !PromptQueueState::item_applies_to_target_with_foreign_pins(
+            item,
+            scope_adapter,
+            target_canonical,
+            target_persona,
+            scope.is_empty_id_placeholder,
+            scope.foreign_pinned_native_ids,
+        ) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Multiplexed WebSocket frame envelope on `/ws/v1` and `/api/v1/stream` (spec §4.1).
@@ -1487,8 +3420,8 @@ impl HubState {
             ..
         } = &mut *guard;
         targets.retain(|key, _| {
-            in_flight.contains_key(key)
-                || active_queue_sends.contains(key)
+            in_flight.contains_any(key)
+                || active_queue_sends.contains_any(key)
                 || queues.get(key).is_some_and(|q| !q.is_empty())
         });
         if let Some(target) = targets.get(raw) {
@@ -1507,8 +3440,36 @@ impl HubState {
     /// Forget the in-flight marker for `session_key`, so the session no longer reads as busy
     /// because of a prompt the operator just interrupted. Queued prompts stay queued.
     pub fn clear_session_in_flight(&self, session_key: &str) {
+        self.clear_session_in_flight_for_adapter(session_key, None);
+    }
+
+    pub(crate) fn clear_session_in_flight_for_adapter(
+        &self,
+        session_key: &str,
+        expected_adapter: Option<&str>,
+    ) {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        guard.in_flight.remove(session_key);
+        guard.in_flight.remove_for(session_key, expected_adapter);
+        guard.clear_transient_busy_retries_for_session(session_key);
+    }
+
+    pub(crate) fn clear_session_in_flight_for_adapter_in_lane(
+        &self,
+        session_key: &str,
+        expected_adapter: Option<&str>,
+        target_lane: FlightLane,
+        owner_persona: Option<&str>,
+        allow_clear_unscoped: bool,
+    ) {
+        let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        guard.in_flight.remove_for_target(
+            session_key,
+            expected_adapter,
+            target_lane,
+            owner_persona,
+            allow_clear_unscoped,
+        );
+        guard.clear_transient_busy_retries_for_session(session_key);
     }
 
     pub(crate) fn queue_available(&self) -> bool {
@@ -1524,46 +3485,92 @@ impl HubState {
         guard.queues.get(session_key).cloned().unwrap_or_default()
     }
 
+    #[cfg(test)]
     pub(crate) fn codex_queue_view(&self, canonical: &str, legacy: &str) -> CodexQueueView {
-        self.codex_queue_projection(canonical, legacy, false, None)
+        self.codex_queue_projection(canonical, legacy, false, false, None, None)
+    }
+
+    pub(crate) fn codex_queue_view_for_collision(
+        &self,
+        canonical: &str,
+        legacy: &str,
+        has_collision: bool,
+    ) -> CodexQueueView {
+        self.codex_queue_projection(canonical, legacy, has_collision, false, None, None)
     }
 
     pub(crate) fn codex_queue_view_with_drafts(
         &self,
         canonical: &str,
         legacy: &str,
+        has_collision: bool,
         draft_persona: Option<&str>,
+        draft_adapter: Option<&str>,
     ) -> CodexQueueView {
-        self.codex_queue_projection(canonical, legacy, true, draft_persona)
+        self.codex_queue_projection(
+            canonical,
+            legacy,
+            has_collision,
+            true,
+            draft_persona,
+            draft_adapter,
+        )
     }
 
     fn codex_queue_projection(
         &self,
         canonical: &str,
         legacy: &str,
+        has_collision: bool,
         include_refused_drafts: bool,
         draft_persona: Option<&str>,
+        draft_adapter: Option<&str>,
     ) -> CodexQueueView {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         let keys = [canonical, legacy];
+        let codex_scope = Some(codex_route::VENDOR_ID);
+        let multi_adapter_queue = keys.into_iter().any(|key| {
+            guard.queues.get(key).is_some_and(|items| {
+                let mut first_adapter: Option<&str> = None;
+                for item in items {
+                    if let Some(adapter) = item.item_adapter() {
+                        match first_adapter {
+                            None => first_adapter = Some(adapter),
+                            Some(first) if !first.eq_ignore_ascii_case(adapter) => return true,
+                            _ => {}
+                        }
+                    }
+                }
+                first_adapter
+                    .is_some_and(|first| !first.eq_ignore_ascii_case(codex_route::VENDOR_ID))
+            })
+        });
+        let allow_unscoped = !has_collision && !multi_adapter_queue;
         let mut queue: Vec<_> = keys
             .into_iter()
             .filter_map(|key| guard.queues.get(key))
             .flatten()
+            .filter(|item| item_matches_adapter_with_unscoped(item, codex_scope, allow_unscoped))
             .cloned()
             .collect();
         queue.sort_by_key(|item| item.admission_seq);
 
         let in_flight_unconfirmed = keys.into_iter().any(|key| {
-            guard.in_flight.get(key).is_some_and(|flight| {
-                flight.require_observed_completion && flight.codex_completion.is_none()
-            })
+            guard
+                .in_flight
+                .matching_in_lane(key, codex_scope, FlightLane::Concrete)
+                .any(|flight| {
+                    flight.require_observed_completion && flight.codex_completion.is_none()
+                })
         }) || queue
             .iter()
             .any(|item| item.delivery_state == QueuedDeliveryState::Unconfirmed);
         let is_busy = in_flight_unconfirmed
             || keys.into_iter().any(|key| {
-                guard.in_flight.contains_key(key) || guard.active_queue_sends.contains(key)
+                guard
+                    .in_flight
+                    .has_matching_in_lane(key, codex_scope, FlightLane::Concrete)
+                    || guard.active_queue_sends.blocks(key, codex_scope)
             })
             || queue
                 .iter()
@@ -1574,6 +3581,7 @@ impl HubState {
                 &guard,
                 canonical,
                 draft_persona,
+                draft_adapter,
             ));
         }
         CodexQueueView {
@@ -1583,47 +3591,226 @@ impl HubState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn find_queued_prompt(
         &self,
         canonical: &str,
         requested: &str,
         codex_legacy: Option<&str>,
+        resolved_adapter: Option<&str>,
+        requested_is_persona: bool,
+        has_collision: bool,
+        scope: QueueDestinationScope<'_>,
         prompt_id: &str,
     ) -> Option<QueuedOperatorPrompt> {
+        let guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        let direct = [Some(canonical), Some(requested), codex_legacy]
+            .into_iter()
+            .flatten()
+            .filter_map(|key| guard.queues.get(key))
+            .flatten()
+            .find(|item| {
+                item.id == prompt_id
+                    && item_matches_queue_request(
+                        item,
+                        requested,
+                        resolved_adapter,
+                        requested_is_persona,
+                        has_collision,
+                        false,
+                        scope,
+                    )
+            });
+        if let Some(item) = direct {
+            return Some(item.clone());
+        }
+        if scope.is_empty_id_placeholder {
+            return None;
+        }
+        guard
+            .queues
+            .iter()
+            .filter(|(key, _)| {
+                let key = key.as_str();
+                key != canonical && key != requested && codex_legacy != Some(key)
+            })
+            .flat_map(|(_, items)| items.iter())
+            .find(|item| {
+                item.id == prompt_id
+                    && item.pinned_native_id.as_deref() == Some(canonical)
+                    && item_matches_queue_request(
+                        item,
+                        requested,
+                        resolved_adapter,
+                        requested_is_persona,
+                        has_collision,
+                        false,
+                        scope,
+                    )
+            })
+            .cloned()
+    }
+
+    pub(crate) fn has_unscoped_queued_prompt(
+        &self,
+        canonical: &str,
+        requested: &str,
+        codex_legacy: Option<&str>,
+        prompt_id: &str,
+    ) -> bool {
         let guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         [Some(canonical), Some(requested), codex_legacy]
             .into_iter()
             .flatten()
             .filter_map(|key| guard.queues.get(key))
             .flatten()
-            .find(|item| item.id == prompt_id)
+            .any(|item| item.id == prompt_id && item.item_adapter().is_none())
+    }
+
+    pub(crate) fn find_unscoped_queued_prompt(
+        &self,
+        canonical: &str,
+        prompt_id: &str,
+    ) -> Option<QueuedOperatorPrompt> {
+        let guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .queues
+            .get(canonical)?
+            .iter()
+            .find(|item| {
+                item.session_id == canonical
+                    && item.id == prompt_id
+                    && item.item_adapter().is_none()
+            })
             .cloned()
     }
 
+    #[cfg(test)]
     pub(crate) fn session_prompt_queue_view(
         &self,
         session_key: &str,
         persona: Option<&str>,
         include_refused_drafts: bool,
     ) -> Vec<QueuedOperatorPrompt> {
+        self.session_prompt_queue_view_for_request(
+            session_key,
+            session_key,
+            persona,
+            include_refused_drafts,
+            None,
+            false,
+            false,
+            false,
+            QueueDestinationScope::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn session_prompt_queue_view_for_request(
+        &self,
+        session_key: &str,
+        requested: &str,
+        persona: Option<&str>,
+        include_refused_drafts: bool,
+        resolved_adapter: Option<&str>,
+        requested_is_persona: bool,
+        has_collision: bool,
+        is_ambiguous: bool,
+        scope: QueueDestinationScope<'_>,
+    ) -> Vec<QueuedOperatorPrompt> {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         guard.expire_refused_claude_drafts(Instant::now());
-        let mut queue = guard.queues.get(session_key).cloned().unwrap_or_default();
-        if include_refused_drafts {
+        let mut queue: Vec<_> = guard
+            .queues
+            .get(session_key)
+            .into_iter()
+            .flatten()
+            .filter(|item| {
+                item_matches_queue_request(
+                    item,
+                    requested,
+                    resolved_adapter,
+                    requested_is_persona,
+                    has_collision,
+                    is_ambiguous,
+                    scope,
+                )
+            })
+            .cloned()
+            .collect();
+        if !is_ambiguous && !scope.is_empty_id_placeholder {
+            let pinned_target = scope.canonical_id.unwrap_or(session_key);
+            let mut cross_bucket: Vec<_> = guard
+                .queues
+                .iter()
+                .filter(|(key, _)| key.as_str() != session_key)
+                .flat_map(|(_, items)| items.iter())
+                .filter(|item| {
+                    item.pinned_native_id.as_deref() == Some(pinned_target)
+                        && item_matches_queue_request(
+                            item,
+                            requested,
+                            resolved_adapter,
+                            requested_is_persona,
+                            has_collision,
+                            false,
+                            scope,
+                        )
+                })
+                .cloned()
+                .collect();
+            if !cross_bucket.is_empty() {
+                queue.append(&mut cross_bucket);
+                queue.sort_by(|a, b| {
+                    (a.admission_seq(), &a.created_at, &a.id).cmp(&(
+                        b.admission_seq(),
+                        &b.created_at,
+                        &b.id,
+                    ))
+                });
+            }
+        }
+        if include_refused_drafts && !is_ambiguous {
+            let explicit_adapter = explicit_requested_adapter(requested);
+            let draft_adapter = resolved_adapter.or(explicit_adapter.as_deref());
             queue.extend(Self::matching_refused_claude_drafts(
                 &guard,
                 session_key,
                 persona,
+                draft_adapter,
             ));
         }
         queue
+    }
+
+    pub(crate) fn cross_bucket_pinned_items(
+        &self,
+        canonical: &str,
+        exclude_buckets: &[&str],
+    ) -> Vec<QueuedOperatorPrompt> {
+        let guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .queues
+            .iter()
+            .filter(|(key, _)| !exclude_buckets.contains(&key.as_str()))
+            .flat_map(|(_, items)| items.iter())
+            .filter(|item| item.pinned_native_id.as_deref() == Some(canonical))
+            .cloned()
+            .collect()
     }
 
     fn matching_refused_claude_drafts(
         queues: &PromptQueueState,
         session_key: &str,
         persona: Option<&str>,
+        expected_adapter: Option<&str>,
     ) -> Vec<QueuedOperatorPrompt> {
+        if !expected_adapter.is_none_or(|adapter| {
+            fl_wire::identity::canonical_vendor_id(adapter)
+                .eq_ignore_ascii_case(claude_route::VENDOR_ID)
+        }) {
+            return Vec::new();
+        }
         let mut drafts: Vec<_> = queues
             .refused_claude_drafts
             .values()
@@ -1659,8 +3846,15 @@ impl HubState {
         &self,
         session_key: &str,
         persona: Option<&str>,
+        expected_adapter: Option<&str>,
         prompt_id: &str,
     ) -> Option<QueuedOperatorPrompt> {
+        if !expected_adapter.is_none_or(|adapter| {
+            fl_wire::identity::canonical_vendor_id(adapter)
+                .eq_ignore_ascii_case(claude_route::VENDOR_ID)
+        }) {
+            return None;
+        }
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         guard.expire_refused_claude_drafts(Instant::now());
         let (item, _) = guard.refused_claude_drafts.get(prompt_id)?;
@@ -1728,11 +3922,14 @@ impl HubState {
         by: String,
         attachments: Vec<SavedPromptAttachment>,
     ) -> Option<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>)> {
-        let observed_route = discovery::lookup_one_route_session_with_routes(
+        let Ok(observed_route) = discovery::lookup_one_route_session_for_persona_with_routes(
             &discovery::DiscoveryStoreSnapshot::default(),
             self.route_files(),
             session_key,
-        );
+            persona.as_deref(),
+        ) else {
+            return None;
+        };
         let observed = observed_route.as_ref().map(|(session, _)| session);
         let intended_codex_thread_id = match observed {
             Some(session) if session.adapter == codex_route::VENDOR_ID => Some(session.id.clone()),
@@ -1750,6 +3947,17 @@ impl HubState {
         if !guard.has_room(session_key) || effective_body.len() > MAX_QUEUED_PROMPT_BYTES {
             return None;
         }
+        let selected_route_entry = observed_route
+            .as_ref()
+            .and_then(|(session, routes)| routes.get(session.persona.as_deref()?));
+        let exact_observed_id = observed.is_some_and(|session| session.id == session_key.trim());
+        let empty_id_placeholder = selected_route_entry
+            .is_some_and(|entry| lifecycle::is_empty_id_placeholder_route(&entry.route));
+        let pinned_native_session = exact_observed_id
+            && !empty_id_placeholder
+            && selected_route_entry.is_some_and(|entry| entry.route.session_identity().is_some());
+        let intended_vendor = observed
+            .map(|session| fl_wire::identity::canonical_vendor_id(&session.adapter).to_owned());
         let admission = guard.enqueue(
             session_key,
             DirectPromptInput {
@@ -1762,7 +3970,9 @@ impl HubState {
                 claude_terminal: observed.is_some_and(|s| s.adapter == "claude")
                     && fl_wire::dispatcher::is_owner_sender(&by),
                 claude_binding: None,
-                intended_vendor: None,
+                intended_vendor,
+                empty_id_placeholder,
+                pinned_native_session,
                 persona,
                 prompt,
                 effective_body,
@@ -1781,36 +3991,200 @@ impl HubState {
         raw: &str,
         prompt_id: &str,
     ) -> Option<QueuedOperatorPrompt> {
-        self.claim_queued_prompt_aliases_inner(canonical, raw, None, prompt_id, false)
+        self.claim_queued_prompt_aliases_inner(
+            canonical,
+            raw,
+            None,
+            &[],
+            None,
+            prompt_id,
+            false,
+            ClaimConcretePersona::FallbackToItem,
+            None,
+        )
+        .map(|(item, _, _)| item)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn claim_queued_prompt_aliases_inner(
         &self,
         canonical: &str,
         raw: &str,
         codex_legacy: Option<&str>,
+        sibling_keys: &[&str],
+        expected_adapter: Option<&str>,
         prompt_id: &str,
         require_idle: bool,
-    ) -> Option<QueuedOperatorPrompt> {
+        concrete_target_persona: ClaimConcretePersona<'_>,
+        foreign_pinned_native_ids: Option<&BTreeSet<String>>,
+    ) -> Option<(QueuedOperatorPrompt, PreClaimHoldState, Option<String>)> {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        let queue_key = if guard
+            .queues
+            .get(canonical)
+            .is_some_and(|q| q.iter().any(|item| item.id == prompt_id))
+        {
+            canonical
+        } else {
+            raw
+        };
+        let (item_adapter, item_persona, item_empty_id_placeholder) = guard
+            .queues
+            .get(queue_key)
+            .and_then(|q| q.iter().find(|item| item.id == prompt_id))
+            .map(|item| {
+                (
+                    item.item_adapter().map(str::to_owned),
+                    item.item_owner_persona().map(str::to_owned),
+                    item.empty_id_placeholder,
+                )
+            })
+            .unwrap_or((None, None, false));
+        let target_persona = if item_empty_id_placeholder {
+            item_persona.as_deref()
+        } else {
+            match concrete_target_persona {
+                ClaimConcretePersona::Resolved(live) => live,
+                ClaimConcretePersona::FallbackToItem => item_persona.as_deref(),
+            }
+        };
+        let foreign_pins = item_empty_id_placeholder
+            .then_some(foreign_pinned_native_ids)
+            .flatten();
+        let effective_adapter =
+            canonical_adapter_scope(expected_adapter.or(item_adapter.as_deref()));
+        let effective_adapter_ref = effective_adapter.as_deref();
         let keys = [Some(canonical), Some(raw), codex_legacy];
+        let mut all_keys: Vec<&str> = keys.into_iter().flatten().collect();
+        for key in sibling_keys {
+            if !all_keys.contains(key) {
+                all_keys.push(key);
+            }
+        }
+        let is_agy_scope = effective_adapter_ref
+            .is_none_or(|adapter| adapter.eq_ignore_ascii_case(antigravity_route::VENDOR_ID));
         if !guard.queue_available()
-            || keys.into_iter().flatten().any(|key| {
-                guard.active_queue_sends.contains(key)
-                    || guard
-                        .queues
-                        .get(key)
-                        .is_some_and(|queue| queue.iter().any(|item| item.is_recovered()))
-                    || guard.antigravity_reset_holds.contains_key(key)
+            || all_keys.iter().any(|key| {
+                let target_for_key =
+                    target_canonical_for_key(key, Some(canonical), item_empty_id_placeholder);
+                guard.active_queue_sends.blocks(key, effective_adapter_ref)
+                    || guard.queues.get(*key).is_some_and(|queue| {
+                        queue.iter().any(|item| {
+                            item.is_recovered()
+                                && PromptQueueState::item_applies_to_target_with_foreign_pins(
+                                    item,
+                                    effective_adapter_ref,
+                                    target_for_key,
+                                    target_persona,
+                                    item_empty_id_placeholder,
+                                    foreign_pins,
+                                )
+                        })
+                    })
+                    || (is_agy_scope && guard.antigravity_reset_holds.contains_key(*key))
             })
         {
             return None;
         }
+        let canonical_lane = FlightLane::for_placeholder(item_empty_id_placeholder);
         if require_idle
-            && (keys
-                .into_iter()
-                .flatten()
-                .any(|key| guard.in_flight.contains_key(key))
+            && (all_keys.iter().any(|key| {
+                if *key == canonical {
+                    guard.in_flight.has_matching_for_target(
+                        key,
+                        effective_adapter_ref,
+                        canonical_lane,
+                        target_persona,
+                    ) || (canonical_lane == FlightLane::Concrete
+                        && effective_adapter_ref.is_some_and(|adapter| {
+                            guard.in_flight.iter_with_lane().any(
+                                |((pkey, stored), lane, flight)| {
+                                    (lane == FlightLane::Placeholder
+                                        || (pkey != canonical
+                                            && matches!(
+                                                flight.origin,
+                                                FlightOrigin::Unspecified { .. }
+                                            )))
+                                        && {
+                                            let foreign_queue =
+                                                target_persona.is_some_and(|persona| {
+                                                    queue_has_foreign_same_adapter_item_for_persona(
+                                                        &guard.queues,
+                                                        pkey,
+                                                        adapter,
+                                                        persona,
+                                                    )
+                                                });
+                                            placeholder_flight_matches_concrete_target(
+                                                pkey,
+                                                stored.as_deref(),
+                                                flight,
+                                                canonical,
+                                                adapter,
+                                                target_persona,
+                                                foreign_queue,
+                                            )
+                                        }
+                                },
+                            )
+                        }))
+                } else {
+                    (codex_legacy == Some(*key)
+                        && guard
+                            .in_flight
+                            .matching_in_lane(key, effective_adapter_ref, FlightLane::Concrete)
+                            .any(|flight| flight.origin.is_concrete()))
+                        || guard
+                            .in_flight
+                            .matching_for_target(
+                                key,
+                                effective_adapter_ref,
+                                FlightLane::Placeholder,
+                                target_persona,
+                            )
+                            .any(|flight| {
+                                (canonical_lane == FlightLane::Placeholder
+                                    || effective_adapter_ref.is_none()
+                                    || flight.origin.owner_persona().is_none())
+                                    && flight
+                                        .origin
+                                        .placeholder_first_native()
+                                        .is_none_or(|first| first == canonical)
+                            })
+                }
+            }) || (!sibling_keys.is_empty()
+                && (guard
+                    .oldest_queue_head_among_for_adapter_and_target_with_foreign_pins(
+                        &all_keys,
+                        effective_adapter_ref,
+                        Some(canonical),
+                        item_empty_id_placeholder,
+                        target_persona,
+                        foreign_pins,
+                    )
+                    .is_none_or(|item| item.id != prompt_id)
+                    || all_keys.iter().any(|key| {
+                        let target_for_key = target_canonical_for_key(
+                            key,
+                            Some(canonical),
+                            item_empty_id_placeholder,
+                        );
+                        guard.queues.get(*key).is_some_and(|queue| {
+                            queue.iter().any(|item| {
+                                PromptQueueState::item_applies_to_target_with_foreign_pins(
+                                    item,
+                                    effective_adapter_ref,
+                                    target_for_key,
+                                    target_persona,
+                                    item_empty_id_placeholder,
+                                    foreign_pins,
+                                ) && matches!(
+                                    item.delivery_state,
+                                    QueuedDeliveryState::Sending | QueuedDeliveryState::Unconfirmed
+                                )
+                            })
+                        })
+                    })))
                 || codex_legacy.is_some_and(|legacy| {
                     ((raw == canonical || raw == legacy)
                         && guard
@@ -1821,18 +4195,25 @@ impl HubState {
         {
             return None;
         }
-        let (previous, item) = {
-            let queue_key = if guard
-                .queues
-                .get(canonical)
-                .is_some_and(|q| q.iter().any(|item| item.id == prompt_id))
-            {
-                canonical
-            } else {
-                raw
-            };
+        let (previous, pre_claim, item) = {
+            let target_for_key =
+                target_canonical_for_key(queue_key, Some(canonical), item_empty_id_placeholder);
             let queue = guard.queues.get_mut(queue_key)?;
-            if require_idle && queue.first().is_none_or(|item| item.id != prompt_id) {
+            if require_idle
+                && queue
+                    .iter()
+                    .find(|item| {
+                        PromptQueueState::item_applies_to_target_with_foreign_pins(
+                            item,
+                            effective_adapter_ref,
+                            target_for_key,
+                            target_persona,
+                            item_empty_id_placeholder,
+                            foreign_pins,
+                        )
+                    })
+                    .is_none_or(|item| item.id != prompt_id)
+            {
                 return None;
             }
             let item = queue.iter_mut().find(|item| item.id == prompt_id)?;
@@ -1840,10 +4221,11 @@ impl HubState {
                 return None;
             }
             let previous = item.clone();
+            let pre_claim = PreClaimHoldState::from_item(&previous);
             item.delivery_state = QueuedDeliveryState::Sending;
             item.delivery_error = None;
             item.hold_reason = None;
-            (previous, item.clone())
+            (previous, pre_claim, item.clone())
         };
         // Never start transport until the exact claim is durable.
         if !guard.checkpoint() {
@@ -1856,26 +4238,58 @@ impl HubState {
             }
             return None;
         }
-        guard
-            .active_queue_sends
-            .extend(keys.into_iter().flatten().map(str::to_owned));
-        Some(item)
+        for key in keys.into_iter().flatten() {
+            guard
+                .active_queue_sends
+                .insert(key.to_owned(), effective_adapter.clone());
+        }
+        Some((item, pre_claim, effective_adapter))
     }
 
-    pub(crate) fn is_oldest_codex_queue_head(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn is_oldest_queue_head_among_for_adapter_with_foreign_pins(
         &self,
-        canonical: &str,
-        legacy: &str,
+        keys: &[&str],
+        expected_adapter: Option<&str>,
+        target_canonical: Option<&str>,
+        target_is_placeholder: bool,
+        target_persona: Option<&str>,
+        foreign_pinned_native_ids: Option<&BTreeSet<String>>,
         prompt_id: &str,
     ) -> bool {
         self.prompt_queues
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .oldest_codex_queue_head(canonical, legacy)
+            .oldest_queue_head_among_for_adapter_and_target_with_foreign_pins(
+                keys,
+                expected_adapter,
+                target_canonical,
+                target_is_placeholder,
+                target_persona,
+                foreign_pinned_native_ids,
+            )
             .is_some_and(|item| item.id == prompt_id)
     }
 
+    pub(crate) fn is_transient_busy_auto_retry_deferred(&self, prompt_id: &str) -> bool {
+        self.prompt_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .transient_busy_auto_retries
+            .get(prompt_id)
+            .is_some_and(|(_, next_retry_at)| Instant::now() < *next_retry_at)
+    }
+
+    pub(crate) fn clear_transient_busy_auto_retry(&self, prompt_id: &str) {
+        self.prompt_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .transient_busy_auto_retries
+            .remove(prompt_id);
+    }
+
     /// Claim a queued item and keep its session fenced until the returned guard drops.
+    #[cfg(test)]
     pub(crate) fn claim_queued_for_dispatch<'a>(
         &'a self,
         canonical: &str,
@@ -1887,6 +4301,7 @@ impl HubState {
             canonical,
             raw,
             None,
+            None,
             prompt_id,
             require_idle,
         )
@@ -1897,16 +4312,85 @@ impl HubState {
         canonical: &str,
         raw: &str,
         codex_legacy: Option<&str>,
+        expected_adapter: Option<&str>,
         prompt_id: &str,
         require_idle: bool,
     ) -> Option<(QueuedOperatorPrompt, SessionDispatchGuard<'a>)> {
-        let item = self.claim_queued_prompt_aliases_inner(
+        self.claim_queued_for_dispatch_with_siblings(
             canonical,
             raw,
             codex_legacy,
+            &[],
+            expected_adapter,
             prompt_id,
             require_idle,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn claim_queued_for_dispatch_with_siblings<'a>(
+        &'a self,
+        canonical: &str,
+        raw: &str,
+        codex_legacy: Option<&str>,
+        sibling_keys: &[&str],
+        expected_adapter: Option<&str>,
+        prompt_id: &str,
+        require_idle: bool,
+    ) -> Option<(QueuedOperatorPrompt, SessionDispatchGuard<'a>)> {
+        self.claim_queued_for_dispatch_with_siblings_for_persona(
+            canonical,
+            raw,
+            codex_legacy,
+            sibling_keys,
+            expected_adapter,
+            prompt_id,
+            require_idle,
+            ClaimConcretePersona::FallbackToItem,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn claim_queued_for_dispatch_with_siblings_for_persona<'a>(
+        &'a self,
+        canonical: &str,
+        raw: &str,
+        codex_legacy: Option<&str>,
+        sibling_keys: &[&str],
+        expected_adapter: Option<&str>,
+        prompt_id: &str,
+        require_idle: bool,
+        concrete_target_persona: ClaimConcretePersona<'_>,
+        foreign_pinned_native_ids: Option<&BTreeSet<String>>,
+    ) -> Option<(QueuedOperatorPrompt, SessionDispatchGuard<'a>)> {
+        let (item, pre_claim, adapter) = self.claim_queued_prompt_aliases_inner(
+            canonical,
+            raw,
+            codex_legacy,
+            sibling_keys,
+            expected_adapter,
+            prompt_id,
+            require_idle,
+            concrete_target_persona,
+            foreign_pinned_native_ids,
         )?;
+        let owner_persona = if item.empty_id_placeholder {
+            item.item_owner_persona().map(str::to_owned)
+        } else {
+            match concrete_target_persona {
+                ClaimConcretePersona::Resolved(live) => live.map(str::to_owned),
+                ClaimConcretePersona::FallbackToItem => {
+                    item.item_owner_persona().map(str::to_owned)
+                }
+            }
+        };
+        let lane = FlightLane::for_placeholder(item.empty_id_placeholder);
+        let origin = if item.empty_id_placeholder {
+            FlightOrigin::placeholder(owner_persona)
+        } else {
+            FlightOrigin::concrete(owner_persona)
+        };
         Some((
             item,
             SessionDispatchGuard {
@@ -1914,10 +4398,16 @@ impl HubState {
                 canonical: canonical.into(),
                 raw: raw.into(),
                 codex_peer: codex_legacy.map(str::to_owned),
+                adapter,
+                origin,
+                lane,
                 prompt_id: Some(prompt_id.to_owned()),
+                pre_claim_hold: Some(pre_claim),
                 require_idle,
                 direct_admission_seq: None,
                 claude_dispatch: false,
+                owns_direct_park_reservation: false,
+                owns_claude_clear: false,
                 completed: false,
             },
         ))
@@ -1929,21 +4419,26 @@ impl HubState {
         aliases: impl IntoIterator<Item = &'a str>,
     ) -> Result<AntigravityResetGuard<'a>, AntigravityResetRefusal> {
         let keys: BTreeSet<_> = std::iter::once(native).chain(aliases).collect();
+        let agy_scope = Some(antigravity_route::VENDOR_ID);
         let mut queues = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hold) = queues.antigravity_reset_holds.get(native) {
             return Err(AntigravityResetRefusal::Held(*hold));
         }
         if keys.iter().any(|key| {
-            queues.active_queue_sends.contains(*key) || queues.has_unresolved_dispatch(key)
+            queues.active_queue_sends.blocks(key, agy_scope)
+                || queues.has_unresolved_dispatch_for_adapter(key, agy_scope)
         }) {
             return Err(AntigravityResetRefusal::Busy);
         }
         queues
             .active_antigravity_resets
             .extend(keys.iter().map(|key| (*key).to_owned()));
-        queues
-            .active_queue_sends
-            .extend(keys.iter().map(|key| (*key).to_owned()));
+        for key in &keys {
+            queues.active_queue_sends.insert(
+                (*key).to_owned(),
+                Some(antigravity_route::VENDOR_ID.to_owned()),
+            );
+        }
         Ok(AntigravityResetGuard {
             state: self,
             native,
@@ -1957,23 +4452,34 @@ impl HubState {
         &self,
         native: &str,
     ) -> Option<SessionDispatchGuard<'_>> {
+        let agy_scope = Some(antigravity_route::VENDOR_ID);
         let mut queues = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         if !queues.queue_available()
             || queues.antigravity_reset_holds.contains_key(native)
-            || queues.has_unresolved_dispatch(native)
-            || !queues.active_queue_sends.insert(native.to_owned())
+            || queues.has_unresolved_dispatch_for_adapter(native, agy_scope)
+            || queues.active_queue_sends.blocks(native, agy_scope)
         {
             return None;
         }
+        let adapter = Some(antigravity_route::VENDOR_ID.to_owned());
+        queues
+            .active_queue_sends
+            .insert(native.to_owned(), adapter.clone());
         Some(SessionDispatchGuard {
             state: self,
             canonical: native.into(),
             raw: native.into(),
             codex_peer: None,
+            adapter,
+            origin: FlightOrigin::concrete(None),
+            lane: FlightLane::Concrete,
             prompt_id: None,
+            pre_claim_hold: None,
             require_idle: false,
             direct_admission_seq: None,
             claude_dispatch: false,
+            owns_direct_park_reservation: false,
+            owns_claude_clear: false,
             completed: false,
         })
     }
@@ -1984,23 +4490,36 @@ impl HubState {
         native: &str,
         requested: &str,
     ) -> Option<SessionDispatchGuard<'a>> {
+        let claude_scope = Some(claude_route::VENDOR_ID);
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.active_queue_sends.contains(native) || guard.active_queue_sends.contains(requested)
+        if guard.active_queue_sends.blocks(native, claude_scope)
+            || guard.active_queue_sends.blocks(requested, claude_scope)
         {
             return None;
         }
-        guard.active_queue_sends.insert(native.to_owned());
-        guard.active_queue_sends.insert(requested.to_owned());
+        let adapter = Some(claude_route::VENDOR_ID.to_owned());
+        guard
+            .active_queue_sends
+            .insert(native.to_owned(), adapter.clone());
+        guard
+            .active_queue_sends
+            .insert(requested.to_owned(), adapter.clone());
         guard.active_claude_clears.insert(native.to_owned());
         Some(SessionDispatchGuard {
             state: self,
             canonical: native.into(),
             raw: requested.into(),
             codex_peer: None,
+            adapter,
+            origin: FlightOrigin::concrete(None),
+            lane: FlightLane::Concrete,
             prompt_id: None,
+            pre_claim_hold: None,
             require_idle: false,
             direct_admission_seq: None,
             claude_dispatch: false,
+            owns_direct_park_reservation: false,
+            owns_claude_clear: true,
             completed: false,
         })
     }
@@ -2021,26 +4540,79 @@ impl HubState {
         } else {
             DirectPromptActivity::Idle
         };
-        self.admit_direct_prompt_with_codex_alias(canonical, raw, None, force, activity, input)
+        let adapter = input.intended_vendor.clone();
+        self.admit_direct_prompt_with_codex_alias(
+            canonical,
+            raw,
+            None,
+            &[],
+            adapter.as_deref(),
+            false,
+            false,
+            force,
+            activity,
+            input,
+        )
     }
 
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn admit_direct_prompt_with_codex_alias<'a>(
         &'a self,
         canonical: &str,
         raw: &str,
         codex_legacy: Option<&str>,
+        sibling_keys: &[&str],
+        expected_adapter: Option<&str>,
+        has_collision: bool,
+        confirmed_concrete_route: bool,
         force: bool,
         activity: DirectPromptActivity,
         input: DirectPromptInput,
+    ) -> DirectPromptDecision<'a> {
+        self.admit_direct_prompt_with_codex_alias_and_foreign_pins(
+            canonical,
+            raw,
+            codex_legacy,
+            sibling_keys,
+            expected_adapter,
+            has_collision,
+            confirmed_concrete_route,
+            force,
+            activity,
+            input,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn admit_direct_prompt_with_codex_alias_and_foreign_pins<'a>(
+        &'a self,
+        canonical: &str,
+        raw: &str,
+        codex_legacy: Option<&str>,
+        sibling_keys: &[&str],
+        expected_adapter: Option<&str>,
+        has_collision: bool,
+        confirmed_concrete_route: bool,
+        force: bool,
+        activity: DirectPromptActivity,
+        input: DirectPromptInput,
+        foreign_pinned_native_ids: Option<&BTreeSet<String>>,
     ) -> DirectPromptDecision<'a> {
         if let Some(decision) = self.try_admit_direct_prompt(
             canonical,
             raw,
             codex_legacy,
+            sibling_keys,
+            expected_adapter,
+            has_collision,
+            confirmed_concrete_route,
             force,
             activity,
             &input,
             false,
+            foreign_pinned_native_ids,
         ) {
             return decision;
         }
@@ -2063,8 +4635,21 @@ impl HubState {
                 return DirectPromptDecision::QueueRefused(DirectQueueRefusal::Codex(error));
             }
         };
-        self.try_admit_direct_prompt(canonical, raw, codex_legacy, force, activity, &input, true)
-            .expect("route checked for Codex queue admission")
+        self.try_admit_direct_prompt(
+            canonical,
+            raw,
+            codex_legacy,
+            sibling_keys,
+            expected_adapter,
+            has_collision,
+            confirmed_concrete_route,
+            force,
+            activity,
+            &input,
+            true,
+            foreign_pinned_native_ids,
+        )
+        .expect("route checked for Codex queue admission")
     }
 
     /// Return None when queue insertion needs an authoritative route snapshot.
@@ -2074,10 +4659,15 @@ impl HubState {
         canonical: &str,
         raw: &str,
         codex_legacy: Option<&str>,
+        sibling_keys: &[&str],
+        expected_adapter: Option<&str>,
+        has_collision: bool,
+        confirmed_concrete_route: bool,
         force: bool,
         activity: DirectPromptActivity,
         input: &DirectPromptInput,
         codex_queue_verified: bool,
+        foreign_pinned_native_ids: Option<&BTreeSet<String>>,
     ) -> Option<DirectPromptDecision<'a>> {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.queue_available() {
@@ -2085,9 +4675,29 @@ impl HubState {
                 DirectQueueRefusal::Unavailable,
             ));
         }
+        let effective_adapter = canonical_adapter_scope(
+            expected_adapter
+                .or(input.intended_vendor.as_deref())
+                .or_else(|| {
+                    (input.claude_terminal || input.claude_binding.is_some())
+                        .then_some(claude_route::VENDOR_ID)
+                })
+                .or_else(|| {
+                    (input.codex_registration.is_some() || input.intended_codex_thread_id.is_some())
+                        .then_some(codex_route::VENDOR_ID)
+                })
+                .or_else(|| input.queue_target.as_ref().map(PromptQueueTarget::adapter)),
+        );
+        let effective_adapter_ref = effective_adapter.as_deref();
         // Recovery knows enough to refuse a retargeted alias, never enough to route it.
+        let direct_target_canonical = (!input.empty_id_placeholder).then_some(canonical);
+        let foreign_pins = input
+            .empty_id_placeholder
+            .then_some(foreign_pinned_native_ids)
+            .flatten();
         if let Some(item) = guard.queues.values().flatten().find(|item| {
             item.is_recovered()
+                && item_matches_adapter(item, effective_adapter_ref)
                 && (item
                     .recovery_aliases
                     .iter()
@@ -2096,9 +4706,17 @@ impl HubState {
                         .persona
                         .as_deref()
                         .is_some_and(|name| name.eq_ignore_ascii_case(raw.trim()))
-                    || item.session_id == raw
-                    || item.session_id == canonical
-                    || codex_legacy == Some(item.session_id.as_str()))
+                    || (PromptQueueState::item_applies_to_target_with_foreign_pins(
+                        item,
+                        effective_adapter_ref,
+                        direct_target_canonical,
+                        input.owner_persona(),
+                        input.empty_id_placeholder,
+                        foreign_pins,
+                    ) && (item.session_id == raw
+                        || item.session_id == canonical
+                        || item.pinned_target_session_id() == canonical
+                        || codex_legacy == Some(item.session_id.as_str()))))
         }) {
             return Some(DirectPromptDecision::FencedAlias(item.session_id.clone()));
         }
@@ -2108,6 +4726,10 @@ impl HubState {
         if raw.trim() != canonical
             && let Some(target) = guard.targets.values().find(|target| {
                 target.session_id != canonical
+                    && effective_adapter_ref.is_none_or(|adapter| {
+                        fl_wire::identity::canonical_vendor_id(target.adapter())
+                            .eq_ignore_ascii_case(adapter)
+                    })
                     && target.aliases.contains(raw.trim())
                     && guard
                         .queues
@@ -2118,31 +4740,135 @@ impl HubState {
             return Some(DirectPromptDecision::FencedAlias(target.session_id.clone()));
         }
         let keys = [Some(canonical), Some(raw), codex_legacy];
-        let active = keys
-            .into_iter()
-            .flatten()
-            .any(|key| guard.active_queue_sends.contains(key));
+        let mut all_keys: Vec<&str> = keys.into_iter().flatten().collect();
+        for key in sibling_keys {
+            if !all_keys.contains(key) {
+                all_keys.push(key);
+            }
+        }
+        let active = all_keys
+            .iter()
+            .any(|key| guard.active_queue_sends.blocks(key, effective_adapter_ref));
+        let is_claude_scope = effective_adapter_ref
+            .is_none_or(|adapter| adapter.eq_ignore_ascii_case(claude_route::VENDOR_ID));
+        let is_agy_scope = effective_adapter_ref
+            .is_none_or(|adapter| adapter.eq_ignore_ascii_case(antigravity_route::VENDOR_ID));
         if (force && active)
-            || guard.active_claude_clears.contains(canonical)
-            || keys.into_iter().flatten().any(|key| {
-                guard.active_antigravity_resets.contains(key)
-                    || guard.antigravity_reset_holds.contains_key(key)
-            })
+            || (is_claude_scope && guard.active_claude_clears.contains(canonical))
+            || (is_agy_scope
+                && all_keys.iter().any(|key| {
+                    guard.active_antigravity_resets.contains(*key)
+                        || guard.antigravity_reset_holds.contains_key(*key)
+                }))
         {
             return Some(DirectPromptDecision::DispatchBusy);
         }
+        let input_persona = input.owner_persona();
         if !force {
             let prior_queue_or_claim = active
-                || keys
-                    .into_iter()
-                    .flatten()
-                    .any(|key| guard.queue_head(key).is_some());
-            let flights = keys.map(|key| key.and_then(|key| guard.in_flight.get(key)));
-            if prior_queue_or_claim
-                || activity != DirectPromptActivity::Idle
-                || flights.iter().any(Option::is_some)
+                || all_keys.iter().any(|key| {
+                    guard
+                        .queue_head_for_adapter_and_target_with_foreign_pins(
+                            key,
+                            effective_adapter_ref,
+                            Some(canonical),
+                            input.empty_id_placeholder,
+                            input_persona,
+                            foreign_pins,
+                        )
+                        .is_some()
+                });
+            let canonical_lane = FlightLane::for_placeholder(input.empty_id_placeholder);
+            let mut flights: Vec<_> = all_keys
+                .iter()
+                .flat_map(|key| {
+                    let is_canonical = *key == canonical;
+                    let is_codex_legacy = codex_legacy == Some(*key);
+                    guard
+                        .in_flight
+                        .matching_for_admission_with_lane(
+                            key,
+                            effective_adapter_ref,
+                            !has_collision,
+                        )
+                        .filter_map(move |(stored_lane, flight)| {
+                            let matches = if is_canonical {
+                                flight_matches_target_lane(
+                                    flight,
+                                    stored_lane,
+                                    canonical_lane,
+                                    input_persona,
+                                )
+                            } else {
+                                (is_codex_legacy
+                                    && stored_lane == FlightLane::Concrete
+                                    && flight.origin.is_concrete())
+                                    || ((canonical_lane == FlightLane::Placeholder
+                                        || effective_adapter_ref.is_none()
+                                        || flight.origin.owner_persona().is_none())
+                                        && flight_matches_target_lane(
+                                            flight,
+                                            stored_lane,
+                                            FlightLane::Placeholder,
+                                            input_persona,
+                                        )
+                                        && flight
+                                            .origin
+                                            .placeholder_first_native()
+                                            .is_none_or(|first| first == canonical))
+                            };
+                            matches.then_some(flight)
+                        })
+                })
+                .collect();
+            if !input.empty_id_placeholder
+                && let Some(adapter) = effective_adapter_ref
             {
-                let uncertain_flight = flights.into_iter().flatten().any(|flight| {
+                let canonical_trimmed = canonical.trim();
+                let is_concrete_target = is_concrete_native_target_with_route_proof(
+                    Some(adapter),
+                    input_persona,
+                    canonical_trimmed,
+                    confirmed_concrete_route,
+                );
+                for ((key, stored), stored_lane, flight) in guard.in_flight.iter_with_lane() {
+                    if key == canonical && stored_lane != FlightLane::Placeholder {
+                        continue;
+                    }
+                    if stored_lane == FlightLane::Concrete
+                        && !matches!(flight.origin, FlightOrigin::Unspecified { .. })
+                    {
+                        continue;
+                    }
+                    if !is_concrete_target
+                        && flight.origin.placeholder_first_native() != Some(canonical_trimmed)
+                    {
+                        continue;
+                    }
+                    let foreign_queue = input_persona.is_some_and(|persona| {
+                        queue_has_foreign_same_adapter_item_for_persona(
+                            &guard.queues,
+                            key,
+                            adapter,
+                            persona,
+                        )
+                    });
+                    if placeholder_flight_matches_concrete_target(
+                        key,
+                        stored.as_deref(),
+                        flight,
+                        canonical_trimmed,
+                        adapter,
+                        input_persona,
+                        foreign_queue,
+                    ) {
+                        flights.push(flight);
+                    }
+                }
+            }
+            if prior_queue_or_claim || activity != DirectPromptActivity::Idle || !flights.is_empty()
+            {
+                let uncertain_flight = flights.into_iter().any(|flight| {
                     flight.unknown_overridden
                         || (flight.require_observed_completion && flight.codex_completion.is_none())
                 });
@@ -2156,22 +4882,77 @@ impl HubState {
                 {
                     return None;
                 }
+                let canonical_trimmed = canonical.trim();
+                let (pinned_siblings, pinned_flights) = if !input.empty_id_placeholder
+                    && is_concrete_native_target_with_route_proof(
+                        effective_adapter_ref,
+                        input.persona.as_deref(),
+                        canonical_trimmed,
+                        confirmed_concrete_route,
+                    ) {
+                    (
+                        guard.pin_matching_placeholders_in_memory(
+                            effective_adapter_ref,
+                            input.persona.as_deref(),
+                            canonical_trimmed,
+                        ),
+                        guard.pin_matching_placeholder_flights_in_memory(
+                            effective_adapter_ref,
+                            input.persona.as_deref(),
+                            canonical_trimmed,
+                        ),
+                    )
+                } else {
+                    (Vec::new(), Vec::new())
+                };
                 return Some(
                     match guard.enqueue_direct_prompt(canonical, input.clone(), None, wait_reason) {
                         Ok((item, queue)) => DirectPromptDecision::Queued(Box::new(item), queue),
-                        Err(error) => DirectPromptDecision::QueueRefused(error),
+                        Err(error) => {
+                            guard.rollback_pinned_placeholders(pinned_siblings);
+                            guard.rollback_pinned_placeholder_flights(pinned_flights);
+                            DirectPromptDecision::QueueRefused(error)
+                        }
                     },
                 );
             }
         }
-        if !force && let Some(binding) = &input.claude_binding {
-            if !guard.has_room(canonical) {
+        if !force && input.claude_binding.is_some() && !guard.has_room(canonical) {
+            return Some(DirectPromptDecision::QueueRefused(
+                DirectQueueRefusal::Full {
+                    refused_drafts_hold_room: guard.refused_drafts_hold_room(canonical),
+                },
+            ));
+        }
+        let canonical_trimmed = canonical.trim();
+        if !input.empty_id_placeholder
+            && is_concrete_native_target_with_route_proof(
+                effective_adapter_ref,
+                input.persona.as_deref(),
+                canonical_trimmed,
+                confirmed_concrete_route,
+            )
+        {
+            let pinned = guard.pin_matching_placeholders_in_memory(
+                effective_adapter_ref,
+                input.persona.as_deref(),
+                canonical_trimmed,
+            );
+            let pinned_flights = guard.pin_matching_placeholder_flights_in_memory(
+                effective_adapter_ref,
+                input.persona.as_deref(),
+                canonical_trimmed,
+            );
+            if !pinned.is_empty() && !guard.checkpoint() {
+                guard.rollback_pinned_placeholders(pinned);
+                guard.rollback_pinned_placeholder_flights(pinned_flights);
                 return Some(DirectPromptDecision::QueueRefused(
-                    DirectQueueRefusal::Full {
-                        refused_drafts_hold_room: guard.refused_drafts_hold_room(canonical),
-                    },
+                    DirectQueueRefusal::Unavailable,
                 ));
             }
+        }
+        let mut owns_direct_park_reservation = false;
+        if !force && let Some(binding) = &input.claude_binding {
             let admission_seq = guard.next_admission_seq();
             guard.direct_park_reservations.insert(
                 canonical.into(),
@@ -2181,6 +4962,7 @@ impl HubState {
                     invalidated: false,
                 },
             );
+            owns_direct_park_reservation = true;
         }
         let direct_admission_seq = (!force
             && codex_legacy.is_none()
@@ -2192,27 +4974,44 @@ impl HubState {
             .is_ok())
         .then(|| guard.next_admission_seq());
         guard.remember_target(input.queue_target.clone());
-        guard
-            .active_queue_sends
-            .extend(keys.into_iter().flatten().map(str::to_owned));
-        Some(DirectPromptDecision::Dispatch(SessionDispatchGuard {
-            state: self,
-            canonical: canonical.into(),
-            raw: raw.into(),
-            codex_peer: codex_legacy.map(str::to_owned),
-            prompt_id: None,
-            require_idle: !force,
-            direct_admission_seq,
-            claude_dispatch: false,
-            completed: false,
-        }))
+        for key in keys.into_iter().flatten() {
+            guard
+                .active_queue_sends
+                .insert(key.to_owned(), effective_adapter.clone());
+        }
+        let origin_persona = input.owner_persona().map(str::to_owned);
+        let lane = FlightLane::for_placeholder(input.empty_id_placeholder);
+        let origin = if input.empty_id_placeholder {
+            FlightOrigin::placeholder(origin_persona)
+        } else {
+            FlightOrigin::concrete(origin_persona)
+        };
+        Some(DirectPromptDecision::Dispatch(Box::new(
+            SessionDispatchGuard {
+                state: self,
+                canonical: canonical.into(),
+                raw: raw.into(),
+                codex_peer: codex_legacy.map(str::to_owned),
+                adapter: effective_adapter,
+                origin,
+                lane,
+                prompt_id: None,
+                pre_claim_hold: None,
+                require_idle: !force,
+                direct_admission_seq,
+                claude_dispatch: false,
+                owns_direct_park_reservation,
+                owns_claude_clear: false,
+                completed: false,
+            },
+        )))
     }
 
     #[cfg(test)]
     fn release_queued_send_aliases(&self, canonical: &str, raw: &str) {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        guard.active_queue_sends.remove(canonical);
-        guard.active_queue_sends.remove(raw);
+        guard.active_queue_sends.remove_all_for_session(canonical);
+        guard.active_queue_sends.remove_all_for_session(raw);
     }
 
     /// Explain an automatic drain refusal without claiming or changing pending deliveries.
@@ -2271,17 +5070,49 @@ impl HubState {
         )
     }
 
+    pub(crate) fn finish_transient_busy_queued_prompt(
+        &self,
+        session_key: &str,
+        prompt_id: &str,
+        error: String,
+        hold_reason: &'static str,
+        auto_drain: bool,
+        pre_claim: Option<&PreClaimHoldState>,
+    ) -> (Vec<QueuedOperatorPrompt>, bool) {
+        self.complete_queued_prompt_with_change(
+            session_key,
+            prompt_id,
+            QueuedPromptCompletion::DeferredBusy { error, hold_reason },
+            auto_drain,
+            pre_claim,
+        )
+    }
+
     fn complete_queued_prompt(
         &self,
         session_key: &str,
         prompt_id: &str,
         completion: QueuedPromptCompletion,
     ) -> Vec<QueuedOperatorPrompt> {
+        self.complete_queued_prompt_with_change(session_key, prompt_id, completion, false, None)
+            .0
+    }
+
+    fn complete_queued_prompt_with_change(
+        &self,
+        session_key: &str,
+        prompt_id: &str,
+        completion: QueuedPromptCompletion,
+        auto_drain: bool,
+        pre_claim: Option<&PreClaimHoldState>,
+    ) -> (Vec<QueuedOperatorPrompt>, bool) {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         let Some(queue) = guard.queues.get_mut(session_key) else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
+        let is_deferred_busy = matches!(completion, QueuedPromptCompletion::DeferredBusy { .. });
         let mut finished_ok = false;
+        let mut state_changed = true;
         let mut original = None;
         if let Some(pos) = queue
             .iter()
@@ -2300,6 +5131,17 @@ impl HubState {
                 QueuedPromptCompletion::Held(error) => {
                     queue[pos].hold(error);
                 }
+                QueuedPromptCompletion::DeferredBusy { error, hold_reason } => {
+                    let item = &mut queue[pos];
+                    item.delivery_state = QueuedDeliveryState::Pending;
+                    item.delivery_error = Some(error);
+                    item.hold_reason = Some(hold_reason.to_owned());
+                    item.refusal_reason = None;
+                    item.failure_stage = None;
+                    item.codex_thread_unavailable = None;
+                    item.retries_exhausted = false;
+                    state_changed = pre_claim.is_none_or(|before| !before.matches_settled(item));
+                }
                 QueuedPromptCompletion::Unconfirmed(error) => {
                     queue[pos].mark_unconfirmed();
                     queue[pos].delivery_error = Some(error);
@@ -2307,17 +5149,42 @@ impl HubState {
                 }
             }
         }
-        let composer_held = queue.iter().find(|q| {
-            q.id == prompt_id
-                && q.delivery_state == QueuedDeliveryState::Pending
-                && q.delivery_error
-                    .as_deref()
-                    .is_some_and(is_composer_occupied_error)
-        });
+        let composer_held = (!is_deferred_busy)
+            .then(|| {
+                queue.iter().find(|q| {
+                    q.id == prompt_id
+                        && q.delivery_state == QueuedDeliveryState::Pending
+                        && q.delivery_error
+                            .as_deref()
+                            .is_some_and(is_composer_occupied_error)
+                })
+            })
+            .flatten();
         let busy_hold = composer_held.map(QueuedOperatorPrompt::is_busy_hold);
         let out = queue.clone();
+        if is_deferred_busy {
+            if auto_drain && !state_changed {
+                let count = guard
+                    .transient_busy_auto_retries
+                    .get(prompt_id)
+                    .map_or(0, |(retries, _)| *retries)
+                    .saturating_add(1);
+                let idx = (count as usize - 1).min(TRANSIENT_BUSY_AUTO_RETRY_BACKOFFS.len() - 1);
+                let next_retry_at = Instant::now() + TRANSIENT_BUSY_AUTO_RETRY_BACKOFFS[idx];
+                guard
+                    .transient_busy_auto_retries
+                    .insert(prompt_id.to_owned(), (count, next_retry_at));
+            } else {
+                // Leave the initial transition into transient hold and explicit Send Now unthrottled
+                // so recovery is immediate as soon as contention clears.
+                guard.transient_busy_auto_retries.remove(prompt_id);
+            }
+        } else {
+            guard.transient_busy_auto_retries.remove(prompt_id);
+        }
         if finished_ok {
             guard.composer_hold_probes.remove(prompt_id);
+            guard.clear_transient_busy_retries_for_session(session_key);
             if out.is_empty() {
                 guard.queues.remove(session_key);
             }
@@ -2352,9 +5219,9 @@ impl HubState {
             } else {
                 queue[pos] = row;
             }
-            return queue.clone();
+            return (queue.clone(), true);
         }
-        out
+        (out, state_changed)
     }
 
     pub(crate) fn finish_bound_claude_hold(
@@ -2390,6 +5257,7 @@ impl HubState {
         if probe.is_none() {
             queues.composer_hold_probes.remove(prompt_id);
         }
+        queues.transient_busy_auto_retries.remove(prompt_id);
         queues.archive_refused_claude_drafts(session_key);
         queues.checkpoint();
         snapshot
@@ -2580,6 +5448,7 @@ impl HubState {
         }
         let remaining = queue.clone();
         guard.composer_hold_probes.remove(prompt_id);
+        guard.transient_busy_auto_retries.remove(prompt_id);
         guard.archive_refused_claude_drafts(session_key);
         guard.checkpoint();
         remaining
@@ -2640,14 +5509,188 @@ impl HubState {
         );
     }
 
+    /// Durably pin all matching empty-id placeholder items across every queue and
+    /// matching placeholder in-flight markers for `(adapter, persona)` to `native_id`
+    /// under one lock acquisition and one checkpoint, rolling back every mutated row
+    /// and flight pin if checkpointing fails.
+    pub(crate) fn pin_matching_placeholders_to_native_session(
+        &self,
+        adapter: Option<&str>,
+        persona: Option<&str>,
+        native_id: &str,
+    ) -> bool {
+        let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = guard.pin_matching_placeholders_in_memory(adapter, persona, native_id);
+        let pinned_flights =
+            guard.pin_matching_placeholder_flights_in_memory(adapter, persona, native_id);
+        if previous.is_empty() {
+            return !pinned_flights.is_empty();
+        }
+        if !guard.checkpoint() {
+            guard.rollback_pinned_placeholders(previous);
+            guard.rollback_pinned_placeholder_flights(pinned_flights);
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn queue_has_foreign_persona_item_for_owner(
+        &self,
+        key: &str,
+        owner: QueueClearOwner<'_>,
+    ) -> bool {
+        let owner = owner.canonical();
+        let Some(owner_persona) = owner.owner_persona else {
+            return false;
+        };
+        let guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        guard.queues.get(key).is_some_and(|queue| {
+            queue.iter().any(|item| {
+                item.item_owner_persona()
+                    .is_some_and(|persona| !persona.eq_ignore_ascii_case(owner_persona))
+            })
+        })
+    }
+
+    pub(crate) fn in_flight_has_foreign_persona_for_owner(
+        &self,
+        key: &str,
+        owner: QueueClearOwner<'_>,
+    ) -> bool {
+        let owner = owner.canonical();
+        if !owner.is_scoped() {
+            return false;
+        }
+        let key_lower = key.to_ascii_lowercase();
+        let key_is_owners_hosted_id =
+            fl_wire::identity::parse_hosted_identity(key).is_ok_and(|(vendor, persona)| {
+                owner
+                    .adapter
+                    .is_some_and(|oa| vendor.eq_ignore_ascii_case(oa))
+                    && owner
+                        .owner_persona
+                        .is_some_and(|op| persona.eq_ignore_ascii_case(op))
+            });
+        let guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .in_flight
+            .iter()
+            .any(|((flight_key, stored_adapter), flight)| {
+                if flight_key != key && *flight_key != key_lower {
+                    return false;
+                }
+                let foreign_persona = owner.owner_persona.is_some_and(|owner_persona| {
+                    flight
+                        .origin
+                        .owner_persona()
+                        .is_some_and(|fp| !fp.eq_ignore_ascii_case(owner_persona))
+                });
+                let foreign_adapter = !key_is_owners_hosted_id
+                    && owner.adapter.is_some_and(|owner_adapter| {
+                        stored_adapter.as_deref().is_some_and(|actual| {
+                            !actual.eq_ignore_ascii_case(owner_adapter)
+                                && !(owner.allow_same_persona_webhook
+                                    && owner.owner_persona.is_some_and(|owner_persona| {
+                                        flight
+                                            .origin
+                                            .owner_persona()
+                                            .is_none_or(|fp| fp.eq_ignore_ascii_case(owner_persona))
+                                    })
+                                    && actual.eq_ignore_ascii_case("webhook"))
+                        })
+                    });
+                foreign_persona || foreign_adapter
+            })
+    }
+
+    /// Clear any empty-id placeholder queues and in-flight markers matching `(vendor, persona)`
+    /// (case-insensitively across `guard.queues` and `guard.in_flight`), scoped strictly to
+    /// `(vendor, persona)` so co-resident foreign vendors and foreign personas are untouched.
+    pub(crate) fn clear_placeholder_prompt_queues_for_owner(
+        &self,
+        vendor: &str,
+        persona: &str,
+        include_bound_claude: bool,
+    ) {
+        let canonical_vendor = fl_wire::identity::canonical_vendor_id(vendor.trim());
+        let persona = persona.trim();
+        if canonical_vendor.is_empty() || persona.is_empty() {
+            return;
+        }
+        let matching_keys: Vec<String> = {
+            let guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+            let mut keys = BTreeSet::new();
+            for key in guard.queues.keys() {
+                if crate::lifecycle::matches_route_placeholder(canonical_vendor, Some(persona), key)
+                {
+                    keys.insert(key.clone());
+                }
+            }
+            for ((key, _), lane, flight) in guard.in_flight.iter_with_lane() {
+                if (lane == FlightLane::Placeholder
+                    || matches!(flight.origin, FlightOrigin::Unspecified { .. }))
+                    && !flight.origin.is_concrete()
+                    && flight.origin.matches_placeholder_owner(persona)
+                    && crate::lifecycle::matches_route_placeholder(
+                        canonical_vendor,
+                        Some(persona),
+                        key,
+                    )
+                {
+                    keys.insert(key.clone());
+                }
+            }
+            keys.into_iter().collect()
+        };
+        if matching_keys.is_empty() {
+            return;
+        }
+        let key_refs: BTreeSet<&str> = matching_keys.iter().map(String::as_str).collect();
+        let owner = QueueClearOwner {
+            adapter: Some(canonical_vendor),
+            owner_persona: Some(persona),
+            allow_same_persona_webhook: false,
+        };
+        self.clear_session_prompt_queue_entries_for_owner_with_scope(
+            &key_refs,
+            include_bound_claude,
+            owner,
+            true,
+        );
+    }
+
     /// Clearing a session cannot erase an in-progress or uncertain delivery.
     pub fn clear_session_prompt_queue(&self, session_key: &str) {
-        self.clear_session_prompt_queue_entries(&BTreeSet::from([session_key]), true);
+        self.clear_session_prompt_queue_entries_for_owner(
+            &BTreeSet::from([session_key]),
+            true,
+            QueueClearOwner::default(),
+        );
+    }
+
+    pub(crate) fn clear_session_prompt_queue_for_owner(
+        &self,
+        session_key: &str,
+        owner: QueueClearOwner<'_>,
+    ) {
+        self.clear_session_prompt_queue_entries_for_owner(
+            &BTreeSet::from([session_key]),
+            true,
+            owner,
+        );
     }
 
     /// Remodel invalidates bound Claude drafts by original persona and admission.
-    pub(crate) fn clear_legacy_session_prompt_queue(&self, session_key: &str) {
-        self.clear_session_prompt_queue_entries(&BTreeSet::from([session_key]), false);
+    pub(crate) fn clear_legacy_session_prompt_queue_for_owner(
+        &self,
+        session_key: &str,
+        owner: QueueClearOwner<'_>,
+    ) {
+        self.clear_session_prompt_queue_entries_for_owner(
+            &BTreeSet::from([session_key]),
+            false,
+            owner,
+        );
     }
 
     /// Native rewind must retain pending prompts until it succeeds. Before the
@@ -2662,11 +5705,97 @@ impl HubState {
 
     /// A reset can address the same session by several names. Commit all affected
     /// queues together before invalidating any process-local state or notifying Deck.
+    ///
+    /// When `scoped_adapter` is `Some(adapter)`, clearing is restricted strictly to
+    /// that adapter (leaving foreign adapters untouched, and leaving unscoped rows/flights
+    /// untouched on colliding keys). Saved routes are loaded before locking so there is
+    /// no lock-drop TOCTOU.
+    #[cfg(test)]
+    pub(crate) fn clear_session_prompt_queue_entries_for_adapter(
+        &self,
+        keys: &BTreeSet<&str>,
+        include_bound_claude: bool,
+        scoped_adapter: Option<&str>,
+    ) -> bool {
+        self.clear_session_prompt_queue_entries_for_owner(
+            keys,
+            include_bound_claude,
+            QueueClearOwner::adapter(scoped_adapter),
+        )
+    }
+
+    /// Commit all affected queues together under an explicit [`QueueClearOwner`].
+    /// Saved routes are loaded before acquiring `self.prompt_queues` so there is
+    /// no lock-drop TOCTOU.
+    pub(crate) fn clear_session_prompt_queue_entries_for_owner(
+        &self,
+        keys: &BTreeSet<&str>,
+        include_bound_claude: bool,
+        owner: QueueClearOwner<'_>,
+    ) -> bool {
+        self.clear_session_prompt_queue_entries_for_owner_with_scope(
+            keys,
+            include_bound_claude,
+            owner,
+            false,
+        )
+    }
+
+    pub(crate) fn clear_session_prompt_queue_entries_for_owner_with_scope(
+        &self,
+        keys: &BTreeSet<&str>,
+        include_bound_claude: bool,
+        owner: QueueClearOwner<'_>,
+        placeholder_sweep_only: bool,
+    ) -> bool {
+        let canonical_owner = owner.canonical();
+        let saved_routes = canonical_owner
+            .is_scoped()
+            .then(|| self.route_files().load());
+        self.clear_session_prompt_queue_entries_inner(
+            keys,
+            include_bound_claude,
+            saved_routes.as_ref(),
+            placeholder_sweep_only,
+            |_, _| canonical_owner,
+        )
+    }
+
+    /// Compatibility wrapper retaining the 2-arg signature for Antigravity reset tests:
+    /// loads `saved_routes` once before acquiring the lock (zero lock-drop TOCTOU) and
+    /// scopes to Antigravity only for keys owned by `active_antigravity_resets`.
+    #[cfg(test)]
     fn clear_session_prompt_queue_entries(
         &self,
         keys: &BTreeSet<&str>,
         include_bound_claude: bool,
     ) -> bool {
+        let saved_routes = self.route_files().load();
+        self.clear_session_prompt_queue_entries_inner(
+            keys,
+            include_bound_claude,
+            Some(&saved_routes),
+            false,
+            |guard, key| {
+                QueueClearOwner::adapter(
+                    guard
+                        .active_antigravity_resets
+                        .contains(key)
+                        .then_some(antigravity_route::VENDOR_ID),
+                )
+            },
+        )
+    }
+
+    fn clear_session_prompt_queue_entries_inner<'a>(
+        &self,
+        keys: &BTreeSet<&str>,
+        include_bound_claude: bool,
+        saved_routes: Option<&fl_wire::identity::RouteTable>,
+        placeholder_sweep_only: bool,
+        resolve_owner: impl Fn(&PromptQueueState, &str) -> QueueClearOwner<'a>,
+    ) -> bool {
+        let empty_snap = discovery::DiscoveryStoreSnapshot::default();
         let Ok(mut guard) = self.prompt_queues.lock() else {
             return false;
         };
@@ -2680,12 +5809,81 @@ impl HubState {
         if !originals.is_empty() && !guard.begin_clear() {
             return false;
         }
+        let key_collides_for_owner =
+            |guard: &PromptQueueState,
+             key: &str,
+             owner: QueueClearOwner<'_>,
+             foreign_route_owns_key: bool| {
+                if !owner.is_scoped() {
+                    return false;
+                }
+                foreign_route_owns_key
+                    || saved_routes.is_some_and(|routes| {
+                        discovery::routes_have_multi_adapter_id_collision(routes, &empty_snap, key)
+                    })
+                    || queue_has_foreign_item_in_state(guard, key, owner)
+                    || guard
+                        .in_flight
+                        .iter()
+                        .any(|((flight_key, stored), flight)| {
+                            flight_key == key
+                                && (owner.owner_persona.is_some_and(|persona| {
+                                    flight
+                                        .origin
+                                        .owner_persona()
+                                        .is_some_and(|fp| !fp.eq_ignore_ascii_case(persona))
+                                }) || owner.adapter.is_some_and(|owner_adapter| {
+                                    stored.as_deref().is_some_and(|actual| {
+                                        !actual.eq_ignore_ascii_case(owner_adapter)
+                                            && !(owner.allow_same_persona_webhook
+                                                && actual.eq_ignore_ascii_case("webhook"))
+                                    })
+                                }))
+                        })
+                    || (owner.adapter.is_some_and(|adapter| {
+                        !adapter.eq_ignore_ascii_case(antigravity_route::VENDOR_ID)
+                    }) && guard.active_antigravity_resets.contains(key))
+            };
+        let key_owners: BTreeMap<&str, (QueueClearOwner<'a>, bool, bool, bool)> = keys
+            .iter()
+            .map(|&key| {
+                let owner = resolve_owner(&guard, key).canonical();
+                let foreign_route =
+                    saved_routes.is_some_and(|routes| key_has_foreign_route(routes, key, owner));
+                let foreign_same_adapter = saved_routes
+                    .is_some_and(|routes| key_has_foreign_same_adapter_route(routes, key, owner))
+                    || queue_has_foreign_same_adapter_item(&guard, key, owner)
+                    || flight_has_foreign_same_adapter_persona(&guard, key, owner);
+                let collides = key_collides_for_owner(&guard, key, owner, foreign_route);
+                (key, (owner, collides, foreign_route, foreign_same_adapter))
+            })
+            .collect();
         let mut archived = Vec::new();
         let mut invalidated = Vec::new();
         let probes = guard.composer_hold_probes.clone();
         for &(key, _) in &originals {
+            let (owner, collides, foreign_route, foreign_same_adapter) = key_owners[key];
+            let protect_active_agy =
+                owner.adapter.is_none() && guard.active_antigravity_resets.contains(key);
             if let Some(queue) = guard.queues.get_mut(key) {
                 queue.retain_mut(|item| {
+                    if protect_active_agy
+                        && item.item_adapter().is_some_and(|actual| {
+                            actual.eq_ignore_ascii_case(antigravity_route::VENDOR_ID)
+                        })
+                    {
+                        return true;
+                    }
+                    if !owner_matches_item(
+                        item,
+                        owner,
+                        collides,
+                        foreign_route,
+                        foreign_same_adapter,
+                        placeholder_sweep_only,
+                    ) {
+                        return true;
+                    }
                     if item.claude_binding.is_some() {
                         if include_bound_claude && item.invalidate_claude_target() {
                             invalidated.push(item.id.clone());
@@ -2699,8 +5897,15 @@ impl HubState {
                     true
                 });
             }
-            if guard.archive_refused_claude_drafts(key) {
-                archived.push(key);
+            if owner
+                .adapter
+                .is_none_or(|adapter| adapter.eq_ignore_ascii_case(claude_route::VENDOR_ID))
+            {
+                if guard.archive_refused_claude_drafts_for_persona(key, owner.owner_persona) {
+                    archived.push(key);
+                }
+            } else if guard.queues.get(key).is_some_and(Vec::is_empty) {
+                guard.queues.remove(key);
             }
         }
         if !originals.is_empty() && !guard.finish_clear() {
@@ -2717,19 +5922,43 @@ impl HubState {
             guard.composer_hold_probes.remove(&id);
         }
         for &key in keys {
+            let (owner, collides, foreign_route, foreign_same_adapter) = key_owners[key];
             if include_bound_claude
+                && owner
+                    .adapter
+                    .is_none_or(|adapter| adapter.eq_ignore_ascii_case(claude_route::VENDOR_ID))
                 && let Some(reservation) = guard.direct_park_reservations.get_mut(key)
+                && owner
+                    .owner_persona
+                    .is_none_or(|persona| reservation.persona.eq_ignore_ascii_case(persona))
             {
                 reservation.invalidated = true;
             }
-            if include_bound_claude
-                || !guard
-                    .in_flight
-                    .get(key)
-                    .is_some_and(|flight| flight.require_observed_completion)
-            {
-                guard.in_flight.remove(key);
-            }
+            let protect_active_agy =
+                owner.adapter.is_none() && guard.active_antigravity_resets.contains(key);
+            guard
+                .in_flight
+                .retain_for_session_with_adapter(key, |stored, flight| {
+                    if protect_active_agy
+                        && stored.is_some_and(|actual| {
+                            actual.eq_ignore_ascii_case(antigravity_route::VENDOR_ID)
+                        })
+                    {
+                        return true;
+                    }
+                    if !owner_matches_flight(
+                        stored,
+                        flight,
+                        owner,
+                        collides,
+                        foreign_route,
+                        foreign_same_adapter,
+                        placeholder_sweep_only,
+                    ) {
+                        return true;
+                    }
+                    !include_bound_claude && flight.require_observed_completion
+                });
         }
         drop(guard);
         for key in archived {
@@ -2744,8 +5973,16 @@ impl HubState {
         prompt_id: &str,
     ) -> Option<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>)> {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        let target_adapter = guard
+            .queues
+            .get(session_key)
+            .and_then(|queue| queue.iter().find(|item| item.id == prompt_id))
+            .and_then(|item| item.item_adapter().map(str::to_owned));
         // A dispatch remains in progress until its in-flight marker is recorded.
-        if guard.active_queue_sends.contains(session_key) {
+        if guard
+            .active_queue_sends
+            .blocks(session_key, target_adapter.as_deref())
+        {
             return None;
         }
         let queue = guard.queues.get_mut(session_key)?;
@@ -2762,34 +5999,54 @@ impl HubState {
             guard.queues.remove(session_key);
         }
         guard.composer_hold_probes.remove(prompt_id);
+        guard.transient_busy_auto_retries.remove(prompt_id);
+        guard.clear_transient_busy_retries_for_session(session_key);
         if item.delivery_state == QueuedDeliveryState::Unconfirmed {
             // Only unwind-owned fences carry queue aliases. Do not clear a later direct
             // dispatch's unrelated unknown fence, or another alias's unresolved item.
-            let clear: Vec<String> = guard
-                .in_flight
-                .iter()
-                .filter_map(|(key, flight)| {
-                    let (canonical, raw) = flight.unwind_queue_keys.as_ref()?;
-                    if !flight.require_observed_completion
-                        || (session_key != canonical && session_key != raw)
-                    {
-                        return None;
-                    }
-                    let unresolved = [canonical, raw].into_iter().any(|alias| {
-                        guard.queues.get(alias).is_some_and(|q| {
-                            q.iter().any(|item| {
-                                matches!(
-                                    item.delivery_state,
-                                    QueuedDeliveryState::Sending | QueuedDeliveryState::Unconfirmed
-                                )
+            let item_adapter = canonical_adapter_scope(item.item_adapter());
+            let clear: Vec<FlightEntryKey> =
+                guard
+                    .in_flight
+                    .iter_with_lane()
+                    .filter_map(|((key, flight_adapter), lane, flight)| {
+                        let (canonical, raw) = flight.unwind_queue_keys.as_ref()?;
+                        let adapter_matches =
+                            match (flight_adapter.as_deref(), item_adapter.as_deref()) {
+                                (Some(f), Some(i)) => fl_wire::identity::canonical_vendor_id(f)
+                                    .eq_ignore_ascii_case(i),
+                                (None, None) => true,
+                                (None, Some(_)) => !guard
+                                    .queue_has_other_adapter(session_key, item_adapter.as_deref()),
+                                (Some(_), None) => false,
+                            };
+                        if !flight.require_observed_completion
+                            || (session_key != canonical && session_key != raw)
+                            || !adapter_matches
+                            || !flight_matches_queued_item_lane_and_persona(flight, lane, &item)
+                        {
+                            return None;
+                        }
+                        let unresolved = [canonical, raw].into_iter().any(|alias| {
+                            guard.queues.get(alias).is_some_and(|q| {
+                                q.iter().any(|other| {
+                                    item_matches_adapter(other, flight_adapter.as_deref())
+                                        && flight_matches_queued_item_lane_and_persona(
+                                            flight, lane, other,
+                                        )
+                                        && matches!(
+                                            other.delivery_state,
+                                            QueuedDeliveryState::Sending
+                                                | QueuedDeliveryState::Unconfirmed
+                                        )
+                                })
                             })
-                        })
-                    });
-                    (!unresolved).then(|| key.clone())
-                })
-                .collect();
+                        });
+                        (!unresolved).then(|| (key.clone(), flight_adapter.clone(), lane))
+                    })
+                    .collect();
             for key in clear {
-                guard.in_flight.remove(&key);
+                guard.in_flight.remove_exact_key(&key);
             }
         }
         Some((item, remaining))
@@ -2836,6 +6093,8 @@ impl HubState {
             }
             return Ok(None);
         }
+        guard.transient_busy_auto_retries.remove(prompt_id);
+        guard.clear_transient_busy_retries_for_session(session_key);
         Ok(Some((updated, snapshot)))
     }
 
@@ -2845,15 +6104,108 @@ impl HubState {
     }
 
     /// Whether a send's completion cannot yet be established from a reliable baseline.
+    #[cfg(test)]
     pub(crate) fn session_in_flight_unconfirmed(&self, session_id: &str) -> bool {
+        self.session_in_flight_unconfirmed_for_adapter(session_id, None)
+    }
+
+    pub(crate) fn session_in_flight_unconfirmed_for_adapter(
+        &self,
+        session_id: &str,
+        expected_adapter: Option<&str>,
+    ) -> bool {
+        self.session_in_flight_unconfirmed_for_adapter_in_lane(
+            session_id,
+            expected_adapter,
+            FlightLane::Concrete,
+            None,
+        )
+    }
+
+    pub(crate) fn session_in_flight_unconfirmed_for_adapter_in_lane(
+        &self,
+        session_id: &str,
+        expected_adapter: Option<&str>,
+        target_lane: FlightLane,
+        owner_persona: Option<&str>,
+    ) -> bool {
+        let owner_persona = owner_persona.map(str::trim).filter(|p| !p.is_empty());
         let queues = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         queues.queues.get(session_id).is_some_and(|queue| {
             queue.iter().any(|item| {
-                item.delivery_state == QueuedDeliveryState::Unconfirmed && item.is_recovered()
+                if item.delivery_state != QueuedDeliveryState::Unconfirmed
+                    || !item.is_recovered()
+                    || !item_matches_adapter(item, expected_adapter)
+                {
+                    return false;
+                }
+                let item_lane = FlightLane::for_placeholder(item.empty_id_placeholder);
+                match target_lane {
+                    FlightLane::Concrete => {
+                        item_lane == FlightLane::Concrete
+                            && item.explicit_pinned_destination().is_none_or(|dest| {
+                                dest == session_id
+                                    || (item.intended_codex_thread_id.as_deref() == Some(dest)
+                                        && session_id
+                                            .strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)
+                                            == Some(dest))
+                            })
+                    }
+                    FlightLane::Placeholder => {
+                        let legacy_non_pinned = !item.empty_id_placeholder
+                            && item.explicit_pinned_destination().is_none();
+                        let lane_matches =
+                            item_lane == FlightLane::Placeholder || legacy_non_pinned;
+                        let persona_matches = match (owner_persona, item.item_owner_persona()) {
+                            (Some(want), Some(actual)) => want.eq_ignore_ascii_case(actual),
+                            _ => true,
+                        };
+                        lane_matches && persona_matches
+                    }
+                }
             })
-        }) || queues.in_flight.get(session_id).is_some_and(|flight| {
-            flight.require_observed_completion && flight.codex_completion.is_none()
-        })
+        }) || queues
+            .in_flight
+            .matching_for_target(session_id, expected_adapter, target_lane, owner_persona)
+            .any(|flight| flight.require_observed_completion && flight.codex_completion.is_none())
+            || (target_lane == FlightLane::Concrete
+                && canonical_adapter_scope(expected_adapter).is_some_and(|adapter| {
+                    queues
+                        .in_flight
+                        .iter_with_lane()
+                        .any(|((key, stored), lane, flight)| {
+                            (lane == FlightLane::Placeholder
+                                || (key != session_id
+                                    && matches!(flight.origin, FlightOrigin::Unspecified { .. })))
+                                && flight.require_observed_completion
+                                && flight.codex_completion.is_none()
+                                && {
+                                    let foreign_queue = owner_persona.is_some_and(|persona| {
+                                        queue_has_foreign_same_adapter_item_for_persona(
+                                            &queues.queues,
+                                            key,
+                                            &adapter,
+                                            persona,
+                                        )
+                                    });
+                                    placeholder_flight_matches_concrete_target(
+                                        key,
+                                        stored.as_deref(),
+                                        flight,
+                                        session_id,
+                                        &adapter,
+                                        owner_persona,
+                                        foreign_queue,
+                                    )
+                                }
+                        })
+                }))
+    }
+
+    pub(crate) fn has_any_in_flight_or_active_send(&self, session_id: &str) -> bool {
+        let queues = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        queues.in_flight.contains_any(session_id)
+            || queues.active_queue_sends.contains_any(session_id)
     }
 
     pub(crate) fn has_unconfirmed_claude_dispatch(&self, session_id: &str) -> bool {
@@ -2861,8 +6213,8 @@ impl HubState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .in_flight
-            .get(session_id)
-            .is_some_and(|flight| flight.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed)
+            .matching(session_id, Some(claude_route::VENDOR_ID))
+            .any(|flight| flight.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed)
     }
 
     /// Busy check from turns already read. Does not open the store or the transcript file.
@@ -2899,22 +6251,32 @@ impl HubState {
         session_id: &str,
         observation: Option<&[TranscriptTurn]>,
         observation_started_at: Instant,
+        allow_clear_unscoped: bool,
     ) -> bool {
-        self.is_canonical_session_busy(
+        self.is_canonical_session_busy_for_adapter(
             session_id,
             observation,
             None,
             Some(observation_started_at),
+            Some(antigravity_route::VENDOR_ID),
+            allow_clear_unscoped,
+            FlightLane::Concrete,
+            None,
             || None,
         )
     }
 
-    fn is_canonical_session_busy(
+    #[allow(clippy::too_many_arguments)]
+    fn is_canonical_session_busy_for_adapter(
         &self,
         session_id: &str,
         observation: Option<&[TranscriptTurn]>,
         codex_rollout: Option<&str>,
         observation_started_at: Option<Instant>,
+        expected_adapter: Option<&str>,
+        allow_clear_unscoped: bool,
+        target_lane: FlightLane,
+        owner_persona: Option<&str>,
         native_queue_busy: impl FnOnce() -> Option<bool>,
     ) -> bool {
         let Some(turns) = observation else {
@@ -2923,75 +6285,121 @@ impl HubState {
         let transcript_busy = is_transcript_busy(turns);
         let now_ms = stamp::now().unix_millis() as i64;
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        let dispatching = guard.active_queue_sends.contains(session_id);
+        let dispatching = guard
+            .active_queue_sends
+            .blocks(session_id, expected_adapter);
+        let keys = guard.in_flight.matching_keys_for_target(
+            session_id,
+            expected_adapter,
+            target_lane,
+            owner_persona,
+        );
         if observation_started_at.is_some_and(|started_at| {
             dispatching
-                || guard
-                    .in_flight
-                    .get(session_id)
-                    .is_some_and(|flight| started_at <= flight.evidence_updated_at)
+                || keys.iter().any(|key| {
+                    guard
+                        .in_flight
+                        .get_exact_key(key)
+                        .is_some_and(|flight| started_at <= flight.evidence_updated_at)
+                })
         }) {
             return true;
         }
-        if let Some(completion) = guard
-            .in_flight
-            .get(session_id)
-            .and_then(|flight| flight.codex_completion.clone())
-        {
-            let allow_legacy = guard.in_flight.get(session_id).is_some_and(|flight| {
-                !transcript_busy && !turns.is_empty() && now_ms - flight.dispatched_at_ms > 300_000
-            });
+        let codex_completions: Vec<_> = keys
+            .iter()
+            .filter_map(|key| {
+                let flight = guard.in_flight.get_exact_key(key)?;
+                let completion = flight.codex_completion.clone()?;
+                let allow_legacy = !transcript_busy
+                    && !turns.is_empty()
+                    && now_ms - flight.dispatched_at_ms > 300_000;
+                Some((key.clone(), completion, allow_legacy))
+            })
+            .collect();
+        if !codex_completions.is_empty() {
             // Read outside the queue lock, then clear only the same send we observed.
             drop(guard);
-            if !codex_rollout
-                .is_some_and(|path| completion.observed(path, session_id, allow_legacy))
-            {
-                return true;
+            let mut still_active = false;
+            let mut observed_keys = Vec::new();
+            let effective_codex =
+                expected_adapter.or_else(|| codex_rollout.map(|_| codex_route::VENDOR_ID));
+            for (key, completion, allow_legacy) in codex_completions {
+                let can_clear = adapter_scope_can_complete(
+                    key.1.as_deref(),
+                    effective_codex,
+                    allow_clear_unscoped,
+                );
+                if can_clear
+                    && codex_rollout
+                        .is_some_and(|path| completion.observed(path, session_id, allow_legacy))
+                {
+                    observed_keys.push((key, completion));
+                } else {
+                    still_active = true;
+                }
             }
             let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-            if guard
-                .in_flight
-                .get(session_id)
-                .and_then(|flight| flight.codex_completion.as_ref())
-                .is_some_and(|current| Arc::ptr_eq(current, &completion))
-            {
-                guard.in_flight.remove(session_id);
+            for (key, completion) in observed_keys {
+                if guard
+                    .in_flight
+                    .get_exact_key(&key)
+                    .and_then(|flight| flight.codex_completion.as_ref())
+                    .is_some_and(|current| Arc::ptr_eq(current, &completion))
+                {
+                    guard.in_flight.remove_exact_key(&key);
+                }
             }
-            return guard.in_flight.contains_key(session_id);
+            if still_active {
+                return true;
+            }
+            return guard.in_flight.has_matching_for_target(
+                session_id,
+                expected_adapter,
+                target_lane,
+                owner_persona,
+            );
         }
-        let in_flight_active = if let Some(in_flight) = guard.in_flight.get_mut(session_id) {
+        let mut in_flight_active = false;
+        for key in keys {
+            let can_clear = adapter_scope_can_complete(
+                key.1.as_deref(),
+                expected_adapter,
+                allow_clear_unscoped,
+            );
+            let Some(in_flight) = guard.in_flight.get_exact_key_mut(&key) else {
+                continue;
+            };
             if dispatching || in_flight.unknown_overridden {
                 // Transcript changes while another dispatch is underway cannot prove
                 // completion of the earlier prompt.
-                true
+                in_flight_active = true;
             } else if let Some(baseline) = in_flight.baseline_turn_count {
                 let expired = !in_flight.require_observed_completion
                     && now_ms - in_flight.dispatched_at_ms > 300_000;
                 let completed = !turns.is_empty()
                     && (turns.len() > baseline || in_flight.baseline_busy)
                     && !transcript_busy;
-                if expired || completed {
-                    guard.in_flight.remove(session_id);
-                    false
+                if (expired || completed) && can_clear {
+                    guard.in_flight.remove_exact_key(&key);
                 } else {
-                    true
+                    in_flight_active = true;
                 }
             } else if turns.is_empty() {
                 // Discovery may temporarily lose a previously observed file during rotation.
                 // Empty observations cannot establish a safe baseline for an unknown send.
-                true
-            } else {
+                in_flight_active = true;
+            } else if can_clear {
                 // The first reliable observation after an unstable read establishes a baseline;
                 // its existing idle turns do not prove completion of the just-sent prompt.
                 in_flight.baseline_turn_count = Some(turns.len());
                 in_flight.baseline_busy = transcript_busy;
                 in_flight.dispatched_at_ms = now_ms;
                 in_flight.evidence_updated_at = Instant::now();
-                true
+                in_flight_active = true;
+            } else {
+                in_flight_active = true;
             }
-        } else {
-            false
-        };
+        }
         if in_flight_active {
             return true;
         }
@@ -3002,7 +6410,295 @@ impl HubState {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .in_flight
-                .contains_key(session_id)
+                .has_matching_for_target(session_id, expected_adapter, target_lane, owner_persona)
+    }
+
+    /// Reconcile an exact adapter-scoped placeholder-keyed in-flight marker (e.g., `"muse-lyra"`)
+    /// against an authoritative transcript observation on the first concrete native session ID
+    /// observed for that route. Once pinned to that first native ID, replacement native sessions
+    /// never clear the earlier flight.
+    #[cfg(test)]
+    pub(crate) fn reconcile_placeholder_flight_for_adapter(
+        &self,
+        placeholder_key: &str,
+        canonical_native_id: &str,
+        observation: Option<&[TranscriptTurn]>,
+        expected_adapter: Option<&str>,
+    ) -> bool {
+        self.reconcile_placeholder_flight_for_adapter_for_persona(
+            placeholder_key,
+            canonical_native_id,
+            observation,
+            expected_adapter,
+            None,
+        )
+    }
+
+    pub(crate) fn reconcile_placeholder_flight_for_adapter_for_persona(
+        &self,
+        placeholder_key: &str,
+        canonical_native_id: &str,
+        observation: Option<&[TranscriptTurn]>,
+        expected_adapter: Option<&str>,
+        owner_persona: Option<&str>,
+    ) -> bool {
+        let placeholder_key = placeholder_key.trim();
+        let canonical_native_id = canonical_native_id.trim();
+        if placeholder_key.is_empty() || canonical_native_id.is_empty() {
+            return false;
+        }
+        let Some(adapter) = canonical_adapter_scope(expected_adapter) else {
+            return false;
+        };
+        let owner_persona = owner_persona.map(str::trim).filter(|p| !p.is_empty());
+        let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        let dispatching = guard
+            .active_queue_sends
+            .blocks(placeholder_key, Some(adapter.as_str()))
+            || guard
+                .active_queue_sends
+                .blocks(canonical_native_id, Some(adapter.as_str()));
+        let foreign_queue = owner_persona.is_some_and(|persona| {
+            queue_has_foreign_same_adapter_item_for_persona(
+                &guard.queues,
+                placeholder_key,
+                &adapter,
+                persona,
+            )
+        });
+        let exact_key = {
+            let pkey = (
+                placeholder_key.to_owned(),
+                Some(adapter.clone()),
+                FlightLane::Placeholder,
+            );
+            if guard.in_flight.get_exact_key(&pkey).is_some() {
+                Some(pkey)
+            } else if placeholder_key != canonical_native_id {
+                let ckey = (
+                    placeholder_key.to_owned(),
+                    Some(adapter.clone()),
+                    FlightLane::Concrete,
+                );
+                guard
+                    .in_flight
+                    .get_exact_key(&ckey)
+                    .is_some_and(|f| matches!(f.origin, FlightOrigin::Unspecified { .. }))
+                    .then_some(ckey)
+            } else {
+                None
+            }
+        };
+        let Some(exact_key) = exact_key else {
+            return false;
+        };
+        let Some(flight) = guard.in_flight.get_exact_key_mut(&exact_key) else {
+            return false;
+        };
+        if flight.origin.is_concrete() {
+            return false;
+        }
+        let already_pinned_to_canonical =
+            flight.origin.placeholder_first_native() == Some(canonical_native_id);
+        if !already_pinned_to_canonical {
+            match owner_persona {
+                Some(persona) => {
+                    if !flight.origin.matches_placeholder_owner(persona)
+                        || (matches!(flight.origin, FlightOrigin::Unspecified { .. })
+                            && foreign_queue)
+                    {
+                        return false;
+                    }
+                }
+                None => {
+                    if flight.origin.owner_persona().is_some() {
+                        return false;
+                    }
+                }
+            }
+        }
+        if flight.origin.placeholder_first_native().is_none() {
+            flight.origin.pin_first_native(canonical_native_id);
+        }
+        if flight.origin.placeholder_first_native() != Some(canonical_native_id) {
+            return false;
+        }
+        let Some(turns) = observation else {
+            return true;
+        };
+        if flight.codex_completion.is_some() || dispatching || flight.unknown_overridden {
+            return true;
+        }
+        let transcript_busy = is_transcript_busy(turns);
+        let now_ms = stamp::now().unix_millis() as i64;
+        if let Some(baseline) = flight.baseline_turn_count {
+            let expired =
+                !flight.require_observed_completion && now_ms - flight.dispatched_at_ms > 300_000;
+            let completed = !turns.is_empty()
+                && (turns.len() > baseline || flight.baseline_busy)
+                && !transcript_busy;
+            if expired || completed {
+                guard.in_flight.remove_exact_key(&exact_key);
+                return false;
+            }
+            true
+        } else if turns.is_empty() {
+            true
+        } else {
+            flight.baseline_turn_count = Some(turns.len());
+            flight.baseline_busy = transcript_busy;
+            flight.dispatched_at_ms = now_ms;
+            flight.evidence_updated_at = Instant::now();
+            true
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_persona_placeholder_flight_for_adapter(
+        &self,
+        persona: Option<&str>,
+        expected_adapter: Option<&str>,
+    ) -> bool {
+        let (Some(adapter), Some(persona)) = (
+            canonical_adapter_scope(expected_adapter),
+            persona.map(str::trim).filter(|p| !p.is_empty()),
+        ) else {
+            return false;
+        };
+        let guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .in_flight
+            .iter_with_lane()
+            .any(|((key, stored), lane, flight)| {
+                (lane == FlightLane::Placeholder
+                    || matches!(flight.origin, FlightOrigin::Unspecified { .. }))
+                    && stored
+                        .as_deref()
+                        .is_some_and(|actual| actual.eq_ignore_ascii_case(&adapter))
+                    && crate::lifecycle::matches_route_placeholder(&adapter, Some(persona), key)
+                    && flight.origin.matches_placeholder_owner(persona)
+                    && (!matches!(flight.origin, FlightOrigin::Unspecified { .. })
+                        || !queue_has_foreign_same_adapter_item_for_persona(
+                            &guard.queues,
+                            key,
+                            &adapter,
+                            persona,
+                        ))
+            })
+    }
+
+    pub(crate) fn has_placeholder_flight_for_concrete_target(
+        &self,
+        canonical_native_id: &str,
+        persona: Option<&str>,
+        expected_adapter: Option<&str>,
+    ) -> bool {
+        let canonical_native_id = canonical_native_id.trim();
+        let Some(adapter) = canonical_adapter_scope(expected_adapter) else {
+            return false;
+        };
+        if canonical_native_id.is_empty() {
+            return false;
+        }
+        let persona = persona.map(str::trim).filter(|p| !p.is_empty());
+        let guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .in_flight
+            .iter_with_lane()
+            .any(|((key, stored), lane, flight)| {
+                (lane == FlightLane::Placeholder
+                    || matches!(flight.origin, FlightOrigin::Unspecified { .. }))
+                    && {
+                        let foreign_queue = persona.is_some_and(|p| {
+                            queue_has_foreign_same_adapter_item_for_persona(
+                                &guard.queues,
+                                key,
+                                &adapter,
+                                p,
+                            )
+                        });
+                        placeholder_flight_matches_concrete_target(
+                            key,
+                            stored.as_deref(),
+                            flight,
+                            canonical_native_id,
+                            &adapter,
+                            persona,
+                            foreign_queue,
+                        )
+                    }
+            })
+    }
+
+    pub(crate) fn reconcile_persona_placeholder_flights_for_adapter(
+        &self,
+        persona: Option<&str>,
+        canonical_native_id: &str,
+        observation: Option<&[TranscriptTurn]>,
+        expected_adapter: Option<&str>,
+        confirmed_concrete_route: bool,
+    ) -> bool {
+        let canonical_native_id = canonical_native_id.trim();
+        let Some(adapter) = canonical_adapter_scope(expected_adapter) else {
+            return false;
+        };
+        if canonical_native_id.is_empty() {
+            return false;
+        }
+        let persona = persona.map(str::trim).filter(|p| !p.is_empty());
+        let is_concrete_target = is_concrete_native_target_with_route_proof(
+            Some(adapter.as_str()),
+            persona,
+            canonical_native_id,
+            confirmed_concrete_route,
+        );
+        let keys: BTreeSet<String> = {
+            let guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .in_flight
+                .iter_with_lane()
+                .filter(|((key, stored), lane, flight)| {
+                    (*lane == FlightLane::Placeholder
+                        || matches!(flight.origin, FlightOrigin::Unspecified { .. }))
+                        && (is_concrete_target
+                            || flight.origin.placeholder_first_native()
+                                == Some(canonical_native_id))
+                        && {
+                            let foreign_queue = persona.is_some_and(|p| {
+                                queue_has_foreign_same_adapter_item_for_persona(
+                                    &guard.queues,
+                                    key,
+                                    &adapter,
+                                    p,
+                                )
+                            });
+                            placeholder_flight_matches_concrete_target(
+                                key,
+                                stored.as_deref(),
+                                flight,
+                                canonical_native_id,
+                                &adapter,
+                                persona,
+                                foreign_queue,
+                            )
+                        }
+                })
+                .map(|((key, _), _, _)| key.clone())
+                .collect()
+        };
+        let mut busy = false;
+        for key in keys {
+            if self.reconcile_placeholder_flight_for_adapter_for_persona(
+                &key,
+                canonical_native_id,
+                observation,
+                Some(adapter.as_str()),
+                persona,
+            ) {
+                busy = true;
+            }
+        }
+        busy
     }
 
     pub(crate) fn is_session_busy_for_prompt(
@@ -3012,23 +6708,75 @@ impl HubState {
         codex_rollout: Option<&str>,
         codex_legacy: Option<&str>,
     ) -> bool {
+        self.is_session_busy_for_prompt_for_adapter(
+            session_id,
+            observation,
+            codex_rollout,
+            codex_legacy,
+            None,
+            true,
+        )
+    }
+
+    pub(crate) fn is_session_busy_for_prompt_for_adapter(
+        &self,
+        session_id: &str,
+        observation: Option<&[TranscriptTurn]>,
+        codex_rollout: Option<&str>,
+        codex_legacy: Option<&str>,
+        expected_adapter: Option<&str>,
+        allow_clear_unscoped: bool,
+    ) -> bool {
+        self.is_session_busy_for_prompt_for_adapter_in_lane(
+            session_id,
+            observation,
+            codex_rollout,
+            codex_legacy,
+            expected_adapter,
+            allow_clear_unscoped,
+            FlightLane::Concrete,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn is_session_busy_for_prompt_for_adapter_in_lane(
+        &self,
+        session_id: &str,
+        observation: Option<&[TranscriptTurn]>,
+        codex_rollout: Option<&str>,
+        codex_legacy: Option<&str>,
+        expected_adapter: Option<&str>,
+        allow_clear_unscoped: bool,
+        target_lane: FlightLane,
+        owner_persona: Option<&str>,
+    ) -> bool {
         self.is_session_busy_for_prompt_with_native_activity(
             session_id,
             observation,
             codex_rollout,
             codex_legacy,
             None,
+            expected_adapter,
+            allow_clear_unscoped,
+            target_lane,
+            owner_persona,
             || codex_rollout.and_then(|path| prompt_completion::queue_busy(path, session_id)),
         )
     }
 
-    pub(crate) fn observe_direct_prompt_activity(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn observe_direct_prompt_activity_for_adapter(
         &self,
         session_id: &str,
         observation: &discovery::TranscriptObservation,
         codex_rollout: Option<&str>,
         codex_legacy: Option<&str>,
         observation_started_at: Option<Instant>,
+        expected_adapter: Option<&str>,
+        allow_clear_unscoped: bool,
+        target_lane: FlightLane,
+        owner_persona: Option<&str>,
     ) -> DirectPromptActivity {
         use discovery::TranscriptObservation;
 
@@ -3049,6 +6797,10 @@ impl HubState {
             codex_rollout,
             codex_legacy,
             observation_started_at,
+            expected_adapter,
+            allow_clear_unscoped,
+            target_lane,
+            owner_persona,
             native_queue_busy,
         ) {
             return DirectPromptActivity::Idle;
@@ -3065,6 +6817,7 @@ impl HubState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn is_session_busy_for_prompt_with_native_activity(
         &self,
         session_id: &str,
@@ -3072,13 +6825,21 @@ impl HubState {
         codex_rollout: Option<&str>,
         codex_legacy: Option<&str>,
         observation_started_at: Option<Instant>,
+        expected_adapter: Option<&str>,
+        allow_clear_unscoped: bool,
+        target_lane: FlightLane,
+        owner_persona: Option<&str>,
         native_queue_busy: impl FnOnce() -> Option<bool>,
     ) -> bool {
-        if self.is_canonical_session_busy(
+        if self.is_canonical_session_busy_for_adapter(
             session_id,
             observation,
             codex_rollout,
             observation_started_at,
+            expected_adapter,
+            allow_clear_unscoped,
+            target_lane,
+            owner_persona,
             native_queue_busy,
         ) {
             return true;
@@ -3087,27 +6848,68 @@ impl HubState {
             return false;
         };
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(flight) = guard.in_flight.get(legacy)
-            && flight.dispatch == ObservedPromptDispatch::CodexAccepted
-            && !flight.unknown_overridden
-            && observation.is_some_and(|turns| !turns.is_empty())
-            && stamp::now().unix_millis() as i64 - flight.dispatched_at_ms > 300_000
-        {
-            // Keep the finite fallback for known legacy acceptance. A canonical
-            // turn count cannot resolve an uncertain write recorded under the alias.
-            guard.in_flight.remove(legacy);
+        let codex_scope = Some(codex_route::VENDOR_ID);
+        let legacy_keys =
+            guard
+                .in_flight
+                .matching_keys_in_lane(legacy, codex_scope, FlightLane::Concrete);
+        for key in legacy_keys {
+            let can_clear =
+                adapter_scope_can_complete(key.1.as_deref(), codex_scope, allow_clear_unscoped);
+            if can_clear
+                && let Some(flight) = guard.in_flight.get_exact_key(&key)
+                && flight.dispatch == ObservedPromptDispatch::CodexAccepted
+                && !flight.unknown_overridden
+                && observation.is_some_and(|turns| !turns.is_empty())
+                && stamp::now().unix_millis() as i64 - flight.dispatched_at_ms > 300_000
+            {
+                // Keep the finite fallback for known legacy acceptance. A canonical
+                // turn count cannot resolve an uncertain write recorded under the alias.
+                guard.in_flight.remove_exact_key(&key);
+            }
         }
-        guard.in_flight.contains_key(legacy)
+        guard
+            .in_flight
+            .has_matching_in_lane(legacy, codex_scope, FlightLane::Concrete)
     }
 
     /// Open the store, snapshot attempt rows, drop the guard, then read the transcript.
     /// A failed open still reads vendor files against an empty attempt snapshot.
     pub fn is_session_busy_released(&self, session_id: &str) -> bool {
+        self.is_session_busy_released_for_adapter(session_id, None)
+    }
+
+    pub(crate) fn is_session_busy_released_for_adapter(
+        &self,
+        session_id: &str,
+        expected_adapter: Option<&str>,
+    ) -> bool {
+        self.is_session_busy_released_for_adapter_in_lane(
+            session_id,
+            expected_adapter,
+            FlightLane::Concrete,
+            None,
+        )
+    }
+
+    pub(crate) fn is_session_busy_released_for_adapter_in_lane(
+        &self,
+        session_id: &str,
+        expected_adapter: Option<&str>,
+        target_lane: FlightLane,
+        owner_persona: Option<&str>,
+    ) -> bool {
         let snap = match self.open_store() {
             Ok(store) => discovery::snapshot_discovery_store(&store),
             Err(_) => discovery::DiscoveryStoreSnapshot::default(),
         };
-        self.is_session_busy_from_snapshot(session_id, &snap)
+        self.is_session_busy_from_snapshot_for_adapter_in_lane(
+            session_id,
+            expected_adapter,
+            &snap,
+            target_lane,
+            owner_persona,
+        )
     }
 
     fn is_session_busy_from_snapshot(
@@ -3115,19 +6917,98 @@ impl HubState {
         session_id: &str,
         snap: &discovery::DiscoveryStoreSnapshot,
     ) -> bool {
-        let home = self.config.home_override.as_deref();
-        let sessions = discovery::lookup_sessions(snap, self.route_files());
-        let turns = discovery::transcript_observation_from_sessions(
+        self.is_session_busy_from_snapshot_for_adapter_in_lane(
             session_id,
+            None,
+            snap,
+            FlightLane::Concrete,
+            None,
+        )
+    }
+
+    fn is_session_busy_from_snapshot_for_adapter_in_lane(
+        &self,
+        session_id: &str,
+        expected_adapter: Option<&str>,
+        snap: &discovery::DiscoveryStoreSnapshot,
+        target_lane: FlightLane,
+        owner_persona: Option<&str>,
+    ) -> bool {
+        let sessions = discovery::lookup_sessions(snap, self.route_files());
+        self.is_session_busy_from_sessions_for_adapter_in_lane(
+            session_id,
+            expected_adapter,
             &sessions,
             snap,
-            home,
-            &mut discovery::TranscriptReads::default(),
-        );
-        self.is_session_busy_from_transcript(
+            target_lane,
+            owner_persona,
+        )
+    }
+
+    pub(crate) fn is_session_busy_from_sessions_for_adapter_in_lane(
+        &self,
+        session_id: &str,
+        expected_adapter: Option<&str>,
+        sessions: &[DiscoveredSessionSummary],
+        snap: &discovery::DiscoveryStoreSnapshot,
+        target_lane: FlightLane,
+        owner_persona: Option<&str>,
+    ) -> bool {
+        let home = self.config.home_override.as_deref();
+        let resolved = match expected_adapter {
+            Some(adapter) => api::ResolvedSessionAdapter::Exact(
+                fl_wire::identity::canonical_vendor_id(adapter).to_owned(),
+            ),
+            None => api::resolved_session_adapter(sessions, session_id, session_id),
+        };
+        if resolved.is_ambiguous() {
+            return self.has_any_in_flight_or_active_send(session_id)
+                || sessions.iter().any(|session| {
+                    session.id == session_id
+                        && discovery::transcript_observation_for_adapter_from_sessions(
+                            session_id,
+                            Some(fl_wire::identity::canonical_vendor_id(&session.adapter)),
+                            sessions,
+                            snap,
+                            home,
+                            &mut discovery::TranscriptReads::default(),
+                        )
+                        .as_deref()
+                        .is_none_or(is_transcript_busy)
+                });
+        }
+        let effective_adapter = resolved.exact();
+        let has_collision = api::has_multi_adapter_id_collision(sessions, session_id);
+        let turns = if target_lane == FlightLane::Placeholder {
+            // An empty-ID placeholder key is not a concrete transcript name; never read
+            // a colliding concrete session's disk transcript under that name.
+            Some(Vec::new())
+        } else {
+            discovery::transcript_observation_for_adapter_from_sessions(
+                session_id,
+                effective_adapter,
+                sessions,
+                snap,
+                home,
+                &mut discovery::TranscriptReads::default(),
+            )
+        };
+        let codex_rollout = (target_lane == FlightLane::Concrete
+            && effective_adapter.is_none_or(|adapter| {
+                fl_wire::identity::canonical_vendor_id(adapter)
+                    .eq_ignore_ascii_case(codex_route::VENDOR_ID)
+            }))
+        .then(|| discovery::codex_rollout_path(session_id, sessions))
+        .flatten();
+        self.is_session_busy_for_prompt_for_adapter_in_lane(
             session_id,
             turns.as_deref(),
-            discovery::codex_rollout_path(session_id, &sessions),
+            codex_rollout,
+            None,
+            effective_adapter,
+            !has_collision,
+            target_lane,
+            owner_persona,
         )
     }
 
@@ -3146,94 +7027,389 @@ impl HubState {
         self.mark_session_in_flight_from_observation(session_key, Some(turns));
     }
 
+    #[cfg(test)]
+    pub(crate) fn mark_session_in_flight_from_turns_for_adapter(
+        &self,
+        session_key: &str,
+        turns: &[TranscriptTurn],
+        expected_adapter: Option<&str>,
+    ) {
+        self.mark_session_in_flight_from_observation_for_adapter(
+            session_key,
+            Some(turns),
+            expected_adapter,
+        );
+    }
+
     pub(crate) fn mark_session_in_flight_from_observation(
         &self,
         session_key: &str,
         observation: Option<&[TranscriptTurn]>,
     ) {
-        self.mark_observed_prompt_dispatch(
+        self.mark_session_in_flight_from_observation_for_adapter(session_key, observation, None);
+    }
+
+    pub(crate) fn mark_session_in_flight_from_observation_for_adapter(
+        &self,
+        session_key: &str,
+        observation: Option<&[TranscriptTurn]>,
+        expected_adapter: Option<&str>,
+    ) {
+        self.mark_session_in_flight_from_observation_for_adapter_with_origin(
             session_key,
             observation,
-            ObservedPromptDispatch::Generic,
-            None,
+            expected_adapter,
+            FlightOrigin::unspecified(),
         );
     }
 
+    pub(crate) fn mark_session_in_flight_from_observation_for_adapter_with_origin(
+        &self,
+        session_key: &str,
+        observation: Option<&[TranscriptTurn]>,
+        expected_adapter: Option<&str>,
+        flight_origin: FlightOrigin,
+    ) {
+        self.mark_observed_prompt_dispatch(
+            session_key,
+            expected_adapter,
+            observation,
+            ObservedPromptDispatch::Generic,
+            None,
+            flight_origin,
+        );
+    }
+
+    #[cfg(test)]
     pub(crate) fn mark_claude_prompt_accepted(
         &self,
         session_key: &str,
         observation: Option<&[TranscriptTurn]>,
     ) {
-        self.mark_observed_prompt_dispatch(
+        self.mark_claude_prompt_accepted_with_origin(
             session_key,
             observation,
-            ObservedPromptDispatch::ClaudeAccepted,
-            None,
+            FlightOrigin::unspecified(),
         );
     }
 
+    pub(crate) fn mark_claude_prompt_accepted_with_origin(
+        &self,
+        session_key: &str,
+        observation: Option<&[TranscriptTurn]>,
+        flight_origin: FlightOrigin,
+    ) {
+        self.mark_observed_prompt_dispatch(
+            session_key,
+            Some(claude_route::VENDOR_ID),
+            observation,
+            ObservedPromptDispatch::ClaudeAccepted,
+            None,
+            flight_origin,
+        );
+    }
+
+    #[cfg(test)]
     pub(crate) fn mark_claude_delivery_unconfirmed(
         &self,
         session_key: &str,
         origin: UnconfirmedOrigin,
     ) {
+        self.mark_claude_delivery_unconfirmed_with_origin(
+            session_key,
+            origin,
+            FlightOrigin::unspecified(),
+        );
+    }
+
+    pub(crate) fn mark_claude_delivery_unconfirmed_with_origin(
+        &self,
+        session_key: &str,
+        origin: UnconfirmedOrigin,
+        flight_origin: FlightOrigin,
+    ) {
         self.mark_observed_prompt_dispatch(
             session_key,
+            Some(claude_route::VENDOR_ID),
             None,
             ObservedPromptDispatch::ClaudeUnconfirmed,
             Some(origin),
+            flight_origin,
         );
     }
 
+    #[cfg(test)]
     pub(crate) fn mark_codex_accepted_without_submission(&self, session_key: &str) {
+        self.mark_codex_accepted_without_submission_with_origin(
+            session_key,
+            FlightOrigin::unspecified(),
+        );
+    }
+
+    pub(crate) fn mark_codex_accepted_without_submission_with_origin(
+        &self,
+        session_key: &str,
+        flight_origin: FlightOrigin,
+    ) {
         // The first reliable read supplies the legacy baseline when no exact cursor exists.
         self.mark_observed_prompt_dispatch(
             session_key,
+            Some(codex_route::VENDOR_ID),
             None,
             ObservedPromptDispatch::CodexAccepted,
             None,
+            flight_origin,
         );
     }
 
+    #[cfg(test)]
     pub(crate) fn mark_antigravity_delivery_unconfirmed(
         &self,
         session_key: &str,
         origin: UnconfirmedOrigin,
     ) {
-        self.mark_observed_prompt_dispatch(
+        self.mark_antigravity_delivery_unconfirmed_with_origin(
             session_key,
-            None,
-            ObservedPromptDispatch::Generic,
-            Some(origin),
+            origin,
+            FlightOrigin::unspecified(),
         );
     }
 
+    pub(crate) fn mark_antigravity_delivery_unconfirmed_with_origin(
+        &self,
+        session_key: &str,
+        origin: UnconfirmedOrigin,
+        flight_origin: FlightOrigin,
+    ) {
+        self.mark_observed_prompt_dispatch(
+            session_key,
+            Some(antigravity_route::VENDOR_ID),
+            None,
+            ObservedPromptDispatch::Generic,
+            Some(origin),
+            flight_origin,
+        );
+    }
+
+    #[cfg(test)]
     pub(crate) fn mark_codex_dispatch_unconfirmed(
         &self,
         session_key: &str,
         origin: UnconfirmedOrigin,
     ) {
+        self.mark_codex_dispatch_unconfirmed_with_origin(
+            session_key,
+            origin,
+            FlightOrigin::unspecified(),
+        );
+    }
+
+    pub(crate) fn mark_codex_dispatch_unconfirmed_with_origin(
+        &self,
+        session_key: &str,
+        origin: UnconfirmedOrigin,
+        flight_origin: FlightOrigin,
+    ) {
         self.mark_observed_prompt_dispatch(
             session_key,
+            Some(codex_route::VENDOR_ID),
             None,
             ObservedPromptDispatch::CodexUnconfirmed,
             Some(origin),
+            flight_origin,
         );
     }
 
     fn mark_observed_prompt_dispatch(
         &self,
         session_key: &str,
+        expected_adapter: Option<&str>,
         observation: Option<&[TranscriptTurn]>,
         dispatch: ObservedPromptDispatch,
         unconfirmed_origin: Option<UnconfirmedOrigin>,
+        flight_origin: FlightOrigin,
     ) {
         let now_ms = stamp::now().unix_millis() as i64;
+        let adapter_scope = canonical_adapter_scope(expected_adapter);
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         let codex_dispatch_unconfirmed = dispatch == ObservedPromptDispatch::CodexUnconfirmed;
         let mut unknown_overridden = false;
         let mut direct_unconfirmed = None;
-        if let Some(flight) = guard.in_flight.get_mut(session_key) {
+        let resolve_in_lane = |guard: &PromptQueueState, target_lane: FlightLane| {
+            guard
+                .in_flight
+                .resolve_mutable_key_in_lane(session_key, adapter_scope.as_deref(), target_lane)
+                .filter(|(_, existing_adapter, _)| {
+                    !(existing_adapter.is_none()
+                        && adapter_scope.is_some()
+                        && guard.queue_has_other_adapter(session_key, adapter_scope.as_deref()))
+                })
+        };
+        let (lane, mut existing_key) = if matches!(flight_origin, FlightOrigin::Unspecified { .. })
+        {
+            if let Some(key) = resolve_in_lane(&guard, FlightLane::Concrete) {
+                (FlightLane::Concrete, Some(key))
+            } else if let Some(key) = resolve_in_lane(&guard, FlightLane::Placeholder) {
+                (FlightLane::Placeholder, Some(key))
+            } else {
+                (FlightLane::Concrete, None)
+            }
+        } else {
+            let lane = FlightLane::from_origin(&flight_origin);
+            let key = resolve_in_lane(&guard, lane);
+            (lane, key)
+        };
+        // When a fresh unpinned placeholder dispatch reuses a placeholder key that already
+        // pinned an earlier native session A, promote A's flight onto `(A, adapter)` in the
+        // Concrete lane BEFORE the overlap/uncertainty early returns so A keeps its independent
+        // completion and uncertainty fence without colliding with any Placeholder flight on A,
+        // while the reused placeholder tracks the new dispatch independently for B.
+        if !codex_dispatch_unconfirmed
+            && lane == FlightLane::Placeholder
+            && matches!(
+                flight_origin,
+                FlightOrigin::Placeholder {
+                    first_native: None,
+                    ..
+                }
+            )
+            && let Some(old_key) = existing_key.clone()
+            && let Some(pinned_native) = guard
+                .in_flight
+                .get_exact_key(&old_key)
+                .and_then(|flight| flight.origin.placeholder_first_native())
+                .filter(|pinned| old_key.2 == FlightLane::Placeholder || *pinned != session_key)
+                .map(str::to_owned)
+        {
+            let mut promoted = guard
+                .in_flight
+                .remove_exact_key(&old_key)
+                .expect("pinned placeholder flight must exist");
+            promoted.origin =
+                FlightOrigin::concrete(promoted.origin.owner_persona().map(str::to_owned));
+            let promoted_adapter = old_key.1.clone().or_else(|| adapter_scope.clone());
+            let dest_key = (
+                pinned_native.clone(),
+                promoted_adapter.clone(),
+                FlightLane::Concrete,
+            );
+            let merge_existing_concrete =
+                guard
+                    .in_flight
+                    .get_exact_key(&dest_key)
+                    .is_some_and(|dest| {
+                        dest.origin.is_concrete()
+                            || dest
+                                .origin
+                                .placeholder_first_native()
+                                .is_none_or(|p| p == pinned_native)
+                    });
+            if merge_existing_concrete
+                && let Some(dest) = guard.in_flight.get_exact_key_mut(&dest_key)
+            {
+                merge_promoted_flight_into(dest, promoted);
+            } else {
+                if let Some(mut displaced) = guard.in_flight.remove_exact_key(&dest_key) {
+                    let placeholder_dest = (
+                        pinned_native.clone(),
+                        promoted_adapter.clone(),
+                        FlightLane::Placeholder,
+                    );
+                    if guard.in_flight.get_exact_key(&placeholder_dest).is_none() {
+                        if let FlightOrigin::Unspecified { first_native } = displaced.origin {
+                            displaced.origin = FlightOrigin::Placeholder {
+                                owner_persona: None,
+                                first_native,
+                            };
+                        }
+                        guard.in_flight.insert_exact_in_lane(
+                            pinned_native.clone(),
+                            promoted_adapter.clone(),
+                            FlightLane::Placeholder,
+                            displaced,
+                        );
+                    }
+                }
+                guard.in_flight.insert_exact_in_lane(
+                    pinned_native,
+                    promoted_adapter,
+                    FlightLane::Concrete,
+                    promoted,
+                );
+            }
+            existing_key = None;
+        }
+        // When a concrete dispatch records on `(session_key, adapter, Concrete)`, promote and
+        // merge matching Placeholder flights into the Concrete lane:
+        // - Always promote on the exact same key (`k == session_key`) so no orphaned placeholder
+        //   lingers on the same key.
+        // - For other keys (`k != session_key`) matched via `placeholder_flight_matches_concrete_target`,
+        //   promote & merge whenever the concrete dispatch belongs to a different persona (e.g.
+        //   after rename `ada` -> `beta` on `OTHER`) or whenever the placeholder carries dispatch
+        //   uncertainty / unwind keys that must merge into the overlapping Concrete flight.
+        let promoted_placeholders: Vec<InFlightPrompt> = if lane == FlightLane::Concrete
+            && flight_origin.is_concrete()
+            && let Some(adapter) = adapter_scope.as_deref()
+        {
+            let concrete_persona = flight_origin.owner_persona();
+            let matched_keys: Vec<FlightEntryKey> = guard
+                .in_flight
+                .lane_map(FlightLane::Placeholder)
+                .iter()
+                .filter_map(|((k, stored), flight)| {
+                    let foreign_queue = concrete_persona.is_some_and(|persona| {
+                        queue_has_foreign_same_adapter_item_for_persona(
+                            &guard.queues,
+                            k,
+                            adapter,
+                            persona,
+                        )
+                    });
+                    if !placeholder_flight_matches_concrete_target(
+                        k,
+                        stored.as_deref(),
+                        flight,
+                        session_key,
+                        adapter,
+                        concrete_persona,
+                        foreign_queue,
+                    ) {
+                        return None;
+                    }
+                    let same_key = k == session_key;
+                    let same_owner_persona = matches!(
+                        (concrete_persona, flight.origin.owner_persona()),
+                        (Some(cp), Some(fp)) if cp.eq_ignore_ascii_case(fp)
+                    );
+                    let carries_uncertainty = flight.has_dispatch_uncertainty()
+                        || flight.dispatch == ObservedPromptDispatch::CodexUnconfirmed
+                        || flight.unwind_queue_keys.is_some();
+                    (same_key || !same_owner_persona || carries_uncertainty)
+                        .then(|| (k.clone(), stored.clone(), FlightLane::Placeholder))
+                })
+                .collect();
+            matched_keys
+                .into_iter()
+                .filter_map(|pkey| {
+                    let mut promoted = guard.in_flight.remove_exact_key(&pkey)?;
+                    promoted.origin = FlightOrigin::concrete(
+                        concrete_persona
+                            .map(str::to_owned)
+                            .or_else(|| promoted.origin.owner_persona().map(str::to_owned)),
+                    );
+                    Some(promoted)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut insert_adapter = adapter_scope.clone();
+        let mut merged_origin = flight_origin.clone();
+        let mut updated_existing_key: Option<FlightEntryKey> = None;
+        if let Some(flight_key) = existing_key.as_ref()
+            && let Some(flight) = guard.in_flight.get_exact_key_mut(flight_key)
+        {
+            merged_origin = flight.origin.merge_overlapping(&flight_origin);
             if codex_dispatch_unconfirmed {
                 // Two unresolved dispatches cannot be attributed by transcript growth.
                 unknown_overridden =
@@ -3242,81 +7418,164 @@ impl HubState {
                     // The fence survives queue discard, so retain its original direct evidence.
                     direct_unconfirmed = flight.direct_unconfirmed;
                 }
-            } else {
-                if flight.codex_completion.is_some() {
-                    return;
-                }
-                if dispatch == ObservedPromptDispatch::ClaudeUnconfirmed
-                    || (dispatch == ObservedPromptDispatch::ClaudeAccepted
-                        && flight.has_dispatch_uncertainty())
-                    || (dispatch == ObservedPromptDispatch::Generic
-                        && (flight.has_dispatch_uncertainty() || unconfirmed_origin.is_some()))
-                {
-                    flight.record_overlapping_dispatch(dispatch, unconfirmed_origin);
-                    return;
-                }
-                if flight.unknown_overridden {
-                    return;
-                }
-                if flight.dispatch == ObservedPromptDispatch::CodexUnconfirmed
-                    || (dispatch == ObservedPromptDispatch::CodexAccepted
-                        && flight.require_observed_completion)
-                {
-                    flight.unknown_overridden = true;
-                    flight.evidence_updated_at = Instant::now();
-                    return;
-                }
+            } else if flight.codex_completion.is_some() {
+                flight.origin = merged_origin.clone();
+                updated_existing_key = Some(flight_key.clone());
+            } else if dispatch == ObservedPromptDispatch::ClaudeUnconfirmed
+                || (dispatch == ObservedPromptDispatch::ClaudeAccepted
+                    && flight.has_dispatch_uncertainty())
+                || (dispatch == ObservedPromptDispatch::Generic
+                    && (flight.has_dispatch_uncertainty() || unconfirmed_origin.is_some()))
+            {
+                flight.origin = merged_origin.clone();
+                flight.record_overlapping_dispatch(dispatch, unconfirmed_origin);
+                updated_existing_key = Some(flight_key.clone());
+            } else if flight.unknown_overridden {
+                flight.origin = merged_origin.clone();
+                updated_existing_key = Some(flight_key.clone());
+            } else if flight.dispatch == ObservedPromptDispatch::CodexUnconfirmed
+                || (dispatch == ObservedPromptDispatch::CodexAccepted
+                    && flight.require_observed_completion)
+            {
+                flight.origin = merged_origin.clone();
+                flight.unknown_overridden = true;
+                flight.evidence_updated_at = Instant::now();
+                updated_existing_key = Some(flight_key.clone());
+            }
+            if updated_existing_key.is_none() && insert_adapter.is_none() {
+                insert_adapter = flight_key.1.clone();
             }
         }
-        guard.in_flight.insert(
-            session_key.to_string(),
-            InFlightPrompt {
-                baseline_turn_count: observation.map(<[TranscriptTurn]>::len),
-                baseline_busy: observation.is_some_and(is_transcript_busy),
-                codex_completion: None,
-                require_observed_completion: observation.is_none()
-                    && dispatch != ObservedPromptDispatch::CodexAccepted,
-                dispatch,
-                unknown_overridden,
-                unwind_queue_keys: None,
-                dispatched_at_ms: now_ms,
-                evidence_updated_at: Instant::now(),
-                direct_unconfirmed: direct_unconfirmed.or_else(|| {
-                    (unconfirmed_origin == Some(UnconfirmedOrigin::Direct))
-                        .then(DirectUnconfirmedObservation::new)
-                }),
-            },
-        );
+        let final_key = updated_existing_key.unwrap_or_else(|| {
+            if let Some(old_key) = existing_key
+                && old_key.1 != insert_adapter
+            {
+                guard.in_flight.remove_exact_key(&old_key);
+            }
+            let normalized_adapter = canonical_adapter_scope(insert_adapter.as_deref());
+            let key = (session_key.to_string(), normalized_adapter.clone(), lane);
+            guard.in_flight.insert_exact_in_lane(
+                session_key.to_string(),
+                normalized_adapter,
+                lane,
+                InFlightPrompt {
+                    baseline_turn_count: observation.map(<[TranscriptTurn]>::len),
+                    baseline_busy: observation.is_some_and(is_transcript_busy),
+                    codex_completion: None,
+                    require_observed_completion: observation.is_none()
+                        && dispatch != ObservedPromptDispatch::CodexAccepted,
+                    dispatch,
+                    unknown_overridden,
+                    unwind_queue_keys: None,
+                    origin: merged_origin,
+                    dispatched_at_ms: now_ms,
+                    evidence_updated_at: Instant::now(),
+                    direct_unconfirmed: direct_unconfirmed.or_else(|| {
+                        (unconfirmed_origin == Some(UnconfirmedOrigin::Direct))
+                            .then(DirectUnconfirmedObservation::new)
+                    }),
+                },
+            );
+            key
+        });
+        if !promoted_placeholders.is_empty()
+            && let Some(dest) = guard.in_flight.get_exact_key_mut(&final_key)
+        {
+            for promoted in promoted_placeholders {
+                merge_promoted_flight_into(dest, promoted);
+            }
+        }
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_in_flight_session(&self, session_key: &str) -> bool {
+        self.prompt_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight
+            .contains_any(session_key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn codex_in_flight_completion(
+        &self,
+        session_key: &str,
+    ) -> Option<Arc<prompt_completion::Completion>> {
+        self.prompt_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight
+            .matching_in_lane(
+                session_key,
+                Some(codex_route::VENDOR_ID),
+                FlightLane::Concrete,
+            )
+            .find_map(|flight| flight.codex_completion.clone())
+    }
+
+    #[cfg(test)]
     pub(crate) fn mark_codex_prompt_in_flight(
         &self,
         session_key: &str,
-        mut completion: prompt_completion::Completion,
+        completion: prompt_completion::Completion,
     ) {
+        self.mark_codex_prompt_in_flight_with_origin(
+            session_key,
+            completion,
+            FlightOrigin::concrete(None),
+        );
+    }
+
+    pub(crate) fn mark_codex_prompt_in_flight_with_origin(
+        &self,
+        session_key: &str,
+        mut completion: prompt_completion::Completion,
+        flight_origin: FlightOrigin,
+    ) {
+        let codex_scope = Some(codex_route::VENDOR_ID);
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(flight) = guard.in_flight.get_mut(session_key)
-            && flight.require_observed_completion
-            && flight.codex_completion.is_none()
-        {
-            // An explicit override may be accepted while a previous write remains unknown.
-            flight.unknown_overridden = true;
-            flight.evidence_updated_at = Instant::now();
-            return;
-        }
-        if let Some(earlier) = guard
+        let existing_key = guard
             .in_flight
-            .get(session_key)
-            .and_then(|flight| flight.codex_completion.as_ref())
+            .resolve_mutable_key_in_lane(session_key, codex_scope, FlightLane::Concrete)
+            .filter(|(_, existing_adapter, _)| {
+                !(existing_adapter.is_none()
+                    && guard.queue_has_other_adapter(session_key, codex_scope))
+            });
+        let normalized_origin = if matches!(flight_origin, FlightOrigin::Placeholder { .. }) {
+            FlightOrigin::concrete(flight_origin.owner_persona().map(str::to_owned))
+        } else {
+            flight_origin
+        };
+        let mut merged_origin = normalized_origin.clone();
+        if let Some(flight_key) = existing_key.as_ref()
+            && let Some(flight) = guard.in_flight.get_exact_key_mut(flight_key)
         {
-            if !completion.is_queued() && earlier.is_queued() {
-                // A steer acknowledges an active turn and says nothing about the vendor queue.
+            merged_origin = flight.origin.merge_overlapping(&normalized_origin);
+            if flight.require_observed_completion && flight.codex_completion.is_none() {
+                // An explicit override may be accepted while a previous write remains unknown.
+                flight.origin = merged_origin;
+                flight.unknown_overridden = true;
+                flight.evidence_updated_at = Instant::now();
                 return;
             }
-            completion.retain_earlier_queue(earlier);
+            if let Some(earlier) = flight.codex_completion.as_ref() {
+                if !completion.is_queued() && earlier.is_queued() {
+                    // A steer acknowledges an active turn and says nothing about the vendor queue.
+                    flight.origin = merged_origin;
+                    return;
+                }
+                completion.retain_earlier_queue(earlier);
+            }
         }
-        guard.in_flight.insert(
+        if let Some(old_key) = existing_key
+            && old_key.1.is_none()
+        {
+            guard.in_flight.remove_exact_key(&old_key);
+        }
+        guard.in_flight.insert_exact_in_lane(
             session_key.to_owned(),
+            Some(codex_route::VENDOR_ID.to_owned()),
+            FlightLane::Concrete,
             InFlightPrompt {
                 baseline_turn_count: None,
                 baseline_busy: false,
@@ -3325,6 +7584,7 @@ impl HubState {
                 dispatch: ObservedPromptDispatch::Generic,
                 unknown_overridden: false,
                 unwind_queue_keys: None,
+                origin: merged_origin,
                 dispatched_at_ms: stamp::now().unix_millis() as i64,
                 evidence_updated_at: Instant::now(),
                 direct_unconfirmed: None,
@@ -3333,20 +7593,110 @@ impl HubState {
     }
 
     /// Bind a queued failure's unknown fence to the queue aliases that own its evidence.
+    #[cfg(test)]
     pub(crate) fn associate_unconfirmed_queue(&self, canonical: &str, raw: &str, prompt_id: &str) {
+        self.associate_unconfirmed_queue_for_adapter(canonical, raw, prompt_id, None);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn associate_unconfirmed_queue_for_adapter(
+        &self,
+        canonical: &str,
+        raw: &str,
+        prompt_id: &str,
+        expected_adapter: Option<&str>,
+    ) {
+        self.associate_unconfirmed_queue_inner(
+            canonical,
+            raw,
+            prompt_id,
+            expected_adapter,
+            None,
+            None,
+        );
+    }
+
+    pub(crate) fn associate_unconfirmed_queue_for_adapter_in_lane(
+        &self,
+        canonical: &str,
+        raw: &str,
+        prompt_id: &str,
+        expected_adapter: Option<&str>,
+        lane: FlightLane,
+        owner_persona: Option<&str>,
+    ) {
+        self.associate_unconfirmed_queue_inner(
+            canonical,
+            raw,
+            prompt_id,
+            expected_adapter,
+            Some(lane),
+            owner_persona,
+        );
+    }
+
+    fn associate_unconfirmed_queue_inner(
+        &self,
+        canonical: &str,
+        raw: &str,
+        prompt_id: &str,
+        expected_adapter: Option<&str>,
+        explicit_lane: Option<FlightLane>,
+        explicit_owner_persona: Option<&str>,
+    ) {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        let has_evidence = [canonical, raw].into_iter().any(|key| {
-            guard.queues.get(key).is_some_and(|q| {
-                q.iter().any(|item| {
-                    item.id == prompt_id && item.delivery_state == QueuedDeliveryState::Unconfirmed
-                })
+        let found_item = [canonical, raw]
+            .into_iter()
+            .filter_map(|key| guard.queues.get(key))
+            .flatten()
+            .find(|item| {
+                item.id == prompt_id && item.delivery_state == QueuedDeliveryState::Unconfirmed
             })
-        });
-        if has_evidence
-            && let Some(flight) = guard.in_flight.get_mut(canonical)
+            .map(|item| {
+                (
+                    item.item_adapter().map(str::to_owned),
+                    item.empty_id_placeholder,
+                    item.item_owner_persona().map(str::to_owned),
+                )
+            });
+        let Some((found_adapter, empty_id_placeholder, found_persona)) = found_item else {
+            return;
+        };
+        let adapter = expected_adapter.or(found_adapter.as_deref());
+        let preferred_lane =
+            explicit_lane.unwrap_or_else(|| FlightLane::for_placeholder(empty_id_placeholder));
+        let owner_persona = explicit_owner_persona
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .or(found_persona.as_deref());
+        let fallback_lane = match preferred_lane {
+            FlightLane::Concrete => FlightLane::Placeholder,
+            FlightLane::Placeholder => FlightLane::Concrete,
+        };
+        let flight_key = guard
+            .in_flight
+            .resolve_mutable_key_in_lane(canonical, adapter, preferred_lane)
+            .or_else(|| {
+                guard
+                    .in_flight
+                    .resolve_mutable_key_in_lane(canonical, adapter, fallback_lane)
+                    .filter(|key| {
+                        guard.in_flight.get_exact_key(key).is_some_and(|flight| {
+                            matches!(flight.origin, FlightOrigin::Unspecified { .. })
+                        })
+                    })
+            });
+        if let Some(flight_key) = flight_key
+            && let Some(flight) = guard.in_flight.get_exact_key_mut(&flight_key)
             && flight.require_observed_completion
             && flight.codex_completion.is_none()
             && !flight.unknown_overridden
+            && flight.direct_unconfirmed.is_none()
+            && (flight_key.2 == FlightLane::Concrete
+                || match (owner_persona, flight.origin.owner_persona()) {
+                    (Some(want), Some(actual)) => want.eq_ignore_ascii_case(actual),
+                    _ => true,
+                })
         {
             flight.unwind_queue_keys = Some((canonical.to_string(), raw.to_string()));
             flight.evidence_updated_at = Instant::now();
@@ -3356,16 +7706,53 @@ impl HubState {
     /// Open the store, snapshot, drop the guard, then read the transcript and mark in-flight.
     /// A failed open still reads vendor files and records in-flight.
     pub fn mark_session_in_flight_released(&self, session_key: &str) {
+        self.mark_session_in_flight_released_for_adapter(session_key, None);
+    }
+
+    pub(crate) fn mark_session_in_flight_released_for_adapter(
+        &self,
+        session_key: &str,
+        expected_adapter: Option<&str>,
+    ) {
+        self.mark_session_in_flight_released_for_adapter_with_origin(
+            session_key,
+            expected_adapter,
+            FlightOrigin::unspecified(),
+        );
+    }
+
+    pub(crate) fn mark_session_in_flight_released_for_adapter_with_origin(
+        &self,
+        session_key: &str,
+        expected_adapter: Option<&str>,
+        flight_origin: FlightOrigin,
+    ) {
+        if matches!(flight_origin, FlightOrigin::Placeholder { .. }) {
+            // An empty-ID placeholder key is not a concrete transcript name.
+            self.mark_session_in_flight_from_observation_for_adapter_with_origin(
+                session_key,
+                Some(&[]),
+                expected_adapter,
+                flight_origin,
+            );
+            return;
+        }
         let snap = match self.open_store() {
             Ok(store) => discovery::snapshot_discovery_store(&store),
             Err(_) => discovery::DiscoveryStoreSnapshot::default(),
         };
-        let turns = discovery::read_session_transcript_observation_from_snapshot(
+        let turns = discovery::read_session_transcript_observation_for_adapter_from_snapshot(
             session_key,
+            expected_adapter,
             &snap,
             self.route_files(),
         );
-        self.mark_session_in_flight_from_observation(session_key, turns.as_deref());
+        self.mark_session_in_flight_from_observation_for_adapter_with_origin(
+            session_key,
+            turns.as_deref(),
+            expected_adapter,
+            flight_origin,
+        );
     }
 
     /// Open the workspace `AnyStore` for the duration of a single operation, retrying
@@ -3751,6 +8138,8 @@ mod tests {
                     claude_terminal: false,
                     claude_binding: None,
                     intended_vendor: None,
+                    empty_id_placeholder: false,
+                    pinned_native_session: false,
                     queue_target: None,
                     intended_codex_thread_id: None,
                     codex_registration: None,
@@ -3777,6 +8166,8 @@ mod tests {
                 claude_terminal: false,
                 claude_binding: None,
                 intended_vendor: None,
+                empty_id_placeholder: false,
+                pinned_native_session: false,
                 queue_target: None,
                 intended_codex_thread_id: None,
                 codex_registration: None,
@@ -3902,7 +8293,14 @@ mod tests {
             content: "done".into(),
             ..idle.clone()
         };
-        assert!(!state.is_session_busy_from_turns("canonical", &[idle, reply]));
+        assert!(!state.is_session_busy_for_prompt_for_adapter(
+            "canonical",
+            Some(&[idle, reply]),
+            None,
+            None,
+            Some(claude_route::VENDOR_ID),
+            true,
+        ));
     }
 
     #[test]
@@ -4529,6 +8927,8 @@ mod tests {
                 intended_codex_thread_id: None,
                 codex_registration: None,
                 intended_vendor: None,
+                empty_id_placeholder: false,
+                pinned_native_session: false,
                 persona: Some("ada".into()),
                 prompt: "message".into(),
                 effective_body: "x".repeat(4 * 1024 * 1024),
@@ -11331,6 +15731,7 @@ mod tests {
                 context_usage: None,
                 execution_mode: None,
                 model_is_default: false,
+                empty_id_placeholder: false,
             }]
         };
         assert_eq!(spin_up(&state, &spin_up_body("ada")).status, 200);
@@ -11373,6 +15774,7 @@ mod tests {
                 context_usage: None,
                 execution_mode: None,
                 model_is_default: guess,
+                empty_id_placeholder: false,
             }]
         };
         assert_eq!(spin_up(&state, &spin_up_body("ada")).status, 200);
@@ -12368,7 +16770,14 @@ mod tests {
             let old = discovery::parse_jsonl_transcript(
                 "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"old\"}}\n",
             );
-            assert!(state.is_session_busy_from_turns(thread, &old));
+            assert!(state.is_session_busy_for_prompt_for_adapter(
+                thread,
+                Some(&old),
+                None,
+                None,
+                Some(codex_route::VENDOR_ID),
+                true,
+            ));
             let flight = || state.prompt_queues.lock().unwrap().in_flight[thread].clone();
             let before_flight = flight();
             assert!(!before_flight.unknown_overridden);
@@ -12504,7 +16913,14 @@ mod tests {
             ));
             assert!(!is_transcript_busy(&later));
             assert_eq!(
-                state.is_session_busy_from_turns(thread, &later),
+                state.is_session_busy_for_prompt_for_adapter(
+                    thread,
+                    Some(&later),
+                    None,
+                    None,
+                    Some(codex_route::VENDOR_ID),
+                    true,
+                ),
                 origin.is_none()
             );
         }
@@ -12521,7 +16937,14 @@ mod tests {
         let idle = discovery::parse_jsonl_transcript(
             "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"old\"}}\n",
         );
-        assert!(state.is_session_busy_from_turns(session, &idle));
+        assert!(state.is_session_busy_for_prompt_for_adapter(
+            session,
+            Some(&idle),
+            None,
+            None,
+            Some(codex_route::VENDOR_ID),
+            true,
+        ));
         state
             .prompt_queues
             .lock()
@@ -12530,7 +16953,14 @@ mod tests {
             .get_mut(session)
             .unwrap()
             .dispatched_at_ms -= 300_001;
-        assert!(!state.is_session_busy_from_turns(session, &idle));
+        assert!(!state.is_session_busy_for_prompt_for_adapter(
+            session,
+            Some(&idle),
+            None,
+            None,
+            Some(codex_route::VENDOR_ID),
+            true,
+        ));
     }
 
     #[test]
@@ -13640,13 +18070,19 @@ mod tests {
                 .sum::<usize>()
         };
 
-        for (raw, path_segment, expected_queue, expects_codex_pin) in [
-            ("codex-Native", "codex-Native", Some("Native"), true),
-            ("codex-", "codex-", Some(""), true),
-            (" codex-Native ", "%20codex-Native%20", None, true),
-            ("codex-Native ", "codex-Native%20", Some("Native "), true),
-            ("Codex-Native", "Codex-Native", None, false),
-            ("codex:Native", "codex%3ANative", None, false),
+        for (raw, path_segment, expected_queue, expects_codex_pin, expects_unresolved_hosted) in [
+            ("codex-Native", "codex-Native", Some("Native"), true, false),
+            ("codex-", "codex-", Some(""), true, false),
+            (" codex-Native ", "%20codex-Native%20", None, true, false),
+            (
+                "codex-Native ",
+                "codex-Native%20",
+                Some("Native "),
+                true,
+                false,
+            ),
+            ("Codex-Native", "Codex-Native", None, false, false),
+            ("codex:Native", "codex%3ANative", None, false, true),
         ] {
             let (queued, _) = state.enqueue_session_prompt(
                 raw,
@@ -13680,6 +18116,18 @@ mod tests {
                     body["refusal_reason"], "target_unverified",
                     "{path_segment:?}"
                 );
+                assert_eq!(total_queued(), queue_len, "{path_segment:?}");
+            } else if expects_unresolved_hosted {
+                assert_eq!(response.status, 200, "{path_segment:?}: {body}");
+                assert_eq!(
+                    body["status"], "delivery_failed",
+                    "{path_segment:?}: {body}"
+                );
+                assert_eq!(
+                    body["delivery_stage"], "not_connected",
+                    "{path_segment:?}: {body}"
+                );
+                assert_eq!(body["queued"], false, "{path_segment:?}: {body}");
                 assert_eq!(total_queued(), queue_len, "{path_segment:?}");
             } else {
                 assert_eq!(response.status, 200, "{path_segment:?}: {body}");

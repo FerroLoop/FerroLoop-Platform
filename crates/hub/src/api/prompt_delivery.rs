@@ -31,13 +31,15 @@ pub(crate) enum Refusal {
     Route,
     #[error("Codex registration is busy. Resubmit after the current dispatch finishes.")]
     RouteBusy,
+    #[error("Codex registration is busy. Resubmit after the current dispatch finishes.")]
+    HandbackPending,
     #[error(
         "Codex delivery is already unresolved for this exact thread. Check the owner queue observer."
     )]
     Pending,
     #[error("Codex delivery journal is unavailable. Check the owner queue observer.")]
     Unavailable,
-    // Keep the public refusal shape while allowing auto-drain to retry.
+    // Keep the public refusal shape while keeping both Send Now and auto-drain retryable.
     #[error("Codex delivery journal is unavailable. Check the owner queue observer.")]
     WorkspaceBusy,
 }
@@ -46,9 +48,21 @@ impl Refusal {
     pub(crate) fn code(&self) -> &'static str {
         match self {
             Self::Route => "target_unverified",
-            Self::RouteBusy => "route_registration_busy",
+            Self::RouteBusy | Self::HandbackPending => "route_registration_busy",
             Self::Pending => "codex_delivery_pending",
             Self::Unavailable | Self::WorkspaceBusy => "codex_journal_unavailable",
+        }
+    }
+
+    pub(crate) fn should_retry_in_request(&self) -> bool {
+        matches!(self, Self::RouteBusy | Self::WorkspaceBusy)
+    }
+
+    pub(crate) fn hold_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::RouteBusy | Self::HandbackPending => Some("route_registration_busy"),
+            Self::WorkspaceBusy => Some("workspace_busy"),
+            Self::Route | Self::Pending | Self::Unavailable => None,
         }
     }
 
@@ -154,7 +168,18 @@ fn verify_lifecycle(
     entry: &RouteEntry,
     thread_id: &str,
 ) -> Result<(), DispatchError> {
-    if !lifecycle_authorizes(store, entry, thread_id).map_err(lifecycle_refusal)? {
+    let Some(persona) = normalize_persona(&entry.persona) else {
+        return Err(DispatchError::Refused(Refusal::Route));
+    };
+    if let Err(error) = lifecycle::reject_pending_handback(store, &persona) {
+        return Err(DispatchError::Refused(match error {
+            LifecycleError::Conflict(_) => Refusal::HandbackPending,
+            _ => Refusal::Route,
+        }));
+    }
+    if !lifecycle_authorizes_for_persona(store, &persona, entry, thread_id)
+        .map_err(lifecycle_refusal)?
+    {
         return Err(DispatchError::Refused(Refusal::Route));
     }
     Ok(())
@@ -169,6 +194,15 @@ pub(crate) fn lifecycle_authorizes(
         return Ok(false);
     };
     lifecycle::reject_pending_handback(store, &persona)?;
+    lifecycle_authorizes_for_persona(store, &persona, entry, thread_id)
+}
+
+fn lifecycle_authorizes_for_persona(
+    store: &AnyStore,
+    persona: &str,
+    entry: &RouteEntry,
+    thread_id: &str,
+) -> Result<bool, LifecycleError> {
     let vendor = ferrohost_codex_route_evidence::VENDOR_ID;
     if let Some((hosted_id, generation)) = entry.registered_hosted_launch(&entry.persona) {
         // Generation-bound registration supplies the native proof when spin-up
@@ -241,7 +275,7 @@ pub(crate) fn lifecycle_authorizes(
     // Legacy prepare can adopt an external route under the discovered/native
     // ID or the bare CLI persona instead of the canonical hosted slot.
     let legacy_id = format!("{vendor}-{thread_id}");
-    for id in [thread_id, legacy_id.as_str(), persona.as_str()] {
+    for id in [thread_id, legacy_id.as_str(), persona] {
         // Routes may use opaque IDs longer than a persisted State slug.
         if validate_slug(&lifecycle::hosted_session_slug(id)).is_ok()
             && lifecycle::get_hosted_session_record(store, id)?.is_some_and(|record| {

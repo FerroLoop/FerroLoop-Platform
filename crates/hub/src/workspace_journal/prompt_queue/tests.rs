@@ -136,6 +136,8 @@ fn input(vendor: &str) -> crate::DirectPromptInput {
         claude_terminal: vendor == "claude",
         claude_binding: None,
         intended_vendor: Some(vendor.into()),
+        empty_id_placeholder: false,
+        pinned_native_session: false,
         intended_codex_thread_id: None,
         codex_registration: None,
         persona: Some("ada".into()),

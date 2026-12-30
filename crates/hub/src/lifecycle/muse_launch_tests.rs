@@ -1185,7 +1185,38 @@ fn a_muse_route_without_a_session_id_matches_no_session_id() {
     };
     for raw in ["", " ", "muse-", "muse-ada", "muse:ada", "ada"] {
         assert!(!route.matches_session_id(raw), "matched `{raw}`");
-        assert!(!route_serves_session(&route, raw), "serves `{raw}`");
+        assert!(
+            !route_serves_session(&route, None, raw, true),
+            "serves `{raw}`"
+        );
+    }
+    assert!(route_serves_session(&route, Some("Ada"), "muse-ada", true));
+    assert!(!route_serves_session(
+        &route,
+        Some("Ada"),
+        "muse-ada",
+        false
+    ));
+    assert!(route_serves_session(&route, Some("Ada"), "muse:ada", true));
+    assert!(!route_serves_session(
+        &route,
+        Some("Ada"),
+        "muse:ada",
+        false
+    ));
+    for raw in [
+        "",
+        " ",
+        "muse-",
+        "grok-ada",
+        "grok:ada",
+        "thread-ada",
+        "ada",
+    ] {
+        assert!(
+            !route_serves_session(&route, Some("Ada"), raw, true),
+            "persona-matched serves `{raw}`"
+        );
     }
     let with_id = VendorRoute::Muse {
         session_id: "abc".into(),
@@ -1205,9 +1236,40 @@ fn a_grok_route_without_a_session_id_matches_no_session_id() {
         tmux_target: Some("Ada:grok".into()),
         tmux_pane: None,
     };
-    for raw in ["", " ", "grok-", "grok-ada", "ada"] {
+    for raw in ["", " ", "grok-", "grok-ada", "grok:ada", "ada"] {
         assert!(!route.matches_session_id(raw), "matched `{raw}`");
-        assert!(!route_serves_session(&route, raw), "serves `{raw}`");
+        assert!(
+            !route_serves_session(&route, None, raw, true),
+            "serves `{raw}`"
+        );
+    }
+    assert!(route_serves_session(&route, Some("Ada"), "grok-ada", true));
+    assert!(!route_serves_session(
+        &route,
+        Some("Ada"),
+        "grok-ada",
+        false
+    ));
+    assert!(route_serves_session(&route, Some("Ada"), "grok:ada", true));
+    assert!(!route_serves_session(
+        &route,
+        Some("Ada"),
+        "grok:ada",
+        false
+    ));
+    for raw in [
+        "",
+        " ",
+        "grok-",
+        "muse-ada",
+        "muse:ada",
+        "session-ada",
+        "ada",
+    ] {
+        assert!(
+            !route_serves_session(&route, Some("Ada"), raw, true),
+            "persona-matched serves `{raw}`"
+        );
     }
     let with_id = VendorRoute::Grok {
         session_id: "abc".into(),
