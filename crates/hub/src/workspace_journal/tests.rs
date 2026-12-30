@@ -12613,8 +12613,10 @@ fn timing_766_overlapping_dispatch_preserves_concrete_origin_and_first_native_pi
         assert_eq!(flight.origin.owner_persona(), Some("lyra"));
     }
 
-    // 2) Placeholder with first_native pin overlapped by another Placeholder/Unspecified dispatch
-    //    must preserve its existing first_native pin, and overlapping with Concrete must upgrade.
+    // 2) Placeholder with first_native pin overlapped by Unspecified or an unwind must preserve
+    //    its existing first_native pin on "grok-spark", whereas a fresh unpinned Placeholder
+    //    dispatch promotes THREAD to `(THREAD, Some("grok"))` as Concrete and tracks the fresh
+    //    unpinned Placeholder on "grok-spark". Overlapping with Concrete must still upgrade.
     hub.mark_session_in_flight_from_observation_for_adapter_with_origin(
         "grok-spark",
         Some(&[]),
@@ -12622,12 +12624,12 @@ fn timing_766_overlapping_dispatch_preserves_concrete_origin_and_first_native_pi
         crate::FlightOrigin::placeholder(Some("spark".into())),
     );
     assert!(hub.pin_matching_placeholders_to_native_session(Some("grok"), Some("spark"), THREAD));
-    // Overlapping unpinned placeholder dispatch (fallthrough insert_exact):
+    // Overlapping Unspecified dispatch preserves first_native == Some(THREAD) on "grok-spark":
     hub.mark_session_in_flight_from_observation_for_adapter_with_origin(
         "grok-spark",
         Some(&[]),
         Some("grok"),
-        crate::FlightOrigin::placeholder(Some("spark".into())),
+        crate::FlightOrigin::unspecified(),
     );
     {
         let guard = hub.prompt_queues.lock().unwrap();
@@ -12638,6 +12640,12 @@ fn timing_766_overlapping_dispatch_preserves_concrete_origin_and_first_native_pi
         assert!(flight.origin.is_placeholder());
         assert_eq!(flight.origin.owner_persona(), Some("spark"));
         assert_eq!(flight.origin.placeholder_first_native(), Some(THREAD));
+        assert!(
+            guard
+                .in_flight
+                .get_for_adapter(THREAD, Some("grok"))
+                .is_none()
+        );
     }
     // Overlapping SessionDispatchGuard::drop unwind with an unpinned Placeholder guard must also
     // preserve first_native == Some(THREAD):
@@ -12681,7 +12689,43 @@ fn timing_766_overlapping_dispatch_preserves_concrete_origin_and_first_native_pi
             .unwrap();
         assert!(flight.origin.is_placeholder());
         assert_eq!(flight.origin.placeholder_first_native(), Some(THREAD));
+        assert!(
+            guard
+                .in_flight
+                .get_for_adapter(THREAD, Some("grok"))
+                .is_none()
+        );
     }
+    // Fresh unpinned Placeholder dispatch promotes THREAD to `(THREAD, Some("grok"))` as Concrete
+    // (preserving uncertainty from the unwound flight) while tracking the fresh unpinned
+    // Placeholder on "grok-spark":
+    hub.mark_session_in_flight_from_observation_for_adapter_with_origin(
+        "grok-spark",
+        Some(&[]),
+        Some("grok"),
+        crate::FlightOrigin::placeholder(Some("spark".into())),
+    );
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        let promoted = guard
+            .in_flight
+            .get_for_adapter(THREAD, Some("grok"))
+            .expect("pinned placeholder flight must be promoted onto THREAD");
+        assert!(promoted.origin.is_concrete());
+        assert_eq!(promoted.origin.owner_persona(), Some("spark"));
+        assert!(promoted.require_observed_completion);
+        assert!(promoted.direct_unconfirmed.is_some());
+        let fresh = guard
+            .in_flight
+            .get_for_adapter("grok-spark", Some("grok"))
+            .expect("fresh placeholder flight must remain on grok-spark");
+        assert!(fresh.origin.is_placeholder());
+        assert_eq!(fresh.origin.owner_persona(), Some("spark"));
+        assert_eq!(fresh.origin.placeholder_first_native(), None);
+        assert!(!fresh.require_observed_completion);
+        assert!(fresh.direct_unconfirmed.is_none());
+    }
+    hub.clear_session_in_flight(THREAD);
     // Overlapping Concrete dispatch upgrades Placeholder -> Concrete(lyra), and a subsequent
     // Placeholder unwind cannot downgrade Concrete(lyra):
     hub.mark_session_in_flight_from_observation_for_adapter_with_origin(
@@ -13073,5 +13117,383 @@ fn timing_766_compact_on_empty_id_route_records_placeholder_flight() {
             .expect("compact on concrete route must record flight on THREAD");
         assert!(flight.origin.is_concrete());
         assert_eq!(flight.origin.owner_persona(), Some("spark"));
+    }
+}
+
+#[test]
+fn reuse_766_overlap_after_new_empty_registration() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (prior, send_now) in [(false, true), (true, false), (true, true)] {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        let register = |id: &str| {
+            r3_grok(&hub, id);
+            crate::discovery::invalidate_route_discovery_cache();
+        };
+        let show_pin = || {
+            let guard = hub.prompt_queues.lock().unwrap();
+            let flight = guard.in_flight.get_for_adapter("grok-spark", Some("grok"));
+            eprintln!(
+                "placeholder pin={:?}",
+                flight.map(|x| x.origin.placeholder_first_native())
+            );
+        };
+        let _d = api::stub_direct_delivery_success();
+        api::reset_direct_delivery_calls();
+        register("");
+        eprintln!("prior={prior}, send_now={send_now}");
+        if prior {
+            let first = post(&hub, "grok:spark", false, false);
+            assert_eq!(first["delivered"], true, "{first}");
+            register(THREAD);
+            let a = handle_http_request(
+                &hub,
+                &extra_owner_req("GET", "/api/v1/sessions/grok:spark/queue"),
+            );
+            assert_eq!(a.status, 200);
+            eprintln!("A {} {:?}", THREAD, a.json_value());
+            assert_eq!(a.json_value().unwrap()["is_busy"], true);
+            show_pin();
+        }
+        register("");
+        let second = post(&hub, "grok:spark", send_now, false);
+        eprintln!("new empty send_now={send_now} {second}");
+        show_pin();
+        if second["delivered"] != true {
+            assert!(!send_now && second["queued"] == true);
+            continue;
+        }
+        let expected = if prior { 2 } else { 1 };
+        assert_eq!(api::direct_delivery_calls(), expected);
+        register(OTHER);
+        let third = post(&hub, OTHER, false, false);
+        eprintln!("B {} ordinary {third}", OTHER);
+        show_pin();
+        assert_eq!(
+            api::direct_delivery_calls(),
+            expected,
+            "no further writes until B completes"
+        );
+        assert_eq!(third["queued"], true);
+    }
+}
+
+#[test]
+fn reuse_766_promoted_a_and_fresh_b_transcripts_stay_independent() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let write_idle_grok_transcript = |home: &Path, session_id: &str| {
+        let dir = home
+            .join(".grok")
+            .join("sessions")
+            .join("workspace")
+            .join(session_id);
+        fs::create_dir_all(&dir).unwrap();
+        let jsonl = [
+            json!({
+                "type": "user",
+                "prompt_index": 0,
+                "content": [{"type": "text", "text": "<user_query>\nquestion\n</user_query>"}]
+            })
+            .to_string(),
+            json!({
+                "type": "assistant",
+                "content": "answer"
+            })
+            .to_string(),
+        ]
+        .join("\n");
+        fs::write(dir.join("chat_history.jsonl"), jsonl).unwrap();
+    };
+    let setup_promoted_a_and_queued_b = |tmp: &TempDir| -> HubState {
+        let hub = state(tmp);
+        let register = |id: &str| {
+            r3_grok(&hub, id);
+            crate::discovery::invalidate_route_discovery_cache();
+        };
+        let _d = api::stub_direct_delivery_success();
+        api::reset_direct_delivery_calls();
+
+        register("");
+        let first = post(&hub, "grok:spark", false, false);
+        assert_eq!(first["delivered"], true, "{first}");
+
+        register(THREAD);
+        let a_get = handle_http_request(
+            &hub,
+            &extra_owner_req("GET", "/api/v1/sessions/grok:spark/queue"),
+        );
+        assert_eq!(a_get.status, 200);
+        assert_eq!(a_get.json_value().unwrap()["is_busy"], true);
+
+        register("");
+        let second = post(&hub, "grok:spark", true, false);
+        assert_eq!(second["delivered"], true, "{second}");
+        assert_eq!(api::direct_delivery_calls(), 2);
+
+        // (a) A's flight is preserved at (THREAD, Some("grok")) as Concrete while
+        //     ("grok-spark", Some("grok")) holds a fresh unpinned Placeholder.
+        {
+            let guard = hub.prompt_queues.lock().unwrap();
+            let promoted = guard
+                .in_flight
+                .get_for_adapter(THREAD, Some("grok"))
+                .expect("A's flight must be promoted to (THREAD, Some(\"grok\"))");
+            assert!(promoted.origin.is_concrete());
+            assert_eq!(promoted.origin.owner_persona(), Some("spark"));
+
+            let fresh = guard
+                .in_flight
+                .get_for_adapter("grok-spark", Some("grok"))
+                .expect("fresh placeholder flight must stay on grok-spark");
+            assert!(fresh.origin.is_placeholder());
+            assert_eq!(fresh.origin.owner_persona(), Some("spark"));
+            assert_eq!(fresh.origin.placeholder_first_native(), None);
+        }
+
+        // Register B (OTHER) and verify ordinary POST /B queues behind B's fresh placeholder.
+        register(OTHER);
+        let third = post(&hub, OTHER, false, false);
+        assert_eq!(api::direct_delivery_calls(), 2);
+        assert_eq!(third["queued"], true, "{third}");
+        {
+            let guard = hub.prompt_queues.lock().unwrap();
+            assert!(
+                guard
+                    .in_flight
+                    .get_for_adapter(THREAD, Some("grok"))
+                    .is_some_and(|flight| flight.origin.is_concrete())
+            );
+            assert_eq!(
+                guard
+                    .in_flight
+                    .get_for_adapter("grok-spark", Some("grok"))
+                    .and_then(|flight| flight.origin.placeholder_first_native()),
+                Some(OTHER)
+            );
+        }
+        hub
+    };
+
+    // (b) B's idle transcript clears ONLY B's flight and drains B's queued prompt while
+    //     A's flight on THREAD remains in flight.
+    {
+        let tmp = private_dir();
+        let hub = setup_promoted_a_and_queued_b(&tmp);
+        write_idle_grok_transcript(tmp.path(), OTHER);
+        crate::discovery::invalidate_route_discovery_cache();
+        {
+            let _q = api::stub_queued_delivery_success();
+            api::reset_queued_delivery_calls();
+            api::drain_ready_session_queues(&hub);
+            assert_eq!(
+                api::queued_delivery_calls(),
+                1,
+                "idle transcript for B must clear B's flight and drain B's queued prompt"
+            );
+        }
+        assert!(hub.session_queue(OTHER).is_empty());
+        {
+            let guard = hub.prompt_queues.lock().unwrap();
+            assert!(
+                guard
+                    .in_flight
+                    .get_for_adapter("grok-spark", Some("grok"))
+                    .is_none(),
+                "B's placeholder flight must be cleared by B's idle transcript"
+            );
+            let a_flight = guard
+                .in_flight
+                .get_for_adapter(THREAD, Some("grok"))
+                .expect("A's promoted flight must remain in flight after B completes");
+            assert!(a_flight.origin.is_concrete());
+            assert_eq!(a_flight.origin.owner_persona(), Some("spark"));
+        }
+        assert!(
+            hub.is_session_busy_released_for_adapter(THREAD, Some("grok")),
+            "A must remain busy on its promoted flight after B completes"
+        );
+    }
+
+    // (c) Conversely, in a fresh fixture, an idle transcript for A (THREAD) clears ONLY A's
+    //     flight while B's flight remains in flight and B stays busy.
+    {
+        let tmp = private_dir();
+        let hub = setup_promoted_a_and_queued_b(&tmp);
+        assert!(
+            hub.is_session_busy_released_for_adapter(THREAD, Some("grok")),
+            "A must be busy on its promoted flight before A's transcript completes"
+        );
+        write_idle_grok_transcript(tmp.path(), THREAD);
+        crate::discovery::invalidate_route_discovery_cache();
+
+        assert!(
+            !hub.is_session_busy_released_for_adapter(THREAD, Some("grok")),
+            "idle transcript for A must clear A's promoted flight"
+        );
+        {
+            let guard = hub.prompt_queues.lock().unwrap();
+            assert!(
+                guard
+                    .in_flight
+                    .get_for_adapter(THREAD, Some("grok"))
+                    .is_none(),
+                "A's flight must be cleared by A's idle transcript"
+            );
+            let b_flight = guard
+                .in_flight
+                .get_for_adapter("grok-spark", Some("grok"))
+                .expect("B's placeholder flight must remain in flight after A completes");
+            assert!(b_flight.origin.is_placeholder());
+            assert_eq!(b_flight.origin.placeholder_first_native(), Some(OTHER));
+        }
+
+        let b_queue = handle_http_request(
+            &hub,
+            &extra_owner_req("GET", &format!("/api/v1/sessions/{OTHER}/queue")),
+        );
+        assert_eq!(b_queue.status, 200);
+        assert_eq!(
+            b_queue.json_value().unwrap()["is_busy"],
+            true,
+            "B must stay busy after A's idle transcript clears A"
+        );
+        {
+            let _q = api::stub_queued_delivery_success();
+            api::reset_queued_delivery_calls();
+            api::drain_ready_session_queues(&hub);
+            assert_eq!(
+                api::queued_delivery_calls(),
+                0,
+                "B's queued prompt must not drain while B's placeholder flight is still active"
+            );
+        }
+        assert_eq!(hub.session_queue(OTHER).len(), 1);
+    }
+
+    // (d) When A's earlier placeholder flight had dispatch uncertainty (require_observed_completion
+    //     / direct_unconfirmed), empty-ID Send Now still promotes A's unconfirmed flight to
+    //     (THREAD, Some("grok")) with uncertainty intact while tracking the fresh placeholder
+    //     send independently.
+    {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        let register = |id: &str| {
+            r3_grok(&hub, id);
+            crate::discovery::invalidate_route_discovery_cache();
+        };
+
+        register("");
+        // Unwind an empty-ID direct dispatch so A's placeholder flight carries dispatch
+        // uncertainty (`require_observed_completion = true`, `direct_unconfirmed = Some(...)`).
+        {
+            let decision = hub.admit_direct_prompt_with_codex_alias(
+                "grok-spark",
+                "grok:spark",
+                None,
+                &[],
+                Some("grok"),
+                false,
+                false,
+                false,
+                crate::DirectPromptActivity::Idle,
+                crate::DirectPromptInput {
+                    queue_target: None,
+                    claude_terminal: false,
+                    claude_binding: None,
+                    intended_vendor: Some("grok".into()),
+                    empty_id_placeholder: true,
+                    pinned_native_session: false,
+                    intended_codex_thread_id: None,
+                    codex_registration: None,
+                    persona: Some("spark".into()),
+                    prompt: "uncertain A".into(),
+                    effective_body: "uncertain A".into(),
+                    by: "owner".into(),
+                    attachments: vec![],
+                },
+            );
+            let crate::DirectPromptDecision::Dispatch(claim) = decision else {
+                panic!("initial empty-ID direct dispatch must be admitted");
+            };
+            drop(claim);
+        }
+        register(THREAD);
+        let a_get = handle_http_request(
+            &hub,
+            &extra_owner_req("GET", "/api/v1/sessions/grok:spark/queue"),
+        );
+        assert_eq!(a_get.status, 200);
+        assert_eq!(a_get.json_value().unwrap()["is_busy"], true);
+        {
+            let guard = hub.prompt_queues.lock().unwrap();
+            let flight = guard
+                .in_flight
+                .get_for_adapter("grok-spark", Some("grok"))
+                .unwrap();
+            assert_eq!(flight.origin.placeholder_first_native(), Some(THREAD));
+            assert!(flight.require_observed_completion);
+            assert!(flight.direct_unconfirmed.is_some());
+        }
+
+        let _d = api::stub_direct_delivery_success();
+        api::reset_direct_delivery_calls();
+        register("");
+        let send_now = post(&hub, "grok:spark", true, false);
+        assert_eq!(send_now["delivered"], true, "{send_now}");
+        assert_eq!(api::direct_delivery_calls(), 1);
+        {
+            let guard = hub.prompt_queues.lock().unwrap();
+            let promoted = guard
+                .in_flight
+                .get_for_adapter(THREAD, Some("grok"))
+                .expect("uncertain pinned placeholder must promote to (THREAD, Some(\"grok\"))");
+            assert!(promoted.origin.is_concrete());
+            assert_eq!(promoted.origin.owner_persona(), Some("spark"));
+            assert!(promoted.require_observed_completion);
+            assert!(promoted.direct_unconfirmed.is_some());
+
+            let fresh = guard
+                .in_flight
+                .get_for_adapter("grok-spark", Some("grok"))
+                .expect("fresh Send Now placeholder must be tracked independently");
+            assert!(fresh.origin.is_placeholder());
+            assert_eq!(fresh.origin.owner_persona(), Some("spark"));
+            assert_eq!(fresh.origin.placeholder_first_native(), None);
+            assert!(!fresh.require_observed_completion);
+            assert!(fresh.direct_unconfirmed.is_none());
+        }
+        assert!(hub.session_in_flight_unconfirmed_for_adapter(THREAD, Some("grok")));
+
+        register(OTHER);
+        let b_post = post(&hub, OTHER, false, false);
+        assert_eq!(api::direct_delivery_calls(), 1);
+        assert_eq!(b_post["queued"], true, "{b_post}");
+
+        write_idle_grok_transcript(tmp.path(), OTHER);
+        crate::discovery::invalidate_route_discovery_cache();
+        {
+            let _q = api::stub_queued_delivery_success();
+            api::reset_queued_delivery_calls();
+            api::drain_ready_session_queues(&hub);
+            assert_eq!(api::queued_delivery_calls(), 1);
+        }
+        assert!(hub.session_queue(OTHER).is_empty());
+        {
+            let guard = hub.prompt_queues.lock().unwrap();
+            assert!(
+                guard
+                    .in_flight
+                    .get_for_adapter("grok-spark", Some("grok"))
+                    .is_none()
+            );
+            let promoted = guard
+                .in_flight
+                .get_for_adapter(THREAD, Some("grok"))
+                .expect("A's unconfirmed promoted flight must remain intact after B completes");
+            assert!(promoted.origin.is_concrete());
+            assert!(promoted.require_observed_completion);
+            assert!(promoted.direct_unconfirmed.is_some());
+        }
+        assert!(hub.session_in_flight_unconfirmed_for_adapter(THREAD, Some("grok")));
     }
 }

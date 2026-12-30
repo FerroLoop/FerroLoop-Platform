@@ -6087,7 +6087,7 @@ impl HubState {
         let codex_dispatch_unconfirmed = dispatch == ObservedPromptDispatch::CodexUnconfirmed;
         let mut unknown_overridden = false;
         let mut direct_unconfirmed = None;
-        let existing_key = guard
+        let mut existing_key = guard
             .in_flight
             .resolve_mutable_key(session_key, adapter_scope.as_deref())
             .filter(|(_, existing_adapter)| {
@@ -6095,6 +6095,77 @@ impl HubState {
                     && adapter_scope.is_some()
                     && guard.queue_has_other_adapter(session_key, adapter_scope.as_deref()))
             });
+        // When a fresh unpinned placeholder dispatch reuses a placeholder key that already
+        // pinned an earlier native session A, promote A's flight onto `(A, adapter)` as
+        // Concrete BEFORE the overlap/uncertainty early returns so A keeps its independent
+        // completion and uncertainty fence while the reused placeholder tracks the new
+        // dispatch independently for the next native session B.
+        if !codex_dispatch_unconfirmed
+            && matches!(
+                flight_origin,
+                FlightOrigin::Placeholder {
+                    first_native: None,
+                    ..
+                }
+            )
+            && let Some(old_key) = existing_key.clone()
+            && let Some(pinned_native) = guard
+                .in_flight
+                .get_exact(&old_key)
+                .and_then(|flight| flight.origin.placeholder_first_native())
+                .filter(|pinned| *pinned != session_key)
+                .map(str::to_owned)
+        {
+            let mut promoted = guard
+                .in_flight
+                .remove_exact(&old_key)
+                .expect("pinned placeholder flight must exist");
+            promoted.origin =
+                FlightOrigin::concrete(promoted.origin.owner_persona().map(str::to_owned));
+            let promoted_adapter = old_key.1.clone().or_else(|| adapter_scope.clone());
+            let dest_key = (pinned_native.clone(), promoted_adapter.clone());
+            if let Some(dest) = guard.in_flight.get_exact_mut(&dest_key) {
+                dest.origin = dest.origin.merge_overlapping(&promoted.origin);
+                dest.require_observed_completion |= promoted.require_observed_completion;
+                dest.unknown_overridden |= promoted.unknown_overridden;
+                dest.baseline_busy |= promoted.baseline_busy;
+                dest.baseline_turn_count =
+                    match (dest.baseline_turn_count, promoted.baseline_turn_count) {
+                        (Some(existing), Some(incoming)) => Some(existing.min(incoming)),
+                        (existing, incoming) => existing.or(incoming),
+                    };
+                if dest.codex_completion.is_none() {
+                    dest.codex_completion = promoted.codex_completion;
+                }
+                if (promoted.dispatch == ObservedPromptDispatch::ClaudeUnconfirmed
+                    && matches!(
+                        dest.dispatch,
+                        ObservedPromptDispatch::Generic | ObservedPromptDispatch::ClaudeAccepted
+                    ))
+                    || (promoted.dispatch == ObservedPromptDispatch::CodexUnconfirmed
+                        && matches!(
+                            dest.dispatch,
+                            ObservedPromptDispatch::Generic | ObservedPromptDispatch::CodexAccepted
+                        ))
+                {
+                    dest.dispatch = promoted.dispatch;
+                }
+                if dest.unwind_queue_keys.is_some() || promoted.unwind_queue_keys.is_some() {
+                    dest.require_observed_completion = true;
+                    dest.unknown_overridden = true;
+                    dest.unwind_queue_keys = None;
+                }
+                dest.direct_unconfirmed = dest.direct_unconfirmed.or(promoted.direct_unconfirmed);
+                dest.dispatched_at_ms = dest.dispatched_at_ms.max(promoted.dispatched_at_ms);
+                dest.evidence_updated_at =
+                    dest.evidence_updated_at.max(promoted.evidence_updated_at);
+            } else {
+                guard
+                    .in_flight
+                    .insert_exact(pinned_native, promoted_adapter, promoted);
+            }
+            existing_key = None;
+        }
         let mut insert_adapter = adapter_scope.clone();
         let mut merged_origin = flight_origin.clone();
         if let Some(flight_key) = existing_key.as_ref()
