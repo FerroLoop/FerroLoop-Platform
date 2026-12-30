@@ -13659,10 +13659,12 @@ fn handle_post_session_decommission(
                                 }
                             }
                             lifecycle::TeardownQueueCleanup::Key(key) => {
-                                state.clear_session_prompt_queue_for_adapter(
-                                    key,
-                                    teardown_vendor.as_deref(),
-                                );
+                                let scope = if key.eq_ignore_ascii_case(&target.persona) {
+                                    None
+                                } else {
+                                    teardown_vendor.as_deref()
+                                };
+                                state.clear_session_prompt_queue_for_adapter(key, scope);
                                 state.clear_session_model_override(key);
                             }
                         },
@@ -13879,8 +13881,12 @@ pub(crate) fn run_remodel(
                         cleared_overrides.push((k, o));
                     }
                 }
-                state
-                    .clear_legacy_session_prompt_queue_for_adapter(key, teardown_vendor.as_deref());
+                let scope = if key.eq_ignore_ascii_case(&target.persona) {
+                    None
+                } else {
+                    teardown_vendor.as_deref()
+                };
+                state.clear_legacy_session_prompt_queue_for_adapter(key, scope);
                 state.clear_session_model_override(key);
             }
         },
@@ -13945,9 +13951,12 @@ pub(crate) fn run_remodel(
         RemodelMode::Execute => {
             // Nothing queued for, or chosen for, the old run applies to the new one: the old
             // vendor's model override must never mask the new vendor's model.
-            for key in [&out.previous_session_id, &out.session_id, &out.persona] {
-                state
-                    .clear_legacy_session_prompt_queue_for_adapter(key, teardown_vendor.as_deref());
+            for (key, scope) in [
+                (&out.previous_session_id, teardown_vendor.as_deref()),
+                (&out.session_id, Some(out.vendor.as_str())),
+                (&out.persona, None),
+            ] {
+                state.clear_legacy_session_prompt_queue_for_adapter(key, scope);
                 state.clear_session_model_override(key);
             }
             if let Some(model) = &out.model {

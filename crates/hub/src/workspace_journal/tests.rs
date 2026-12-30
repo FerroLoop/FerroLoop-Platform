@@ -9340,3 +9340,174 @@ fn r3_766_codex_collision_hides_unscoped_row() {
     assert_eq!(recover_del.status, 200, "{:?}", recover_del.json_value());
     assert!(hub.session_queue(THREAD).is_empty());
 }
+
+#[test]
+fn r3_766_teardown_clears_bare_persona_webhook_while_scoping_colliding_uuid() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Part A: tearing down a hosted session whose bare persona has a webhook-queued row
+    // clears both the hosted queue and the bare persona queue.
+    let tmp_a = private_dir();
+    let hub_a = state(&tmp_a);
+    let spin_a = handle_http_request(
+        &hub_a,
+        &extra_owner_req("POST", "/api/v1/sessions/spin-up").with_json_body(&json!({
+            "persona": "felicity",
+            "project": "FerroLoop",
+            "role": "assistant",
+            "vendor": "claude",
+        })),
+    );
+    assert_eq!(
+        spin_a.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&spin_a.body)
+    );
+    let route_path_a = hub_a.route_files().primary();
+    let mut table_a = RouteTable::load(Some(&route_path_a));
+    table_a.upsert(
+        "felicity",
+        VendorRoute::Webhook {
+            socket_path: tmp_a.path().join("felicity.sock"),
+        },
+        stamp::now(),
+    );
+    table_a.save(Some(&route_path_a)).unwrap();
+    hub_a.enqueue_session_prompt(
+        "claude:felicity",
+        Some("felicity".into()),
+        "hosted stale".into(),
+        "hosted stale".into(),
+        "owner".into(),
+        Vec::new(),
+    );
+    hub_a.enqueue_session_prompt(
+        "felicity",
+        Some("felicity".into()),
+        "webhook stale".into(),
+        "webhook stale".into(),
+        "owner".into(),
+        Vec::new(),
+    );
+    assert_eq!(
+        hub_a.session_queue("felicity")[0]
+            .intended_vendor
+            .as_deref(),
+        Some("webhook")
+    );
+    let torn_a = handle_http_request(
+        &hub_a,
+        &extra_owner_req("POST", "/api/v1/sessions/claude:felicity/decommission")
+            .with_json_body(&json!({ "mode": "teardown" })),
+    );
+    assert_eq!(
+        torn_a.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&torn_a.body)
+    );
+    assert!(hub_a.session_queue("claude:felicity").is_empty());
+    assert!(hub_a.session_queue("felicity").is_empty());
+
+    // Part B: tearing down a hosted session whose native UUID collides with a co-resident
+    // foreign adapter clears ONLY the torn-down vendor's rows on that colliding UUID while
+    // preserving the foreign adapter's queue and in-flight marker.
+    let tmp_b = private_dir();
+    let hub_b = state(&tmp_b);
+    let spin_b = handle_http_request(
+        &hub_b,
+        &extra_owner_req("POST", "/api/v1/sessions/spin-up").with_json_body(&json!({
+            "persona": "ada",
+            "project": "FerroLoop",
+            "role": "assistant",
+            "vendor": "grok",
+        })),
+    );
+    assert_eq!(
+        spin_b.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&spin_b.body)
+    );
+    let route_path_b = hub_b.route_files().primary();
+    let mut table_b = RouteTable::load(Some(&route_path_b));
+    table_b.upsert_explicit_with_meta(
+        "ada",
+        VendorRoute::Grok {
+            session_id: THREAD.into(),
+            cwd: hub_b.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("grok:ada".into()),
+        None,
+        false,
+    );
+    table_b.upsert_explicit_with_meta(
+        "lyra",
+        VendorRoute::Muse {
+            session_id: THREAD.into(),
+            cwd: hub_b.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("muse:lyra".into()),
+        None,
+        false,
+    );
+    table_b.save(Some(&route_path_b)).unwrap();
+    crate::discovery::invalidate_route_discovery_cache();
+
+    hub_b.mark_session_in_flight_from_turns_for_adapter(THREAD, &[], Some("grok"));
+    hub_b.mark_session_in_flight_from_turns_for_adapter(THREAD, &[], Some("muse"));
+    let grok_q = post(&hub_b, "grok:ada", false, false);
+    assert_eq!(grok_q["queued"], true, "{grok_q}");
+    let muse_q = post(&hub_b, "muse:lyra", false, false);
+    assert_eq!(muse_q["queued"], true, "{muse_q}");
+    let muse_id = muse_q["queued_prompt"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(hub_b.session_queue(THREAD).len(), 2);
+
+    let torn_b = handle_http_request(
+        &hub_b,
+        &extra_owner_req("POST", &format!("/api/v1/sessions/{THREAD}/decommission"))
+            .with_json_body(&json!({ "mode": "teardown" })),
+    );
+    assert_eq!(
+        torn_b.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&torn_b.body)
+    );
+    let out_b = torn_b.json_value().unwrap();
+    assert_eq!(out_b["session_id"], "grok:ada");
+    assert_eq!(out_b["persona"], "ada");
+
+    let remaining_b = hub_b.session_queue(THREAD);
+    assert_eq!(
+        remaining_b.len(),
+        1,
+        "only the foreign adapter's queued row must remain on colliding UUID: {remaining_b:?}"
+    );
+    assert_eq!(remaining_b[0].id, muse_id);
+    assert_eq!(remaining_b[0].intended_vendor.as_deref(), Some("muse"));
+    {
+        let guard = hub_b.prompt_queues.lock().unwrap();
+        assert!(
+            guard
+                .in_flight
+                .get_exact(&(THREAD.to_owned(), Some("grok".to_owned())))
+                .is_none(),
+            "teardown must clear torn-down vendor's in-flight marker on colliding UUID"
+        );
+        assert!(
+            guard
+                .in_flight
+                .get_exact(&(THREAD.to_owned(), Some("muse".to_owned())))
+                .is_some(),
+            "teardown must preserve co-resident foreign adapter's in-flight marker on colliding UUID"
+        );
+    }
+}
