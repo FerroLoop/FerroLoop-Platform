@@ -19458,3 +19458,249 @@ fn retained_766_composer_hold_exhausted_pinned_broadcasts_on_destination() {
     .unwrap();
     assert_eq!(queue_ids(&lyra_view), vec![lyra_id], "{lyra_view}");
 }
+
+#[test]
+fn retained_766_absent_route_cross_adapter_bare_mutations_preserve_own_persona_and_queue() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _d = api::stub_direct_delivery_success();
+    let _q = api::stub_queued_delivery_success();
+
+    let post_text = |hub: &HubState, target: &str, text: &str| -> Value {
+        handle_http_request(
+            hub,
+            &extra_owner_req("POST", &format!("/api/v1/sessions/{target}/prompt"))
+                .with_json_body(&json!({ "prompt": text, "send_now": false })),
+        )
+        .json_value()
+        .unwrap()
+    };
+    let save_routes = |hub: &HubState, entries: &[(&str, VendorRoute, &str)]| {
+        let path = hub.route_files().primary();
+        let mut table = RouteTable::default();
+        for (name, route, hosted) in entries {
+            table.upsert_explicit_with_meta(
+                name,
+                route.clone(),
+                stamp::now(),
+                Some((*hosted).into()),
+                None,
+                false,
+            );
+        }
+        table.save(Some(&path)).unwrap();
+        crate::discovery::invalidate_route_discovery_cache();
+    };
+    let muse_route = |hub: &HubState, name: &str, id: &str| VendorRoute::Muse {
+        session_id: id.into(),
+        cwd: hub.config.home_override.clone(),
+        tmux_target: Some(format!("{name}:muse")),
+        tmux_pane: Some("%9".into()),
+    };
+    let grok_route = |hub: &HubState, name: &str, id: &str| VendorRoute::Grok {
+        session_id: id.into(),
+        cwd: hub.config.home_override.clone(),
+        tmux_target: Some(format!("{name}:grok")),
+        tmux_pane: Some("%8".into()),
+    };
+    let queue_ids = |val: &Value| -> Vec<String> {
+        val["queue"]
+            .as_array()
+            .unwrap_or_else(|| panic!("expected queue array in {val}"))
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let drain_frames = |rx: &mut tokio::sync::broadcast::Receiver<crate::HubWsFrame>| {
+        let mut out = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            out.push(frame);
+        }
+        out
+    };
+    let setup = || {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        save_routes(
+            &hub,
+            &[
+                ("ada", muse_route(&hub, "ada", OTHER), "muse:ada"),
+                ("spark", grok_route(&hub, "spark", OTHER), "grok:spark"),
+            ],
+        );
+        api::reset_direct_delivery_calls();
+        api::reset_queued_delivery_calls();
+
+        hub.mark_session_in_flight_from_turns_for_adapter(OTHER, &[], Some("muse"));
+        let muse_q = post_text(&hub, "muse:ada", "muse-row-on-other");
+        assert_eq!(muse_q["queued"], true, "{muse_q}");
+        let muse_id = muse_q["prompt_id"].as_str().unwrap().to_owned();
+
+        hub.mark_session_in_flight_from_turns_for_adapter(OTHER, &[], Some("grok"));
+        let g1 = post_text(&hub, "grok:spark", "grok-1-on-other");
+        assert_eq!(g1["queued"], true, "{g1}");
+        let grok_1 = g1["prompt_id"].as_str().unwrap().to_owned();
+        let g2 = post_text(&hub, "grok:spark", "grok-2-on-other");
+        assert_eq!(g2["queued"], true, "{g2}");
+        let grok_2 = g2["prompt_id"].as_str().unwrap().to_owned();
+
+        // Remove Grok's route so muse:ada is the only live route on OTHER while
+        // muse_id, grok_1, and grok_2 all sit in OTHER.
+        save_routes(&hub, &[("ada", muse_route(&hub, "ada", OTHER), "muse:ada")]);
+        // Clear Grok's concrete flight on OTHER and add an unrelated placeholder flight on
+        // "grok-ada" so PATCH/DELETE also prove placeholder busy checks do not bind Muse's
+        // "ada" persona onto Grok.
+        hub.clear_session_in_flight_for_adapter(OTHER, Some("grok"));
+        hub.mark_session_in_flight_released_for_adapter_with_origin(
+            "grok-ada",
+            Some("grok"),
+            crate::FlightOrigin::placeholder(Some("ada".into())),
+        );
+        (tmp, hub, muse_id, grok_1, grok_2)
+    };
+
+    // 1. PATCH and DELETE grok_1 via bare OTHER must broadcast on "grok:spark" (never "grok:ada"),
+    //    keep Grok's remaining rows (never Muse's row or []), and ignore "grok-ada" busy state.
+    {
+        let (_tmp, hub, muse_id, grok_1, grok_2) = setup();
+        let mut frames = hub.subscribe();
+
+        let patch = handle_http_request(
+            &hub,
+            &extra_owner_req("PATCH", &format!("/api/v1/sessions/{OTHER}/queue/{grok_1}"))
+                .with_json_body(&json!({ "prompt": "grok-1-edited" })),
+        );
+        assert_eq!(patch.status, 200, "{:?}", patch.json_value());
+        let patch_body = patch.json_value().unwrap();
+        assert_eq!(
+            patch_body["is_busy"], false,
+            "PATCH must not read grok-ada placeholder busy: {patch_body}"
+        );
+        assert_eq!(
+            queue_ids(&patch_body),
+            vec![grok_1.clone(), grok_2.clone()],
+            "PATCH HTTP queue must contain Grok rows, not Muse: {patch_body}"
+        );
+        let patch_ws = drain_frames(&mut frames);
+        assert!(
+            patch_ws.iter().any(|f| {
+                f.event == "queue_updated"
+                    && f.data["session_id"] == "grok:spark"
+                    && f.data["persona"] == "spark"
+                    && f.data["is_busy"] == false
+                    && queue_ids(&f.data) == vec![grok_1.clone(), grok_2.clone()]
+            }),
+            "PATCH must broadcast queue_updated on grok:spark with Grok rows: {patch_ws:?}"
+        );
+        assert!(
+            patch_ws
+                .iter()
+                .filter(|f| f.event == "queue_updated")
+                .all(|f| {
+                    f.data["session_id"] != "grok:ada"
+                        && f.data["session_id"] != "muse:ada"
+                        && f.data["session_id"] != OTHER
+                        && !f.data.to_string().contains(&muse_id)
+                }),
+            "PATCH must never fabricate grok:ada or leak Muse's row: {patch_ws:?}"
+        );
+
+        let del = handle_http_request(
+            &hub,
+            &extra_owner_req(
+                "DELETE",
+                &format!("/api/v1/sessions/{OTHER}/queue/{grok_1}"),
+            ),
+        );
+        assert_eq!(del.status, 200, "{:?}", del.json_value());
+        let del_body = del.json_value().unwrap();
+        assert_eq!(
+            del_body["is_busy"], false,
+            "DELETE must not read grok-ada placeholder busy: {del_body}"
+        );
+        assert_eq!(
+            queue_ids(&del_body),
+            vec![grok_2.clone()],
+            "DELETE HTTP queue must contain remaining grok_2, not Muse or []: {del_body}"
+        );
+        let del_ws = drain_frames(&mut frames);
+        assert!(
+            del_ws.iter().any(|f| {
+                f.event == "queue_updated"
+                    && f.data["session_id"] == "grok:spark"
+                    && f.data["persona"] == "spark"
+                    && f.data["is_busy"] == false
+                    && queue_ids(&f.data) == vec![grok_2.clone()]
+            }),
+            "DELETE must broadcast queue_updated on grok:spark with [grok_2]: {del_ws:?}"
+        );
+        assert!(
+            del_ws
+                .iter()
+                .filter(|f| f.event == "queue_updated")
+                .all(|f| {
+                    f.data["session_id"] != "grok:ada"
+                        && f.data["session_id"] != "muse:ada"
+                        && f.data["session_id"] != OTHER
+                        && !f.data.to_string().contains(&muse_id)
+                }),
+            "DELETE must never fabricate grok:ada or leak Muse's row: {del_ws:?}"
+        );
+        let muse_view = handle_http_request(
+            &hub,
+            &extra_owner_req("GET", "/api/v1/sessions/muse:ada/queue"),
+        )
+        .json_value()
+        .unwrap();
+        assert_eq!(queue_ids(&muse_view), vec![muse_id], "{muse_view}");
+    }
+
+    // 2. Separately, Send Now grok_1 via bare OTHER must broadcast queue_updated on "grok:spark"
+    //    (never "grok:ada") and keep remaining grok_2 in HTTP response and WS queue_updated
+    //    (never Muse's row and never []).
+    {
+        let (_tmp, hub, muse_id, grok_1, grok_2) = setup();
+        let mut frames = hub.subscribe();
+        let send_now = handle_http_request(
+            &hub,
+            &extra_owner_req(
+                "POST",
+                &format!("/api/v1/sessions/{OTHER}/queue/{grok_1}/send-now"),
+            )
+            .with_json_body(&json!({})),
+        );
+        assert_eq!(send_now.status, 200, "{:?}", send_now.json_value());
+        let body = send_now.json_value().unwrap();
+        let http_ids = queue_ids(&body);
+        assert!(
+            http_ids.contains(&grok_2) && !http_ids.contains(&muse_id),
+            "Send Now HTTP queue must contain grok_2 and never Muse's row: {body}"
+        );
+        let ws = drain_frames(&mut frames);
+        assert!(
+            ws.iter().any(|f| {
+                f.event == "queue_updated"
+                    && f.data["session_id"] == "grok:spark"
+                    && f.data["persona"] == "spark"
+                    && queue_ids(&f.data).contains(&grok_2)
+                    && !queue_ids(&f.data).contains(&muse_id)
+            }),
+            "Send Now must broadcast queue_updated on grok:spark with grok_2: {ws:?}"
+        );
+        assert!(
+            ws.iter().filter(|f| f.event == "queue_updated").all(|f| {
+                f.data["session_id"] != "grok:ada"
+                    && f.data["session_id"] != "muse:ada"
+                    && f.data["session_id"] != OTHER
+                    && !f.data.to_string().contains(&muse_id)
+            }),
+            "Send Now must never fabricate grok:ada or leak Muse's row: {ws:?}"
+        );
+        let muse_view = handle_http_request(
+            &hub,
+            &extra_owner_req("GET", "/api/v1/sessions/muse:ada/queue"),
+        )
+        .json_value()
+        .unwrap();
+        assert_eq!(queue_ids(&muse_view), vec![muse_id], "{muse_view}");
+    }
+}

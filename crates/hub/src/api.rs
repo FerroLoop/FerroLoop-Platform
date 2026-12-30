@@ -10655,12 +10655,17 @@ fn handle_post_queued_prompt_send_now(
         && found.empty_id_placeholder
     {
         let found_adapter = found.item_adapter().or(expected_adapter_ref);
-        let found_persona = found.persona.as_deref().or(target_persona.as_deref());
+        let found_adapter_compatible = adapters_compatible(found_adapter, expected_adapter_ref);
+        let found_persona = found.persona.as_deref().or_else(|| {
+            found_adapter_compatible
+                .then_some(target_persona.as_deref())
+                .flatten()
+        });
         let mut pin_target_concrete = crate::is_concrete_native_target_with_route_proof(
             found_adapter,
             found_persona,
             &canonical_id,
-            confirmed_concrete_route,
+            confirmed_concrete_route && found_adapter_compatible,
         );
         if !pin_target_concrete {
             let snap = load_discovery_snapshot(state);
@@ -10715,13 +10720,23 @@ fn handle_post_queued_prompt_send_now(
     let item_was_placeholder = queued_item
         .as_ref()
         .is_some_and(|found| found.empty_id_placeholder);
+    let claim_adapter = queued_item
+        .as_ref()
+        .and_then(|item| item.item_adapter())
+        .or(expected_adapter_ref);
+    let claim_adapter_compatible = adapters_compatible(claim_adapter, expected_adapter_ref);
+    let claim_confirmed_concrete_route = confirmed_concrete_route && claim_adapter_compatible;
     let claim_concrete_persona = if item_was_placeholder {
         queued_item
             .as_ref()
             .and_then(|found| found.item_owner_persona())
-            .or(target_persona.as_deref())
+            .or_else(|| {
+                claim_adapter_compatible
+                    .then_some(target_persona.as_deref())
+                    .flatten()
+            })
     } else {
-        confirmed_concrete_route
+        claim_confirmed_concrete_route
             .then_some(matched_persona.as_deref())
             .flatten()
     };
@@ -10730,14 +10745,11 @@ fn handle_post_queued_prompt_send_now(
         claim_raw,
         codex_legacy.as_deref(),
         &[],
-        queued_item
-            .as_ref()
-            .and_then(|item| item.item_adapter())
-            .or(expected_adapter_ref),
+        claim_adapter,
         prompt_id,
         false,
         crate::ClaimConcretePersona::Resolved(claim_concrete_persona),
-        (!confirmed_concrete_route)
+        (!claim_confirmed_concrete_route && claim_adapter_compatible)
             .then_some(foreign_pins)
             .flatten(),
     );
@@ -10782,6 +10794,9 @@ fn handle_post_queued_prompt_send_now(
         );
     };
     let queue_key = item.session_id.clone();
+    let item_adapter = item.item_adapter().or(expected_adapter_ref);
+    let item_adapter_compatible = adapters_compatible(item_adapter, expected_adapter_ref);
+    let item_confirmed_concrete_route = confirmed_concrete_route && item_adapter_compatible;
     let intended_codex_thread_id = item.intended_codex_thread_id.as_deref();
     let dispatch_session_id = if authority.is_owner() && intended_codex_thread_id.is_some() {
         item.session_id.as_str()
@@ -10812,13 +10827,17 @@ fn handle_post_queued_prompt_send_now(
     } else {
         retry_on_transient_busy(|| {
             codex_evidence.reset_attempt();
-            let dispatch_persona = if !item.empty_id_placeholder && confirmed_concrete_route {
+            let dispatch_persona = if !item.empty_id_placeholder && item_confirmed_concrete_route {
                 matched_persona
                     .as_deref()
                     .or(item.persona.as_deref())
                     .or(target_persona.as_deref())
             } else {
-                item.persona.as_deref().or(target_persona.as_deref())
+                item.persona.as_deref().or_else(|| {
+                    item_adapter_compatible
+                        .then_some(target_persona.as_deref())
+                        .flatten()
+                })
             };
             dispatch_queued_operator_prompt_with_intent_for_session(
                 state,
@@ -10862,8 +10881,12 @@ fn handle_post_queued_prompt_send_now(
         complete_operator_queue_item(state, &item, &delivery_res, false, claim.pre_claim_hold());
     if let Some(native_first) = codex_evidence.observed_first_native.as_deref()
         && state.pin_matching_placeholders_to_native_session(
-            item.item_adapter().or(expected_adapter_ref),
-            item.item_owner_persona().or(target_persona.as_deref()),
+            item_adapter,
+            item.item_owner_persona().or_else(|| {
+                item_adapter_compatible
+                    .then_some(target_persona.as_deref())
+                    .flatten()
+            }),
             native_first,
         )
     {
@@ -10895,10 +10918,14 @@ fn handle_post_queued_prompt_send_now(
     let item_was_placeholder = item_was_placeholder || item.empty_id_placeholder;
     let flight_owner_persona = if item_was_placeholder {
         item.item_owner_persona()
-            .or(target_persona.as_deref())
+            .or_else(|| {
+                item_adapter_compatible
+                    .then_some(target_persona.as_deref())
+                    .flatten()
+            })
             .map(str::to_owned)
     } else {
-        confirmed_concrete_route
+        item_confirmed_concrete_route
             .then_some(matched_persona.as_deref())
             .flatten()
             .map(str::to_owned)
@@ -10906,10 +10933,10 @@ fn handle_post_queued_prompt_send_now(
     let is_placeholder_flight = item.empty_id_placeholder
         && observed_first_native.is_none()
         && !crate::is_concrete_native_target_with_route_proof(
-            item.item_adapter().or(expected_adapter_ref),
+            item_adapter,
             flight_owner_persona.as_deref(),
             flight_session_id,
-            confirmed_concrete_route,
+            item_confirmed_concrete_route,
         );
     let flight_origin = if is_placeholder_flight {
         crate::FlightOrigin::placeholder(flight_owner_persona.clone())
@@ -10994,13 +11021,19 @@ fn handle_post_queued_prompt_send_now(
     let paired = pair.as_ref().map(|(native, legacy)| {
         state.codex_queue_view_for_collision(native, legacy, has_multi_adapter_collision)
     });
-    let item_adapter = item.item_adapter().or(expected_adapter_ref);
     let raw_codex_alias = codex_legacy
         .as_deref()
         .is_some_and(|legacy| item.session_id != canonical_id && item.session_id != legacy);
     let response_is_placeholder = is_placeholder_flight;
+    let live_concrete_persona = (!response_is_placeholder && item_confirmed_concrete_route)
+        .then_some(matched_persona.as_deref())
+        .flatten();
     let response_owner_persona = if response_is_placeholder {
-        item.item_owner_persona().or(matched_persona.as_deref())
+        item.item_owner_persona().or_else(|| {
+            item_adapter_compatible
+                .then_some(matched_persona.as_deref())
+                .flatten()
+        })
     } else {
         flight_owner_persona.as_deref()
     };
@@ -11008,7 +11041,7 @@ fn handle_post_queued_prompt_send_now(
         canonical_id: Some(flight_session_id),
         owner_persona: response_owner_persona,
         is_empty_id_placeholder: response_is_placeholder,
-        confirmed_concrete_route,
+        confirmed_concrete_route: item_confirmed_concrete_route,
         foreign_pinned_native_ids: response_is_placeholder.then_some(foreign_pins).flatten(),
     };
     let cross_bucket_pinned = paired.is_none()
@@ -11033,14 +11066,13 @@ fn handle_post_queued_prompt_send_now(
         queues_have_multi_adapter_items(&completed_queue, &[], item_adapter)
     };
     let effective_collision = has_multi_adapter_collision || raw_queue_multi_adapter;
-    let effective_adapter = expected_adapter_ref.or_else(|| item.item_adapter());
     let mut filtered_queue = if cross_bucket_pinned {
         state.session_prompt_queue_view_for_request(
             flight_session_id,
             raw_session_id,
             None,
             false,
-            effective_adapter,
+            item_adapter,
             requested_is_persona,
             effective_collision,
             false,
@@ -11050,7 +11082,7 @@ fn handle_post_queued_prompt_send_now(
         let mut merged = filter_queue_for_request(
             completed_queue.as_slice(),
             raw_session_id,
-            effective_adapter,
+            item_adapter,
             requested_is_persona,
             effective_collision,
             false,
@@ -11061,7 +11093,7 @@ fn handle_post_queued_prompt_send_now(
             merged.extend(filter_queue_for_request(
                 &cross_pinned,
                 raw_session_id,
-                effective_adapter,
+                item_adapter,
                 requested_is_persona,
                 effective_collision,
                 false,
@@ -11082,7 +11114,7 @@ fn handle_post_queued_prompt_send_now(
                 .as_ref()
                 .map_or(completed_queue.as_slice(), |view| view.queue.as_slice()),
             raw_session_id,
-            effective_adapter,
+            item_adapter,
             requested_is_persona,
             effective_collision,
             false,
@@ -11120,11 +11152,12 @@ fn handle_post_queued_prompt_send_now(
         },
         |(native, _)| native.as_str(),
     );
-    let live_concrete_persona = (!response_is_placeholder && confirmed_concrete_route)
-        .then_some(matched_persona.as_deref())
-        .flatten();
     let broadcast_persona = if response_is_placeholder {
-        item.persona.as_deref().or(target_persona.as_deref())
+        item.persona.as_deref().or_else(|| {
+            item_adapter_compatible
+                .then_some(target_persona.as_deref())
+                .flatten()
+        })
     } else {
         concrete_broadcast_persona(
             state,
@@ -11134,7 +11167,11 @@ fn handle_post_queued_prompt_send_now(
             event_session,
             item_adapter,
             live_concrete_persona,
-            item.persona.as_deref().or(target_persona.as_deref()),
+            item.persona.as_deref().or_else(|| {
+                item_confirmed_concrete_route
+                    .then_some(target_persona.as_deref())
+                    .flatten()
+            }),
         )
     };
     let broadcast_session = broadcast_queue_session_id(
@@ -11153,7 +11190,11 @@ fn handle_post_queued_prompt_send_now(
     let mut data = with_operator_delivery(
         json!({
             "session_id": event_session,
-            "persona": item.persona.clone().or(target_persona.clone()),
+            "persona": item.persona.clone().or_else(|| {
+                item_adapter_compatible
+                    .then(|| target_persona.clone())
+                    .flatten()
+            }),
             "status": if delivery_res.is_ok() { "sent" } else { "delivery_failed" },
             "queued": delivery_res.is_err(),
             "is_busy": true,
@@ -11281,10 +11322,16 @@ fn handle_patch_queued_prompt(
     let item_is_placeholder =
         item.empty_id_placeholder || (!item.pinned_native_session && is_empty_id_placeholder);
     let item_adapter = item.item_adapter().or(expected_adapter_ref);
-    let live_concrete_persona = (!item_is_placeholder && confirmed_concrete_route)
+    let item_adapter_compatible = adapters_compatible(item_adapter, expected_adapter_ref);
+    let item_confirmed_concrete_route = confirmed_concrete_route && item_adapter_compatible;
+    let live_concrete_persona = (!item_is_placeholder && item_confirmed_concrete_route)
         .then_some(matched_persona.as_deref())
         .flatten();
-    let busy_owner_persona = item.item_owner_persona().or(target_persona.as_deref());
+    let busy_owner_persona = item.item_owner_persona().or_else(|| {
+        item_adapter_compatible
+            .then_some(target_persona.as_deref())
+            .flatten()
+    });
     let canonical_busy = state.is_session_busy_released_for_adapter_in_lane(
         &canonical_id,
         item_adapter,
@@ -11297,7 +11344,7 @@ fn handle_patch_queued_prompt(
             &canonical_id,
             live_concrete_persona,
             item_adapter,
-            confirmed_concrete_route,
+            item_confirmed_concrete_route,
         );
     let is_busy = canonical_busy || placeholder_busy;
     let paired = codex_legacy
@@ -11330,6 +11377,27 @@ fn handle_patch_queued_prompt(
         queues_have_multi_adapter_items(&queue, &[], item_adapter)
     };
     let effective_collision = has_multi_adapter_collision || raw_queue_multi_adapter;
+    let item_scope_is_placeholder =
+        item_is_placeholder || (is_empty_id_placeholder && item_adapter_compatible);
+    let post_scope = crate::QueueDestinationScope {
+        canonical_id: Some(canonical_id.as_str()),
+        owner_persona: if item_scope_is_placeholder {
+            item.item_owner_persona().or_else(|| {
+                item_adapter_compatible
+                    .then_some(matched_persona.as_deref())
+                    .flatten()
+            })
+        } else {
+            live_concrete_persona
+        },
+        is_empty_id_placeholder: item_scope_is_placeholder,
+        confirmed_concrete_route: item_confirmed_concrete_route,
+        foreign_pinned_native_ids: item_scope_is_placeholder
+            .then_some(
+                (!foreign_pinned_native_ids.is_empty()).then_some(&foreign_pinned_native_ids),
+            )
+            .flatten(),
+    };
     let filtered_queue = if merge_canonical_destination {
         let draft_persona = queue_view_persona(raw_session_id, target_persona.as_deref());
         state.session_prompt_queue_view_for_request(
@@ -11337,11 +11405,11 @@ fn handle_patch_queued_prompt(
             raw_session_id,
             draft_persona.as_deref(),
             false,
-            expected_adapter_ref.or_else(|| item.item_adapter()),
+            item_adapter,
             requested_is_persona,
             effective_collision,
             false,
-            queue_scope,
+            post_scope,
         )
     } else {
         filter_queue_for_request(
@@ -11349,15 +11417,19 @@ fn handle_patch_queued_prompt(
                 .as_ref()
                 .map_or(queue.as_slice(), |view| view.queue.as_slice()),
             raw_session_id,
-            expected_adapter_ref,
+            item_adapter,
             requested_is_persona,
             effective_collision,
             false,
-            queue_scope,
+            post_scope,
         )
     };
     let broadcast_persona = if item_is_placeholder {
-        item.persona.as_deref().or(target_persona.as_deref())
+        item.persona.as_deref().or_else(|| {
+            item_adapter_compatible
+                .then_some(target_persona.as_deref())
+                .flatten()
+        })
     } else {
         concrete_broadcast_persona(
             state,
@@ -11367,7 +11439,11 @@ fn handle_patch_queued_prompt(
             response_session_id,
             item_adapter,
             live_concrete_persona,
-            item.persona.as_deref().or(target_persona.as_deref()),
+            item.persona.as_deref().or_else(|| {
+                item_confirmed_concrete_route
+                    .then_some(target_persona.as_deref())
+                    .flatten()
+            }),
         )
     };
     let broadcast_session = broadcast_queue_session_id(
@@ -11527,10 +11603,12 @@ fn handle_delete_queued_prompt(
     let item_is_placeholder =
         item.empty_id_placeholder || (!item.pinned_native_session && is_empty_id_placeholder);
     let item_adapter = item.item_adapter().or(expected_adapter_ref);
-    let live_concrete_persona = (!item_is_placeholder
+    let item_adapter_compatible = adapters_compatible(item_adapter, expected_adapter_ref);
+    let item_confirmed_concrete_route = confirmed_concrete_route
         && !raw_antigravity
         && !expected_adapter.is_ambiguous()
-        && confirmed_concrete_route)
+        && item_adapter_compatible;
+    let live_concrete_persona = (!item_is_placeholder && item_confirmed_concrete_route)
         .then_some(matched_persona.as_deref())
         .flatten();
     let is_busy = if raw_antigravity {
@@ -11538,7 +11616,11 @@ fn handle_delete_queued_prompt(
     } else if expected_adapter.is_ambiguous() {
         state.has_any_in_flight_or_active_send(&item.session_id)
     } else {
-        let busy_owner_persona = item.item_owner_persona().or(target_persona.as_deref());
+        let busy_owner_persona = item.item_owner_persona().or_else(|| {
+            item_adapter_compatible
+                .then_some(target_persona.as_deref())
+                .flatten()
+        });
         let canonical_busy = state.is_session_busy_released_for_adapter_in_lane(
             &canonical_id,
             item_adapter,
@@ -11551,7 +11633,7 @@ fn handle_delete_queued_prompt(
                 &canonical_id,
                 live_concrete_persona,
                 item_adapter,
-                confirmed_concrete_route,
+                item_confirmed_concrete_route,
             );
         canonical_busy || placeholder_busy
     };
@@ -11598,6 +11680,27 @@ fn handle_delete_queued_prompt(
             .is_some_and(|raw| queues_have_multi_adapter_items(raw, &[], item_adapter))
     };
     let effective_collision = has_multi_adapter_collision || raw_queue_multi_adapter;
+    let item_scope_is_placeholder =
+        item_is_placeholder || (is_empty_id_placeholder && item_adapter_compatible);
+    let post_scope = crate::QueueDestinationScope {
+        canonical_id: Some(canonical_id.as_str()),
+        owner_persona: if item_scope_is_placeholder {
+            item.item_owner_persona().or_else(|| {
+                item_adapter_compatible
+                    .then_some(matched_persona.as_deref())
+                    .flatten()
+            })
+        } else {
+            live_concrete_persona
+        },
+        is_empty_id_placeholder: item_scope_is_placeholder,
+        confirmed_concrete_route: item_confirmed_concrete_route,
+        foreign_pinned_native_ids: item_scope_is_placeholder
+            .then_some(
+                (!foreign_pinned_native_ids.is_empty()).then_some(&foreign_pinned_native_ids),
+            )
+            .flatten(),
+    };
     let queue = raw_removed_queue.map(|raw_queue| {
         if merge_canonical_destination {
             state.session_prompt_queue_view_for_request(
@@ -11605,21 +11708,21 @@ fn handle_delete_queued_prompt(
                 raw_session_id,
                 draft_persona.as_deref(),
                 false,
-                expected_adapter_ref.or_else(|| item.item_adapter()),
+                item_adapter,
                 requested_is_persona,
                 effective_collision,
                 false,
-                queue_scope,
+                post_scope,
             )
         } else {
             filter_queue_for_request(
                 &raw_queue,
                 raw_session_id,
-                expected_adapter_ref,
+                item_adapter,
                 requested_is_persona,
                 effective_collision,
                 expected_adapter.is_ambiguous(),
-                queue_scope,
+                post_scope,
             )
         }
     });
@@ -11631,7 +11734,11 @@ fn handle_delete_queued_prompt(
     let broadcast_persona = if expected_adapter.is_ambiguous() {
         item.persona.as_deref()
     } else if item_is_placeholder || raw_antigravity {
-        item.persona.as_deref().or(target_persona.as_deref())
+        item.persona.as_deref().or_else(|| {
+            item_adapter_compatible
+                .then_some(target_persona.as_deref())
+                .flatten()
+        })
     } else {
         concrete_broadcast_persona(
             state,
@@ -11641,7 +11748,11 @@ fn handle_delete_queued_prompt(
             response_session_id,
             item_adapter,
             live_concrete_persona,
-            item.persona.as_deref().or(target_persona.as_deref()),
+            item.persona.as_deref().or_else(|| {
+                item_confirmed_concrete_route
+                    .then_some(target_persona.as_deref())
+                    .flatten()
+            }),
         )
     };
     let broadcast_session = broadcast_queue_session_id(
@@ -11661,8 +11772,8 @@ fn handle_delete_queued_prompt(
         } else {
             &item.session_id
         };
-        let archived_adapter = if effective_collision {
-            draft_adapter.or(item_adapter)
+        let archived_adapter = if effective_collision || !item_adapter_compatible {
+            item_adapter.or(draft_adapter)
         } else {
             draft_adapter
         };
@@ -11675,7 +11786,7 @@ fn handle_delete_queued_prompt(
             requested_is_persona,
             effective_collision,
             false,
-            queue_scope,
+            post_scope,
         )
     });
     let mut event = json!({
