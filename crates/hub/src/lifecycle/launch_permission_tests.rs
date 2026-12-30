@@ -988,6 +988,7 @@ fn restart_keeps_the_stored_permission() {
                 .expect("a rules preset is stored");
 
             let second = FakeRuntime::default();
+            super::tests::stage_fresh_assignment(&store, &out.session_id);
             let restarted = restart_hosted_session(
                 &store,
                 &second.env(fx.home.path()),
@@ -1559,6 +1560,7 @@ fn claude_resume_carries_the_stored_permission_on_both_tiers() {
         let sid = resumable_claude(&store, &env, fx.home.path());
         fake.clear();
         fake.launches.borrow_mut().clear();
+        let _registration = super::tests::script_registration();
         restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap();
         let argv = only_argv(&fake);
         assert!(
@@ -1573,10 +1575,9 @@ fn claude_resume_carries_the_stored_permission_on_both_tiers() {
     }
 }
 
-/// A `--resume` that does not survive startup falls back to a fresh launch, in a restart and in
-/// a re-spin of a stopped session; both launches carry the stored permission.
+/// A failed resume carries the stored permission exactly once, without a second launch.
 #[test]
-fn the_fresh_launch_after_a_failed_resume_carries_the_stored_permission() {
+fn a_failed_resume_carries_the_stored_permission_once() {
     let fx = Fixture::new();
     for host_tier in [false, true] {
         let _registries = Registries::install(host_tier);
@@ -1590,7 +1591,7 @@ fn the_fresh_launch_after_a_failed_resume_carries_the_stored_permission() {
             fake.launches.borrow_mut().clear();
             // Alive at the first check, gone at the second.
             fake.vanish_unit_after_owns_checks("Ada", 1);
-            let warnings = if use_spin_up {
+            let error = if use_spin_up {
                 let mut stopped = find_hosted_session(&store, &["claude:ada"])
                     .unwrap()
                     .unwrap();
@@ -1603,37 +1604,29 @@ fn the_fresh_launch_after_a_failed_resume_carries_the_stored_permission() {
                     "owner",
                     Caller::Owner,
                 )
-                .unwrap()
-                .warnings
+                .unwrap_err()
             } else {
-                restart_hosted_session(&store, &env, "claude:ada", "owner")
-                    .unwrap()
-                    .warnings
+                restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap_err()
             };
             assert!(
-                warnings
-                    .iter()
-                    .any(|w| w.contains("resume_launch_did_not_survive")),
-                "{what}: {warnings:?}"
+                error.to_string().contains("resume_launch_did_not_survive"),
+                "{error}"
             );
             let argvs = launch_argvs(&fake);
-            assert_eq!(argvs.len(), 2, "{what}: {argvs:?}");
+            assert_eq!(argvs.len(), 1, "{what}: {argvs:?}");
             assert!(
                 argvs[0].windows(2).any(|w| w == ["--resume", &sid]),
                 "{what}"
             );
-            assert!(!argvs[1].iter().any(|a| a == "--resume"), "{what}");
             let expected = web_deny_args(&env, "claude");
             assert_carries_once(&argvs[0], &expected, &format!("{what}: resume"));
-            assert_carries_once(&argvs[1], &expected, &format!("{what}: fresh fallback"));
         }
     }
 }
 
-/// A re-spin of a stopped Claude session that may not resume (its hydration was never
-/// accepted) launches fresh with the permission.
+/// A stopped session without confirmed hydration holds its original permission.
 #[test]
-fn the_fresh_launch_of_an_ineligible_resume_carries_the_permission() {
+fn an_ineligible_resume_keeps_the_stored_permission() {
     let fx = Fixture::new();
     for host_tier in [false, true] {
         let _registries = Registries::install(host_tier);
@@ -1670,19 +1663,13 @@ fn the_fresh_launch_of_an_ineligible_resume_carries_the_permission() {
             "owner",
             Caller::Owner,
         )
-        .unwrap();
-        assert!(
-            out.warnings
-                .iter()
-                .any(|w| w.contains("unconfirmed_hydration")),
-            "host tier {host_tier}: {:?}",
-            out.warnings
-        );
-        assert_carries_once(
-            &only_argv(&fake),
-            &web_deny_args(&env, "claude"),
-            &format!("ineligible resume (host tier {host_tier})"),
-        );
+        .unwrap_err();
+        assert!(out.to_string().contains("unconfirmed_hydration"), "{out}");
+        assert!(fake.launches.borrow().is_empty());
+        let held = find_hosted_session(&store, &["claude:ada"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.launch_permission, stopped.launch_permission);
     }
 }
 

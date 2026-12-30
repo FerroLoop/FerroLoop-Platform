@@ -68,36 +68,6 @@ impl CountedExit {
     }
 }
 
-pub(super) struct FailedResumeExit {
-    launch: HostedLaunch,
-    exit: CountedExit,
-}
-
-impl FailedResumeExit {
-    pub(super) fn save_after_unspawned_fallback<S: StateStore>(
-        self,
-        store: &S,
-        record: &HostedSessionRecord,
-        state: &mut HostedRespawnState,
-        by: &str,
-    ) -> Result<(), LifecycleError> {
-        let incident = &mut state.exit_evidence;
-        if let Some(generation) = &record.hydration_generation
-            && incident.launch.as_ref() == Some(&self.launch)
-            && incident.push_counted_exit(self.exit)
-        {
-            // This resume was the only child in the attempt. Carry its exact stream
-            // forward with the fallback generation in the same write as its exit.
-            incident.launch = Some(HostedLaunch {
-                generation: generation.clone(),
-                ..self.launch
-            });
-            persist_counted_exit(store, record, state, by)?;
-        }
-        Ok(())
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostedExitIncident {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -227,20 +197,6 @@ impl HostedExitIncident {
         capture_exact(runtime, stream, &record.session_id)
     }
 
-    pub(super) fn capture_failed_resume(
-        &self,
-        runtime: &dyn SessionRuntime,
-        record: &HostedSessionRecord,
-    ) -> Option<FailedResumeExit> {
-        let launch = self.matching_launch(record)?;
-        let observed_at_ms = current_respawn_clock_ms();
-        let exit = CountedExit::new(launch, self.capture(runtime, record), observed_at_ms);
-        Some(FailedResumeExit {
-            launch: launch.clone(),
-            exit,
-        })
-    }
-
     /// Resolve delayed evidence for the current launch, retaining its observation time.
     pub(super) fn refresh_for_recovery(
         &mut self,
@@ -356,6 +312,7 @@ fn capture_exact(
     }
 }
 
+#[cfg(test)]
 pub(super) fn spawn_and_remember<S: StateStore + AgentRegistry>(
     store: &S,
     env: &LifecycleEnv<'_>,

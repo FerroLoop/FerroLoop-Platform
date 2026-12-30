@@ -36,6 +36,18 @@ pub fn validate_session_id<'a>(
     Ok(session_id)
 }
 
+/// A name is a search term for `--resume`, not a stable conversation identity.
+pub fn validate_resume_uuid(raw: &str) -> Result<&str, VendorAdapterError> {
+    validate_session_id(raw, "prepare_resume")?;
+    if !crate::is_valid_transcript_uuid(raw) {
+        return Err(VendorAdapterError::InvalidConfig {
+            vendor: crate::CLAUDE_BINARY.into(),
+            reason: "Claude resume requires an exact hyphenated conversation UUID".into(),
+        });
+    }
+    Ok(raw)
+}
+
 /// Validate an active Claude project transcript and return its canonical path.
 pub fn validate_transcript_path(path: &Path) -> Result<PathBuf, VendorAdapterError> {
     validate_project_jsonl_transcript(path, "claude", "Claude", ".claude")

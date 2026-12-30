@@ -314,7 +314,8 @@ mod host_registry_tests {
             assert_eq!(CALLS.swap(0, Ordering::Relaxed), 1);
         }
 
-        let mut resume = AttachOrResumeRequest::new(binding(), "explicit-id");
+        let id = "550e8400-e29b-41d4-a716-446655440000";
+        let mut resume = AttachOrResumeRequest::new(binding().with_vendor_session_id(id), id);
         resume.posture = Posture::Bypass;
         resume.auto_approval = Some(AutoApproval::AskHuman);
         resume.permission_args = Some(Vec::new());
@@ -332,6 +333,7 @@ mod host_registry_tests {
             ["--injected"]
         );
         assert_eq!(CALLS.swap(0, Ordering::Relaxed), 1);
+        resume.binding = binding();
         assert!(matches!(
             codex.prepare_resume(&resume),
             Err(VendorAdapterError::MissingSessionIdentity { .. })
