@@ -7900,7 +7900,18 @@ pub(crate) fn dispatch_with_route_scan<T>(
     let rescan = || scan.rescan(files, query);
     let (route, from_saved) = match lookup_route_with_scan(files, query, scan)? {
         RouteLookup::Saved(saved) if undeliverable(&saved).is_some() => {
-            (rescan().unwrap_or(saved), false)
+            let rescan_query = if query.allow_empty_id_placeholder
+                && let Some((_, native_id)) = saved.session_identity()
+            {
+                RouteQuery {
+                    session_id: Some(native_id),
+                    allow_empty_id_placeholder: false,
+                    ..query
+                }
+            } else {
+                query
+            };
+            (scan.rescan(files, rescan_query).unwrap_or(saved), false)
         }
         RouteLookup::Saved(saved) => (saved, true),
         RouteLookup::Scanned(scanned) => (scanned, false),

@@ -1189,6 +1189,102 @@ pub(crate) fn lookup_one_route_session_with_routes(
     Some((session, routes))
 }
 
+/// Resolve one route using an explicit persona hint when available.
+///
+/// When `persona_hint` is provided, only the route entry matching that persona (and serving
+/// `requested`) is selected so colliding native IDs across adapters never pick the wrong vendor.
+/// Returns `Err(())` when `requested` is an ambiguous bare target across distinct adapters with no
+/// matching persona disambiguation.
+pub(crate) fn lookup_one_route_session_for_persona_with_routes(
+    snap: &DiscoveryStoreSnapshot,
+    files: RouteFiles<'_>,
+    requested: &str,
+    persona_hint: Option<&str>,
+) -> Result<Option<(DiscoveredSessionSummary, RouteTable)>, ()> {
+    let routes = discovered_route_table(files);
+    let requested = requested.trim();
+    let parsed_hosted = fl_wire::identity::parse_hosted_identity(requested).ok();
+    let hosted_query = parsed_hosted
+        .as_ref()
+        .filter(|(vendor, _)| vendor != agy_route::VENDOR_ID);
+    if let Some(hint) = persona_hint.map(str::trim).filter(|p| !p.is_empty()) {
+        let matched_persona = routes.entries.iter().find_map(|(entry_persona, entry)| {
+            if !entry.explicit
+                && snap
+                    .retired_names
+                    .contains(&entry_persona.to_ascii_lowercase())
+            {
+                return None;
+            }
+            if !entry_persona.eq_ignore_ascii_case(hint) {
+                return None;
+            }
+            let matches_request = if let Some((vendor, target_persona)) = hosted_query {
+                entry.route.canonical_vendor().eq_ignore_ascii_case(vendor)
+                    && entry_persona.eq_ignore_ascii_case(target_persona)
+            } else if parsed_hosted.is_some() {
+                false
+            } else {
+                route_session_id(entry_persona, &entry.route) == requested
+                    || entry_persona.eq_ignore_ascii_case(requested)
+                    || entry.route.matches_session_id(requested)
+            };
+            matches_request.then(|| entry_persona.clone())
+        });
+        if let Some(persona) = matched_persona {
+            let session = discover_sessions_from_routes(
+                snap,
+                files.home_override,
+                false,
+                &routes,
+                Some(&persona),
+            )
+            .into_iter()
+            .next();
+            return Ok(session.map(|session| (session, routes)));
+        }
+        if parsed_hosted.is_none() && routes_ambiguous_bare_target(&routes, snap, requested) {
+            return Err(());
+        }
+        return Ok(None);
+    }
+    if parsed_hosted.is_none() && routes_ambiguous_bare_target(&routes, snap, requested) {
+        return Err(());
+    }
+    Ok(lookup_one_route_session_with_routes(snap, files, requested))
+}
+
+/// `true` when `routes` has at least two non-retired entries from distinct canonical adapters
+/// matching bare target `target` either by `route_session_id` or by persona name.
+pub(crate) fn routes_ambiguous_bare_target(
+    routes: &RouteTable,
+    snap: &DiscoveryStoreSnapshot,
+    target: &str,
+) -> bool {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut first_adapter: Option<&str> = None;
+    for (persona, entry) in &routes.entries {
+        if !entry.explicit && snap.retired_names.contains(&persona.to_ascii_lowercase()) {
+            continue;
+        }
+        if route_session_id(persona, &entry.route) != trimmed
+            && !persona.eq_ignore_ascii_case(trimmed)
+        {
+            continue;
+        }
+        let adapter = fl_wire::identity::canonical_vendor_id(entry.route.canonical_vendor());
+        match first_adapter {
+            None => first_adapter = Some(adapter),
+            Some(first) if !first.eq_ignore_ascii_case(adapter) => return true,
+            Some(_) => {}
+        }
+    }
+    false
+}
+
 /// `true` when `routes` has at least two non-retired entries from distinct canonical adapters
 /// that share bare discovery session ID `session_id`.
 pub(crate) fn routes_have_multi_adapter_id_collision(

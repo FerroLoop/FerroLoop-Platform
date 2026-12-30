@@ -8168,3 +8168,601 @@ fn extra_766_bound_claude_route_collision_protects_unscoped_flight_and_scopes_br
     }
     assert!(saw_drain_queue_update);
 }
+
+fn r3_grok(h: &HubState, id: &str) {
+    let path = h.route_files().primary();
+    let mut table = RouteTable::load(Some(&path));
+    table.upsert_explicit_with_meta(
+        "spark",
+        VendorRoute::Grok {
+            session_id: id.into(),
+            cwd: h.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("grok:spark".into()),
+        None,
+        false,
+    );
+    table.save(Some(&path)).unwrap();
+}
+
+#[test]
+fn r3_766_placeholder_fifo() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    r3_grok(&hub, "");
+    hub.mark_session_in_flight_from_turns_for_adapter("grok-spark", &[], Some("grok"));
+    let _stub = api::stub_direct_delivery_success();
+    let first = post(&hub, "grok:spark", false, false);
+    assert_eq!(first["queued"], true, "{first}");
+    assert!(hub.session_queue("grok-spark")[0].empty_id_placeholder);
+    hub.clear_session_in_flight("grok-spark");
+    r3_grok(&hub, THREAD);
+    let second = post(&hub, THREAD, false, false);
+    assert_eq!(api::direct_delivery_calls(), 0);
+    assert_eq!(second["queued"], true);
+    let _qstub = api::stub_queued_delivery_success();
+    api::reset_queued_delivery_calls();
+    api::drain_ready_session_queues(&hub);
+    assert_eq!(api::queued_delivery_calls(), 1);
+    assert!(
+        hub.session_queue("grok-spark").is_empty(),
+        "placeholder item must drain first"
+    );
+    assert_eq!(
+        hub.session_queue(THREAD).len(),
+        1,
+        "later native item must wait behind placeholder in FIFO order"
+    );
+}
+
+#[test]
+fn r3_766_hosted_like_concrete() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    r3_grok(&hub, "grok:spark");
+    hub.mark_session_in_flight_from_turns_for_adapter("grok:spark", &[], Some("grok"));
+    let first = post(&hub, "grok:spark", false, false);
+    assert_eq!(first["queued"], true, "{first}");
+    assert!(hub.session_queue("grok:spark")[0].pinned_native_session);
+    hub.clear_session_in_flight("grok:spark");
+    r3_grok(&hub, "native-second");
+    let _stub = api::stub_queued_delivery_success();
+    api::reset_queued_delivery_calls();
+    api::drain_ready_session_queues(&hub);
+    assert_eq!(api::queued_delivery_calls(), 0);
+    assert_eq!(
+        hub.session_queue("grok:spark")[0].refusal_reason.as_deref(),
+        Some("session_replaced")
+    );
+}
+
+#[test]
+fn r3_766_prepare_collision() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    extra_install_grok_and_muse_collision(&hub);
+    let results = [("spark", "grok"), ("lyra", "muse")].map(|(name, expected)| {
+        let actual = hub
+            .try_enqueue_session_prompt(
+                THREAD,
+                Some(name.into()),
+                "handoff".into(),
+                "handoff".into(),
+                "owner".into(),
+                vec![],
+            )
+            .map(|(item, _)| item.intended_vendor);
+        (expected, actual)
+    });
+    for (expected, actual) in results {
+        let vendor = actual.expect("persona-disambiguated prepare handoff should enqueue");
+        assert_eq!(vendor.as_deref(), Some(expected));
+    }
+    assert!(
+        hub.try_enqueue_session_prompt(
+            THREAD,
+            None,
+            "ambiguous".into(),
+            "ambiguous".into(),
+            "owner".into(),
+            vec![],
+        )
+        .is_none(),
+        "try_enqueue_session_prompt without persona must refuse colliding bare session_key"
+    );
+}
+
+#[test]
+fn r3_766_route_gone_foreign_completion() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    extra_install_grok(&hub);
+    hub.mark_session_in_flight_from_turns_for_adapter(THREAD, &[], Some("grok"));
+    let path = hub.route_files().primary();
+    let mut routes = RouteTable::load(Some(&path));
+    routes.entries.remove("spark");
+    routes.save(Some(&path)).unwrap();
+    let claude_dir = tmp.path().join(".claude/projects/fixture");
+    fs::create_dir_all(&claude_dir).unwrap();
+    let msg =
+        json!({"type":"assistant","message":{"role":"assistant","content":"unrelated answer"}});
+    fs::write(
+        claude_dir.join(format!("{THREAD}.jsonl")),
+        format!("{msg}\n"),
+    )
+    .unwrap();
+    assert!(hub.has_in_flight_session(THREAD));
+    let response = handle_http_request(
+        &hub,
+        &extra_owner_req("GET", &format!("/api/v1/sessions/{THREAD}/queue")),
+    );
+    assert_eq!(response.status, 200);
+    assert!(hub.has_in_flight_session(THREAD));
+}
+
+#[test]
+fn r3_766_antigravity_reset_scope() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+
+    r3_install_agy_grok(&hub, &tmp);
+    hub.mark_session_in_flight_from_turns_for_adapter(THREAD, &[], Some("grok"));
+    let first = post(&hub, "grok:spark", false, false);
+    assert_eq!(first["queued"], true);
+    let second = post(&hub, "grok:spark", false, false);
+    assert_eq!(second["queued"], true);
+    assert_eq!(hub.session_queue(THREAD).len(), 2);
+    assert!(
+        hub.session_queue(THREAD)
+            .iter()
+            .all(|item| item.item_adapter() == Some("grok"))
+    );
+    {
+        let mut guard = hub.prompt_queues.lock().unwrap();
+        guard.queues.get_mut(THREAD).unwrap()[0].delivery_state =
+            crate::QueuedDeliveryState::Unconfirmed;
+    }
+    let keys = std::collections::BTreeSet::from([THREAD, "ada"]);
+    let Ok(reset) = hub.claim_antigravity_reset(THREAD, ["ada"]) else {
+        panic!("antigravity reset claim should succeed while only Grok is active");
+    };
+    assert!(hub.preflight_queue_clear(&keys));
+    assert!(hub.clear_session_prompt_queue_entries(&keys, true));
+    reset.finish(None);
+    assert_eq!(hub.session_queue(THREAD).len(), 2);
+    assert!(hub.has_in_flight_session(THREAD));
+}
+
+fn r3_install_agy_grok(hub: &HubState, tmp: &TempDir) {
+    let primary = hub.route_files().primary();
+
+    // Co-locate hosted Antigravity ("ada") and Grok ("spark") on the SAME bare UUID THREAD.
+    let mut table = RouteTable::default();
+    table.upsert_explicit_with_meta(
+        "ada",
+        VendorRoute::Agy {
+            conversation_id: THREAD.into(),
+            ls_pid: None,
+            ls_address: None,
+            csrf_token: None,
+            agentapi_exe: Some(tmp.path().join(".local/bin/agy")),
+        },
+        stamp::now(),
+        Some("antigravity:ada".into()),
+        Some("gen-agy".into()),
+        false,
+    );
+    table.upsert_explicit_with_meta(
+        "spark",
+        VendorRoute::Grok {
+            session_id: THREAD.into(),
+            cwd: hub.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("grok:spark".into()),
+        None,
+        false,
+    );
+    table.save(Some(&primary)).unwrap();
+
+    let hosted_agy: crate::lifecycle::HostedSessionRecord = serde_json::from_value(json!({
+        "session_id": "antigravity:ada",
+        "persona": "ada",
+        "project": "one",
+        "role": "assistant",
+        "vendor": "antigravity",
+        "node_id": "fixture",
+        "hosted": true,
+        "status": crate::lifecycle::STATUS_RUNNING,
+        "restart_policy": "manual",
+        "restart_count": 0,
+        "hydration_dispatched": true,
+        "created_at_ms": 1,
+        "updated_at_ms": 1,
+        "hydration_generation": "gen-agy",
+        "vendor_session_id": THREAD,
+    }))
+    .unwrap();
+    crate::lifecycle::persist_hosted_session(&*hub.open_store().unwrap(), &hosted_agy, "test")
+        .unwrap();
+}
+
+#[test]
+fn r3_766_antigravity_queue_view() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    r3_install_agy_grok(&hub, &tmp);
+    hub.mark_session_in_flight_from_turns_for_adapter(THREAD, &[], Some("grok"));
+    let first = post(&hub, "grok:spark", false, false);
+    assert_eq!(first["queued"], true);
+    let response = handle_http_request(
+        &hub,
+        &extra_owner_req("GET", "/api/v1/sessions/antigravity:ada/queue"),
+    );
+    assert_eq!(response.status, 200);
+    let body = response.json_value().unwrap();
+    assert_ne!(body["queue"][0]["id"], first["queued_prompt"]["id"]);
+    assert_eq!(body["queue"], json!([]));
+    assert_eq!(body["in_flight_unconfirmed"], false);
+}
+
+#[test]
+fn r3_766_ambiguous_unscoped_delete() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    extra_install_grok_and_muse_collision(&hub);
+
+    // Insert an unscoped (item_adapter() == None) queued item on colliding bare UUID THREAD
+    // with no active send and no in-flight marker.
+    let unscoped_id = {
+        let mut guard = hub.prompt_queues.lock().unwrap();
+        let seq = guard.next_admission_seq();
+        let input = crate::DirectPromptInput {
+            queue_target: None,
+            claude_terminal: false,
+            claude_binding: None,
+            intended_vendor: None,
+            empty_id_placeholder: false,
+            pinned_native_session: false,
+            intended_codex_thread_id: None,
+            codex_registration: None,
+            persona: None,
+            prompt: "ambiguous unscoped item".into(),
+            effective_body: "ambiguous unscoped item".into(),
+            by: "peer-agent".into(),
+            attachments: vec![],
+        };
+        let item = guard.make_item(THREAD, input, seq);
+        assert!(item.item_adapter().is_none());
+        let id = item.id.clone();
+        guard.queues.entry(THREAD.into()).or_default().push(item);
+        id
+    };
+
+    let a = handle_http_request(
+        &hub,
+        &extra_owner_req("GET", "/api/v1/sessions/grok:spark/queue"),
+    )
+    .json_value()
+    .unwrap();
+    let b = handle_http_request(
+        &hub,
+        &extra_owner_req("GET", "/api/v1/sessions/muse:lyra/queue"),
+    )
+    .json_value()
+    .unwrap();
+    assert_eq!(a["queue"], json!([]));
+    assert_eq!(b["queue"], json!([]));
+    let delete = handle_http_request(
+        &hub,
+        &extra_owner_req(
+            "DELETE",
+            &format!("/api/v1/sessions/muse:lyra/queue/{unscoped_id}"),
+        ),
+    );
+    assert_ne!(delete.status, 200);
+    let patch = handle_http_request(
+        &hub,
+        &extra_owner_req(
+            "PATCH",
+            &format!("/api/v1/sessions/grok:spark/queue/{unscoped_id}"),
+        )
+        .with_json_body(&json!({"prompt": "edited"})),
+    );
+    assert_ne!(patch.status, 200);
+    let send_now = handle_http_request(
+        &hub,
+        &extra_owner_req(
+            "POST",
+            &format!("/api/v1/sessions/muse:lyra/queue/{unscoped_id}/send-now"),
+        )
+        .with_json_body(&json!({})),
+    );
+    assert_ne!(send_now.status, 200);
+    assert_eq!(hub.session_queue(THREAD).len(), 1);
+}
+
+#[test]
+fn r3_766_bare_lyra() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let path = hub.route_files().primary();
+    let mut table = RouteTable::load(Some(&path));
+    table.upsert_explicit_with_meta(
+        "spark",
+        VendorRoute::Grok {
+            session_id: "lyra".into(),
+            cwd: hub.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("grok:spark".into()),
+        None,
+        false,
+    );
+    table.upsert_explicit_with_meta(
+        "lyra",
+        VendorRoute::Muse {
+            session_id: "lyra".into(),
+            cwd: hub.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("muse:lyra".into()),
+        None,
+        false,
+    );
+    table.save(Some(&path)).unwrap();
+    hub.mark_session_in_flight_from_turns_for_adapter("lyra", &[], Some("grok"));
+    let result = post(&hub, "grok:spark", false, false);
+    assert_eq!(result["queued"], true, "{result}");
+    let item = result["queue"][0]["id"].as_str().unwrap();
+    let response = handle_http_request(
+        &hub,
+        &HttpRequest::new("GET", "/api/v1/sessions/lyra/queue")
+            .with_header("Authorization", format!("Bearer {OWNER}")),
+    )
+    .json_value()
+    .unwrap();
+    let delete = handle_http_request(
+        &hub,
+        &HttpRequest::new("DELETE", format!("/api/v1/sessions/lyra/queue/{item}"))
+            .with_header("Authorization", format!("Bearer {OWNER}")),
+    );
+    assert_ne!(response["queue"][0]["id"], item);
+    assert_ne!(delete.status, 200);
+}
+
+#[test]
+fn r3_766_retained_claude_draft_hidden_from_bare_non_claude_and_ambiguous() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let primary = hub.route_files().primary();
+    let pid = std::process::id();
+
+    // Park and archive retained Claude drafts for both "spark" and "lyra".
+    let mut table = RouteTable::default();
+    for (persona, native) in [
+        ("spark", "11111111-1111-4111-8111-111111111111"),
+        ("lyra", "22222222-2222-4222-8222-222222222222"),
+    ] {
+        table.entries.insert(
+            persona.into(),
+            fl_wire::identity::RouteEntry {
+                persona: persona.into(),
+                route: VendorRoute::Claude {
+                    pid,
+                    session_id: native.into(),
+                    socket_path: tmp.path().join(format!("{persona}.sock")),
+                    key_path: Some(tmp.path().join(format!("{persona}.key"))),
+                },
+                updated_at: stamp::now(),
+                identity_at: None,
+                explicit: true,
+                hosted_id: Some(format!("claude:{persona}")),
+                hydration_generation: Some("gen-1".into()),
+                registered_hosted_native_id: None,
+                external_rebind_from: None,
+                pid_start_time: fl_wire::identity::proc_start_time_ticks(pid),
+            },
+        );
+    }
+    table.save(Some(&primary)).unwrap();
+
+    let mut draft_ids = std::collections::BTreeMap::new();
+    for (persona, native) in [
+        ("spark", "11111111-1111-4111-8111-111111111111"),
+        ("lyra", "22222222-2222-4222-8222-222222222222"),
+    ] {
+        let binding = fl_wire::vendor_adapter::ClaudeRegistrationBinding::from_intent(
+            primary.clone(),
+            &format!("claude:{persona}"),
+        )
+        .unwrap()
+        .expect("claude binding");
+        let stream = fl_host_proto::StreamId {
+            host: fl_host_proto::HostInstance::new([7; 16]),
+            session: fl_host_proto::SessionId::new(&format!("claude-{persona}")).unwrap(),
+            epoch: fl_host_proto::SessionEpoch(1),
+        };
+        let input = crate::DirectPromptInput {
+            queue_target: None,
+            claude_terminal: true,
+            claude_binding: Some(binding),
+            intended_vendor: Some("claude".into()),
+            empty_id_placeholder: false,
+            pinned_native_session: true,
+            intended_codex_thread_id: None,
+            codex_registration: None,
+            persona: Some(persona.into()),
+            prompt: format!("retained {persona} draft"),
+            effective_body: format!("retained {persona} draft"),
+            by: "owner".into(),
+            attachments: vec![],
+        };
+        let mut claim = match hub.admit_direct_prompt(
+            native,
+            &format!("claude:{persona}"),
+            false,
+            false,
+            input.clone(),
+        ) {
+            crate::DirectPromptDecision::Dispatch(claim) => claim,
+            _ => panic!("expected direct dispatch claim for {persona}"),
+        };
+        let (parked, _) = claim
+            .park_claude_prompt(input, "session_busy: zero keys sent".into(), stream)
+            .ok()
+            .expect("park bound Claude prompt");
+        claim.finish();
+        hub.clear_session_prompt_queue(native);
+        draft_ids.insert(persona, parked.id);
+    }
+
+    // Install Grok ("spark", id="lyra") and Muse ("lyra", id="lyra"):
+    // - bare "spark" resolves to Grok (non-Claude)
+    // - bare "lyra" is Ambiguous (Grok id="lyra" + Muse persona/id="lyra")
+    let mut non_claude = RouteTable::default();
+    non_claude.upsert_explicit_with_meta(
+        "spark",
+        VendorRoute::Grok {
+            session_id: "lyra".into(),
+            cwd: hub.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("grok:spark".into()),
+        None,
+        false,
+    );
+    non_claude.upsert_explicit_with_meta(
+        "lyra",
+        VendorRoute::Muse {
+            session_id: "lyra".into(),
+            cwd: hub.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("muse:lyra".into()),
+        None,
+        false,
+    );
+    non_claude.save(Some(&primary)).unwrap();
+
+    // 1. Bare persona "spark" resolved to Grok must NOT see or dismiss Claude's retained draft.
+    let spark_q = handle_http_request(
+        &hub,
+        &extra_owner_req("GET", "/api/v1/sessions/spark/queue"),
+    )
+    .json_value()
+    .unwrap();
+    assert_eq!(
+        spark_q["queue"],
+        json!([]),
+        "bare Grok persona 'spark' must not show Claude retained draft: {spark_q}"
+    );
+    let spark_del = handle_http_request(
+        &hub,
+        &extra_owner_req(
+            "DELETE",
+            &format!("/api/v1/sessions/spark/queue/{}", draft_ids["spark"]),
+        ),
+    );
+    assert_eq!(spark_del.status, 404, "{:?}", spark_del.json_value());
+
+    // 2. Ambiguous bare "lyra" must NOT see or dismiss Claude's retained draft.
+    let lyra_q = handle_http_request(&hub, &extra_owner_req("GET", "/api/v1/sessions/lyra/queue"))
+        .json_value()
+        .unwrap();
+    assert_eq!(
+        lyra_q["queue"],
+        json!([]),
+        "ambiguous bare 'lyra' must not show Claude retained draft: {lyra_q}"
+    );
+    let lyra_del = handle_http_request(
+        &hub,
+        &extra_owner_req(
+            "DELETE",
+            &format!("/api/v1/sessions/lyra/queue/{}", draft_ids["lyra"]),
+        ),
+    );
+    assert_eq!(lyra_del.status, 409, "{:?}", lyra_del.json_value());
+
+    // 3. Qualified Claude still sees both retained drafts.
+    let claude_spark_q = handle_http_request(
+        &hub,
+        &extra_owner_req("GET", "/api/v1/sessions/claude:spark/queue"),
+    )
+    .json_value()
+    .unwrap();
+    assert_eq!(claude_spark_q["queue"][0]["id"], draft_ids["spark"]);
+    let claude_lyra_q = handle_http_request(
+        &hub,
+        &extra_owner_req("GET", "/api/v1/sessions/claude:lyra/queue"),
+    )
+    .json_value()
+    .unwrap();
+    assert_eq!(claude_lyra_q["queue"][0]["id"], draft_ids["lyra"]);
+}
+
+#[test]
+fn r3_766_placeholder_pins_first_native_on_not_connected_rescan() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    r3_grok(&hub, "");
+    hub.mark_session_in_flight_from_turns_for_adapter("grok-spark", &[], Some("grok"));
+    let first = post(&hub, "grok:spark", false, false);
+    assert_eq!(first["queued"], true, "{first}");
+    assert!(hub.session_queue("grok-spark")[0].empty_id_placeholder);
+    hub.clear_session_in_flight("grok-spark");
+
+    // First concrete native session arrives and saved routes are marked fresh so
+    // Attempt 1 runs against the saved "native-first" route (from_saved = true).
+    r3_grok(&hub, "native-first");
+    crate::discovery::note_route_file_scan(hub.route_files(), std::time::Instant::now());
+
+    // Attempt 1 hits NotConnected while the route table swaps to "native-second".
+    // Rescan sees "native-second", which must be refused immediately with SessionReplaced
+    // and 0 writes because Attempt 1 already pinned "native-first".
+    let hub_hook = hub.clone();
+    api::refuse_next_prompt_push(move || {
+        r3_grok(&hub_hook, "native-second");
+    });
+    let _stub = api::stub_queued_delivery_success();
+    api::reset_queued_delivery_calls();
+    api::drain_ready_session_queues(&hub);
+    assert_eq!(
+        api::queued_delivery_calls(),
+        0,
+        "rescan after NotConnected on native-first must NOT deliver to native-second"
+    );
+    let remaining = hub.session_queue("grok-spark");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(
+        remaining[0].delivery_state,
+        crate::QueuedDeliveryState::Refused
+    );
+    assert_eq!(
+        remaining[0].refusal_reason.as_deref(),
+        Some("session_replaced")
+    );
+}

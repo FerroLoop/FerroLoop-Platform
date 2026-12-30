@@ -486,6 +486,22 @@ fn adapter_scope_matches(stored: Option<&str>, expected: Option<&str>) -> bool {
     }
 }
 
+/// Completion/clearing matching is stricter than read/busy matching: a flight recorded
+/// for a specific adapter (`Some(actual)`) can ONLY be completed or baseline-updated by
+/// an observation explicitly attributed to that same adapter — never by an unscoped
+/// observation (`None`, e.g. when the route disappeared) or by a different adapter.
+fn adapter_scope_can_complete(
+    stored: Option<&str>,
+    expected: Option<&str>,
+    allow_clear_unscoped: bool,
+) -> bool {
+    match (stored, expected) {
+        (Some(actual), Some(expected)) => actual.eq_ignore_ascii_case(expected),
+        (Some(_), None) => false,
+        (None, _) => allow_clear_unscoped,
+    }
+}
+
 /// Adapter-scoped in-flight map keyed by `(session_key, canonical_adapter)`.
 /// `None` adapter entries represent legacy/unscoped flights and remain readable by
 /// single-adapter callers while never colliding across distinct named adapters.
@@ -1521,11 +1537,21 @@ pub(crate) fn item_matches_adapter(
     item: &QueuedOperatorPrompt,
     expected_adapter: Option<&str>,
 ) -> bool {
+    item_matches_adapter_with_unscoped(item, expected_adapter, true)
+}
+
+pub(crate) fn item_matches_adapter_with_unscoped(
+    item: &QueuedOperatorPrompt,
+    expected_adapter: Option<&str>,
+    allow_unscoped: bool,
+) -> bool {
     let Some(expected) = expected_adapter.map(fl_wire::identity::canonical_vendor_id) else {
         return true;
     };
-    item.item_adapter()
-        .is_none_or(|actual| actual.eq_ignore_ascii_case(expected))
+    match item.item_adapter() {
+        Some(actual) => actual.eq_ignore_ascii_case(expected),
+        None => allow_unscoped,
+    }
 }
 
 pub(crate) fn item_matches_queue_request(
@@ -1533,27 +1559,71 @@ pub(crate) fn item_matches_queue_request(
     requested: &str,
     resolved_adapter: Option<&str>,
     requested_is_persona: bool,
+    has_collision: bool,
+    is_ambiguous: bool,
 ) -> bool {
-    if let Ok((vendor, _)) = fl_wire::identity::parse_hosted_identity(requested) {
-        return item_matches_adapter(item, Some(&vendor));
+    if is_ambiguous {
+        return !requested_is_persona && !item.retained_as_draft;
+    }
+    let allow_unscoped = !has_collision;
+    if let Ok((vendor, req_persona)) = fl_wire::identity::parse_hosted_identity(requested) {
+        if !item_matches_adapter_with_unscoped(item, Some(&vendor), allow_unscoped) {
+            return false;
+        }
+        if item.retained_as_draft
+            && let Some(binding) = item.claude_binding.as_ref()
+        {
+            return binding.persona_name().eq_ignore_ascii_case(&req_persona);
+        }
+        return true;
     }
     let trimmed = requested.trim();
     if requested_is_persona {
-        if item.session_id.eq_ignore_ascii_case(trimmed)
-            || item
-                .persona
-                .as_deref()
-                .is_some_and(|persona| persona.eq_ignore_ascii_case(trimmed))
-        {
+        if item.retained_as_draft {
+            if !item_matches_adapter_with_unscoped(item, resolved_adapter, allow_unscoped) {
+                return false;
+            }
+            if let Some(item_persona) = item
+                .claude_binding
+                .as_ref()
+                .map(|binding| binding.persona_name())
+                .or(item.persona.as_deref())
+            {
+                return item_persona.eq_ignore_ascii_case(trimmed);
+            }
             return true;
         }
-        return item_matches_adapter(item, resolved_adapter);
+        if has_collision {
+            if !item_matches_adapter_with_unscoped(item, resolved_adapter, false) {
+                return false;
+            }
+        } else if let Some(item_persona) = item
+            .claude_binding
+            .as_ref()
+            .map(|binding| binding.persona_name())
+            .or(item.persona.as_deref())
+        {
+            if item_persona.eq_ignore_ascii_case(trimmed) {
+                return true;
+            }
+            if !item_persona.eq_ignore_ascii_case(&item.session_id) {
+                return false;
+            }
+        }
+        return item_matches_adapter_with_unscoped(item, resolved_adapter, allow_unscoped);
     }
     if trimmed
         .strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)
         .is_some_and(|native| uuid::Uuid::parse_str(native).is_ok())
     {
-        return item_matches_adapter(item, Some(codex_route::VENDOR_ID));
+        return item_matches_adapter_with_unscoped(
+            item,
+            Some(codex_route::VENDOR_ID),
+            allow_unscoped,
+        );
+    }
+    if item.retained_as_draft || has_collision {
+        return item_matches_adapter_with_unscoped(item, resolved_adapter, allow_unscoped);
     }
     true
 }
@@ -2124,6 +2194,7 @@ impl HubState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn find_queued_prompt(
         &self,
         canonical: &str,
@@ -2131,6 +2202,7 @@ impl HubState {
         codex_legacy: Option<&str>,
         resolved_adapter: Option<&str>,
         requested_is_persona: bool,
+        has_collision: bool,
         prompt_id: &str,
     ) -> Option<QueuedOperatorPrompt> {
         let guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
@@ -2146,9 +2218,27 @@ impl HubState {
                         requested,
                         resolved_adapter,
                         requested_is_persona,
+                        has_collision,
+                        false,
                     )
             })
             .cloned()
+    }
+
+    pub(crate) fn has_unscoped_queued_prompt(
+        &self,
+        canonical: &str,
+        requested: &str,
+        codex_legacy: Option<&str>,
+        prompt_id: &str,
+    ) -> bool {
+        let guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        [Some(canonical), Some(requested), codex_legacy]
+            .into_iter()
+            .flatten()
+            .filter_map(|key| guard.queues.get(key))
+            .flatten()
+            .any(|item| item.id == prompt_id && item.item_adapter().is_none())
     }
 
     #[cfg(test)]
@@ -2165,9 +2255,12 @@ impl HubState {
             include_refused_drafts,
             None,
             false,
+            false,
+            false,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn session_prompt_queue_view_for_request(
         &self,
         session_key: &str,
@@ -2176,6 +2269,8 @@ impl HubState {
         include_refused_drafts: bool,
         resolved_adapter: Option<&str>,
         requested_is_persona: bool,
+        has_collision: bool,
+        is_ambiguous: bool,
     ) -> Vec<QueuedOperatorPrompt> {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         guard.expire_refused_claude_drafts(Instant::now());
@@ -2185,17 +2280,25 @@ impl HubState {
             .into_iter()
             .flatten()
             .filter(|item| {
-                item_matches_queue_request(item, requested, resolved_adapter, requested_is_persona)
+                item_matches_queue_request(
+                    item,
+                    requested,
+                    resolved_adapter,
+                    requested_is_persona,
+                    has_collision,
+                    is_ambiguous,
+                )
             })
             .cloned()
             .collect();
-        if include_refused_drafts {
-            let draft_adapter = explicit_requested_adapter(requested);
+        if include_refused_drafts && !is_ambiguous {
+            let explicit_adapter = explicit_requested_adapter(requested);
+            let draft_adapter = resolved_adapter.or(explicit_adapter.as_deref());
             queue.extend(Self::matching_refused_claude_drafts(
                 &guard,
                 session_key,
                 persona,
-                draft_adapter.as_deref(),
+                draft_adapter,
             ));
         }
         queue
@@ -2324,11 +2427,14 @@ impl HubState {
         by: String,
         attachments: Vec<SavedPromptAttachment>,
     ) -> Option<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>)> {
-        let observed_route = discovery::lookup_one_route_session_with_routes(
+        let Ok(observed_route) = discovery::lookup_one_route_session_for_persona_with_routes(
             &discovery::DiscoveryStoreSnapshot::default(),
             self.route_files(),
             session_key,
-        );
+            persona.as_deref(),
+        ) else {
+            return None;
+        };
         let observed = observed_route.as_ref().map(|(session, _)| session);
         let intended_codex_thread_id = match observed {
             Some(session) if session.adapter == codex_route::VENDOR_ID => Some(session.id.clone()),
@@ -3540,6 +3646,12 @@ impl HubState {
         keys: &BTreeSet<&str>,
         include_bound_claude: bool,
     ) -> bool {
+        let has_active_agy_reset = self.prompt_queues.lock().is_ok_and(|guard| {
+            keys.iter()
+                .any(|key| guard.active_antigravity_resets.contains(*key))
+        });
+        let saved_routes = has_active_agy_reset.then(|| self.route_files().load());
+        let empty_snap = discovery::DiscoveryStoreSnapshot::default();
         let Ok(mut guard) = self.prompt_queues.lock() else {
             return false;
         };
@@ -3553,12 +3665,42 @@ impl HubState {
         if !originals.is_empty() && !guard.begin_clear() {
             return false;
         }
+        let key_collides_for_agy = |key: &str, items: Option<&[QueuedOperatorPrompt]>| {
+            saved_routes.as_ref().is_some_and(|routes| {
+                discovery::routes_have_multi_adapter_id_collision(routes, &empty_snap, key)
+            }) || items.is_some_and(|queue| {
+                queue.iter().any(|item| {
+                    item.item_adapter().is_some_and(|adapter| {
+                        !adapter.eq_ignore_ascii_case(antigravity_route::VENDOR_ID)
+                    })
+                })
+            })
+        };
         let mut archived = Vec::new();
         let mut invalidated = Vec::new();
         let probes = guard.composer_hold_probes.clone();
         for &(key, _) in &originals {
+            let agy_scoped = guard.active_antigravity_resets.contains(key);
+            let agy_collides =
+                agy_scoped && key_collides_for_agy(key, guard.queues.get(key).map(Vec::as_slice));
             if let Some(queue) = guard.queues.get_mut(key) {
                 queue.retain_mut(|item| {
+                    if agy_scoped {
+                        let owned_by_agy = match item.item_adapter() {
+                            Some(adapter) => {
+                                adapter.eq_ignore_ascii_case(antigravity_route::VENDOR_ID)
+                            }
+                            None => !agy_collides,
+                        };
+                        if !owned_by_agy {
+                            return true;
+                        }
+                        if item.delivery_state == QueuedDeliveryState::Pending {
+                            invalidated.push(item.id.clone());
+                            return false;
+                        }
+                        return true;
+                    }
                     if item.claude_binding.is_some() {
                         if include_bound_claude && item.invalidate_claude_target() {
                             invalidated.push(item.id.clone());
@@ -3572,7 +3714,11 @@ impl HubState {
                     true
                 });
             }
-            if guard.archive_refused_claude_drafts(key) {
+            if agy_scoped {
+                if guard.queues.get(key).is_some_and(Vec::is_empty) {
+                    guard.queues.remove(key);
+                }
+            } else if guard.archive_refused_claude_drafts(key) {
                 archived.push(key);
             }
         }
@@ -3590,6 +3736,18 @@ impl HubState {
             guard.composer_hold_probes.remove(&id);
         }
         for &key in keys {
+            let agy_scoped = guard.active_antigravity_resets.contains(key);
+            if agy_scoped {
+                let agy_collides =
+                    key_collides_for_agy(key, guard.queues.get(key).map(Vec::as_slice));
+                guard
+                    .in_flight
+                    .remove_for(key, Some(antigravity_route::VENDOR_ID));
+                if !agy_collides {
+                    guard.in_flight.remove_exact(&(key.to_owned(), None));
+                }
+                continue;
+            }
             if include_bound_claude
                 && let Some(reservation) = guard.direct_park_reservations.get_mut(key)
             {
@@ -3732,6 +3890,7 @@ impl HubState {
     }
 
     /// Whether a send's completion cannot yet be established from a reliable baseline.
+    #[cfg(test)]
     pub(crate) fn session_in_flight_unconfirmed(&self, session_id: &str) -> bool {
         self.session_in_flight_unconfirmed_for_adapter(session_id, None)
     }
@@ -3803,6 +3962,7 @@ impl HubState {
         session_id: &str,
         observation: Option<&[TranscriptTurn]>,
         observation_started_at: Instant,
+        allow_clear_unscoped: bool,
     ) -> bool {
         self.is_canonical_session_busy_for_adapter(
             session_id,
@@ -3810,7 +3970,7 @@ impl HubState {
             None,
             Some(observation_started_at),
             Some(antigravity_route::VENDOR_ID),
-            true,
+            allow_clear_unscoped,
             || None,
         )
     }
@@ -3863,8 +4023,14 @@ impl HubState {
             drop(guard);
             let mut still_active = false;
             let mut observed_keys = Vec::new();
+            let effective_codex =
+                expected_adapter.or_else(|| codex_rollout.map(|_| codex_route::VENDOR_ID));
             for (key, completion, allow_legacy) in codex_completions {
-                let can_clear = key.1.is_some() || allow_clear_unscoped;
+                let can_clear = adapter_scope_can_complete(
+                    key.1.as_deref(),
+                    effective_codex,
+                    allow_clear_unscoped,
+                );
                 if can_clear
                     && codex_rollout
                         .is_some_and(|path| completion.observed(path, session_id, allow_legacy))
@@ -3892,7 +4058,11 @@ impl HubState {
         }
         let mut in_flight_active = false;
         for key in keys {
-            let can_clear = key.1.is_some() || allow_clear_unscoped;
+            let can_clear = adapter_scope_can_complete(
+                key.1.as_deref(),
+                expected_adapter,
+                allow_clear_unscoped,
+            );
             let Some(in_flight) = guard.in_flight.get_exact_mut(&key) else {
                 continue;
             };
@@ -4056,7 +4226,8 @@ impl HubState {
         let codex_scope = Some(codex_route::VENDOR_ID);
         let legacy_keys = guard.in_flight.matching_keys(legacy, codex_scope);
         for key in legacy_keys {
-            let can_clear = key.1.is_some() || allow_clear_unscoped;
+            let can_clear =
+                adapter_scope_can_complete(key.1.as_deref(), codex_scope, allow_clear_unscoped);
             if can_clear
                 && let Some(flight) = guard.in_flight.get_exact(&key)
                 && flight.dispatch == ObservedPromptDispatch::CodexAccepted
@@ -4121,16 +4292,39 @@ impl HubState {
         snap: &discovery::DiscoveryStoreSnapshot,
     ) -> bool {
         let home = self.config.home_override.as_deref();
+        let resolved = match expected_adapter {
+            Some(adapter) => api::ResolvedSessionAdapter::Exact(
+                fl_wire::identity::canonical_vendor_id(adapter).to_owned(),
+            ),
+            None => api::resolved_session_adapter(sessions, session_id, session_id),
+        };
+        if resolved.is_ambiguous() {
+            return self.has_any_in_flight_or_active_send(session_id)
+                || sessions.iter().any(|session| {
+                    session.id == session_id
+                        && discovery::transcript_observation_for_adapter_from_sessions(
+                            session_id,
+                            Some(fl_wire::identity::canonical_vendor_id(&session.adapter)),
+                            sessions,
+                            snap,
+                            home,
+                            &mut discovery::TranscriptReads::default(),
+                        )
+                        .as_deref()
+                        .is_none_or(is_transcript_busy)
+                });
+        }
+        let effective_adapter = resolved.exact();
         let has_collision = api::has_multi_adapter_id_collision(sessions, session_id);
         let turns = discovery::transcript_observation_for_adapter_from_sessions(
             session_id,
-            expected_adapter,
+            effective_adapter,
             sessions,
             snap,
             home,
             &mut discovery::TranscriptReads::default(),
         );
-        let codex_rollout = expected_adapter
+        let codex_rollout = effective_adapter
             .is_none_or(|adapter| {
                 fl_wire::identity::canonical_vendor_id(adapter)
                     .eq_ignore_ascii_case(codex_route::VENDOR_ID)
@@ -4142,7 +4336,7 @@ impl HubState {
             turns.as_deref(),
             codex_rollout,
             None,
-            expected_adapter,
+            effective_adapter,
             !has_collision,
         )
     }
@@ -5039,7 +5233,14 @@ mod tests {
             content: "done".into(),
             ..idle.clone()
         };
-        assert!(!state.is_session_busy_from_turns("canonical", &[idle, reply]));
+        assert!(!state.is_session_busy_for_prompt_for_adapter(
+            "canonical",
+            Some(&[idle, reply]),
+            None,
+            None,
+            Some(claude_route::VENDOR_ID),
+            true,
+        ));
     }
 
     #[test]
@@ -13507,7 +13708,14 @@ mod tests {
             let old = discovery::parse_jsonl_transcript(
                 "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"old\"}}\n",
             );
-            assert!(state.is_session_busy_from_turns(thread, &old));
+            assert!(state.is_session_busy_for_prompt_for_adapter(
+                thread,
+                Some(&old),
+                None,
+                None,
+                Some(codex_route::VENDOR_ID),
+                true,
+            ));
             let flight = || state.prompt_queues.lock().unwrap().in_flight[thread].clone();
             let before_flight = flight();
             assert!(!before_flight.unknown_overridden);
@@ -13643,7 +13851,14 @@ mod tests {
             ));
             assert!(!is_transcript_busy(&later));
             assert_eq!(
-                state.is_session_busy_from_turns(thread, &later),
+                state.is_session_busy_for_prompt_for_adapter(
+                    thread,
+                    Some(&later),
+                    None,
+                    None,
+                    Some(codex_route::VENDOR_ID),
+                    true,
+                ),
                 origin.is_none()
             );
         }
@@ -13660,7 +13875,14 @@ mod tests {
         let idle = discovery::parse_jsonl_transcript(
             "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"old\"}}\n",
         );
-        assert!(state.is_session_busy_from_turns(session, &idle));
+        assert!(state.is_session_busy_for_prompt_for_adapter(
+            session,
+            Some(&idle),
+            None,
+            None,
+            Some(codex_route::VENDOR_ID),
+            true,
+        ));
         state
             .prompt_queues
             .lock()
@@ -13669,7 +13891,14 @@ mod tests {
             .get_mut(session)
             .unwrap()
             .dispatched_at_ms -= 300_001;
-        assert!(!state.is_session_busy_from_turns(session, &idle));
+        assert!(!state.is_session_busy_for_prompt_for_adapter(
+            session,
+            Some(&idle),
+            None,
+            None,
+            Some(codex_route::VENDOR_ID),
+            true,
+        ));
     }
 
     #[test]
