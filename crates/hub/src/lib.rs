@@ -4300,7 +4300,16 @@ impl HubState {
             concrete_target_persona,
             foreign_pinned_native_ids,
         )?;
-        let owner_persona = item.item_owner_persona().map(str::to_owned);
+        let owner_persona = if item.empty_id_placeholder {
+            item.item_owner_persona().map(str::to_owned)
+        } else {
+            match concrete_target_persona {
+                ClaimConcretePersona::Resolved(live) => live.map(str::to_owned),
+                ClaimConcretePersona::FallbackToItem => {
+                    item.item_owner_persona().map(str::to_owned)
+                }
+            }
+        };
         let lane = FlightLane::for_placeholder(item.empty_id_placeholder);
         let origin = if item.empty_id_placeholder {
             FlightOrigin::placeholder(owner_persona)

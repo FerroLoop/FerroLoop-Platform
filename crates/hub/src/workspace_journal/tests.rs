@@ -17364,3 +17364,507 @@ fn resolution_766_transcript_isolation_and_case_insensitive_parity() {
         assert_eq!(concrete_usage.used_tokens, 42);
     }
 }
+
+#[test]
+fn check_766_renamed_concrete_drain_and_send_now_preserve_colliding_and_uncertain_placeholder_flight()
+ {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let write_routes = |hub: &HubState, entries: &[(&str, &str)]| {
+        let path = hub.route_files().primary();
+        let mut table = RouteTable::default();
+        for (name, id) in entries {
+            table.upsert_explicit_with_meta(
+                name,
+                VendorRoute::Muse {
+                    session_id: (*id).into(),
+                    cwd: hub.config.home_override.clone(),
+                    tmux_target: Some(format!("{name}:muse")),
+                    tmux_pane: Some("%9".into()),
+                },
+                stamp::now(),
+                Some(format!("muse:{name}")),
+                None,
+                false,
+            );
+        }
+        table.save(Some(&path)).unwrap();
+        crate::discovery::invalidate_route_discovery_cache();
+    };
+    let grown_transcript = concat!(
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"muse question\"}}\n",
+        "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"muse answer\"}}\n",
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"follow-up\"}}\n",
+        "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"done\"}}\n",
+    );
+
+    // Part A: Colliding `"muse-ada"` — concrete `ada` queues `p2` and `p3`, renames to `beta`
+    // (`"muse-ada"`), while fresh `ada` (`""`) holds an active unpinned placeholder flight with
+    // dispatch uncertainty. Both drain (`p2`) and Send Now (`p3`) must leave fresh `ada`'s
+    // placeholder flight intact (neither deleted nor merged into `beta`'s Concrete flight).
+    {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        let _d = api::stub_direct_delivery_success();
+        let _q = api::stub_queued_delivery_success();
+        api::reset_direct_delivery_calls();
+        api::reset_queued_delivery_calls();
+
+        write_routes(&hub, &[("ada", "muse-ada")]);
+        extra_write_idle_muse_transcript(tmp.path(), "muse-ada");
+        assert_eq!(post(&hub, "muse:ada", false, false)["delivered"], true);
+        let p2 = post(&hub, "muse:ada", false, false);
+        let p3 = post(&hub, "muse:ada", false, false);
+        assert_eq!(p2["queued"], true, "{p2}");
+        assert_eq!(p3["queued"], true, "{p3}");
+        let p3_id = p3["prompt_id"].as_str().unwrap().to_owned();
+        assert_eq!(hub.session_queue("muse-ada").len(), 2);
+        assert!(!hub.session_queue("muse-ada")[0].empty_id_placeholder);
+        assert_eq!(
+            hub.session_queue("muse-ada")[0].persona.as_deref(),
+            Some("ada")
+        );
+
+        write_routes(&hub, &[("beta", "muse-ada"), ("ada", "")]);
+        hub.mark_observed_prompt_dispatch(
+            "muse-ada",
+            Some("muse"),
+            None,
+            crate::ObservedPromptDispatch::Generic,
+            Some(crate::UnconfirmedOrigin::Direct),
+            crate::FlightOrigin::placeholder(Some("ada".into())),
+        );
+
+        let muse_ada_path =
+            ferrohost_muse_route_evidence::default_transcript_path(tmp.path(), "muse-ada");
+        fs::write(&muse_ada_path, grown_transcript).unwrap();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(
+            api::queued_delivery_calls(),
+            1,
+            "p2 must drain on colliding muse-ada"
+        );
+        {
+            let guard = hub.prompt_queues.lock().unwrap();
+            let ph = guard
+                .in_flight
+                .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Placeholder)
+                .expect(
+                    "draining beta's concrete row must NOT delete fresh ada's placeholder flight",
+                );
+            assert_eq!(ph.origin.owner_persona(), Some("ada"));
+            assert_eq!(ph.origin.placeholder_first_native(), None);
+            assert!(
+                ph.direct_unconfirmed.is_some(),
+                "fresh ada's uncertain placeholder flight must stay intact after drain"
+            );
+            let concrete = guard
+                .in_flight
+                .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Concrete)
+                .expect("beta must have its own Concrete flight after drain");
+            assert_eq!(concrete.origin.owner_persona(), Some("beta"));
+            assert!(
+                concrete.direct_unconfirmed.is_none(),
+                "beta's Concrete flight must NOT merge fresh ada's dispatch uncertainty on drain"
+            );
+        }
+
+        let send_now = handle_http_request(
+            &hub,
+            &extra_owner_req(
+                "POST",
+                &format!("/api/v1/sessions/muse:beta/queue/{p3_id}/send-now"),
+            )
+            .with_json_body(&json!({})),
+        );
+        assert_eq!(send_now.status, 200, "{:?}", send_now.json_value());
+        assert_eq!(api::queued_delivery_calls(), 2);
+        {
+            let guard = hub.prompt_queues.lock().unwrap();
+            let ph = guard
+                .in_flight
+                .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Placeholder)
+                .expect("Send Now on beta's concrete row must NOT delete fresh ada's placeholder flight");
+            assert_eq!(ph.origin.owner_persona(), Some("ada"));
+            assert_eq!(ph.origin.placeholder_first_native(), None);
+            assert!(
+                ph.direct_unconfirmed.is_some(),
+                "fresh ada's uncertain placeholder flight must stay intact after Send Now"
+            );
+            let concrete = guard
+                .in_flight
+                .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Concrete)
+                .expect("beta must have its own Concrete flight after Send Now");
+            assert_eq!(concrete.origin.owner_persona(), Some("beta"));
+            assert!(
+                concrete.direct_unconfirmed.is_none(),
+                "beta's Concrete flight must NOT merge fresh ada's dispatch uncertainty on Send Now"
+            );
+        }
+        let ada_queue = handle_http_request(
+            &hub,
+            &extra_owner_req("GET", "/api/v1/sessions/muse:ada/queue"),
+        )
+        .json_value()
+        .unwrap();
+        assert_eq!(ada_queue["is_busy"], true, "{ada_queue}");
+    }
+
+    // Part B: Non-colliding `OTHER` with dispatch uncertainty on fresh `ada` (`""`) — guard
+    // unwind, drain (`p2`), and Send Now (`p3`) on `beta` (`OTHER`) must all keep `owner_persona`
+    // as `beta` and leave fresh `ada`'s unpinned uncertain placeholder flight on `"muse-ada"` intact.
+    {
+        let tmp = private_dir();
+        let hub = state(&tmp);
+        let _d = api::stub_direct_delivery_success();
+        let _q = api::stub_queued_delivery_success();
+        api::reset_direct_delivery_calls();
+        api::reset_queued_delivery_calls();
+
+        write_routes(&hub, &[("ada", OTHER)]);
+        extra_write_idle_muse_transcript(tmp.path(), OTHER);
+        assert_eq!(post(&hub, "muse:ada", false, false)["delivered"], true);
+        let p2 = post(&hub, "muse:ada", false, false);
+        let p3 = post(&hub, "muse:ada", false, false);
+        assert_eq!(p2["queued"], true, "{p2}");
+        assert_eq!(p3["queued"], true, "{p3}");
+        let p2_id = p2["prompt_id"].as_str().unwrap().to_owned();
+        let p3_id = p3["prompt_id"].as_str().unwrap().to_owned();
+
+        write_routes(&hub, &[("beta", OTHER), ("ada", "")]);
+        hub.mark_observed_prompt_dispatch(
+            "muse-ada",
+            Some("muse"),
+            None,
+            crate::ObservedPromptDispatch::Generic,
+            Some(crate::UnconfirmedOrigin::Direct),
+            crate::FlightOrigin::placeholder(Some("ada".into())),
+        );
+
+        // Unfinished SessionDispatchGuard must record beta's live concrete persona, never historical ada.
+        hub.clear_session_in_flight_for_adapter_in_lane(
+            OTHER,
+            Some("muse"),
+            crate::FlightLane::Concrete,
+            Some("beta"),
+            false,
+        );
+        {
+            let (_item, guard_claim) = hub
+                .claim_queued_for_dispatch_with_siblings_for_persona(
+                    OTHER,
+                    OTHER,
+                    None,
+                    &[],
+                    Some("muse"),
+                    &p2_id,
+                    false,
+                    crate::ClaimConcretePersona::Resolved(Some("beta")),
+                    None,
+                )
+                .expect("claim must succeed on OTHER");
+            drop(guard_claim);
+        }
+        {
+            let mut guard = hub.prompt_queues.lock().unwrap();
+            let concrete = guard
+                .in_flight
+                .get_in_lane(OTHER, Some("muse"), crate::FlightLane::Concrete)
+                .expect("dropped guard must record Concrete flight on OTHER");
+            assert_eq!(concrete.origin.owner_persona(), Some("beta"));
+            let ph = guard
+                .in_flight
+                .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Placeholder)
+                .expect("guard unwind must leave fresh ada's placeholder flight intact");
+            assert_eq!(ph.origin.owner_persona(), Some("ada"));
+            assert!(ph.direct_unconfirmed.is_some());
+            // Reset p2 to Pending and restore concrete baseline for drain check.
+            let row = guard
+                .queues
+                .get_mut(OTHER)
+                .unwrap()
+                .iter_mut()
+                .find(|item| item.id == p2_id)
+                .unwrap();
+            row.delivery_state = crate::QueuedDeliveryState::Pending;
+            row.delivery_error = None;
+            assert!(guard.checkpoint());
+        }
+        hub.clear_session_in_flight_for_adapter_in_lane(
+            OTHER,
+            Some("muse"),
+            crate::FlightLane::Concrete,
+            Some("beta"),
+            false,
+        );
+
+        let other_path = ferrohost_muse_route_evidence::default_transcript_path(tmp.path(), OTHER);
+        fs::write(&other_path, grown_transcript).unwrap();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(api::queued_delivery_calls(), 1);
+        {
+            let guard = hub.prompt_queues.lock().unwrap();
+            let ph = guard
+                .in_flight
+                .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Placeholder)
+                .expect("drain on OTHER must NOT delete fresh ada's uncertain placeholder flight");
+            assert_eq!(ph.origin.owner_persona(), Some("ada"));
+            assert_eq!(ph.origin.placeholder_first_native(), None);
+            assert!(ph.direct_unconfirmed.is_some());
+            let concrete = guard
+                .in_flight
+                .get_in_lane(OTHER, Some("muse"), crate::FlightLane::Concrete)
+                .expect("beta must have its Concrete flight on OTHER");
+            assert_eq!(concrete.origin.owner_persona(), Some("beta"));
+            assert!(concrete.direct_unconfirmed.is_none());
+        }
+
+        let send_now = handle_http_request(
+            &hub,
+            &extra_owner_req(
+                "POST",
+                &format!("/api/v1/sessions/muse:beta/queue/{p3_id}/send-now"),
+            )
+            .with_json_body(&json!({})),
+        );
+        assert_eq!(send_now.status, 200, "{:?}", send_now.json_value());
+        assert_eq!(api::queued_delivery_calls(), 2);
+        {
+            let guard = hub.prompt_queues.lock().unwrap();
+            let ph = guard
+                .in_flight
+                .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Placeholder)
+                .expect(
+                    "Send Now on OTHER must NOT delete fresh ada's uncertain placeholder flight",
+                );
+            assert_eq!(ph.origin.owner_persona(), Some("ada"));
+            assert_eq!(ph.origin.placeholder_first_native(), None);
+            assert!(ph.direct_unconfirmed.is_some());
+            let concrete = guard
+                .in_flight
+                .get_in_lane(OTHER, Some("muse"), crate::FlightLane::Concrete)
+                .expect("beta must have its Concrete flight on OTHER after Send Now");
+            assert_eq!(concrete.origin.owner_persona(), Some("beta"));
+            assert!(concrete.direct_unconfirmed.is_none());
+        }
+    }
+}
+
+#[test]
+fn resolution_766_absent_concrete_route_drain_and_send_now_do_not_leak_placeholder_queue() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    let write_routes = |entries: &[(&str, &str)]| {
+        let path = hub.route_files().primary();
+        let mut table = RouteTable::default();
+        for (name, id) in entries {
+            table.upsert_explicit_with_meta(
+                name,
+                VendorRoute::Muse {
+                    session_id: (*id).into(),
+                    cwd: hub.config.home_override.clone(),
+                    tmux_target: Some(format!("{name}:muse")),
+                    tmux_pane: Some("%9".into()),
+                },
+                stamp::now(),
+                Some(format!("muse:{name}")),
+                None,
+                false,
+            );
+        }
+        table.save(Some(&path)).unwrap();
+        crate::discovery::invalidate_route_discovery_cache();
+    };
+    let drain_frames =
+        |rx: &mut tokio::sync::broadcast::Receiver<crate::HubWsFrame>| -> Vec<crate::HubWsFrame> {
+            let mut out = Vec::new();
+            while let Ok(frame) = rx.try_recv() {
+                out.push(frame);
+            }
+            out
+        };
+
+    let _d = api::stub_direct_delivery_success();
+    let _q = api::stub_queued_delivery_success();
+    api::reset_direct_delivery_calls();
+    api::reset_queued_delivery_calls();
+
+    // Concrete `ada` on colliding `"muse-ada"` delivers p1 and queues concrete p2, p3, p4.
+    write_routes(&[("ada", "muse-ada")]);
+    extra_write_idle_muse_transcript(tmp.path(), "muse-ada");
+    assert_eq!(post(&hub, "muse:ada", false, false)["delivered"], true);
+    let p2 = post(&hub, "muse:ada", false, false);
+    let p3 = post(&hub, "muse:ada", false, false);
+    let p4 = post(&hub, "muse:ada", false, false);
+    assert_eq!(p2["queued"], true, "{p2}");
+    assert_eq!(p3["queued"], true, "{p3}");
+    assert_eq!(p4["queued"], true, "{p4}");
+    let p2_id = p2["prompt_id"].as_str().unwrap().to_owned();
+    let p3_id = p3["prompt_id"].as_str().unwrap().to_owned();
+    let p4_id = p4["prompt_id"].as_str().unwrap().to_owned();
+
+    // Concrete route on `"muse-ada"` is now absent; fresh `ada` (`""`) owns the placeholder route,
+    // has an active unpinned placeholder flight, and queues a placeholder row `ada_ph` on `"muse-ada"`.
+    write_routes(&[("ada", "")]);
+    assert_eq!(post(&hub, "muse:ada", false, false)["delivered"], true);
+    let ada_ph = post(&hub, "muse:ada", false, false);
+    assert_eq!(ada_ph["queued"], true, "{ada_ph}");
+    let ada_ph_id = ada_ph["prompt_id"].as_str().unwrap().to_owned();
+
+    let mut frames = hub.subscribe();
+    let muse_ada_path =
+        ferrohost_muse_route_evidence::default_transcript_path(tmp.path(), "muse-ada");
+    let grown = concat!(
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"muse question\"}}\n",
+        "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"muse answer\"}}\n",
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"turn 2\"}}\n",
+        "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"done 2\"}}\n",
+    );
+    fs::write(&muse_ada_path, grown).unwrap();
+    api::drain_ready_session_queues(&hub);
+
+    let drain_ws = drain_frames(&mut frames);
+    assert!(
+        drain_ws.iter().any(|f| f.event == "queue_updated"),
+        "expected queue_updated WS frame for concrete p2 drain: {drain_ws:?}"
+    );
+    for frame in &drain_ws {
+        assert!(
+            frame.data["queue"].to_string().contains(&p2_id)
+                && frame.data["queue"].to_string().contains(&p3_id),
+            "concrete drain WS frame must include concrete rows p2/p3: {frame:?}"
+        );
+        assert!(
+            !frame.data.to_string().contains(&ada_ph_id),
+            "absent concrete route drain WS frame must NOT leak fresh ada's placeholder row: {frame:?}"
+        );
+    }
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        let ph = guard
+            .in_flight
+            .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Placeholder)
+            .expect("absent concrete route drain must NOT delete fresh ada's placeholder flight");
+        assert_eq!(ph.origin.owner_persona(), Some("ada"));
+        assert_eq!(ph.origin.placeholder_first_native(), None);
+    }
+
+    // Bare concrete Send Now on `"muse-ada"` with absent concrete route must also exclude `ada_ph`
+    // from HTTP response and WS broadcasts while preserving fresh `ada`'s placeholder flight.
+    let send_now = handle_http_request(
+        &hub,
+        &extra_owner_req(
+            "POST",
+            &format!("/api/v1/sessions/muse-ada/queue/{p3_id}/send-now"),
+        )
+        .with_json_body(&json!({})),
+    );
+    assert_eq!(send_now.status, 200, "{:?}", send_now.json_value());
+    let send_now_body = send_now.json_value().unwrap();
+    assert!(
+        send_now_body["queue"].to_string().contains(&p4_id),
+        "Send Now response must include remaining concrete row p4: {send_now_body}"
+    );
+    assert!(
+        !send_now_body["queue"].to_string().contains(&ada_ph_id),
+        "absent concrete route Send Now response must NOT leak fresh ada's placeholder row: {send_now_body}"
+    );
+    let send_now_ws = drain_frames(&mut frames);
+    assert!(
+        send_now_ws.iter().any(|f| f.event == "queue_updated"),
+        "expected queue_updated WS frame for concrete p3 Send Now: {send_now_ws:?}"
+    );
+    for frame in &send_now_ws {
+        assert!(
+            frame.data["queue"].to_string().contains(&p4_id),
+            "Send Now WS frame must include remaining concrete row p4: {frame:?}"
+        );
+        assert!(
+            !frame.data.to_string().contains(&ada_ph_id),
+            "absent concrete route Send Now WS frame must NOT leak fresh ada's placeholder row: {frame:?}"
+        );
+    }
+
+    // Even when a concrete drain/Send Now records an unconfirmed Concrete flight and emits both
+    // `prompt_sent` and `queue_updated` while the concrete route is absent, its flight origin
+    // must stay `owner_persona = None` (never historical `ada`), exclude `ada_ph` from all
+    // payloads, and leave fresh `ada`'s unpinned placeholder flight intact.
+    let _err = api::stub_queued_delivery_error("transport failed");
+    api::drain_ready_session_queues(&hub);
+    let drain_err_ws = drain_frames(&mut frames);
+    assert!(
+        drain_err_ws
+            .iter()
+            .any(|f| f.event == "prompt_sent" && f.data["prompt_id"] == p2_id),
+        "expected prompt_sent WS frame for concrete p2 unconfirmed drain: {drain_err_ws:?}"
+    );
+    assert!(
+        drain_err_ws.iter().any(|f| f.event == "queue_updated"),
+        "expected queue_updated WS frame for concrete p2 unconfirmed drain: {drain_err_ws:?}"
+    );
+    for frame in &drain_err_ws {
+        assert!(
+            frame.data["queue"].to_string().contains(&p3_id),
+            "unconfirmed concrete drain WS frame must include concrete row p3: {frame:?}"
+        );
+        assert!(
+            !frame.data.to_string().contains(&ada_ph_id),
+            "absent concrete route unconfirmed drain WS frame must NOT leak fresh ada's placeholder row: {frame:?}"
+        );
+    }
+    let send_now_err = handle_http_request(
+        &hub,
+        &extra_owner_req(
+            "POST",
+            &format!("/api/v1/sessions/muse-ada/queue/{p4_id}/send-now"),
+        )
+        .with_json_body(&json!({})),
+    );
+    assert_eq!(send_now_err.status, 200, "{:?}", send_now_err.json_value());
+    let send_now_err_body = send_now_err.json_value().unwrap();
+    assert!(
+        send_now_err_body["queue"].to_string().contains(&p3_id),
+        "absent concrete route unconfirmed Send Now response must include concrete row p3: {send_now_err_body}"
+    );
+    assert!(
+        !send_now_err_body["queue"].to_string().contains(&ada_ph_id),
+        "absent concrete route unconfirmed Send Now response must NOT leak fresh ada's placeholder row: {send_now_err_body}"
+    );
+    let send_now_err_ws = drain_frames(&mut frames);
+    assert!(
+        send_now_err_ws
+            .iter()
+            .any(|f| f.event == "prompt_sent" && f.data["prompt_id"] == p4_id),
+        "expected prompt_sent WS frame for concrete p4 Send Now: {send_now_err_ws:?}"
+    );
+    assert!(
+        send_now_err_ws.iter().any(|f| f.event == "queue_updated"),
+        "expected queue_updated WS frame for concrete p4 Send Now: {send_now_err_ws:?}"
+    );
+    for frame in &send_now_err_ws {
+        assert!(
+            frame.data["queue"].to_string().contains(&p3_id),
+            "absent concrete route unconfirmed Send Now WS frame must include concrete row p3: {frame:?}"
+        );
+        assert!(
+            !frame.data.to_string().contains(&ada_ph_id),
+            "absent concrete route unconfirmed Send Now WS frame must NOT leak fresh ada's placeholder row: {frame:?}"
+        );
+    }
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        let ph = guard
+            .in_flight
+            .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Placeholder)
+            .expect(
+                "absent concrete route Send Now must NOT delete fresh ada's placeholder flight",
+            );
+        assert_eq!(ph.origin.owner_persona(), Some("ada"));
+        assert_eq!(ph.origin.placeholder_first_native(), None);
+        let concrete = guard
+            .in_flight
+            .get_in_lane("muse-ada", Some("muse"), crate::FlightLane::Concrete)
+            .expect("unconfirmed Send Now must record Concrete flight on muse-ada");
+        assert_eq!(concrete.origin.owner_persona(), None);
+    }
+}
