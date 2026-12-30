@@ -76,4 +76,57 @@ fn hosted_config_validation_preserves_normalization_and_effective_scopes() {
             reason: "invalid Codex reasoning effort `high effort`".into(),
         }),
     );
+
+    let antigravity = fl_vendor_adapter_compat::default_vendor_host_adapter_registry()
+        .lookup("antigravity")
+        .expect("antigravity host adapter");
+    assert_config(
+        antigravity
+            .validate_config(Some("gemini-helium-xhigh"), None)
+            .unwrap(),
+        Some("gemini-helium-xhigh"),
+        None,
+        "next_launch",
+    );
+    assert_config(
+        antigravity
+            .validate_config(Some("gemini-helium"), Some(" XHigh "))
+            .unwrap(),
+        Some("gemini-helium-xhigh"),
+        Some("xhigh"),
+        "next_launch",
+    );
+    assert_config(
+        antigravity
+            .validate_config(Some("gemini-pro-orchestrator-neon"), None)
+            .unwrap(),
+        Some("gemini-pro-orchestrator-neon"),
+        None,
+        "next_launch",
+    );
+    assert!(
+        antigravity
+            .validate_config(Some("gemini-helium-xhigh-medium"), None)
+            .is_err()
+    );
+    assert!(
+        antigravity
+            .validate_config(Some("gemini-pro-orchestrator-neon"), Some("high"))
+            .is_err()
+    );
+    assert!(
+        antigravity
+            .validate_config(Some("gemini-pro-orchestrator-neon-high"), None)
+            .is_err()
+    );
+    assert!(
+        antigravity
+            .validate_config(Some("gemini-pro-orchestrator-neon-high"), Some("high"))
+            .is_err()
+    );
+    assert!(
+        antigravity
+            .validate_config(Some("gemini-pro-orchestrator-xhigh"), None)
+            .is_err()
+    );
 }

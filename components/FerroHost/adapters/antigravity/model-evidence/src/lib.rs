@@ -6,8 +6,8 @@ mod model;
 pub mod quota;
 
 pub use model::{
-    DEFAULT_EFFORT, EFFORTS, MEDIUM_ONLY_MODEL, agy_cli_model_id, is_effort,
-    split_agy_thinking_suffix,
+    DEFAULT_EFFORT, EFFORTS, MEDIUM_ONLY_MODEL, UNSUFFIXED_MODELS, agy_cli_model_id,
+    has_double_thinking_suffix, is_effort, is_unsuffixed_model, split_agy_thinking_suffix,
 };
 
 /// The caller's installed catalog, consulted when normalizing native model labels.
@@ -170,6 +170,12 @@ fn normalize_agy_settings_model_target(raw: &str, catalog_ids: CatalogIds<'_>) -
         return None;
     }
     if target.contains('(') || target.contains(')') {
+        if target.eq_ignore_ascii_case("Orchestrator (Neon)") {
+            return Some("gemini-pro-orchestrator-neon".to_owned());
+        }
+        if target.eq_ignore_ascii_case("Orchestrator (Carbon)") {
+            return Some("gemini-pro-orchestrator".to_owned());
+        }
         let (prefix, paren) = target.split_once('(')?;
         let prefix = prefix.trim();
         if prefix.is_empty() || prefix.contains('(') || prefix.contains(')') {
@@ -180,7 +186,7 @@ fn normalize_agy_settings_model_target(raw: &str, catalog_ids: CatalogIds<'_>) -
             return None;
         }
         let level = level_raw.trim().to_ascii_lowercase();
-        if !matches!(level.as_str(), "low" | "medium" | "high") {
+        if !is_effort(&level) {
             return None;
         }
         let base = normalize_agy_base_model_name(prefix, catalog_ids);
@@ -404,6 +410,27 @@ fn match_agy_config_model(
             .then(|| first_level.clone())
             .flatten();
         return Some((first_base.clone(), unambiguous_level));
+    }
+    if !wanted.starts_with("MODEL_") {
+        let direct_label_matches: Vec<(String, Option<String>)> = config
+            .models
+            .iter()
+            .filter(|entry| {
+                entry
+                    .label
+                    .as_deref()
+                    .is_some_and(|label| label.eq_ignore_ascii_case(wanted))
+            })
+            .map(|entry| split_agy_thinking_suffix(&entry.model_id))
+            .collect();
+        if let Some((first_base, first_level)) = direct_label_matches.first() {
+            let unambiguous_level = direct_label_matches
+                .iter()
+                .all(|(base, level)| base == first_base && level == first_level)
+                .then(|| first_level.clone())
+                .flatten();
+            return Some((first_base.clone(), unambiguous_level));
+        }
     }
     if !wanted.starts_with("MODEL_")
         && let Some(wanted_norm) = normalize_agy_settings_model_target(wanted, catalog_ids)

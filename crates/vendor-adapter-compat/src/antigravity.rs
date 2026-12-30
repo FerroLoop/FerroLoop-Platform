@@ -1,10 +1,13 @@
 use ferrohost_adapter_antigravity::AntigravityCatalogAdapter as NativeCatalog;
 use fl_core::permissions::Vendor;
-use fl_core::vendor_adapter::{Adapter, AdapterDescriptor, Catalog, VendorCatalog};
+use fl_core::vendor_adapter::{
+    Adapter, AdapterDescriptor, Catalog, CatalogContext, Provenance, VendorAdapterError,
+    VendorCatalog,
+};
 
 use crate::catalog_common::{permission_modes_for, presets_for};
 
-/// The native built-in catalog with FerroLoop's permission postures and presets.
+/// The native Antigravity catalog with FerroLoop's permission postures and presets.
 #[derive(Debug)]
 pub(crate) struct AntigravityCatalogAdapter;
 
@@ -20,9 +23,17 @@ impl Catalog for AntigravityCatalogAdapter {
     }
 
     fn built_in(&self) -> VendorCatalog {
-        let mut catalog = NativeCatalog.built_in();
-        catalog.permission_modes = permission_modes_for(Vendor::Antigravity);
-        catalog.permission_presets = presets_for(Vendor::Antigravity);
-        catalog
+        with_permissions(NativeCatalog.built_in())
     }
+
+    fn catalog(&self, context: &CatalogContext<'_>) -> Result<VendorCatalog, VendorAdapterError> {
+        NativeCatalog.catalog(context).map(with_permissions)
+    }
+}
+
+fn with_permissions(mut catalog: VendorCatalog) -> VendorCatalog {
+    catalog.permission_modes = permission_modes_for(Vendor::Antigravity);
+    catalog.permission_presets = presets_for(Vendor::Antigravity);
+    catalog.permission_source = Provenance::built_in();
+    catalog
 }

@@ -430,7 +430,10 @@ pub(crate) fn remote_control_enabled() -> bool {
     parse_remote_control_env(std::env::var("FL_WIRE_REMOTE_CONTROL").ok().as_deref())
 }
 
-/// Antigravity can opt out independently. An unset override inherits the global setting.
+/// Antigravity Remote Control is opt-in (default off) because passing `--remote-control` with
+/// `--prompt-interactive` on a fresh `agy 1.6.5` launch races conversation creation and drops
+/// startup hydration. Set `FL_ANTIGRAVITY_REMOTE_CONTROL=1` to opt in while global
+/// `FL_WIRE_REMOTE_CONTROL` is enabled.
 pub(crate) fn remote_control_for_vendor(vendor: &str) -> bool {
     remote_control_enabled()
         && (canonical_vendor_id(vendor) != ANTIGRAVITY_VENDOR_ID
@@ -440,13 +443,12 @@ pub(crate) fn remote_control_for_vendor(vendor: &str) -> bool {
 fn antigravity_remote_control_enabled() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_ANTIGRAVITY_REMOTE_CONTROL.with(std::cell::Cell::get) {
-        return on.unwrap_or(true);
+        return on.unwrap_or(false);
     }
-    parse_remote_control_env(
-        std::env::var("FL_ANTIGRAVITY_REMOTE_CONTROL")
-            .ok()
-            .as_deref(),
-    )
+    match std::env::var("FL_ANTIGRAVITY_REMOTE_CONTROL").ok() {
+        Some(raw) if !raw.trim().is_empty() => parse_remote_control_env(Some(&raw)),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -15382,7 +15384,7 @@ mod tests {
     #[test]
     fn antigravity_launch_maps_the_model_to_an_effort_suffixed_id() {
         let want = |model: &[&str]| {
-            let mut args = vec!["--mode", "auto", "--remote-control"];
+            let mut args = vec!["--mode", "auto"];
             args.extend_from_slice(model);
             args.extend(["--prompt-interactive", "hello"]);
             strings(&args)

@@ -82,8 +82,12 @@ use crate::{HttpRequest, HttpResponse, HubState};
 
 const ROUTE: &str = "/api/v1/vendors";
 
-/// The longest a request waits for an adapter call, and the deadline each call gets.
+/// The longest a request waits for an adapter call before returning built-in or cached data.
 pub(crate) const REQUEST_WAIT: Duration = Duration::from_secs(1);
+
+/// The deadline given to a background adapter call so slower live CLI probes (such as
+/// `agy --no-server models`, ~1.7 s) can finish while HTTP requests stay bounded by [`REQUEST_WAIT`].
+pub(crate) const CALL_DEADLINE: Duration = Duration::from_secs(10);
 
 /// After a failed adapter call, the Hub does not call that vendor's adapter again for this long.
 pub(crate) const ERROR_BACKOFF: Duration = Duration::from_secs(30);
@@ -620,6 +624,8 @@ pub(crate) struct CatalogCache {
     entries: Mutex<BTreeMap<String, Entry>>,
     /// How long a request waits for an adapter call; [`REQUEST_WAIT`] outside tests.
     wait: Duration,
+    /// The deadline each background adapter call receives; [`CALL_DEADLINE`] outside tests.
+    call_deadline: Duration,
     /// Starts the thread of an adapter call; [`spawn_thread`] outside tests.
     spawn: SpawnFn,
 }
@@ -635,6 +641,7 @@ impl CatalogCache {
         Self {
             entries: Mutex::new(BTreeMap::new()),
             wait,
+            call_deadline: wait.max(CALL_DEADLINE),
             spawn: spawn_thread,
         }
     }
@@ -764,7 +771,7 @@ impl CatalogCache {
         let cache = Arc::clone(self);
         let mine = Arc::clone(&flight);
         let key = key.to_string();
-        let deadline = self.wait;
+        let deadline = self.call_deadline;
         let name = format!("catalog-{key}");
         (self.spawn)(
             name,

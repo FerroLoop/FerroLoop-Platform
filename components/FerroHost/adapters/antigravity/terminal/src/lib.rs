@@ -1,7 +1,8 @@
 //! Native terminal launch and startup prompt behavior for the Antigravity CLI.
 
 use ferrohost_antigravity_model_evidence::{
-    DEFAULT_EFFORT, MEDIUM_ONLY_MODEL, agy_cli_model_id, is_effort, split_agy_thinking_suffix,
+    DEFAULT_EFFORT, MEDIUM_ONLY_MODEL, agy_cli_model_id, has_double_thinking_suffix, is_effort,
+    is_unsuffixed_model, split_agy_thinking_suffix,
 };
 use ferrohost_antigravity_route_evidence::{AGY_BINARY, VENDOR_ID};
 use ferrohost_contracts::argv::{is_plain_model_id, positional_prompt_argument};
@@ -99,13 +100,14 @@ pub fn workspace_trust_prompt(viewport: &str, cwd: &str) -> WorkspaceTrustPrompt
 
 fn is_native_status_footer(row: &str) -> bool {
     let mut fields = row.split(" · ");
-    let (Some(mode), Some(model), Some(effort), None) =
+    let (Some(mode), Some(model), effort, None) =
         (fields.next(), fields.next(), fields.next(), fields.next())
     else {
         return false;
     };
     matches!(mode, "default" | "accept-edits" | "auto" | "plan")
-        && is_effort(effort)
+        && effort.is_none_or(is_effort)
+        && !model.is_empty()
         && model.len() <= 64
         && model == model.trim()
         && model.starts_with(|c: char| c.is_ascii_alphanumeric())
@@ -138,7 +140,7 @@ impl Launch for AntigravityTerminalAdapter {
         let level = level.trim().to_ascii_lowercase();
         if !is_effort(&level) {
             return Err(format!(
-                "antigravity supports thinking_level low, medium or high, not `{level}`"
+                "antigravity supports thinking_level low, medium, high or xhigh, not `{level}`"
             ));
         }
         let Some(model) = model.map(str::trim).filter(|model| !model.is_empty()) else {
@@ -147,7 +149,13 @@ impl Launch for AntigravityTerminalAdapter {
                     .to_owned(),
             );
         };
-        let (base, _) = split_agy_thinking_suffix(&model.to_ascii_lowercase());
+        let lower = model.to_ascii_lowercase();
+        let (base, _) = split_agy_thinking_suffix(&lower);
+        if is_unsuffixed_model(&base) {
+            return Err(format!(
+                "model {base} does not accept a thinking_level; omit it"
+            ));
+        }
         if base == MEDIUM_ONLY_MODEL && level != DEFAULT_EFFORT {
             return Err(format!(
                 "model {MEDIUM_ONLY_MODEL} only runs at thinking_level {DEFAULT_EFFORT}, not `{level}`"
@@ -208,25 +216,70 @@ impl AntigravityTerminalAdapter {
         permission_args: Vec<String>,
         remote_control: bool,
     ) -> LaunchSpec {
+        let resolved = terminal_model(model, thinking_level);
+        self.launch_options_with_resolved_model(
+            binary,
+            resolved.as_deref(),
+            permission_args,
+            remote_control,
+        )
+    }
+
+    /// Build launch options with an already validated native CLI model ID passed verbatim.
+    pub fn launch_options_with_resolved_model(
+        &self,
+        binary: String,
+        resolved_model: Option<&str>,
+        permission_args: Vec<String>,
+        remote_control: bool,
+    ) -> LaunchSpec {
         let mut argv = vec![binary];
         argv.extend(permission_args);
         if remote_control {
             argv.extend(self.remote_control_args());
         }
-        if let Some(model) = terminal_model(model, thinking_level) {
-            argv.extend(["--model".to_owned(), model]);
+        if let Some(model) = resolved_model.filter(|id| is_plain_model_id(id)) {
+            argv.extend(["--model".to_owned(), model.to_owned()]);
         }
         LaunchSpec {
             argv,
             env: Vec::new(),
         }
     }
+
+    /// Build a fresh interactive launch spec with an already validated native CLI model ID.
+    pub fn build_launch_spec_with_resolved_model(
+        &self,
+        binary: String,
+        resolved_model: Option<&str>,
+        prompt: &str,
+        permission_args: Vec<String>,
+        remote_control: bool,
+    ) -> LaunchSpec {
+        let mut spec = self.launch_options_with_resolved_model(
+            binary,
+            resolved_model,
+            permission_args,
+            remote_control,
+        );
+        spec.argv.push("--prompt-interactive".to_owned());
+        spec.argv.push(positional_prompt_argument(prompt));
+        spec
+    }
 }
 
 fn terminal_model(model: Option<&str>, thinking_level: Option<&str>) -> Option<String> {
-    model
-        .map(|model| agy_cli_model_id(model, thinking_level))
-        .filter(|id| is_plain_model_id(id))
+    let raw = model?.trim();
+    if !is_plain_model_id(raw) || raw.ends_with('-') || has_double_thinking_suffix(raw) {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    let (base, existing_effort) = split_agy_thinking_suffix(&lower);
+    if is_unsuffixed_model(&base) && existing_effort.is_some() {
+        return None;
+    }
+    let resolved = agy_cli_model_id(raw, thinking_level);
+    is_plain_model_id(&resolved).then_some(resolved)
 }
 
 #[cfg(test)]
@@ -316,9 +369,21 @@ mod tests {
         );
         let carbon = format!("{native}accept-edits · Gemini Carbon · low\n");
         let alternate = format!("{native}plan · Claude Sonnet 4.6 (Thinking) · high\n");
+        let xhigh = format!("{native}auto · Gemini Neon · xhigh\n");
+        let helium_xhigh = format!("{native}accept-edits · Gemini Helium · xhigh\n");
+        let orchestrator = format!("{native}auto · Orchestrator (Neon)\n");
         assert_eq!(workspace_trust_prompt(&carbon, cwd), ConfirmExactWorkspace);
         assert_eq!(
             workspace_trust_prompt(&alternate, cwd),
+            ConfirmExactWorkspace
+        );
+        assert_eq!(workspace_trust_prompt(&xhigh, cwd), ConfirmExactWorkspace);
+        assert_eq!(
+            workspace_trust_prompt(&helium_xhigh, cwd),
+            ConfirmExactWorkspace
+        );
+        assert_eq!(
+            workspace_trust_prompt(&orchestrator, cwd),
             ConfirmExactWorkspace
         );
         assert_eq!(workspace_trust_prompt(native, cwd), Waiting);
@@ -330,6 +395,8 @@ mod tests {
         for screen in [
             format!("{native}unknown · Gemini Carbon · low\n"),
             format!("{native}accept-edits · > Yes, run command · low\n"),
+            format!("{native}accept-edits · > Yes, run command\n"),
+            format!("{native}accept-edits · \n"),
             format!("{native}accept-edits · Gemini Carbon · unexpected\n"),
             format!("{native}accept-edits · Gemini Carbon · low · Run command\n"),
             format!("{carbon}Unexpected permission request\n"),
@@ -374,8 +441,17 @@ mod tests {
     #[test]
     fn launch_accepts_an_empty_permission_list_and_omits_nonplain_models() {
         let adapter = AntigravityTerminalAdapter;
-        for model in [None, Some(""), Some(" --help "), Some("gemini[1m]")] {
-            assert_eq!(adapter.normalize_model(model), None);
+        for model in [
+            None,
+            Some(""),
+            Some(" --help "),
+            Some("gemini[1m]"),
+            Some("gemini-helium-xhigh-medium"),
+            Some("gemini-helium-"),
+            Some("gemini-pro-orchestrator-neon-high"),
+            Some("gemini-pro-orchestrator-xhigh"),
+        ] {
+            assert_eq!(adapter.normalize_model(model), None, "{model:?}");
             let spec = adapter.build_launch_spec(
                 "/home/fixture/.local/bin/agy".to_owned(),
                 model,
@@ -394,6 +470,35 @@ mod tests {
             );
             assert!(spec.env.is_empty());
         }
+        assert_eq!(
+            adapter
+                .normalize_model(Some("gemini-helium-xhigh"))
+                .as_deref(),
+            Some("gemini-helium-xhigh")
+        );
+        assert_eq!(
+            adapter
+                .normalize_model(Some("gemini-pro-orchestrator-neon"))
+                .as_deref(),
+            Some("gemini-pro-orchestrator-neon")
+        );
+        let verbatim = adapter.build_launch_spec_with_resolved_model(
+            "/home/fixture/.local/bin/agy".to_owned(),
+            Some("future-cli-unsuffixed-model"),
+            "hydrate",
+            vec![],
+            false,
+        );
+        assert_eq!(
+            verbatim.argv,
+            [
+                "/home/fixture/.local/bin/agy",
+                "--model",
+                "future-cli-unsuffixed-model",
+                "--prompt-interactive",
+                "hydrate",
+            ]
+        );
     }
 
     #[test]
@@ -402,13 +507,39 @@ mod tests {
         assert_eq!(
             adapter.check_thinking_level(None, " UNKNOWN "),
             Err(
-                "antigravity supports thinking_level low, medium or high, not `unknown`".to_owned()
+                "antigravity supports thinking_level low, medium, high or xhigh, not `unknown`"
+                    .to_owned()
             )
+        );
+        assert_eq!(
+            adapter.check_thinking_level(Some("gemini-helium"), " XHigh "),
+            Ok(())
         );
         assert_eq!(
             adapter.check_thinking_level(Some(" "), "high"),
             Err(
                 "antigravity applies thinking_level only through the model id: pass a model too"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            adapter.check_thinking_level(Some("gemini-pro-orchestrator-neon"), "high"),
+            Err(
+                "model gemini-pro-orchestrator-neon does not accept a thinking_level; omit it"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            adapter.check_thinking_level(Some("gemini-pro-orchestrator-neon-high"), "high"),
+            Err(
+                "model gemini-pro-orchestrator-neon does not accept a thinking_level; omit it"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            adapter.check_thinking_level(Some("gemini-pro-orchestrator-low"), "medium"),
+            Err(
+                "model gemini-pro-orchestrator does not accept a thinking_level; omit it"
                     .to_owned()
             )
         );

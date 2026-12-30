@@ -293,7 +293,7 @@ fn count(args: &[String], token: &str) -> usize {
 #[test]
 fn antigravity_remote_control_inherits_and_respects_the_global_switch() {
     for (global, antigravity, expected) in [
-        (true, None, true),
+        (true, None, false),
         (true, Some(true), true),
         (true, Some(false), false),
         (false, None, false),
@@ -315,7 +315,7 @@ fn antigravity_remote_control_inherits_and_respects_the_global_switch() {
 fn antigravity_remote_control_off_reaches_launch_restart_and_remodel() {
     let fx = Fixture::new();
     let _remote = TestRemoteControl::set(true);
-    let _antigravity = TestAntigravityRemoteControl::set(Some(false));
+    let _antigravity = TestAntigravityRemoteControl::set(None);
     let _registries = Registries::install(true);
     let store = MemStore::default();
     let fake = FakeRuntime::default();
@@ -324,10 +324,12 @@ fn antigravity_remote_control_off_reaches_launch_restart_and_remodel() {
         spin_up(&store, &env, &req(persona, vendor), "owner", Caller::Owner).unwrap()
     };
 
+    // Unset FL_ANTIGRAVITY_REMOTE_CONTROL defaults to off, and fresh hosted `--prompt-interactive`
+    // launches also omit `--remote-control` even when explicitly opted in.
     let antigravity = {
-        let _inherited = TestAntigravityRemoteControl::set(None);
+        let _opted_in = TestAntigravityRemoteControl::set(Some(true));
         let outcome = launch("ada", "antigravity");
-        assert_eq!(count(&last_argv(&fake), "--remote-control"), 1);
+        assert!(!last_argv(&fake).iter().any(|arg| arg == "--remote-control"));
         outcome
     };
     launch("ada-lovelace", "antigravity");

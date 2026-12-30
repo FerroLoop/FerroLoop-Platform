@@ -1027,28 +1027,34 @@ fn muse_accepts_its_eight_reasoning_effort_tiers_and_refuses_unknown_levels() {
 }
 
 #[test]
-fn antigravity_accepts_only_low_medium_high_and_needs_a_model() {
-    for level in ["low", "medium", "HIGH"] {
+fn antigravity_accepts_only_low_medium_high_xhigh_and_needs_a_model() {
+    for level in ["low", "medium", "HIGH", "xhigh", " XHigh "] {
         let r = SpinUpRequest {
-            model: Some("gemini-3-pro".into()),
+            model: Some("gemini-helium".into()),
             thinking_level: Some(level.into()),
             ..req("ada", "antigravity")
         };
         assert!(r.validate().is_ok(), "{level}");
     }
     let max = SpinUpRequest {
-        model: Some("gemini-3-pro".into()),
+        model: Some("gemini-helium".into()),
         thinking_level: Some("max".into()),
         ..req("ada", "antigravity")
     };
     let err = max.validate().unwrap_err().to_string();
-    assert!(err.contains("low, medium or high"), "{err}");
+    assert!(err.contains("low, medium, high or xhigh"), "{err}");
     let no_model = SpinUpRequest {
         thinking_level: Some("high".into()),
         ..req("ada", "antigravity")
     };
     let err = no_model.validate().unwrap_err().to_string();
     assert!(err.contains("pass a model"), "{err}");
+    let orch_high = SpinUpRequest {
+        model: Some("gemini-pro-orchestrator-neon".into()),
+        thinking_level: Some("high".into()),
+        ..req("ada", "antigravity")
+    };
+    assert!(orch_high.validate().is_err());
     let oss_high = SpinUpRequest {
         model: Some("gpt-oss-120b".into()),
         thinking_level: Some("high".into()),
@@ -1118,4 +1124,150 @@ fn restart_after_a_model_only_switch_relaunches_without_the_stale_effort() {
         "{argv:?}"
     );
     assert!(!argv.iter().any(|a| a == "--effort"), "{argv:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn antigravity_hosted_spin_up_restart_and_remodel_preserve_xhigh_and_reject_bad_models() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let store = MemStore::default();
+    let home = TempDir::new().unwrap();
+    let bin = home.path().join(".local/bin/agy");
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    std::fs::write(
+        &bin,
+        "#!/bin/sh\n\
+         if [ \"$1\" = --version ]; then\n\
+           echo 1.6.4\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = --no-server ] && [ \"$2\" = models ]; then\n\
+           printf 'gemini-helium-xhigh\\tGemini Helium (XHigh)\\n'\n\
+           printf 'gemini-helium-medium\\tGemini Helium (Medium)\\n'\n\
+           printf 'gemini-4-carbon-high\\tGemini Carbon (High)\\n'\n\
+           printf 'gemini-pro-orchestrator-neon\\tOrchestrator (Neon)\\n'\n\
+           printf 'future-cli-unsuffixed\\tFuture CLI Model\\n'\n\
+           exit 0\n\
+         fi\n\
+         exit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    struct RestoreHostAdapters(Option<fl_core::VendorHostAdapterRegistry>);
+    impl Drop for RestoreHostAdapters {
+        fn drop(&mut self) {
+            TEST_HOST_ADAPTER_REGISTRY.replace(self.0.take());
+        }
+    }
+    let _host_adapters = RestoreHostAdapters(TEST_HOST_ADAPTER_REGISTRY.replace(Some(
+        fl_vendor_adapter_compat::default_vendor_host_adapter_registry(),
+    )));
+    let _remote = TestRemoteControl::set(true);
+    let _agy_remote = TestAntigravityRemoteControl::set(None);
+    let fake = FakeRuntime::default();
+    let env = env_with(&home, &fake, &ProvisionedKeys);
+
+    // 1. Reject malformed and unavailable model IDs visibly before spawning.
+    for (bad_model, bad_effort) in [
+        ("gemini-helium-xhigh-medium", None),
+        ("gemini-4-carbon-xhigh", None),
+        ("gemini-4-carbon", Some("xhigh")),
+        ("nonexistent-model-high", None),
+        ("future-cli-unsuffixed", Some("high")),
+    ] {
+        let bad_req = SpinUpRequest {
+            model: Some(bad_model.into()),
+            thinking_level: bad_effort.map(str::to_owned),
+            ..req("keira", "antigravity")
+        };
+        let err = spin_up(&store, &env, &bad_req, "owner", Caller::Owner).unwrap_err();
+        assert!(
+            matches!(err, LifecycleError::Invalid(_)),
+            "expected Invalid for ({bad_model}, {bad_effort:?}), got {err:?}"
+        );
+        assert!(
+            fake.launches.borrow().is_empty(),
+            "rejected model must not spawn: ({bad_model}, {bad_effort:?})"
+        );
+    }
+
+    // 2. Spin-up with `gemini-helium-xhigh` preserves the native ID and omits `--remote-control`.
+    let xhigh_req = SpinUpRequest {
+        model: Some("gemini-helium-xhigh".into()),
+        ..req("keira", "antigravity")
+    };
+    let spun = spin_up(&store, &env, &xhigh_req, "owner", Caller::Owner).unwrap();
+    {
+        let launches = fake.launches.borrow();
+        let argv = &launches.last().unwrap().1.as_ref().unwrap().argv;
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--model", "gemini-helium-xhigh"]),
+            "{argv:?}"
+        );
+        assert!(
+            !argv.iter().any(|arg| arg == "--remote-control"),
+            "{argv:?}"
+        );
+        assert!(
+            argv.iter().any(|arg| arg == "--prompt-interactive"),
+            "{argv:?}"
+        );
+    }
+
+    // 3. Restart on a bound conversation preserves `gemini-helium-xhigh` intact.
+    #[cfg(target_os = "linux")]
+    {
+        fake.live.borrow_mut().clear();
+        interactive_resume::fixture::bind(&store, &spun.session_id);
+        restart_hosted_session(&store, &env, &spun.session_id, "owner").unwrap();
+        let launches = fake.launches.borrow();
+        let argv = &launches.last().unwrap().1.as_ref().unwrap().argv;
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--model", "gemini-helium-xhigh"]),
+            "{argv:?}"
+        );
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--conversation", interactive_resume::fixture::NATIVE_ID]),
+            "{argv:?}"
+        );
+        assert!(
+            !argv.iter().any(|arg| arg == "--remote-control"),
+            "{argv:?}"
+        );
+    }
+
+    // 4. Remodel to a CLI-discovered unsuffixed model preserves it verbatim without `-medium`.
+    let target = SessionTarget::resolve(&store, &spun.session_id, None).unwrap();
+    let remodel_req = RemodelRequest {
+        vendor: "antigravity".into(),
+        model: Some("future-cli-unsuffixed".into()),
+        mode: Some("execute".into()),
+        ..RemodelRequest::default()
+    };
+    remodel_session(
+        &store,
+        &env,
+        &target,
+        &remodel_req,
+        "owner",
+        Caller::Owner,
+        |_| {},
+    )
+    .unwrap();
+    let launches = fake.launches.borrow();
+    let argv = &launches.last().unwrap().1.as_ref().unwrap().argv;
+    assert!(
+        argv.windows(2)
+            .any(|w| w == ["--model", "future-cli-unsuffixed"]),
+        "{argv:?}"
+    );
+    assert!(
+        !argv.iter().any(|arg| arg == "--remote-control"),
+        "{argv:?}"
+    );
 }
