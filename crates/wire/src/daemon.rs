@@ -1801,7 +1801,7 @@ fn recognised_payload_suffix(payload: Option<&'static str>) -> String {
 enum AwaitingDaemonAnnouncement {
     #[default]
     None,
-    ObserversOnly,
+    ObserversAndPeers,
     Complete,
 }
 
@@ -5885,7 +5885,7 @@ where
                                     announcement: if subscriber_cutoff.is_some() {
                                         AwaitingDaemonAnnouncement::Complete
                                     } else {
-                                        AwaitingDaemonAnnouncement::ObserversOnly
+                                        AwaitingDaemonAnnouncement::ObserversAndPeers
                                     },
                                     awaiting_marker_pending: defer_group,
                                     queued_at: Some(now.clone()),
@@ -7750,7 +7750,7 @@ where
                     AwaitingDaemonAnnouncement::None => {
                         Some(MessageAudience::SubscribedBefore(subscriber_cutoff))
                     }
-                    AwaitingDaemonAnnouncement::ObserversOnly => {
+                    AwaitingDaemonAnnouncement::ObserversAndPeers => {
                         Some(MessageAudience::RecipientsBefore(subscriber_cutoff))
                     }
                     AwaitingDaemonAnnouncement::Complete => None,
@@ -7781,15 +7781,16 @@ where
                 self.admit_pending_receipts(&msg, &pending_receipts);
 
                 if let Some(audience) = audience {
-                    let observers_already_notified =
+                    let retrying_local_announcement =
                         matches!(&audience, MessageAudience::RecipientsBefore(_));
-                    if observers_already_notified {
+                    if retrying_local_announcement {
                         for receipt in &pending_receipts {
                             self.reset_composer_occupied_reprobe(&receipt.recipient_name, &now);
                         }
                     }
                     self.notify_subscribers_message_scoped(&msg, &pending_receipts, audience);
-                    if !observers_already_notified || msg.to.is_direct() {
+                    // A live send already published the envelope with its available proof.
+                    if !retrying_local_announcement {
                         self.broadcast_to_peers(
                             None,
                             &PeerFrame::Publish {
@@ -22477,7 +22478,8 @@ printf '%s\n' "$3" >> '{}'
             let recipient = subscribe(Some("held".into()));
             let observer = subscribe(None);
             let (tx, peer) = std::sync::mpsc::channel();
-            inner.register_peer("observer".into(), tx, 0);
+            let peer_id = inner.register_peer("observer".into(), tx, 0);
+            let downstream = rig();
             inner
                 .store
                 .fail_next_registry_snapshot
@@ -22487,7 +22489,7 @@ printf '%s\n' "$3" >> '{}'
             let (response, _) = inner.handle_local_request(LocalRequest::Send {
                 args: mail("held", "live direct retry"),
             });
-            let LocalResponse::Sent { message, receipts } = response else {
+            let LocalResponse::Sent { message, .. } = response else {
                 panic!("direct send was not accepted: {response:?}");
             };
             assert!(recipient.try_recv().is_err());
@@ -22495,14 +22497,27 @@ printf '%s\n' "$3" >> '{}'
                 observer.try_recv(),
                 Ok(LocalEvent::Message { message: observed }) if observed.id == message.id
             ));
+            let initial = peer.try_recv().unwrap();
             assert!(matches!(
-                peer.try_recv(),
-                Ok(PeerFrame::Publish {
+                &initial,
+                PeerFrame::Publish {
                     message: announced,
                     direct_delivery_proof: Some(DirectDeliveryProof::Ambiguous),
                     ..
-                }) if announced.id == message.id
+                } if announced.id == message.id
             ));
+            downstream
+                .inner
+                .process_incoming_peer_frame(downstream.sender, initial)
+                .unwrap();
+            assert!(
+                downstream
+                    .inner
+                    .store
+                    .wire_peer_inbox_only_messages(&[&message.id])
+                    .unwrap()
+                    .contains(&message.id)
+            );
             assert!(inner.fail_next_worker_spawn.load(Ordering::SeqCst));
 
             if retire_before_drain {
@@ -22517,23 +22532,66 @@ printf '%s\n' "$3" >> '{}'
             assert!(observer.try_recv().is_err());
             if retire_before_drain {
                 assert!(recipient.try_recv().is_err());
-                assert!(peer.try_recv().is_err());
                 assert!(inner.fail_next_worker_spawn.load(Ordering::SeqCst));
             } else {
                 assert!(matches!(
                     recipient.try_recv(),
                     Ok(LocalEvent::Message { message: observed }) if observed.id == message.id
                 ));
-                assert!(matches!(
-                    peer.try_recv(),
-                    Ok(PeerFrame::Publish {
-                        message: announced,
-                        direct_delivery_proof: Some(DirectDeliveryProof::Unattempted(proof)),
-                        ..
-                    }) if announced.id == message.id && *proof == receipts[0]
-                ));
                 assert!(!inner.fail_next_worker_spawn.load(Ordering::SeqCst));
             }
+            for frame in peer.try_iter() {
+                downstream
+                    .inner
+                    .process_incoming_peer_frame(downstream.sender, frame)
+                    .unwrap();
+            }
+
+            // Commit another message while the peer is disconnected, then replay
+            // the suffix using the receiving daemon's actual advertised cursors.
+            inner.unregister_peer(peer_id);
+            downstream.inner.unregister_peer(downstream.sender);
+            let (missed, _) = inner
+                .store
+                .send_wire(mail("held", "missed while disconnected"))
+                .unwrap();
+            let (messages, receipts, registry) =
+                lock(&downstream.inner.peer_sync_cursors)["peer-a"];
+            let (peer_id, frames, _live) = inner
+                .register_peer_with_catchup(
+                    crate::peer::PeerHandshakeOutcome {
+                        remote_node_id: "downstream".into(),
+                        remote_host: "host".into(),
+                        remote_last_msg_seq: messages,
+                        remote_last_rcpt_seq: receipts,
+                        remote_last_agent_seq: registry,
+                    },
+                    0,
+                )
+                .unwrap();
+            let (tx, _incoming) = mpsc::channel();
+            let sender = downstream
+                .inner
+                .register_peer("peer-a".into(), tx, receipts);
+            for frame in frames {
+                downstream
+                    .inner
+                    .process_incoming_peer_frame(sender, frame)
+                    .unwrap();
+            }
+            assert!(
+                downstream
+                    .inner
+                    .store
+                    .get_wire_message(&missed.id)
+                    .unwrap()
+                    .is_some(),
+                "catch-up skipped the later message after advertised cursor {messages}"
+            );
+            assert_eq!(messages, 1);
+            assert_eq!(lock(&downstream.inner.peer_sync_cursors)["peer-a"].0, 2);
+            downstream.inner.unregister_peer(sender);
+            inner.unregister_peer(peer_id);
         }
     }
 
@@ -22560,6 +22618,8 @@ printf '%s\n' "$3" >> '{}'
             };
             let recipient = subscribe(Some("held".into()));
             let observer = subscribe(None);
+            let (tx, peer) = mpsc::channel();
+            inner.register_peer("observer".into(), tx, 0);
             let args = SendWireArgs {
                 to: WireAddress::All,
                 at: At::from_unix_millis(1),
@@ -22580,6 +22640,10 @@ printf '%s\n' "$3" >> '{}'
                 panic!("group send was not accepted: {response:?}");
             };
             assert_eq!(receipts.len(), 1);
+            assert_eq!(
+                published_ids(&peer).as_slice(),
+                std::slice::from_ref(&message.id)
+            );
             assert!(recipient.try_recv().is_err());
             assert!(matches!(
                 observer.try_recv(),
@@ -22607,6 +22671,7 @@ printf '%s\n' "$3" >> '{}'
 
             assert!(admission(before));
             assert!(observer.try_recv().is_err());
+            assert!(published_ids(&peer).is_empty());
             if retire_before_drain {
                 assert!(recipient.try_recv().is_err());
                 assert!(inner.fail_next_worker_spawn.load(Ordering::SeqCst));
