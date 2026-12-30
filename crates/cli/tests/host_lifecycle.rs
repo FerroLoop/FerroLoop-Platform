@@ -194,17 +194,11 @@ impl Fixture {
             retry_busy_persona,
         )
     }
-    fn owner_lifecycle(
-        &self,
-        mut command: Command,
-        path: &str,
-        request: Value,
-        expected_status: u16,
-        retry_busy_persona: Option<&str>,
-    ) -> Value {
-        let token = "private-host-fixture-owner-token";
+    const OWNER_TOKEN: &str = "private-host-fixture-owner-token";
+
+    fn owner_hub(&self, mut command: Command) -> (FixtureHub, String, ureq::Agent) {
         let token_file = self.root.path().join("owner.token");
-        std::fs::write(&token_file, token).unwrap();
+        std::fs::write(&token_file, Self::OWNER_TOKEN).unwrap();
         std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
         let mut hub = FixtureHub::spawn(
             command
@@ -228,6 +222,18 @@ impl Fixture {
             .http_status_as_error(false)
             .build()
             .new_agent();
+        (hub, url.to_owned(), agent)
+    }
+    fn owner_lifecycle(
+        &self,
+        command: Command,
+        path: &str,
+        request: Value,
+        expected_status: u16,
+        retry_busy_persona: Option<&str>,
+    ) -> Value {
+        let (_hub, url, agent) = self.owner_hub(command);
+        let token = Self::OWNER_TOKEN;
         let busy_error = retry_busy_persona
             .map(|persona| format!("lifecycle operation for `{persona}` is in progress"));
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2964,3 +2970,7 @@ exec /bin/cat
 #[cfg(target_os = "linux")]
 #[path = "host_lifecycle/hosted_supervisor.rs"]
 mod hosted_supervisor;
+
+#[cfg(target_os = "linux")]
+#[path = "host_lifecycle/native_menu.rs"]
+mod native_menu;
