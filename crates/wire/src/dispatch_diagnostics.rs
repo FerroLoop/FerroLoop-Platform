@@ -484,6 +484,9 @@ pub(crate) struct DispatchReport {
     pub(crate) queue_guard_deferred: Option<DeliveryReceipt>,
     /// Exact Antigravity control state refused native delivery before any submission.
     pub(crate) native_control_inbox_only: bool,
+    pub(crate) recipient_assignment_inbox_only: bool,
+    pub(crate) assignment_check_deferred: bool,
+    pub(crate) assignment_eligible_receipt_id: Option<Iri>,
     pub(crate) rechecking_queue_guard: bool,
     pub(crate) waiting_for_hosted_registration: bool,
     /// This pass was admitted as a first local direct delivery, without requiring a hosted route.

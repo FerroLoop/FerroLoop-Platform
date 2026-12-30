@@ -46,6 +46,10 @@ use fl_wire::identity::{
     hosted_codex_assistant_binding, parse_hosted_identity, resolve_claude_key_path,
     resolve_persona_with_source, scan_transcript_for_persona,
 };
+use fl_wire::recipient_backlog::{
+    RecipientBacklog, acknowledge_inbox_receipt, collect_recipient_backlog, list_inbox_for_ack,
+    select_exact_receipt,
+};
 use serde_json::{Value, json};
 
 use crate::cmd::agent::{now_at, preserve_on_replace, resolve_agent};
@@ -152,6 +156,9 @@ pub enum WireCmd {
         message_ids: Vec<String>,
         #[arg(long = "for")]
         for_agent: Option<String>,
+        /// Select this physical inbox receipt for a single message.
+        #[arg(long, conflicts_with = "for_agent")]
+        recipient_id: Option<Iri>,
         #[arg(long)]
         json: bool,
     },
@@ -1497,6 +1504,10 @@ pub fn execute_read(
         }
     }
     let store = env.open_for_scope(Some(&StateScope::Workspace))?;
+    let _assignments = (ack && filter.recipient.is_some())
+        .then(|| RegistryAuthorityGuard::acquire(&store, false))
+        .transpose()
+        .map_err(|error| error.to_string())?;
     read_from_workspace(&store, filter, ack)
 }
 
@@ -1505,23 +1516,24 @@ fn read_from_workspace(
     filter: WireFilter,
     ack: bool,
 ) -> Result<Vec<WireInboxItem>, String> {
-    let mut items = store.list_wire_inbox(&filter).map_err(|e| e.to_string())?;
-    if ack && let Some(ref rec) = filter.recipient {
+    let mut items = if ack && filter.recipient.is_some() {
+        let mut items = list_inbox_for_ack(store, &filter).map_err(|error| error.to_string())?;
         let now = now_at();
         for item in &mut items {
-            if item.receipt.status != DeliveryStatus::Acked
-                && let Ok(Some(updated)) = store.update_wire_receipt(
-                    &item.message.id,
-                    rec,
-                    DeliveryStatus::Acked,
-                    false,
-                    now.clone(),
-                )
-            {
-                item.receipt = updated;
+            if matches!(
+                item.receipt.status,
+                DeliveryStatus::Pending | DeliveryStatus::Delivered
+            ) {
+                item.receipt = acknowledge_inbox_receipt(store, &item.receipt, now.clone())
+                    .map_err(|error| error.to_string())?;
             }
         }
-    }
+        items
+    } else {
+        store
+            .list_wire_inbox(&filter)
+            .map_err(|error| error.to_string())?
+    };
     fl_wire::hosted_recovery_notice::attach_to_local_inbox(store, &filter, &mut items);
     Ok(items)
 }
@@ -1553,6 +1565,44 @@ pub fn execute_ack(
         }
     }
     Ok(out)
+}
+
+fn execute_ack_exact(
+    env: &StateEnv<'_>,
+    message_id: MessageId,
+    recipient_id: Iri,
+) -> Result<Vec<DeliveryReceipt>, String> {
+    let sock = resolve_socket_path(env, None);
+    match LocalClient::connect(&sock, DEFAULT_LOCAL_RPC_TIMEOUT) {
+        Ok(mut client) => {
+            return match client.request(&LocalRequest::AckExact {
+                message_id,
+                recipient_id,
+            })? {
+                LocalResponse::Acked { receipts } => Ok(receipts),
+                other => Err(format!("unexpected daemon response: {other:?}")),
+            };
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) => {}
+        Err(error) => {
+            return Err(format!(
+                "cannot connect to the selected Wire daemon: {error}"
+            ));
+        }
+    }
+    let store = env.open_for_scope(Some(&StateScope::Workspace))?;
+    let receipts = store
+        .list_wire_receipts(&message_id)
+        .map_err(|error| error.to_string())?;
+    let receipt = select_exact_receipt(&receipts, &message_id, &recipient_id)
+        .map_err(|error| error.to_string())?;
+    acknowledge_inbox_receipt(&store, receipt, now_at())
+        .map(|receipt| vec![receipt])
+        .map_err(|error| error.to_string())
 }
 
 pub fn execute_reply(
@@ -1901,14 +1951,25 @@ pub fn run(env: &StateEnv<'_>, cmd: WireCmd) -> Result<i32, (i32, String)> {
         WireCmd::Ack {
             message_ids,
             for_agent,
+            recipient_id,
             json,
         } => {
-            let recipient = resolve_caller(env, for_agent.as_deref(), None);
-            let mut ids = Vec::with_capacity(message_ids.len());
-            for raw in &message_ids {
-                ids.push(parse_message_id(raw).map_err(|e| (1, e))?);
+            let receipts = if let Some(recipient_id) = recipient_id {
+                let [message_id] = message_ids.as_slice() else {
+                    return Err((1, "--recipient-id requires exactly one message ID".into()));
+                };
+                let message_id = parse_message_id(message_id).map_err(|e| (1, e))?;
+                execute_ack_exact(env, message_id, recipient_id)
+            } else {
+                let recipient = resolve_caller(env, for_agent.as_deref(), None);
+                let ids = message_ids
+                    .iter()
+                    .map(|raw| parse_message_id(raw))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| (1, e))?;
+                execute_ack(env, ids, recipient)
             }
-            let receipts = execute_ack(env, ids, recipient).map_err(|e| (1, e))?;
+            .map_err(|e| (1, e))?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&receipts).unwrap());
             } else {
@@ -2056,16 +2117,16 @@ pub fn run(env: &StateEnv<'_>, cmd: WireCmd) -> Result<i32, (i32, String)> {
         }
         WireCmd::Status { json } => {
             let sock = resolve_socket_path(env, None);
-            if let Ok(mut client) = LocalClient::connect(&sock, DEFAULT_LOCAL_RPC_TIMEOUT)
-                && let Ok(LocalResponse::Status(st)) = client.request(&LocalRequest::Status {
-                    include_codex_queues: true,
-                })
+            if let Ok((st, backlog)) =
+                LocalClient::status_with_recipient_backlog(&sock, DEFAULT_LOCAL_RPC_TIMEOUT)
             {
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&st).unwrap());
+                    let mut payload = serde_json::to_value(&st).unwrap();
+                    insert_recipient_backlog(&mut payload, backlog.as_deref());
+                    println!("{}", serde_json::to_string_pretty(&payload).unwrap());
                 } else {
                     println!(
-                        "daemon=active\tnode={}\thost={}\tsocket={}\tpeers={}\troutes={}\t{}{}{}{}",
+                        "daemon=active\tnode={}\thost={}\tsocket={}\tpeers={}\troutes={}\t{}{}{}{}{}",
                         st.node_id,
                         st.host,
                         st.socket_path.display(),
@@ -2075,6 +2136,7 @@ pub fn run(env: &StateEnv<'_>, cmd: WireCmd) -> Result<i32, (i32, String)> {
                         registration_diagnostics_summary(&st.registration_diagnostics),
                         pending_recipients_summary(&st.pending_recipients),
                         codex_queues_summary(&st.codex_queues),
+                        recipient_backlog_summary(backlog.as_deref()),
                     );
                 }
                 return Ok(0);
@@ -2084,6 +2146,9 @@ pub fn run(env: &StateEnv<'_>, cmd: WireCmd) -> Result<i32, (i32, String)> {
             let route_entries: Vec<_> = routes.entries.values().cloned().collect();
             let now = now_at();
             let store = env.open_for_scope(Some(&StateScope::Workspace)).ok();
+            let backlog = store
+                .as_ref()
+                .and_then(|store| collect_recipient_backlog(store).ok());
             let mut pending_recipients = store
                 .as_ref()
                 .map(|s| fl_wire::daemon::collect_pending_recipient_summaries(s, &now))
@@ -2117,15 +2182,17 @@ pub fn run(env: &StateEnv<'_>, cmd: WireCmd) -> Result<i32, (i32, String)> {
                 if !codex_queues.is_empty() {
                     payload["codex_queues"] = serde_json::to_value(&codex_queues).unwrap();
                 }
+                insert_recipient_backlog(&mut payload, backlog.as_deref());
                 println!("{}", serde_json::to_string_pretty(&payload).unwrap());
             } else {
                 println!(
-                    "daemon=inactive\tsocket={}\troutes={}\tdispatch_diagnostics=unavailable{}{}{}",
+                    "daemon=inactive\tsocket={}\troutes={}\tdispatch_diagnostics=unavailable{}{}{}{}",
                     sock.display(),
                     route_entries.len(),
                     registration_diagnostics_summary(&routes.registration_diagnostics),
                     pending_recipients_summary(&pending_recipients),
                     codex_queues_summary(&codex_queues),
+                    recipient_backlog_summary(backlog.as_deref()),
                 );
             }
             Ok(0)
@@ -2725,6 +2792,7 @@ pub fn run_agent_msg(env: &StateEnv<'_>, cli: AgentMsgCli) -> Result<i32, (i32, 
             WireCmd::Ack {
                 message_ids: vec![message_id],
                 for_agent: from,
+                recipient_id: None,
                 json: false,
             },
         ),
@@ -3372,6 +3440,7 @@ pub fn inbox_item_to_json(item: &WireInboxItem) -> Value {
         "sender": item.message.sender_name,
         "to": item.message.to,
         "recipient": item.receipt.recipient_name,
+        "recipient_id": item.receipt.recipient_id,
         "kind": item.message.kind,
         "urgency": item.message.urgency,
         "durable": item.message.durable,
@@ -3490,6 +3559,37 @@ fn registration_diagnostics_summary(diagnostics: &[RouteRegistrationDiagnostic])
     } else {
         String::new()
     }
+}
+
+fn insert_recipient_backlog(payload: &mut Value, backlog: Option<&[RecipientBacklog]>) {
+    match backlog {
+        Some([]) => {}
+        Some(rows) => payload["recipient_backlog"] = json!(rows),
+        None => payload["recipient_backlog"] = Value::Null,
+    }
+}
+
+fn recipient_backlog_summary(backlog: Option<&[RecipientBacklog]>) -> String {
+    let Some(rows) = backlog else {
+        return "\trecipient_backlog=unavailable".into();
+    };
+    if rows.is_empty() {
+        return String::new();
+    }
+    let formatted = rows
+        .iter()
+        .map(|row| {
+            format!(
+                "{}({}:durable={},transient={})",
+                sanitize_status_inline(&row.recipient),
+                row.assignment.as_str(),
+                row.durable_count,
+                row.transient_count,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("\trecipient_backlog={formatted}")
 }
 
 fn pending_recipients_summary(pending: &[fl_wire::daemon::RecipientPendingSummary]) -> String {
@@ -3825,6 +3925,137 @@ pub(crate) mod tests {
                 .id,
             sent.id
         );
+    }
+
+    #[test]
+    fn offline_read_ack_preserves_a_prior_durable_reply() {
+        let rig = HookRig::new(Some("ada"));
+        let env = StateEnv {
+            explicit_db: Some(&rig.db),
+            default_store: &rig.db,
+            cfg: &rig.cfg,
+            cwd: rig.dir.path(),
+        };
+        let store = env.open_for_scope(Some(&StateScope::Workspace)).unwrap();
+        let at = At::from_unix_millis;
+        let register = |replace, timestamp| {
+            store
+                .register_agent(RegisterAgentArgs {
+                    display_name: "bob".into(),
+                    email: None,
+                    project: "fixture".into(),
+                    role: AgentRole::Assistant,
+                    extra_areas: vec![],
+                    create_area: true,
+                    replace,
+                    at: at(timestamp),
+                    by: "test".into(),
+                })
+                .unwrap()
+        };
+        let bob = register(false, 1);
+        let (ask, _) = store
+            .send_wire(SendWireArgs {
+                sender_name: "bob".into(),
+                to: WireAddress::AgentName("ada".into()),
+                kind: MessageKind::Ask,
+                at: at(2),
+                ..test_send_args()
+            })
+            .unwrap();
+        let (reply, original) = store
+            .send_wire_awaiting_daemon(SendWireArgs {
+                kind: MessageKind::Reply,
+                reply_to: Some(ask.id),
+                at: at(3),
+                ..test_send_args()
+            })
+            .unwrap();
+        store.retire_agent(&bob.id, at(4), "test").unwrap();
+        let filter = WireFilter {
+            recipient: Some("bob".into()),
+            unread_only: true,
+            ..Default::default()
+        };
+        assert!(
+            read_from_workspace(&store, filter.clone(), true)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(register(true, 5).id, bob.id);
+        let (fresh, _) = store
+            .send_wire_awaiting_daemon(SendWireArgs {
+                at: at(6),
+                ..test_send_args()
+            })
+            .unwrap();
+
+        let acked = read_from_workspace(&store, filter.clone(), true).unwrap();
+        assert_eq!(acked.len(), 1);
+        assert_eq!(acked[0].message.id, fresh.id);
+        assert_eq!(acked[0].receipt.status, DeliveryStatus::Acked);
+        let remaining = read_from_workspace(&store, filter, false).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].message, reply);
+        assert!(remaining[0].message.durable);
+        assert_eq!(remaining[0].receipt, original[0]);
+
+        let recipient_id = bob.id.0;
+        assert_eq!(
+            inbox_item_to_json(&remaining[0])["recipient_id"],
+            recipient_id.as_str()
+        );
+        let alias = fl_core::ferrowire::fallback_agent_iri("bob");
+        let error = execute_ack_exact(&env, reply.id.clone(), alias.clone()).unwrap_err();
+        assert!(error.contains(alias.as_str()), "{error}");
+        assert_eq!(store.list_wire_receipts(&reply.id).unwrap(), original);
+        let acked = execute_ack_exact(&env, reply.id.clone(), recipient_id.clone()).unwrap();
+        assert_eq!(acked.len(), 1);
+        assert_eq!(acked[0].status, DeliveryStatus::Acked);
+        assert_eq!(acked[0].attempts, 0);
+        assert_eq!(acked[0].recipient_id, recipient_id);
+        assert_eq!(
+            execute_ack_exact(&env, reply.id, recipient_id).unwrap(),
+            acked
+        );
+    }
+
+    #[test]
+    fn wire_ack_exact_rejects_for_and_multiple_message_ids() {
+        #[derive(Parser)]
+        struct WireTestCli {
+            #[command(subcommand)]
+            cmd: WireCmd,
+        }
+
+        let id = "00000000-0000-7000-8000-000000000001";
+        let recipient = "urn:fl:agent:bob";
+        let parsed = WireTestCli::try_parse_from([
+            "fl-wire",
+            "ack",
+            id,
+            "--recipient-id",
+            recipient,
+            "--for",
+            "bob",
+        ]);
+        assert_eq!(
+            parsed.err().unwrap().kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
+
+        let rig = HookRig::new(Some("ada"));
+        let env = StateEnv {
+            explicit_db: Some(&rig.db),
+            default_store: &rig.db,
+            cfg: &rig.cfg,
+            cwd: rig.dir.path(),
+        };
+        let cli =
+            WireTestCli::try_parse_from(["fl-wire", "ack", id, id, "--recipient-id", recipient])
+                .unwrap();
+        let error = run(&env, cli.cmd).unwrap_err();
+        assert!(error.1.contains("exactly one"), "{error:?}");
     }
 
     #[test]
