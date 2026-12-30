@@ -11219,6 +11219,13 @@ fn handle_post_session_prompt(
             false,
         )
     });
+    if let Some(native_first) = codex_evidence.observed_first_native.as_deref() {
+        state.pin_matching_placeholders_to_native_session(
+            expected_adapter.as_deref().or(intended_vendor.as_deref()),
+            target_persona.as_deref(),
+            native_first,
+        );
+    }
     if let Err(OperatorPromptError::CodexClaimDeferred { thread }) = &delivery_res {
         if payload.send_now {
             claim.finish();

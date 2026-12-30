@@ -3581,15 +3581,36 @@ impl HubState {
                 );
             }
         }
-        let mut owns_direct_park_reservation = false;
-        if !force && let Some(binding) = &input.claude_binding {
-            if !guard.has_room(canonical) {
+        if !force && input.claude_binding.is_some() && !guard.has_room(canonical) {
+            return Some(DirectPromptDecision::QueueRefused(
+                DirectQueueRefusal::Full {
+                    refused_drafts_hold_room: guard.refused_drafts_hold_room(canonical),
+                },
+            ));
+        }
+        let canonical_trimmed = canonical.trim();
+        if !input.empty_id_placeholder
+            && is_concrete_native_target_with_route_proof(
+                effective_adapter_ref,
+                input.persona.as_deref(),
+                canonical_trimmed,
+                confirmed_concrete_route,
+            )
+        {
+            let pinned = guard.pin_matching_placeholders_in_memory(
+                effective_adapter_ref,
+                input.persona.as_deref(),
+                canonical_trimmed,
+            );
+            if !pinned.is_empty() && !guard.checkpoint() {
+                guard.rollback_pinned_placeholders(pinned);
                 return Some(DirectPromptDecision::QueueRefused(
-                    DirectQueueRefusal::Full {
-                        refused_drafts_hold_room: guard.refused_drafts_hold_room(canonical),
-                    },
+                    DirectQueueRefusal::Unavailable,
                 ));
             }
+        }
+        let mut owns_direct_park_reservation = false;
+        if !force && let Some(binding) = &input.claude_binding {
             let admission_seq = guard.next_admission_seq();
             guard.direct_park_reservations.insert(
                 canonical.into(),

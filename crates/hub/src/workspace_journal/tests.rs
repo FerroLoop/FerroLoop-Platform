@@ -10953,13 +10953,38 @@ fn scope_766_unscoped_unconfirmed_delete_preserves_named_adapter_unwind_flight()
     table.save(Some(&path)).unwrap();
     crate::discovery::invalidate_route_discovery_cache();
 
-    // Record a grok named-adapter unwind flight on colliding bare key "lyra",
-    // plus an unscoped Unconfirmed row on "lyra".
+    // Sub-case A: (Some("grok"), None) — a grok named-adapter unwind flight on colliding bare
+    // key "lyra" with unwind_queue_keys ACTUALLY populated and no remaining grok
+    // Sending|Unconfirmed item (so unresolved == false and remove_queued_prompt genuinely hits
+    // the adapter_matches guard).
     hub.mark_session_in_flight_from_observation_for_adapter("lyra", None, Some("grok"));
-    let unscoped_id = {
+    let (grok_temp_id, unscoped_id) = {
         let mut guard = hub.prompt_queues.lock().unwrap();
-        let seq = guard.next_admission_seq();
-        let mut item = guard.make_item(
+        let seq1 = guard.next_admission_seq();
+        let mut grok_item = guard.make_item(
+            "lyra",
+            crate::DirectPromptInput {
+                queue_target: None,
+                claude_terminal: false,
+                claude_binding: None,
+                intended_vendor: Some("grok".into()),
+                empty_id_placeholder: false,
+                pinned_native_session: true,
+                intended_codex_thread_id: None,
+                codex_registration: None,
+                persona: Some("spark".into()),
+                prompt: "grok unconfirmed".into(),
+                effective_body: "grok unconfirmed".into(),
+                by: "owner".into(),
+                attachments: vec![],
+            },
+            seq1,
+        );
+        grok_item.delivery_state = crate::QueuedDeliveryState::Unconfirmed;
+        let grok_id = grok_item.id.clone();
+
+        let seq2 = guard.next_admission_seq();
+        let mut unscoped_item = guard.make_item(
             "lyra",
             crate::DirectPromptInput {
                 queue_target: None,
@@ -10976,21 +11001,52 @@ fn scope_766_unscoped_unconfirmed_delete_preserves_named_adapter_unwind_flight()
                 by: "peer-agent".into(),
                 attachments: vec![],
             },
-            seq,
+            seq2,
         );
-        assert!(item.item_adapter().is_none());
-        item.delivery_state = crate::QueuedDeliveryState::Unconfirmed;
-        let id = item.id.clone();
-        guard.queues.entry("lyra".into()).or_default().push(item);
+        assert!(unscoped_item.item_adapter().is_none());
+        unscoped_item.delivery_state = crate::QueuedDeliveryState::Unconfirmed;
+        let unscoped_id = unscoped_item.id.clone();
+
+        let queue = guard.queues.entry("lyra".into()).or_default();
+        queue.push(grok_item);
+        queue.push(unscoped_item);
         assert!(guard.checkpoint());
-        id
+        (grok_id, unscoped_id)
     };
-    hub.associate_unconfirmed_queue_for_adapter(
-        "lyra",
-        "lyra",
-        "grok-unconfirmed-id",
-        Some("grok"),
-    );
+    hub.associate_unconfirmed_queue_for_adapter("lyra", "lyra", &grok_temp_id, Some("grok"));
+    // Remove the temporary grok Unconfirmed item directly so no grok Sending|Unconfirmed row
+    // remains (unresolved == false) while unwind_queue_keys remains Some(("lyra", "lyra")).
+    {
+        let mut guard = hub.prompt_queues.lock().unwrap();
+        guard
+            .queues
+            .get_mut("lyra")
+            .unwrap()
+            .retain(|item| item.id != grok_temp_id);
+        assert!(guard.checkpoint());
+        let flight = guard
+            .in_flight
+            .get_exact(&("lyra".to_owned(), Some("grok".to_owned())))
+            .expect("grok unwind flight must exist before DELETE");
+        assert!(flight.require_observed_completion);
+        assert_eq!(
+            flight.unwind_queue_keys,
+            Some(("lyra".to_owned(), "lyra".to_owned())),
+            "grok flight must carry real unwind_queue_keys before DELETE"
+        );
+        assert!(
+            !guard.queues["lyra"].iter().any(|item| {
+                item.item_adapter()
+                    .is_some_and(|adapter| adapter.eq_ignore_ascii_case("grok"))
+                    && matches!(
+                        item.delivery_state,
+                        crate::QueuedDeliveryState::Sending
+                            | crate::QueuedDeliveryState::Unconfirmed
+                    )
+            }),
+            "no grok Sending|Unconfirmed item may remain before DELETE"
+        );
+    }
 
     // Deleting the unscoped Unconfirmed row via bare colliding key "lyra" must NEVER
     // clear grok:spark's named-adapter unwind flight on "lyra".
@@ -11003,14 +11059,153 @@ fn scope_766_unscoped_unconfirmed_delete_preserves_named_adapter_unwind_flight()
     );
     assert_eq!(del.status, 200, "{:?}", del.json_value());
     assert!(
-        hub.prompt_queues
-            .lock()
-            .unwrap()
+        hub.session_queue("lyra").is_empty(),
+        "deleting the unscoped row leaves queue empty (unresolved == false)"
+    );
+    {
+        let guard = hub.prompt_queues.lock().unwrap();
+        let flight = guard
             .in_flight
             .get_exact(&("lyra".to_owned(), Some("grok".to_owned())))
-            .is_some(),
-        "deleting an unscoped Unconfirmed row must NEVER clear a named-adapter unwind flight"
+            .expect(
+                "deleting an unscoped Unconfirmed row must NEVER clear a named-adapter unwind flight",
+            );
+        assert!(flight.unwind_queue_keys.is_some());
+    }
+
+    // Sub-case B: (None, Some("grok")) multi-adapter exclusivity — deleting a Grok Unconfirmed
+    // item on a colliding multi-adapter queue (with a Muse Pending item so unresolved == false
+    // after the Grok row is deleted) must NOT clear an unscoped None unwind flight.
+    let tmp_b = private_dir();
+    let hub_b = state(&tmp_b);
+    let path_b = hub_b.route_files().primary();
+    let mut table_b = RouteTable::load(Some(&path_b));
+    table_b.upsert_explicit_with_meta(
+        "spark",
+        VendorRoute::Grok {
+            session_id: "lyra".into(),
+            cwd: hub_b.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("grok:spark".into()),
+        None,
+        false,
     );
+    table_b.upsert_explicit_with_meta(
+        "lyra",
+        VendorRoute::Muse {
+            session_id: "lyra".into(),
+            cwd: hub_b.config.home_override.clone(),
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        stamp::now(),
+        Some("muse:lyra".into()),
+        None,
+        false,
+    );
+    table_b.save(Some(&path_b)).unwrap();
+    crate::discovery::invalidate_route_discovery_cache();
+
+    hub_b.mark_session_in_flight_from_observation_for_adapter("lyra", None, None);
+    let grok_unconfirmed_id = {
+        let mut guard = hub_b.prompt_queues.lock().unwrap();
+        let seq1 = guard.next_admission_seq();
+        let mut grok_item = guard.make_item(
+            "lyra",
+            crate::DirectPromptInput {
+                queue_target: None,
+                claude_terminal: false,
+                claude_binding: None,
+                intended_vendor: Some("grok".into()),
+                empty_id_placeholder: false,
+                pinned_native_session: true,
+                intended_codex_thread_id: None,
+                codex_registration: None,
+                persona: Some("spark".into()),
+                prompt: "grok unconfirmed on colliding queue".into(),
+                effective_body: "grok unconfirmed on colliding queue".into(),
+                by: "owner".into(),
+                attachments: vec![],
+            },
+            seq1,
+        );
+        grok_item.delivery_state = crate::QueuedDeliveryState::Unconfirmed;
+        let grok_id = grok_item.id.clone();
+
+        let seq2 = guard.next_admission_seq();
+        let muse_item = guard.make_item(
+            "lyra",
+            crate::DirectPromptInput {
+                queue_target: None,
+                claude_terminal: false,
+                claude_binding: None,
+                intended_vendor: Some("muse".into()),
+                empty_id_placeholder: false,
+                pinned_native_session: true,
+                intended_codex_thread_id: None,
+                codex_registration: None,
+                persona: Some("lyra".into()),
+                prompt: "muse pending sibling".into(),
+                effective_body: "muse pending sibling".into(),
+                by: "owner".into(),
+                attachments: vec![],
+            },
+            seq2,
+        );
+        assert_eq!(
+            muse_item.delivery_state,
+            crate::QueuedDeliveryState::Pending
+        );
+
+        let queue = guard.queues.entry("lyra".into()).or_default();
+        queue.push(grok_item);
+        queue.push(muse_item);
+        assert!(guard.checkpoint());
+        grok_id
+    };
+    hub_b.associate_unconfirmed_queue_for_adapter("lyra", "lyra", &grok_unconfirmed_id, None);
+    {
+        let guard = hub_b.prompt_queues.lock().unwrap();
+        let flight = guard
+            .in_flight
+            .get_exact(&("lyra".to_owned(), None))
+            .expect("unscoped unwind flight must exist before DELETE");
+        assert!(flight.require_observed_completion);
+        assert_eq!(
+            flight.unwind_queue_keys,
+            Some(("lyra".to_owned(), "lyra".to_owned())),
+            "unscoped flight must carry real unwind_queue_keys before DELETE"
+        );
+    }
+
+    let del_grok = handle_http_request(
+        &hub_b,
+        &extra_owner_req(
+            "DELETE",
+            &format!("/api/v1/sessions/grok:spark/queue/{grok_unconfirmed_id}"),
+        ),
+    );
+    assert_eq!(del_grok.status, 200, "{:?}", del_grok.json_value());
+    let remaining_b = hub_b.session_queue("lyra");
+    assert_eq!(remaining_b.len(), 1);
+    assert_eq!(remaining_b[0].item_adapter(), Some("muse"));
+    assert_eq!(
+        remaining_b[0].delivery_state,
+        crate::QueuedDeliveryState::Pending
+    );
+    {
+        let guard = hub_b.prompt_queues.lock().unwrap();
+        let flight = guard
+            .in_flight
+            .get_exact(&("lyra".to_owned(), None))
+            .expect(
+                "deleting a Grok Unconfirmed row on a multi-adapter queue must NOT clear an unscoped unwind flight",
+            );
+        assert!(flight.unwind_queue_keys.is_some());
+    }
 }
 
 #[test]
@@ -11214,5 +11409,353 @@ fn scope_766_mixed_case_persona_placeholder_flight_reconciles_on_first_native() 
     assert!(
         !hub_b.has_in_flight_session("muse-lyra"),
         "confirmed concrete route with native session_id == persona (`lyra`) must reconcile placeholder flight"
+    );
+}
+
+#[test]
+fn scope_766_direct_send_now_pins_queued_placeholders_before_replacement() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Part A: P1 queued on "grok-spark" (empty-ID placeholder). Once native-first registers,
+    // a direct POST /api/v1/sessions/native-first/prompt with send_now: true dispatches to
+    // native-first and durably pins P1 to "native-first" before returning Dispatch, so
+    // swapping to "native-second" before drain refuses P1 (SessionReplaced, 0 writes to B).
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    r3_grok(&hub, "");
+    hub.mark_session_in_flight_from_turns_for_adapter("grok-spark", &[], Some("grok"));
+    let queued = post(&hub, "grok:spark", false, false);
+    assert_eq!(queued["queued"], true, "{queued}");
+    let before = hub.session_queue("grok-spark");
+    assert_eq!(before.len(), 1);
+    assert!(before[0].empty_id_placeholder);
+    assert_eq!(before[0].pinned_native_id, None);
+    hub.clear_session_in_flight("grok-spark");
+
+    r3_grok(&hub, "native-first");
+    crate::discovery::invalidate_route_discovery_cache();
+    {
+        let _d = api::stub_direct_delivery_success();
+        api::reset_direct_delivery_calls();
+        let sent = post(&hub, "native-first", true, false);
+        assert_eq!(sent["delivered"], true, "{sent}");
+        assert_eq!(sent["queued"], false, "{sent}");
+        assert_eq!(api::direct_delivery_calls(), 1);
+    }
+
+    let after_send_now = hub.session_queue("grok-spark");
+    assert_eq!(after_send_now.len(), 1);
+    assert!(
+        !after_send_now[0].empty_id_placeholder,
+        "direct send_now to native-first must clear empty_id_placeholder on queued P1"
+    );
+    assert!(after_send_now[0].pinned_native_session);
+    assert_eq!(
+        after_send_now[0].pinned_native_id.as_deref(),
+        Some("native-first"),
+        "direct send_now to native-first must pin queued P1 to native-first"
+    );
+    // Verify the pin was durably checkpointed to queue.json on disk.
+    let store_slot = Workspace::logical_path(&fl_store::physical_path(
+        &hub.config.store_path,
+        fl_store::BackendKind::Ferro,
+    ))
+    .unwrap();
+    let persisted =
+        fs::read_to_string(append_suffix(&store_slot, ".operator-queue").join("queue.json"))
+            .unwrap();
+    assert!(
+        persisted.contains("\"pinned_native_id\":\"native-first\""),
+        "queue checkpoint must durably record pinned_native_id = native-first: {persisted}"
+    );
+
+    hub.clear_session_in_flight("native-first");
+    r3_grok(&hub, "native-second");
+    crate::discovery::invalidate_route_discovery_cache();
+    {
+        let _q = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(
+            api::queued_delivery_calls(),
+            0,
+            "P1 pinned by direct send_now to native-first must deliver 0 writes to native-second"
+        );
+    }
+    let refused = hub.session_queue("grok-spark");
+    assert_eq!(refused.len(), 1);
+    assert_eq!(
+        refused[0].delivery_state,
+        crate::QueuedDeliveryState::Refused
+    );
+    assert_eq!(
+        refused[0].refusal_reason.as_deref(),
+        Some("session_replaced")
+    );
+    assert_eq!(refused[0].pinned_native_id.as_deref(), Some("native-first"));
+
+    // Part B: Direct send_now to hosted alias "grok:spark" while route is still empty-ID at
+    // admission time, then registers native-first right before dispatch (so admission saw
+    // empty_id_placeholder == true and could not pre-pin, and dispatch sets
+    // codex_evidence.observed_first_native = Some("native-first")). Post-dispatch pinning in
+    // handle_post_session_prompt must pin queued P1 to "native-first" and block native-second.
+    let tmp_b = private_dir();
+    let hub_b = state(&tmp_b);
+    r3_grok(&hub_b, "");
+    hub_b.mark_session_in_flight_from_turns_for_adapter("grok-spark", &[], Some("grok"));
+    let queued_b = post(&hub_b, "grok:spark", false, false);
+    assert_eq!(queued_b["queued"], true, "{queued_b}");
+    assert!(hub_b.session_queue("grok-spark")[0].empty_id_placeholder);
+    hub_b.clear_session_in_flight("grok-spark");
+
+    let hub_b_reg = hub_b.clone();
+    api::before_next_prompt_dispatch(move || {
+        // Confirm admission did NOT pre-pin P1 while route was still empty-ID.
+        let mid = hub_b_reg.session_queue("grok-spark");
+        assert_eq!(mid.len(), 1);
+        assert!(mid[0].empty_id_placeholder && mid[0].pinned_native_id.is_none());
+        r3_grok(&hub_b_reg, "native-first");
+        crate::discovery::note_route_file_scan(hub_b_reg.route_files(), std::time::Instant::now());
+    });
+    {
+        let _d = api::stub_direct_delivery_success();
+        api::reset_direct_delivery_calls();
+        let sent_b = post(&hub_b, "grok:spark", true, false);
+        assert_eq!(sent_b["delivered"], true, "{sent_b}");
+        assert_eq!(sent_b["queued"], false, "{sent_b}");
+        assert_eq!(api::direct_delivery_calls(), 1);
+    }
+    let after_b = hub_b.session_queue("grok-spark");
+    assert_eq!(after_b.len(), 1);
+    assert!(!after_b[0].empty_id_placeholder);
+    assert!(after_b[0].pinned_native_session);
+    assert_eq!(
+        after_b[0].pinned_native_id.as_deref(),
+        Some("native-first"),
+        "post-dispatch observed_first_native in handle_post_session_prompt must pin queued P1"
+    );
+
+    hub_b.clear_session_in_flight("grok-spark");
+    hub_b.clear_session_in_flight("native-first");
+    r3_grok(&hub_b, "native-second");
+    crate::discovery::invalidate_route_discovery_cache();
+    {
+        let _q = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub_b);
+        assert_eq!(
+            api::queued_delivery_calls(),
+            0,
+            "P1 pinned via observed_first_native must deliver 0 writes to native-second"
+        );
+    }
+    let refused_b = hub_b.session_queue("grok-spark");
+    assert_eq!(
+        refused_b[0].delivery_state,
+        crate::QueuedDeliveryState::Refused
+    );
+    assert_eq!(
+        refused_b[0].refusal_reason.as_deref(),
+        Some("session_replaced")
+    );
+}
+
+#[test]
+fn scope_766_post_dispatch_observed_first_native_pins_trailing_placeholder() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    r3_grok(&hub, "");
+    hub.mark_session_in_flight_from_turns_for_adapter("grok-spark", &[], Some("grok"));
+    let p1 = post(&hub, "grok:spark", false, false);
+    let p2 = post(&hub, "grok:spark", false, false);
+    assert_eq!(p1["queued"], true, "{p1}");
+    assert_eq!(p2["queued"], true, "{p2}");
+    let initial = hub.session_queue("grok-spark");
+    assert_eq!(initial.len(), 2);
+    assert!(initial[0].empty_id_placeholder && initial[0].pinned_native_id.is_none());
+    assert!(initial[1].empty_id_placeholder && initial[1].pinned_native_id.is_none());
+    hub.clear_session_in_flight("grok-spark");
+
+    // Leave saved_routes empty-ID when drain_ready_session_queues starts so pre-claim pinning
+    // cannot run. Register native-first right after P1 is claimed so P1 dispatches as an
+    // empty-ID placeholder, observes native-first (observed_first_native), succeeds, and is
+    // removed from the queue while post-dispatch pinning pins trailing P2 to native-first.
+    let hub_reg = hub.clone();
+    api::before_next_prompt_dispatch(move || {
+        // Confirm pre-claim pinning did NOT pin P2 while saved_routes was still empty-ID.
+        let mid = hub_reg.session_queue("grok-spark");
+        assert_eq!(mid.len(), 2);
+        assert!(mid[1].empty_id_placeholder && mid[1].pinned_native_id.is_none());
+        r3_grok(&hub_reg, "native-first");
+        crate::discovery::note_route_file_scan(hub_reg.route_files(), std::time::Instant::now());
+    });
+    {
+        let _q = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(
+            api::queued_delivery_calls(),
+            1,
+            "P1 must succeed on the newly registered native-first session"
+        );
+    }
+    let after_p1 = hub.session_queue("grok-spark");
+    assert_eq!(
+        after_p1.len(),
+        1,
+        "P1 must be removed after succeeding, leaving P2"
+    );
+    assert_eq!(after_p1[0].id, p2["prompt_id"].as_str().unwrap());
+    assert!(
+        !after_p1[0].empty_id_placeholder,
+        "post-dispatch observed_first_native must clear empty_id_placeholder on P2"
+    );
+    assert!(after_p1[0].pinned_native_session);
+    assert_eq!(
+        after_p1[0].pinned_native_id.as_deref(),
+        Some("native-first"),
+        "post-dispatch observed_first_native must pin trailing P2 to native-first"
+    );
+
+    hub.clear_session_in_flight("grok-spark");
+    hub.clear_session_in_flight("native-first");
+    r3_grok(&hub, "native-second");
+    crate::discovery::invalidate_route_discovery_cache();
+    {
+        let _q = api::stub_queued_delivery_success();
+        api::reset_queued_delivery_calls();
+        api::drain_ready_session_queues(&hub);
+        assert_eq!(
+            api::queued_delivery_calls(),
+            0,
+            "P2 pinned via post-dispatch observed_first_native must deliver 0 writes to native-second"
+        );
+    }
+    let refused_p2 = hub.session_queue("grok-spark");
+    assert_eq!(refused_p2.len(), 1);
+    assert_eq!(
+        refused_p2[0].delivery_state,
+        crate::QueuedDeliveryState::Refused
+    );
+    assert_eq!(
+        refused_p2[0].refusal_reason.as_deref(),
+        Some("session_replaced")
+    );
+    assert_eq!(
+        refused_p2[0].pinned_native_id.as_deref(),
+        Some("native-first")
+    );
+}
+
+#[test]
+fn scope_766_direct_admission_refusal_rolls_back_placeholder_pin() {
+    let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = private_dir();
+    let hub = state(&tmp);
+    r3_grok(&hub, "");
+    hub.mark_session_in_flight_from_turns_for_adapter("grok-spark", &[], Some("grok"));
+    let p1 = post(&hub, "grok:spark", false, false);
+    assert_eq!(p1["queued"], true, "{p1}");
+    let assert_p1_unpinned = |context: &str| {
+        let q = hub.session_queue("grok-spark");
+        assert_eq!(q.len(), 1, "{context}");
+        assert!(
+            q[0].empty_id_placeholder,
+            "{context}: P1 must remain empty_id_placeholder == true after admission refusal"
+        );
+        assert!(
+            !q[0].pinned_native_session,
+            "{context}: P1 must remain pinned_native_session == false after admission refusal"
+        );
+        assert_eq!(
+            q[0].pinned_native_id, None,
+            "{context}: P1 must remain pinned_native_id == None after admission refusal"
+        );
+    };
+    assert_p1_unpinned("initial");
+
+    // Register native-first while grok-spark remains busy/queued so non-force POST to
+    // native-first enters the queue-admission pinning path in try_admit_direct_prompt.
+    r3_grok(&hub, "native-first");
+    crate::discovery::invalidate_route_discovery_cache();
+
+    // Case A: Oversized prompt fails enqueue_direct_prompt with PromptTooLarge (413) and
+    // rolls back the in-memory placeholder pin on P1.
+    let oversized = handle_http_request(
+        &hub,
+        &extra_owner_req("POST", "/api/v1/sessions/native-first/prompt").with_json_body(&json!({
+            "prompt": "x".repeat(crate::MAX_QUEUED_PROMPT_BYTES + 1),
+            "send_now": false,
+        })),
+    );
+    assert_eq!(oversized.status, 413, "{:?}", oversized.json_value());
+    assert_eq!(
+        oversized.json_value().unwrap()["refusal_reason"],
+        "queued_prompt_too_large"
+    );
+    assert_p1_unpinned("after oversized prompt refusal");
+
+    // Case B: Full native-first queue fails enqueue_direct_prompt with Full (409) and
+    // rolls back the in-memory placeholder pin on P1.
+    let filler_id = {
+        let mut guard = hub.prompt_queues.lock().unwrap();
+        let mut first_filler = String::new();
+        for idx in 0..crate::MAX_SESSION_QUEUED_PROMPTS {
+            let seq = guard.next_admission_seq();
+            let item = guard.make_item(
+                "native-first",
+                crate::DirectPromptInput {
+                    queue_target: None,
+                    claude_terminal: false,
+                    claude_binding: None,
+                    intended_vendor: Some("grok".into()),
+                    empty_id_placeholder: false,
+                    pinned_native_session: true,
+                    intended_codex_thread_id: None,
+                    codex_registration: None,
+                    persona: Some("spark".into()),
+                    prompt: format!("filler {idx}"),
+                    effective_body: format!("filler {idx}"),
+                    by: "owner".into(),
+                    attachments: vec![],
+                },
+                seq,
+            );
+            if idx == 0 {
+                first_filler = item.id.clone();
+            }
+            guard
+                .queues
+                .entry("native-first".into())
+                .or_default()
+                .push(item);
+        }
+        assert!(guard.checkpoint());
+        first_filler
+    };
+    let full = handle_http_request(
+        &hub,
+        &extra_owner_req("POST", "/api/v1/sessions/native-first/prompt").with_json_body(&json!({
+            "prompt": "blocked by full queue",
+            "send_now": false,
+        })),
+    );
+    assert_eq!(full.status, 409, "{:?}", full.json_value());
+    assert_eq!(full.json_value().unwrap()["refusal_reason"], "queue_full");
+    assert_p1_unpinned("after queue_full refusal");
+
+    // Non-vacuous control: removing one filler lets the exact same POST succeed and pin P1.
+    hub.remove_queued_prompt("native-first", &filler_id)
+        .unwrap();
+    let accepted = post(&hub, "native-first", false, false);
+    assert_eq!(accepted["queued"], true, "{accepted}");
+    let after_ok = hub.session_queue("grok-spark");
+    assert_eq!(after_ok.len(), 1);
+    assert!(!after_ok[0].empty_id_placeholder);
+    assert!(after_ok[0].pinned_native_session);
+    assert_eq!(
+        after_ok[0].pinned_native_id.as_deref(),
+        Some("native-first")
     );
 }
