@@ -1813,7 +1813,6 @@ struct AwaitingDaemonEntry {
     scheduled_routed: BTreeSet<String>,
     tried_unrouted: BTreeSet<String>,
     unscheduled_recipients: BTreeSet<String>,
-    retain_assignment_evidence: bool,
 }
 
 struct ConnectedPeer {
@@ -2194,7 +2193,7 @@ where
         }
         let receipt = match self.store.list_wire_receipts(&msg.id) {
             Ok(receipts) => {
-                let receipt = receipts.into_iter().find(|receipt| {
+                let receipt = receipts.iter().find(|receipt| {
                     let recipient_id = report
                         .queue_guard_hold
                         .as_ref()
@@ -2210,24 +2209,23 @@ where
                     receipt.recipient_name.eq_ignore_ascii_case(recipient)
                         && recipient_id.is_none_or(|id| id == &receipt.recipient_id)
                 });
-                if receipt.is_none() {
+                if let Some(receipt) = receipt {
+                    if !matches!(
+                        receipt.status,
+                        DeliveryStatus::Pending | DeliveryStatus::Delivered
+                    ) {
+                        self.clear_resolved_pending_receipts([receipt], &receipts);
+                    }
+                } else {
                     report.record_failure(FailureStage::FinalReceiptReadMissing);
                 }
-                receipt
+                receipt.cloned()
             }
             Err(_) => {
                 report.record_failure(FailureStage::FinalReceiptReadError);
                 None
             }
         };
-        if let Some(ref rcpt) = receipt
-            && !matches!(
-                rcpt.status,
-                DeliveryStatus::Pending | DeliveryStatus::Delivered
-            )
-        {
-            self.clear_pending_receipt(&rcpt.recipient_name, &msg.id);
-        }
         let confirmed_submit =
             confirmed_update && receipt.as_ref().is_some_and(is_confirmed_receipt);
         let had_failure = !report.failure_stages.is_empty() || report.omitted_failure_stages > 0;
@@ -2836,7 +2834,7 @@ where
         }
     }
 
-    fn clear_pending_receipt(&self, recipient_name: &str, msg_id: &MessageId) {
+    fn clear_pending_name(&self, recipient_name: &str, msg_id: &MessageId, outstanding: bool) {
         let key = normalize_persona(recipient_name)
             .unwrap_or_else(|| recipient_name.trim().to_ascii_lowercase());
         if key.is_empty() {
@@ -2857,11 +2855,16 @@ where
                     return;
                 }
                 entry.unscheduled_recipients.remove(&key);
-                if entry.unscheduled_recipients.is_empty() && !entry.retain_assignment_evidence {
+                if !entry.unscheduled_recipients.is_empty() {
+                    false
+                } else if outstanding {
+                    // A routed sibling can still depend on this admission after a
+                    // roster change. Let the next drain recheck its assignment.
+                    entry.waiting_for_route = false;
+                    false
+                } else {
                     state.remove(msg_id);
                     true
-                } else {
-                    false
                 }
             } else {
                 false
@@ -2887,6 +2890,7 @@ where
                 .or_default()
                 .insert(receipt.recipient_name.trim().to_ascii_lowercase());
         }
+        let mut outstanding_messages = BTreeSet::new();
         for receipt in remaining {
             if matches!(
                 receipt.status,
@@ -2894,11 +2898,16 @@ where
             ) && let Some(names) = names_by_message.get_mut(&receipt.message_id)
             {
                 names.remove(&receipt.recipient_name.trim().to_ascii_lowercase());
+                outstanding_messages.insert(&receipt.message_id);
             }
         }
         for (message_id, names) in names_by_message {
             for name in names {
-                self.clear_pending_receipt(&name, message_id);
+                self.clear_pending_name(
+                    &name,
+                    message_id,
+                    outstanding_messages.contains(message_id),
+                );
             }
         }
     }
@@ -5625,11 +5634,8 @@ where
         claim.verify(store, pid, route, &home)
     }
 
-    fn publish_local_receipt_ack(&self, receipt: &DeliveryReceipt, clear_pending: bool) -> bool {
+    fn publish_local_receipt_ack(&self, receipt: &DeliveryReceipt) -> bool {
         let wake_tail = self.remember_queue_guard_ack(receipt);
-        if clear_pending {
-            self.clear_pending_receipt(&receipt.recipient_name, &receipt.message_id);
-        }
         self.notify_subscribers_receipt(receipt);
         self.broadcast_to_peers(
             None,
@@ -5650,6 +5656,7 @@ where
         let mut out = Vec::new();
         let mut wake_tail = false;
         for mid in message_ids {
+            let receipts = self.store.list_wire_receipts(&mid)?;
             if let Some(receipt) = self.store.update_wire_receipt(
                 &mid,
                 recipient,
@@ -5657,7 +5664,13 @@ where
                 false,
                 now.clone(),
             )? {
-                wake_tail |= self.publish_local_receipt_ack(&receipt, true);
+                self.clear_resolved_pending_receipts(
+                    [&receipt],
+                    receipts
+                        .iter()
+                        .filter(|other| other.recipient_id != receipt.recipient_id),
+                );
+                wake_tail |= self.publish_local_receipt_ack(&receipt);
                 out.push(receipt);
             }
         }
@@ -5697,7 +5710,7 @@ where
                 .iter()
                 .filter(|other| other.recipient_id != receipt.recipient_id),
         );
-        let wake_tail = self.publish_local_receipt_ack(&receipt, false);
+        let wake_tail = self.publish_local_receipt_ack(&receipt);
         drop(order);
         self.reset_composer_occupied_reprobe(&receipt.recipient_name, &now);
         self.maybe_unfence_and_resume(&receipt.recipient_name, now);
@@ -5951,7 +5964,7 @@ where
                                     &item.receipt,
                                     now.clone(),
                                 )?;
-                                wake_tail |= self.publish_local_receipt_ack(&item.receipt, false);
+                                wake_tail |= self.publish_local_receipt_ack(&item.receipt);
                                 acknowledged_receipts.push(&item.receipt);
                             }
                             Ok(())
@@ -7050,7 +7063,6 @@ where
                     .recipient_name
                     .eq_ignore_ascii_case(&receipt.recipient_name);
                 if renamed {
-                    self.clear_pending_receipt(&previous.recipient_name, &message.id);
                     self.admit_pending_receipts(message, single);
                 }
             } else {
@@ -7088,26 +7100,66 @@ where
         }
     }
 
-    fn clear_imported_resolved_receipts(
+    fn reconcile_imported_pending_receipts(
         &self,
         receipts: &[DeliveryReceipt],
         report: &WireImportReport,
     ) -> Result<(), StoreError> {
-        let mut terminal_keys = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut reconcile_keys = BTreeMap::<_, BTreeSet<_>>::new();
         for receipt in receipts {
-            if matches!(
+            let tree = report.tree.get(&receipt.message_id);
+            if tree.is_none() && report.rejects(&receipt.message_id) {
+                continue;
+            }
+            let terminal = matches!(
                 receipt.status,
                 DeliveryStatus::Acked | DeliveryStatus::Expired
-            ) && !report.rejects(&receipt.message_id)
-            {
-                terminal_keys
+            );
+            let tree_renamed_or_replayed = tree.is_some_and(|tree| {
+                tree.receipts
+                    .get(&receipt.recipient_id)
+                    .is_none_or(|change| {
+                        change.previous.as_ref().is_some_and(|previous| {
+                            !previous
+                                .recipient_name
+                                .eq_ignore_ascii_case(&change.committed.recipient_name)
+                        })
+                    })
+            });
+            if terminal || tree_renamed_or_replayed {
+                reconcile_keys
                     .entry(&receipt.message_id)
                     .or_default()
                     .insert(&receipt.recipient_id);
             }
         }
-        for (message_id, keys) in terminal_keys {
+        for (message_id, keys) in reconcile_keys {
             let committed = self.store.list_wire_receipts(message_id)?;
+            if report.tree.contains_key(message_id) {
+                // Replaying an accepted rename does not reproduce the old name in
+                // the Store report. Reconcile tracked names with all physical rows.
+                let outstanding_names: BTreeSet<_> = committed
+                    .iter()
+                    .filter(|receipt| {
+                        matches!(
+                            receipt.status,
+                            DeliveryStatus::Pending | DeliveryStatus::Delivered
+                        )
+                    })
+                    .map(|receipt| receipt.recipient_name.trim().to_ascii_lowercase())
+                    .collect();
+                let stale_names: Vec<_> = lock(&self.pending_by_recipient)
+                    .iter()
+                    .filter(|(name, rows)| {
+                        rows.contains_key(message_id) && !outstanding_names.contains(*name)
+                    })
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                for name in stale_names {
+                    self.clear_pending_name(&name, message_id, !outstanding_names.is_empty());
+                }
+                continue;
+            }
             let resolved = committed.iter().filter(|receipt| {
                 keys.contains(&receipt.recipient_id)
                     && matches!(
@@ -7203,7 +7255,7 @@ where
                     );
                 }
                 self.schedule_imported_tree_delivery(dispatches, &now, &mut first_holds);
-                let cleaned = self.clear_imported_resolved_receipts(&receipts, &report);
+                let cleaned = self.reconcile_imported_pending_receipts(&receipts, &report);
                 if cleaned.is_ok() {
                     for receipt in &receipts {
                         if !report.tree.contains_key(&receipt.message_id)
@@ -7292,7 +7344,7 @@ where
                         let dispatches =
                             self.admit_imported_tree_receipts(from_peer_id, &report, &audience);
                         self.schedule_imported_tree_delivery(dispatches, &now, &mut first_holds);
-                        cleaned = self.clear_imported_resolved_receipts(&receipts, &report);
+                        cleaned = self.reconcile_imported_pending_receipts(&receipts, &report);
                     } else if !tree_envelope {
                         if report.new_legacy.contains(&message.id)
                             && !report.rejects_message(&message.id)
@@ -7313,7 +7365,7 @@ where
                                 report.hosted_delivery.contains(&message.id),
                             );
                         } else {
-                            cleaned = self.clear_imported_resolved_receipts(&receipts, &report);
+                            cleaned = self.reconcile_imported_pending_receipts(&receipts, &report);
                         }
                     }
                 }
@@ -7368,7 +7420,7 @@ where
                         let dispatches =
                             self.admit_imported_tree_receipts(from_peer_id, &report, audience);
                         self.schedule_imported_tree_delivery(dispatches, &now, &mut first_holds);
-                        cleaned = self.clear_imported_resolved_receipts(
+                        cleaned = self.reconcile_imported_pending_receipts(
                             std::slice::from_ref(&receipt),
                             &report,
                         );
@@ -7601,7 +7653,6 @@ where
                     continue;
                 }
                 entry.direct_singleton = direct_singleton;
-                entry.retain_assignment_evidence = preserve_admission;
                 // A generic or peer marker must not inherit a previously observed
                 // explicit delegation on a subsequent drain.
                 entry.locally_delegated_receipt = locally_delegated_receipt;
@@ -22618,6 +22669,93 @@ printf '%s\n' "$3" >> '{}'
     }
 
     #[test]
+    fn tree_receipt_rename_reconciles_physical_siblings_on_replay() {
+        for status in [DeliveryStatus::Acked, DeliveryStatus::Pending] {
+            let (tmp, inner) = fault_rig();
+            let origin = RedbStore::open(&tmp.path().join("tree-origin.redb")).unwrap();
+            let (message, mut first) = tree_delivery(&origin, DeliveryStatus::Pending, 10);
+            first.recipient_name = "reused".into();
+            let second = DeliveryReceipt {
+                recipient_id: fl_core::ids::seq_iri(42),
+                ..first.clone()
+            };
+            let receipts = [first.clone(), second.clone()];
+            inner
+                .store
+                .import_wire_batch(std::slice::from_ref(&message), &receipts)
+                .unwrap();
+            let queued_at = now_at();
+            inner
+                .store
+                .mark_wire_awaiting_daemon(&message.id, queued_at.clone())
+                .unwrap();
+            inner.admit_pending_receipts(&message, &receipts);
+            lock(&inner.awaiting_daemon_state).insert(
+                message.id.clone(),
+                AwaitingDaemonEntry {
+                    unscheduled_recipients: BTreeSet::from(["reused".into()]),
+                    ..Default::default()
+                },
+            );
+            let (tx, _source) = mpsc::channel();
+            let source = inner.register_peer("tree-rename-source".into(), tx, 0);
+            let send = |receipt: DeliveryReceipt| {
+                inner.process_incoming_peer_frame(
+                    source,
+                    PeerFrame::SyncBatch {
+                        registry_events: Vec::new(),
+                        messages: Vec::new(),
+                        receipts: vec![receipt],
+                        direct_delivery_proofs: None,
+                    },
+                )
+            };
+
+            let mut renamed = first.with_status_update(status, false, At::from_unix_millis(11));
+            renamed.recipient_name = "renamed".into();
+            lock(&inner.store.reads).push_back(Fault::Error);
+            assert!(send(renamed.clone()).is_err());
+            let stored = inner.store.list_wire_receipts(&message.id).unwrap();
+            assert!(stored.contains(&renamed));
+            assert!(stored.contains(&second));
+            assert!(lock(&inner.pending_by_recipient)["reused"].contains_key(&message.id));
+            send(renamed.clone()).unwrap();
+            assert!(lock(&inner.pending_by_recipient)["reused"].contains_key(&message.id));
+            assert_eq!(
+                lock(&inner.pending_by_recipient).contains_key("renamed"),
+                status == DeliveryStatus::Pending
+            );
+            assert_eq!(
+                inner.store.list_wire_awaiting_daemon().unwrap(),
+                [(message.id.clone(), queued_at.clone())]
+            );
+
+            let mut resolved =
+                second.with_status_update(DeliveryStatus::Acked, false, At::from_unix_millis(12));
+            resolved.recipient_name = "other".into();
+            lock(&inner.store.reads).push_back(Fault::Error);
+            assert!(send(resolved.clone()).is_err());
+            assert!(lock(&inner.pending_by_recipient)["reused"].contains_key(&message.id));
+            send(resolved).unwrap();
+            assert!(!lock(&inner.pending_by_recipient).contains_key("reused"));
+            if status == DeliveryStatus::Pending {
+                assert_eq!(
+                    inner.store.list_wire_awaiting_daemon().unwrap(),
+                    [(message.id.clone(), queued_at)]
+                );
+                send(renamed.with_status_update(
+                    DeliveryStatus::Acked,
+                    false,
+                    At::from_unix_millis(13),
+                ))
+                .unwrap();
+            }
+            assert!(lock(&inner.pending_by_recipient).is_empty());
+            assert!(inner.store.list_wire_awaiting_daemon().unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn exact_ack_selects_one_receipt_and_preserves_a_same_name_sibling() {
         let (_tmp, inner) = fault_rig();
         let recipient = register_backlog_recipient(
@@ -22828,6 +22966,81 @@ printf '%s\n' "$3" >> '{}'
             inner.store.list_wire_receipts(&obsolete.id).unwrap(),
             obsolete_receipts
         );
+    }
+
+    #[test]
+    fn recipient_assignment_ack_between_drains_keeps_mixed_admission_evidence() {
+        let (tmp, inner) = fault_rig();
+        let now = now_at().unix_millis();
+        let at = |offset| At::from_unix_millis(now - 100 + offset);
+        let reused = register_backlog_recipient(inner.store.as_ref(), "reused", false, at(1));
+        let sibling = register_backlog_recipient(inner.store.as_ref(), "sibling", false, at(1));
+        let mut args = mail("sibling", "forward-skewed mixed admission");
+        args.to = fl_core::ferrowire::WireAddress::All;
+        args.at = At::from_unix_millis(now + 10_000);
+        let (message, receipts) = inner.store.send_wire(args).unwrap();
+        assert_eq!(receipts.len(), 2);
+        inner
+            .store
+            .mark_wire_awaiting_daemon(&message.id, at(2))
+            .unwrap();
+        lock(&inner.routes).upsert_explicit(
+            "reused",
+            VendorRoute::Webhook {
+                socket_path: tmp.path().join("reused.sock"),
+            },
+            at(2),
+        );
+        // Build the ordinary mixed drain entry before workers can run.
+        inner
+            .startup_queue_guards_known
+            .store(false, Ordering::SeqCst);
+        inner.drain_awaiting_daemon_messages_inner(true).unwrap();
+        {
+            let entries = lock(&inner.awaiting_daemon_state);
+            let entry = &entries[&message.id];
+            assert_eq!(entry.scheduled_routed, BTreeSet::from(["reused".into()]));
+            assert_eq!(
+                entry.unscheduled_recipients,
+                BTreeSet::from(["sibling".into()])
+            );
+        }
+        inner.store.retire_agent(&reused.id, at(3), "test").unwrap();
+        assert_eq!(
+            register_backlog_recipient(inner.store.as_ref(), "reused", true, at(4)).id,
+            reused.id
+        );
+
+        let acknowledge = |recipient_id| {
+            inner
+                .handle_local_request(LocalRequest::AckExact {
+                    message_id: message.id.clone(),
+                    recipient_id,
+                })
+                .0
+        };
+        assert!(matches!(
+            acknowledge(sibling.id.0),
+            LocalResponse::Acked { .. }
+        ));
+        assert_eq!(
+            inner.store.list_wire_awaiting_daemon().unwrap(),
+            [(message.id.clone(), at(2))]
+        );
+        let (response, _) = inner.handle_local_request(LocalRequest::Read {
+            filter: WireFilter {
+                recipient: Some("reused".into()),
+                unread_only: true,
+                ..Default::default()
+            },
+            ack: true,
+        });
+        assert!(matches!(response, LocalResponse::Inbox { items } if items.is_empty()));
+        assert!(matches!(
+            acknowledge(reused.id.0),
+            LocalResponse::Acked { .. }
+        ));
+        assert!(inner.store.list_wire_awaiting_daemon().unwrap().is_empty());
     }
 
     #[test]
