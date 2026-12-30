@@ -49,6 +49,8 @@ pub(crate) mod blockers;
 mod exit_evidence;
 pub(crate) mod external_rebind;
 mod interactive_resume;
+#[cfg(all(test, target_os = "linux"))]
+mod native_trust_tests;
 pub use exit_evidence::HostedExitIncident;
 pub use external_rebind::HostedHandback;
 #[cfg(test)]
@@ -2771,7 +2773,7 @@ async fn confirm_startup_workspace_trust(
         return Ok(());
     }
     loop {
-        let screen = client.capture_rendered(stream.clone()).await?;
+        let (screen, _, revision) = client.capture_rendered_for_input(stream.clone()).await?;
         if screen.stream != *stream {
             return Ok(());
         }
@@ -2785,13 +2787,16 @@ async fn confirm_startup_workspace_trust(
                 if client
                     .check_session_owner(stream.clone(), hosted_id)
                     .await?
-                    && client.capture_rendered(stream.clone()).await? == screen
                 {
-                    // The Host pins the stream and lease but cannot condition input on the
-                    // screen watermark. Keep the comparison and write adjacent.
-                    // A write may be delivered even when its reply is lost. Never retry it.
+                    let (current, _, watermark) =
+                        client.capture_rendered_for_input(stream.clone()).await?;
+                    if current != screen || watermark != revision {
+                        return Ok(());
+                    }
+                    // Host compares the output and input watermarks again at the
+                    // write. A lost response or a changed view ends this attempt.
                     client
-                        .write_raw(stream.clone(), grant.lease, vec![b'\r'])
+                        .write_if_rendered(stream.clone(), grant.lease, revision, vec![b'\r'])
                         .await?;
                 }
                 return Ok(());
@@ -8337,6 +8342,22 @@ pub(crate) fn with_lifecycle_fence<T>(
 /// Multi-persona explicit transactions acquire every file fence before any local/store guard.
 pub(crate) fn lifecycle_runtime_unpinned() -> bool {
     lock::pinned_endpoint().is_none()
+}
+
+/// Only expose the endpoint pinned by the active lifecycle fence. A hosted
+/// operator action must never rediscover a different socket by name.
+pub(crate) fn pinned_host_endpoint() -> Option<fl_host_proto::HostEndpoint> {
+    lock::pinned_endpoint()
+}
+
+pub(crate) fn canonical_host_slot(
+    record: &HostedSessionRecord,
+) -> Option<fl_host_proto::SessionId> {
+    let target = hosted_tmux_target(&record.vendor, &record.persona);
+    if record.tmux_target.as_deref() != Some(target.as_str()) {
+        return None;
+    }
+    exact_host_unit(&target, &record.session_id)
 }
 
 pub(crate) fn with_lifecycle_fences<T>(
