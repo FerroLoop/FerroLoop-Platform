@@ -1142,7 +1142,6 @@ struct Subscriber {
 }
 
 enum MessageAudience {
-    All,
     SubscribedBefore(Instant),
     Unfiltered,
     RecipientsBefore(Instant),
@@ -1954,10 +1953,6 @@ where
         });
     }
 
-    fn notify_subscribers_message(&self, msg: &WireMessage, receipts: &[DeliveryReceipt]) {
-        self.notify_subscribers_message_scoped(msg, receipts, MessageAudience::All);
-    }
-
     fn notify_subscribers_message_scoped(
         &self,
         msg: &WireMessage,
@@ -2140,6 +2135,11 @@ where
                     }
                     if receipt.attempts >= crate::dispatcher::MAX_DELIVER {
                         return Err(FenceRecoveryOutcome::ReplayFailed);
+                    }
+                    if !check_assignment(&receipt)
+                        .map_err(|_| FenceRecoveryOutcome::InboxUnavailable)?
+                    {
+                        return Ok(false);
                     }
                     if !self.recovery_route_is_current(recipient, entry) {
                         return Err(FenceRecoveryOutcome::RouteChanged);
@@ -5852,21 +5852,49 @@ where
                                 },
                             );
                         }
-                        for rcpt in &receipts {
-                            self.reset_composer_occupied_reprobe(&rcpt.recipient_name, &now);
+                        let subscriber_cutoff = Instant::now();
+                        let eligible: Vec<_> = match RecipientAssignments::read(self.store.as_ref())
+                        {
+                            Ok(assignments) => receipts
+                                .iter()
+                                .filter(|receipt| {
+                                    !assignments.requires_explicit_ack(&msg, receipt, Some(&now))
+                                })
+                                .cloned()
+                                .collect(),
+                            Err(_) => {
+                                warn("cannot check recipient assignments for newly stored mail");
+                                Vec::new()
+                            }
+                        };
+                        for receipt in &eligible {
+                            self.reset_composer_occupied_reprobe(&receipt.recipient_name, &now);
                         }
                         self.admit_pending_receipts(&msg, &receipts);
-                        self.notify_subscribers_message(&msg, &receipts);
+                        self.notify_subscribers_message_scoped(
+                            &msg,
+                            &[],
+                            MessageAudience::Unfiltered,
+                        );
+                        self.notify_subscribers_message_scoped(
+                            &msg,
+                            &eligible,
+                            MessageAudience::RecipientsBefore(subscriber_cutoff),
+                        );
                         self.broadcast_to_peers(
                             None,
                             &PeerFrame::Publish {
                                 message: msg.clone(),
                                 receipts: receipts.clone(),
-                                direct_delivery_proof: self.direct_publish_proof(&msg),
+                                direct_delivery_proof: if direct && eligible.is_empty() {
+                                    Some(DirectDeliveryProof::Ambiguous)
+                                } else {
+                                    self.direct_publish_proof(&msg)
+                                },
                             },
                         );
                         if let Err(message) =
-                            self.schedule_dispatch(&msg, &receipts, now, &mut first_holds)
+                            self.schedule_dispatch(&msg, &eligible, now, &mut first_holds)
                         {
                             warn(&message);
                         }
@@ -8600,6 +8628,7 @@ mod tests {
         fail_next_unscoped_inbox_read: AtomicBool,
         fail_next_wire_import: AtomicBool,
         fail_next_agent_read: AtomicBool,
+        fail_next_registry_snapshot: AtomicBool,
         fail_queue_guard_reads: AtomicBool,
         calls: Mutex<Vec<&'static str>>,
     }
@@ -8886,6 +8915,12 @@ mod tests {
             self.inner.list_agents(project, retired)
         }
         fn registry_events_after(&self, seq: u64) -> Result<Vec<(u64, RegistryEvent)>, StoreError> {
+            if self
+                .fail_next_registry_snapshot
+                .swap(false, Ordering::SeqCst)
+            {
+                return Err(StoreError::Backend(SECRET_FAULT.into()));
+            }
             let events = self.inner.registry_events_after(seq);
             let after_snapshot = lock(&self.after_registry_snapshot).take();
             if let Some(after_snapshot) = after_snapshot {
@@ -8950,6 +8985,7 @@ mod tests {
             fail_next_unscoped_inbox_read: AtomicBool::new(false),
             fail_next_wire_import: AtomicBool::new(false),
             fail_next_agent_read: AtomicBool::new(false),
+            fail_next_registry_snapshot: AtomicBool::new(false),
             fail_queue_guard_reads: AtomicBool::new(false),
             calls: Mutex::new(Vec::new()),
         });
@@ -20738,12 +20774,13 @@ printf '%s\n' "$3" >> '{}'
         let rig = rig();
         let _rx = subscribe_all(&rig);
         assert_eq!(lock(&rig.inner.subscribers).len(), 1);
-        let (msg, receipts) = rig
+        let (msg, _) = rig
             .source
             .send_wire(send_args("cap", "bounded subscriber check", 1))
             .unwrap();
         for _ in 0..=MAX_SUBSCRIBER_BUFFER {
-            rig.inner.notify_subscribers_message(&msg, &receipts);
+            rig.inner
+                .notify_subscribers_message_scoped(&msg, &[], MessageAudience::Unfiltered);
         }
         assert!(
             lock(&rig.inner.subscribers).is_empty(),
@@ -22258,6 +22295,134 @@ printf '%s\n' "$3" >> '{}'
                 by: "test".into(),
             })
             .unwrap()
+    }
+
+    #[test]
+    fn lead_review_live_send_suppresses_retired_recipient_notification_and_dispatch() {
+        let (_tmp, inner) = fault_rig();
+        let at = At::from_unix_millis;
+        let original = register_backlog_recipient(inner.store.as_ref(), "held", false, at(1));
+        inner
+            .store
+            .retire_agent(&original.id, at(2), "test")
+            .unwrap();
+        let subscribe = |recipient| {
+            inner
+                .handle_local_request(LocalRequest::Subscribe {
+                    recipient,
+                    correlation_id: None,
+                })
+                .1
+                .unwrap()
+        };
+        let recipient = subscribe(Some("held".into()));
+        let observer = subscribe(None);
+        let send = |subject| {
+            let (response, _) = inner.handle_local_request(LocalRequest::Send {
+                args: mail("held", subject),
+            });
+            let LocalResponse::Sent { message, receipts } = response else {
+                panic!("live send did not store mail: {response:?}");
+            };
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0].recipient_id, original.id.0);
+            assert_eq!(receipts[0].status, DeliveryStatus::Pending);
+            message
+        };
+        inner.fail_next_worker_spawn.store(true, Ordering::SeqCst);
+        let held = send("retired fixture");
+        assert!(
+            matches!(observer.try_recv(), Ok(LocalEvent::Message { message }) if message.id == held.id)
+        );
+        assert!(recipient.try_recv().is_err());
+        assert!(inner.fail_next_worker_spawn.load(Ordering::SeqCst));
+        assert!(
+            inner
+                .store
+                .list_wire_awaiting_daemon()
+                .unwrap()
+                .iter()
+                .any(|(id, _)| id == &held.id)
+        );
+
+        register_backlog_recipient(inner.store.as_ref(), "held", true, at(3));
+        inner
+            .store
+            .fail_next_registry_snapshot
+            .store(true, Ordering::SeqCst);
+        let deferred = send("unavailable registry fixture");
+        assert!(
+            matches!(observer.try_recv(), Ok(LocalEvent::Message { message }) if message.id == deferred.id)
+        );
+        assert!(recipient.try_recv().is_err());
+        assert!(inner.fail_next_worker_spawn.load(Ordering::SeqCst));
+        assert!(
+            inner
+                .store
+                .list_wire_awaiting_daemon()
+                .unwrap()
+                .iter()
+                .any(|(id, _)| id == &deferred.id)
+        );
+
+        let fresh = send("current fixture");
+        assert!(
+            matches!(observer.try_recv(), Ok(LocalEvent::Message { message }) if message.id == fresh.id)
+        );
+        assert!(
+            matches!(recipient.try_recv(), Ok(LocalEvent::Message { message }) if message.id == fresh.id)
+        );
+        assert!(!inner.fail_next_worker_spawn.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn lead_review_pinned_recovery_rechecks_assignment_after_the_first_snapshot() {
+        for lookup_fault in [false, true] {
+            let (tmp, inner) = fault_rig();
+            let at = At::from_unix_millis;
+            let original = register_backlog_recipient(inner.store.as_ref(), "held", false, at(1));
+            let (message, stored) = inner
+                .store
+                .send_wire(mail("held", "pinned replay fixture"))
+                .unwrap();
+            let socket_path = tmp.path().join("assignment-replay.sock");
+            let listener = crate::test_isolation::bind_unix_fixture(&socket_path).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let entry = {
+                let mut routes = lock(&inner.routes);
+                routes.upsert_explicit("held", VendorRoute::Webhook { socket_path }, at(2));
+                routes.get("held").unwrap().clone()
+            };
+            let store = Arc::clone(&inner.store);
+            *lock(&inner.store.after_registry_snapshot) = Some(Box::new(move || {
+                if lookup_fault {
+                    store.fail_next_agent_read.store(true, Ordering::SeqCst);
+                } else {
+                    store.retire_agent(&original.id, at(3), "test").unwrap();
+                }
+            }));
+            let result = inner.dispatch_and_propagate(
+                &message,
+                "held",
+                at(4),
+                Some((&entry, RecoveryTarget::FixtureWebhook, None)),
+                &DirectDispatchAttempt::new(DirectDispatch::Existing),
+                &mut DispatchReport::default(),
+            );
+            if lookup_fault {
+                assert!(matches!(
+                    result,
+                    Err(FenceRecoveryOutcome::InboxUnavailable)
+                ));
+            } else {
+                assert!(result.is_ok());
+            }
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            assert_eq!(inner.store.list_wire_receipts(&message.id).unwrap(), stored);
+        }
     }
 
     #[test]
