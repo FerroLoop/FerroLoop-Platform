@@ -2245,6 +2245,10 @@ where
             _ if pinned_replay && (had_failure || recovery_submitted) => {
                 DispatchOutcome::Unconfirmed
             }
+            // A settled sibling cannot resolve an assignment we failed to check.
+            _ if report.route_dispatch_calls == 0 && report.assignment_check_deferred => {
+                DispatchOutcome::RouteRefreshDeferred
+            }
             Some(receipt)
                 if matches!(
                     receipt.status,
@@ -2253,11 +2257,7 @@ where
             {
                 DispatchOutcome::Resolved
             }
-            _ if route_refresh_failed
-                || (report.route_dispatch_calls == 0 && report.assignment_check_deferred) =>
-            {
-                DispatchOutcome::RouteRefreshDeferred
-            }
+            _ if route_refresh_failed => DispatchOutcome::RouteRefreshDeferred,
             _ if report.route_dispatch_calls == 0 && report.recipient_assignment_inbox_only => {
                 DispatchOutcome::Resolved
             }
@@ -8272,6 +8272,7 @@ mod tests {
         fail_runtime_reads: AtomicBool,
         fail_receipt_snapshot: AtomicBool,
         fail_next_wire_import: AtomicBool,
+        fail_next_agent_read: AtomicBool,
         fail_queue_guard_reads: AtomicBool,
         calls: Mutex<Vec<&'static str>>,
     }
@@ -8551,6 +8552,9 @@ mod tests {
             self.inner.retire_agent(id, at, by)
         }
         fn get_agent(&self, id: &AgentId) -> Result<Option<AgentRecord>, StoreError> {
+            if self.fail_next_agent_read.swap(false, Ordering::SeqCst) {
+                return Err(StoreError::Backend(SECRET_FAULT.into()));
+            }
             self.inner.get_agent(id)
         }
         fn agent_by_name(&self, key: &str) -> Result<Option<AgentRecord>, StoreError> {
@@ -8604,6 +8608,7 @@ mod tests {
             fail_runtime_reads: AtomicBool::new(false),
             fail_receipt_snapshot: AtomicBool::new(false),
             fail_next_wire_import: AtomicBool::new(false),
+            fail_next_agent_read: AtomicBool::new(false),
             fail_queue_guard_reads: AtomicBool::new(false),
             calls: Mutex::new(Vec::new()),
         });
@@ -22020,6 +22025,15 @@ printf '%s\n' "$3" >> '{}'
 
     #[test]
     fn recipient_assignment_mixed_same_name_ids_reconcile_the_eligible_receipt() {
+        check_mixed_same_name_ids(true);
+    }
+
+    #[test]
+    fn recipient_assignment_settled_alias_cannot_mask_an_eligible_receipt() {
+        check_mixed_same_name_ids(false);
+    }
+
+    fn check_mixed_same_name_ids(prior_pending: bool) {
         let (tmp, inner) = fault_rig();
         let at = At::from_unix_millis;
         let retired = register_backlog_recipient(inner.store.as_ref(), "alias", false, at(1));
@@ -22039,10 +22053,37 @@ printf '%s\n' "$3" >> '{}'
             acked_at: Some(at(11)),
             ..eligible.clone()
         };
-        inner
-            .store
-            .import_wire_batch(&[], &[eligible.clone(), settled.clone()])
-            .unwrap();
+        if prior_pending {
+            inner
+                .store
+                .import_wire_batch(&[], &[eligible.clone(), settled])
+                .unwrap();
+        } else {
+            inner
+                .store
+                .update_wire_receipt_for_recipient_id(
+                    &message.id,
+                    &obsolete.recipient_id,
+                    DeliveryStatus::Acked,
+                    false,
+                    at(11),
+                )
+                .unwrap();
+            inner
+                .store
+                .import_wire_batch(&[], std::slice::from_ref(&eligible))
+                .unwrap();
+        }
+        let other_receipts = || {
+            inner
+                .store
+                .list_wire_receipts(&message.id)
+                .unwrap()
+                .into_iter()
+                .filter(|receipt| receipt.recipient_id != eligible.recipient_id)
+                .collect::<Vec<_>>()
+        };
+        let unchanged = other_receipts();
         inner
             .store
             .retire_agent(&retired.id, at(20), "test")
@@ -22064,6 +22105,15 @@ printf '%s\n' "$3" >> '{}'
         let mut no_route_report = DispatchReport::default();
         let no_route = assert_no_ordinary_transport(|| dispatch(&mut no_route_report));
         assert!(matches!(no_route, DispatchOutcome::NoRoute));
+
+        inner
+            .store
+            .fail_next_agent_read
+            .store(true, Ordering::SeqCst);
+        let mut assignment_report = DispatchReport::default();
+        let deferred = assert_no_ordinary_transport(|| dispatch(&mut assignment_report));
+        assert!(assignment_report.assignment_check_deferred);
+        assert!(matches!(deferred, DispatchOutcome::RouteRefreshDeferred));
 
         lock(&inner.routes).upsert_explicit(
             "alias",
@@ -22093,11 +22143,13 @@ printf '%s\n' "$3" >> '{}'
         let outcome = with_transport(Ok(()), || dispatch(&mut report));
         assert!(matches!(outcome, DispatchOutcome::Resolved));
         assert_eq!(report.route_dispatch_calls, 1);
+        assert_eq!(other_receipts(), unchanged);
         let rows = inner.store.list_wire_receipts(&message.id).unwrap();
-        assert_eq!(&rows[0], obsolete);
-        assert_eq!(rows[1], settled);
-        assert_eq!(rows[2].recipient_id, eligible.recipient_id);
-        assert!(is_confirmed_receipt(&rows[2]));
+        let current = rows
+            .iter()
+            .find(|receipt| receipt.recipient_id == eligible.recipient_id)
+            .unwrap();
+        assert!(is_confirmed_receipt(current));
     }
 
     #[test]

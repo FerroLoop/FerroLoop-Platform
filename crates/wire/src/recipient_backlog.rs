@@ -1,7 +1,7 @@
 //! Read-only diagnostics for the owners of unacknowledged Wire receipts.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 
 use fl_core::agent::{AgentRecord, AgentStatus, RegistryEventKind};
 use fl_core::at::At;
@@ -61,9 +61,7 @@ impl AssignmentHistory {
         if self.last_at.as_ref().is_some_and(|last_at| &at < last_at) {
             self.ambiguous = true;
         }
-        if self.max_at.as_ref().is_none_or(|max_at| &at > max_at) {
-            self.max_at = Some(at.clone());
-        }
+        self.observe_time(&at);
         match status {
             AgentStatus::Retired => {
                 self.retired_at = Some(at.clone());
@@ -78,6 +76,12 @@ impl AssignmentHistory {
         }
         self.last_at = Some(at);
         self.last_status = Some(status);
+    }
+
+    fn observe_time(&mut self, at: &At) {
+        if self.max_at.as_ref().is_none_or(|max_at| at > max_at) {
+            self.max_at = Some(at.clone());
+        }
     }
 
     fn classify_active(
@@ -135,22 +139,35 @@ pub struct RecipientAssignments {
 
 impl RecipientAssignments {
     pub fn read(store: &impl AgentRegistry) -> Result<Self, StoreError> {
-        Self::with_agents(store, store.list_agents(None, true)?)
-    }
-
-    fn with_agents(
-        store: &impl AgentRegistry,
-        agents: impl IntoIterator<Item = AgentRecord>,
-    ) -> Result<Self, StoreError> {
-        let mut agents: BTreeMap<_, _> = agents
+        let mut agents: BTreeMap<_, _> = store
+            .list_agents(None, true)?
             .into_iter()
             .map(|agent| (agent.id.0.clone(), (agent, AssignmentHistory::default())))
             .collect();
+        let mut retirement_aliases = BTreeMap::new();
         for (_, event) in store.registry_events_after(0)? {
             match event.kind {
                 RegistryEventKind::AgentRetire { id } => {
                     if let Some((_, history)) = agents.get_mut(&id.0) {
                         history.record(AgentStatus::Retired, event.at);
+                        continue;
+                    }
+                    // Imports may apply retirement to the canonical record
+                    // but preserve the original ID in the registry event.
+                    let canonical = match retirement_aliases.entry(id) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => {
+                            let canonical =
+                                registry_agent(store, entry.key())?.map(|agent| agent.id.0);
+                            entry.insert(canonical)
+                        }
+                    };
+                    if let Some((_, history)) = canonical.as_ref().and_then(|id| agents.get_mut(id))
+                    {
+                        // Today's mapping cannot establish which record the
+                        // alias targeted at the time of retirement.
+                        history.ambiguous = true;
+                        history.observe_time(&event.at);
                     }
                 }
                 RegistryEventKind::AgentUpsert(observed) => {
@@ -237,6 +254,16 @@ impl RecipientAssignments {
     }
 }
 
+fn registry_agent(
+    store: &impl AgentRegistry,
+    id: &AgentId,
+) -> Result<Option<AgentRecord>, StoreError> {
+    match store.get_agent(id) {
+        Err(StoreError::NotOwned { id: missing, .. }) if missing == id.0 => Ok(None),
+        result => result,
+    }
+}
+
 /// Check the receipt's exact assignment after selecting a transport route.
 /// Reconstructed replay has no trusted admission time and leaves possibly older
 /// inbox entries available for explicit handling.
@@ -252,11 +279,8 @@ pub(crate) fn allows_daemon_dispatch(
     if matches!(name.as_str(), "owner" | "system") {
         return Ok(true);
     }
-    let agent = match store.get_agent(&AgentId(receipt.recipient_id.clone())) {
-        Ok(Some(agent)) => agent,
-        Ok(None) => return Ok(true),
-        Err(StoreError::NotOwned { id, .. }) if id == receipt.recipient_id => return Ok(true),
-        Err(error) => return Err(error),
+    let Some(agent) = registry_agent(store, &AgentId(receipt.recipient_id.clone()))? else {
+        return Ok(true);
     };
     if agent.id.0 != receipt.recipient_id || name != agent.name_key {
         return Ok(true);
@@ -264,10 +288,9 @@ pub(crate) fn allows_daemon_dispatch(
     if agent.status == AgentStatus::Retired {
         return Ok(false);
     }
-    let assignments = RecipientAssignments::with_agents(store, [agent])?;
-    Ok(assignments
-        .held_assignment(message, receipt, locally_admitted_at)
-        .is_none())
+    let assignments = RecipientAssignments::read(store)?;
+    Ok(assignments.exact_agent(receipt, &name).is_some()
+        && !assignments.requires_explicit_ack(message, receipt, locally_admitted_at))
 }
 
 /// Recover the locally stored admission time. Hosted imports bind an exact
@@ -338,10 +361,11 @@ pub fn collect_recipient_backlog(
 
 #[cfg(test)]
 mod tests {
-    use fl_core::agent::{AgentRole, RegisterAgentArgs};
+    use fl_core::agent::{AgentRole, RegisterAgentArgs, RegistryEvent};
     use fl_core::at::At;
     use fl_core::ferrowire::{MessageKind, MessageUrgency, SendWireArgs, WireAddress};
-    use fl_store::RedbStore;
+    use fl_core::ids::seq_iri;
+    use fl_store::{RedbStore, ferrostore::FerroStore};
 
     use super::*;
 
@@ -542,6 +566,80 @@ mod tests {
                 (RecipientAssignment::Unresolved, 1, 0),
             ]
         );
+    }
+
+    #[test]
+    fn imported_alias_retirement_holds_the_exact_recipient_across_reactivation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FerroStore::open(tmp.path().join("fixture.fls")).unwrap();
+        let at = At::from_unix_millis;
+        let name = "fixture-recipient";
+        let alias = register(&store, name, "original", 10, false);
+        let canonical = AgentRecord {
+            id: AgentId(seq_iri(1000)),
+            updated_at: at(15),
+            ..alias.clone()
+        };
+        store
+            .import_ordinary_registry_events(&[RegistryEvent {
+                event_id: seq_iri(1001),
+                at: at(15),
+                by: "remote".into(),
+                kind: RegistryEventKind::AgentUpsert(canonical.clone()),
+            }])
+            .unwrap();
+        assert_eq!(
+            store.get_agent(&alias.id).unwrap().unwrap().id,
+            canonical.id
+        );
+        let (old, original_receipts) = store
+            .send_wire_awaiting_daemon(mail(name, false, 20))
+            .unwrap();
+        let receipt = &original_receipts[0];
+        assert_eq!(receipt.recipient_id, canonical.id.0);
+
+        let retirement = RegistryEvent {
+            event_id: seq_iri(1002),
+            at: at(45),
+            by: "remote".into(),
+            kind: RegistryEventKind::AgentRetire { id: alias.id },
+        };
+        store
+            .import_ordinary_registry_events(std::slice::from_ref(&retirement))
+            .unwrap();
+        assert_eq!(
+            store.get_agent(&canonical.id).unwrap().unwrap().status,
+            AgentStatus::Retired
+        );
+        assert_eq!(
+            store.registry_events_after(0).unwrap().last().unwrap().1,
+            retirement
+        );
+        assert_eq!(
+            register(&store, name, "replacement", 40, true).id,
+            canonical.id
+        );
+
+        let assignments = RecipientAssignments::read(&store).unwrap();
+        assert_eq!(
+            assignments.classify(&old, receipt, Some(&at(20))),
+            RecipientAssignment::Unresolved
+        );
+        assert!(assignments.requires_explicit_ack(&old, receipt, Some(&at(20))));
+        assert!(!allows_daemon_dispatch(&store, &old, receipt, Some(&at(20))).unwrap());
+        assert!(!allows_daemon_dispatch(&store, &old, receipt, Some(&at(43))).unwrap());
+        assert_eq!(
+            store.list_wire_receipts(&old.id).unwrap(),
+            original_receipts
+        );
+
+        let (fresh, fresh_receipts) = store.send_wire(mail(name, false, 50)).unwrap();
+        assert!(allows_daemon_dispatch(&store, &fresh, &fresh_receipts[0], Some(&at(50))).unwrap());
+        let mismatched = DeliveryReceipt {
+            recipient_id: fallback_agent_iri(name),
+            ..receipt.clone()
+        };
+        assert!(allows_daemon_dispatch(&store, &old, &mismatched, Some(&at(20))).unwrap());
     }
 
     #[test]

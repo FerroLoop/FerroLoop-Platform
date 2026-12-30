@@ -9127,6 +9127,10 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
     if assignment_skipped {
         report.recipient_assignment_inbox_only =
             assignment_eligible.is_none() && !report.assignment_check_deferred;
+    }
+    if same_name_receipts {
+        // A settled sibling was excluded before the assignment check and
+        // must not stand in for the eligible receipt during reconciliation.
         report.assignment_eligible_receipt_id = assignment_eligible;
     }
     (updated, Some(attempted))
