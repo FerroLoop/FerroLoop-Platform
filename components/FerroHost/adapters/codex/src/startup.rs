@@ -148,6 +148,7 @@ fn startup_registration_command(
         && project_arg == "--project"
         && named_project.eq_ignore_ascii_case(project)
         && role_arg == "--role"
-        && named_role == role
+        // FerroWire accepts the hyphenated spelling of the built-in Lab Manager role.
+        && (named_role == role || (role == "lab_manager" && named_role == "lab-manager"))
         && replace == "--replace"
 }
