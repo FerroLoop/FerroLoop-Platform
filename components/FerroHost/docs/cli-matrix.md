@@ -37,3 +37,19 @@ For a new release, review its version banner and help against the adapter's actu
 arguments. Update the adapter's `CLI_SURFACE_VERSION`, the [inventory](../registry/examples/cli_matrix/inventory.rs)
 and the corresponding excerpts together. Retain only usage, declaration columns and
 selected value lists. Repeat the tests and replace the TSV with the installed run's stdout.
+
+## Claude resume qualification remains open
+
+The [standalone restart test](../../../crates/cli/tests/host_lifecycle.rs)
+uses a simulated vendor process, a private Host and the real FerroWire
+`SessionStart` hook. The direct CLI holds the registry's exclusive assignment
+guard through the startup watch. The hook needs shared access to register the
+conversation, so the first restart returns `Resume pending exact native registration`
+and releases the guard. Once the hook registers, an explicit retry reattaches to
+the same replacement stream and preserves the conversation and hydration
+generation. The fixture also checks that the CLI reports the version change once.
+
+Live Claude qualification is deferred. It still needs to establish whether the
+installed CLI completes its hook within its deadline and whether this retry
+sequence works with a live conversation. A pending result alone gives no proof
+of registration or delivery.
