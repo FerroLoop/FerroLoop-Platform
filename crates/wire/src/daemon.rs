@@ -1798,6 +1798,14 @@ fn recognised_payload_suffix(payload: Option<&'static str>) -> String {
 }
 
 #[derive(Default)]
+enum AwaitingDaemonAnnouncement {
+    #[default]
+    None,
+    ObserversOnly,
+    Complete,
+}
+
+#[derive(Default)]
 struct AwaitingDaemonEntry {
     direct_singleton: bool,
     // Volatile provenance for socket-only diagnostics.
@@ -1807,7 +1815,8 @@ struct AwaitingDaemonEntry {
     require_hosted: bool,
     transport_started: bool,
     queued_at: Option<At>,
-    notified: bool,
+    announcement: AwaitingDaemonAnnouncement,
+    awaiting_marker_pending: bool,
     waiting_for_route: bool,
     scheduled_routed: BTreeSet<String>,
     tried_unrouted: BTreeSet<String>,
@@ -5840,33 +5849,55 @@ where
                     Ok((msg, receipts)) => {
                         #[cfg(test)]
                         self.run_after_wire_accept_hook();
-                        if direct && receipts.len() == 1 {
+                        let cutoff = Instant::now();
+                        let (subscriber_cutoff, eligible) =
+                            match RecipientAssignments::read(self.store.as_ref()) {
+                                Ok(assignments) => {
+                                    let eligible = receipts
+                                        .iter()
+                                        .filter(|receipt| {
+                                            !assignments.requires_explicit_ack(
+                                                &msg,
+                                                receipt,
+                                                Some(&now),
+                                            )
+                                        })
+                                        .cloned()
+                                        .collect::<Vec<_>>();
+                                    (Some(cutoff), eligible)
+                                }
+                                Err(_) => {
+                                    warn(
+                                        "cannot check recipient assignments for newly stored mail",
+                                    );
+                                    (None, Vec::new())
+                                }
+                            };
+                        let direct_singleton = direct && receipts.len() == 1;
+                        let defer_group =
+                            !direct && subscriber_cutoff.is_none() && !receipts.is_empty();
+                        if direct_singleton || defer_group {
                             lock(&self.awaiting_daemon_state).insert(
                                 msg.id.clone(),
                                 AwaitingDaemonEntry {
-                                    direct_singleton: true,
-                                    accepted_local_send: true,
-                                    notified: true,
+                                    direct_singleton,
+                                    accepted_local_send: direct_singleton,
+                                    announcement: if subscriber_cutoff.is_some() {
+                                        AwaitingDaemonAnnouncement::Complete
+                                    } else {
+                                        AwaitingDaemonAnnouncement::ObserversOnly
+                                    },
+                                    awaiting_marker_pending: defer_group,
                                     queued_at: Some(now.clone()),
                                     ..Default::default()
                                 },
                             );
                         }
-                        let subscriber_cutoff = Instant::now();
-                        let eligible: Vec<_> = match RecipientAssignments::read(self.store.as_ref())
+                        if defer_group
+                            && self.persist_deferred_send_admission(&msg.id, &now).is_err()
                         {
-                            Ok(assignments) => receipts
-                                .iter()
-                                .filter(|receipt| {
-                                    !assignments.requires_explicit_ack(&msg, receipt, Some(&now))
-                                })
-                                .cloned()
-                                .collect(),
-                            Err(_) => {
-                                warn("cannot check recipient assignments for newly stored mail");
-                                Vec::new()
-                            }
-                        };
+                            warn("cannot mark deferred delivery for newly stored mail");
+                        }
                         for receipt in &eligible {
                             self.reset_composer_occupied_reprobe(&receipt.recipient_name, &now);
                         }
@@ -5876,11 +5907,13 @@ where
                             &[],
                             MessageAudience::Unfiltered,
                         );
-                        self.notify_subscribers_message_scoped(
-                            &msg,
-                            &eligible,
-                            MessageAudience::RecipientsBefore(subscriber_cutoff),
-                        );
+                        if let Some(cutoff) = subscriber_cutoff {
+                            self.notify_subscribers_message_scoped(
+                                &msg,
+                                &eligible,
+                                MessageAudience::RecipientsBefore(cutoff),
+                            );
+                        }
                         self.broadcast_to_peers(
                             None,
                             &PeerFrame::Publish {
@@ -7012,7 +7045,7 @@ where
                 AwaitingDaemonEntry {
                     direct_singleton: true,
                     queued_at: Some(now.clone()),
-                    notified: true,
+                    announcement: AwaitingDaemonAnnouncement::Complete,
                     ..Default::default()
                 },
             );
@@ -7493,6 +7526,19 @@ where
         Ok(())
     }
 
+    fn persist_deferred_send_admission(
+        &self,
+        message_id: &MessageId,
+        queued_at: &At,
+    ) -> Result<(), StoreError> {
+        self.store
+            .mark_wire_awaiting_daemon(message_id, queued_at.clone())?;
+        if let Some(entry) = lock(&self.awaiting_daemon_state).get_mut(message_id) {
+            entry.awaiting_marker_pending = false;
+        }
+        Ok(())
+    }
+
     fn drain_awaiting_daemon_messages(self: &Arc<Self>, recheck_unrouted: bool) {
         if self.startup_queue_guards_known.load(Ordering::SeqCst) {
             let _ = self.drain_awaiting_daemon_messages_inner(recheck_unrouted);
@@ -7522,7 +7568,18 @@ where
         // A claim completed before this fresh Store read cannot appear in it.
         // Keep claims made during the read visible to this drain, and preserve
         // sends that install their durable marker after the read begins.
-        lock(&self.awaiting_daemon_state).retain(|_, entry| !entry.transport_started);
+        let pending_markers: Vec<_> = {
+            let mut state = lock(&self.awaiting_daemon_state);
+            state.retain(|_, entry| !entry.transport_started);
+            state
+                .iter()
+                .filter(|(_, entry)| entry.awaiting_marker_pending)
+                .filter_map(|(id, entry)| Some((id.clone(), entry.queued_at.clone()?)))
+                .collect()
+        };
+        for (id, queued_at) in pending_markers {
+            let _ = self.persist_deferred_send_admission(&id, &queued_at);
+        }
         let awaiting = self.store.list_wire_delivery_admissions()?;
         if awaiting.is_empty() {
             return Ok(());
@@ -7686,8 +7743,18 @@ where
                 entry.locally_delegated_receipt = locally_delegated_receipt;
                 entry.require_hosted &= initially_requires_hosted;
                 entry.queued_at.get_or_insert_with(|| queued_at.clone());
-                let should_notify = !entry.notified;
-                entry.notified = true;
+                let audience = match std::mem::replace(
+                    &mut entry.announcement,
+                    AwaitingDaemonAnnouncement::Complete,
+                ) {
+                    AwaitingDaemonAnnouncement::None => {
+                        Some(MessageAudience::SubscribedBefore(subscriber_cutoff))
+                    }
+                    AwaitingDaemonAnnouncement::ObserversOnly => {
+                        Some(MessageAudience::RecipientsBefore(subscriber_cutoff))
+                    }
+                    AwaitingDaemonAnnouncement::Complete => None,
+                };
                 let mut to_schedule = Vec::new();
                 let mut all_routed = true;
                 let mut unscheduled = BTreeSet::new();
@@ -7713,20 +7780,25 @@ where
                 drop(state);
                 self.admit_pending_receipts(&msg, &pending_receipts);
 
-                if should_notify {
-                    self.notify_subscribers_message_scoped(
-                        &msg,
-                        &pending_receipts,
-                        MessageAudience::SubscribedBefore(subscriber_cutoff),
-                    );
-                    self.broadcast_to_peers(
-                        None,
-                        &PeerFrame::Publish {
-                            message: msg.clone(),
-                            receipts: pending_receipts.clone(),
-                            direct_delivery_proof: self.direct_publish_proof(&msg),
-                        },
-                    );
+                if let Some(audience) = audience {
+                    let observers_already_notified =
+                        matches!(&audience, MessageAudience::RecipientsBefore(_));
+                    if observers_already_notified {
+                        for receipt in &pending_receipts {
+                            self.reset_composer_occupied_reprobe(&receipt.recipient_name, &now);
+                        }
+                    }
+                    self.notify_subscribers_message_scoped(&msg, &pending_receipts, audience);
+                    if !observers_already_notified || msg.to.is_direct() {
+                        self.broadcast_to_peers(
+                            None,
+                            &PeerFrame::Publish {
+                                message: msg.clone(),
+                                receipts: pending_receipts.clone(),
+                                direct_delivery_proof: self.direct_publish_proof(&msg),
+                            },
+                        );
+                    }
                 }
 
                 let mut schedule_ok = true;
@@ -8629,6 +8701,7 @@ mod tests {
         fail_next_wire_import: AtomicBool,
         fail_next_agent_read: AtomicBool,
         fail_next_registry_snapshot: AtomicBool,
+        fail_next_awaiting_marker_write: AtomicBool,
         fail_queue_guard_reads: AtomicBool,
         calls: Mutex<Vec<&'static str>>,
     }
@@ -8754,6 +8827,12 @@ mod tests {
             message_id: &MessageId,
             queued_at: At,
         ) -> Result<(), StoreError> {
+            if self
+                .fail_next_awaiting_marker_write
+                .swap(false, Ordering::SeqCst)
+            {
+                return Err(StoreError::Backend(SECRET_FAULT.into()));
+            }
             self.inner.mark_wire_awaiting_daemon(message_id, queued_at)
         }
 
@@ -8986,6 +9065,7 @@ mod tests {
             fail_next_wire_import: AtomicBool::new(false),
             fail_next_agent_read: AtomicBool::new(false),
             fail_next_registry_snapshot: AtomicBool::new(false),
+            fail_next_awaiting_marker_write: AtomicBool::new(false),
             fail_queue_guard_reads: AtomicBool::new(false),
             calls: Mutex::new(Vec::new()),
         });
@@ -22373,6 +22453,171 @@ printf '%s\n' "$3" >> '{}'
             matches!(recipient.try_recv(), Ok(LocalEvent::Message { message }) if message.id == fresh.id)
         );
         assert!(!inner.fail_next_worker_spawn.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn live_direct_send_retries_recipient_announcement_after_a_registry_error() {
+        for retire_before_drain in [false, true] {
+            let (_tmp, inner) = fault_rig();
+            let original = register_backlog_recipient(
+                inner.store.as_ref(),
+                "held",
+                false,
+                At::from_unix_millis(1),
+            );
+            let subscribe = |recipient| {
+                inner
+                    .handle_local_request(LocalRequest::Subscribe {
+                        recipient,
+                        correlation_id: None,
+                    })
+                    .1
+                    .unwrap()
+            };
+            let recipient = subscribe(Some("held".into()));
+            let observer = subscribe(None);
+            let (tx, peer) = std::sync::mpsc::channel();
+            inner.register_peer("observer".into(), tx, 0);
+            inner
+                .store
+                .fail_next_registry_snapshot
+                .store(true, Ordering::SeqCst);
+            inner.fail_next_worker_spawn.store(true, Ordering::SeqCst);
+
+            let (response, _) = inner.handle_local_request(LocalRequest::Send {
+                args: mail("held", "live direct retry"),
+            });
+            let LocalResponse::Sent { message, receipts } = response else {
+                panic!("direct send was not accepted: {response:?}");
+            };
+            assert!(recipient.try_recv().is_err());
+            assert!(matches!(
+                observer.try_recv(),
+                Ok(LocalEvent::Message { message: observed }) if observed.id == message.id
+            ));
+            assert!(matches!(
+                peer.try_recv(),
+                Ok(PeerFrame::Publish {
+                    message: announced,
+                    direct_delivery_proof: Some(DirectDeliveryProof::Ambiguous),
+                    ..
+                }) if announced.id == message.id
+            ));
+            assert!(inner.fail_next_worker_spawn.load(Ordering::SeqCst));
+
+            if retire_before_drain {
+                let retired_at = At::from_unix_millis(now_at().unix_millis() + 1);
+                inner
+                    .store
+                    .retire_agent(&original.id, retired_at, "test")
+                    .unwrap();
+            }
+            inner.drain_awaiting_daemon_messages_inner(true).unwrap();
+
+            assert!(observer.try_recv().is_err());
+            if retire_before_drain {
+                assert!(recipient.try_recv().is_err());
+                assert!(peer.try_recv().is_err());
+                assert!(inner.fail_next_worker_spawn.load(Ordering::SeqCst));
+            } else {
+                assert!(matches!(
+                    recipient.try_recv(),
+                    Ok(LocalEvent::Message { message: observed }) if observed.id == message.id
+                ));
+                assert!(matches!(
+                    peer.try_recv(),
+                    Ok(PeerFrame::Publish {
+                        message: announced,
+                        direct_delivery_proof: Some(DirectDeliveryProof::Unattempted(proof)),
+                        ..
+                    }) if announced.id == message.id && *proof == receipts[0]
+                ));
+                assert!(!inner.fail_next_worker_spawn.load(Ordering::SeqCst));
+            }
+        }
+    }
+
+    #[test]
+    fn live_group_send_retries_admission_after_a_registry_error() {
+        for (fail_marker_write, retire_before_drain) in
+            [(false, false), (true, false), (false, true)]
+        {
+            let (_tmp, inner) = fault_rig();
+            let original = register_backlog_recipient(
+                inner.store.as_ref(),
+                "held",
+                false,
+                At::from_unix_millis(1),
+            );
+            let subscribe = |recipient| {
+                inner
+                    .handle_local_request(LocalRequest::Subscribe {
+                        recipient,
+                        correlation_id: None,
+                    })
+                    .1
+                    .unwrap()
+            };
+            let recipient = subscribe(Some("held".into()));
+            let observer = subscribe(None);
+            let args = SendWireArgs {
+                to: WireAddress::All,
+                at: At::from_unix_millis(1),
+                ..mail("held", "live group retry")
+            };
+            inner
+                .store
+                .fail_next_registry_snapshot
+                .store(true, Ordering::SeqCst);
+            inner
+                .store
+                .fail_next_awaiting_marker_write
+                .store(fail_marker_write, Ordering::SeqCst);
+            inner.fail_next_worker_spawn.store(true, Ordering::SeqCst);
+            let before = now_at();
+            let (response, _) = inner.handle_local_request(LocalRequest::Send { args });
+            let LocalResponse::Sent { message, receipts } = response else {
+                panic!("group send was not accepted: {response:?}");
+            };
+            assert_eq!(receipts.len(), 1);
+            assert!(recipient.try_recv().is_err());
+            assert!(matches!(
+                observer.try_recv(),
+                Ok(LocalEvent::Message { message: observed }) if observed.id == message.id
+            ));
+            assert!(inner.fail_next_worker_spawn.load(Ordering::SeqCst));
+            let admission = |at| {
+                inner
+                    .store
+                    .list_wire_awaiting_daemon()
+                    .unwrap()
+                    .into_iter()
+                    .any(|(id, queued_at)| id == message.id && queued_at >= at)
+            };
+            assert_eq!(admission(before.clone()), !fail_marker_write);
+
+            if retire_before_drain {
+                let retired_at = At::from_unix_millis(now_at().unix_millis() + 1);
+                inner
+                    .store
+                    .retire_agent(&original.id, retired_at, "test")
+                    .unwrap();
+            }
+            inner.drain_awaiting_daemon_messages_inner(true).unwrap();
+
+            assert!(admission(before));
+            assert!(observer.try_recv().is_err());
+            if retire_before_drain {
+                assert!(recipient.try_recv().is_err());
+                assert!(inner.fail_next_worker_spawn.load(Ordering::SeqCst));
+            } else {
+                assert!(matches!(
+                    recipient.try_recv(),
+                    Ok(LocalEvent::Message { message: observed }) if observed.id == message.id
+                ));
+                assert!(!inner.fail_next_worker_spawn.load(Ordering::SeqCst));
+            }
+        }
     }
 
     #[test]
