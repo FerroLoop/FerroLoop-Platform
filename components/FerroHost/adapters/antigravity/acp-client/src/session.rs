@@ -632,6 +632,7 @@ pub(crate) struct TrackedPermission {
     pub(crate) tool_call_id: String,
     pub(crate) prompt_rpc_id: Option<RpcId>,
     pub(crate) turn_cancelled_seq: u64,
+    pub(crate) ambiguous_collision: bool,
     pub(crate) contract_request: PermissionRequest,
     pub(crate) acp_request: AcpPermissionRequest,
 }
@@ -933,12 +934,7 @@ impl SessionState {
         }
     }
 
-    fn record_rejected_permission_ambiguity(
-        &mut self,
-        rpc_id: &RpcId,
-        request_id: &str,
-        tool_call_id: &str,
-    ) {
+    fn mark_tool_ambiguous(&mut self, tool_call_id: &str) {
         if !self.ambiguous_permission_tools.contains(tool_call_id) {
             if self.ambiguous_permission_tools.len() >= MAX_SEEN_PERMISSION_KEYS {
                 self.all_permission_tools_ambiguous = true;
@@ -947,13 +943,33 @@ impl SessionState {
                     .insert(tool_call_id.to_owned());
             }
         }
+    }
+
+    fn record_rejected_permission_ambiguity(
+        &mut self,
+        rpc_id: &RpcId,
+        request_id: &str,
+        tool_call_id: &str,
+    ) {
+        self.mark_tool_ambiguous(tool_call_id);
         self.ambiguous_session_permissions = true;
+        let mut collided_tools = Vec::new();
+        for entry in &mut self.tracked_permissions {
+            if entry.tool_call_id == tool_call_id
+                || entry.rpc_id == *rpc_id
+                || entry.contract_request.request_id == request_id
+            {
+                entry.ambiguous_collision = true;
+                collided_tools.push(entry.tool_call_id.clone());
+            }
+        }
         if let Some(tx) = self.transmitting_permission.as_mut()
             && (tx.tool_call_id == tool_call_id
                 || tx.rpc_id == *rpc_id
                 || tx.rpc_id.to_string() == request_id)
         {
             tx.ambiguous_collision = true;
+            collided_tools.push(tx.tool_call_id.clone());
         }
         for (k, in_flight) in &mut self.in_flight_permissions {
             if !in_flight.confirmed
@@ -962,20 +978,25 @@ impl SessionState {
                     || k.to_string() == request_id)
             {
                 in_flight.ambiguous_collision = true;
+                collided_tools.push(in_flight.tool_call_id.clone());
             }
+        }
+        for collided_tool in collided_tools {
+            self.mark_tool_ambiguous(&collided_tool);
         }
     }
 
-    fn record_corrupt_permission_ambiguity(&mut self, rpc_id: &RpcId) {
-        let request_id = rpc_id.to_string();
+    fn record_corrupt_permission_ambiguity(&mut self) {
+        self.all_permission_tools_ambiguous = true;
         self.ambiguous_session_permissions = true;
-        if let Some(tx) = self.transmitting_permission.as_mut()
-            && (tx.rpc_id == *rpc_id || tx.rpc_id.to_string() == request_id)
-        {
+        for entry in &mut self.tracked_permissions {
+            entry.ambiguous_collision = true;
+        }
+        if let Some(tx) = self.transmitting_permission.as_mut() {
             tx.ambiguous_collision = true;
         }
-        for (k, in_flight) in &mut self.in_flight_permissions {
-            if !in_flight.confirmed && (*k == *rpc_id || k.to_string() == request_id) {
+        for in_flight in self.in_flight_permissions.values_mut() {
+            if !in_flight.confirmed {
                 in_flight.ambiguous_collision = true;
             }
         }
@@ -1052,10 +1073,16 @@ impl SessionState {
     /// both `tracked_permissions` and `tracker.pending_permissions` so `pending_permissions()`
     /// never exposes unanswerable entries after the prompt's actual terminal response.
     ///
-    /// Already-answered permissions (already popped from `tracked_permissions` on transmission)
+    /// Already-answered permissions (already popped from `tracked_permissions` on transmission,
+    /// or currently in `transmitting_permission` with `published_seq > 0` awaiting `after_write`)
     /// are intentionally left untouched in `tracker.pending_permissions` so `OutcomeUnknown`
-    /// permission fences stay intact.
+    /// permission fences stay intact across both writer-wins-lock and reader-wins-lock schedules.
     fn retire_unanswered_permissions_for_prompt(&mut self, prompt_rpc_id: &RpcId) {
+        let published_tx_rpc_id = self
+            .transmitting_permission
+            .as_ref()
+            .filter(|tx| tx.published_seq.load(Ordering::Acquire) > 0)
+            .map(|tx| tx.rpc_id.clone());
         let mut retired_rpc_ids = Vec::new();
         self.tracked_permissions.retain(|entry| {
             if entry.prompt_rpc_id.as_ref() == Some(prompt_rpc_id) {
@@ -1067,6 +1094,9 @@ impl SessionState {
         });
         if let Some(tracker) = self.tracker.as_mut() {
             for rpc_id in &retired_rpc_ids {
+                if published_tx_rpc_id.as_ref() == Some(rpc_id) {
+                    continue;
+                }
                 let _ = tracker.on_permission_resolved(rpc_id);
             }
         }
@@ -1831,6 +1861,7 @@ struct PublishSeqReader<'a> {
     publish_seq: &'a AtomicU64,
     remaining_in_last_fill: usize,
     last_fill_seq: u64,
+    line_first_fill_seq: Option<u64>,
 }
 
 impl<'a> PublishSeqReader<'a> {
@@ -1840,7 +1871,16 @@ impl<'a> PublishSeqReader<'a> {
             publish_seq,
             remaining_in_last_fill: 0,
             last_fill_seq: publish_seq.load(Ordering::Acquire),
+            line_first_fill_seq: None,
         }
+    }
+
+    fn begin_line(&mut self) {
+        self.line_first_fill_seq = None;
+    }
+
+    fn finish_line_seq(&self) -> u64 {
+        self.line_first_fill_seq.unwrap_or(self.last_fill_seq)
     }
 }
 
@@ -1848,8 +1888,11 @@ impl io::Read for PublishSeqReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let was_empty = self.remaining_in_last_fill == 0;
         let n = self.inner.read(buf)?;
-        if was_empty {
-            self.last_fill_seq = self.publish_seq.load(Ordering::Acquire);
+        if n > 0 {
+            if was_empty {
+                self.last_fill_seq = self.publish_seq.load(Ordering::Acquire);
+            }
+            self.line_first_fill_seq.get_or_insert(self.last_fill_seq);
         }
         self.remaining_in_last_fill = self.remaining_in_last_fill.saturating_sub(n);
         Ok(n)
@@ -1860,9 +1903,12 @@ impl io::BufRead for PublishSeqReader<'_> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         let was_empty = self.remaining_in_last_fill == 0;
         let buf = self.inner.fill_buf()?;
-        if was_empty || buf.len() > self.remaining_in_last_fill {
-            self.last_fill_seq = self.publish_seq.load(Ordering::Acquire);
-            self.remaining_in_last_fill = buf.len();
+        if !buf.is_empty() {
+            if was_empty || buf.len() > self.remaining_in_last_fill {
+                self.last_fill_seq = self.publish_seq.load(Ordering::Acquire);
+                self.remaining_in_last_fill = buf.len();
+            }
+            self.line_first_fill_seq.get_or_insert(self.last_fill_seq);
         }
         Ok(buf)
     }
@@ -1889,6 +1935,7 @@ fn reader_loop(
             mark_reader_closed(lock, cvar, None);
             return;
         }
+        seq_reader.begin_line();
         let line = match read_acp_frame_line(&mut seq_reader) {
             Ok(Some(line)) => line,
             Ok(None) => {
@@ -1900,7 +1947,7 @@ fn reader_loop(
                 return;
             }
         };
-        let received_at_publish_seq = seq_reader.last_fill_seq;
+        let received_at_publish_seq = seq_reader.finish_line_seq();
 
         if shutting_down.load(Ordering::Acquire) {
             mark_reader_closed(lock, cvar, None);
@@ -2625,7 +2672,7 @@ fn handle_incoming_message(
                     if (state.open_sealed || state.replay_buffer.is_none())
                         && is_params_relevant_to_bound_session(state, &params)
                     {
-                        state.record_corrupt_permission_ambiguity(&id);
+                        state.record_corrupt_permission_ambiguity();
                         state.latch_protocol_integrity_fence(format!(
                             "corrupt session/request_permission on bound ACP session: {proto_err}"
                         ));
@@ -2724,6 +2771,7 @@ fn handle_incoming_message(
                     tool_call_id,
                     prompt_rpc_id,
                     turn_cancelled_seq,
+                    ambiguous_collision: false,
                     contract_request: PermissionRequest {
                         binding,
                         turn_id,
@@ -4131,11 +4179,37 @@ pub(crate) mod test_hooks {
 
 #[cfg(test)]
 mod tests {
-    use std::io::BufReader;
+    use std::collections::VecDeque;
+    use std::io::{BufReader, Read};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
     use crate::fake_server::pipe_pair;
+
+    struct ScriptedChunkReader<'a> {
+        publish_seq: &'a AtomicU64,
+        steps: VecDeque<(Option<u64>, Vec<u8>)>,
+    }
+
+    impl Read for ScriptedChunkReader<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let Some((next_seq, chunk)) = self.steps.pop_front() else {
+                return Ok(0);
+            };
+            if let Some(seq) = next_seq {
+                self.publish_seq.store(seq, Ordering::Release);
+            }
+            if chunk.is_empty() {
+                return Ok(0);
+            }
+            let n = out.len().min(chunk.len());
+            out[..n].copy_from_slice(&chunk[..n]);
+            if n < chunk.len() {
+                self.steps.push_front((None, chunk[n..].to_vec()));
+            }
+            Ok(n)
+        }
+    }
 
     #[test]
     fn publish_seq_reader_preserves_seq_across_coalesced_lines_and_refreshes_on_refill() {
@@ -4148,27 +4222,104 @@ mod tests {
         pipe_writer.write_all(b"line-1\nline-2\n").unwrap();
         pipe_writer.flush().unwrap();
 
+        seq_reader.begin_line();
         let line1 = read_acp_frame_line(&mut seq_reader).unwrap().unwrap();
         assert_eq!(line1, "line-1");
-        assert_eq!(seq_reader.last_fill_seq, 0);
+        assert_eq!(seq_reader.finish_line_seq(), 0);
 
         // Even if `publish_seq` advances before reading line 2, line 2 was already buffered
-        // in the pre-publication fill and must keep `last_fill_seq == 0`.
+        // in the pre-publication fill and must keep `finish_line_seq() == 0`.
         publish_seq.store(1, Ordering::Release);
 
+        seq_reader.begin_line();
         let line2 = read_acp_frame_line(&mut seq_reader).unwrap().unwrap();
         assert_eq!(line2, "line-2");
-        assert_eq!(seq_reader.last_fill_seq, 0);
+        assert_eq!(seq_reader.finish_line_seq(), 0);
 
         // Next line triggers an underlying refill and captures `publish_seq == 1`.
         pipe_writer.write_all(b"line-3\n").unwrap();
         pipe_writer.flush().unwrap();
 
+        seq_reader.begin_line();
         let line3 = read_acp_frame_line(&mut seq_reader).unwrap().unwrap();
         assert_eq!(line3, "line-3");
-        assert_eq!(seq_reader.last_fill_seq, 1);
+        assert_eq!(seq_reader.finish_line_seq(), 1);
 
         drop(pipe_writer);
+        seq_reader.begin_line();
         assert!(read_acp_frame_line(&mut seq_reader).unwrap().is_none());
+    }
+
+    #[test]
+    fn publish_seq_reader_preserves_first_fill_seq_on_split_line_and_advances_coalesced_next_line()
+    {
+        let publish_seq = AtomicU64::new(0);
+        let scripted = ScriptedChunkReader {
+            publish_seq: &publish_seq,
+            steps: VecDeque::from([
+                // Fill 1: first half of line 1 arrives while `publish_seq == 0`.
+                (None, b"split-part-1-".to_vec()),
+                // Fill 2: `publish_seq` advances to 1 before fill 2 delivers line 1's tail plus
+                // a coalesced second line.
+                (Some(1), b"part-2\ncoalesced-line-2\n".to_vec()),
+            ]),
+        };
+        let mut buffered = BufReader::new(scripted);
+        let mut seq_reader = PublishSeqReader::new(&mut buffered, &publish_seq);
+
+        seq_reader.begin_line();
+        let line1 = read_acp_frame_line(&mut seq_reader).unwrap().unwrap();
+        assert_eq!(line1, "split-part-1-part-2");
+        assert_eq!(
+            seq_reader.finish_line_seq(),
+            0,
+            "multi-fill pre-LF line must retain its first-fill publish_seq (0)"
+        );
+
+        seq_reader.begin_line();
+        let line2 = read_acp_frame_line(&mut seq_reader).unwrap().unwrap();
+        assert_eq!(line2, "coalesced-line-2");
+        assert_eq!(
+            seq_reader.finish_line_seq(),
+            1,
+            "second line coalesced into fill 2 must observe fill 2's publish_seq (1)"
+        );
+
+        seq_reader.begin_line();
+        assert!(read_acp_frame_line(&mut seq_reader).unwrap().is_none());
+    }
+
+    #[test]
+    fn publish_seq_reader_does_not_overwrite_seq_on_eof_after_unterminated_pre_lf_line() {
+        let publish_seq = AtomicU64::new(0);
+        let scripted = ScriptedChunkReader {
+            publish_seq: &publish_seq,
+            steps: VecDeque::from([
+                // Fill 1: unterminated line arrives while `publish_seq == 0`.
+                (None, b"unterminated-pre-lf".to_vec()),
+                // Fill 2: `publish_seq` advances to 1 before EOF (`0` bytes).
+                (Some(1), Vec::new()),
+            ]),
+        };
+        let mut buffered = BufReader::new(scripted);
+        let mut seq_reader = PublishSeqReader::new(&mut buffered, &publish_seq);
+
+        seq_reader.begin_line();
+        let line = read_acp_frame_line(&mut seq_reader).unwrap().unwrap();
+        assert_eq!(line, "unterminated-pre-lf");
+        assert_eq!(
+            seq_reader.finish_line_seq(),
+            0,
+            "EOF refill after publish_seq increment must not overwrite pre-LF line seq"
+        );
+        assert_eq!(
+            seq_reader.last_fill_seq, 0,
+            "empty EOF fill_buf must not overwrite last_fill_seq"
+        );
+
+        // Also verify `Read::read` does not overwrite `last_fill_seq` on 0-byte EOF.
+        let mut scratch = [0u8; 8];
+        assert_eq!(seq_reader.read(&mut scratch).unwrap(), 0);
+        assert_eq!(seq_reader.last_fill_seq, 0);
     }
 }

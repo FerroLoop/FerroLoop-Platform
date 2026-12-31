@@ -525,6 +525,7 @@ impl PermissionResponder for AcpSession {
             let tool_call_id = entry.tool_call_id.clone();
             let prompt_rpc_id = entry.prompt_rpc_id.clone();
             let turn_id = entry.contract_request.turn_id.clone();
+            let ambiguous_collision = entry.ambiguous_collision;
             let frame = match encode_permission_selected(rpc_id.clone(), &option_id) {
                 Ok(frame) => frame,
                 Err(err) => {
@@ -562,7 +563,7 @@ impl PermissionResponder for AcpSession {
                 cancelled_seq_before,
                 published_seq: Arc::clone(&published_seq),
                 settled_before_write: false,
-                ambiguous_collision: false,
+                ambiguous_collision,
             });
             let tx_guard = TransmittingPermissionGuard {
                 state: Arc::clone(&self.conn.state),
