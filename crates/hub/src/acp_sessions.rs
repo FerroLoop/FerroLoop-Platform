@@ -1,5 +1,5 @@
 //! Hub-owned live handles for explicitly selected ACP sessions.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -27,13 +27,26 @@ pub(crate) struct AcpSessions {
     pub(crate) registry: fl_core::vendor_adapter::InteractiveSessionRegistry,
 }
 
+const MAX_RESOLVED_PERMISSIONS_HISTORY: usize = 256;
+
+#[derive(Debug, Clone)]
+struct AnnouncedPermission {
+    permission: InteractivePendingPermission,
+    explicitly_resolved_unknown: bool,
+    epoch: u64,
+}
+
 #[derive(Debug)]
 struct LiveDriver {
     driver: Arc<dyn InteractiveSessionDriver>,
     closing: bool,
-    announced_permission_ids: BTreeSet<String>,
+    announced_permissions: BTreeMap<String, AnnouncedPermission>,
+    in_flight_permission_responses: Vec<InteractivePendingPermission>,
+    resolved_permissions: VecDeque<(u64, InteractivePendingPermission)>,
+    permission_state_epoch: u64,
     last_broadcast_usage: Option<InteractiveUsageSnapshot>,
     event_sync_lock: Arc<Mutex<()>>,
+    control_mutation_lock: Arc<Mutex<()>>,
 }
 
 impl LiveDriver {
@@ -41,9 +54,221 @@ impl LiveDriver {
         Self {
             driver,
             closing,
-            announced_permission_ids: BTreeSet::new(),
+            announced_permissions: BTreeMap::new(),
+            in_flight_permission_responses: Vec::new(),
+            resolved_permissions: VecDeque::new(),
+            permission_state_epoch: 0,
             last_broadcast_usage: None,
             event_sync_lock: Arc::new(Mutex::new(())),
+            control_mutation_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    fn record_resolved_permission(&mut self, permission: InteractivePendingPermission) {
+        self.permission_state_epoch = self.permission_state_epoch.saturating_add(1);
+        let epoch = self.permission_state_epoch;
+        if self.resolved_permissions.len() >= MAX_RESOLVED_PERMISSIONS_HISTORY {
+            self.resolved_permissions.pop_front();
+        }
+        self.resolved_permissions.push_back((epoch, permission));
+    }
+
+    fn is_in_flight(&self, permission: &InteractivePendingPermission) -> bool {
+        self.in_flight_permission_responses
+            .iter()
+            .any(|p| p == permission)
+    }
+
+    fn was_resolved_since(
+        &self,
+        permission: &InteractivePendingPermission,
+        start_epoch: u64,
+    ) -> bool {
+        self.resolved_permissions
+            .iter()
+            .any(|(epoch, resolved)| *epoch > start_epoch && resolved == permission)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AcpPermissionResponseOutcome {
+    Confirmed,
+    OutcomeUnknown,
+    CancelledOrExpired,
+    StillPending,
+}
+
+/// RAII guard tracking an in-flight `driver.respond(...)` call for a specific permission
+/// incarnation so concurrent `sync_acp_driver_events` polls do not prematurely emit
+/// `cancelled_or_expired`, and cleanup still runs if the driver call panics.
+pub(crate) struct AcpInFlightPermissionGuard {
+    state: HubState,
+    session_id: String,
+    driver: Arc<dyn InteractiveSessionDriver>,
+    permission: InteractivePendingPermission,
+    finished: bool,
+}
+
+impl AcpInFlightPermissionGuard {
+    pub(crate) fn finish(mut self, outcome: AcpPermissionResponseOutcome) {
+        self.finished = true;
+        #[cfg(test)]
+        test_hooks::maybe_pause_before_publish_lock();
+
+        let perm_id = self.permission.request.request_id.clone();
+        let mut drivers = self
+            .state
+            .acp_sessions
+            .drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = drivers.get_mut(&self.session_id) else {
+            return;
+        };
+        if !Arc::ptr_eq(&entry.driver, &self.driver) {
+            return;
+        }
+        if let Some(pos) = entry
+            .in_flight_permission_responses
+            .iter()
+            .position(|p| p == &self.permission)
+        {
+            entry.in_flight_permission_responses.swap_remove(pos);
+        }
+        if entry.closing {
+            return;
+        }
+
+        match outcome {
+            AcpPermissionResponseOutcome::Confirmed => {
+                if entry
+                    .announced_permissions
+                    .get(&perm_id)
+                    .is_some_and(|announced| announced.permission == self.permission)
+                {
+                    entry.announced_permissions.remove(&perm_id);
+                }
+                entry.record_resolved_permission(self.permission.clone());
+                crate::ws::broadcast_acp_permission_resolved(
+                    &self.state,
+                    &self.session_id,
+                    &perm_id,
+                    crate::ws::AcpPermissionOutcome::Confirmed,
+                );
+            }
+            AcpPermissionResponseOutcome::OutcomeUnknown => {
+                entry.permission_state_epoch = entry.permission_state_epoch.saturating_add(1);
+                let epoch = entry.permission_state_epoch;
+                match entry.announced_permissions.get_mut(&perm_id) {
+                    Some(announced) if announced.permission == self.permission => {
+                        announced.explicitly_resolved_unknown = true;
+                        announced.epoch = epoch;
+                    }
+                    None => {
+                        entry.announced_permissions.insert(
+                            perm_id.clone(),
+                            AnnouncedPermission {
+                                permission: self.permission.clone(),
+                                explicitly_resolved_unknown: true,
+                                epoch,
+                            },
+                        );
+                    }
+                    Some(_) => {}
+                }
+                crate::ws::broadcast_acp_permission_resolved(
+                    &self.state,
+                    &self.session_id,
+                    &perm_id,
+                    crate::ws::AcpPermissionOutcome::OutcomeUnknown,
+                );
+            }
+            AcpPermissionResponseOutcome::CancelledOrExpired => {
+                let matches_announced = entry
+                    .announced_permissions
+                    .get(&perm_id)
+                    .is_some_and(|announced| announced.permission == self.permission);
+                let should_broadcast =
+                    entry
+                        .announced_permissions
+                        .get(&perm_id)
+                        .is_some_and(|announced| {
+                            announced.permission == self.permission
+                                && !announced.explicitly_resolved_unknown
+                        });
+                if matches_announced {
+                    entry.announced_permissions.remove(&perm_id);
+                }
+                entry.record_resolved_permission(self.permission.clone());
+                if should_broadcast {
+                    crate::ws::broadcast_acp_permission_resolved(
+                        &self.state,
+                        &self.session_id,
+                        &perm_id,
+                        crate::ws::AcpPermissionOutcome::CancelledOrExpired,
+                    );
+                }
+            }
+            AcpPermissionResponseOutcome::StillPending => {}
+        }
+    }
+}
+
+impl Drop for AcpInFlightPermissionGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let mut drivers = self
+            .state
+            .acp_sessions
+            .drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = drivers.get_mut(&self.session_id)
+            && Arc::ptr_eq(&entry.driver, &self.driver)
+            && let Some(pos) = entry
+                .in_flight_permission_responses
+                .iter()
+                .position(|p| p == &self.permission)
+        {
+            entry.in_flight_permission_responses.swap_remove(pos);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::cell::RefCell;
+    use std::sync::mpsc::{Receiver, Sender};
+    use std::time::Duration;
+
+    type PauseGate = (Sender<()>, Receiver<()>);
+
+    thread_local! {
+        static PRE_PUBLISH_LOCK_GATE: RefCell<Option<PauseGate>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) struct PrePublishLockGateGuard(Option<PauseGate>);
+
+    impl Drop for PrePublishLockGateGuard {
+        fn drop(&mut self) {
+            PRE_PUBLISH_LOCK_GATE.set(self.0.take());
+        }
+    }
+
+    pub(crate) fn arm_pre_publish_lock_gate(
+        entered_tx: Sender<()>,
+        release_rx: Receiver<()>,
+    ) -> PrePublishLockGateGuard {
+        PrePublishLockGateGuard(PRE_PUBLISH_LOCK_GATE.replace(Some((entered_tx, release_rx))))
+    }
+
+    pub(crate) fn maybe_pause_before_publish_lock() {
+        let gate = PRE_PUBLISH_LOCK_GATE.with(|slot| slot.borrow_mut().take());
+        if let Some((entered_tx, release_rx)) = gate {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
         }
     }
 }
@@ -136,11 +361,143 @@ impl HubState {
         Ok(())
     }
 
-    /// Synchronize live ACP driver state (newly appeared pending permissions and changed usage
-    /// snapshots) into `/ws/v1` broadcasts and return that exact synchronized snapshot. Driver
-    /// snapshots and WS broadcasts run outside the `acp_sessions.drivers` mutex; a per-driver
-    /// sync lock serializes concurrent observers so stale snapshots cannot re-announce resolved
-    /// permissions or emit out-of-order usage.
+    /// Return the per-driver control mutation lock that serializes `/model`, `/acp/model`, and
+    /// `/acp/mode` updates on the exact installed driver instance.
+    pub(crate) fn acp_control_mutation_lock(
+        &self,
+        session_id: &str,
+        driver: &Arc<dyn InteractiveSessionDriver>,
+    ) -> Option<Arc<Mutex<()>>> {
+        self.acp_sessions
+            .drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(session_id)
+            .filter(|entry| !entry.closing && Arc::ptr_eq(&entry.driver, driver))
+            .map(|entry| Arc::clone(&entry.control_mutation_lock))
+    }
+
+    /// Execute a non-blocking WS publication closure while holding `acp_sessions.drivers`,
+    /// atomically verifying that `driver` is still the live, non-closing handle for `session_id`.
+    /// This strictly orders WS broadcasts before driver close or replacement.
+    pub(crate) fn publish_acp_events_for_driver(
+        &self,
+        session_id: &str,
+        driver: &Arc<dyn InteractiveSessionDriver>,
+        publish: impl FnOnce(),
+    ) -> bool {
+        #[cfg(test)]
+        test_hooks::maybe_pause_before_publish_lock();
+
+        let drivers = self
+            .acp_sessions
+            .drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = drivers.get(session_id) {
+            if !entry.closing && Arc::ptr_eq(&entry.driver, driver) {
+                publish();
+                return true;
+            }
+            return false;
+        }
+        #[cfg(test)]
+        if crate::acp_controls_api::is_test_acp_driver(session_id, driver) {
+            drop(drivers);
+            publish();
+            return true;
+        }
+        false
+    }
+
+    /// Register a specific permission incarnation as in-flight before calling `driver.respond(...)`.
+    pub(crate) fn begin_acp_permission_response(
+        &self,
+        session_id: &str,
+        driver: &Arc<dyn InteractiveSessionDriver>,
+        permission: InteractivePendingPermission,
+    ) -> Option<AcpInFlightPermissionGuard> {
+        let mut drivers = self
+            .acp_sessions
+            .drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = drivers.get_mut(session_id)?;
+        if entry.closing || !Arc::ptr_eq(&entry.driver, driver) {
+            return None;
+        }
+        entry
+            .in_flight_permission_responses
+            .push(permission.clone());
+        Some(AcpInFlightPermissionGuard {
+            state: self.clone(),
+            session_id: session_id.to_string(),
+            driver: Arc::clone(driver),
+            permission,
+            finished: false,
+        })
+    }
+
+    /// Reconcile a permission ID that is already absent from `driver.pending_permissions()` during
+    /// an explicit respond call: if it was announced, is not in-flight, and was not already
+    /// explicitly marked `OutcomeUnknown`, remove it and emit `cancelled_or_expired` once under
+    /// `acp_sessions.drivers`.
+    pub(crate) fn mark_absent_acp_permission_cancelled(
+        &self,
+        session_id: &str,
+        driver: &Arc<dyn InteractiveSessionDriver>,
+        permission_id: &str,
+    ) {
+        let mut drivers = self
+            .acp_sessions
+            .drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = drivers.get_mut(session_id) else {
+            return;
+        };
+        if entry.closing || !Arc::ptr_eq(&entry.driver, driver) {
+            return;
+        }
+        let Some(announced) = entry.announced_permissions.get(permission_id) else {
+            return;
+        };
+        if entry.is_in_flight(&announced.permission) {
+            return;
+        }
+        let announced = entry
+            .announced_permissions
+            .remove(permission_id)
+            .expect("checked above");
+        entry.record_resolved_permission(announced.permission);
+        if !announced.explicitly_resolved_unknown {
+            crate::ws::broadcast_acp_permission_resolved(
+                self,
+                session_id,
+                permission_id,
+                crate::ws::AcpPermissionOutcome::CancelledOrExpired,
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_acp_driver_closing_for_test(&self, session_id: &str, closing: bool) {
+        if let Some(entry) = self
+            .acp_sessions
+            .drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(session_id)
+        {
+            entry.closing = closing;
+        }
+    }
+
+    /// Synchronize live ACP driver state (pending permission lifecycle transitions and changed
+    /// usage snapshots) into `/ws/v1` broadcasts and return that exact synchronized snapshot.
+    /// Blocking driver snapshots run outside `acp_sessions.drivers` (serialized by a per-driver
+    /// `event_sync_lock`); tracking updates and non-blocking WS broadcasts execute atomically
+    /// under `acp_sessions.drivers` after verifying the exact driver is still live and non-closing.
     pub(crate) fn sync_acp_driver_events(
         &self,
         session_id: &str,
@@ -182,57 +539,117 @@ impl HubState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
 
-        let pending = driver.pending_permissions();
-        let usage = driver.usage_snapshot();
-
-        let (new_permissions, updated_usage) = {
-            let mut drivers = self
+        let start_epoch = {
+            let drivers = self
                 .acp_sessions
                 .drivers
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let Some(entry) = drivers.get_mut(session_id) else {
-                return (Vec::new(), None);
-            };
-            if entry.closing || !Arc::ptr_eq(&entry.driver, driver) {
-                return (Vec::new(), None);
-            }
-
-            let current_ids: BTreeSet<&str> = pending
-                .iter()
-                .map(|perm| perm.request.request_id.as_str())
-                .collect();
-            entry
-                .announced_permission_ids
-                .retain(|id| current_ids.contains(id.as_str()));
-
-            let mut new_permissions = Vec::new();
-            for perm in &pending {
-                if entry
-                    .announced_permission_ids
-                    .insert(perm.request.request_id.clone())
-                {
-                    new_permissions.push(perm.clone());
+            match drivers.get(session_id) {
+                Some(entry) if !entry.closing && Arc::ptr_eq(&entry.driver, driver) => {
+                    entry.permission_state_epoch
                 }
+                _ => return (Vec::new(), None),
             }
-
-            let updated_usage = match usage.as_ref() {
-                Some(snapshot) if entry.last_broadcast_usage.as_ref() != Some(snapshot) => {
-                    entry.last_broadcast_usage = Some(snapshot.clone());
-                    Some(snapshot.clone())
-                }
-                _ => None,
-            };
-
-            (new_permissions, updated_usage)
         };
 
-        for perm in new_permissions {
-            crate::ws::broadcast_acp_permission_requested(self, session_id, perm);
+        let pending = driver.pending_permissions();
+        let usage = driver.usage_snapshot();
+
+        #[cfg(test)]
+        test_hooks::maybe_pause_before_publish_lock();
+
+        let mut drivers = self
+            .acp_sessions
+            .drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = drivers.get_mut(session_id) else {
+            return (Vec::new(), None);
+        };
+        if entry.closing || !Arc::ptr_eq(&entry.driver, driver) {
+            return (Vec::new(), None);
         }
-        if let Some(usage) = updated_usage {
-            crate::ws::broadcast_acp_usage_updated(self, session_id, usage);
+
+        let current_ids: BTreeSet<&str> = pending
+            .iter()
+            .map(|perm| perm.request.request_id.as_str())
+            .collect();
+        let disappeared_ids: Vec<String> = entry
+            .announced_permissions
+            .iter()
+            .filter(|(id, announced)| {
+                !current_ids.contains(id.as_str())
+                    && announced.epoch <= start_epoch
+                    && !entry.is_in_flight(&announced.permission)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in disappeared_ids {
+            if let Some(announced) = entry.announced_permissions.remove(&id)
+                && !announced.explicitly_resolved_unknown
+            {
+                crate::ws::broadcast_acp_permission_resolved(
+                    self,
+                    session_id,
+                    &id,
+                    crate::ws::AcpPermissionOutcome::CancelledOrExpired,
+                );
+            }
         }
+
+        for perm in &pending {
+            if entry.was_resolved_since(perm, start_epoch) {
+                continue;
+            }
+            let id = &perm.request.request_id;
+            match entry.announced_permissions.get(id) {
+                None => {
+                    let epoch = entry.permission_state_epoch;
+                    entry.announced_permissions.insert(
+                        id.clone(),
+                        AnnouncedPermission {
+                            permission: perm.clone(),
+                            explicitly_resolved_unknown: false,
+                            epoch,
+                        },
+                    );
+                    crate::ws::broadcast_acp_permission_requested(self, session_id, perm.clone());
+                }
+                Some(prev) if prev.permission != *perm => {
+                    if prev.epoch > start_epoch || entry.is_in_flight(&prev.permission) {
+                        continue;
+                    }
+                    if !prev.explicitly_resolved_unknown {
+                        crate::ws::broadcast_acp_permission_resolved(
+                            self,
+                            session_id,
+                            id,
+                            crate::ws::AcpPermissionOutcome::CancelledOrExpired,
+                        );
+                    }
+                    let epoch = entry.permission_state_epoch;
+                    entry.announced_permissions.insert(
+                        id.clone(),
+                        AnnouncedPermission {
+                            permission: perm.clone(),
+                            explicitly_resolved_unknown: false,
+                            epoch,
+                        },
+                    );
+                    crate::ws::broadcast_acp_permission_requested(self, session_id, perm.clone());
+                }
+                Some(_) => {}
+            }
+        }
+
+        if let Some(snapshot) = usage.as_ref()
+            && entry.last_broadcast_usage.as_ref() != Some(snapshot)
+        {
+            entry.last_broadcast_usage = Some(snapshot.clone());
+            crate::ws::broadcast_acp_usage_updated(self, session_id, snapshot.clone());
+        }
+
         (pending, usage)
     }
 

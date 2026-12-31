@@ -483,6 +483,7 @@ impl HubState {
         Some(AcpDrainClaim {
             state: self.clone(),
             item,
+            reschedule_after_drop: AtomicBool::new(false),
         })
     }
 }
@@ -543,6 +544,7 @@ impl Drop for AcpEventWatcherGuard {
 struct AcpDrainClaim {
     state: HubState,
     item: QueuedOperatorPrompt,
+    reschedule_after_drop: AtomicBool,
 }
 
 impl AcpDrainClaim {
@@ -568,7 +570,7 @@ impl AcpDrainClaim {
         &self,
         driver: &dyn InteractiveSessionDriver,
     ) -> Option<RegistryAuthorityGuard> {
-        let store = self.state.try_open_lifecycle_store().ok()?;
+        let store = self.state.open_store().ok()?;
         let authority = RegistryAuthorityGuard::acquire(&store, false).ok()?;
         let record = lifecycle::get_hosted_session_by_id(&*store, &self.item.session_id).ok()??;
         if !record.hosted
@@ -732,6 +734,9 @@ impl AcpDrainClaim {
         if remaining.is_empty() {
             queues.queues.remove(&item.session_id);
         }
+        if !unknown {
+            self.reschedule_after_drop.store(true, Ordering::Release);
+        }
         drop(queues);
 
         self.state.broadcast(
@@ -782,16 +787,27 @@ impl AcpDrainClaim {
 
 impl Drop for AcpDrainClaim {
     fn drop(&mut self) {
-        let Ok(mut queues) = self.state.prompt_queues.lock() else {
-            return;
+        let should_reschedule = {
+            let Ok(mut queues) = self.state.prompt_queues.lock() else {
+                return;
+            };
+            if let Some(head) = self.head_mut(&mut queues)
+                && head.delivery_state == QueuedDeliveryState::Sending
+            {
+                mark_unknown(head);
+                queues.checkpoint();
+            }
+            queues.active_queue_sends.remove(&self.item.session_id);
+            self.reschedule_after_drop.load(Ordering::Acquire)
+                && !std::thread::panicking()
+                && queues
+                    .queues
+                    .get(&self.item.session_id)
+                    .is_some_and(|queue| !queue.is_empty())
         };
-        if let Some(head) = self.head_mut(&mut queues)
-            && head.delivery_state == QueuedDeliveryState::Sending
-        {
-            mark_unknown(head);
-            queues.checkpoint();
+        if should_reschedule {
+            self.state.schedule_acp_queue_drain(&self.item.session_id);
         }
-        queues.active_queue_sends.remove(&self.item.session_id);
     }
 }
 

@@ -262,7 +262,7 @@ pub(super) fn cancel_pending_prompt(state: &HubState, id: &str, prompt_id: &str)
     HttpResponse::json(200, update)
 }
 
-pub(super) fn unavailable(id: &str) -> HttpResponse {
+pub(crate) fn unavailable(id: &str) -> HttpResponse {
     operator_prompt_refusal(
         id,
         409,
@@ -333,17 +333,14 @@ pub(super) fn interrupt(
         );
     };
     let binding = driver.binding();
-    let Some(outcome) = with_owned_binding(state, id, |_, active| {
-        (*active == binding
-            && state
-                .acp_driver(id)
-                .is_some_and(|current| Arc::ptr_eq(&current, &driver)))
-        .then(|| driver.interrupt(&binding, &turn_id, Duration::from_secs(5)))
+    let Some(outcome) = with_owned_live_driver(state, id, &driver, |_, active, _| {
+        (*active == binding).then(|| driver.interrupt(&binding, &turn_id, Duration::from_secs(5)))
     }) else {
         return unavailable(id);
     };
     match outcome {
         TurnDeliveryOutcome::Accepted { .. } => {
+            let _ = state.sync_acp_driver_events(id, &driver);
             let data = json!({
                 "session_id": id,
                 "interrupted": true,
@@ -435,19 +432,29 @@ where
     }
 }
 
-/// Recheck the durable owner and route and retain shared authority for the operation.
-/// The callback runs with the Store released.
-fn with_owned_binding<T>(
+fn verify_owned_live_session(
     state: &HubState,
     session_id: &str,
-    operation: impl FnOnce(&HostedSessionRecord, &AdapterIdentityBinding) -> Option<T>,
-) -> Option<T> {
+    expected_driver: Option<&Arc<dyn InteractiveSessionDriver>>,
+) -> Option<(
+    HostedSessionRecord,
+    AdapterIdentityBinding,
+    RegistryAuthorityGuard,
+)> {
     let store = state.open_store().ok()?;
-    let _authority = RegistryAuthorityGuard::acquire(&store, false).ok()?;
+    let authority = RegistryAuthorityGuard::acquire(&store, false).ok()?;
     let record = lifecycle::get_hosted_session_by_id(&*store, session_id).ok()??;
+    if record.status != STATUS_RUNNING || !lifecycle::is_live_hosted(&record) {
+        return None;
+    }
     let agent = lifecycle::ensure_acp_assignment(&*store, &record).ok()?;
-    let driver = active_driver(state, &record)?;
-    let binding = driver.binding();
+    let live = active_driver(state, &record)?;
+    if let Some(driver) = expected_driver
+        && !Arc::ptr_eq(&live, driver)
+    {
+        return None;
+    }
+    let binding = live.binding();
     let socket = state.acp_wire_socket()?;
     let expected = VendorRoute::HubManaged {
         vendor: record.vendor.clone(),
@@ -463,7 +470,35 @@ fn with_owned_binding<T>(
         return None;
     }
     drop(store);
+    Some((record, binding, authority))
+}
+
+/// Recheck the durable owner and route and retain shared authority for the operation.
+/// The callback runs with the Store released.
+fn with_owned_binding<T>(
+    state: &HubState,
+    session_id: &str,
+    operation: impl FnOnce(&HostedSessionRecord, &AdapterIdentityBinding) -> Option<T>,
+) -> Option<T> {
+    let (record, binding, _authority) = verify_owned_live_session(state, session_id, None)?;
     operation(&record, &binding)
+}
+
+/// Recheck the durable owner, assignment, managed route, and exact live driver identity while
+/// retaining non-blocking shared registry authority across the callback.
+/// The Store handle is released before invoking `operation`.
+pub(crate) fn with_owned_live_driver<T>(
+    state: &HubState,
+    session_id: &str,
+    driver: &Arc<dyn InteractiveSessionDriver>,
+    operation: impl FnOnce(
+        &HostedSessionRecord,
+        &AdapterIdentityBinding,
+        &RegistryAuthorityGuard,
+    ) -> Option<T>,
+) -> Option<T> {
+    let (record, binding, authority) = verify_owned_live_session(state, session_id, Some(driver))?;
+    operation(&record, &binding, &authority)
 }
 
 pub(super) fn enqueue_operator(
@@ -1569,6 +1604,12 @@ mod tests {
         pending_read_gate: std::sync::Mutex<Option<SyncGate>>,
         set_model_gate: std::sync::Mutex<Option<SyncGate>>,
         set_mode_gate: std::sync::Mutex<Option<SyncGate>>,
+        active_turn: std::sync::Mutex<Option<String>>,
+        interrupt_clears_permissions: std::sync::atomic::AtomicBool,
+        respond_outcome_override:
+            std::sync::Mutex<Option<fl_core::vendor_adapter::TurnDeliveryOutcome>>,
+        respond_gate: std::sync::Mutex<Option<SyncGate>>,
+        set_thought_error: std::sync::Mutex<Option<String>>,
     }
 
     impl InteractiveControlDriver {
@@ -1691,6 +1732,11 @@ mod tests {
                 pending_read_gate: std::sync::Mutex::new(None),
                 set_model_gate: std::sync::Mutex::new(None),
                 set_mode_gate: std::sync::Mutex::new(None),
+                active_turn: std::sync::Mutex::new(None),
+                interrupt_clears_permissions: std::sync::atomic::AtomicBool::new(false),
+                respond_outcome_override: std::sync::Mutex::new(None),
+                respond_gate: std::sync::Mutex::new(None),
+                set_thought_error: std::sync::Mutex::new(None),
             })
         }
 
@@ -1776,10 +1822,18 @@ mod tests {
         fn interrupt(
             &self,
             _: &fl_core::vendor_adapter::AdapterIdentityBinding,
-            _: &str,
+            turn_id: &str,
             _: std::time::Duration,
         ) -> fl_core::vendor_adapter::TurnDeliveryOutcome {
-            fl_core::vendor_adapter::TurnDeliveryOutcome::Accepted { turn_id: None }
+            if self
+                .interrupt_clears_permissions
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                self.permissions.lock().unwrap().clear();
+            }
+            fl_core::vendor_adapter::TurnDeliveryOutcome::Accepted {
+                turn_id: Some(turn_id.to_string()),
+            }
         }
     }
 
@@ -1790,10 +1844,25 @@ mod tests {
             _: std::time::Duration,
         ) -> fl_core::vendor_adapter::TurnDeliveryOutcome {
             let req_id = response.request().request_id.clone();
-            self.permissions
-                .lock()
-                .unwrap()
-                .retain(|p| p.request.request_id != req_id);
+            let override_outcome = self.respond_outcome_override.lock().unwrap().clone();
+            let remove_pending = !matches!(
+                override_outcome,
+                Some(fl_core::vendor_adapter::TurnDeliveryOutcome::OutcomeUnknown { .. })
+            );
+            if remove_pending {
+                self.permissions
+                    .lock()
+                    .unwrap()
+                    .retain(|p| p.request.request_id != req_id);
+            }
+            let gate = self.respond_gate.lock().unwrap().take();
+            if let Some((entered_tx, release_rx)) = gate {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+            }
+            if let Some(outcome) = override_outcome {
+                return outcome;
+            }
             if response.decision() == fl_core::vendor_adapter::PermissionDecision::AllowOnce
                 && let Some(tx) = self.approval_tx.lock().unwrap().take()
             {
@@ -1815,7 +1884,7 @@ mod tests {
         }
 
         fn active_turn_id(&self) -> Option<String> {
-            None
+            self.active_turn.lock().unwrap().clone()
         }
 
         fn config(&self) -> fl_core::vendor_adapter::InteractiveSessionConfig {
@@ -1830,16 +1899,19 @@ mod tests {
             fl_core::vendor_adapter::InteractiveSessionConfig,
             fl_core::vendor_adapter::VendorAdapterError,
         > {
+            let snapshot = {
+                let mut cfg = self.config.lock().unwrap();
+                if let Some(axis) = cfg.model.as_mut() {
+                    axis.current_value = model.to_string();
+                }
+                cfg.clone()
+            };
             let gate = self.set_model_gate.lock().unwrap().take();
             if let Some((entered_tx, release_rx)) = gate {
                 let _ = entered_tx.send(());
                 let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
             }
-            let mut cfg = self.config.lock().unwrap();
-            if let Some(axis) = cfg.model.as_mut() {
-                axis.current_value = model.to_string();
-            }
-            Ok(cfg.clone())
+            Ok(snapshot)
         }
 
         fn set_thought_level(
@@ -1850,6 +1922,12 @@ mod tests {
             fl_core::vendor_adapter::InteractiveSessionConfig,
             fl_core::vendor_adapter::VendorAdapterError,
         > {
+            if let Some(reason) = self.set_thought_error.lock().unwrap().take() {
+                return Err(fl_core::vendor_adapter::VendorAdapterError::Transport {
+                    vendor: self.vendor.into(),
+                    reason,
+                });
+            }
             let mut cfg = self.config.lock().unwrap();
             if let Some(axis) = cfg.thought_level.as_mut() {
                 axis.current_value = level.to_string();
@@ -2510,7 +2588,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn replaced_acp_driver_cannot_overwrite_model_or_broadcast_stale_config_updated() {
-        let (home, state, factory) = interactive_fixture(false, false);
+        let (home, state, factory) = interactive_fixture(true, false);
         *factory.allow_resume.lock().unwrap() = true;
         let _ingress = WireIngress::start(&state).unwrap();
         check(
@@ -2527,6 +2605,8 @@ mod tests {
         let d1 = factory.latest_driver();
 
         // 1. Start an in-flight POST /acp/model on D1 and pause inside D1.set_model().
+        //    Because live controls now hold shared RegistryAuthorityGuard through mutation,
+        //    persistence, and WS publish, a concurrent restart is fenced with 409 Conflict.
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         *d1.set_model_gate.lock().unwrap() = Some((entered_tx, release_rx));
@@ -2548,7 +2628,20 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("D1 should enter set_model");
 
-        // 2. Restart the hosted ACP session via resume_acp_fenced, replacing D1 with D2
+        let fenced_restart = request(
+            &state,
+            "POST",
+            &format!("/api/v1/hosted-sessions/{hosted_id}/restart"),
+            None,
+        );
+        assert_eq!(
+            fenced_restart.status, 409,
+            "restart must be fenced while live ACP model control holds shared registry authority"
+        );
+        release_tx.send(()).unwrap();
+        let _ = d1_thread.join().unwrap();
+
+        // 2. Now restart the hosted ACP session via resume_acp_fenced, replacing D1 with D2
         //    under the exact same session_id, acp_session_id, and acp_generation.
         check(
             request(
@@ -2581,12 +2674,29 @@ mod tests {
             assert_eq!(saved.model.as_deref(), Some("model-gamma"));
         }
 
-        // 3. Release D1's in-flight model change; D1 must NOT overwrite D2's persisted model
-        //    or broadcast a stale acp.config_updated frame.
+        // 3. Invoking handle_post_acp_model_for_driver with stale replaced D1 fails closed with
+        //    409 acp_session_unavailable, does not mutate D1, does not overwrite D2's persisted
+        //    model, and broadcasts zero stale acp.config_updated frames.
         let mut ws_rx = state.subscribe();
-        release_tx.send(()).unwrap();
-        let _ = d1_thread.join().unwrap();
-
+        let stale_d1: Arc<dyn InteractiveSessionDriver> = d1.clone();
+        let d1_before = d1.config();
+        let stale_req = HttpRequest::new("POST", format!("{SESSIONS}/{hosted_id}/model"))
+            .with_json_body(&json!({"model": "model-alpha"}));
+        let stale_resp = crate::acp_controls_api::handle_post_acp_model_for_driver(
+            &state,
+            &HubAuthority::Owner {
+                login: "owner".into(),
+            },
+            &hosted_id,
+            &stale_d1,
+            &stale_req,
+        );
+        assert_eq!(stale_resp.status, 409);
+        assert_eq!(
+            stale_resp.json_value().unwrap()["refusal_reason"],
+            "acp_session_unavailable"
+        );
+        assert_eq!(d1.config(), d1_before);
         {
             let store = state.open_store().unwrap();
             let saved = lifecycle::get_hosted_session_by_id(&*store, &hosted_id)
@@ -2606,7 +2716,8 @@ mod tests {
             );
         }
 
-        // 4. Verify the same protection for POST /acp/mode when D2 is replaced by D3 in flight.
+        // 4. Verify POST /acp/mode also holds shared registry authority during driver.set_mode()
+        //    and replaced D2 cannot publish WS events after restart installs D3.
         let (mode_entered_tx, mode_entered_rx) = std::sync::mpsc::channel();
         let (mode_release_tx, mode_release_rx) = std::sync::mpsc::channel();
         *d2.set_mode_gate.lock().unwrap() = Some((mode_entered_tx, mode_release_rx));
@@ -2628,6 +2739,20 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("D2 should enter set_mode");
 
+        assert_eq!(
+            request(
+                &state,
+                "POST",
+                &format!("/api/v1/hosted-sessions/{hosted_id}/restart"),
+                None,
+            )
+            .status,
+            409,
+            "restart must be fenced while live ACP mode control holds shared registry authority"
+        );
+        mode_release_tx.send(()).unwrap();
+        let _ = d2_mode_thread.join().unwrap();
+
         check(
             request(
                 &state,
@@ -2639,35 +2764,52 @@ mod tests {
         );
         let d3 = factory.latest_driver();
         assert!(!Arc::ptr_eq(&d2, &d3));
-
+        let stale_d2: Arc<dyn InteractiveSessionDriver> = d2.clone();
         let mut ws_rx = state.subscribe();
-        mode_release_tx.send(()).unwrap();
-        let _ = d2_mode_thread.join().unwrap();
-        while let Ok(frame) = ws_rx.try_recv() {
-            assert_ne!(
-                frame.event,
-                crate::ws::ACP_EVENT_CONFIG_UPDATED,
-                "replaced D2 must never broadcast stale mode acp.config_updated: {frame:?}"
-            );
-        }
+        assert!(
+            !state.publish_acp_events_for_driver(&hosted_id, &stale_d2, || {
+                crate::ws::broadcast_acp_config_updated(&state, &hosted_id, d2.config());
+            }),
+            "replaced D2 must never publish WS events"
+        );
+        assert!(ws_rx.try_recv().is_err());
 
-        // 5. While an exclusive RegistryAuthorityGuard is held (e.g. concurrent resume_acp_fenced),
-        //    live D3 must neither overwrite the store nor broadcast acp.config_updated.
+        // 5. While an exclusive RegistryAuthorityGuard is held (e.g. concurrent lifecycle mutation),
+        //    live D3 fails closed with 409 acp_session_unavailable on all live controls with ZERO
+        //    driver mutations, store writes, or WS broadcasts.
         let (store_path, store_kind) = {
             let store = state.open_store().unwrap();
             (store.registry_path().unwrap(), store.kind())
         };
+        let d3_before = d3.config();
         let _exclusive =
             RegistryAuthorityGuard::acquire_for_bound_file(store_path, store_kind, true).unwrap();
         let mut ws_rx = state.subscribe();
-        check(
-            request(
-                &state,
-                "POST",
-                &format!("{SESSIONS}/{hosted_id}/acp/model"),
-                Some(json!({"model": "model-alpha"})),
+        for (path, body) in [
+            (
+                format!("{SESSIONS}/{hosted_id}/acp/model"),
+                json!({"model": "model-beta"}),
             ),
-            200,
+            (
+                format!("{SESSIONS}/{hosted_id}/model"),
+                json!({"model": "model-beta"}),
+            ),
+            (
+                format!("{SESSIONS}/{hosted_id}/acp/mode"),
+                json!({"mode": "plan"}),
+            ),
+            (
+                format!("{SESSIONS}/{hosted_id}/permissions/perm-init-1/respond"),
+                json!({"decision": "deny"}),
+            ),
+        ] {
+            let resp = check(request(&state, "POST", &path, Some(body)), 409);
+            assert_eq!(resp["refusal_reason"], "acp_session_unavailable", "{path}");
+        }
+        assert_eq!(
+            d3.config(),
+            d3_before,
+            "fenced controls must not mutate live driver"
         );
         {
             let store = state.open_store().unwrap();
@@ -2680,13 +2822,10 @@ mod tests {
                 "model persistence must respect exclusive RegistryAuthorityGuard"
             );
         }
-        while let Ok(frame) = ws_rx.try_recv() {
-            assert_ne!(
-                frame.event,
-                crate::ws::ACP_EVENT_CONFIG_UPDATED,
-                "fenced model update must not broadcast acp.config_updated: {frame:?}"
-            );
-        }
+        assert!(
+            ws_rx.try_recv().is_err(),
+            "fenced controls must not broadcast WS events"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2818,6 +2957,15 @@ mod tests {
         );
         assert_eq!(d1.usage_snapshot_calls.load(Ordering::SeqCst), 1);
         assert_eq!(cfg["usage"]["total_tokens"], 2_222);
+        let withdrawn_frame = ws_rx
+            .try_recv()
+            .expect("disappeared perm-view-1 must emit acp.permission_resolved");
+        assert_eq!(
+            withdrawn_frame.event,
+            crate::ws::ACP_EVENT_PERMISSION_RESOLVED
+        );
+        assert_eq!(withdrawn_frame.data["permission_id"], "perm-view-1");
+        assert_eq!(withdrawn_frame.data["outcome"], "cancelled_or_expired");
         let usage_frame = ws_rx.try_recv().expect("synced acp.usage_updated");
         assert_eq!(usage_frame.event, crate::ws::ACP_EVENT_USAGE_UPDATED);
         assert_eq!(usage_frame.data["usage"]["total_tokens"], 2_222);
@@ -2928,5 +3076,743 @@ mod tests {
             ws_rx.try_recv().is_err(),
             "stale replaced driver must emit no WS events"
         );
+    }
+
+    fn retire_and_reregister_same_agent(state: &HubState, persona: &str) {
+        use fl_core::agent::RegisterAgentArgs;
+        use fl_core::store::AgentRegistry;
+
+        let store = state.open_store().unwrap();
+        let agent = store.agent_by_name(persona).unwrap().unwrap();
+        // Registry reuse with identical ID, role, project and timestamp is still a
+        // different assignment after an explicit retirement.
+        store
+            .retire_agent(&agent.id, agent.updated_at.clone(), "owner")
+            .unwrap();
+        let renewed = store
+            .register_agent(RegisterAgentArgs {
+                display_name: agent.display_name,
+                email: Some(agent.email),
+                project: agent.project,
+                role: agent.role,
+                extra_areas: agent.extra_areas,
+                create_area: false,
+                replace: true,
+                at: agent.updated_at,
+                by: "owner".into(),
+            })
+            .unwrap();
+        assert_eq!(renewed.id, agent.id);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_acp_model_updates_serialize_driver_and_persistence() {
+        let (home, state, factory) = interactive_fixture(false, false);
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let hosted_id = format!("{}:acp-test", factory.vendor_id());
+        let driver = factory.latest_driver();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *driver.set_model_gate.lock().unwrap() = Some((entered_tx, release_rx));
+        let first_state = state.clone();
+        let first_path = format!("{SESSIONS}/{hosted_id}/acp/model");
+        let first = std::thread::spawn(move || {
+            request(
+                &first_state,
+                "POST",
+                &first_path,
+                Some(json!({"model": "model-beta"})),
+            )
+            .status
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+
+        let second_state = state.clone();
+        let second_path = format!("{SESSIONS}/{hosted_id}/model");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            let result = request(
+                &second_state,
+                "POST",
+                &second_path,
+                Some(json!({"model": "model-gamma"})),
+            );
+            tx.send(result.status).ok();
+            result.status
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "second model update must wait for first model update's control_mutation_lock"
+        );
+        release_tx.send(()).unwrap();
+        let responses = (first.join().unwrap(), second.join().unwrap());
+        assert_eq!(responses, (200, 200));
+        let store = state.open_store().unwrap();
+        let saved = lifecycle::get_hosted_session_by_id(&*store, &hosted_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved.model,
+            Some(driver.config().model.unwrap().current_value),
+            "persistence vs live driver after {responses:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_acp_assignment_is_refused_before_model_mode_and_permission_controls() {
+        for (label, path_suffix, body) in [
+            ("model", "/model", json!({"model": "model-beta"})),
+            ("acp_model", "/acp/model", json!({"model": "model-beta"})),
+            ("acp_mode", "/acp/mode", json!({"mode": "plan"})),
+            (
+                "permission",
+                "/permissions/perm-init-1/respond",
+                json!({"decision": "deny"}),
+            ),
+        ] {
+            let (home, state, factory) = interactive_fixture(true, false);
+            let _ingress = WireIngress::start(&state).unwrap();
+            check(
+                request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+                200,
+            );
+            assert!(matches!(
+                spin_up(&state, &home, factory.vendor_id()).status,
+                200 | 201
+            ));
+            let hosted_id = format!("{}:acp-test", factory.vendor_id());
+            let driver = factory.latest_driver();
+            let old_config = driver.config();
+            let old_perms = driver.pending_permissions();
+
+            retire_and_reregister_same_agent(&state, "acp-test");
+
+            let mut ws_rx = state.subscribe();
+            let response = request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}{path_suffix}"),
+                Some(body),
+            );
+            assert_eq!(
+                response.status,
+                409,
+                "{label}: stale assignment must fail closed with 409: {:?}",
+                response.json_value()
+            );
+            assert_eq!(
+                response.json_value().unwrap()["refusal_reason"],
+                "acp_session_unavailable",
+                "{label}"
+            );
+            assert_eq!(driver.config(), old_config, "{label}: zero config mutation");
+            assert_eq!(
+                driver.pending_permissions(),
+                old_perms,
+                "{label}: zero permission mutation"
+            );
+            assert!(
+                ws_rx.try_recv().is_err(),
+                "{label}: stale assignment must emit zero WS events"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn permission_rpc_id_reuse_broadcasts_new_permission_requested_after_confirmation() {
+        let (home, state, factory) = interactive_fixture(true, false);
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let hosted_id = format!("{}:acp-test", factory.vendor_id());
+        let driver = factory.latest_driver();
+
+        let mut ws = state.subscribe();
+        let path = format!("{SESSIONS}/{hosted_id}/permissions");
+        let mut item = driver.pending_permissions()[0].clone();
+        check(request(&state, "GET", &path, None), 200);
+        assert!(
+            std::iter::from_fn(|| ws.try_recv().ok())
+                .any(|f| f.event == crate::ws::ACP_EVENT_PERMISSION_REQUESTED)
+        );
+        let outcome = check(
+            request(
+                &state,
+                "POST",
+                &format!("{path}/perm-init-1/respond"),
+                Some(json!({"decision": "deny"})),
+            ),
+            200,
+        );
+        assert_eq!(outcome["outcome"], "confirmed");
+        item.tool_call_id = "tool-B".into();
+        driver.permissions.lock().unwrap().push(item);
+        let second = check(request(&state, "GET", &path, None), 200);
+        assert_eq!(second["permissions"][0]["tool_call_id"], "tool-B");
+        assert!(
+            std::iter::from_fn(|| ws.try_recv().ok()).any(|f| {
+                f.event == crate::ws::ACP_EVENT_PERMISSION_REQUESTED
+                    && f.data["permission"]["tool_call_id"] == "tool-B"
+            }),
+            "reused permission request_id for tool-B must emit acp.permission_requested"
+        );
+        // Repeated poll must not re-announce tool-B.
+        check(request(&state, "GET", &path, None), 200);
+        assert!(
+            ws.try_recv().is_err(),
+            "tool-B must be announced exactly once"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn late_config_publish_cannot_broadcast_after_restart_or_close() {
+        let (home, state, factory) = interactive_fixture(false, false);
+        *factory.allow_resume.lock().unwrap() = true;
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let hosted_id = format!("{}:acp-test", factory.vendor_id());
+        let d1 = factory.latest_driver();
+
+        // 1. Real HTTP POST /model holds shared RegistryAuthorityGuard through WS publication,
+        //    so pausing right before publish_acp_events_for_driver acquires drivers.lock() fences
+        //    restart (409) until the in-flight publish finishes.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let first_state = state.clone();
+        let target = hosted_id.clone();
+        let first = std::thread::spawn(move || {
+            let _gate =
+                crate::acp_sessions::test_hooks::arm_pre_publish_lock_gate(entered_tx, release_rx);
+            check(
+                request(
+                    &first_state,
+                    "POST",
+                    &format!("{SESSIONS}/{target}/model"),
+                    Some(json!({"model": "model-beta"})),
+                ),
+                200,
+            );
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("POST /model should pause before publish lock");
+        assert_eq!(
+            request(
+                &state,
+                "POST",
+                &format!("/api/v1/hosted-sessions/{hosted_id}/restart"),
+                None,
+            )
+            .status,
+            409,
+            "restart must be fenced while POST /model holds registry authority across WS publish"
+        );
+        release_tx.send(()).unwrap();
+        first.join().unwrap();
+
+        // 2. When a publish attempt on D1 pauses right before publish_acp_events_for_driver
+        //    acquires drivers.lock(), restart succeeds (200), installs D2, updates D2 to
+        //    model-gamma, and D1's late publish emits zero stale WS frames to post-restart clients.
+        let (pub_entered_tx, pub_entered_rx) = std::sync::mpsc::channel();
+        let (pub_release_tx, pub_release_rx) = std::sync::mpsc::channel();
+        let pub_state = state.clone();
+        let pub_session = hosted_id.clone();
+        let d1_dyn: Arc<dyn InteractiveSessionDriver> = d1.clone();
+        let d1_cfg = d1.config();
+        let late_pub = std::thread::spawn(move || {
+            let _gate = crate::acp_sessions::test_hooks::arm_pre_publish_lock_gate(
+                pub_entered_tx,
+                pub_release_rx,
+            );
+            pub_state.publish_acp_events_for_driver(&pub_session, &d1_dyn, || {
+                crate::ws::broadcast_acp_config_updated(&pub_state, &pub_session, d1_cfg);
+            })
+        });
+        pub_entered_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("publish_acp_events_for_driver should pause before drivers lock");
+
+        check(
+            request(
+                &state,
+                "POST",
+                &format!("/api/v1/hosted-sessions/{hosted_id}/restart"),
+                None,
+            ),
+            200,
+        );
+        check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/model"),
+                Some(json!({"model": "model-gamma"})),
+            ),
+            200,
+        );
+        let mut ws = state.subscribe();
+        pub_release_tx.send(()).unwrap();
+        assert!(
+            !late_pub.join().unwrap(),
+            "publish_acp_events_for_driver must return false for replaced D1"
+        );
+        while let Ok(frame) = ws.try_recv() {
+            assert_ne!(
+                frame.event,
+                crate::ws::ACP_EVENT_CONFIG_UPDATED,
+                "old driver broadcast after restart: {:?}",
+                frame.data
+            );
+        }
+
+        // 3. When the live driver is marked closing, publish_acp_events_for_driver returns false
+        //    and never invokes the publish callback.
+        let d2 = factory.latest_driver();
+        let d2_dyn: Arc<dyn InteractiveSessionDriver> = d2.clone();
+        let mut ws = state.subscribe();
+        state.set_acp_driver_closing_for_test(&hosted_id, true);
+        let mut invoked = false;
+        let published = state.publish_acp_events_for_driver(&hosted_id, &d2_dyn, || {
+            invoked = true;
+            crate::ws::broadcast_acp_config_updated(&state, &hosted_id, d2.config());
+        });
+        state.set_acp_driver_closing_for_test(&hosted_id, false);
+        assert!(!published);
+        assert!(!invoked);
+        assert!(ws.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn late_usage_sync_cannot_broadcast_after_restart() {
+        let (home, state, factory) = interactive_fixture(false, false);
+        *factory.allow_resume.lock().unwrap() = true;
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let hosted_id = format!("{}:acp-test", factory.vendor_id());
+        let driver = factory.latest_driver();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let first_state = state.clone();
+        let target = hosted_id.clone();
+        let first = std::thread::spawn(move || {
+            let _gate =
+                crate::acp_sessions::test_hooks::arm_pre_publish_lock_gate(entered_tx, release_rx);
+            *driver.usage.lock().unwrap() =
+                Some(fl_core::vendor_adapter::InteractiveUsageSnapshot {
+                    used_tokens: Some(123),
+                    context_window_tokens: Some(999),
+                    input_tokens: None,
+                    output_tokens: None,
+                    cached_read_tokens: None,
+                    cached_write_tokens: None,
+                    thought_tokens: None,
+                    total_tokens: None,
+                });
+            check(
+                request(
+                    &first_state,
+                    "GET",
+                    &format!("{SESSIONS}/{target}/acp/config"),
+                    None,
+                ),
+                200,
+            );
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("sync_acp_driver_events should pause before publish lock");
+
+        // Restart MUST succeed while sync_acp_driver_events is paused before the drivers lock.
+        check(
+            request(
+                &state,
+                "POST",
+                &format!("/api/v1/hosted-sessions/{hosted_id}/restart"),
+                None,
+            ),
+            200,
+        );
+        check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/model"),
+                Some(json!({"model": "model-gamma"})),
+            ),
+            200,
+        );
+
+        let mut ws = state.subscribe();
+        release_tx.send(()).unwrap();
+        first.join().unwrap();
+        while let Ok(frame) = ws.try_recv() {
+            assert_ne!(
+                frame.event,
+                crate::ws::ACP_EVENT_USAGE_UPDATED,
+                "old driver usage broadcast after restart: {:?}",
+                frame.data
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_acp_model_partial_success_persists_applied_model_and_broadcasts() {
+        let (home, state, factory) = interactive_fixture(false, false);
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let hosted_id = format!("{}:acp-test", factory.vendor_id());
+        let driver = factory.latest_driver();
+        let mut ws = state.subscribe();
+
+        // 1. Concurrent POST /acp/model (partial success: set_model succeeds, invalid
+        //    thinking_level fails 400) serialized with POST /model (model-gamma).
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *driver.set_model_gate.lock().unwrap() = Some((entered_tx, release_rx));
+
+        let first_state = state.clone();
+        let first_path = format!("{SESSIONS}/{hosted_id}/acp/model");
+        let first = std::thread::spawn(move || {
+            request(
+                &first_state,
+                "POST",
+                &first_path,
+                Some(json!({"model": "model-beta", "thinking_level": "extreme-invalid"})),
+            )
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+
+        let second_state = state.clone();
+        let second_path = format!("{SESSIONS}/{hosted_id}/model");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            let resp = request(
+                &second_state,
+                "POST",
+                &second_path,
+                Some(json!({"model": "model-gamma"})),
+            );
+            let _ = tx.send(resp.status);
+            resp
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "second request must wait until first partial-success update finishes persisting & publishing"
+        );
+        release_tx.send(()).unwrap();
+
+        let first_resp = first.join().unwrap();
+        let second_resp = second.join().unwrap();
+        assert_eq!(first_resp.status, 400);
+        assert_eq!(
+            first_resp.json_value().unwrap()["code"],
+            "unadvertised_thinking_level"
+        );
+        assert_eq!(second_resp.status, 200);
+
+        let models_broadcast: Vec<String> = std::iter::from_fn(|| ws.try_recv().ok())
+            .filter(|f| f.event == crate::ws::ACP_EVENT_CONFIG_UPDATED)
+            .map(|f| {
+                f.data["config"]["model"]["current_value"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(models_broadcast, vec!["model-beta", "model-gamma"]);
+
+        let store = state.open_store().unwrap();
+        let saved = lifecycle::get_hosted_session_by_id(&*store, &hosted_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.model.as_deref(), Some("model-gamma"));
+        assert_eq!(driver.config().model.unwrap().current_value, "model-gamma");
+        drop(store);
+
+        // 2. Partial success when set_model succeeds and set_thought_level fails with 503.
+        *driver.set_thought_error.lock().unwrap() = Some("transient bridge error".into());
+        let partial_503 = check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/acp/model"),
+                Some(json!({"model": "model-alpha", "thinking_level": "high"})),
+            ),
+            503,
+        );
+        assert_eq!(partial_503["code"], "driver_unavailable");
+        let store = state.open_store().unwrap();
+        let saved = lifecycle::get_hosted_session_by_id(&*store, &hosted_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.model.as_deref(), Some("model-alpha"));
+        let frame = ws
+            .try_recv()
+            .expect("partial-success 503 must still broadcast applied model");
+        assert_eq!(frame.event, crate::ws::ACP_EVENT_CONFIG_UPDATED);
+        assert_eq!(
+            frame.data["config"]["model"]["current_value"],
+            "model-alpha"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn withdrawn_and_interrupted_permissions_emit_cancelled_or_expired_once() {
+        let (home, state, factory) = interactive_fixture(true, false);
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let hosted_id = format!("{}:acp-test", factory.vendor_id());
+        let driver = factory.latest_driver();
+        let perms_path = format!("{SESSIONS}/{hosted_id}/permissions");
+        let mut ws = state.subscribe();
+
+        // 1. Announce perm-init-1, then interrupt withdraws it -> emits cancelled_or_expired ONCE.
+        check(request(&state, "GET", &perms_path, None), 200);
+        let requested = ws.try_recv().expect("initial permission_requested");
+        assert_eq!(requested.event, crate::ws::ACP_EVENT_PERMISSION_REQUESTED);
+
+        *driver.active_turn.lock().unwrap() = Some("turn-int-1".into());
+        driver
+            .interrupt_clears_permissions
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/interrupt"),
+                None,
+            ),
+            200,
+        );
+        let interrupt_events: Vec<_> = std::iter::from_fn(|| ws.try_recv().ok())
+            .filter(|f| f.event == crate::ws::ACP_EVENT_PERMISSION_RESOLVED)
+            .collect();
+        assert_eq!(interrupt_events.len(), 1);
+        assert_eq!(interrupt_events[0].data["permission_id"], "perm-init-1");
+        assert_eq!(interrupt_events[0].data["outcome"], "cancelled_or_expired");
+
+        // Follow-up poll emits zero duplicates.
+        check(request(&state, "GET", &perms_path, None), 200);
+        assert!(ws.try_recv().is_err());
+
+        // 2. Announce perm-2, withdraw before next poll, then respond -> emits cancelled_or_expired
+        //    once; second respond emits nothing.
+        let make_perm =
+            |id: &str, tc: &str| fl_core::vendor_adapter::InteractivePendingPermission {
+                request: fl_core::vendor_adapter::PermissionRequest {
+                    binding: driver.binding(),
+                    turn_id: "turn-2".into(),
+                    request_id: id.into(),
+                },
+                tool_call_id: tc.into(),
+                tool_name: Some("shell_exec".into()),
+                title: Some(format!("Run {tc}")),
+                allow_once_available: true,
+                deny_available: true,
+            };
+        *driver.permissions.lock().unwrap() = vec![make_perm("perm-2", "tc-2")];
+        check(request(&state, "GET", &perms_path, None), 200);
+        assert_eq!(
+            ws.try_recv().unwrap().event,
+            crate::ws::ACP_EVENT_PERMISSION_REQUESTED
+        );
+        driver.permissions.lock().unwrap().clear();
+
+        let resp = check(
+            request(
+                &state,
+                "POST",
+                &format!("{perms_path}/perm-2/respond"),
+                Some(json!({"decision": "deny"})),
+            ),
+            200,
+        );
+        assert_eq!(resp["outcome"], "cancelled_or_expired");
+        let resolved = ws
+            .try_recv()
+            .expect("absent announced permission must emit cancelled_or_expired once");
+        assert_eq!(resolved.event, crate::ws::ACP_EVENT_PERMISSION_RESOLVED);
+        assert_eq!(resolved.data["permission_id"], "perm-2");
+        assert_eq!(resolved.data["outcome"], "cancelled_or_expired");
+
+        check(
+            request(
+                &state,
+                "POST",
+                &format!("{perms_path}/perm-2/respond"),
+                Some(json!({"decision": "deny"})),
+            ),
+            200,
+        );
+        assert!(
+            ws.try_recv().is_err(),
+            "already-resolved permission must not emit duplicate cancelled_or_expired"
+        );
+
+        // 3. In-flight respond guard: concurrent sync_acp_driver_events while driver.respond()
+        //    has removed perm-3 but has not returned yet must NOT emit cancelled_or_expired!
+        *driver.permissions.lock().unwrap() = vec![make_perm("perm-3", "tc-3")];
+        check(request(&state, "GET", &perms_path, None), 200);
+        assert_eq!(
+            ws.try_recv().unwrap().event,
+            crate::ws::ACP_EVENT_PERMISSION_REQUESTED
+        );
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *driver.respond_gate.lock().unwrap() = Some((entered_tx, release_rx));
+        let respond_state = state.clone();
+        let respond_path = format!("{perms_path}/perm-3/respond");
+        let responder = std::thread::spawn(move || {
+            check(
+                request(
+                    &respond_state,
+                    "POST",
+                    &respond_path,
+                    Some(json!({"decision": "allow_once"})),
+                ),
+                200,
+            )
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("driver.respond should pause after removing perm-3");
+
+        let mid_poll = check(request(&state, "GET", &perms_path, None), 200);
+        assert_eq!(mid_poll["permissions"], json!([]));
+        assert!(
+            ws.try_recv().is_err(),
+            "concurrent poll during in-flight respond must not emit bogus cancelled_or_expired"
+        );
+
+        release_tx.send(()).unwrap();
+        let respond_body = responder.join().unwrap();
+        assert_eq!(respond_body["outcome"], "confirmed");
+        let confirmed = ws.try_recv().expect("confirmed permission_resolved");
+        assert_eq!(confirmed.event, crate::ws::ACP_EVENT_PERMISSION_RESOLVED);
+        assert_eq!(confirmed.data["permission_id"], "perm-3");
+        assert_eq!(confirmed.data["outcome"], "confirmed");
+        assert!(ws.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn outcome_unknown_permission_does_not_emit_cancelled_or_expired_on_disappearance() {
+        let (home, state, factory) = interactive_fixture(true, false);
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let hosted_id = format!("{}:acp-test", factory.vendor_id());
+        let driver = factory.latest_driver();
+        let perms_path = format!("{SESSIONS}/{hosted_id}/permissions");
+        let mut ws = state.subscribe();
+
+        check(request(&state, "GET", &perms_path, None), 200);
+        assert_eq!(
+            ws.try_recv().unwrap().event,
+            crate::ws::ACP_EVENT_PERMISSION_REQUESTED
+        );
+
+        *driver.respond_outcome_override.lock().unwrap() = Some(
+            fl_core::vendor_adapter::TurnDeliveryOutcome::OutcomeUnknown {
+                stage: "session/request_permission".into(),
+                message: "stdio closed after write".into(),
+            },
+        );
+        let resp = check(
+            request(
+                &state,
+                "POST",
+                &format!("{perms_path}/perm-init-1/respond"),
+                Some(json!({"decision": "allow_once"})),
+            ),
+            200,
+        );
+        assert_eq!(resp["outcome"], "outcome_unknown");
+        let unknown_frame = ws.try_recv().expect("outcome_unknown ws frame");
+        assert_eq!(
+            unknown_frame.event,
+            crate::ws::ACP_EVENT_PERMISSION_RESOLVED
+        );
+        assert_eq!(unknown_frame.data["permission_id"], "perm-init-1");
+        assert_eq!(unknown_frame.data["outcome"], "outcome_unknown");
+
+        // Still pending on driver: polling must not re-announce or overwrite outcome_unknown.
+        check(request(&state, "GET", &perms_path, None), 200);
+        assert!(ws.try_recv().is_err());
+
+        // Permission disappears (e.g. EOF): polling and responding must NOT emit cancelled_or_expired!
+        driver.permissions.lock().unwrap().clear();
+        let after = check(request(&state, "GET", &perms_path, None), 200);
+        assert_eq!(after["permissions"], json!([]));
+        assert!(
+            ws.try_recv().is_err(),
+            "disappearance after outcome_unknown must not emit bogus cancelled_or_expired"
+        );
+        check(
+            request(
+                &state,
+                "POST",
+                &format!("{perms_path}/perm-init-1/respond"),
+                Some(json!({"decision": "deny"})),
+            ),
+            200,
+        );
+        assert!(ws.try_recv().is_err());
     }
 }

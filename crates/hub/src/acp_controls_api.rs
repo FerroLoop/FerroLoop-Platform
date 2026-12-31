@@ -17,7 +17,7 @@
 //!   `VendorAdapterError::PermissionRefused` to `409`/`403`)
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use fl_core::session_protocol::{
@@ -32,6 +32,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::HubState;
+use crate::acp_sessions::AcpPermissionResponseOutcome;
 use crate::api::{HttpRequest, HttpResponse, percent_decode};
 use crate::auth::HubAuthority;
 use crate::ws::{
@@ -56,6 +57,11 @@ pub(crate) trait AcpDriverLookup {
     ) -> Option<(String, Arc<dyn InteractiveSessionDriver>)> {
         self.lookup_driver(session_id)
             .map(|driver| (session_id.to_string(), driver))
+    }
+
+    #[cfg(test)]
+    fn is_test_lookup(&self) -> bool {
+        true
     }
 }
 
@@ -116,13 +122,32 @@ impl Drop for TestInteractiveSessionRegistry {
 }
 
 #[cfg(test)]
-fn is_test_acp_driver(session_id: &str, driver: &Arc<dyn InteractiveSessionDriver>) -> bool {
+pub(crate) fn is_test_acp_driver(
+    session_id: &str,
+    driver: &Arc<dyn InteractiveSessionDriver>,
+) -> bool {
     TEST_ACP_DRIVERS.with(|slot| {
         slot.borrow()
             .as_ref()
             .and_then(|map| map.get(session_id))
             .is_some_and(|registered| Arc::ptr_eq(registered, driver))
     })
+}
+
+fn is_test_bypass<L: AcpDriverLookup + ?Sized>(
+    lookup: &L,
+    session_id: &str,
+    driver: &Arc<dyn InteractiveSessionDriver>,
+) -> bool {
+    #[cfg(test)]
+    {
+        lookup.is_test_lookup() || is_test_acp_driver(session_id, driver)
+    }
+    #[cfg(not(test))]
+    {
+        let _ = (lookup, session_id, driver);
+        false
+    }
 }
 
 impl AcpDriverLookup for HubState {
@@ -150,6 +175,11 @@ impl AcpDriverLookup for HubState {
         let record = crate::api::acp::target(&names.acp_records, session_id)?;
         let driver = crate::api::acp::active_driver(self, record)?;
         Some((record.session_id.clone(), driver))
+    }
+
+    #[cfg(test)]
+    fn is_test_lookup(&self) -> bool {
+        false
     }
 }
 
@@ -297,8 +327,9 @@ pub(crate) fn route_with_lookup<L: AcpDriverLookup + ?Sized>(
             let Some((canonical_id, driver)) = lookup.resolve_driver(&session_id) else {
                 return Some(acp_session_not_found(&session_id));
             };
-            Some(handle_post_acp_model_for_driver(
+            Some(handle_post_acp_model_inner(
                 state,
+                lookup,
                 authority,
                 &canonical_id,
                 &driver,
@@ -471,68 +502,160 @@ fn handle_post_permission_respond<L: AcpDriverLookup + ?Sized>(
     let Some((canonical_id, driver)) = lookup.resolve_driver(session_id) else {
         return acp_session_not_found(session_id);
     };
+
+    if is_test_bypass(lookup, &canonical_id, &driver) {
+        return execute_permission_respond_test_bypass(
+            state,
+            &canonical_id,
+            &driver,
+            permission_id,
+            decision,
+        );
+    }
+
+    crate::api::acp::with_owned_live_driver(state, &canonical_id, &driver, |_, _, _| {
+        let matched = driver
+            .pending_permissions()
+            .into_iter()
+            .find(|perm| perm.request.request_id == permission_id);
+        let Some(matched) = matched else {
+            state.mark_absent_acp_permission_cancelled(&canonical_id, &driver, permission_id);
+            return Some(HttpResponse::json(
+                200,
+                json!({
+                    "session_id": canonical_id,
+                    "permission_id": permission_id,
+                    "outcome": AcpPermissionOutcome::CancelledOrExpired,
+                }),
+            ));
+        };
+
+        let response = match build_permission_response(&matched, decision) {
+            Ok(response) => response,
+            Err(resp) => return Some(resp),
+        };
+
+        let in_flight_guard =
+            state.begin_acp_permission_response(&canonical_id, &driver, matched.clone())?;
+
+        let (outcome, detail) = match driver.respond(response, ACP_CONTROL_TIMEOUT) {
+            TurnDeliveryOutcome::Accepted { .. } => {
+                in_flight_guard.finish(AcpPermissionResponseOutcome::Confirmed);
+                (AcpPermissionOutcome::Confirmed, None)
+            }
+            TurnDeliveryOutcome::Rejected { reason } => {
+                let still_pending = driver.pending_permissions().iter().any(|p| p == &matched);
+                if still_pending {
+                    in_flight_guard.finish(AcpPermissionResponseOutcome::StillPending);
+                    return Some(HttpResponse::json(
+                        503,
+                        json!({
+                            "error": reason,
+                            "code": "driver_unavailable",
+                        }),
+                    ));
+                }
+                in_flight_guard.finish(AcpPermissionResponseOutcome::CancelledOrExpired);
+                return Some(HttpResponse::json(
+                    200,
+                    json!({
+                        "session_id": canonical_id,
+                        "permission_id": permission_id,
+                        "outcome": AcpPermissionOutcome::CancelledOrExpired,
+                        "detail": reason,
+                    }),
+                ));
+            }
+            TurnDeliveryOutcome::OutcomeUnknown { stage, message } => {
+                in_flight_guard.finish(AcpPermissionResponseOutcome::OutcomeUnknown);
+                (
+                    AcpPermissionOutcome::OutcomeUnknown,
+                    Some(format!("{stage}: {message}")),
+                )
+            }
+        };
+
+        let mut payload = serde_json::Map::new();
+        payload.insert("session_id".into(), json!(canonical_id));
+        payload.insert("permission_id".into(), json!(permission_id));
+        payload.insert("outcome".into(), json!(outcome));
+        if let Some(detail) = detail {
+            payload.insert("detail".into(), json!(detail));
+        }
+        Some(HttpResponse::json(200, Value::Object(payload)))
+    })
+    .unwrap_or_else(|| crate::api::acp::unavailable(&canonical_id))
+}
+
+fn build_permission_response(
+    matched: &fl_core::vendor_adapter::InteractivePendingPermission,
+    decision: PermissionDecision,
+) -> Result<fl_core::vendor_adapter::PermissionResponse, HttpResponse> {
+    match decision {
+        PermissionDecision::AllowOnce if !matched.allow_once_available => {
+            return Err(permission_decision_refused(
+                "\"allow_once\" is not offered for this permission request",
+            ));
+        }
+        PermissionDecision::Deny if !matched.deny_available => {
+            return Err(permission_decision_refused(
+                "\"deny\" is not offered for this permission request",
+            ));
+        }
+        _ => {}
+    }
+
+    let mut slot = PendingPermission::new(matched.request.clone()).map_err(|err| {
+        HttpResponse::json(
+            409,
+            json!({
+                "error": format!("permission request identity invalid: {err}"),
+                "code": "invalid_permission_request",
+            }),
+        )
+    })?;
+    slot.decide(&matched.request, decision).map_err(|err| {
+        HttpResponse::json(
+            409,
+            json!({
+                "error": format!("permission request is stale: {err}"),
+                "code": "stale_permission",
+            }),
+        )
+    })
+}
+
+fn execute_permission_respond_test_bypass(
+    state: &HubState,
+    canonical_id: &str,
+    driver: &Arc<dyn InteractiveSessionDriver>,
+    permission_id: &str,
+    decision: PermissionDecision,
+) -> HttpResponse {
     let matched = driver
         .pending_permissions()
         .into_iter()
         .find(|perm| perm.request.request_id == permission_id);
     let Some(matched) = matched else {
-        let outcome = AcpPermissionOutcome::CancelledOrExpired;
         return HttpResponse::json(
             200,
             json!({
                 "session_id": canonical_id,
                 "permission_id": permission_id,
-                "outcome": outcome,
+                "outcome": AcpPermissionOutcome::CancelledOrExpired,
             }),
         );
     };
 
-    match decision {
-        PermissionDecision::AllowOnce if !matched.allow_once_available => {
-            return permission_decision_refused(
-                "\"allow_once\" is not offered for this permission request",
-            );
-        }
-        PermissionDecision::Deny if !matched.deny_available => {
-            return permission_decision_refused(
-                "\"deny\" is not offered for this permission request",
-            );
-        }
-        _ => {}
-    }
-
-    let mut slot = match PendingPermission::new(matched.request.clone()) {
-        Ok(slot) => slot,
-        Err(err) => {
-            return HttpResponse::json(
-                409,
-                json!({
-                    "error": format!("permission request identity invalid: {err}"),
-                    "code": "invalid_permission_request",
-                }),
-            );
-        }
-    };
-    let response = match slot.decide(&matched.request, decision) {
+    let response = match build_permission_response(&matched, decision) {
         Ok(response) => response,
-        Err(err) => {
-            return HttpResponse::json(
-                409,
-                json!({
-                    "error": format!("permission request is stale: {err}"),
-                    "code": "stale_permission",
-                }),
-            );
-        }
+        Err(resp) => return resp,
     };
 
     let (outcome, detail) = match driver.respond(response, ACP_CONTROL_TIMEOUT) {
         TurnDeliveryOutcome::Accepted { .. } => (AcpPermissionOutcome::Confirmed, None),
         TurnDeliveryOutcome::Rejected { reason } => {
-            let still_pending = driver
-                .pending_permissions()
-                .iter()
-                .any(|p| p.request.request_id == permission_id);
+            let still_pending = driver.pending_permissions().iter().any(|p| p == &matched);
             if still_pending {
                 return HttpResponse::json(
                     503,
@@ -557,7 +680,7 @@ fn handle_post_permission_respond<L: AcpDriverLookup + ?Sized>(
             Some(format!("{stage}: {message}")),
         ),
     };
-    broadcast_acp_permission_resolved(state, &canonical_id, permission_id, outcome);
+    broadcast_acp_permission_resolved(state, canonical_id, permission_id, outcome);
 
     let mut payload = serde_json::Map::new();
     payload.insert("session_id".into(), json!(canonical_id));
@@ -686,34 +809,21 @@ fn map_driver_config_error(err: VendorAdapterError, escalation_promptable: bool)
     }
 }
 
-fn persist_acp_model_best_effort(
+fn persist_acp_model_with_authority(
     state: &HubState,
+    authority: &fl_store::registry_authority::RegistryAuthorityGuard,
     session_id: &str,
     driver: &Arc<dyn InteractiveSessionDriver>,
     config: &InteractiveSessionConfig,
     model_mutated: bool,
     by: &str,
 ) -> bool {
-    let Ok(store) = state.open_store() else {
-        return false;
-    };
-    let Ok(authority_guard) =
-        fl_store::registry_authority::RegistryAuthorityGuard::acquire(&store, false)
-    else {
+    let Ok(store) = state.reopen_registry_store(authority) else {
         return false;
     };
     let mut record = match crate::lifecycle::get_hosted_session_by_id(&*store, session_id) {
         Ok(Some(record)) => record,
-        Ok(None) => {
-            drop(store);
-            drop(authority_guard);
-            #[cfg(test)]
-            if is_test_acp_driver(session_id, driver) {
-                return true;
-            }
-            return false;
-        }
-        Err(_) => return false,
+        _ => return false,
     };
     if record.status != crate::lifecycle::STATUS_RUNNING
         || !crate::lifecycle::is_live_hosted(&record)
@@ -723,8 +833,6 @@ fn persist_acp_model_best_effort(
             .acp_driver(session_id)
             .is_some_and(|live| Arc::ptr_eq(&live, driver))
     {
-        drop(store);
-        drop(authority_guard);
         return false;
     }
     let next_model = config
@@ -761,47 +869,26 @@ fn persist_acp_model_best_effort(
             state.discovery_snapshots.invalidate();
         }
     }
-    drop(store);
-    drop(authority_guard);
     true
 }
 
-fn acp_driver_authorized_for_broadcast(
+fn publish_config_updated<L: AcpDriverLookup + ?Sized>(
     state: &HubState,
+    lookup: &L,
     session_id: &str,
     driver: &Arc<dyn InteractiveSessionDriver>,
-) -> bool {
-    let Ok(store) = state.open_store() else {
-        return false;
-    };
-    let Ok(authority_guard) =
-        fl_store::registry_authority::RegistryAuthorityGuard::acquire(&store, false)
-    else {
-        return false;
-    };
-    let record = match crate::lifecycle::get_hosted_session_by_id(&*store, session_id) {
-        Ok(Some(record)) => record,
-        Ok(None) => {
-            drop(store);
-            drop(authority_guard);
-            #[cfg(test)]
-            if is_test_acp_driver(session_id, driver) {
-                return true;
-            }
-            return false;
-        }
-        Err(_) => return false,
-    };
-    let authorized = record.status == crate::lifecycle::STATUS_RUNNING
-        && crate::lifecycle::is_live_hosted(&record)
-        && crate::acp_sessions::record_matches_driver(&record, driver.as_ref())
-        && crate::lifecycle::ensure_acp_assignment(&*store, &record).is_ok()
-        && state
-            .acp_driver(session_id)
-            .is_some_and(|live| Arc::ptr_eq(&live, driver));
-    drop(store);
-    drop(authority_guard);
-    authorized
+    config: InteractiveSessionConfig,
+) {
+    #[cfg(test)]
+    if lookup.is_test_lookup() {
+        broadcast_acp_config_updated(state, session_id, config);
+        return;
+    }
+    #[cfg(not(test))]
+    let _ = lookup;
+    state.publish_acp_events_for_driver(session_id, driver, || {
+        broadcast_acp_config_updated(state, session_id, config);
+    });
 }
 
 /// Handle live ACP model and/or thinking-level updates against a bound [`InteractiveSessionDriver`].
@@ -810,6 +897,17 @@ fn acp_driver_authorized_for_broadcast(
 /// sessions.
 pub(crate) fn handle_post_acp_model_for_driver(
     state: &HubState,
+    authority: &HubAuthority,
+    session_id: &str,
+    driver: &Arc<dyn InteractiveSessionDriver>,
+    req: &HttpRequest,
+) -> HttpResponse {
+    handle_post_acp_model_inner(state, state, authority, session_id, driver, req)
+}
+
+fn handle_post_acp_model_inner<L: AcpDriverLookup + ?Sized>(
+    state: &HubState,
+    lookup: &L,
     authority: &HubAuthority,
     session_id: &str,
     driver: &Arc<dyn InteractiveSessionDriver>,
@@ -874,8 +972,70 @@ pub(crate) fn handle_post_acp_model_for_driver(
         );
     }
 
+    if is_test_bypass(lookup, session_id, driver) {
+        return apply_acp_model_mutation(
+            state,
+            lookup,
+            None,
+            session_id,
+            driver,
+            model.as_deref(),
+            thinking_level.as_deref(),
+            authority.actor_name(),
+        );
+    }
+
+    let Some(mutation_lock) = state.acp_control_mutation_lock(session_id, driver) else {
+        return crate::api::acp::unavailable(session_id);
+    };
+    let _mutation_guard = mutation_lock.lock().unwrap_or_else(PoisonError::into_inner);
+
+    crate::api::acp::with_owned_live_driver(state, session_id, driver, |_, _, authority_guard| {
+        Some(apply_acp_model_mutation(
+            state,
+            lookup,
+            Some(authority_guard),
+            session_id,
+            driver,
+            model.as_deref(),
+            thinking_level.as_deref(),
+            authority.actor_name(),
+        ))
+    })
+    .unwrap_or_else(|| crate::api::acp::unavailable(session_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_acp_model_mutation<L: AcpDriverLookup + ?Sized>(
+    state: &HubState,
+    lookup: &L,
+    authority_guard: Option<&fl_store::registry_authority::RegistryAuthorityGuard>,
+    session_id: &str,
+    driver: &Arc<dyn InteractiveSessionDriver>,
+    model: Option<&str>,
+    thinking_level: Option<&str>,
+    actor: &str,
+) -> HttpResponse {
+    let persist_and_publish = |config: InteractiveSessionConfig, model_mutated: bool| {
+        let can_publish = match authority_guard {
+            Some(auth) => persist_acp_model_with_authority(
+                state,
+                auth,
+                session_id,
+                driver,
+                &config,
+                model_mutated,
+                actor,
+            ),
+            None => true,
+        };
+        if can_publish {
+            publish_config_updated(state, lookup, session_id, driver, config);
+        }
+    };
+
     let current_config = driver.config();
-    if let Some(ref requested_model) = model
+    if let Some(requested_model) = model
         && let Err(resp) = validate_advertised_option(
             current_config.model.as_ref(),
             "model",
@@ -886,7 +1046,7 @@ pub(crate) fn handle_post_acp_model_for_driver(
         return resp;
     }
 
-    let model_changes = model.as_deref().is_some_and(|requested| {
+    let model_changes = model.is_some_and(|requested| {
         current_config
             .model
             .as_ref()
@@ -894,7 +1054,7 @@ pub(crate) fn handle_post_acp_model_for_driver(
     });
     // When model is absent or unchanged, validate `thinking_level` before invoking any mutation.
     if !model_changes
-        && let Some(ref requested_level) = thinking_level
+        && let Some(requested_level) = thinking_level
         && let Err(resp) = validate_advertised_option(
             current_config.thought_level.as_ref(),
             "thinking_level",
@@ -908,7 +1068,7 @@ pub(crate) fn handle_post_acp_model_for_driver(
     let mut latest_config = current_config;
     let mut mutated = false;
     let mut model_mutated = false;
-    if let Some(ref requested_model) = model {
+    if let Some(requested_model) = model {
         match driver.set_model(requested_model, ACP_CONTROL_TIMEOUT) {
             Ok(updated) => {
                 latest_config = updated;
@@ -919,24 +1079,15 @@ pub(crate) fn handle_post_acp_model_for_driver(
         }
     }
 
-    if let Some(ref requested_level) = thinking_level {
+    if let Some(requested_level) = thinking_level {
         if let Err(resp) = validate_advertised_option(
             latest_config.thought_level.as_ref(),
             "thinking_level",
             requested_level,
             "unadvertised_thinking_level",
         ) {
-            if mutated
-                && persist_acp_model_best_effort(
-                    state,
-                    session_id,
-                    driver,
-                    &latest_config,
-                    model_mutated,
-                    authority.actor_name(),
-                )
-            {
-                broadcast_acp_config_updated(state, session_id, latest_config);
+            if mutated {
+                persist_and_publish(latest_config, model_mutated);
             }
             return resp;
         }
@@ -946,34 +1097,16 @@ pub(crate) fn handle_post_acp_model_for_driver(
                 mutated = true;
             }
             Err(err) => {
-                if mutated
-                    && persist_acp_model_best_effort(
-                        state,
-                        session_id,
-                        driver,
-                        &latest_config,
-                        model_mutated,
-                        authority.actor_name(),
-                    )
-                {
-                    broadcast_acp_config_updated(state, session_id, latest_config);
+                if mutated {
+                    persist_and_publish(latest_config, model_mutated);
                 }
                 return map_driver_config_error(err, false);
             }
         }
     }
 
-    if mutated
-        && persist_acp_model_best_effort(
-            state,
-            session_id,
-            driver,
-            &latest_config,
-            model_mutated,
-            authority.actor_name(),
-        )
-    {
-        broadcast_acp_config_updated(state, session_id, latest_config.clone());
+    if mutated {
+        persist_and_publish(latest_config.clone(), model_mutated);
     }
     HttpResponse::json(
         200,
@@ -1029,30 +1162,45 @@ fn handle_post_acp_mode<L: AcpDriverLookup + ?Sized>(
     let Some((canonical_id, driver)) = lookup.resolve_driver(session_id) else {
         return acp_session_not_found(session_id);
     };
-    let current_config = driver.config();
-    if let Err(resp) = validate_advertised_option(
-        current_config.mode.as_ref(),
-        "mode",
-        mode,
-        "unadvertised_mode",
-    ) {
-        return resp;
-    }
-    match driver.set_mode(mode, body.confirm_escalation, ACP_CONTROL_TIMEOUT) {
-        Ok(updated) => {
-            if acp_driver_authorized_for_broadcast(state, &canonical_id, &driver) {
-                broadcast_acp_config_updated(state, &canonical_id, updated.clone());
-            }
-            HttpResponse::json(
-                200,
-                json!({
-                    "session_id": canonical_id,
-                    "config": updated,
-                }),
-            )
+
+    let apply_mode = || {
+        let current_config = driver.config();
+        if let Err(resp) = validate_advertised_option(
+            current_config.mode.as_ref(),
+            "mode",
+            mode,
+            "unadvertised_mode",
+        ) {
+            return resp;
         }
-        Err(err) => map_driver_config_error(err, !body.confirm_escalation),
+        match driver.set_mode(mode, body.confirm_escalation, ACP_CONTROL_TIMEOUT) {
+            Ok(updated) => {
+                publish_config_updated(state, lookup, &canonical_id, &driver, updated.clone());
+                HttpResponse::json(
+                    200,
+                    json!({
+                        "session_id": canonical_id,
+                        "config": updated,
+                    }),
+                )
+            }
+            Err(err) => map_driver_config_error(err, !body.confirm_escalation),
+        }
+    };
+
+    if is_test_bypass(lookup, &canonical_id, &driver) {
+        return apply_mode();
     }
+
+    let Some(mutation_lock) = state.acp_control_mutation_lock(&canonical_id, &driver) else {
+        return crate::api::acp::unavailable(&canonical_id);
+    };
+    let _mutation_guard = mutation_lock.lock().unwrap_or_else(PoisonError::into_inner);
+
+    crate::api::acp::with_owned_live_driver(state, &canonical_id, &driver, |_, _, _| {
+        Some(apply_mode())
+    })
+    .unwrap_or_else(|| crate::api::acp::unavailable(&canonical_id))
 }
 
 #[cfg(test)]

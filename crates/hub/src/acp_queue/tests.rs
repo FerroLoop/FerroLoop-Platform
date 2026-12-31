@@ -999,3 +999,78 @@ fn acp_admission_reserves_history_without_counting_native_prompts() {
         MAX_RETIRED_ACP_PROMPTS
     );
 }
+
+#[test]
+fn drain_claim_drop_reschedules_prompt_enqueued_between_settle_and_drop_without_early_exit_loop() {
+    let fixture = HostedQueueFixture::new();
+    let hub = &fixture.hub;
+    let driver = fixture.start();
+    *driver.delivery_outcome.lock().unwrap() = accepted();
+
+    // 1. Prompt 1 is claimed and settled; prompt 2 arrives right before the claim drops
+    //    (while active_queue_sends still holds HOSTED_ID), so prompt 2's own schedule call
+    //    cannot claim it — Drop for AcpDrainClaim must reschedule and drain prompt 2.
+    fixture.enqueue(&driver, "prompt-1", None);
+    {
+        let claim = hub
+            .claim_acp_queue_head(HOSTED_ID, &driver.binding, false)
+            .expect("prompt-1 claim");
+        let request = claim
+            .prepare(&*driver, &driver.binding, &|| true)
+            .expect("prompt-1 request");
+        claim.execute(&*driver, request, || true);
+        // Simulate prompt 2 arriving between settle() removing prompt 1 and Drop releasing
+        // active_queue_sends.
+        fixture.enqueue(&driver, "prompt-2", None);
+        assert!(
+            hub.claim_acp_queue_head(HOSTED_ID, &driver.binding, false)
+                .is_none(),
+            "active_queue_sends still fences concurrent claims before Drop"
+        );
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while driver.deliveries.lock().unwrap().len() < 2
+        || hub
+            .prompt_queues
+            .lock()
+            .unwrap()
+            .active_queue_sends
+            .contains(HOSTED_ID)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "prompt-2 was stranded after AcpDrainClaim drop"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let bodies: Vec<String> = driver
+        .deliveries
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, body)| body.clone())
+        .collect();
+    assert_eq!(bodies, vec!["prompt-1", "prompt-2"]);
+    assert!(hub.session_queue(HOSTED_ID).is_empty());
+
+    // 2. Early exit (driver Busy -> prepare returns None) must NOT set reschedule_after_drop
+    //    or spin-loop spawning claims.
+    *driver.readiness.lock().unwrap() = AdapterReadiness::Busy;
+    fixture.enqueue(&driver, "prompt-busy", None);
+    {
+        let claim = hub
+            .claim_acp_queue_head(HOSTED_ID, &driver.binding, false)
+            .expect("prompt-busy claim");
+        assert!(claim.prepare(&*driver, &driver.binding, &|| true).is_none());
+        assert!(!claim.reschedule_after_drop.load(Ordering::Acquire));
+    }
+    assert!(
+        !hub.prompt_queues
+            .lock()
+            .unwrap()
+            .active_queue_sends
+            .contains(HOSTED_ID)
+    );
+    assert_eq!(driver.deliveries.lock().unwrap().len(), 2);
+}

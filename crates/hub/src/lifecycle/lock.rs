@@ -251,14 +251,27 @@ fn holder_diagnostic(raw: &str) -> String {
 fn failure(action: &str, error: impl std::fmt::Display) -> LifecycleError {
     LifecycleError::Store(format!("lifecycle fence {action}: {error}"))
 }
-fn resolve_endpoint(_env: &LifecycleEnv<'_>) -> Result<HostEndpoint, LifecycleError> {
+fn resolve_endpoint(env: &LifecycleEnv<'_>) -> Result<HostEndpoint, LifecycleError> {
     // Unit fixtures with an isolated home keep their own fence even when another
     // parallel test has registered its mock host for process-wide discovery.
-    #[cfg(test)]
-    if let Some(home) = _env.home_override {
+    #[cfg(all(test, unix))]
+    if let Some(home) = env.home_override {
         return HostEndpoint::unix(home.join("test-lifecycle-host.sock"))
             .map_err(|e| failure("discovery", e));
     }
+    // External isolated-home fixtures (without an explicit `FL_HOST_SOCK` harness) also
+    // keep their lifecycle fence strictly inside their temporary home directory.
+    #[cfg(all(not(test), unix))]
+    if let Some(home) = env.home_override
+        && std::env::var_os("FL_HOST_SOCK")
+            .filter(|v| !v.is_empty())
+            .is_none()
+    {
+        return HostEndpoint::unix(home.join("test-lifecycle-host.sock"))
+            .map_err(|e| failure("discovery", e));
+    }
+    #[cfg(not(unix))]
+    let _ = env;
     HostEndpoint::discover().map_err(|e| failure("discovery", e))
 }
 
@@ -409,11 +422,21 @@ fn safe_open(path: &Path) -> Result<File, LifecycleError> {
     }
 }
 
-fn resolve_tmux_socket(_env: &LifecycleEnv<'_>) -> Result<PathBuf, LifecycleError> {
-    #[cfg(test)]
-    if let Some(home) = _env.home_override {
+fn resolve_tmux_socket(env: &LifecycleEnv<'_>) -> Result<PathBuf, LifecycleError> {
+    #[cfg(all(test, unix))]
+    if let Some(home) = env.home_override {
         return Ok(home.join("test-lifecycle-tmux.sock"));
     }
+    #[cfg(all(not(test), unix))]
+    if let Some(home) = env.home_override
+        && std::env::var_os("FL_WIRE_TMUX_BIN")
+            .filter(|v| !v.is_empty())
+            .is_none()
+    {
+        return Ok(home.join("test-lifecycle-tmux.sock"));
+    }
+    #[cfg(not(unix))]
+    let _ = env;
     tmux_socket()
 }
 
