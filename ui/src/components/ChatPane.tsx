@@ -685,7 +685,7 @@ export function agyModelRequiresThinkingLevel(
 ): boolean {
   const lower = (modelId ?? "").trim().toLowerCase();
   if (!lower) return true;
-  for (const suffix of ["-low", "-medium", "-high"]) {
+  for (const suffix of ["-low", "-medium", "-high", "-xhigh"]) {
     if (lower.endsWith(suffix) && lower.length > suffix.length) {
       return false;
     }
@@ -694,7 +694,7 @@ export function agyModelRequiresThinkingLevel(
     const variants = availableModels
       .map((m) => (m ?? "").trim().toLowerCase())
       .filter((m) =>
-        ["-low", "-medium", "-high"].some((s) => m === `${lower}${s}`),
+        ["-low", "-medium", "-high", "-xhigh"].some((s) => m === `${lower}${s}`),
       );
     if (variants.length === 1) {
       return false;
@@ -753,13 +753,9 @@ export function getVendorModelOptions(
       }
     }
   } else if (isAntigravityAdapter(normalized)) {
-    base = [
-      "gemini-4-argon",
-      "gemini-3.8-flash",
-      "claude-opus-5-5",
-      "claude-sonnet-5-5",
-      "gpt-oss-120b",
-    ];
+    // Antigravity's selectable models are server/account-driven; never fabricate obsolete
+    // built-in IDs when live discovery or the vendor catalog has not supplied them yet.
+    base = [];
   } else if (normalized === "claude" || normalized.startsWith("claude-")) {
     base = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5"];
   } else if (normalized === "codex" || normalized.startsWith("codex-")) {

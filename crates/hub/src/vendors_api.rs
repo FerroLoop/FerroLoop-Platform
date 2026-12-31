@@ -83,10 +83,12 @@ use crate::{HttpRequest, HttpResponse, HubState};
 const ROUTE: &str = "/api/v1/vendors";
 
 /// The longest a request waits for an adapter call before returning built-in or cached data.
-pub(crate) const REQUEST_WAIT: Duration = Duration::from_secs(1);
+/// Set above typical live CLI discovery latency (e.g. `agy --no-server models`, ~1.7 s) so cold
+/// first fetches resolve live catalogs directly instead of falling back to built-in placeholders.
+pub(crate) const REQUEST_WAIT: Duration = Duration::from_secs(3);
 
-/// The deadline given to a background adapter call so slower live CLI probes (such as
-/// `agy --no-server models`, ~1.7 s) can finish while HTTP requests stay bounded by [`REQUEST_WAIT`].
+/// The deadline given to a background adapter call so slower live CLI probes can finish while
+/// HTTP requests stay bounded by [`REQUEST_WAIT`].
 pub(crate) const CALL_DEADLINE: Duration = Duration::from_secs(10);
 
 /// After a failed adapter call, the Hub does not call that vendor's adapter again for this long.
@@ -367,7 +369,7 @@ pub(crate) struct CatalogInputs {
 }
 
 impl CatalogInputs {
-    fn for_hub(state: &HubState) -> Self {
+    pub(crate) fn for_hub(state: &HubState) -> Self {
         let home_override = state.config.home_override.as_deref();
         Self {
             home: crate::commands::resolve_home(home_override),
@@ -744,6 +746,51 @@ impl CatalogCache {
         let entries = self.lock();
         let (catalog, _) = entries.get(&canonical_id(vendor))?.good.as_ref()?;
         Some(read(catalog))
+    }
+
+    /// Cached non-built-in model IDs for `vendor` (live or vendor-cache truth only, never built-in
+    /// fallbacks). Non-blocking; returns an empty list when no live/cached catalog is held yet.
+    pub(crate) fn cached_model_ids(&self, vendor: &str) -> Vec<String> {
+        self.peek(vendor, |catalog| {
+            if catalog.models_source.source == CatalogSource::BuiltIn {
+                Vec::new()
+            } else {
+                catalog
+                    .models
+                    .iter()
+                    .map(|model| model.id.clone())
+                    .collect()
+            }
+        })
+        .unwrap_or_default()
+    }
+
+    /// Start non-blocking background discovery for every registered catalog adapter that has no
+    /// cached answer or active call yet. Subsequent requests join the in-flight single flight.
+    pub(crate) fn warm_registered(self: &Arc<Self>, inputs: CatalogInputs, at: At) {
+        let adapters: Vec<Arc<dyn Catalog>> =
+            with_catalog_registry(|registry| registry.iter().cloned().collect());
+        for adapter in adapters {
+            let key = canonical_id(adapter.vendor_id());
+            let mut entries = self.lock();
+            let entry = entries.entry(key.clone()).or_default();
+            entry.abandon_hung_flight(&key, at);
+            if entry.good.is_none()
+                && entry.flight.is_none()
+                && entry.abandoned == 0
+                && !entry.in_backoff(at)
+            {
+                entry.flight = self.start(&key, adapter, inputs.clone(), at, false);
+                if entry.flight.is_none() {
+                    let failure = AdapterFailure {
+                        kind: "spawn",
+                        message: "the Hub could not start a thread for the catalog call".into(),
+                    };
+                    eprintln!("fl-hub: catalog of vendor `{key}`: {}", failure.message);
+                    entry.failure = Some(RecordedFailure::shown(at.mono, failure));
+                }
+            }
+        }
     }
 
     /// Put `catalog` in the cache as `vendor`'s last good answer, as if an adapter call that

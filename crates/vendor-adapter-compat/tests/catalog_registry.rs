@@ -107,10 +107,11 @@ fn every_built_in_catalog_is_valid_and_built_in() {
             .unwrap_or_else(|e| panic!("{}: {e}", adapter.vendor_id()));
         assert_eq!(catalog.models_source, Provenance::built_in());
         assert_eq!(catalog.permission_source, Provenance::built_in());
-        // Without asking the engines, the local adapter cannot know any installed model.
+        // Without asking the local engines or `agy --no-server models`, neither adapter can know
+        // which models are available on this host/account.
         assert_eq!(
             catalog.models.is_empty(),
-            adapter.vendor_id() == "local",
+            matches!(adapter.vendor_id(), "local" | "antigravity"),
             "{}",
             adapter.vendor_id()
         );
@@ -618,40 +619,13 @@ fn claude_built_in_matches_todays_lists() {
 }
 
 #[test]
-fn antigravity_built_in_requires_an_effort_except_for_the_medium_only_model() {
+fn antigravity_built_in_has_no_stale_models_and_live_discovery_populates_models() {
     let catalog = adapter("antigravity").built_in();
-    assert_eq!(
-        ids(&catalog),
-        [
-            "gemini-4-argon",
-            "gemini-3.8-flash",
-            "claude-opus-5-5",
-            "claude-sonnet-5-5",
-            "gpt-oss-120b"
-        ]
+    assert!(
+        catalog.models.is_empty(),
+        "Antigravity built-in catalog must not hardcode stale models: {:?}",
+        catalog.models
     );
-    for model in &catalog.models {
-        assert_eq!(
-            model.default_effort.as_deref(),
-            Some("medium"),
-            "{}",
-            model.id
-        );
-        assert_eq!(model.context_window, None, "{}", model.id);
-        assert!(model.selectable_windows.is_empty(), "{}", model.id);
-        if model.id == "gpt-oss-120b" {
-            assert_eq!(effort_ids(model), ["medium"]);
-            assert!(!model.effort_required);
-        } else {
-            assert_eq!(
-                effort_ids(model),
-                ["low", "medium", "high", "xhigh"],
-                "{}",
-                model.id
-            );
-            assert!(model.effort_required, "{}", model.id);
-        }
-    }
     assert_eq!(
         postures(&catalog),
         [
@@ -688,7 +662,9 @@ fn antigravity_built_in_requires_an_effort_except_for_the_medium_only_model() {
             ["gemini-helium", "gemini-pro-orchestrator-neon"]
         );
         assert_eq!(effort_ids(&live.models[0]), ["medium", "xhigh"]);
+        assert!(live.models[0].effort_required);
         assert!(live.models[1].efforts.is_empty());
+        assert!(!live.models[1].effort_required);
         assert_eq!(postures(&live), postures(&catalog));
         assert_eq!(live.permission_presets, catalog.permission_presets);
     }

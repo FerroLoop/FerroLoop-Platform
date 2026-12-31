@@ -158,10 +158,31 @@ export function formatContextWindow(tokens: number): string {
 }
 
 /**
+ * True when the Hub returned a cold built-in fallback (`stale: true`, no `error`, `source: "built_in"`)
+ * while live vendor model discovery is still running on the Hub's background thread.
+ */
+export function isPendingLiveCatalog(catalog: VendorCatalogResponse | null): boolean {
+  return (
+    catalog !== null &&
+    catalog.stale &&
+    !catalog.error &&
+    catalog.models_source.source === "built_in"
+  );
+}
+
+/**
  * Where the catalog's model list came from (`models_source`), for the small note under the model
  * select, with the catalog's stale and error state.
  */
-export function catalogSourceNote(catalog: VendorCatalogResponse): string {
+export function catalogSourceNote(
+  catalog: VendorCatalogResponse,
+  options?: { coldReloadExhausted?: boolean },
+): string {
+  if (isPendingLiveCatalog(catalog)) {
+    return options?.coldReloadExhausted
+      ? "Models: live list still loading on the Hub · click Retry to check again"
+      : "Models: refreshing live list from the vendor…";
+  }
   const source = catalog.models_source.source;
   const parts = [
     source === "live"
@@ -1030,8 +1051,76 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
   const permissionPreviewKnown = hasPermissionPreview(vendor);
   const vendorCatalog = useVendorCatalog(isOpen && vendor ? vendor : null, apiClient);
   const modelCatalog = vendorCatalog.catalog;
-  const chosenModel = modelCatalog?.models.some((m) => m.id === model) ? model : "";
-  const effectiveModel = spinUpEffectiveModel(modelCatalog, chosenModel);
+  const pendingLiveCatalog = isPendingLiveCatalog(modelCatalog);
+  const COLD_CATALOG_MAX_RELOADS = 4;
+  const [coldCatalogReload, setColdCatalogReload] = useState<{
+    vendor: string;
+    attempts: number;
+  }>({ vendor: "", attempts: 0 });
+  const coldReloadAttempts =
+    isOpen && vendor && coldCatalogReload.vendor === vendor
+      ? coldCatalogReload.attempts
+      : 0;
+  const coldReloadExhausted =
+    isOpen &&
+    Boolean(vendor) &&
+    pendingLiveCatalog &&
+    !vendorCatalog.loading &&
+    !vendorCatalog.refreshing &&
+    !vendorCatalog.error &&
+    coldReloadAttempts >= COLD_CATALOG_MAX_RELOADS;
+  useEffect(() => {
+    if (!isOpen || !vendor || !pendingLiveCatalog) {
+      if (coldCatalogReload.attempts !== 0) {
+        setColdCatalogReload({ vendor: "", attempts: 0 });
+      }
+      return;
+    }
+    if (coldCatalogReload.vendor !== vendor && coldCatalogReload.attempts !== 0) {
+      setColdCatalogReload({ vendor: "", attempts: 0 });
+      return;
+    }
+    if (
+      vendorCatalog.loading ||
+      vendorCatalog.refreshing ||
+      vendorCatalog.error ||
+      coldReloadAttempts >= COLD_CATALOG_MAX_RELOADS
+    ) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setColdCatalogReload((prev) => ({
+        vendor,
+        attempts: prev.vendor === vendor ? prev.attempts + 1 : 1,
+      }));
+      void vendorCatalog.reload();
+    }, 1_500);
+    return () => window.clearTimeout(timer);
+  }, [
+    isOpen,
+    vendor,
+    pendingLiveCatalog,
+    coldCatalogReload.vendor,
+    coldCatalogReload.attempts,
+    coldReloadAttempts,
+    vendorCatalog.loading,
+    vendorCatalog.refreshing,
+    vendorCatalog.error,
+    vendorCatalog.reload,
+  ]);
+  const retryVendorCatalog = () => {
+    setColdCatalogReload((prev) =>
+      prev.attempts === 0 ? prev : { vendor: "", attempts: 0 },
+    );
+    void vendorCatalog.reload();
+  };
+  // Never surface stale cold-startup built-in placeholders as selectable live models while
+  // the Hub's background live probe is still finishing.
+  const selectableModels = pendingLiveCatalog ? [] : (modelCatalog?.models ?? []);
+  const chosenModel = selectableModels.some((m) => m.id === model) ? model : "";
+  const effectiveModel = pendingLiveCatalog
+    ? null
+    : spinUpEffectiveModel(modelCatalog, chosenModel);
   const choiceKey = JSON.stringify([vendor, chosenModel]);
   const efforts = effectiveModel?.efforts ?? [];
   const effortRequired = effectiveModel?.effort_required ?? false;
@@ -1051,8 +1140,13 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
       : null;
   const vendorsReady =
     !vendorList.loading && !vendorList.error && vendorOptions.length > 0;
+  const backgroundColdReloading =
+    vendorCatalog.loading && modelCatalog !== null && pendingLiveCatalog && !vendorCatalog.error;
   const catalogReady =
-    vendor !== "" && modelCatalog !== null && !vendorCatalog.loading && !vendorCatalog.error;
+    vendor !== "" &&
+    modelCatalog !== null &&
+    (!vendorCatalog.loading || backgroundColdReloading) &&
+    !vendorCatalog.error;
   // The permission comes from the vendor catalog's presets (#635 slice E): the catalog's default
   // preset until the user picks another one or Advanced. A choice belongs to one vendor; another
   // vendor starts at its own default. A vendor with no preset the user can pick without
@@ -1109,7 +1203,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
       ? `The vendor list could not be loaded: ${vendorList.error}`
       : vendorOptions.length === 0
         ? "The Hub offers no vendor that can launch."
-        : vendorCatalog.loading
+        : vendorCatalog.loading && !backgroundColdReloading
           ? "The vendor's models are still loading."
           : vendorCatalog.error
             ? `The vendor's models could not be loaded: ${vendorCatalog.error}`
@@ -1608,7 +1702,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                 style={{ width: "100%" }}
               >
                 <option value="">Vendor default</option>
-                {(modelCatalog?.models ?? []).map((m) => (
+                {selectableModels.map((m) => (
                   <option key={m.id} value={m.id}>
                     {spinUpModelLabel(m)}
                   </option>
@@ -1699,11 +1793,11 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                   ? "The Hub offers no vendor that can launch."
                   : vendorCatalog.error
                     ? `Models unavailable: ${vendorCatalog.error}`
-                    : modelCatalog === null || vendorCatalog.loading
+                    : modelCatalog === null || (vendorCatalog.loading && !backgroundColdReloading)
                       ? "Loading models…"
                       : (
                         <span data-testid="spin-up-catalog-source">
-                          {catalogSourceNote(modelCatalog)}
+                          {catalogSourceNote(modelCatalog, { coldReloadExhausted })}
                         </span>
                       )}
             {vendorList.error && (
@@ -1720,20 +1814,22 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                 </button>
               </>
             )}
-            {!vendorList.error && vendorOptions.length > 0 && vendorCatalog.error && (
-              <>
-                {" "}
-                <button
-                  type="button"
-                  className="fd-btn"
-                  data-testid="spin-up-catalog-retry-btn"
-                  onClick={() => void vendorCatalog.reload()}
-                  style={{ fontSize: "11px", padding: "0 6px" }}
-                >
-                  Retry
-                </button>
-              </>
-            )}
+            {!vendorList.error &&
+              vendorOptions.length > 0 &&
+              (vendorCatalog.error || coldReloadExhausted) && (
+                <>
+                  {" "}
+                  <button
+                    type="button"
+                    className="fd-btn"
+                    data-testid="spin-up-catalog-retry-btn"
+                    onClick={retryVendorCatalog}
+                    style={{ fontSize: "11px", padding: "0 6px" }}
+                  >
+                    Retry
+                  </button>
+                </>
+              )}
           </div>
           {!vendorList.loading &&
             !vendorList.error &&
