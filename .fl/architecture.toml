@@ -1307,6 +1307,16 @@ to = "ferrohost_adapter_antigravity"
 label = "composes the native catalog and Doctor"
 
 [[edges]]
+from = "fl_vendor_adapter_compat"
+to = "ferrohost_antigravity_acp_client"
+label = "wraps the supervised Antigravity ACP session behind the neutral interactive driver contract"
+
+[[edges]]
+from = "fl_vendor_adapter_compat"
+to = "ferrohost_antigravity_acp_protocol"
+label = "maps ACP posture, config, and operation-support types to neutral interactive driver DTOs"
+
+[[edges]]
 from = "ferrohost_adapter_registry"
 to = "ferrohost_adapter_antigravity"
 label = "constructs the native terminal adapter and MCP renderer"

@@ -1,0 +1,978 @@
+//! Antigravity ACP implementation of the vendor-neutral interactive session driver and factory
+//! contracts ([`InteractiveSessionDriver`] / [`InteractiveSessionFactory`]).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use ferrohost_antigravity_acp_client::{AcpLaunchConfig, AcpResumeMode, AcpSession, VENDOR_ID};
+use ferrohost_antigravity_acp_protocol::{
+    AcpConfigAxis, AcpLaunchPosture, AcpOperationStatus, AcpOperationSupport, AcpSessionConfig,
+};
+use fl_core::permissions::Posture;
+use fl_core::vendor_adapter::{
+    Adapter, AdapterIdentityBinding, AdapterReadiness, InteractiveConfigAxis,
+    InteractiveConfigOption, InteractiveLaunchRequest, InteractiveOperationCapability,
+    InteractiveOperationSupport, InteractivePendingPermission, InteractiveResumeMode,
+    InteractiveResumeRequest, InteractiveSessionConfig, InteractiveSessionDriver,
+    InteractiveSessionFactory, InteractiveUsageSnapshot, PermissionResponder, PermissionResponse,
+    SessionObserver, TurnDelivery, TurnDeliveryOutcome, TurnInterrupt, TurnReconciliation,
+    TurnRequest, VendorAdapterError,
+};
+
+/// Map a FerroLoop permission [`Posture`] to an [`AcpLaunchPosture`] with ZERO silent privilege
+/// escalation.
+///
+/// Crucially, [`Posture::Auto`] maps to [`AcpLaunchPosture::Default`] so ACP never silently
+/// escalates `Auto` to `AcceptEdits` or `Bypass`.
+pub(crate) fn map_posture_to_acp(posture: Posture) -> AcpLaunchPosture {
+    match posture {
+        Posture::Plan => AcpLaunchPosture::Plan,
+        Posture::Ask => AcpLaunchPosture::Default,
+        Posture::Auto => AcpLaunchPosture::Default,
+        Posture::AcceptEdits => AcpLaunchPosture::AcceptEdits,
+        Posture::Bypass => AcpLaunchPosture::Bypass,
+    }
+}
+
+fn map_resume_mode(mode: InteractiveResumeMode) -> AcpResumeMode {
+    match mode {
+        InteractiveResumeMode::Resume => AcpResumeMode::Resume,
+        InteractiveResumeMode::Load => AcpResumeMode::Load,
+    }
+}
+
+fn map_operation_status(status: AcpOperationStatus) -> InteractiveOperationCapability {
+    match status {
+        AcpOperationStatus::Supported => InteractiveOperationCapability::Supported,
+        AcpOperationStatus::Unsupported => InteractiveOperationCapability::Unsupported,
+        AcpOperationStatus::Unproven => InteractiveOperationCapability::Unproven,
+    }
+}
+
+fn map_operation_support(support: &AcpOperationSupport) -> InteractiveOperationSupport {
+    InteractiveOperationSupport {
+        approvals: map_operation_status(support.approvals),
+        interrupt: map_operation_status(support.interrupt),
+        reset: map_operation_status(support.reset),
+        compact: map_operation_status(support.compact),
+        thread_identity: map_operation_status(support.thread_identity),
+        usage: map_operation_status(support.usage),
+    }
+}
+
+fn map_config_axis(axis: &AcpConfigAxis, default_name: &str) -> InteractiveConfigAxis {
+    InteractiveConfigAxis {
+        id: axis.id.clone(),
+        name: default_name.to_owned(),
+        current_value: axis.current_value.clone(),
+        options: axis
+            .options
+            .iter()
+            .map(|opt| InteractiveConfigOption {
+                value: opt.value.clone(),
+                name: opt.name.clone(),
+                description: opt.description.clone(),
+            })
+            .collect(),
+    }
+}
+
+fn map_session_config(config: &AcpSessionConfig) -> InteractiveSessionConfig {
+    InteractiveSessionConfig {
+        model: config.model.as_ref().map(|a| map_config_axis(a, "Model")),
+        thought_level: config
+            .thought_level
+            .as_ref()
+            .map(|a| map_config_axis(a, "Thought Level")),
+        mode: config.mode.as_ref().map(|a| map_config_axis(a, "Mode")),
+        tier_name: config.tier.as_ref().map(|t| t.name.clone()),
+    }
+}
+
+pub(crate) fn launch_config_from_launch_request(
+    request: &InteractiveLaunchRequest,
+) -> AcpLaunchConfig {
+    let mut cfg = AcpLaunchConfig::new(request.cwd.clone());
+    if let Some(binary) = &request.binary_override {
+        cfg.binary = binary.clone();
+    }
+    cfg.posture = map_posture_to_acp(request.posture);
+    cfg.sandbox = request.sandbox;
+    cfg.system_prompt_append = request.system_prompt_append.clone();
+    cfg.extra_env = request.extra_env.clone();
+    cfg
+}
+
+pub(crate) fn launch_config_from_resume_request(
+    request: &InteractiveResumeRequest,
+) -> AcpLaunchConfig {
+    let mut cfg = AcpLaunchConfig::new(request.cwd.clone());
+    if let Some(binary) = &request.binary_override {
+        cfg.binary = binary.clone();
+    }
+    cfg.posture = map_posture_to_acp(request.posture);
+    cfg.sandbox = request.sandbox;
+    cfg
+}
+
+/// Neutral [`InteractiveSessionDriver`] wrapper over a live supervised Antigravity [`AcpSession`].
+#[derive(Debug)]
+pub struct AntigravityAcpSessionDriver {
+    session: Arc<AcpSession>,
+}
+
+impl AntigravityAcpSessionDriver {
+    pub fn new(session: Arc<AcpSession>) -> Self {
+        Self { session }
+    }
+
+    pub fn session(&self) -> &Arc<AcpSession> {
+        &self.session
+    }
+}
+
+impl Adapter for AntigravityAcpSessionDriver {
+    fn vendor_id(&self) -> &'static str {
+        self.session.vendor_id()
+    }
+}
+
+impl SessionObserver for AntigravityAcpSessionDriver {
+    fn observe(
+        &self,
+        binding: &AdapterIdentityBinding,
+        timeout: Duration,
+    ) -> Result<AdapterReadiness, VendorAdapterError> {
+        self.session.observe(binding, timeout)
+    }
+}
+
+impl TurnDelivery for AntigravityAcpSessionDriver {
+    fn deliver(
+        &self,
+        request: TurnRequest<'_>,
+        text: &str,
+        timeout: Duration,
+    ) -> TurnDeliveryOutcome {
+        self.session.deliver(request, text, timeout)
+    }
+}
+
+impl TurnReconciliation for AntigravityAcpSessionDriver {
+    fn reconcile(&self, request: TurnRequest<'_>, timeout: Duration) -> TurnDeliveryOutcome {
+        self.session.reconcile(request, timeout)
+    }
+}
+
+impl TurnInterrupt for AntigravityAcpSessionDriver {
+    fn interrupt(
+        &self,
+        binding: &AdapterIdentityBinding,
+        turn_id: &str,
+        timeout: Duration,
+    ) -> TurnDeliveryOutcome {
+        self.session.interrupt(binding, turn_id, timeout)
+    }
+}
+
+impl PermissionResponder for AntigravityAcpSessionDriver {
+    fn respond(&self, response: PermissionResponse, timeout: Duration) -> TurnDeliveryOutcome {
+        self.session.respond(response, timeout)
+    }
+}
+
+impl InteractiveSessionDriver for AntigravityAcpSessionDriver {
+    fn binding(&self) -> AdapterIdentityBinding {
+        self.session.binding().clone()
+    }
+
+    fn vendor_session_id(&self) -> String {
+        self.session.session_id().as_str().to_owned()
+    }
+
+    fn active_turn_id(&self) -> Option<String> {
+        self.session.active_turn_id()
+    }
+
+    fn config(&self) -> InteractiveSessionConfig {
+        map_session_config(&self.session.config())
+    }
+
+    fn set_model(
+        &self,
+        model: &str,
+        timeout: Duration,
+    ) -> Result<InteractiveSessionConfig, VendorAdapterError> {
+        self.session
+            .set_model(model, timeout)
+            .map(|cfg| map_session_config(&cfg))
+            .map_err(VendorAdapterError::from)
+    }
+
+    fn set_thought_level(
+        &self,
+        level: &str,
+        timeout: Duration,
+    ) -> Result<InteractiveSessionConfig, VendorAdapterError> {
+        self.session
+            .set_thought_level(level, timeout)
+            .map(|cfg| map_session_config(&cfg))
+            .map_err(VendorAdapterError::from)
+    }
+
+    fn set_mode(
+        &self,
+        mode: &str,
+        allow_escalation: bool,
+        timeout: Duration,
+    ) -> Result<InteractiveSessionConfig, VendorAdapterError> {
+        self.session
+            .set_mode(mode, allow_escalation, timeout)
+            .map(|cfg| map_session_config(&cfg))
+            .map_err(VendorAdapterError::from)
+    }
+
+    fn pending_permissions(&self) -> Vec<InteractivePendingPermission> {
+        self.session.pending_interactive_permissions()
+    }
+
+    fn usage_snapshot(&self) -> Option<InteractiveUsageSnapshot> {
+        self.session.usage_snapshot()
+    }
+
+    fn operation_support(&self) -> InteractiveOperationSupport {
+        map_operation_support(self.session.operation_support())
+    }
+
+    fn close_session(&self, timeout: Duration) -> Result<(), VendorAdapterError> {
+        self.session
+            .close_session(timeout)
+            .map_err(VendorAdapterError::from)
+    }
+}
+
+/// [`InteractiveSessionFactory`] launching or resuming supervised Antigravity ACP sessions.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AntigravityInteractiveSessionFactory;
+
+impl AntigravityInteractiveSessionFactory {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Adapter for AntigravityInteractiveSessionFactory {
+    fn vendor_id(&self) -> &'static str {
+        VENDOR_ID
+    }
+}
+
+impl InteractiveSessionFactory for AntigravityInteractiveSessionFactory {
+    fn launch(
+        &self,
+        request: &InteractiveLaunchRequest,
+        timeout: Duration,
+    ) -> Result<Arc<dyn InteractiveSessionDriver>, VendorAdapterError> {
+        let config = launch_config_from_launch_request(request);
+        let session = AcpSession::launch(config, request.binding.clone(), timeout)?;
+        Ok(Arc::new(AntigravityAcpSessionDriver::new(Arc::new(
+            session,
+        ))))
+    }
+
+    fn resume(
+        &self,
+        request: &InteractiveResumeRequest,
+        timeout: Duration,
+    ) -> Result<Arc<dyn InteractiveSessionDriver>, VendorAdapterError> {
+        let config = launch_config_from_resume_request(request);
+        let session = AcpSession::resume(
+            config,
+            &request.request,
+            map_resume_mode(request.mode),
+            timeout,
+        )?;
+        Ok(Arc::new(AntigravityAcpSessionDriver::new(Arc::new(
+            session,
+        ))))
+    }
+
+    fn operation_support(&self) -> InteractiveOperationSupport {
+        InteractiveOperationSupport {
+            approvals: InteractiveOperationCapability::Supported,
+            interrupt: InteractiveOperationCapability::Supported,
+            reset: InteractiveOperationCapability::Unsupported,
+            compact: InteractiveOperationCapability::Unsupported,
+            thread_identity: InteractiveOperationCapability::Supported,
+            usage: InteractiveOperationCapability::Unproven,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::io::{self, BufRead, BufReader, Read, Write};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    use ferrohost_antigravity_acp_client::{AcpProcessControl, AcpTransport};
+    use fl_core::vendor_adapter::{
+        AttachOrResumeRequest, PendingPermission, PermissionDecision, TurnRequest,
+    };
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::default_interactive_session_registry;
+
+    const TEST_SESSION_ID: &str = "550e8400-e29b-41d4-a716-446655440000";
+
+    #[derive(Default)]
+    struct PipeState {
+        buf: VecDeque<u8>,
+        closed: bool,
+    }
+
+    #[derive(Clone, Default)]
+    struct MemPipe {
+        inner: Arc<(Mutex<PipeState>, Condvar)>,
+    }
+
+    struct MemReader(MemPipe);
+    struct MemWriter(MemPipe);
+
+    fn mem_pipe() -> (MemReader, MemWriter) {
+        let pipe = MemPipe::default();
+        (MemReader(pipe.clone()), MemWriter(pipe))
+    }
+
+    impl Read for MemReader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let (lock, cvar) = &*self.0.inner;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while guard.buf.is_empty() && !guard.closed {
+                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            let mut n = 0;
+            while n < out.len() {
+                let Some(byte) = guard.buf.pop_front() else {
+                    break;
+                };
+                out[n] = byte;
+                n += 1;
+            }
+            Ok(n)
+        }
+    }
+
+    impl Write for MemWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let (lock, cvar) = &*self.0.inner;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed"));
+            }
+            guard.buf.extend(data);
+            cvar.notify_all();
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Drop for MemWriter {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.0.inner;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closed = true;
+            cvar.notify_all();
+        }
+    }
+
+    #[derive(Debug)]
+    struct MockControl {
+        alive: AtomicBool,
+    }
+
+    impl MockControl {
+        fn new() -> Self {
+            Self {
+                alive: AtomicBool::new(true),
+            }
+        }
+    }
+
+    impl AcpProcessControl for MockControl {
+        fn is_alive(&self) -> bool {
+            self.alive.load(Ordering::Acquire)
+        }
+
+        fn shutdown(&self, _grace: Duration) {
+            self.alive.store(false, Ordering::Release);
+        }
+    }
+
+    fn send_json(writer: &mut MemWriter, value: &Value) {
+        writeln!(writer, "{value}").unwrap();
+        writer.flush().unwrap();
+    }
+
+    fn read_json(reader: &mut BufReader<MemReader>) -> Option<Value> {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).ok()?;
+        if n == 0 {
+            return None;
+        }
+        Some(serde_json::from_str(line.trim()).unwrap())
+    }
+
+    fn sample_config_options(model: &str, thought_level: &str, mode: &str) -> Value {
+        json!([
+            {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": model,
+                "options": [
+                    { "value": "gemini-4-carbon", "name": "Gemini 4 Carbon" },
+                    { "value": "gemini-4-neon", "name": "Gemini 4 Neon" }
+                ]
+            },
+            {
+                "id": "thought_level",
+                "name": "Thought Level",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": thought_level,
+                "options": [
+                    { "value": "low", "name": "Low" },
+                    { "value": "medium", "name": "Medium" },
+                    { "value": "high", "name": "High" }
+                ]
+            },
+            {
+                "id": "mode",
+                "name": "Mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": mode,
+                "options": [
+                    { "value": "plan", "name": "Plan" },
+                    { "value": "default", "name": "Default" },
+                    { "value": "accept-edits", "name": "Accept Edits" },
+                    { "value": "auto", "name": "Auto" }
+                ]
+            }
+        ])
+    }
+
+    fn sample_initialize_result(turn_usage: bool) -> Value {
+        json!({
+            "protocolVersion": 1,
+            "agentInfo": {
+                "name": "Antigravity ACP Server",
+                "version": "1.6.5"
+            },
+            "agentCapabilities": {
+                "loadSession": true,
+                "sessionCapabilities": {
+                    "list": {},
+                    "load": {},
+                    "resume": {},
+                    "close": {}
+                },
+                "_meta": {
+                    "antigravity": {
+                        "tier": true,
+                        "systemPrompt": { "append": true },
+                        "turnUsage": turn_usage
+                    }
+                }
+            },
+            "authMethods": []
+        })
+    }
+
+    #[test]
+    fn posture_mapping_never_silently_escalates() {
+        assert_eq!(map_posture_to_acp(Posture::Plan), AcpLaunchPosture::Plan);
+        assert_eq!(map_posture_to_acp(Posture::Ask), AcpLaunchPosture::Default);
+        assert_eq!(map_posture_to_acp(Posture::Auto), AcpLaunchPosture::Default);
+        assert_eq!(
+            map_posture_to_acp(Posture::AcceptEdits),
+            AcpLaunchPosture::AcceptEdits
+        );
+        assert_eq!(
+            map_posture_to_acp(Posture::Bypass),
+            AcpLaunchPosture::Bypass
+        );
+
+        let launch_auto = InteractiveLaunchRequest {
+            binding: AdapterIdentityBinding::new("test:ferris", 1, "Ferris.test", None),
+            cwd: PathBuf::from("/workspace"),
+            posture: Posture::Auto,
+            sandbox: false,
+            binary_override: None,
+            system_prompt_append: None,
+            extra_env: Vec::new(),
+        };
+        let cfg = launch_config_from_launch_request(&launch_auto);
+        let args = cfg.render_cli_args().unwrap();
+        assert_eq!(cfg.posture, AcpLaunchPosture::Default);
+        assert!(
+            !args.iter().any(|a| a == "--dangerously-skip-permissions"),
+            "Posture::Auto must never pass --dangerously-skip-permissions: {args:?}"
+        );
+
+        let launch_bypass = InteractiveLaunchRequest {
+            posture: Posture::Bypass,
+            sandbox: true,
+            ..launch_auto.clone()
+        };
+        let bypass_cfg = launch_config_from_launch_request(&launch_bypass);
+        let bypass_args = bypass_cfg.render_cli_args().unwrap();
+        assert_eq!(bypass_cfg.posture, AcpLaunchPosture::Bypass);
+        assert!(bypass_args.iter().any(|a| a == "--sandbox"));
+        assert!(
+            bypass_args
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions")
+        );
+
+        let resume_plan = InteractiveResumeRequest {
+            request: AttachOrResumeRequest::new(
+                AdapterIdentityBinding::new("test:ferris", 1, "Ferris.test", None)
+                    .with_vendor_session_id(TEST_SESSION_ID),
+                TEST_SESSION_ID,
+            ),
+            cwd: PathBuf::from("/workspace"),
+            posture: Posture::Plan,
+            sandbox: false,
+            binary_override: Some(PathBuf::from("/opt/bin/agy")),
+            mode: InteractiveResumeMode::Load,
+        };
+        let resume_cfg = launch_config_from_resume_request(&resume_plan);
+        assert_eq!(resume_cfg.posture, AcpLaunchPosture::Plan);
+        assert_eq!(resume_cfg.binary, PathBuf::from("/opt/bin/agy"));
+        assert_eq!(map_resume_mode(resume_plan.mode), AcpResumeMode::Load);
+        assert_eq!(
+            map_resume_mode(InteractiveResumeMode::Resume),
+            AcpResumeMode::Resume
+        );
+    }
+
+    #[test]
+    fn default_interactive_session_registry_registers_antigravity_with_unsupported_reset_compact() {
+        let registry = default_interactive_session_registry();
+        assert_eq!(registry.vendors(), vec!["antigravity"]);
+
+        let factory = registry
+            .lookup("ANTIGRAVITY")
+            .expect("antigravity interactive session factory");
+        assert_eq!(factory.vendor_id(), "antigravity");
+
+        let support = factory.operation_support();
+        assert_eq!(support.approvals, InteractiveOperationCapability::Supported);
+        assert_eq!(support.interrupt, InteractiveOperationCapability::Supported);
+        assert_eq!(support.reset, InteractiveOperationCapability::Unsupported);
+        assert_eq!(support.compact, InteractiveOperationCapability::Unsupported);
+        assert_eq!(
+            support.thread_identity,
+            InteractiveOperationCapability::Supported
+        );
+        assert_eq!(support.usage, InteractiveOperationCapability::Unproven);
+    }
+
+    #[test]
+    fn driver_delegates_config_usage_permissions_delivery_interrupt_reconcile_and_close() {
+        let (c2s_reader, c2s_writer) = mem_pipe();
+        let (s2c_reader, mut s2c_writer) = mem_pipe();
+        let control = Arc::new(MockControl::new());
+
+        let server_thread = thread::spawn(move || {
+            let mut reader = BufReader::new(c2s_reader);
+
+            let init_req = read_json(&mut reader).expect("initialize");
+            assert_eq!(init_req["method"], "initialize");
+            send_json(
+                &mut s2c_writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": init_req["id"],
+                    "result": sample_initialize_result(true)
+                }),
+            );
+
+            let new_req = read_json(&mut reader).expect("session/new");
+            assert_eq!(new_req["method"], "session/new");
+            send_json(
+                &mut s2c_writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": new_req["id"],
+                    "result": {
+                        "sessionId": TEST_SESSION_ID,
+                        "configOptions": sample_config_options("gemini-4-carbon", "medium", "default"),
+                        "_meta": {
+                            "antigravity": {
+                                "tier": { "id": "ultra", "name": "Google AI Ultra" }
+                            }
+                        }
+                    }
+                }),
+            );
+
+            // set_model -> gemini-4-neon
+            let model_req = read_json(&mut reader).expect("set model");
+            assert_eq!(model_req["method"], "session/set_config_option");
+            assert_eq!(model_req["params"]["configId"], "model");
+            assert_eq!(model_req["params"]["value"], "gemini-4-neon");
+            send_json(
+                &mut s2c_writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": model_req["id"],
+                    "result": {
+                        "configOptions": sample_config_options("gemini-4-neon", "medium", "default")
+                    }
+                }),
+            );
+
+            // set_thought_level -> high
+            let thought_req = read_json(&mut reader).expect("set thought_level");
+            assert_eq!(thought_req["method"], "session/set_config_option");
+            assert_eq!(thought_req["params"]["configId"], "thought_level");
+            assert_eq!(thought_req["params"]["value"], "high");
+            send_json(
+                &mut s2c_writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": thought_req["id"],
+                    "result": {
+                        "configOptions": sample_config_options("gemini-4-neon", "high", "default")
+                    }
+                }),
+            );
+
+            // set_mode -> plan (de-escalation allowed)
+            let mode_req = read_json(&mut reader).expect("set mode");
+            assert_eq!(mode_req["method"], "session/set_mode");
+            assert_eq!(mode_req["params"]["modeId"], "plan");
+            send_json(
+                &mut s2c_writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": mode_req["id"],
+                    "result": {
+                        "configOptions": sample_config_options("gemini-4-neon", "high", "plan")
+                    }
+                }),
+            );
+
+            // Turn 1: emits message chunk, permission request, usage_update, then completes.
+            let prompt1 = read_json(&mut reader).expect("prompt 1");
+            assert_eq!(prompt1["method"], "session/prompt");
+            send_json(
+                &mut s2c_writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": TEST_SESSION_ID,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "messageId": "msg-turn-1",
+                            "content": { "type": "text", "text": "Checking..." }
+                        }
+                    }
+                }),
+            );
+            send_json(
+                &mut s2c_writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 900,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": TEST_SESSION_ID,
+                        "toolCall": {
+                            "toolCallId": "tc-1",
+                            "title": "Run tests",
+                            "kind": "execute",
+                            "status": "pending"
+                        },
+                        "options": [
+                            { "optionId": "allow-once", "name": "Allow once", "kind": "allow_once" },
+                            { "optionId": "deny-once", "name": "Reject once", "kind": "reject_once" }
+                        ]
+                    }
+                }),
+            );
+
+            let perm_reply = read_json(&mut reader).expect("permission reply");
+            assert_eq!(perm_reply["id"], 900);
+            assert_eq!(perm_reply["result"]["outcome"]["optionId"], "allow-once");
+
+            send_json(
+                &mut s2c_writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": TEST_SESSION_ID,
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": "tc-1",
+                            "status": "completed"
+                        }
+                    }
+                }),
+            );
+            send_json(
+                &mut s2c_writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": TEST_SESSION_ID,
+                        "update": {
+                            "sessionUpdate": "usage_update",
+                            "used": 4200,
+                            "size": 1000000
+                        }
+                    }
+                }),
+            );
+            send_json(
+                &mut s2c_writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt1["id"],
+                    "result": {
+                        "stopReason": "end_turn",
+                        "usage": {
+                            "inputTokens": 3000,
+                            "outputTokens": 1200,
+                            "cachedReadTokens": 500,
+                            "thoughtTokens": 250,
+                            "totalTokens": 4200
+                        }
+                    }
+                }),
+            );
+
+            // Turn 2: interrupted via driver.interrupt(...)
+            let prompt2 = read_json(&mut reader).expect("prompt 2");
+            assert_eq!(prompt2["method"], "session/prompt");
+            send_json(
+                &mut s2c_writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": TEST_SESSION_ID,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "messageId": "msg-turn-2",
+                            "content": { "type": "text", "text": "Working..." }
+                        }
+                    }
+                }),
+            );
+            let cancel_note = read_json(&mut reader).expect("session/cancel");
+            assert_eq!(cancel_note["method"], "session/cancel");
+            send_json(
+                &mut s2c_writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt2["id"],
+                    "result": {
+                        "stopReason": "cancelled"
+                    }
+                }),
+            );
+
+            // close_session
+            let close_req = read_json(&mut reader).expect("session/close");
+            assert_eq!(close_req["method"], "session/close");
+            send_json(
+                &mut s2c_writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": close_req["id"],
+                    "result": {}
+                }),
+            );
+        });
+
+        let transport = AcpTransport {
+            reader: Box::new(BufReader::new(s2c_reader)),
+            writer: Box::new(c2s_writer),
+            control,
+        };
+        let seed = AdapterIdentityBinding::new("test:ferris", 7, "Ferris.test", Some((42, 99)));
+        let session = AcpSession::launch_with_transport(
+            AcpLaunchConfig::new("/workspace"),
+            seed.clone(),
+            transport,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let driver: Arc<dyn InteractiveSessionDriver> =
+            Arc::new(AntigravityAcpSessionDriver::new(Arc::new(session)));
+
+        assert_eq!(driver.vendor_id(), "antigravity");
+        assert_eq!(driver.vendor_session_id(), TEST_SESSION_ID);
+        let bound = driver.binding();
+        assert_eq!(bound, seed.with_vendor_session_id(TEST_SESSION_ID));
+        assert_eq!(driver.active_turn_id(), None);
+        assert_eq!(driver.usage_snapshot(), None);
+        assert!(driver.pending_permissions().is_empty());
+
+        assert_eq!(
+            driver.observe(&bound, Duration::from_secs(1)).unwrap(),
+            AdapterReadiness::ReadyIdle
+        );
+
+        let support = driver.operation_support();
+        assert_eq!(support.approvals, InteractiveOperationCapability::Supported);
+        assert_eq!(support.interrupt, InteractiveOperationCapability::Supported);
+        assert_eq!(support.reset, InteractiveOperationCapability::Unsupported);
+        assert_eq!(support.compact, InteractiveOperationCapability::Unsupported);
+        assert_eq!(
+            support.thread_identity,
+            InteractiveOperationCapability::Supported
+        );
+        assert_eq!(support.usage, InteractiveOperationCapability::Supported);
+
+        let cfg = driver.config();
+        assert_eq!(cfg.tier_name.as_deref(), Some("Google AI Ultra"));
+        assert_eq!(
+            cfg.model.as_ref().map(|a| a.current_value.as_str()),
+            Some("gemini-4-carbon")
+        );
+
+        let cfg = driver
+            .set_model("gemini-4-neon", Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(
+            cfg.model.as_ref().map(|a| a.current_value.as_str()),
+            Some("gemini-4-neon")
+        );
+
+        let cfg = driver
+            .set_thought_level("high", Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(
+            cfg.thought_level.as_ref().map(|a| a.current_value.as_str()),
+            Some("high")
+        );
+
+        // Escalation from `default` -> `auto` without `allow_escalation` is refused pre-write.
+        assert!(matches!(
+            driver.set_mode("auto", false, Duration::from_secs(2)),
+            Err(VendorAdapterError::PermissionRefused { .. })
+        ));
+
+        let cfg = driver
+            .set_mode("plan", false, Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(
+            cfg.mode.as_ref().map(|a| a.current_value.as_str()),
+            Some("plan")
+        );
+
+        // Turn 1: deliver on worker thread while answering permission via driver trait.
+        let driver_t1 = Arc::clone(&driver);
+        let bound_t1 = bound.clone();
+        let deliver_thread = thread::spawn(move || {
+            let req = TurnRequest::new(&bound_t1, "req-1").unwrap();
+            driver_t1.deliver(req, "run tests", Duration::from_secs(5))
+        });
+
+        // Wait until the permission appears in `driver.pending_permissions()`.
+        let pending = loop {
+            let list = driver.pending_permissions();
+            if let Some(first) = list.into_iter().next() {
+                break first;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(pending.tool_call_id, "tc-1");
+        assert_eq!(pending.tool_name.as_deref(), Some("execute"));
+        assert_eq!(pending.title.as_deref(), Some("Run tests"));
+        assert!(pending.allow_once_available);
+        assert!(pending.deny_available);
+        assert_eq!(driver.active_turn_id().as_deref(), Some("msg-turn-1"));
+
+        let mut gate = PendingPermission::new(pending.request.clone()).unwrap();
+        let response = gate
+            .decide(&pending.request, PermissionDecision::AllowOnce)
+            .unwrap();
+        assert!(
+            driver
+                .respond(response, Duration::from_secs(2))
+                .is_accepted()
+        );
+
+        let outcome1 = deliver_thread.join().unwrap();
+        assert_eq!(
+            outcome1,
+            TurnDeliveryOutcome::Accepted {
+                turn_id: Some("msg-turn-1".into()),
+            }
+        );
+
+        let usage = driver
+            .usage_snapshot()
+            .expect("usage snapshot after usage_update + prompt result");
+        assert_eq!(usage.used_tokens, 4200);
+        assert_eq!(usage.context_window_tokens, 1_000_000);
+        assert_eq!(usage.input_tokens, Some(3000));
+        assert_eq!(usage.output_tokens, Some(1200));
+        assert_eq!(usage.cached_read_tokens, Some(500));
+        assert_eq!(usage.thought_tokens, Some(250));
+        assert_eq!(usage.total_tokens, Some(4200));
+
+        // Turn 2: deliver and interrupt via driver.interrupt(...)
+        let driver_t2 = Arc::clone(&driver);
+        let bound_t2 = bound.clone();
+        let deliver2_thread = thread::spawn(move || {
+            let req = TurnRequest::new(&bound_t2, "req-2").unwrap();
+            driver_t2.deliver(req, "long task", Duration::from_secs(5))
+        });
+
+        let turn2_id = loop {
+            if let Some(id) = driver.active_turn_id() {
+                break id;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(turn2_id, "msg-turn-2");
+        assert_eq!(
+            driver.interrupt(&bound, &turn2_id, Duration::from_secs(2)),
+            TurnDeliveryOutcome::Accepted {
+                turn_id: Some("msg-turn-2".into()),
+            }
+        );
+        let _ = deliver2_thread.join().unwrap();
+
+        // Reconcile without an active fence stays fail-closed OutcomeUnknown.
+        let reconcile_req = TurnRequest::new(&bound, "req-untracked").unwrap();
+        assert!(
+            driver
+                .reconcile(reconcile_req, Duration::from_secs(1))
+                .is_outcome_unknown()
+        );
+
+        driver.close_session(Duration::from_secs(2)).unwrap();
+        server_thread.join().unwrap();
+    }
+}

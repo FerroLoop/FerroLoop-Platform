@@ -6,8 +6,9 @@ pub use ferrohost_adapter_registry::{
     default_terminal_adapters,
 };
 pub use fl_vendor_adapter_compat::{
-    ClaudeHostAdapter, ClaudePostCompactionContext, CodexHostAdapter, claude, codex,
-    default_catalog_registry, default_vendor_host_adapter_registry,
+    AntigravityAcpSessionDriver, AntigravityInteractiveSessionFactory, ClaudeHostAdapter,
+    ClaudePostCompactionContext, CodexHostAdapter, claude, codex, default_catalog_registry,
+    default_interactive_session_registry, default_vendor_host_adapter_registry,
     default_vendor_version_registry, prune_muse_restore_roster,
 };
 #[doc(hidden)]

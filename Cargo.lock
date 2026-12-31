@@ -544,6 +544,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrohost-antigravity-acp-client"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-antigravity-acp-protocol",
+ "ferrohost-contracts",
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "ferrohost-antigravity-acp-protocol"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "ferrohost-antigravity-attempt"
 version = "0.1.0"
 dependencies = [
@@ -1270,6 +1292,8 @@ dependencies = [
  "ferrohost-adapter-local",
  "ferrohost-adapter-muse",
  "ferrohost-adapter-support",
+ "ferrohost-antigravity-acp-client",
+ "ferrohost-antigravity-acp-protocol",
  "ferrohost-codex-permission-syntax",
  "ferrohost-contracts",
  "ferrohost-muse-permission-syntax",

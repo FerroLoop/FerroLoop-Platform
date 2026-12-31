@@ -66,6 +66,19 @@ pub use ferrohost_contracts::{
     PermissionPreset, Provenance, VendorCatalog,
 };
 
+// Vendor-neutral interactive session driver and factory contracts (Phase 2A).
+pub use ferrohost_contracts::interactive::driver::{
+    InteractiveConfigAxis, InteractiveConfigOption, InteractiveLaunchRequest,
+    InteractiveOperationCapability, InteractiveOperationSupport, InteractivePendingPermission,
+    InteractiveResumeMode, InteractiveResumeRequest, InteractiveSessionConfig,
+    InteractiveSessionDriver, InteractiveSessionFactory, InteractiveUsageSnapshot,
+};
+pub use ferrohost_contracts::interactive::{
+    PendingPermission, PermissionDecision, PermissionRequest, PermissionResponder,
+    PermissionResponse, SessionObserver, TurnDelivery, TurnInterrupt, TurnReconciliation,
+    TurnRequest,
+};
+
 /// Dependency-inverted port over `fl-host` session lifecycle and terminal I/O.
 ///
 /// Allows `fl-hub`, `fl-wire`, and vendor adapters to query session liveness, capture output,
@@ -139,6 +152,48 @@ impl VendorHostAdapterRegistry {
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
             .cloned()
+    }
+}
+
+/// Thread-safe dependency-injection registry mapping canonical vendor IDs to
+/// [`InteractiveSessionFactory`] implementations composed at the application boundary (`fl-cli`).
+#[derive(Debug, Default)]
+pub struct InteractiveSessionRegistry {
+    factories: RwLock<BTreeMap<String, Arc<dyn InteractiveSessionFactory>>>,
+}
+
+impl InteractiveSessionRegistry {
+    pub fn new() -> Self {
+        Self {
+            factories: RwLock::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn register(&self, factory: Arc<dyn InteractiveSessionFactory>) {
+        let key = factory.vendor_id().trim().to_ascii_lowercase();
+        self.factories
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, factory);
+    }
+
+    pub fn lookup(&self, vendor_id: &str) -> Option<Arc<dyn InteractiveSessionFactory>> {
+        let key = vendor_id.trim().to_ascii_lowercase();
+        self.factories
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+    }
+
+    /// Canonical vendor IDs registered in this registry, ordered lexicographically.
+    pub fn vendors(&self) -> Vec<String> {
+        self.factories
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect()
     }
 }
 
@@ -247,5 +302,74 @@ mod tests {
             adapter.estimate_post_compaction_context(p),
             Err(VendorAdapterError::Unsupported { .. })
         ));
+    }
+
+    #[test]
+    fn interactive_session_registry_registers_looks_up_and_orders_vendors() {
+        use std::time::Duration;
+
+        #[derive(Debug)]
+        struct DummyFactory(&'static str);
+
+        impl Adapter for DummyFactory {
+            fn vendor_id(&self) -> &'static str {
+                self.0
+            }
+        }
+
+        impl InteractiveSessionFactory for DummyFactory {
+            fn launch(
+                &self,
+                _request: &InteractiveLaunchRequest,
+                _timeout: Duration,
+            ) -> Result<Arc<dyn InteractiveSessionDriver>, VendorAdapterError> {
+                Err(VendorAdapterError::Unsupported {
+                    vendor: self.0.into(),
+                    operation: "launch".into(),
+                    reason: "dummy".into(),
+                })
+            }
+
+            fn resume(
+                &self,
+                _request: &InteractiveResumeRequest,
+                _timeout: Duration,
+            ) -> Result<Arc<dyn InteractiveSessionDriver>, VendorAdapterError> {
+                Err(VendorAdapterError::Unsupported {
+                    vendor: self.0.into(),
+                    operation: "resume".into(),
+                    reason: "dummy".into(),
+                })
+            }
+
+            fn operation_support(&self) -> InteractiveOperationSupport {
+                InteractiveOperationSupport {
+                    approvals: InteractiveOperationCapability::Supported,
+                    interrupt: InteractiveOperationCapability::Supported,
+                    reset: InteractiveOperationCapability::Unsupported,
+                    compact: InteractiveOperationCapability::Unsupported,
+                    thread_identity: InteractiveOperationCapability::Supported,
+                    usage: InteractiveOperationCapability::Unproven,
+                }
+            }
+        }
+
+        let registry = InteractiveSessionRegistry::new();
+        assert!(registry.vendors().is_empty());
+        assert!(registry.lookup("antigravity").is_none());
+
+        registry.register(Arc::new(DummyFactory("zebra")));
+        registry.register(Arc::new(DummyFactory("  Antigravity  ")));
+        registry.register(Arc::new(DummyFactory("alpha")));
+
+        assert_eq!(registry.vendors(), vec!["alpha", "antigravity", "zebra"]);
+        let found = registry
+            .lookup("  ANTIGRAVITY ")
+            .expect("case-insensitive trimmed lookup");
+        assert_eq!(
+            found.operation_support().reset,
+            InteractiveOperationCapability::Unsupported
+        );
+        assert!(registry.lookup("missing").is_none());
     }
 }

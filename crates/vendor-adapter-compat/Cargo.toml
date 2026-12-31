@@ -7,6 +7,8 @@ license.workspace = true
 
 [dependencies]
 ferrohost-adapter-antigravity = { path = "../../components/FerroHost/adapters/antigravity" }
+ferrohost-antigravity-acp-client = { path = "../../components/FerroHost/adapters/antigravity/acp-client" }
+ferrohost-antigravity-acp-protocol = { path = "../../components/FerroHost/adapters/antigravity/acp-protocol" }
 ferrohost-adapter-claude = { path = "../../components/FerroHost/adapters/claude" }
 ferrohost-adapter-codex = { path = "../../components/FerroHost/adapters/codex" }
 ferrohost-adapter-grok = { path = "../../components/FerroHost/adapters/grok" }

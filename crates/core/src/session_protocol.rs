@@ -139,6 +139,55 @@ impl AcpProfileProofRecord {
     }
 }
 
+/// Pure gate decision for opting a session into [`SessionProtocolKind::AcpV1Stdio`].
+///
+/// [`SessionProtocolKind::Native`] always remains allowed as the default path. ACP requires an
+/// explicit opt-in and, when production proof is required, a structurally admitted
+/// [`AcpProfileProofRecord`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpOptInDecision {
+    AllowedNative,
+    AllowedExperimentalOptIn { production_admitted: bool },
+    RefusedOptInDisabled,
+    RefusedUnprovenForProduction,
+}
+
+impl AcpOptInDecision {
+    /// Returns `true` when the requested session protocol is permitted by this gate decision.
+    pub fn is_allowed(self) -> bool {
+        matches!(
+            self,
+            Self::AllowedNative | Self::AllowedExperimentalOptIn { .. }
+        )
+    }
+}
+
+/// Evaluate whether a requested [`SessionProtocolKind`] is permitted given the explicit ACP
+/// opt-in flag, production proof requirement, and optional [`AcpProfileProofRecord`].
+pub fn evaluate_acp_opt_in(
+    opt_in_enabled: bool,
+    require_production_proof: bool,
+    requested: SessionProtocolKind,
+    proof: Option<&AcpProfileProofRecord>,
+) -> AcpOptInDecision {
+    match requested {
+        SessionProtocolKind::Native => AcpOptInDecision::AllowedNative,
+        SessionProtocolKind::AcpV1Stdio => {
+            if !opt_in_enabled {
+                return AcpOptInDecision::RefusedOptInDisabled;
+            }
+            let production_admitted = proof.is_some_and(AcpProfileProofRecord::production_admitted);
+            if require_production_proof && !production_admitted {
+                return AcpOptInDecision::RefusedUnprovenForProduction;
+            }
+            AcpOptInDecision::AllowedExperimentalOptIn {
+                production_admitted,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,5 +322,105 @@ mod tests {
             assert!(evidence.semantic_constraints.is_empty());
             assert!(evidence.test_evidence_refs.is_empty());
         }
+    }
+
+    #[test]
+    fn evaluate_acp_opt_in_covers_native_opt_in_and_production_proof_branches() {
+        let admitted = valid_proof();
+        let mut unproven = valid_proof();
+        unproven.operations[2].state = ConformanceState::Unsupported;
+        assert!(admitted.production_admitted());
+        assert!(!unproven.production_admitted());
+
+        // Native is always allowed regardless of flags or proof state.
+        for opt_in in [false, true] {
+            for require_proof in [false, true] {
+                for proof in [None, Some(&unproven), Some(&admitted)] {
+                    let decision = evaluate_acp_opt_in(
+                        opt_in,
+                        require_proof,
+                        SessionProtocolKind::Native,
+                        proof,
+                    );
+                    assert_eq!(decision, AcpOptInDecision::AllowedNative);
+                    assert!(decision.is_allowed());
+                }
+            }
+        }
+
+        // ACP with opt-in disabled is always refused even with a valid proof.
+        for require_proof in [false, true] {
+            for proof in [None, Some(&unproven), Some(&admitted)] {
+                let decision = evaluate_acp_opt_in(
+                    false,
+                    require_proof,
+                    SessionProtocolKind::AcpV1Stdio,
+                    proof,
+                );
+                assert_eq!(decision, AcpOptInDecision::RefusedOptInDisabled);
+                assert!(!decision.is_allowed());
+            }
+        }
+
+        // Experimental opt-in without production proof requirement reports proof status honestly.
+        let exp_none = evaluate_acp_opt_in(true, false, SessionProtocolKind::AcpV1Stdio, None);
+        assert_eq!(
+            exp_none,
+            AcpOptInDecision::AllowedExperimentalOptIn {
+                production_admitted: false,
+            }
+        );
+        assert!(exp_none.is_allowed());
+
+        let exp_unproven = evaluate_acp_opt_in(
+            true,
+            false,
+            SessionProtocolKind::AcpV1Stdio,
+            Some(&unproven),
+        );
+        assert_eq!(
+            exp_unproven,
+            AcpOptInDecision::AllowedExperimentalOptIn {
+                production_admitted: false,
+            }
+        );
+        assert!(exp_unproven.is_allowed());
+
+        let exp_admitted = evaluate_acp_opt_in(
+            true,
+            false,
+            SessionProtocolKind::AcpV1Stdio,
+            Some(&admitted),
+        );
+        assert_eq!(
+            exp_admitted,
+            AcpOptInDecision::AllowedExperimentalOptIn {
+                production_admitted: true,
+            }
+        );
+        assert!(exp_admitted.is_allowed());
+
+        // Production proof required: missing or unproven proof is refused; valid proof passes.
+        let prod_missing = evaluate_acp_opt_in(true, true, SessionProtocolKind::AcpV1Stdio, None);
+        assert_eq!(prod_missing, AcpOptInDecision::RefusedUnprovenForProduction);
+        assert!(!prod_missing.is_allowed());
+
+        let prod_unproven =
+            evaluate_acp_opt_in(true, true, SessionProtocolKind::AcpV1Stdio, Some(&unproven));
+        assert_eq!(
+            prod_unproven,
+            AcpOptInDecision::RefusedUnprovenForProduction
+        );
+        assert!(!prod_unproven.is_allowed());
+
+        let prod_admitted =
+            evaluate_acp_opt_in(true, true, SessionProtocolKind::AcpV1Stdio, Some(&admitted));
+        assert_eq!(
+            prod_admitted,
+            AcpOptInDecision::AllowedExperimentalOptIn {
+                production_admitted: true,
+            }
+        );
+        assert!(prod_admitted.is_allowed());
     }
 }
