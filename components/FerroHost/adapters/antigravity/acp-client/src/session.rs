@@ -232,6 +232,8 @@ struct WriterLockState {
     writer: Option<Box<dyn Write + Send>>,
     in_use: bool,
     closed: bool,
+    #[cfg(test)]
+    waiters: usize,
 }
 
 /// Deadline-bounded, non-blocking-shutdown-safe writer serializer.
@@ -242,6 +244,8 @@ struct WriterLockState {
 pub(crate) struct BoundedWriter {
     inner: Mutex<WriterLockState>,
     cvar: Condvar,
+    #[cfg(test)]
+    waiter_cvar: Condvar,
 }
 
 pub(crate) struct WriterLease<'a> {
@@ -257,8 +261,12 @@ impl BoundedWriter {
                 writer: Some(writer),
                 in_use: false,
                 closed: false,
+                #[cfg(test)]
+                waiters: 0,
             }),
             cvar: Condvar::new(),
+            #[cfg(test)]
+            waiter_cvar: Condvar::new(),
         }
     }
 
@@ -269,11 +277,21 @@ impl BoundedWriter {
     ) -> Result<WriterLease<'_>, AcpClientError> {
         let started = Instant::now();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        let mut counted_waiter = false;
         loop {
             if guard.closed {
+                #[cfg(test)]
+                if counted_waiter {
+                    guard.waiters = guard.waiters.saturating_sub(1);
+                }
                 return Err(AcpClientError::Exited("ACP stdin is closed".to_owned()));
             }
             if !guard.in_use {
+                #[cfg(test)]
+                if counted_waiter {
+                    guard.waiters = guard.waiters.saturating_sub(1);
+                }
                 let Some(writer) = guard.writer.take() else {
                     return Err(AcpClientError::Exited("ACP stdin is closed".to_owned()));
                 };
@@ -288,6 +306,10 @@ impl BoundedWriter {
                 Some(dl) => {
                     let now = Instant::now();
                     if now >= dl {
+                        #[cfg(test)]
+                        if counted_waiter {
+                            guard.waiters = guard.waiters.saturating_sub(1);
+                        }
                         let timeout_ms =
                             u64::try_from(now.saturating_duration_since(started).as_millis())
                                 .unwrap_or(u64::MAX);
@@ -296,6 +318,12 @@ impl BoundedWriter {
                             timeout_ms,
                         });
                     }
+                    #[cfg(test)]
+                    if !counted_waiter {
+                        guard.waiters += 1;
+                        counted_waiter = true;
+                        self.waiter_cvar.notify_all();
+                    }
                     let (new_guard, _) = self
                         .cvar
                         .wait_timeout(guard, dl - now)
@@ -303,10 +331,28 @@ impl BoundedWriter {
                     guard = new_guard;
                 }
                 None => {
+                    #[cfg(test)]
+                    if !counted_waiter {
+                        guard.waiters += 1;
+                        counted_waiter = true;
+                        self.waiter_cvar.notify_all();
+                    }
                     guard = self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_waiters(&self, target: usize, timeout: Duration) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = self
+            .waiter_cvar
+            .wait_timeout_while(guard, timeout, |state| {
+                state.waiters < target && !state.closed
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        guard.waiters >= target
     }
 
     /// Close stdin without ever blocking on a wedged writer: drops the writer immediately if idle,
@@ -316,6 +362,8 @@ impl BoundedWriter {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.closed = true;
             self.cvar.notify_all();
+            #[cfg(test)]
+            self.waiter_cvar.notify_all();
             guard.writer.take()
         };
         drop(taken);
@@ -843,7 +891,6 @@ impl SessionState {
     fn record_server_settled_prompt(&mut self, rpc_id: RpcId) {
         if let Some(tx) = self.transmitting_permission.as_mut()
             && tx.prompt_rpc_id.as_ref() == Some(&rpc_id)
-            && !tx.full_line_written.load(Ordering::Acquire)
         {
             tx.settled_before_write = true;
         }
@@ -2398,6 +2445,14 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                     .tracked_permissions
                     .iter()
                     .any(|p| p.contract_request.request_id == request_id_str)
+                || state
+                    .transmitting_permission
+                    .as_ref()
+                    .is_some_and(|tx| tx.rpc_id == id || tx.rpc_id.to_string() == request_id_str)
+                || state
+                    .in_flight_permissions
+                    .keys()
+                    .any(|k| *k == id || k.to_string() == request_id_str)
             {
                 state.latch_protocol_integrity_fence(format!(
                     "invalid or duplicate session/request_permission id `{request_id_str}`"

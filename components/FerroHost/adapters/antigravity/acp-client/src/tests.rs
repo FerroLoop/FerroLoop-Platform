@@ -9042,4 +9042,527 @@ mod post_full_line_handoff {
             server.join();
         }
     }
+
+    struct ZeroByteFailThenPauseSecondWriter {
+        inner: Box<dyn std::io::Write + Send>,
+        needle: &'static str,
+        match_count: usize,
+        attempt1_entered_tx: Option<std::sync::mpsc::Sender<()>>,
+        attempt1_release_rx: Option<std::sync::mpsc::Receiver<()>>,
+        attempt2_entered_tx: Option<std::sync::mpsc::Sender<()>>,
+        attempt2_release_rx: Option<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl std::io::Write for ZeroByteFailThenPauseSecondWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if String::from_utf8_lossy(buf).contains(self.needle) {
+                self.match_count += 1;
+                if self.match_count == 1 {
+                    if let Some(tx) = self.attempt1_entered_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.attempt1_release_rx.take() {
+                        let _ = rx.recv_timeout(TIMEOUT);
+                    }
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "simulated zero-byte write timeout",
+                    ));
+                }
+                if self.match_count == 2 {
+                    if let Some(tx) = self.attempt2_entered_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.attempt2_release_rx.take() {
+                        let _ = rx.recv_timeout(TIMEOUT);
+                    }
+                }
+            }
+            self.inner.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    struct PreWriteStallOnceWriter {
+        inner: Box<dyn std::io::Write + Send>,
+        needle: &'static str,
+        entered_tx: Option<std::sync::mpsc::Sender<()>>,
+        release_rx: Option<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl std::io::Write for PreWriteStallOnceWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.entered_tx.is_some() && String::from_utf8_lossy(buf).contains(self.needle) {
+                if let Some(tx) = self.entered_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.take() {
+                    let _ = rx.recv_timeout(TIMEOUT);
+                }
+            }
+            self.inner.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    #[test]
+    fn concurrent_respond_after_zero_byte_write_failure_preserves_second_transmitting_permission() {
+        let (attempt1_entered_tx, attempt1_entered_rx) = std::sync::mpsc::channel();
+        let (attempt1_release_tx, attempt1_release_rx) = std::sync::mpsc::channel();
+        let (attempt2_entered_tx, attempt2_entered_rx) = std::sync::mpsc::channel();
+        let (attempt2_release_tx, attempt2_release_rx) = std::sync::mpsc::channel();
+
+        let (mut transport, server) = spawn_fake_server(|s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+            let p = s.expect_method("session/prompt");
+            s.send_permission_request(
+                json!("P"),
+                TEST_SESSION_ID,
+                "T",
+                standard_permission_options(),
+            );
+            let answer = s.read_frame().expect("second caller permission reply");
+            assert_eq!(answer["id"], json!("P"));
+            assert_eq!(answer["result"]["outcome"]["optionId"], "opt-allow-once");
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "T",
+                    "status": "completed"
+                }),
+                None,
+            );
+            s.send_result(&p["id"], json!({ "stopReason": "end_turn" }));
+            while s.read_frame().is_some() {}
+        });
+        transport.writer = Box::new(ZeroByteFailThenPauseSecondWriter {
+            inner: transport.writer,
+            needle: "opt-allow-once",
+            match_count: 0,
+            attempt1_entered_tx: Some(attempt1_entered_tx),
+            attempt1_release_rx: Some(attempt1_release_rx),
+            attempt2_entered_tx: Some(attempt2_entered_tx),
+            attempt2_release_rx: Some(attempt2_release_rx),
+        });
+
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+        let h = session
+            .start_turn(TurnRequest::new(session.binding(), "R").unwrap(), "x")
+            .unwrap();
+        let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+        let resp1 = PendingPermission::new(req.clone())
+            .unwrap()
+            .decide(&req, PermissionDecision::AllowOnce)
+            .unwrap();
+        let resp2 = PendingPermission::new(req.clone())
+            .unwrap()
+            .decide(&req, PermissionDecision::AllowOnce)
+            .unwrap();
+
+        let (outcome1, outcome2) = thread::scope(|scope| {
+            let caller1 = scope.spawn(|| session.respond(resp1, TIMEOUT));
+            attempt1_entered_rx.recv_timeout(TIMEOUT).unwrap();
+
+            // Caller 2 waits on `WriterLease` for the same permission while caller 1 holds it.
+            let caller2 = scope.spawn(|| session.respond(resp2, TIMEOUT));
+            assert!(
+                session.conn.writer.wait_for_waiters(1, TIMEOUT),
+                "caller 2 must be waiting on WriterLease before releasing caller 1"
+            );
+
+            // Release caller 1 to fail at 0 bytes; caller 1 must clear its own
+            // `transmitting_permission` BEFORE dropping `WriterLease`, then caller 2 acquires
+            // `WriterLease`, installs its own `transmitting_permission`, and pauses in write().
+            attempt1_release_tx.send(()).unwrap();
+            attempt2_entered_rx.recv_timeout(TIMEOUT).unwrap();
+
+            // Join caller 1 while caller 2 is still paused inside write(): caller 1's error path
+            // and RAII guard must NOT have wiped out caller 2's `transmitting_permission`.
+            let outcome1 = caller1.join().unwrap();
+            {
+                let guard = session.conn.state.0.lock().unwrap();
+                assert!(
+                    guard
+                        .transmitting_permission
+                        .as_ref()
+                        .is_some_and(|tx| tx.rpc_id == RpcId::String("P".to_owned())),
+                    "caller 2's transmitting_permission must remain intact after caller 1 exits"
+                );
+            }
+
+            attempt2_release_tx.send(()).unwrap();
+            let outcome2 = caller2.join().unwrap();
+            (outcome1, outcome2)
+        });
+
+        assert!(
+            matches!(
+                outcome1,
+                TurnDeliveryOutcome::OutcomeUnknown {
+                    ref stage,
+                    ref message,
+                } if stage == "session/request_permission"
+                    && message.contains("timed out")
+            ),
+            "caller 1 must return OutcomeUnknown on zero-byte write timeout, got {outcome1:?}"
+        );
+        assert!(
+            outcome2.is_accepted(),
+            "caller 2 must succeed cleanly with Accepted, got {outcome2:?}"
+        );
+        assert!(session.wait_for_turn(&h, TIMEOUT).is_accepted());
+        {
+            let guard = session.conn.state.0.lock().unwrap();
+            assert!(
+                guard.tracked_permissions.is_empty(),
+                "tracked_permissions must be empty after caller 2 succeeds"
+            );
+            assert!(guard.transmitting_permission.is_none());
+            assert!(guard.in_flight_permissions.is_empty());
+        }
+        assert!(session.pending_permissions().is_empty());
+
+        drop(session);
+        let rec = server.recorder.clone();
+        server.join();
+        assert_eq!(
+            rec.permission_responses().len(),
+            1,
+            "exactly one permission response must be transmitted"
+        );
+    }
+
+    #[test]
+    fn duplicate_permission_id_while_transmitting_after_settlement_latches_fence() {
+        for (label, orig_id_json, dup_id_json, orig_rpc_id) in [
+            (
+                "exact_string_reuse",
+                json!("P"),
+                json!("P"),
+                RpcId::String("P".to_owned()),
+            ),
+            (
+                "number_then_string_collision",
+                json!(1),
+                json!("1"),
+                RpcId::Number(1),
+            ),
+            (
+                "string_then_number_collision",
+                json!("1"),
+                json!(1),
+                RpcId::String("1".to_owned()),
+            ),
+        ] {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let (server_go_tx, server_go_rx) = std::sync::mpsc::channel();
+            let (processed_tx, processed_rx) = std::sync::mpsc::channel();
+            let orig_for_server = orig_id_json.clone();
+            let dup_for_server = dup_id_json.clone();
+
+            let (mut transport, server) = spawn_fake_server(move |s| {
+                s.handle_standard_initialize();
+                s.handle_standard_session_new(TEST_SESSION_ID);
+                let p = s.expect_method("session/prompt");
+                s.send_permission_request(
+                    orig_for_server,
+                    TEST_SESSION_ID,
+                    "T",
+                    standard_permission_options(),
+                );
+                server_go_rx.recv_timeout(TIMEOUT).unwrap();
+                // Prompt settles while `respond(orig_id)` is stalled pre-write, retiring `orig_id`
+                // from `tracked_permissions` and `tracker.pending_permissions()` while
+                // `transmitting_permission` still holds it. Server then reuses/collides the ID.
+                s.send_result(&p["id"], json!({ "stopReason": "end_turn" }));
+                s.send_permission_request(
+                    dup_for_server,
+                    TEST_SESSION_ID,
+                    "T-dup",
+                    standard_permission_options(),
+                );
+                while s.read_frame().is_some() {}
+            });
+            transport.writer = Box::new(PreWriteStallOnceWriter {
+                inner: transport.writer,
+                needle: "opt-allow-once",
+                entered_tx: Some(entered_tx),
+                release_rx: Some(release_rx),
+            });
+            // 5 lines: initialize (1), session/new (2), orig permission (3),
+            // PromptResult(end_turn) (4), colliding duplicate permission (5).
+            transport.reader = Box::new(LineCountObserverBufRead {
+                inner: transport.reader,
+                target_newlines: 5,
+                seen_newlines: 0,
+                notified: false,
+                on_next_fill_after_target: Some(processed_tx),
+            });
+
+            let session = AcpSession::launch_with_transport(
+                launch_cfg(),
+                binding_seed(),
+                transport,
+                None,
+                TIMEOUT,
+            )
+            .unwrap();
+            let _h = session
+                .start_turn(TurnRequest::new(session.binding(), "R").unwrap(), "x")
+                .unwrap();
+            let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+            let response = PendingPermission::new(req.clone())
+                .unwrap()
+                .decide(&req, PermissionDecision::AllowOnce)
+                .unwrap();
+
+            let outcome = thread::scope(|scope| {
+                let replied = scope.spawn(|| session.respond(response, TIMEOUT));
+                entered_rx.recv_timeout(TIMEOUT).unwrap();
+                server_go_tx.send(()).unwrap();
+                processed_rx.recv_timeout(TIMEOUT).unwrap();
+
+                {
+                    let guard = session.conn.state.0.lock().unwrap();
+                    assert!(
+                        guard.protocol_integrity_fence,
+                        "case `{label}`: duplicate against transmitting_permission must latch protocol_integrity_fence"
+                    );
+                    assert!(
+                        guard.tracked_permissions.is_empty(),
+                        "case `{label}`: duplicate must NOT be admitted into tracked_permissions"
+                    );
+                    assert!(
+                        guard
+                            .tracker
+                            .as_ref()
+                            .unwrap()
+                            .pending_permissions()
+                            .is_empty(),
+                        "case `{label}`: duplicate must NOT be admitted into tracker.pending_permissions()"
+                    );
+                    assert!(
+                        guard.transmitting_permission.as_ref().is_some_and(|tx| {
+                            tx.rpc_id == orig_rpc_id && tx.settled_before_write
+                        }),
+                        "case `{label}`: transmitting_permission must remain intact with settled_before_write latched"
+                    );
+                }
+
+                release_tx.send(()).unwrap();
+                replied.join().unwrap()
+            });
+
+            assert_eq!(
+                outcome,
+                TurnDeliveryOutcome::OutcomeUnknown {
+                    stage: "session/request_permission".to_owned(),
+                    message: "active turn completed before permission decision was transmitted"
+                        .to_owned(),
+                },
+                "case `{label}`: pre-write settled respond must return OutcomeUnknown"
+            );
+            {
+                let guard = session.conn.state.0.lock().unwrap();
+                assert!(guard.protocol_integrity_fence);
+                assert!(
+                    guard.tracked_permissions.is_empty(),
+                    "case `{label}`: tracked_permissions must remain empty after write unblocks"
+                );
+                assert!(
+                    guard
+                        .tracker
+                        .as_ref()
+                        .unwrap()
+                        .pending_permissions()
+                        .is_empty(),
+                    "case `{label}`: nothing may be orphaned in tracker.pending_permissions() after write unblocks"
+                );
+                assert!(guard.transmitting_permission.is_none());
+                assert!(guard.in_flight_permissions.is_empty());
+            }
+            assert_eq!(
+                session.observe(session.binding(), TIMEOUT),
+                Ok(AdapterReadiness::Unknown),
+                "case `{label}`: protocol_integrity_fence must report AdapterReadiness::Unknown"
+            );
+
+            drop(session);
+            server.join();
+        }
+    }
+
+    #[test]
+    fn duplicate_permission_id_against_in_flight_latches_fence() {
+        for (label, orig_id_json, dup_id_json, orig_rpc_id, dup_rpc_id) in [
+            (
+                "in_flight_exact_string_reuse",
+                json!("P"),
+                json!("P"),
+                RpcId::String("P".to_owned()),
+                RpcId::String("P".to_owned()),
+            ),
+            (
+                "in_flight_number_vs_string",
+                json!(1),
+                json!("1"),
+                RpcId::Number(1),
+                RpcId::String("1".to_owned()),
+            ),
+            (
+                "in_flight_string_vs_number",
+                json!("1"),
+                json!(1),
+                RpcId::String("1".to_owned()),
+                RpcId::Number(1),
+            ),
+        ] {
+            let (processed_tx, processed_rx) = std::sync::mpsc::channel();
+            let (allow_confirm_tx, allow_confirm_rx) = std::sync::mpsc::channel();
+            let orig_for_server = orig_id_json.clone();
+            let dup_for_server = dup_id_json.clone();
+
+            let (mut transport, server) = spawn_fake_server(move |s| {
+                s.handle_standard_initialize();
+                s.handle_standard_session_new(TEST_SESSION_ID);
+                let _p = s.expect_method("session/prompt");
+                s.send_permission_request(
+                    orig_for_server.clone(),
+                    TEST_SESSION_ID,
+                    "T",
+                    standard_permission_options(),
+                );
+                let answer = s.read_frame().expect("permission reply");
+                assert_eq!(answer["id"], orig_for_server);
+                // `orig_id` is now promoted into `in_flight_permissions` (and popped from
+                // `tracked_permissions`). Send a colliding String/Number ID before confirming.
+                s.send_permission_request(
+                    dup_for_server,
+                    TEST_SESSION_ID,
+                    "T-dup",
+                    standard_permission_options(),
+                );
+                allow_confirm_rx.recv_timeout(TIMEOUT).unwrap();
+                s.send_update(
+                    TEST_SESSION_ID,
+                    json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "T",
+                        "status": "completed"
+                    }),
+                    None,
+                );
+                while s.read_frame().is_some() {}
+            });
+            // 4 lines: initialize (1), session/new (2), orig permission (3), colliding dup (4).
+            transport.reader = Box::new(LineCountObserverBufRead {
+                inner: transport.reader,
+                target_newlines: 4,
+                seen_newlines: 0,
+                notified: false,
+                on_next_fill_after_target: Some(processed_tx),
+            });
+
+            let session = AcpSession::launch_with_transport(
+                launch_cfg(),
+                binding_seed(),
+                transport,
+                None,
+                TIMEOUT,
+            )
+            .unwrap();
+            let _h = session
+                .start_turn(TurnRequest::new(session.binding(), "R").unwrap(), "x")
+                .unwrap();
+            let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+            let response = PendingPermission::new(req.clone())
+                .unwrap()
+                .decide(&req, PermissionDecision::AllowOnce)
+                .unwrap();
+
+            let outcome = thread::scope(|scope| {
+                let replied = scope.spawn(|| session.respond(response, TIMEOUT));
+                processed_rx.recv_timeout(TIMEOUT).unwrap();
+
+                {
+                    let guard = session.conn.state.0.lock().unwrap();
+                    assert!(
+                        guard.protocol_integrity_fence,
+                        "case `{label}`: duplicate against in_flight_permissions must latch protocol_integrity_fence"
+                    );
+                    assert!(
+                        guard
+                            .protocol_integrity_reason
+                            .as_deref()
+                            .is_some_and(|r| r.contains("invalid or duplicate")),
+                        "case `{label}`: duplicate guard must record duplicate reason, got {:?}",
+                        guard.protocol_integrity_reason
+                    );
+                    assert!(
+                        guard.tracked_permissions.is_empty(),
+                        "case `{label}`: colliding duplicate must NOT be admitted into tracked_permissions"
+                    );
+                    assert!(guard.transmitting_permission.is_none());
+                    assert_eq!(guard.in_flight_permissions.len(), 1);
+                    assert!(guard.in_flight_permissions.contains_key(&orig_rpc_id));
+                    let pending = guard.tracker.as_ref().unwrap().pending_permissions();
+                    assert_eq!(
+                        pending.len(),
+                        1,
+                        "case `{label}`: colliding duplicate must NOT be admitted into tracker.pending_permissions()"
+                    );
+                    assert!(pending.contains_key(&orig_rpc_id));
+                    if dup_rpc_id != orig_rpc_id {
+                        assert!(!pending.contains_key(&dup_rpc_id));
+                    }
+                }
+
+                allow_confirm_tx.send(()).unwrap();
+                replied.join().unwrap()
+            });
+
+            assert!(
+                outcome.is_accepted(),
+                "case `{label}`: original in-flight permission must confirm cleanly, got {outcome:?}"
+            );
+            {
+                let guard = session.conn.state.0.lock().unwrap();
+                assert!(guard.protocol_integrity_fence);
+                assert!(guard.tracked_permissions.is_empty());
+                assert!(
+                    guard
+                        .tracker
+                        .as_ref()
+                        .unwrap()
+                        .pending_permissions()
+                        .is_empty(),
+                    "case `{label}`: nothing may be orphaned in tracker.pending_permissions()"
+                );
+                assert!(guard.in_flight_permissions.is_empty());
+            }
+            assert_eq!(
+                session.observe(session.binding(), TIMEOUT),
+                Ok(AdapterReadiness::Unknown)
+            );
+
+            drop(session);
+            server.join();
+        }
+    }
 }

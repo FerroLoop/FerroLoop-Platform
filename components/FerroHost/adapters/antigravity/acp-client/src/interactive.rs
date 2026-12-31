@@ -7,8 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use ferrohost_antigravity_acp_protocol::{
-    AcpStopReason, RpcId, encode_permission_cancelled, encode_permission_selected,
-    encode_session_cancel,
+    AcpStopReason, encode_permission_cancelled, encode_permission_selected, encode_session_cancel,
 };
 use ferrohost_contracts::interactive::{
     PermissionDecision, PermissionResponder, PermissionResponse, SessionObserver, TurnDelivery,
@@ -37,7 +36,7 @@ impl Drop for CancelInProgressGuard {
 
 struct TransmittingPermissionGuard {
     state: Arc<(Mutex<SessionState>, Condvar)>,
-    rpc_id: RpcId,
+    full_line_written: Arc<AtomicBool>,
     active: bool,
 }
 
@@ -57,7 +56,7 @@ impl Drop for TransmittingPermissionGuard {
         if guard
             .transmitting_permission
             .as_ref()
-            .is_some_and(|tx| tx.rpc_id == self.rpc_id)
+            .is_some_and(|tx| Arc::ptr_eq(&tx.full_line_written, &self.full_line_written))
         {
             guard.transmitting_permission = None;
             cvar.notify_all();
@@ -525,7 +524,7 @@ impl PermissionResponder for AcpSession {
             });
             let tx_guard = TransmittingPermissionGuard {
                 state: Arc::clone(&self.conn.state),
-                rpc_id: rpc_id.clone(),
+                full_line_written: Arc::clone(&full_line_written),
                 active: true,
             };
             (
@@ -556,24 +555,24 @@ impl PermissionResponder for AcpSession {
                 tx_guard.disarm();
             },
         );
-        drop(lease);
-
         if let Err(err) = write_result {
             {
-                let (lock, _) = &*self.conn.state;
+                let (lock, cvar) = &*self.conn.state;
                 let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                 if guard
                     .transmitting_permission
                     .as_ref()
-                    .is_some_and(|tx| tx.rpc_id == rpc_id)
+                    .is_some_and(|tx| Arc::ptr_eq(&tx.full_line_written, &full_line_written))
                 {
                     guard.transmitting_permission = None;
+                    cvar.notify_all();
                 }
                 if err.partial_bytes_written {
                     guard.in_flight_permissions.remove(&rpc_id);
                 }
             }
             tx_guard.disarm();
+            drop(lease);
             if err.partial_bytes_written {
                 self.conn.shutdown_with_grace(Duration::ZERO);
             }
@@ -582,6 +581,7 @@ impl PermissionResponder for AcpSession {
                 message: err.error.to_string(),
             };
         }
+        drop(lease);
 
         let (lock, cvar) = &*self.conn.state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
