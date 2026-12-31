@@ -27,6 +27,7 @@ const RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
 /// Keep the receipts in the same image as the queue and refuse new Wire IDs at the bound.
 /// Expiring a receipt by age would allow a late retry to re-enqueue a delivered turn.
 pub(crate) const MAX_WIRE_ADMISSIONS: usize = 65_536;
+pub(crate) const MAX_RETIRED_ACP_PROMPTS: usize = crate::MAX_HUB_QUEUED_PROMPTS;
 const MAX_QUEUE_ID_BYTES: usize = 128;
 const UNCONFIRMED: &str = "ACP delivery is unconfirmed. The Hub is checking the original request.";
 
@@ -113,7 +114,161 @@ impl QueuedOperatorPrompt {
     }
 }
 
+impl PromptQueueState {
+    fn acp_queue_with_history(&self, session_id: &str) -> Vec<QueuedOperatorPrompt> {
+        let mut items: Vec<_> = self
+            .queues
+            .get(session_id)
+            .into_iter()
+            .flatten()
+            .chain(
+                self.retired_acp_prompts
+                    .get(session_id)
+                    .into_iter()
+                    .flatten(),
+            )
+            .cloned()
+            .collect();
+        items.sort_by_key(|item| item.admission_seq);
+        items
+    }
+}
+
 impl HubState {
+    /// Keep the old binding and receipts as evidence after lifecycle has excluded the
+    /// runtime, removed its route, and retired the assignment under the authority guard.
+    pub(crate) fn retire_acp_queue(
+        &self,
+        record: &lifecycle::HostedSessionRecord,
+    ) -> Result<(), lifecycle::LifecycleError> {
+        let Some(native_id) = record.acp_session_id.as_deref() else {
+            return Ok(());
+        };
+        let unavailable = || {
+            crate::acp_sessions::conflict(
+                "acp_queue_unavailable",
+                "The decommissioned ACP queue could not be saved",
+            )
+        };
+        let mut queues = self.prompt_queues.lock().map_err(|_| unavailable())?;
+        let Some(queue) = queues.queues.get(&record.session_id) else {
+            return Ok(());
+        };
+        let Some((agent_id, generation)) = record
+            .acp_assignment
+            .as_ref()
+            .and_then(|assignment| assignment.agent_id())
+            .zip(record.acp_generation)
+        else {
+            return Err(unavailable());
+        };
+        let agent_id = agent_id.to_string();
+        let (mut retired, active): (Vec<_>, _) = queue.iter().cloned().partition(|item| {
+            item.acp_binding.as_ref().is_some_and(|pin| {
+                pin.host_session == record.session_id
+                    && pin.vendor_session_id == native_id
+                    && pin.agent_id == agent_id
+                    && pin.generation <= generation
+            })
+        });
+        if retired.is_empty() {
+            return Ok(());
+        }
+        if queues
+            .retired_acp_prompts
+            .values()
+            .map(Vec::len)
+            .sum::<usize>()
+            + retired.len()
+            > MAX_RETIRED_ACP_PROMPTS
+        {
+            return Err(crate::acp_sessions::conflict(
+                "acp_queue_history_full",
+                "ACP queue history is full. Cancel any pending prompts for decommissioned sessions and retry teardown.",
+            ));
+        }
+        if !queues.queue_available()
+            || retired
+                .iter()
+                .any(|item| item.delivery_state == QueuedDeliveryState::Sending)
+        {
+            return Err(unavailable());
+        }
+        for item in &mut retired {
+            item.retired_acp = true;
+        }
+        let key = &record.session_id;
+        let previous = queues
+            .queues
+            .insert(key.clone(), active)
+            .expect("active queue");
+        let history = queues.retired_acp_prompts.entry(key.clone()).or_default();
+        let previous_history_len = history.len();
+        history.extend(retired);
+        if !queues.checkpoint() {
+            queues.queues.insert(key.clone(), previous);
+            queues
+                .retired_acp_prompts
+                .get_mut(key)
+                .expect("retired queue")
+                .truncate(previous_history_len);
+            return Err(unavailable());
+        }
+        if queues.queues.get(key).is_some_and(Vec::is_empty) {
+            queues.queues.remove(key);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn retired_acp_queue(&self, session_id: &str) -> Vec<QueuedOperatorPrompt> {
+        let Ok(queues) = self.prompt_queues.lock() else {
+            return Vec::new();
+        };
+        queues
+            .retired_acp_prompts
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn acp_queue_with_history(&self, session_id: &str) -> Vec<QueuedOperatorPrompt> {
+        let Ok(queues) = self.prompt_queues.lock() else {
+            return Vec::new();
+        };
+        queues.acp_queue_with_history(session_id)
+    }
+
+    pub(crate) fn remove_retired_acp_pending_prompt(
+        &self,
+        session_id: &str,
+        prompt_id: &str,
+    ) -> Option<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>)> {
+        let mut queues = self.prompt_queues.lock().ok()?;
+        if !queues.queue_available() {
+            return None;
+        }
+        let history = queues.retired_acp_prompts.get_mut(session_id)?;
+        let position = history.iter().position(|item| {
+            item.id == prompt_id && item.delivery_state == QueuedDeliveryState::Pending
+        })?;
+        let item = history.remove(position);
+        if !queues.checkpoint() {
+            queues
+                .retired_acp_prompts
+                .get_mut(session_id)?
+                .insert(position, item);
+            return None;
+        }
+        if queues
+            .retired_acp_prompts
+            .get(session_id)
+            .is_some_and(Vec::is_empty)
+        {
+            queues.retired_acp_prompts.remove(session_id);
+        }
+        Some((item, queues.acp_queue_with_history(session_id)))
+    }
+
     /// Operator and Wire admissions use the same mutex, sequence and checkpoint. A duplicate
     /// Wire ID is acknowledged only when the journal still owns its durable image.
     pub(crate) fn enqueue_acp_prompt(

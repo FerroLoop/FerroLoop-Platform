@@ -7,7 +7,9 @@ use super::{
     LockMode, PrivateDirectory, Workspace, append_suffix, check_restore_guard,
     verify_private_ancestors,
 };
-use crate::acp_queue::{AcpQueueBinding, AcpWireAdmission, MAX_WIRE_ADMISSIONS};
+use crate::acp_queue::{
+    AcpQueueBinding, AcpWireAdmission, MAX_RETIRED_ACP_PROMPTS, MAX_WIRE_ADMISSIONS,
+};
 use crate::{
     MAX_HUB_QUEUED_PROMPTS, MAX_QUEUED_PROMPT_BYTES, MAX_SESSION_QUEUED_PROMPTS, PromptQueueState,
     PromptSource, QueuedDeliveryState, QueuedOperatorPrompt, REFUSED_PROMPT_RETENTION, stamp,
@@ -26,7 +28,8 @@ const FILE: &CStr = c"queue.json";
 const VERSION: u8 = 1;
 // Two copies of each prompt (display and effective text), plus JSON and metadata.
 // Refuse unusually large encodings before acknowledging an admission.
-const MAX_BYTES: usize = 3 * MAX_HUB_QUEUED_PROMPTS * MAX_QUEUED_PROMPT_BYTES;
+const MAX_BYTES: usize =
+    3 * (MAX_HUB_QUEUED_PROMPTS + MAX_RETIRED_ACP_PROMPTS) * MAX_QUEUED_PROMPT_BYTES;
 
 #[derive(Default)]
 pub(crate) struct QueueJournal {
@@ -192,7 +195,9 @@ impl PromptQueueState {
     }
 
     fn restore_rows(&mut self, mut image: Image<QueuedOperatorPrompt>) -> io::Result<()> {
-        if image.rows.len() > MAX_HUB_QUEUED_PROMPTS
+        let retired = image.rows.iter().filter(|row| row.item.retired_acp).count();
+        if retired > MAX_RETIRED_ACP_PROMPTS
+            || image.rows.len() - retired > MAX_HUB_QUEUED_PROMPTS
             || image.next_seq > u64::MAX / 2
             || image.acp_wire_admissions.len() > MAX_WIRE_ADMISSIONS
         {
@@ -254,6 +259,17 @@ impl PromptQueueState {
                     }
                 }
                 _ => return Err(invalid()),
+            }
+            if item.retired_acp {
+                if item.acp_binding.is_none() || item.delivery_state == QueuedDeliveryState::Sending
+                {
+                    return Err(invalid());
+                }
+                self.retired_acp_prompts
+                    .entry(item.session_id.clone())
+                    .or_default()
+                    .push(item);
+                continue;
             }
             if let Some(expiry) = row.archived_until_ms {
                 if !item.retained_as_draft || item.delivery_state != QueuedDeliveryState::Refused {
@@ -368,6 +384,7 @@ impl PromptQueueState {
             .queues
             .values()
             .flatten()
+            .chain(self.retired_acp_prompts.values().flatten())
             .map(|item| (item, None))
             .chain(self.refused_claude_drafts.values().map(|(item, at)| {
                 let remaining = REFUSED_PROMPT_RETENTION.saturating_sub(at.elapsed());

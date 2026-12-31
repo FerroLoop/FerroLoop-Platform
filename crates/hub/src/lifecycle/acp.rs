@@ -785,6 +785,7 @@ pub(crate) fn decommission_acp_http(
                     )?;
                     unregistered = true;
                 }
+                state.retire_acp_queue(&record)?;
                 if let Some(id) = record.acp_session_id.clone() {
                     push_tombstone(&mut record.tombstone_ids, &id);
                 }

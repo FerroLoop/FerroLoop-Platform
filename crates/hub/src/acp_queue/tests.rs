@@ -601,11 +601,93 @@ fn decommission_fences_admitted_work_and_a_new_conversation_drains_its_own_fifo(
     assert_eq!(successor.deliveries.lock().unwrap()[0].1, "current");
     assert_eq!(original.deliveries.lock().unwrap().len(), 1);
     assert!(successor.reconciliations.lock().unwrap().is_empty());
-    let historical = hub.session_queue(HOSTED_ID);
+    let historical = hub.retired_acp_queue(HOSTED_ID);
     assert_eq!(historical.len(), 2);
     assert_eq!(
         historical[0].delivery_state,
         QueuedDeliveryState::Unconfirmed
     );
     assert_eq!(historical[1].delivery_state, QueuedDeliveryState::Pending);
+}
+
+#[test]
+fn decommissioned_acp_history_does_not_block_the_native_successor() {
+    let fixture = HostedQueueFixture::new();
+    let hub = &fixture.hub;
+    let original = fixture.start();
+    fixture.enqueue(&original, "uncertain old prompt", Some(WIRE_ID));
+    drain_scheduled(hub);
+    let uncertain = hub.session_queue(HOSTED_ID)[0].clone();
+    assert_eq!(uncertain.delivery_state, QueuedDeliveryState::Unconfirmed);
+    assert!(matches!(
+        hub.admit_direct_prompt(
+            "native-successor",
+            "queue",
+            false,
+            false,
+            input("new prompt")
+        ),
+        crate::DirectPromptDecision::FencedAlias(_)
+    ));
+
+    fixture.decommission(DecommissionMode::Teardown);
+    let mut env = crate::api::lifecycle_env(hub);
+    env.spawn_runtime = false;
+    let native = SpinUpRequest {
+        session_protocol: fl_core::SessionProtocolKind::Native,
+        ..fixture.request.clone()
+    };
+    lifecycle::spin_up(
+        &*hub.open_store().unwrap(),
+        &env,
+        &native,
+        "owner",
+        Caller::Owner,
+    )
+    .unwrap();
+    let HostedQueueFixture {
+        _dir,
+        hub: previous,
+        ..
+    } = fixture;
+    drop(previous);
+    let reopened_hub = self::hub(&_dir);
+    let record =
+        lifecycle::get_hosted_session_by_id(&*reopened_hub.open_store().unwrap(), HOSTED_ID)
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        record.session_protocol,
+        fl_core::SessionProtocolKind::Native
+    );
+    assert!(!reopened_hub.schedule_acp_queue_drain(HOSTED_ID));
+    let retired = reopened_hub.retired_acp_queue(HOSTED_ID);
+    assert_eq!(retired.len(), 1);
+    assert_eq!(retired[0].id, uncertain.id);
+    assert_eq!(retired[0].acp_request_id, uncertain.acp_request_id);
+    assert_eq!(retired[0].delivery_state, QueuedDeliveryState::Unconfirmed);
+    assert!(retired[0].retired_acp);
+    assert!(
+        reopened_hub
+            .prompt_queues
+            .lock()
+            .unwrap()
+            .acp_wire_admissions
+            .contains(&AcpWireAdmission::new(HOSTED_ID, WIRE_ID))
+    );
+    let queued = reopened_hub.admit_direct_prompt(
+        "native-successor",
+        "queue",
+        false,
+        true,
+        input("new prompt"),
+    );
+    let crate::DirectPromptDecision::Queued(item, _) = queued else {
+        panic!("busy native successor should accept a prompt");
+    };
+    let (claimed, _) = reopened_hub
+        .claim_queued_for_dispatch("native-successor", "queue", &item.id, true)
+        .expect("native worker can claim only its own prompt");
+    assert_eq!(claimed.effective_body, "new prompt");
+    assert_eq!(original.deliveries.lock().unwrap().len(), 1);
 }

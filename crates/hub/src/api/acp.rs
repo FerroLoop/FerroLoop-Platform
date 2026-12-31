@@ -157,12 +157,13 @@ pub(super) fn queue_view(state: &HubState, record: &HostedSessionRecord) -> Http
         return queue_unavailable(id);
     }
     state.schedule_acp_queue_drain(id);
-    let queue = state.session_queue(id);
+    let queue = state.acp_queue_with_history(id);
     let mut current_items = queue.iter().filter(|item| {
-        record
-            .acp_session_id
-            .as_deref()
-            .is_some_and(|native_id| item.acp_same_conversation(id, native_id))
+        !item.retired_acp
+            && record
+                .acp_session_id
+                .as_deref()
+                .is_some_and(|native_id| item.acp_same_conversation(id, native_id))
     });
     let in_flight_unconfirmed = current_items
         .clone()

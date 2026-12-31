@@ -187,6 +187,9 @@ pub struct QueuedOperatorPrompt {
     pub wire_message_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_request_id: Option<String>,
+    /// Evidence retained after the bound ACP conversation was decommissioned.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retired_acp: bool,
     /// Persisted in the queue journal row.
     #[serde(skip)]
     acp_binding: Option<acp_queue::AcpQueueBinding>,
@@ -502,6 +505,7 @@ struct PromptQueueState {
     journal: workspace_journal::prompt_queue::QueueJournal,
     queues: BTreeMap<String, Vec<QueuedOperatorPrompt>>,
     acp_wire_admissions: BTreeSet<acp_queue::AcpWireAdmission>,
+    retired_acp_prompts: BTreeMap<String, Vec<QueuedOperatorPrompt>>,
     /// Owner-only recovery drafts, separate from the queue and its delivery fences.
     refused_claude_drafts: BTreeMap<String, (QueuedOperatorPrompt, Instant)>,
     in_flight: BTreeMap<String, InFlightPrompt>,
@@ -1132,6 +1136,7 @@ impl PromptQueueState {
             wire_message_id: None,
             acp_request_id: None,
             acp_binding: None,
+            retired_acp: false,
             intended_codex_thread_id: input.intended_codex_thread_id,
             codex_registration: input.codex_registration,
             antigravity_target: input.queue_target,

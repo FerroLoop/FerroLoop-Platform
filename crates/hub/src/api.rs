@@ -6069,13 +6069,14 @@ fn handle_dynamic_api_routes(
                         codex_rollout,
                         Some(&legacy),
                     );
-                    let view = codex_queue_read_view(
+                    let mut view = codex_queue_read_view(
                         state,
                         authority,
                         &resolved_id,
                         &legacy,
                         draft_persona.as_deref(),
                     );
+                    view.queue.extend(state.retired_acp_queue(&session_id));
                     if !state.queue_available() {
                         return queue_unavailable(&session_id);
                     }
@@ -6098,11 +6099,12 @@ fn handle_dynamic_api_routes(
                 } else {
                     session_id.clone()
                 };
-                let queue = state.session_prompt_queue_view(
+                let mut queue = state.session_prompt_queue_view(
                     &canonical_id,
                     draft_persona.as_deref(),
                     authority.is_owner(),
                 );
+                queue.extend(state.retired_acp_queue(&session_id));
                 let is_busy = state.is_session_busy_released(&canonical_id);
                 if !state.queue_available() {
                     return queue_unavailable(&session_id);
@@ -10689,10 +10691,11 @@ fn antigravity_hosted_queue(
             },
         )
     });
-    let (queue, is_busy, in_flight_unconfirmed) = match queue {
+    let (mut queue, is_busy, in_flight_unconfirmed) = match queue {
         Ok(values) => values,
         Err(error) => return antigravity_hosted_error_response(session_id, &error),
     };
+    queue.extend(state.retired_acp_queue(session_id));
     antigravity_queue_response(state, native, queue, is_busy, in_flight_unconfirmed)
 }
 
