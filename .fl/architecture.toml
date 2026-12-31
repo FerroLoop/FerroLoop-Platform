@@ -156,6 +156,14 @@ paths = [
 ]
 
 [[components]]
+id = "ferrohost_antigravity_acp_protocol"
+title = "Antigravity ACP Protocol"
+kind = "crate"
+description = "Pure JSON-RPC 2.0 ACP wire codec, capability validation, config validation, and deterministic turn tracker"
+package = "ferrohost-antigravity-acp-protocol"
+paths = ["components/FerroHost/adapters/antigravity/acp-protocol/**"]
+
+[[components]]
 id = "ferrohost_antigravity_attempt"
 title = "FerroHost Antigravity CLI Attempt"
 kind = "crate"
@@ -764,6 +772,11 @@ label = "composes the native Antigravity attempt dialect"
 from = "ferrohost_antigravity_attempt"
 to = "ferrohost_contracts"
 label = "implements the AttemptDialect contract"
+
+[[edges]]
+from = "ferrohost_antigravity_acp_protocol"
+to = "ferrohost_contracts"
+label = "uses shared release-version validation, readiness, and delivery-outcome types"
 
 [[edges]]
 from = "fl_exec"
