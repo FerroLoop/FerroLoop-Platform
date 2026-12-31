@@ -45,7 +45,7 @@ cargo test --locked -p fl-cli --test acp_qualification
 
 > **WARNING:** Never qualify against a live production Hub, store, Wire route table, Host socket,
 > or `$HOME`. Use one dedicated disposable Hub URL (`QUAL_HUB="http://127.0.0.1:18429"`) and scrub
-> every ambient Hub/Wire/Host/XDG/GitHub environment variable before launching `fl hub serve`.
+> every ambient Hub/Wire/Host/tmux/XDG/GitHub environment variable before launching `fl hub serve`.
 
 > **Parent directory permission requirement:** `workspace_journal` / `fl-store` refuses
 > non-sticky group-writable ancestor directories (such as a `0775` custom `$TMPDIR` or shared
@@ -81,6 +81,9 @@ env \
   -u FL_WIRE_ROUTES \
   -u FL_WIRE_SOCKET \
   -u FL_WIRE_DISABLE_HOST_DISCOVERY \
+  -u FL_WIRE_TMUX_BIN \
+  -u TMUX \
+  -u TMUX_TMPDIR \
   -u FL_HOST_SOCK \
   -u FL_DB \
   -u FL_CONFIG \
@@ -88,6 +91,9 @@ env \
   -u FL_GITHUB_TOKEN \
   -u GITHUB_TOKEN \
   -u GH_TOKEN \
+  -u FL_GITHUB_APP_ID \
+  -u FL_GITHUB_PRIVATE_KEY_PATH \
+  -u FL_GITHUB_API_URL \
   -u XDG_RUNTIME_DIR \
   -u XDG_CONFIG_HOME \
   -u XDG_DATA_HOME \
@@ -119,14 +125,18 @@ Why each isolation variable is mandatory:
   `"$QUAL_DIR"` with host discovery disabled.
 - **`FL_HOST_SOCK` + `XDG_RUNTIME_DIR`:** Isolates FerroHost socket discovery and per-persona
   lifecycle fence locks (`.fl-lifecycle-<uid>`) from any live host daemon.
+- **`-u FL_WIRE_TMUX_BIN`, `-u TMUX`, `-u TMUX_TMPDIR`:** Prevents boot pane reconciliation
+  (`crates/hub/src/boot_reconcile.rs`) and lifecycle fences (`crates/hub/src/lifecycle/lock.rs`)
+  from querying or locking an ambient tmux server.
 - **`-u FL_HUB_OWNER_TOKEN`:** `FL_HUB_OWNER_TOKEN` takes precedence over `--owner-token-file`
   (`crates/hub/src/auth.rs`); unsetting it ensures the disposable Hub never inherits a live Hub's
   owner token.
 - **`FL_WIRE_TOKEN="$QUAL_PEER_TOKEN"`:** Supplies a distinct random Peer bearer identity so the
   disposable Hub immediately supports the `403 owner_required` authorization check without touching
   any ambient Wire token.
-- **`HOME`, `XDG_*`, `FL_DB`, `FL_CONFIG`, `FL_STORE_BACKEND`, and `FL_GITHUB_TOKEN` / `GITHUB_TOKEN` / `GH_TOKEN`:**
-  Prevents reading or writing host config, production stores, caches, or GitHub credentials.
+- **`HOME`, `XDG_*`, `FL_DB`, `FL_CONFIG`, `FL_STORE_BACKEND`, and GitHub env vars (`FL_GITHUB_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, `FL_GITHUB_APP_ID`, `FL_GITHUB_PRIVATE_KEY_PATH`, `FL_GITHUB_API_URL`):**
+  Prevents reading or writing host config, production stores, caches, or GitHub user/App
+  credentials and API overrides (`crates/cli/src/cmd/hub.rs`).
 
 Verify each qualification gate against `"$QUAL_HUB"` (using `"$QUAL_OWNER_TOKEN"` for Owner calls
 and `"$QUAL_PEER_TOKEN"` for Peer `403` checks) before sign-off:

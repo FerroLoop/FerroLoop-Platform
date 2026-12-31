@@ -14,11 +14,14 @@
 
 use std::collections::HashMap;
 use std::fs;
+#[cfg(target_os = "linux")]
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::Command;
+#[cfg(target_os = "linux")]
+use std::process::{Child, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, LazyLock, Mutex, Once};
 use std::time::{Duration, Instant};
@@ -1117,6 +1120,7 @@ fn wait_until(timeout: Duration, label: &str, mut cond: impl FnMut() -> bool) {
 ///   any ambient host service.
 /// - Provides a private `agentapi_exe` script that logs every `agentapi send-message` delivery
 ///   (both Hub Operator prompts and Wire dispatches) to `native_agy_deliveries.jsonl`.
+#[cfg(target_os = "linux")]
 struct NativeAgyMockRuntime {
     child: Child,
     _stdout: BufReader<ChildStdout>,
@@ -1126,6 +1130,7 @@ struct NativeAgyMockRuntime {
     conversation_id: String,
 }
 
+#[cfg(target_os = "linux")]
 impl NativeAgyMockRuntime {
     fn start(home: &Path, conversation_id: &str) -> Self {
         let bin_dir = home.join(".local/bin");
@@ -1265,6 +1270,7 @@ with open(lock_path, "w", encoding="utf-8") as lock:
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for NativeAgyMockRuntime {
     fn drop(&mut self) {
         drop(self.child.stdin.take());
@@ -1429,14 +1435,21 @@ fn acp_qualification_opt_in_native_default_and_rollback() {
 
     // Rollback to Direct PTY for the exact same persona works with acp_opt_in == false.
     // `spawn_runtime = false` is used ONLY to create the hosted `SessionProtocolKind::Native`
-    // record projection without invoking an external `fl-host` daemon; real Native `VendorRoute::Agy`
-    // Operator prompt dispatch (`drain_ready_session_queues`) and Wire dispatch
+    // record projection without invoking an external `fl-host` daemon. On Linux (where
+    // `fl_wire::identity::native_endpoint_owner` is supported, matching
+    // `crates/hub/src/latency_tests.rs:86` and `crates/cli/tests/wire_e2e.rs:3662`), real Native
+    // `VendorRoute::Agy` Operator prompt dispatch (`drain_ready_session_queues`) and Wire dispatch
     // (`dispatch_to_route_with_status`) are verified immediately below against the private local
     // `NativeAgyMockRuntime` bound strictly inside `fx.cwd`.
     let native_conv = "native-pty-rollback-conv";
+    #[cfg(target_os = "linux")]
     let native_csrf = "qual-native-rollback-csrf";
-    let native_mock = NativeAgyMockRuntime::start(&fx.cwd, native_conv);
-    native_mock.write_transcript(&fx.cwd, "qual-optin", false);
+    #[cfg(target_os = "linux")]
+    let native_mock = {
+        let mock = NativeAgyMockRuntime::start(&fx.cwd, native_conv);
+        mock.write_transcript(&fx.cwd, "qual-optin", false);
+        mock
+    };
 
     let mut env = LifecycleEnv::new(Some(&fx.cwd));
     env.isolate_lifecycle_runtime = true;
@@ -1466,6 +1479,7 @@ fn acp_qualification_opt_in_native_default_and_rollback() {
         (spun.session_id, rec.hydration_generation)
     };
 
+    #[cfg(target_os = "linux")]
     let native_route = VendorRoute::Agy {
         conversation_id: native_conv.into(),
         ls_pid: Some(native_mock.pid()),
@@ -1473,10 +1487,20 @@ fn acp_qualification_opt_in_native_default_and_rollback() {
         csrf_token: Some(native_csrf.into()),
         agentapi_exe: Some(native_mock.agentapi_exe.clone()),
     };
+    #[cfg(target_os = "linux")]
+    let route_entry = native_route.clone();
+    #[cfg(not(target_os = "linux"))]
+    let route_entry = VendorRoute::Agy {
+        conversation_id: native_conv.into(),
+        ls_pid: None,
+        ls_address: None,
+        csrf_token: None,
+        agentapi_exe: None,
+    };
     let mut routes = RouteTable::default();
     routes.upsert_explicit_with_meta(
         "qual-optin",
-        native_route.clone(),
+        route_entry,
         At::from_unix_millis(1_700_000_000_000),
         Some(native_hosted_id),
         native_generation,
@@ -1495,8 +1519,17 @@ fn acp_qualification_opt_in_native_default_and_rollback() {
     assert_eq!(native_row["source"], "route");
     assert_eq!(native_row["persona"], "qual-optin");
 
-    // 1. Operator prompt queues while Native transcript ends in USER_INPUT, then drains via
-    //    `drain_ready_session_queues` all the way to the private Native mock runtime once idle.
+    // Full live `VendorRoute::Agy` endpoint-owner delivery runs on Linux where
+    // `fl_wire::identity::native_endpoint_owner` is supported (matching
+    // `crates/hub/src/latency_tests.rs:86` and `crates/cli/tests/wire_e2e.rs:3662`). On non-Linux
+    // Unix targets (e.g. macOS), mark the rolled-back route in-flight so Operator prompt queueing
+    // is verified without invoking Linux-only endpoint-owner admission.
+    #[cfg(not(target_os = "linux"))]
+    fx.state().mark_session_in_flight_released(native_conv);
+
+    // 1. Operator prompt queues cleanly on the rolled-back Native route; on Linux, it holds while
+    //    the Native transcript ends in USER_INPUT and drains via `drain_ready_session_queues` all
+    //    the way to the private Native mock runtime once idle.
     let native_prompt = check(
         fx.owner_request(
             "POST",
@@ -1507,79 +1540,83 @@ fn acp_qualification_opt_in_native_default_and_rollback() {
     );
     assert_eq!(native_prompt["session_id"], native_conv);
     assert_eq!(native_prompt["queued"], true);
-    assert!(
-        native_mock.deliveries().is_empty(),
-        "busy native transcript must hold queued prompt until idle"
-    );
 
-    native_mock.write_transcript(&fx.cwd, "qual-optin", true);
-    wait_until(
-        Duration::from_secs(5),
-        "native rollback operator prompt drains to private mock runtime",
-        || {
-            drain_ready_session_queues(fx.state());
-            let q = check(
-                fx.owner_request("GET", &format!("{SESSIONS}/{native_conv}/queue"), None),
-                200,
-            );
-            q["queue"].as_array().unwrap().is_empty() && native_mock.deliveries().len() == 1
-        },
-    );
-    let op_deliveries = native_mock.deliveries();
-    assert_eq!(op_deliveries.len(), 1);
-    assert_eq!(op_deliveries[0]["args"][0], "agentapi");
-    assert_eq!(op_deliveries[0]["args"][1], "send-message");
-    assert_eq!(op_deliveries[0]["args"][3], native_conv);
-    assert!(
-        op_deliveries[0]["args"][4]
-            .as_str()
-            .is_some_and(|body| body.contains("Native PTY rollback verification")),
-        "expected operator prompt body in native mock delivery: {}",
-        op_deliveries[0]
-    );
-    assert_eq!(op_deliveries[0]["conversation_id"], native_conv);
-    assert_eq!(op_deliveries[0]["ls_address"], native_mock.address);
-    assert_eq!(op_deliveries[0]["csrf_token"], native_csrf);
+    #[cfg(target_os = "linux")]
+    {
+        assert!(
+            native_mock.deliveries().is_empty(),
+            "busy native transcript must hold queued prompt until idle"
+        );
 
-    // 2. Wire push routes directly through `dispatch_to_route_with_status` to the private Native
-    //    mock runtime and reports `DeliveryStatus::Delivered`.
-    let rollback_wire_msg = fl_core::mem::MemStore::default()
-        .send_wire(SendWireArgs {
-            id: None,
-            sender_id: None,
-            sender_name: "qual-peer".into(),
-            sender_host: None,
-            to: WireAddress::AgentName("qual-optin".into()),
-            kind: MessageKind::Mail,
-            urgency: MessageUrgency::Normal,
-            durable: false,
-            subject: "Native rollback Wire check".into(),
-            body: "Native PTY Wire rollback payload".into(),
-            reply_to: None,
-            thread_id: None,
-            deadline_at: None,
-            at: At::from_unix_millis(1_700_000_000_000),
-        })
-        .unwrap()
-        .0;
-    let wire_status = dispatch_to_route_with_status(&native_route, &rollback_wire_msg).unwrap();
-    assert_eq!(wire_status, DeliveryStatus::Delivered);
+        native_mock.write_transcript(&fx.cwd, "qual-optin", true);
+        wait_until(
+            Duration::from_secs(5),
+            "native rollback operator prompt drains to private mock runtime",
+            || {
+                drain_ready_session_queues(fx.state());
+                let q = check(
+                    fx.owner_request("GET", &format!("{SESSIONS}/{native_conv}/queue"), None),
+                    200,
+                );
+                q["queue"].as_array().unwrap().is_empty() && native_mock.deliveries().len() == 1
+            },
+        );
+        let op_deliveries = native_mock.deliveries();
+        assert_eq!(op_deliveries.len(), 1);
+        assert_eq!(op_deliveries[0]["args"][0], "agentapi");
+        assert_eq!(op_deliveries[0]["args"][1], "send-message");
+        assert_eq!(op_deliveries[0]["args"][3], native_conv);
+        assert!(
+            op_deliveries[0]["args"][4]
+                .as_str()
+                .is_some_and(|body| body.contains("Native PTY rollback verification")),
+            "expected operator prompt body in native mock delivery: {}",
+            op_deliveries[0]
+        );
+        assert_eq!(op_deliveries[0]["conversation_id"], native_conv);
+        assert_eq!(op_deliveries[0]["ls_address"], native_mock.address);
+        assert_eq!(op_deliveries[0]["csrf_token"], native_csrf);
 
-    let all_deliveries = native_mock.deliveries();
-    assert_eq!(all_deliveries.len(), 2);
-    assert_eq!(all_deliveries[1]["args"][0], "agentapi");
-    assert_eq!(all_deliveries[1]["args"][1], "send-message");
-    assert_eq!(all_deliveries[1]["args"][3], native_conv);
-    assert!(
-        all_deliveries[1]["args"][4]
-            .as_str()
-            .is_some_and(|body| body.contains("Native PTY Wire rollback payload")),
-        "expected Wire payload in native mock delivery: {}",
-        all_deliveries[1]
-    );
-    assert_eq!(all_deliveries[1]["conversation_id"], native_conv);
-    assert_eq!(all_deliveries[1]["ls_address"], native_mock.address);
-    assert_eq!(all_deliveries[1]["csrf_token"], native_csrf);
+        // 2. Wire push routes directly through `dispatch_to_route_with_status` to the private
+        //    Native mock runtime and reports `DeliveryStatus::Delivered`.
+        let rollback_wire_msg = fl_core::mem::MemStore::default()
+            .send_wire(SendWireArgs {
+                id: None,
+                sender_id: None,
+                sender_name: "qual-peer".into(),
+                sender_host: None,
+                to: WireAddress::AgentName("qual-optin".into()),
+                kind: MessageKind::Mail,
+                urgency: MessageUrgency::Normal,
+                durable: false,
+                subject: "Native rollback Wire check".into(),
+                body: "Native PTY Wire rollback payload".into(),
+                reply_to: None,
+                thread_id: None,
+                deadline_at: None,
+                at: At::from_unix_millis(1_700_000_000_000),
+            })
+            .unwrap()
+            .0;
+        let wire_status = dispatch_to_route_with_status(&native_route, &rollback_wire_msg).unwrap();
+        assert_eq!(wire_status, DeliveryStatus::Delivered);
+
+        let all_deliveries = native_mock.deliveries();
+        assert_eq!(all_deliveries.len(), 2);
+        assert_eq!(all_deliveries[1]["args"][0], "agentapi");
+        assert_eq!(all_deliveries[1]["args"][1], "send-message");
+        assert_eq!(all_deliveries[1]["args"][3], native_conv);
+        assert!(
+            all_deliveries[1]["args"][4]
+                .as_str()
+                .is_some_and(|body| body.contains("Native PTY Wire rollback payload")),
+            "expected Wire payload in native mock delivery: {}",
+            all_deliveries[1]
+        );
+        assert_eq!(all_deliveries[1]["conversation_id"], native_conv);
+        assert_eq!(all_deliveries[1]["ls_address"], native_mock.address);
+        assert_eq!(all_deliveries[1]["csrf_token"], native_csrf);
+    }
 
     // 3. Zero additional ACP subprocesses were spawned throughout Native rollback and routing.
     assert_eq!(fx.mock_state()["session_new_count"], 1);
