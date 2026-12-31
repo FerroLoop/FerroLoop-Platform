@@ -9,7 +9,8 @@ import type { VendorCatalogResponse, VendorSummary } from "../../types/api";
 // Copied byte for byte from `golden_json_of_both_endpoints` in
 // crates/hub/src/vendors_api_tests.rs. If the Hub's JSON changes, both tests must change.
 export const GOLDEN_VENDORS =
-  '{"vendors":[{"capabilities":["catalog"],"colour":"violet",' +
+  '{"vendors":[{"acp_operation_support":null,"acp_production_admitted":false,' +
+  '"acp_supported":false,"capabilities":["catalog"],"colour":"violet",' +
   '"id":"lumenfall","label":"Lumenfall"}]}';
 export const GOLDEN_MODELS =
   '"models":[{"context_window":200000,"default_effort":"high",' +
@@ -38,11 +39,14 @@ export const GOLDEN_STALE_CATALOG =
 // Copied byte for byte from `golden_json_of_a_list_with_launchable_and_catalog_only_vendors` in
 // crates/hub/src/vendors_api_tests.rs: two vendors can launch, `lumenfall` cannot.
 export const GOLDEN_LAUNCH_VENDORS =
-  '{"vendors":[{"capabilities":["catalog","launch"],"colour":"amber",' +
+  '{"vendors":[{"acp_operation_support":null,"acp_production_admitted":false,' +
+  '"acp_supported":false,"capabilities":["catalog","launch"],"colour":"amber",' +
   '"id":"aurelith","label":"Aurelith Code"},' +
-  '{"capabilities":["catalog","doctor"],"colour":"violet",' +
+  '{"acp_operation_support":null,"acp_production_admitted":false,' +
+  '"acp_supported":false,"capabilities":["catalog","doctor"],"colour":"violet",' +
   '"id":"lumenfall","label":"Lumenfall"},' +
-  '{"capabilities":["catalog","doctor","launch"],"colour":"blue",' +
+  '{"acp_operation_support":null,"acp_production_admitted":false,' +
+  '"acp_supported":false,"capabilities":["catalog","doctor","launch"],"colour":"blue",' +
   '"id":"zephyrine","label":"Zephyrine CLI"}]}';
 
 /**

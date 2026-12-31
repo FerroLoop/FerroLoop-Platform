@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 use ferrohost_lemonade_model_evidence as lemonade_models;
 use ferrohost_ollama_model_evidence as ollama_models;
 use fl_core::telemetry::AdapterKind;
+use fl_core::vendor_adapter::{InteractiveOperationCapability, InteractiveOperationSupport};
 use fl_core::{
     AcpOperation, ConformanceState, OperationEvidence, SessionProtocolKind, VendorDescriptor,
     VendorRegistry, VendorTransport,
@@ -206,9 +207,69 @@ pub struct VendorCatalogEntry {
     pub mcp_config_rel_path: Option<String>,
     /// Whether the vendor ships with fl, as opposed to being registered at run time.
     pub builtin: bool,
+    /// Whether an opt-in interactive ACP factory is registered for this vendor.
+    pub acp_supported: bool,
+    /// Whether this vendor's ACP profile is production-admitted under
+    /// [`fl_core::session_protocol::evaluate_acp_opt_in`]. Always `false` when any required
+    /// operation (such as `reset` or `compact`) is unsupported/unproven or lacks verified proof.
+    pub acp_production_admitted: bool,
+    /// Advertised operation-support matrix from the registered interactive session factory.
+    pub acp_operation_support: Option<InteractiveOperationSupport>,
     /// Native is the default; ACP is only a candidate until proven.
     pub hosted_protocol_profiles: Vec<HostedProtocolProfile>,
     pub acp_admission: AcpAdmissionEvidence,
+}
+
+fn map_capability_to_conformance(capability: InteractiveOperationCapability) -> ConformanceState {
+    match capability {
+        InteractiveOperationCapability::Supported => ConformanceState::Advertised,
+        InteractiveOperationCapability::Unsupported => ConformanceState::Unsupported,
+        InteractiveOperationCapability::Unproven => ConformanceState::Unproven,
+    }
+}
+
+fn acp_admission_for_support(
+    support: Option<InteractiveOperationSupport>,
+    production_admitted: bool,
+) -> AcpAdmissionEvidence {
+    let Some(support) = support else {
+        return AcpAdmissionEvidence {
+            state: ConformanceState::Unproven,
+            production_admitted: false,
+            operations: AcpOperation::ALL
+                .into_iter()
+                .map(OperationEvidence::unproven)
+                .collect(),
+        };
+    };
+    let operations: Vec<OperationEvidence> = [
+        (AcpOperation::Approvals, support.approvals),
+        (AcpOperation::Interrupt, support.interrupt),
+        (AcpOperation::Reset, support.reset),
+        (AcpOperation::Compact, support.compact),
+        (AcpOperation::ThreadIdentity, support.thread_identity),
+        (AcpOperation::Usage, support.usage),
+    ]
+    .into_iter()
+    .map(|(operation, capability)| {
+        let mut row = OperationEvidence::unproven(operation);
+        row.state = map_capability_to_conformance(capability);
+        row
+    })
+    .collect();
+    let state = if operations
+        .iter()
+        .any(|row| row.state == ConformanceState::Unsupported)
+    {
+        ConformanceState::Unsupported
+    } else {
+        ConformanceState::Unproven
+    };
+    AcpAdmissionEvidence {
+        state,
+        production_admitted,
+        operations,
+    }
 }
 
 impl VendorCatalogEntry {
@@ -226,6 +287,12 @@ impl VendorCatalogEntry {
             ),
             VendorTransport::SubscriptionCli { .. } => (None, None),
         };
+        let acp_operation_support = crate::acp_controls_api::interactive_operation_support(&d.id);
+        let acp_supported = acp_operation_support.is_some();
+        let acp_production_admitted =
+            crate::acp_controls_api::acp_production_admitted(acp_operation_support.as_ref(), None);
+        let acp_admission =
+            acp_admission_for_support(acp_operation_support, acp_production_admitted);
         Self {
             id: d.id.clone(),
             display_name: d.display_name.clone(),
@@ -241,6 +308,9 @@ impl VendorCatalogEntry {
             dialect,
             mcp_config_rel_path: d.mcp_config_rel_path.clone(),
             builtin: VendorRegistry::is_builtin(&d.id),
+            acp_supported,
+            acp_production_admitted,
+            acp_operation_support,
             hosted_protocol_profiles: vec![
                 HostedProtocolProfile {
                     kind: SessionProtocolKind::Native,
@@ -251,14 +321,7 @@ impl VendorCatalogEntry {
                     active: false,
                 },
             ],
-            acp_admission: AcpAdmissionEvidence {
-                state: ConformanceState::Unproven,
-                production_admitted: false,
-                operations: AcpOperation::ALL
-                    .into_iter()
-                    .map(OperationEvidence::unproven)
-                    .collect(),
-            },
+            acp_admission,
         }
     }
 }
@@ -2125,6 +2188,9 @@ mod tests {
             keys,
             [
                 "acp_admission",
+                "acp_operation_support",
+                "acp_production_admitted",
+                "acp_supported",
                 "base_url",
                 "builtin",
                 "default_context_window",
@@ -2155,6 +2221,66 @@ mod tests {
                 .to_string()
                 .contains("MOONSHOT_API_KEY")
         );
+    }
+
+    #[test]
+    fn runtime_matrix_exposes_acp_support_and_keeps_production_admitted_false_when_reset_and_compact_unsupported()
+     {
+        let _registry = crate::acp_controls_api::TestInteractiveSessionRegistry::install_defaults();
+        let matrix = build_matrix(&inputs("", None), Some("vendors")).unwrap();
+        let json = serde_json::to_value(&matrix).unwrap();
+        let vendors = json["vendors"].as_array().unwrap();
+
+        let acp_vendor = vendors
+            .iter()
+            .find(|v| v["acp_supported"] == true)
+            .expect("default interactive session registry registers an ACP-capable vendor");
+        assert_eq!(acp_vendor["acp_supported"], true);
+        assert_eq!(acp_vendor["acp_production_admitted"], false);
+        assert_eq!(acp_vendor["acp_admission"]["production_admitted"], false);
+        assert_eq!(acp_vendor["acp_admission"]["state"], "unsupported");
+        assert_eq!(
+            acp_vendor["acp_operation_support"]["approvals"],
+            "supported"
+        );
+        assert_eq!(
+            acp_vendor["acp_operation_support"]["interrupt"],
+            "supported"
+        );
+        assert_eq!(acp_vendor["acp_operation_support"]["reset"], "unsupported");
+        assert_eq!(
+            acp_vendor["acp_operation_support"]["compact"],
+            "unsupported"
+        );
+        assert_eq!(
+            acp_vendor["acp_operation_support"]["thread_identity"],
+            "supported"
+        );
+        assert_eq!(acp_vendor["acp_operation_support"]["usage"], "unproven");
+
+        let ops = acp_vendor["acp_admission"]["operations"]
+            .as_array()
+            .unwrap();
+        let state_for = |op: &str| {
+            ops.iter().find(|row| row["operation"] == op).unwrap()["state"]
+                .as_str()
+                .unwrap()
+        };
+        assert_eq!(state_for("approvals"), "advertised");
+        assert_eq!(state_for("interrupt"), "advertised");
+        assert_eq!(state_for("reset"), "unsupported");
+        assert_eq!(state_for("compact"), "unsupported");
+        assert_eq!(state_for("thread_identity"), "advertised");
+        assert_eq!(state_for("usage"), "unproven");
+
+        let non_acp = vendors
+            .iter()
+            .find(|v| v["id"] == "kimi-api")
+            .expect("kimi-api entry");
+        assert_eq!(non_acp["acp_supported"], false);
+        assert_eq!(non_acp["acp_production_admitted"], false);
+        assert!(non_acp["acp_operation_support"].is_null());
+        assert_eq!(non_acp["acp_admission"]["production_admitted"], false);
     }
 
     // ------------------------------------------------------------ vendor quotas

@@ -7,6 +7,7 @@ import {
   type DiscoveredSessionSummary,
   type HostedRecoveryAttentionTarget,
   type SessionContextUsage,
+  type SessionProtocolKind,
   type SessionQuotaUsage,
   type TranscriptTurn,
   type WireInboxItem,
@@ -648,6 +649,7 @@ function renderLeftPanelTabIcon(tabId: LeftPanelTab): React.ReactNode {
 interface EnrichedAgent {
   record: AgentRecord;
   route: DiscoveredSessionSummary | null;
+  sessionProtocol: SessionProtocolKind | null;
   livenessItem: AgentLivenessItem | null;
   livenessState: "alive" | "stale" | "dead";
   activityState: "working" | "idle" | "offline";
@@ -959,10 +961,13 @@ export const RosterSidebar: React.FC<RosterSidebarProps> = ({
         route?.quota_usage ??
         null;
       const model = matchedSession?.model ?? route?.model ?? null;
+      const sessionProtocol =
+        matchedSession?.session_protocol ?? route?.session_protocol ?? null;
 
       return {
         record,
         route: route ?? matchedSession,
+        sessionProtocol,
         livenessItem,
         livenessState,
         activityState,
@@ -1462,7 +1467,7 @@ export const RosterSidebar: React.FC<RosterSidebarProps> = ({
 
                 {!isGroupCollapsed && (
                   <div style={{ display: "flex", flexDirection: "column", gap: "5px" }}>
-                    {items.map(({ record, livenessState, activityState, adapter, model, quotaUsage, unreadCount, unreadSeverity, contextEstimate }) => {
+                    {items.map(({ record, sessionProtocol, livenessState, activityState, adapter, model, quotaUsage, unreadCount, unreadSeverity, contextEstimate }) => {
                       const primaryReference = record.project || "Workspace";
                       const primarySlug = areaReferences.resolve(primaryReference)?.slug ?? projectReferenceKey(primaryReference);
                       const key = record.name_key.toLowerCase();
@@ -1877,6 +1882,21 @@ export const RosterSidebar: React.FC<RosterSidebarProps> = ({
                                   className={getAdapterBadgeClass(adapter)}
                                 >
                                   {adapter}
+                                </span>
+                              )}
+                              {sessionProtocol === "acp_v1_stdio" && (
+                                <span
+                                  data-testid={`roster-acp-badge-${key}`}
+                                  className="fd-badge fd-mono"
+                                  title="Experimental ACP (stdio) session transport"
+                                  style={{
+                                    fontSize: "9.5px",
+                                    backgroundColor: "rgba(245, 158, 11, 0.16)",
+                                    borderColor: "rgba(245, 158, 11, 0.45)",
+                                    color: "#FBBF24",
+                                  }}
+                                >
+                                  ACP Experimental
                                 </span>
                               )}
                             </div>

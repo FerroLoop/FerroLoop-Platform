@@ -284,10 +284,54 @@ fn list_orders_vendors_by_id_with_descriptor_and_catalog_capability() {
     assert_eq!(
         body,
         json!({"vendors": [
-            {"id": "aurelith", "label": "Fake Vendor", "colour": "teal", "capabilities": ["catalog"]},
-            {"id": "zephyrine", "label": "Fake Vendor", "colour": "teal", "capabilities": ["catalog"]},
+            {
+                "id": "aurelith",
+                "label": "Fake Vendor",
+                "colour": "teal",
+                "capabilities": ["catalog"],
+                "acp_supported": false,
+                "acp_production_admitted": false,
+                "acp_operation_support": null,
+            },
+            {
+                "id": "zephyrine",
+                "label": "Fake Vendor",
+                "colour": "teal",
+                "capabilities": ["catalog"],
+                "acp_supported": false,
+                "acp_production_admitted": false,
+                "acp_operation_support": null,
+            },
         ]})
     );
+}
+
+#[test]
+fn list_exposes_acp_support_and_never_marks_unsupported_profile_production_admitted() {
+    let tmp = TempDir::new().unwrap();
+    let state = hub(&tmp);
+    let _catalogs = install(&[
+        fake(ANTIGRAVITY_VENDOR_ID, |_, _| Err(transport_error())),
+        fake("aurelith", |_, _| Err(transport_error())),
+    ]);
+    let _interactive = crate::acp_controls_api::TestInteractiveSessionRegistry::install_defaults();
+    let (status, body) = get(&state, "/api/v1/vendors", PEER);
+    assert_eq!(status, 200, "{body}");
+    let vendors = body["vendors"].as_array().unwrap();
+    let acp = vendors.iter().find(|v| v["acp_supported"] == true).unwrap();
+    assert_eq!(acp["acp_supported"], true);
+    assert_eq!(acp["acp_production_admitted"], false);
+    assert_eq!(acp["acp_operation_support"]["approvals"], "supported");
+    assert_eq!(acp["acp_operation_support"]["interrupt"], "supported");
+    assert_eq!(acp["acp_operation_support"]["reset"], "unsupported");
+    assert_eq!(acp["acp_operation_support"]["compact"], "unsupported");
+    assert_eq!(acp["acp_operation_support"]["thread_identity"], "supported");
+    assert_eq!(acp["acp_operation_support"]["usage"], "unproven");
+
+    let other = vendors.iter().find(|v| v["id"] == "aurelith").unwrap();
+    assert_eq!(other["acp_supported"], false);
+    assert_eq!(other["acp_production_admitted"], false);
+    assert!(other["acp_operation_support"].is_null());
 }
 
 #[test]
@@ -1011,7 +1055,8 @@ fn golden_json_of_both_endpoints() {
         (
             200,
             concat!(
-                r#"{"vendors":[{"capabilities":["catalog"],"colour":"violet","#,
+                r#"{"vendors":[{"acp_operation_support":null,"acp_production_admitted":false,"#,
+                r#""acp_supported":false,"capabilities":["catalog"],"colour":"violet","#,
                 r#""id":"lumenfall","label":"Lumenfall"}]}"#,
             )
             .to_string()
@@ -1086,11 +1131,14 @@ fn golden_json_of_a_list_with_launchable_and_catalog_only_vendors() {
     assert_eq!(
         serde_json::to_string(&body).unwrap(),
         concat!(
-            r#"{"vendors":[{"capabilities":["catalog","launch"],"colour":"amber","#,
+            r#"{"vendors":[{"acp_operation_support":null,"acp_production_admitted":false,"#,
+            r#""acp_supported":false,"capabilities":["catalog","launch"],"colour":"amber","#,
             r#""id":"aurelith","label":"Aurelith Code"},"#,
-            r#"{"capabilities":["catalog","doctor"],"colour":"violet","#,
+            r#"{"acp_operation_support":null,"acp_production_admitted":false,"#,
+            r#""acp_supported":false,"capabilities":["catalog","doctor"],"colour":"violet","#,
             r#""id":"lumenfall","label":"Lumenfall"},"#,
-            r#"{"capabilities":["catalog","doctor","launch"],"colour":"blue","#,
+            r#"{"acp_operation_support":null,"acp_production_admitted":false,"#,
+            r#""acp_supported":false,"capabilities":["catalog","doctor","launch"],"colour":"blue","#,
             r#""id":"zephyrine","label":"Zephyrine CLI"}]}"#,
         )
     );

@@ -2,6 +2,13 @@ import {
   DEFAULT_CLOUD_ADAPTERS_CONFIG,
   DEFAULT_HUB_SETTINGS,
   DEFAULT_SLASH_COMMANDS,
+  type AcpConfigMutationResponse,
+  type AcpPermissionDecision,
+  type AcpPermissionRespondResponse,
+  type AcpSessionConfigResponse,
+  type AcpSessionPermissionsResponse,
+  type AcpSetModeRequest,
+  type AcpSetModelRequest,
   type AgentsResponse,
   type ArchitectureResponse,
   type ArtifactListResponse,
@@ -287,10 +294,18 @@ export function normalizeHubSettings(
     auto_approval = map;
   }
 
+  const acp_opt_in =
+    typeof obj.acp_opt_in === "boolean"
+      ? obj.acp_opt_in
+      : typeof fallback.acp_opt_in === "boolean"
+        ? fallback.acp_opt_in
+        : undefined;
+
   return {
     theme_preference,
     timezone,
     attachment_retention_days,
+    ...(acp_opt_in !== undefined ? { acp_opt_in } : {}),
     ...(home_dir !== undefined ? { home_dir } : {}),
     ...(artifacts_dir !== undefined ? { artifacts_dir } : {}),
     ...(default_artifacts_dir !== undefined ? { default_artifacts_dir } : {}),
@@ -1317,6 +1332,67 @@ export class HubApiClient {
       {
         method: "POST",
         body: JSON.stringify({ context_window: tokens }),
+      },
+    );
+  }
+
+  public async getSessionPermissions(
+    sessionId: string,
+  ): Promise<AcpSessionPermissionsResponse> {
+    return this.request<AcpSessionPermissionsResponse>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/permissions`,
+      { cache: "no-store" },
+    );
+  }
+
+  public async respondSessionPermission(
+    sessionId: string,
+    permissionId: string,
+    decision: AcpPermissionDecision,
+  ): Promise<AcpPermissionRespondResponse> {
+    return this.request<AcpPermissionRespondResponse>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/permissions/${encodeURIComponent(permissionId)}/respond`,
+      {
+        method: "POST",
+        body: JSON.stringify({ decision }),
+      },
+    );
+  }
+
+  public async getAcpSessionConfig(
+    sessionId: string,
+  ): Promise<AcpSessionConfigResponse> {
+    return this.request<AcpSessionConfigResponse>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/acp/config`,
+      { cache: "no-store" },
+    );
+  }
+
+  public async setAcpSessionModel(
+    sessionId: string,
+    body: AcpSetModelRequest,
+  ): Promise<AcpConfigMutationResponse> {
+    return this.request<AcpConfigMutationResponse>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/acp/model`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+    );
+  }
+
+  public async setAcpSessionMode(
+    sessionId: string,
+    body: AcpSetModeRequest,
+  ): Promise<AcpConfigMutationResponse> {
+    return this.request<AcpConfigMutationResponse>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/acp/mode`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          mode: body.mode,
+          confirm_escalation: Boolean(body.confirm_escalation),
+        }),
       },
     );
   }

@@ -1398,6 +1398,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   );
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsSaved, setSettingsSaved] = useState(false);
+  const [acpOptInTouched, setAcpOptInTouched] = useState(false);
+  const [hubAdvertisedAcpOptIn, setHubAdvertisedAcpOptIn] = useState(false);
   const [autoApprovalDraft, setAutoApprovalDraft] = useState<
     Record<string, AutoApproval | null>
   >({});
@@ -1663,6 +1665,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setAutoApprovalDraft({});
     setLastResult(null);
     setSettingsSaved(false);
+    setAcpOptInTouched(false);
     setCurrencyPref(getActiveCurrency());
     setPruneStatusMessage(null);
     setArtifactsDirModalTarget(null);
@@ -1699,6 +1702,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       .then((loaded) => {
         if (!cancelled) {
           setSettings(loaded);
+          setAcpOptInTouched(false);
+          setHubAdvertisedAcpOptIn(loaded.acp_opt_in !== undefined);
           setAutoApprovalDraft({});
         }
       })
@@ -1809,8 +1814,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         frame.data &&
         typeof frame.data === "object"
       ) {
-        const next = normalizeHubSettings(frame.data, settingsRef.current);
+        const frameObj =
+          "settings" in (frame.data as Record<string, unknown>) &&
+          (frame.data as Record<string, unknown>).settings &&
+          typeof (frame.data as Record<string, unknown>).settings === "object"
+            ? ((frame.data as Record<string, unknown>).settings as Record<
+                string,
+                unknown
+              >)
+            : (frame.data as Record<string, unknown>);
+        const frameHasAcpOptIn = typeof frameObj.acp_opt_in === "boolean";
+        const fallback = frameHasAcpOptIn
+          ? settingsRef.current
+          : { ...settingsRef.current, acp_opt_in: undefined };
+        const next = normalizeHubSettings(frame.data, fallback);
         setSettings(next);
+        setAcpOptInTouched(false);
+        setHubAdvertisedAcpOptIn(frameHasAcpOptIn);
         onSettingsUpdatedRef.current?.(next);
         setAutoApprovalDraft({});
         setAutoApprovalError(null);
@@ -2173,18 +2193,32 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       const draftKeys = Object.keys(autoApprovalDraft);
       const autoApprovalPatch: Record<string, AutoApproval | null> | undefined =
         draftKeys.length > 0 ? { ...autoApprovalDraft } : undefined;
+      const includeAcpOptIn =
+        hubAdvertisedAcpOptIn ||
+        (acpOptInTouched && Boolean(settings.acp_opt_in));
       const patch: HubSettingsPatch = {
         ...settings,
+        ...(includeAcpOptIn
+          ? { acp_opt_in: Boolean(settings.acp_opt_in) }
+          : {}),
         ...(autoApprovalPatch !== undefined
           ? { auto_approval: autoApprovalPatch }
           : { auto_approval: undefined }),
       };
+      if (!includeAcpOptIn) {
+        delete patch.acp_opt_in;
+      }
       if (patch.auto_approval === undefined) {
         delete patch.auto_approval;
       }
       const updated = await client.updateSettings(patch);
-      const merged = normalizeHubSettings(updated, settings);
+      const mergeFallback = includeAcpOptIn
+        ? settings
+        : { ...settings, acp_opt_in: undefined };
+      const merged = normalizeHubSettings(updated, mergeFallback);
       setSettings(merged);
+      setAcpOptInTouched(false);
+      setHubAdvertisedAcpOptIn(updated.acp_opt_in !== undefined);
       setAutoApprovalDraft({});
       setActiveTimeZone(merged.timezone);
       setActiveCurrency(currencyPref);
@@ -5338,6 +5372,81 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   />
                 </label>
               </div>
+            </div>
+
+            <hr
+              style={{
+                border: "none",
+                borderTop: "1px solid var(--border-subtle)",
+                margin: 0,
+              }}
+            />
+
+            {/* Experimental ACP Transport Opt-In */}
+            <div
+              data-testid="settings-acp-opt-in-section"
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                gap: "8px",
+              }}
+            >
+              <div>
+                <h3
+                  style={{
+                    margin: 0,
+                    fontSize: "12.5px",
+                    fontWeight: 700,
+                    textTransform: "uppercase",
+                    letterSpacing: "0.04em",
+                  }}
+                >
+                  Experimental ACP Transport
+                </h3>
+                <p
+                  data-testid="acp-opt-in-note"
+                  style={{
+                    margin: "4px 0 0 0",
+                    fontSize: "11.5px",
+                    color: "var(--text-muted)",
+                    lineHeight: 1.4,
+                  }}
+                >
+                  <strong>Native (Direct PTY) remains the default.</strong>{" "}
+                  Enabling this opt-in exposes an experimental ACP (stdio)
+                  transport option during agent spin-up only for vendors that
+                  advertise ACP support.
+                </p>
+              </div>
+              <label
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "8px",
+                  fontSize: "12.5px",
+                  cursor: "pointer",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  data-testid="toggle-acp-opt-in"
+                  aria-label="Enable Experimental ACP transport"
+                  checked={Boolean(settings.acp_opt_in)}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setSettingsSaved(false);
+                    setAcpOptInTouched(true);
+                    setSettings((prev) => ({
+                      ...prev,
+                      acp_opt_in: checked,
+                    }));
+                  }}
+                />
+                <span>
+                  Enable Experimental ACP transport (opt-in; Direct PTY remains
+                  default)
+                </span>
+              </label>
             </div>
 
             <hr

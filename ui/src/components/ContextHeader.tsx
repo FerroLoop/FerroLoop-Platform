@@ -581,6 +581,23 @@ export const ContextHeader: React.FC<ContextHeaderProps> = ({
               >
                 {selectedAgent.display_name}
               </span>
+              {activeSession?.session_protocol === "acp_v1_stdio" && (
+                <span
+                  className="fd-badge fd-mono"
+                  data-testid="header-acp-transport-badge"
+                  title="Experimental ACP (stdio) session transport — not production-admitted"
+                  style={{
+                    marginLeft: "6px",
+                    fontSize: "10px",
+                    backgroundColor: "rgba(245, 158, 11, 0.16)",
+                    borderColor: "rgba(245, 158, 11, 0.45)",
+                    color: "#FBBF24",
+                    flexShrink: 0,
+                  }}
+                >
+                  ACP Experimental
+                </span>
+              )}
               <span
                 className="fd-badge sr-only"
                 data-testid="tier-agent-role-badge"

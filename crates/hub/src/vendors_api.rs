@@ -249,11 +249,20 @@ fn list_body(
             if has_launch(&id) {
                 capabilities.push("launch");
             }
+            let acp_operation_support = crate::acp_controls_api::interactive_operation_support(&id);
+            let acp_supported = acp_operation_support.is_some();
+            let acp_production_admitted = crate::acp_controls_api::acp_production_admitted(
+                acp_operation_support.as_ref(),
+                None,
+            );
             let mut entry = json!({
                 "id": id,
                 "label": descriptor.label,
                 "colour": descriptor.colour,
                 "capabilities": capabilities,
+                "acp_supported": acp_supported,
+                "acp_production_admitted": acp_production_admitted,
+                "acp_operation_support": acp_operation_support,
             });
             if id == ANTIGRAVITY_VENDOR_ID {
                 entry["google_remote_control"] =

@@ -9,8 +9,12 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use fl_core::vendor_adapter::{
+    InteractivePendingPermission, InteractiveSessionConfig, InteractiveUsageSnapshot,
+};
 use fl_wire::ws::{WsError, WsFrame, WsOpcode};
 use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::OwnedWriteHalf;
@@ -1143,5 +1147,287 @@ impl HubWsClient {
             }
         }
         Ok(WsFrame { opcode, payload })
+    }
+}
+
+/// WebSocket channel carrying live interactive ACP control, permission, config, and usage events.
+pub const ACP_WS_CHANNEL: &str = "acp";
+/// Event name emitted when an interactive ACP session opens a pending permission prompt.
+pub const ACP_EVENT_PERMISSION_REQUESTED: &str = "acp.permission_requested";
+/// Event name emitted when an interactive ACP permission prompt resolves or becomes unknown.
+pub const ACP_EVENT_PERMISSION_RESOLVED: &str = "acp.permission_resolved";
+/// Event name emitted when an interactive ACP session's advertised live config changes.
+pub const ACP_EVENT_CONFIG_UPDATED: &str = "acp.config_updated";
+/// Event name emitted when an interactive ACP session reports updated context/token usage.
+pub const ACP_EVENT_USAGE_UPDATED: &str = "acp.usage_updated";
+
+/// Normalized outcome reported for an interactive ACP permission response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpPermissionOutcome {
+    Confirmed,
+    CancelledOrExpired,
+    OutcomeUnknown,
+}
+
+impl AcpPermissionOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirmed => "confirmed",
+            Self::CancelledOrExpired => "cancelled_or_expired",
+            Self::OutcomeUnknown => "outcome_unknown",
+        }
+    }
+}
+
+/// Payload for [`ACP_EVENT_PERMISSION_REQUESTED`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpPermissionRequestedEvent {
+    pub session_id: String,
+    pub permission: InteractivePendingPermission,
+}
+
+/// Payload for [`ACP_EVENT_PERMISSION_RESOLVED`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpPermissionResolvedEvent {
+    pub session_id: String,
+    pub permission_id: String,
+    pub outcome: AcpPermissionOutcome,
+}
+
+/// Payload for [`ACP_EVENT_CONFIG_UPDATED`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpConfigUpdatedEvent {
+    pub session_id: String,
+    pub config: InteractiveSessionConfig,
+}
+
+/// Payload for [`ACP_EVENT_USAGE_UPDATED`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpUsageUpdatedEvent {
+    pub session_id: String,
+    pub usage: InteractiveUsageSnapshot,
+}
+
+/// Construct a [`HubWsFrame`] for [`ACP_EVENT_PERMISSION_REQUESTED`].
+pub fn acp_permission_requested_frame(
+    session_id: impl Into<String>,
+    permission: InteractivePendingPermission,
+) -> HubWsFrame {
+    let payload = AcpPermissionRequestedEvent {
+        session_id: session_id.into(),
+        permission,
+    };
+    HubWsFrame {
+        channel: ACP_WS_CHANNEL.to_string(),
+        event: ACP_EVENT_PERMISSION_REQUESTED.to_string(),
+        data: serde_json::to_value(payload).unwrap_or_else(|_| json!({})),
+    }
+}
+
+/// Construct a [`HubWsFrame`] for [`ACP_EVENT_PERMISSION_RESOLVED`].
+pub fn acp_permission_resolved_frame(
+    session_id: impl Into<String>,
+    permission_id: impl Into<String>,
+    outcome: AcpPermissionOutcome,
+) -> HubWsFrame {
+    let payload = AcpPermissionResolvedEvent {
+        session_id: session_id.into(),
+        permission_id: permission_id.into(),
+        outcome,
+    };
+    HubWsFrame {
+        channel: ACP_WS_CHANNEL.to_string(),
+        event: ACP_EVENT_PERMISSION_RESOLVED.to_string(),
+        data: serde_json::to_value(payload).unwrap_or_else(|_| json!({})),
+    }
+}
+
+/// Construct a [`HubWsFrame`] for [`ACP_EVENT_CONFIG_UPDATED`].
+pub fn acp_config_updated_frame(
+    session_id: impl Into<String>,
+    config: InteractiveSessionConfig,
+) -> HubWsFrame {
+    let payload = AcpConfigUpdatedEvent {
+        session_id: session_id.into(),
+        config,
+    };
+    HubWsFrame {
+        channel: ACP_WS_CHANNEL.to_string(),
+        event: ACP_EVENT_CONFIG_UPDATED.to_string(),
+        data: serde_json::to_value(payload).unwrap_or_else(|_| json!({})),
+    }
+}
+
+/// Construct a [`HubWsFrame`] for [`ACP_EVENT_USAGE_UPDATED`].
+pub fn acp_usage_updated_frame(
+    session_id: impl Into<String>,
+    usage: InteractiveUsageSnapshot,
+) -> HubWsFrame {
+    let payload = AcpUsageUpdatedEvent {
+        session_id: session_id.into(),
+        usage,
+    };
+    HubWsFrame {
+        channel: ACP_WS_CHANNEL.to_string(),
+        event: ACP_EVENT_USAGE_UPDATED.to_string(),
+        data: serde_json::to_value(payload).unwrap_or_else(|_| json!({})),
+    }
+}
+
+/// Broadcast [`ACP_EVENT_PERMISSION_REQUESTED`] to all connected `/ws/v1` clients.
+#[allow(dead_code)] // Consumed by Phase 2B Hub ACP session observer bridge.
+pub fn broadcast_acp_permission_requested(
+    state: &HubState,
+    session_id: impl Into<String>,
+    permission: InteractivePendingPermission,
+) {
+    let frame = acp_permission_requested_frame(session_id, permission);
+    state.broadcast(&frame.channel, &frame.event, frame.data);
+}
+
+/// Broadcast [`ACP_EVENT_PERMISSION_RESOLVED`] to all connected `/ws/v1` clients.
+pub fn broadcast_acp_permission_resolved(
+    state: &HubState,
+    session_id: impl Into<String>,
+    permission_id: impl Into<String>,
+    outcome: AcpPermissionOutcome,
+) {
+    let frame = acp_permission_resolved_frame(session_id, permission_id, outcome);
+    state.broadcast(&frame.channel, &frame.event, frame.data);
+}
+
+/// Broadcast [`ACP_EVENT_CONFIG_UPDATED`] to all connected `/ws/v1` clients.
+pub fn broadcast_acp_config_updated(
+    state: &HubState,
+    session_id: impl Into<String>,
+    config: InteractiveSessionConfig,
+) {
+    let frame = acp_config_updated_frame(session_id, config);
+    state.broadcast(&frame.channel, &frame.event, frame.data);
+}
+
+/// Broadcast [`ACP_EVENT_USAGE_UPDATED`] to all connected `/ws/v1` clients.
+#[allow(dead_code)] // Consumed by Phase 2B Hub ACP session observer bridge.
+pub fn broadcast_acp_usage_updated(
+    state: &HubState,
+    session_id: impl Into<String>,
+    usage: InteractiveUsageSnapshot,
+) {
+    let frame = acp_usage_updated_frame(session_id, usage);
+    state.broadcast(&frame.channel, &frame.event, frame.data);
+}
+
+#[cfg(test)]
+mod acp_ws_event_tests {
+    use super::*;
+    use fl_core::vendor_adapter::{
+        AdapterIdentityBinding, InteractiveConfigAxis, InteractiveConfigOption, PermissionRequest,
+    };
+
+    #[test]
+    fn acp_ws_frames_serialize_expected_channel_event_and_payloads() {
+        let permission = InteractivePendingPermission {
+            request: PermissionRequest {
+                binding: AdapterIdentityBinding {
+                    agent_id: "fiona".into(),
+                    host_session: "sess-1".into(),
+                    vendor_session_id: Some("v-sess-1".into()),
+                    pid_birth: None,
+                    generation: 1,
+                },
+                turn_id: "turn-7".into(),
+                request_id: "perm-42".into(),
+            },
+            tool_call_id: "tc-99".into(),
+            tool_name: Some("run_command".into()),
+            title: Some("Run tests".into()),
+            allow_once_available: true,
+            deny_available: true,
+        };
+        let requested = acp_permission_requested_frame("sess-1", permission.clone());
+        assert_eq!(requested.channel, ACP_WS_CHANNEL);
+        assert_eq!(requested.event, ACP_EVENT_PERMISSION_REQUESTED);
+        let decoded_req: AcpPermissionRequestedEvent =
+            serde_json::from_value(requested.data).unwrap();
+        assert_eq!(decoded_req.session_id, "sess-1");
+        assert_eq!(decoded_req.permission, permission);
+
+        let resolved = acp_permission_resolved_frame(
+            "sess-1",
+            "perm-42",
+            AcpPermissionOutcome::OutcomeUnknown,
+        );
+        assert_eq!(resolved.channel, ACP_WS_CHANNEL);
+        assert_eq!(resolved.event, ACP_EVENT_PERMISSION_RESOLVED);
+        assert_eq!(
+            resolved.data,
+            json!({
+                "session_id": "sess-1",
+                "permission_id": "perm-42",
+                "outcome": "outcome_unknown",
+            })
+        );
+
+        let config = InteractiveSessionConfig {
+            model: Some(InteractiveConfigAxis {
+                id: "model".into(),
+                name: "Model".into(),
+                current_value: "model-a".into(),
+                options: vec![InteractiveConfigOption {
+                    value: "model-a".into(),
+                    name: "Model A".into(),
+                    description: None,
+                }],
+            }),
+            thought_level: None,
+            mode: None,
+            tier_name: Some("Standard".into()),
+        };
+        let cfg_frame = acp_config_updated_frame("sess-1", config.clone());
+        assert_eq!(cfg_frame.channel, ACP_WS_CHANNEL);
+        assert_eq!(cfg_frame.event, ACP_EVENT_CONFIG_UPDATED);
+        let decoded_cfg: AcpConfigUpdatedEvent = serde_json::from_value(cfg_frame.data).unwrap();
+        assert_eq!(decoded_cfg.session_id, "sess-1");
+        assert_eq!(decoded_cfg.config, config);
+
+        let usage = InteractiveUsageSnapshot {
+            used_tokens: Some(12_500),
+            context_window_tokens: Some(200_000),
+            input_tokens: Some(10_000),
+            output_tokens: Some(2_500),
+            cached_read_tokens: Some(4_000),
+            cached_write_tokens: Some(1_200),
+            thought_tokens: Some(500),
+            total_tokens: Some(12_500),
+        };
+        let usage_frame = acp_usage_updated_frame("sess-1", usage.clone());
+        assert_eq!(usage_frame.channel, ACP_WS_CHANNEL);
+        assert_eq!(usage_frame.event, ACP_EVENT_USAGE_UPDATED);
+        let decoded_usage: AcpUsageUpdatedEvent = serde_json::from_value(usage_frame.data).unwrap();
+        assert_eq!(decoded_usage.session_id, "sess-1");
+        assert_eq!(decoded_usage.usage, usage);
+
+        let unmeasured = InteractiveUsageSnapshot {
+            used_tokens: None,
+            context_window_tokens: None,
+            input_tokens: Some(1_000),
+            output_tokens: Some(500),
+            cached_read_tokens: None,
+            cached_write_tokens: Some(250),
+            thought_tokens: None,
+            total_tokens: Some(1_500),
+        };
+        let unmeasured_frame = acp_usage_updated_frame("sess-1", unmeasured.clone());
+        assert!(unmeasured_frame.data["usage"].get("used_tokens").is_none());
+        assert!(
+            unmeasured_frame.data["usage"]
+                .get("context_window_tokens")
+                .is_none()
+        );
+        assert_eq!(unmeasured_frame.data["usage"]["cached_write_tokens"], 250);
+        let decoded_unmeasured: AcpUsageUpdatedEvent =
+            serde_json::from_value(unmeasured_frame.data).unwrap();
+        assert_eq!(decoded_unmeasured.usage, unmeasured);
     }
 }

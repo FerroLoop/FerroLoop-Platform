@@ -105,6 +105,10 @@ import {
   type HubAuthority,
   type HubStatsResponse,
   type HydrationStatus,
+  type InteractiveOperationSupport,
+  type InteractivePendingPermission,
+  type InteractiveSessionConfig,
+  type InteractiveUsageSnapshot,
   type PrMergeRequest,
   type PromptRequest,
   type PrReviewRequest,
@@ -112,6 +116,7 @@ import {
   type PullRequestItem,
   type RemodelSessionResponse,
   type SessionContextUsage,
+  type SessionProtocolKind,
   type SessionQuotaUsage,
   type SpinUpSessionRequest,
   type QueuedOperatorPrompt,
@@ -349,6 +354,52 @@ export function activeSessionStillCurrent(
 ): boolean {
   if (submitted === null || isSyntheticSessionId(submitted)) return true;
   return current === submitted && submitted === targetId;
+}
+
+export interface ActiveSessionAcpProps {
+  sessionProtocol: SessionProtocolKind | null;
+  acpConfig: InteractiveSessionConfig | null;
+  acpOperationSupport: InteractiveOperationSupport | null;
+  acpUsage: InteractiveUsageSnapshot | null;
+  acpPendingPermissions: InteractivePendingPermission[] | undefined;
+}
+
+/**
+ * Resolves the active session's ACP transport metadata and pending permissions without leaking
+ * fields from a sibling ACP route or hosted session onto a different selected session.
+ */
+export function resolveActiveSessionAcpProps(
+  activeSession: DiscoveredSessionSummary | null | undefined,
+  activeRoute: DiscoveredSessionSummary | null | undefined,
+  activeHostedSession: HostedSessionSummary | null | undefined,
+): ActiveSessionAcpProps {
+  const routeMatchesActiveSession =
+    !activeSession || activeRoute?.id === activeSession.id;
+  const hostedMatchesActiveSession =
+    !activeSession ||
+    activeHostedSession?.session_id === activeSession.id ||
+    (Boolean(activeHostedSession?.vendor_session_id) &&
+      activeHostedSession?.vendor_session_id === activeSession.id);
+
+  const matchedRoute = routeMatchesActiveSession ? activeRoute : null;
+  const matchedHosted = hostedMatchesActiveSession ? activeHostedSession : null;
+
+  return {
+    sessionProtocol:
+      activeSession?.session_protocol ??
+      matchedRoute?.session_protocol ??
+      matchedHosted?.session_protocol ??
+      null,
+    acpConfig: activeSession?.acp_config ?? matchedRoute?.acp_config ?? null,
+    acpOperationSupport:
+      activeSession?.acp_operation_support ??
+      matchedRoute?.acp_operation_support ??
+      null,
+    acpUsage: activeSession?.acp_usage ?? matchedRoute?.acp_usage ?? null,
+    acpPendingPermissions:
+      activeSession?.acp_pending_permissions ??
+      matchedRoute?.acp_pending_permissions,
+  };
 }
 
 function optimisticPromptExpired(sentAt: number, nowMs: number, sessionBusy: boolean): boolean {
@@ -752,6 +803,7 @@ export const App: React.FC<AppProps> = ({
   const [helpTopic, setHelpTopic] = useState<HelpTopicId>("chat");
   const [spinUpModalOpen, setSpinUpModalOpen] = useState<boolean>(false);
   const [spinUpInitialProject, setSpinUpInitialProject] = useState<Pick<ProjectSummary, "slug"> | null>(null);
+  const [acpOptIn, setAcpOptIn] = useState<boolean>(false);
   const [agentSettingsOpen, setAgentSettingsOpen] = useState<boolean>(false);
   const [nodes, setNodes] = useState<EnrolledNode[]>([]);
   const [wsConnected, setWsConnected] = useState<boolean>(false);
@@ -2078,6 +2130,9 @@ export const App: React.FC<AppProps> = ({
       if (settingsRes?.timezone) {
         setActiveTimeZone(settingsRes.timezone);
       }
+      if (typeof settingsRes?.acp_opt_in === "boolean") {
+        setAcpOptIn(settingsRes.acp_opt_in);
+      }
 
       if (nodesRes) {
         setNodes(nodesRes);
@@ -2442,6 +2497,9 @@ export const App: React.FC<AppProps> = ({
         }
         if (updated.timezone) {
           setActiveTimeZone(updated.timezone);
+        }
+        if (typeof updated.acp_opt_in === "boolean") {
+          setAcpOptIn(updated.acp_opt_in);
         }
       }
     });
@@ -4011,6 +4069,11 @@ export const App: React.FC<AppProps> = ({
   queueDiagnosticRouteRef.current = { sessionId: queueDiagnosticSession, generation: queueDiagnosticGeneration };
   const queueObservationCurrent = Boolean(metadataMatches && queueObservation &&
     queueObservation.sessionId === queueDiagnosticSession && queueObservation.generation === queueDiagnosticGeneration);
+  const activeAcpProps = resolveActiveSessionAcpProps(
+    activeSession,
+    activeRoute,
+    activeHostedSession,
+  );
   const chatPaneElement = (
     <ChatPane
       projects={projects}
@@ -4096,6 +4159,12 @@ export const App: React.FC<AppProps> = ({
         setHelpTopic(topic);
         setHelpDrawerOpen(true);
       }}
+      sessionProtocol={activeAcpProps.sessionProtocol}
+      acpConfig={activeAcpProps.acpConfig}
+      acpOperationSupport={activeAcpProps.acpOperationSupport}
+      acpUsage={activeAcpProps.acpUsage}
+      acpPendingPermissions={activeAcpProps.acpPendingPermissions}
+      wsClient={wsClient}
       apiClient={apiClient}
     />
   );
@@ -4429,6 +4498,7 @@ export const App: React.FC<AppProps> = ({
           null
         }
         onSpinUp={handleSpinUpSession}
+        acpOptIn={acpOptIn}
         apiClient={apiClient}
       />
 
@@ -4506,6 +4576,9 @@ export const App: React.FC<AppProps> = ({
           }
           if (updated.timezone) {
             setActiveTimeZone(updated.timezone);
+          }
+          if (typeof updated.acp_opt_in === "boolean") {
+            setAcpOptIn(updated.acp_opt_in);
           }
         }}
         apiClient={apiClient}

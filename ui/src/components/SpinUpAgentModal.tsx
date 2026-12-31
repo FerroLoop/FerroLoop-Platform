@@ -25,6 +25,7 @@ import {
   type RulePreset,
   type RuleSet,
   type RuleSetsResponse,
+  type SessionProtocolKind,
   type SpinUpSessionRequest,
   type SpinUpSessionResponse,
   type VendorCatalogResponse,
@@ -270,6 +271,8 @@ export interface SpinUpAgentModalProps {
   onSpinUp?: (req: SpinUpSessionRequest) => Promise<SpinUpSessionResponse>;
   onSpunUp?: (res: SpinUpSessionResponse) => void;
   apiClient?: HubApiClient;
+  /** Whether the Experimental ACP transport toggle (`settings.acp_opt_in`) is enabled. */
+  acpOptIn?: boolean;
 }
 
 export function resolveSpinUpNodeId(
@@ -1019,6 +1022,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
   onSpinUp,
   onSpunUp,
   apiClient,
+  acpOptIn = false,
 }) => {
   const catalog = useRoles(isOpen, apiClient);
   const roles = roleOptions(RECAST_ROLE_OPTIONS.map((r) => r.value === "lab_manager" ? { ...r, value: "lab-manager" } : r), catalog.roles);
@@ -1038,15 +1042,24 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
   // choice starts at the vendor of the last successful spin-up, remembered in browser storage.
   const [vendorChoice, setVendorChoice] = useState(readLastSpinUpVendor);
   const [model, setModel] = useState("");
+  const [sessionProtocolChoice, setSessionProtocolChoice] =
+    useState<SessionProtocolKind>("native");
   // An effort or window choice belongs to one vendor and model; another one drops it.
   const [effortChoice, setEffortChoice] = useState<{ key: string; value: string } | null>(null);
   const [windowChoice, setWindowChoice] = useState<{ key: string; value: number } | null>(null);
   const vendorList = useVendors(apiClient, isOpen, { refreshOnOpen: true });
   const vendorOptions = spinUpVendorOptions(vendorList.vendors);
   const vendor = resolveSpinUpVendor(vendorOptions, vendorChoice);
-  const googleRemoteControl = vendorList.vendors.find(
+  const selectedVendorSummary = vendorList.vendors.find(
     (candidate) => candidate.id === vendor,
-  )?.google_remote_control;
+  );
+  const googleRemoteControl = selectedVendorSummary?.google_remote_control;
+  const showAcpTransportSelector = Boolean(
+    acpOptIn && selectedVendorSummary?.acp_supported,
+  );
+  const effectiveSessionProtocol: SessionProtocolKind = showAcpTransportSelector
+    ? sessionProtocolChoice
+    : "native";
   // Without a preview of how the vendor compiles a policy, spin-up sends the posture alone.
   const permissionPreviewKnown = hasPermissionPreview(vendor);
   const vendorCatalog = useVendorCatalog(isOpen && vendor ? vendor : null, apiClient);
@@ -1277,6 +1290,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
       // from an earlier open, cancelled or not.
       setVendorChoice(readLastSpinUpVendor());
       setModel("");
+      setSessionProtocolChoice("native");
       setEffortChoice(null);
       setWindowChoice(null);
       // No remembered permission: the catalog's default preset, unconfirmed.
@@ -1392,6 +1406,9 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
       ...(chosenModel ? { model: chosenModel } : {}),
       ...(effort ? { thinking_level: effort } : {}),
       ...(contextWindow !== null ? { context_window: contextWindow } : {}),
+      ...(effectiveSessionProtocol === "acp_v1_stdio"
+        ? { session_protocol: "acp_v1_stdio" as const }
+        : {}),
       // A preset carries its own posture: the posture is left out, so it cannot disagree.
       ...(selectedPreset ? {} : { posture }),
       ...(trimmedNodeId ? { node_id: trimmedNodeId } : {}),
@@ -1654,6 +1671,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                 onChange={(e) => {
                   setVendorChoice(e.target.value);
                   setModel("");
+                  setSessionProtocolChoice("native");
                   setPermissionChoice(null);
                   setPresetConfirmed(null);
                 }}
@@ -1710,6 +1728,84 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
               </select>
             </div>
           </div>
+
+          {showAcpTransportSelector && (
+            <div
+              data-testid="spin-up-transport-section"
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                gap: "6px",
+                padding: "8px 10px",
+                borderRadius: "6px",
+                border: "1px solid var(--border-subtle)",
+                backgroundColor: "var(--bg-elevated)",
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "8px",
+                  flexWrap: "wrap",
+                }}
+              >
+                <label
+                  htmlFor="fd-spin-up-transport"
+                  style={{ ...FIELD_LABEL_STYLE, marginBottom: 0 }}
+                >
+                  Session Transport
+                </label>
+                {!selectedVendorSummary?.acp_production_admitted && (
+                  <span
+                    data-testid="spin-up-acp-experimental-badge"
+                    className="fd-badge fd-mono"
+                    style={{
+                      fontSize: "10px",
+                      backgroundColor: "rgba(245, 158, 11, 0.16)",
+                      borderColor: "rgba(245, 158, 11, 0.45)",
+                      color: "#FBBF24",
+                    }}
+                  >
+                    Experimental · Not production-admitted
+                  </span>
+                )}
+              </div>
+              <select
+                id="fd-spin-up-transport"
+                aria-label="Session Transport"
+                data-testid="spin-up-transport-select"
+                className="fd-select fd-mono"
+                value={effectiveSessionProtocol}
+                onChange={(e) =>
+                  setSessionProtocolChoice(
+                    e.target.value === "acp_v1_stdio" ? "acp_v1_stdio" : "native",
+                  )
+                }
+                disabled={submitting}
+                style={{ width: "100%" }}
+              >
+                <option value="native">Native (Direct PTY)</option>
+                <option value="acp_v1_stdio">Experimental ACP (stdio)</option>
+              </select>
+              {effectiveSessionProtocol === "acp_v1_stdio" &&
+                selectedVendorSummary?.acp_operation_support &&
+                (selectedVendorSummary.acp_operation_support.reset !== "supported" ||
+                  selectedVendorSummary.acp_operation_support.compact !== "supported") && (
+                  <div
+                    data-testid="spin-up-acp-limitations-note"
+                    style={{
+                      fontSize: "11px",
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    Experimental ACP opt-in: Reset and Compact are unsupported on this
+                    vendor profile; Direct PTY remains the default transport.
+                  </div>
+                )}
+            </div>
+          )}
 
           {(efforts.length > 0 || windows.length > 0) && (
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px" }}>

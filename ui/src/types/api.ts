@@ -381,6 +381,8 @@ export interface HubSettings {
   auto_approval?: Record<string, AutoApproval>;
   /** Per-vendor auto approval capability matrix (read-only on GET /api/v1/settings). */
   auto_approval_capabilities?: Record<string, AutoApprovalCapability>;
+  /** Opt-in toggle for experimental ACP stdio transport (default off; Native PTY remains default). */
+  acp_opt_in?: boolean;
 }
 
 export type HubSettingsPatch = Omit<Partial<HubSettings>, "auto_approval"> & {
@@ -553,6 +555,122 @@ export interface SessionQuotaUsage {
   observed_at_ms?: number | null;
 }
 
+export type SessionProtocolKind = "native" | "acp_v1_stdio";
+
+export type InteractiveOperationCapability =
+  | "supported"
+  | "unsupported"
+  | "unproven";
+
+export interface InteractiveOperationSupport {
+  approvals: InteractiveOperationCapability;
+  interrupt: InteractiveOperationCapability;
+  reset: InteractiveOperationCapability;
+  compact: InteractiveOperationCapability;
+  thread_identity: InteractiveOperationCapability;
+  usage: InteractiveOperationCapability;
+}
+
+export interface InteractiveConfigOption {
+  value: string;
+  name: string;
+  description?: string | null;
+}
+
+export interface InteractiveConfigAxis {
+  id: string;
+  name: string;
+  current_value: string;
+  options: InteractiveConfigOption[];
+}
+
+export interface InteractiveSessionConfig {
+  model?: InteractiveConfigAxis | null;
+  thought_level?: InteractiveConfigAxis | null;
+  mode?: InteractiveConfigAxis | null;
+  tier_name?: string | null;
+}
+
+/**
+ * Vendor-neutral context and per-turn token usage reported by an interactive ACP session.
+ * `used_tokens` and `context_window_tokens` are nullable so unmeasured context is distinct
+ * from measured zero and never fabricated from turn token totals.
+ */
+export interface InteractiveUsageSnapshot {
+  used_tokens?: number | null;
+  context_window_tokens?: number | null;
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  cached_read_tokens?: number | null;
+  cached_write_tokens?: number | null;
+  thought_tokens?: number | null;
+  total_tokens?: number | null;
+}
+
+export interface InteractivePermissionBinding {
+  agent_id: string;
+  generation: number;
+  host_session: string;
+  pid_birth?: [number, number] | null;
+  vendor_session_id?: string | null;
+}
+
+export interface InteractivePermissionRequest {
+  binding: InteractivePermissionBinding;
+  turn_id: string;
+  request_id: string;
+}
+
+export interface InteractivePendingPermission {
+  request: InteractivePermissionRequest;
+  tool_call_id: string;
+  tool_name?: string | null;
+  title?: string | null;
+  allow_once_available: boolean;
+  deny_available: boolean;
+}
+
+export type AcpPermissionDecision = "allow_once" | "deny";
+
+export type AcpPermissionOutcome =
+  | "confirmed"
+  | "cancelled_or_expired"
+  | "outcome_unknown";
+
+export interface AcpSessionPermissionsResponse {
+  session_id: string;
+  permissions: InteractivePendingPermission[];
+}
+
+export interface AcpPermissionRespondResponse {
+  session_id: string;
+  permission_id: string;
+  outcome: AcpPermissionOutcome;
+  detail?: string | null;
+}
+
+export interface AcpSessionConfigResponse {
+  session_id: string;
+  config: InteractiveSessionConfig;
+  operation_support: InteractiveOperationSupport;
+  usage: InteractiveUsageSnapshot | null;
+}
+
+export interface AcpSetModelRequest {
+  model?: string;
+  thinking_level?: string;
+}
+
+export interface AcpSetModeRequest {
+  mode: string;
+  confirm_escalation?: boolean;
+}
+
+export interface AcpConfigMutationResponse {
+  session_id: string;
+  config: InteractiveSessionConfig;
+}
+
 export interface DiscoveredSessionSummary {
   id: string;
   source: "route" | "attempt" | string;
@@ -579,6 +697,16 @@ export interface DiscoveredSessionSummary {
   hydration_dispatched?: boolean;
   /** Acceptance evidence for the startup hydration submission (`confirmed` | `unconfirmed` | `failed`; defaults to `unconfirmed`). */
   hydration_status?: HydrationStatus;
+  /** Underlying hosted session protocol (`native` direct PTY by default; `acp_v1_stdio` opt-in). */
+  session_protocol?: SessionProtocolKind | null;
+  /** Live ACP configuration axes when `session_protocol === "acp_v1_stdio"`. */
+  acp_config?: InteractiveSessionConfig | null;
+  /** Explicit ACP operation support matrix when `session_protocol === "acp_v1_stdio"`. */
+  acp_operation_support?: InteractiveOperationSupport | null;
+  /** Live ACP context/turn usage snapshot when `session_protocol === "acp_v1_stdio"`. */
+  acp_usage?: InteractiveUsageSnapshot | null;
+  /** Actionable pending ACP permission prompts when `session_protocol === "acp_v1_stdio"`. */
+  acp_pending_permissions?: InteractivePendingPermission[];
 }
 
 export type DiscoveredSession = DiscoveredSessionSummary;
@@ -720,6 +848,8 @@ export interface QueuedOperatorPrompt {
   retained_as_draft?: boolean;
   claude_terminal?: boolean;
   retries_exhausted?: boolean;
+  /** Distinguishes operator-submitted vs FerroWire-originated queued items. */
+  source?: "operator" | "wire" | string;
   id: string;
   session_id: string;
   persona?: string | null;
@@ -829,6 +959,7 @@ export interface HostedSessionSummary {
   updated_at_ms?: number;
   recovery_attention?: HostedRecoveryAttention;
   vendor_versions?: HostedVendorVersions | null;
+  session_protocol?: SessionProtocolKind | null;
 }
 
 export interface SpinUpSessionRequest {
@@ -858,6 +989,8 @@ export interface SpinUpSessionRequest {
   /** Context window in tokens, one of the model's `selectable_windows` in the vendor catalog.
    * The Hub validates it against the vendor and model and records it. */
   context_window?: number;
+  /** Optional opt-in transport selector (`native` default PTY; `acp_v1_stdio` experimental ACP). */
+  session_protocol?: SessionProtocolKind;
 }
 
 export interface SpinUpSessionResponse {
@@ -884,6 +1017,7 @@ export interface SpinUpSessionResponse {
   hydration_status?: HydrationStatus;
   prompt?: string | null;
   context_window?: number;
+  session_protocol?: SessionProtocolKind | null;
 }
 
 export type DecommissionMode = "prepare" | "teardown";
@@ -2548,6 +2682,12 @@ export interface VendorSummary {
   capabilities: VendorCapability[];
   /** The Hub's Google Remote Control setting for future Antigravity launches. */
   google_remote_control?: boolean;
+  /** Whether this vendor has a registered interactive ACP factory. */
+  acp_supported?: boolean;
+  /** Whether this vendor's ACP profile is production-admitted (false for experimental profiles). */
+  acp_production_admitted?: boolean;
+  /** Advertised operation support for interactive ACP, or null when unsupported. */
+  acp_operation_support?: InteractiveOperationSupport | null;
 }
 
 export interface VendorsResponse {

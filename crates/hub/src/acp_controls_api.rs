@@ -1,0 +1,1815 @@
+//! Vendor-neutral Hub REST control endpoints for live interactive ACP sessions (Phase 2C).
+//!
+//! All session driver access goes strictly through `fl_core::vendor_adapter`'s
+//! [`InteractiveSessionDriver`] and [`InteractiveSessionRegistry`] contracts. `fl-hub` never
+//! depends on concrete vendor ACP client or protocol crates.
+//!
+//! # REST Contract
+//!
+//! - `GET  /api/v1/sessions/:id/permissions`
+//! - `POST /api/v1/sessions/:id/permissions/:permission_id/respond` (Owner-only; accepts ONLY
+//!   `"allow_once"` or `"deny"`, refusing all other values with `400 permission_decision_refused`)
+//! - `GET  /api/v1/sessions/:id/acp/config`
+//! - `POST /api/v1/sessions/:id/acp/model` (Owner-only; strictly validated against advertised
+//!   `driver.config()` options)
+//! - `POST /api/v1/sessions/:id/acp/mode` (Owner-only; `confirm_escalation` defaults to `false`,
+//!   strictly validated against advertised `driver.config().mode` options, maps
+//!   `VendorAdapterError::PermissionRefused` to `409`/`403`)
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::time::Duration;
+
+use fl_core::session_protocol::{
+    AcpOptInDecision, AcpProfileProofRecord, SessionProtocolKind, evaluate_acp_opt_in,
+};
+use fl_core::vendor_adapter::{
+    InteractiveConfigAxis, InteractiveOperationCapability, InteractiveOperationSupport,
+    InteractiveSessionDriver, InteractiveSessionFactory, PendingPermission, PermissionDecision,
+    TurnDeliveryOutcome, VendorAdapterError,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::HubState;
+use crate::api::{HttpRequest, HttpResponse, percent_decode};
+use crate::auth::HubAuthority;
+use crate::ws::{
+    AcpPermissionOutcome, broadcast_acp_config_updated, broadcast_acp_permission_resolved,
+};
+
+const SESSIONS_PREFIX: &str = "/api/v1/sessions/";
+const ACP_CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Dependency-inverted lookup from a Hub session ID to a live [`InteractiveSessionDriver`].
+///
+/// PR 2B binds [`HubState`]'s implementation directly to its interactive session manager in a
+/// single line without colliding with Phase 2C's HTTP handlers or unit tests.
+pub(crate) trait AcpDriverLookup {
+    fn lookup_driver(&self, session_id: &str) -> Option<Arc<dyn InteractiveSessionDriver>>;
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ACP_DRIVERS: std::cell::RefCell<
+        Option<std::collections::BTreeMap<String, Arc<dyn InteractiveSessionDriver>>>,
+    > = const { std::cell::RefCell::new(None) };
+
+    static TEST_INTERACTIVE_SESSION_REGISTRY: std::cell::RefCell<
+        Option<fl_core::vendor_adapter::InteractiveSessionRegistry>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestAcpDrivers(
+    Option<std::collections::BTreeMap<String, Arc<dyn InteractiveSessionDriver>>>,
+);
+
+#[cfg(test)]
+impl TestAcpDrivers {
+    pub(crate) fn install(
+        drivers: impl IntoIterator<Item = (String, Arc<dyn InteractiveSessionDriver>)>,
+    ) -> Self {
+        let map = drivers.into_iter().collect();
+        Self(TEST_ACP_DRIVERS.replace(Some(map)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestAcpDrivers {
+    fn drop(&mut self) {
+        TEST_ACP_DRIVERS.set(self.0.take());
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestInteractiveSessionRegistry(
+    Option<fl_core::vendor_adapter::InteractiveSessionRegistry>,
+);
+
+#[cfg(test)]
+impl TestInteractiveSessionRegistry {
+    pub(crate) fn install(registry: fl_core::vendor_adapter::InteractiveSessionRegistry) -> Self {
+        Self(TEST_INTERACTIVE_SESSION_REGISTRY.replace(Some(registry)))
+    }
+
+    pub(crate) fn install_defaults() -> Self {
+        Self::install(fl_vendor_adapter_compat::default_interactive_session_registry())
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestInteractiveSessionRegistry {
+    fn drop(&mut self) {
+        TEST_INTERACTIVE_SESSION_REGISTRY.set(self.0.take());
+    }
+}
+
+impl AcpDriverLookup for HubState {
+    fn lookup_driver(&self, session_id: &str) -> Option<Arc<dyn InteractiveSessionDriver>> {
+        #[cfg(test)]
+        if let Some(driver) = TEST_ACP_DRIVERS.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .and_then(|map| map.get(session_id).cloned())
+        }) {
+            return Some(driver);
+        }
+        let _ = session_id;
+        None
+    }
+}
+
+/// Look up an [`InteractiveSessionFactory`] from the Hub's global (or test-scoped)
+/// [`InteractiveSessionRegistry`].
+pub(crate) fn lookup_interactive_session_factory(
+    vendor: &str,
+) -> Option<Arc<dyn InteractiveSessionFactory>> {
+    #[cfg(test)]
+    if let Some(found) = TEST_INTERACTIVE_SESSION_REGISTRY
+        .with(|slot| slot.borrow().as_ref().map(|r| r.lookup(vendor)))
+    {
+        return found;
+    }
+    crate::global_interactive_session_adapters().and_then(|registry| registry.lookup(vendor))
+}
+
+/// Query a vendor's advertised [`InteractiveOperationSupport`] from the registered
+/// [`InteractiveSessionFactory`], isolating panics so a misbehaving factory never breaks
+/// `/api/v1/vendors` or `/api/v1/runtimes/matrix`.
+pub(crate) fn interactive_operation_support(vendor: &str) -> Option<InteractiveOperationSupport> {
+    let factory = lookup_interactive_session_factory(vendor)?;
+    match catch_unwind(AssertUnwindSafe(|| factory.operation_support())) {
+        Ok(support) => Some(support),
+        Err(_) => {
+            eprintln!(
+                "fl-hub: interactive session factory for vendor `{}` panicked in operation_support()",
+                vendor.trim().to_ascii_lowercase()
+            );
+            None
+        }
+    }
+}
+
+/// Evaluate whether an interactive ACP profile is production-admitted under
+/// [`fl_core::session_protocol::evaluate_acp_opt_in`].
+///
+/// Even when a proof record is supplied, any operation classified as non-`Supported`
+/// (e.g., `Reset` or `Compact` `Unsupported`, or `Usage` `Unproven`) forces production admission
+/// to `false`. Without a verified [`AcpProfileProofRecord`], production admission is always
+/// `false`.
+pub(crate) fn acp_production_admitted(
+    support: Option<&InteractiveOperationSupport>,
+    proof: Option<&AcpProfileProofRecord>,
+) -> bool {
+    let Some(support) = support else {
+        return false;
+    };
+    let all_supported = [
+        support.approvals,
+        support.interrupt,
+        support.reset,
+        support.compact,
+        support.thread_identity,
+        support.usage,
+    ]
+    .into_iter()
+    .all(InteractiveOperationCapability::is_supported);
+    if !all_supported {
+        return false;
+    }
+    matches!(
+        evaluate_acp_opt_in(true, true, SessionProtocolKind::AcpV1Stdio, proof),
+        AcpOptInDecision::AllowedExperimentalOptIn {
+            production_admitted: true,
+        }
+    )
+}
+
+/// Route interactive ACP control endpoints using [`HubState`]'s [`AcpDriverLookup`].
+pub(crate) fn route(
+    state: &HubState,
+    authority: &HubAuthority,
+    req: &HttpRequest,
+) -> Option<HttpResponse> {
+    route_with_lookup(state, state, authority, req)
+}
+
+/// Route interactive ACP control endpoints against an explicit [`AcpDriverLookup`].
+pub(crate) fn route_with_lookup<L: AcpDriverLookup + ?Sized>(
+    state: &HubState,
+    lookup: &L,
+    authority: &HubAuthority,
+    req: &HttpRequest,
+) -> Option<HttpResponse> {
+    let rest = req.path.strip_prefix(SESSIONS_PREFIX)?;
+    let segments: Vec<&str> = rest.split('/').collect();
+    let method = req.method.as_str();
+
+    match segments.as_slice() {
+        [raw_session_id, "permissions"] => {
+            if method != "GET" {
+                return Some(method_not_allowed("GET"));
+            }
+            let session_id = match decode_non_empty(raw_session_id, "session_id") {
+                Ok(id) => id,
+                Err(resp) => return Some(resp),
+            };
+            Some(handle_get_permissions(lookup, &session_id))
+        }
+        [raw_session_id, "permissions", raw_permission_id, "respond"] => {
+            if method != "POST" {
+                return Some(method_not_allowed("POST"));
+            }
+            let session_id = match decode_non_empty(raw_session_id, "session_id") {
+                Ok(id) => id,
+                Err(resp) => return Some(resp),
+            };
+            let permission_id = match decode_non_empty(raw_permission_id, "permission_id") {
+                Ok(id) => id,
+                Err(resp) => return Some(resp),
+            };
+            Some(handle_post_permission_respond(
+                state,
+                lookup,
+                authority,
+                &session_id,
+                &permission_id,
+                req,
+            ))
+        }
+        [raw_session_id, "acp", "config"] => {
+            if method != "GET" {
+                return Some(method_not_allowed("GET"));
+            }
+            let session_id = match decode_non_empty(raw_session_id, "session_id") {
+                Ok(id) => id,
+                Err(resp) => return Some(resp),
+            };
+            Some(handle_get_acp_config(lookup, &session_id))
+        }
+        [raw_session_id, "acp", "model"] => {
+            if method != "POST" {
+                return Some(method_not_allowed("POST"));
+            }
+            let session_id = match decode_non_empty(raw_session_id, "session_id") {
+                Ok(id) => id,
+                Err(resp) => return Some(resp),
+            };
+            if !authority.is_owner() {
+                return Some(owner_required(
+                    "only Owner authority may change live ACP session model or thought level",
+                ));
+            }
+            let Some(driver) = lookup.lookup_driver(&session_id) else {
+                return Some(acp_session_not_found(&session_id));
+            };
+            Some(handle_post_acp_model_for_driver(
+                state,
+                authority,
+                &session_id,
+                driver.as_ref(),
+                req,
+            ))
+        }
+        [raw_session_id, "acp", "mode"] => {
+            if method != "POST" {
+                return Some(method_not_allowed("POST"));
+            }
+            let session_id = match decode_non_empty(raw_session_id, "session_id") {
+                Ok(id) => id,
+                Err(resp) => return Some(resp),
+            };
+            Some(handle_post_acp_mode(
+                state,
+                lookup,
+                authority,
+                &session_id,
+                req,
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn method_not_allowed(allow: &str) -> HttpResponse {
+    HttpResponse::json(
+        405,
+        json!({ "error": format!("method not allowed; use {allow}") }),
+    )
+    .with_header("Allow", allow)
+}
+
+fn owner_required(message: &str) -> HttpResponse {
+    HttpResponse::json(
+        403,
+        json!({
+            "error": message,
+            "code": "owner_required",
+        }),
+    )
+}
+
+fn acp_session_not_found(session_id: &str) -> HttpResponse {
+    HttpResponse::json(
+        404,
+        json!({
+            "error": format!("no active ACP session `{session_id}`"),
+            "code": "acp_session_not_found",
+        }),
+    )
+}
+
+fn decode_non_empty(raw: &str, field: &str) -> Result<String, HttpResponse> {
+    let decoded = percent_decode(raw);
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() {
+        return Err(HttpResponse::json(
+            400,
+            json!({
+                "error": format!("`{field}` must not be empty"),
+                "code": "invalid_request",
+            }),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_json_object(req: &HttpRequest) -> Result<serde_json::Map<String, Value>, HttpResponse> {
+    if req.body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(serde_json::Map::new());
+    }
+    let value: Value = serde_json::from_slice(&req.body).map_err(|err| {
+        HttpResponse::json(
+            400,
+            json!({
+                "error": format!("invalid JSON body: {err}"),
+                "code": "invalid_json",
+            }),
+        )
+    })?;
+    match value {
+        Value::Object(map) => Ok(map),
+        _ => Err(HttpResponse::json(
+            400,
+            json!({
+                "error": "JSON body must be an object",
+                "code": "invalid_json",
+            }),
+        )),
+    }
+}
+
+fn handle_get_permissions<L: AcpDriverLookup + ?Sized>(
+    lookup: &L,
+    session_id: &str,
+) -> HttpResponse {
+    let Some(driver) = lookup.lookup_driver(session_id) else {
+        return acp_session_not_found(session_id);
+    };
+    let permissions = driver.pending_permissions();
+    HttpResponse::json(
+        200,
+        json!({
+            "session_id": session_id,
+            "permissions": permissions,
+        }),
+    )
+}
+
+fn permission_decision_refused(message: impl Into<String>) -> HttpResponse {
+    HttpResponse::json(
+        400,
+        json!({
+            "error": message.into(),
+            "code": "permission_decision_refused",
+        }),
+    )
+}
+
+fn parse_permission_decision(
+    body: &serde_json::Map<String, Value>,
+) -> Result<PermissionDecision, HttpResponse> {
+    for key in body.keys() {
+        if key != "decision" {
+            return Err(HttpResponse::json(
+                400,
+                json!({
+                    "error": format!("unknown field `{key}` in permission response"),
+                    "code": "invalid_request",
+                }),
+            ));
+        }
+    }
+    let Some(raw) = body.get("decision").and_then(Value::as_str) else {
+        return Err(permission_decision_refused(
+            "`decision` must be \"allow_once\" or \"deny\"",
+        ));
+    };
+    match raw {
+        "allow_once" => Ok(PermissionDecision::AllowOnce),
+        "deny" => Ok(PermissionDecision::Deny),
+        other => Err(permission_decision_refused(format!(
+            "decision `{other}` is refused; only \"allow_once\" and \"deny\" are permitted"
+        ))),
+    }
+}
+
+fn handle_post_permission_respond<L: AcpDriverLookup + ?Sized>(
+    state: &HubState,
+    lookup: &L,
+    authority: &HubAuthority,
+    session_id: &str,
+    permission_id: &str,
+    req: &HttpRequest,
+) -> HttpResponse {
+    if !authority.is_owner() {
+        return owner_required("only Owner authority may respond to session permission requests");
+    }
+    let body = match parse_json_object(req) {
+        Ok(body) => body,
+        Err(resp) => return resp,
+    };
+    let decision = match parse_permission_decision(&body) {
+        Ok(decision) => decision,
+        Err(resp) => return resp,
+    };
+    let Some(driver) = lookup.lookup_driver(session_id) else {
+        return acp_session_not_found(session_id);
+    };
+    let matched = driver
+        .pending_permissions()
+        .into_iter()
+        .find(|perm| perm.request.request_id == permission_id);
+    let Some(matched) = matched else {
+        let outcome = AcpPermissionOutcome::CancelledOrExpired;
+        return HttpResponse::json(
+            200,
+            json!({
+                "session_id": session_id,
+                "permission_id": permission_id,
+                "outcome": outcome,
+            }),
+        );
+    };
+
+    match decision {
+        PermissionDecision::AllowOnce if !matched.allow_once_available => {
+            return permission_decision_refused(
+                "\"allow_once\" is not offered for this permission request",
+            );
+        }
+        PermissionDecision::Deny if !matched.deny_available => {
+            return permission_decision_refused(
+                "\"deny\" is not offered for this permission request",
+            );
+        }
+        _ => {}
+    }
+
+    let mut slot = match PendingPermission::new(matched.request.clone()) {
+        Ok(slot) => slot,
+        Err(err) => {
+            return HttpResponse::json(
+                409,
+                json!({
+                    "error": format!("permission request identity invalid: {err}"),
+                    "code": "invalid_permission_request",
+                }),
+            );
+        }
+    };
+    let response = match slot.decide(&matched.request, decision) {
+        Ok(response) => response,
+        Err(err) => {
+            return HttpResponse::json(
+                409,
+                json!({
+                    "error": format!("permission request is stale: {err}"),
+                    "code": "stale_permission",
+                }),
+            );
+        }
+    };
+
+    let (outcome, detail) = match driver.respond(response, ACP_CONTROL_TIMEOUT) {
+        TurnDeliveryOutcome::Accepted { .. } => (AcpPermissionOutcome::Confirmed, None),
+        TurnDeliveryOutcome::Rejected { reason } => {
+            let still_pending = driver
+                .pending_permissions()
+                .iter()
+                .any(|p| p.request.request_id == permission_id);
+            if still_pending {
+                return HttpResponse::json(
+                    503,
+                    json!({
+                        "error": reason,
+                        "code": "driver_unavailable",
+                    }),
+                );
+            }
+            return HttpResponse::json(
+                200,
+                json!({
+                    "session_id": session_id,
+                    "permission_id": permission_id,
+                    "outcome": AcpPermissionOutcome::CancelledOrExpired,
+                    "detail": reason,
+                }),
+            );
+        }
+        TurnDeliveryOutcome::OutcomeUnknown { stage, message } => (
+            AcpPermissionOutcome::OutcomeUnknown,
+            Some(format!("{stage}: {message}")),
+        ),
+    };
+    broadcast_acp_permission_resolved(state, session_id, permission_id, outcome);
+
+    let mut payload = serde_json::Map::new();
+    payload.insert("session_id".into(), json!(session_id));
+    payload.insert("permission_id".into(), json!(permission_id));
+    payload.insert("outcome".into(), json!(outcome));
+    if let Some(detail) = detail {
+        payload.insert("detail".into(), json!(detail));
+    }
+    HttpResponse::json(200, Value::Object(payload))
+}
+
+fn handle_get_acp_config<L: AcpDriverLookup + ?Sized>(
+    lookup: &L,
+    session_id: &str,
+) -> HttpResponse {
+    let Some(driver) = lookup.lookup_driver(session_id) else {
+        return acp_session_not_found(session_id);
+    };
+    let config = driver.config();
+    let operation_support = driver.operation_support();
+    let usage = driver.usage_snapshot();
+    HttpResponse::json(
+        200,
+        json!({
+            "session_id": session_id,
+            "config": config,
+            "operation_support": operation_support,
+            "usage": usage,
+        }),
+    )
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcpModelPatchBody {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    thinking_level: Option<String>,
+}
+
+fn validate_advertised_option(
+    axis: Option<&InteractiveConfigAxis>,
+    axis_name: &str,
+    requested: &str,
+    code: &str,
+) -> Result<(), HttpResponse> {
+    let Some(axis) = axis else {
+        return Err(HttpResponse::json(
+            400,
+            json!({
+                "error": format!("session does not advertise a `{axis_name}` configuration axis"),
+                "code": code,
+            }),
+        ));
+    };
+    if axis.options.iter().any(|opt| opt.value == requested) {
+        return Ok(());
+    }
+    let advertised: Vec<&str> = axis.options.iter().map(|opt| opt.value.as_str()).collect();
+    Err(HttpResponse::json(
+        400,
+        json!({
+            "error": format!(
+                "`{requested}` is not an advertised `{axis_name}` option (advertised: {advertised:?})"
+            ),
+            "code": code,
+        }),
+    ))
+}
+
+fn map_driver_config_error(err: VendorAdapterError, escalation_promptable: bool) -> HttpResponse {
+    match err {
+        VendorAdapterError::PermissionRefused { reason, .. } => {
+            if escalation_promptable {
+                HttpResponse::json(
+                    409,
+                    json!({
+                        "error": reason,
+                        "code": "escalation_confirmation_required",
+                        "requires_escalation_confirmation": true,
+                    }),
+                )
+            } else {
+                HttpResponse::json(
+                    403,
+                    json!({
+                        "error": reason,
+                        "code": "permission_refused",
+                    }),
+                )
+            }
+        }
+        VendorAdapterError::InvalidConfig { reason, .. } => HttpResponse::json(
+            400,
+            json!({
+                "error": reason,
+                "code": "invalid_config",
+            }),
+        ),
+        VendorAdapterError::Unsupported { reason, .. } => HttpResponse::json(
+            400,
+            json!({
+                "error": reason,
+                "code": "unsupported",
+            }),
+        ),
+        VendorAdapterError::GenerationMismatch { .. }
+        | VendorAdapterError::MissingSessionIdentity { .. } => HttpResponse::json(
+            409,
+            json!({
+                "error": err.to_string(),
+                "code": "session_identity_conflict",
+            }),
+        ),
+        VendorAdapterError::Transport { .. } | VendorAdapterError::Protocol { .. } => {
+            HttpResponse::json(
+                503,
+                json!({
+                    "error": err.to_string(),
+                    "code": "driver_unavailable",
+                }),
+            )
+        }
+    }
+}
+
+/// Handle live ACP model and/or thinking-level updates against a bound [`InteractiveSessionDriver`].
+///
+/// Exposed `pub(crate)` so `POST /api/v1/sessions/:id/model` can also delegate to it for ACP
+/// sessions when PR 2B wires driver lookup into core session routes.
+pub(crate) fn handle_post_acp_model_for_driver(
+    state: &HubState,
+    authority: &HubAuthority,
+    session_id: &str,
+    driver: &dyn InteractiveSessionDriver,
+    req: &HttpRequest,
+) -> HttpResponse {
+    if !authority.is_owner() {
+        return owner_required(
+            "only Owner authority may change live ACP session model or thought level",
+        );
+    }
+    let body: AcpModelPatchBody = match req.json() {
+        Ok(body) => body,
+        Err(err) => {
+            return HttpResponse::json(
+                400,
+                json!({
+                    "error": err,
+                    "code": "invalid_json",
+                }),
+            );
+        }
+    };
+    let model = match body.model {
+        Some(raw) => {
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() {
+                return HttpResponse::json(
+                    400,
+                    json!({
+                        "error": "`model` must not be empty",
+                        "code": "invalid_request",
+                    }),
+                );
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+    let thinking_level = match body.thinking_level {
+        Some(raw) => {
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() {
+                return HttpResponse::json(
+                    400,
+                    json!({
+                        "error": "`thinking_level` must not be empty",
+                        "code": "invalid_request",
+                    }),
+                );
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+    if model.is_none() && thinking_level.is_none() {
+        return HttpResponse::json(
+            400,
+            json!({
+                "error": "at least one of `model` or `thinking_level` is required",
+                "code": "invalid_request",
+            }),
+        );
+    }
+
+    let current_config = driver.config();
+    if let Some(ref requested_model) = model
+        && let Err(resp) = validate_advertised_option(
+            current_config.model.as_ref(),
+            "model",
+            requested_model,
+            "unadvertised_model",
+        )
+    {
+        return resp;
+    }
+
+    let model_changes = model.as_deref().is_some_and(|requested| {
+        current_config
+            .model
+            .as_ref()
+            .is_none_or(|axis| axis.current_value != requested)
+    });
+    // When model is absent or unchanged, validate `thinking_level` before invoking any mutation.
+    if !model_changes
+        && let Some(ref requested_level) = thinking_level
+        && let Err(resp) = validate_advertised_option(
+            current_config.thought_level.as_ref(),
+            "thinking_level",
+            requested_level,
+            "unadvertised_thinking_level",
+        )
+    {
+        return resp;
+    }
+
+    let mut latest_config = current_config;
+    let mut mutated = false;
+    if let Some(ref requested_model) = model {
+        match driver.set_model(requested_model, ACP_CONTROL_TIMEOUT) {
+            Ok(updated) => {
+                latest_config = updated;
+                mutated = true;
+            }
+            Err(err) => return map_driver_config_error(err, false),
+        }
+    }
+
+    if let Some(ref requested_level) = thinking_level {
+        if let Err(resp) = validate_advertised_option(
+            latest_config.thought_level.as_ref(),
+            "thinking_level",
+            requested_level,
+            "unadvertised_thinking_level",
+        ) {
+            if mutated {
+                broadcast_acp_config_updated(state, session_id, latest_config);
+            }
+            return resp;
+        }
+        match driver.set_thought_level(requested_level, ACP_CONTROL_TIMEOUT) {
+            Ok(updated) => {
+                latest_config = updated;
+                mutated = true;
+            }
+            Err(err) => {
+                if mutated {
+                    broadcast_acp_config_updated(state, session_id, latest_config);
+                }
+                return map_driver_config_error(err, false);
+            }
+        }
+    }
+
+    if mutated {
+        broadcast_acp_config_updated(state, session_id, latest_config.clone());
+    }
+    HttpResponse::json(
+        200,
+        json!({
+            "session_id": session_id,
+            "config": latest_config,
+        }),
+    )
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcpModeBody {
+    mode: String,
+    #[serde(default)]
+    confirm_escalation: bool,
+}
+
+fn handle_post_acp_mode<L: AcpDriverLookup + ?Sized>(
+    state: &HubState,
+    lookup: &L,
+    authority: &HubAuthority,
+    session_id: &str,
+    req: &HttpRequest,
+) -> HttpResponse {
+    if !authority.is_owner() {
+        return owner_required(
+            "only Owner authority may change ACP session mode or confirm mode escalation",
+        );
+    }
+    let body: AcpModeBody = match req.json() {
+        Ok(body) => body,
+        Err(err) => {
+            return HttpResponse::json(
+                400,
+                json!({
+                    "error": err,
+                    "code": "invalid_json",
+                }),
+            );
+        }
+    };
+    let mode = body.mode.trim();
+    if mode.is_empty() {
+        return HttpResponse::json(
+            400,
+            json!({
+                "error": "`mode` must not be empty",
+                "code": "invalid_request",
+            }),
+        );
+    }
+    let Some(driver) = lookup.lookup_driver(session_id) else {
+        return acp_session_not_found(session_id);
+    };
+    let current_config = driver.config();
+    if let Err(resp) = validate_advertised_option(
+        current_config.mode.as_ref(),
+        "mode",
+        mode,
+        "unadvertised_mode",
+    ) {
+        return resp;
+    }
+    match driver.set_mode(mode, body.confirm_escalation, ACP_CONTROL_TIMEOUT) {
+        Ok(updated) => {
+            broadcast_acp_config_updated(state, session_id, updated.clone());
+            HttpResponse::json(
+                200,
+                json!({
+                    "session_id": session_id,
+                    "config": updated,
+                }),
+            )
+        }
+        Err(err) => map_driver_config_error(err, !body.confirm_escalation),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use fl_core::pr_policy::ReviewerApps;
+    use fl_core::vendor_adapter::{
+        Adapter, AdapterIdentityBinding, AdapterReadiness, InteractiveConfigAxis,
+        InteractiveConfigOption, InteractivePendingPermission, InteractiveSessionConfig,
+        InteractiveUsageSnapshot, PermissionResponder, PermissionResponse, SessionObserver,
+        TurnDelivery, TurnInterrupt, TurnReconciliation, TurnRequest,
+    };
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::{HubServerConfig, handle_http_request};
+
+    const OWNER_TOKEN: &str = "acp-ctrl-owner-tok";
+    const PEER_TOKEN: &str = "acp-ctrl-peer-tok";
+
+    #[derive(Debug)]
+    struct FakeAcpDriver {
+        binding: AdapterIdentityBinding,
+        config: Mutex<InteractiveSessionConfig>,
+        permissions: Mutex<Vec<InteractivePendingPermission>>,
+        usage: Mutex<Option<InteractiveUsageSnapshot>>,
+        support: InteractiveOperationSupport,
+        respond_outcome: Mutex<TurnDeliveryOutcome>,
+        remove_permission_on_reject: Mutex<bool>,
+        recorded_decisions: Mutex<Vec<(String, PermissionDecision)>>,
+        recorded_mode_calls: Mutex<Vec<(String, bool)>>,
+        recorded_model_calls: Mutex<Vec<String>>,
+        recorded_thought_calls: Mutex<Vec<String>>,
+        refuse_model_reason: Mutex<Option<String>>,
+        refuse_thought_reason: Mutex<Option<String>>,
+        refuse_mode_always_reason: Mutex<Option<String>>,
+    }
+
+    impl FakeAcpDriver {
+        fn new(session_id: &str) -> Arc<Self> {
+            let binding = AdapterIdentityBinding {
+                agent_id: "fiona".into(),
+                host_session: session_id.into(),
+                vendor_session_id: Some(format!("vendor-{session_id}")),
+                pid_birth: None,
+                generation: 1,
+            };
+            let perm = InteractivePendingPermission {
+                request: fl_core::vendor_adapter::PermissionRequest {
+                    binding: binding.clone(),
+                    turn_id: "turn-1".into(),
+                    request_id: "perm-1".into(),
+                },
+                tool_call_id: "tc-1".into(),
+                tool_name: Some("shell_exec".into()),
+                title: Some("Run cargo test".into()),
+                allow_once_available: true,
+                deny_available: true,
+            };
+            Arc::new(Self {
+                binding,
+                config: Mutex::new(InteractiveSessionConfig {
+                    model: Some(InteractiveConfigAxis {
+                        id: "model".into(),
+                        name: "Model".into(),
+                        current_value: "model-alpha".into(),
+                        options: vec![
+                            InteractiveConfigOption {
+                                value: "model-alpha".into(),
+                                name: "Model Alpha".into(),
+                                description: None,
+                            },
+                            InteractiveConfigOption {
+                                value: "model-beta".into(),
+                                name: "Model Beta".into(),
+                                description: Some("Faster".into()),
+                            },
+                        ],
+                    }),
+                    thought_level: Some(InteractiveConfigAxis {
+                        id: "thought_level".into(),
+                        name: "Thought Level".into(),
+                        current_value: "medium".into(),
+                        options: vec![
+                            InteractiveConfigOption {
+                                value: "low".into(),
+                                name: "Low".into(),
+                                description: None,
+                            },
+                            InteractiveConfigOption {
+                                value: "medium".into(),
+                                name: "Medium".into(),
+                                description: None,
+                            },
+                            InteractiveConfigOption {
+                                value: "high".into(),
+                                name: "High".into(),
+                                description: None,
+                            },
+                        ],
+                    }),
+                    mode: Some(InteractiveConfigAxis {
+                        id: "mode".into(),
+                        name: "Mode".into(),
+                        current_value: "default".into(),
+                        options: vec![
+                            InteractiveConfigOption {
+                                value: "plan".into(),
+                                name: "Plan".into(),
+                                description: None,
+                            },
+                            InteractiveConfigOption {
+                                value: "default".into(),
+                                name: "Default".into(),
+                                description: None,
+                            },
+                            InteractiveConfigOption {
+                                value: "accept-edits".into(),
+                                name: "Accept Edits".into(),
+                                description: None,
+                            },
+                            InteractiveConfigOption {
+                                value: "auto".into(),
+                                name: "Auto".into(),
+                                description: None,
+                            },
+                        ],
+                    }),
+                    tier_name: Some("Standard".into()),
+                }),
+                permissions: Mutex::new(vec![perm]),
+                usage: Mutex::new(Some(InteractiveUsageSnapshot {
+                    used_tokens: Some(42_000),
+                    context_window_tokens: Some(200_000),
+                    input_tokens: Some(30_000),
+                    output_tokens: Some(12_000),
+                    cached_read_tokens: Some(5_000),
+                    cached_write_tokens: Some(1_500),
+                    thought_tokens: Some(1_000),
+                    total_tokens: Some(42_000),
+                })),
+                support: InteractiveOperationSupport {
+                    approvals: InteractiveOperationCapability::Supported,
+                    interrupt: InteractiveOperationCapability::Supported,
+                    reset: InteractiveOperationCapability::Unsupported,
+                    compact: InteractiveOperationCapability::Unsupported,
+                    thread_identity: InteractiveOperationCapability::Supported,
+                    usage: InteractiveOperationCapability::Unproven,
+                },
+                respond_outcome: Mutex::new(TurnDeliveryOutcome::Accepted {
+                    turn_id: Some("turn-1".into()),
+                }),
+                remove_permission_on_reject: Mutex::new(true),
+                recorded_decisions: Mutex::new(Vec::new()),
+                recorded_mode_calls: Mutex::new(Vec::new()),
+                recorded_model_calls: Mutex::new(Vec::new()),
+                recorded_thought_calls: Mutex::new(Vec::new()),
+                refuse_model_reason: Mutex::new(None),
+                refuse_thought_reason: Mutex::new(None),
+                refuse_mode_always_reason: Mutex::new(None),
+            })
+        }
+
+        fn mode_rank(mode: &str) -> u8 {
+            match mode {
+                "plan" => 0,
+                "default" => 1,
+                "accept-edits" => 2,
+                "auto" => 3,
+                _ => 4,
+            }
+        }
+    }
+
+    impl Adapter for FakeAcpDriver {
+        fn vendor_id(&self) -> &'static str {
+            "synthetic-acp"
+        }
+    }
+
+    impl SessionObserver for FakeAcpDriver {
+        fn observe(
+            &self,
+            _binding: &AdapterIdentityBinding,
+            _timeout: Duration,
+        ) -> Result<AdapterReadiness, VendorAdapterError> {
+            Ok(AdapterReadiness::ReadyIdle)
+        }
+    }
+
+    impl TurnDelivery for FakeAcpDriver {
+        fn deliver(
+            &self,
+            _request: TurnRequest<'_>,
+            _text: &str,
+            _timeout: Duration,
+        ) -> TurnDeliveryOutcome {
+            TurnDeliveryOutcome::Accepted { turn_id: None }
+        }
+    }
+
+    impl TurnReconciliation for FakeAcpDriver {
+        fn reconcile(&self, _request: TurnRequest<'_>, _timeout: Duration) -> TurnDeliveryOutcome {
+            TurnDeliveryOutcome::Accepted { turn_id: None }
+        }
+    }
+
+    impl TurnInterrupt for FakeAcpDriver {
+        fn interrupt(
+            &self,
+            _binding: &AdapterIdentityBinding,
+            _turn_id: &str,
+            _timeout: Duration,
+        ) -> TurnDeliveryOutcome {
+            TurnDeliveryOutcome::Accepted { turn_id: None }
+        }
+    }
+
+    impl PermissionResponder for FakeAcpDriver {
+        fn respond(&self, response: PermissionResponse, _timeout: Duration) -> TurnDeliveryOutcome {
+            let req_id = response.request().request_id.clone();
+            self.recorded_decisions
+                .lock()
+                .unwrap()
+                .push((req_id.clone(), response.decision()));
+            let outcome = self.respond_outcome.lock().unwrap().clone();
+            let remove = match outcome {
+                TurnDeliveryOutcome::Accepted { .. } => true,
+                TurnDeliveryOutcome::Rejected { .. } => {
+                    *self.remove_permission_on_reject.lock().unwrap()
+                }
+                TurnDeliveryOutcome::OutcomeUnknown { .. } => false,
+            };
+            if remove {
+                self.permissions
+                    .lock()
+                    .unwrap()
+                    .retain(|p| p.request.request_id != req_id);
+            }
+            outcome
+        }
+    }
+
+    impl InteractiveSessionDriver for FakeAcpDriver {
+        fn binding(&self) -> AdapterIdentityBinding {
+            self.binding.clone()
+        }
+
+        fn vendor_session_id(&self) -> String {
+            self.binding.vendor_session_id.clone().unwrap_or_default()
+        }
+
+        fn active_turn_id(&self) -> Option<String> {
+            Some("turn-1".into())
+        }
+
+        fn config(&self) -> InteractiveSessionConfig {
+            self.config.lock().unwrap().clone()
+        }
+
+        fn set_model(
+            &self,
+            model: &str,
+            _timeout: Duration,
+        ) -> Result<InteractiveSessionConfig, VendorAdapterError> {
+            self.recorded_model_calls
+                .lock()
+                .unwrap()
+                .push(model.to_string());
+            if let Some(reason) = self.refuse_model_reason.lock().unwrap().clone() {
+                return Err(VendorAdapterError::PermissionRefused {
+                    vendor: "synthetic-acp".into(),
+                    reason,
+                });
+            }
+            let mut cfg = self.config.lock().unwrap();
+            if let Some(axis) = cfg.model.as_mut() {
+                axis.current_value = model.to_string();
+            }
+            Ok(cfg.clone())
+        }
+
+        fn set_thought_level(
+            &self,
+            level: &str,
+            _timeout: Duration,
+        ) -> Result<InteractiveSessionConfig, VendorAdapterError> {
+            self.recorded_thought_calls
+                .lock()
+                .unwrap()
+                .push(level.to_string());
+            if let Some(reason) = self.refuse_thought_reason.lock().unwrap().clone() {
+                return Err(VendorAdapterError::PermissionRefused {
+                    vendor: "synthetic-acp".into(),
+                    reason,
+                });
+            }
+            let mut cfg = self.config.lock().unwrap();
+            if let Some(axis) = cfg.thought_level.as_mut() {
+                axis.current_value = level.to_string();
+            }
+            Ok(cfg.clone())
+        }
+
+        fn set_mode(
+            &self,
+            mode: &str,
+            allow_escalation: bool,
+            _timeout: Duration,
+        ) -> Result<InteractiveSessionConfig, VendorAdapterError> {
+            self.recorded_mode_calls
+                .lock()
+                .unwrap()
+                .push((mode.to_string(), allow_escalation));
+            if let Some(reason) = self.refuse_mode_always_reason.lock().unwrap().clone() {
+                return Err(VendorAdapterError::PermissionRefused {
+                    vendor: "synthetic-acp".into(),
+                    reason,
+                });
+            }
+            let mut cfg = self.config.lock().unwrap();
+            let current = cfg
+                .mode
+                .as_ref()
+                .map(|m| m.current_value.as_str())
+                .unwrap_or("default");
+            if Self::mode_rank(mode) > Self::mode_rank(current) && !allow_escalation {
+                return Err(VendorAdapterError::PermissionRefused {
+                    vendor: "synthetic-acp".into(),
+                    reason: format!(
+                        "mode escalation from `{current}` to `{mode}` refused without confirmation"
+                    ),
+                });
+            }
+            if let Some(axis) = cfg.mode.as_mut() {
+                axis.current_value = mode.to_string();
+            }
+            Ok(cfg.clone())
+        }
+
+        fn pending_permissions(&self) -> Vec<InteractivePendingPermission> {
+            self.permissions.lock().unwrap().clone()
+        }
+
+        fn usage_snapshot(&self) -> Option<InteractiveUsageSnapshot> {
+            self.usage.lock().unwrap().clone()
+        }
+
+        fn operation_support(&self) -> InteractiveOperationSupport {
+            self.support
+        }
+
+        fn close_session(&self, _timeout: Duration) -> Result<(), VendorAdapterError> {
+            Ok(())
+        }
+    }
+
+    fn hub(tmp: &TempDir) -> HubState {
+        HubState::new(HubServerConfig {
+            listen: "127.0.0.1:0".into(),
+            store_path: tmp.path().join("store.redb"),
+            repo_root: tmp.path().to_path_buf(),
+            ui_dir: None,
+            owner_login: "owner".into(),
+            reviewer_apps: ReviewerApps::default(),
+            github: crate::github_pr::HubGithub::default(),
+            owner_token: Some(OWNER_TOKEN.into()),
+            peer_token: Some(PEER_TOKEN.into()),
+            trust_tailscale_headers: false,
+            enable_terminal: false,
+            session_ttl_secs: 3600,
+            home_override: Some(tmp.path().to_path_buf()),
+        })
+    }
+
+    fn send(
+        state: &HubState,
+        method: &str,
+        path: &str,
+        token: &str,
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        let mut req =
+            HttpRequest::new(method, path).with_header("authorization", format!("Bearer {token}"));
+        if let Some(body) = body {
+            req = req.with_json_body(&body);
+        }
+        let resp = handle_http_request(state, &req);
+        (resp.status, resp.json_value().unwrap())
+    }
+
+    #[test]
+    fn permissions_list_and_allow_once_and_deny_and_refuse_escalation() {
+        let tmp = TempDir::new().unwrap();
+        let state = hub(&tmp);
+        let mut ws_rx = state.subscribe();
+        let driver = FakeAcpDriver::new("acp-sess-1");
+        let _guard = TestAcpDrivers::install([(
+            "acp-sess-1".into(),
+            driver.clone() as Arc<dyn InteractiveSessionDriver>,
+        )]);
+
+        // Peer and Owner may read pending permissions.
+        let (status, body) = send(
+            &state,
+            "GET",
+            "/api/v1/sessions/acp-sess-1/permissions",
+            PEER_TOKEN,
+            None,
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body["session_id"], "acp-sess-1");
+        assert_eq!(body["permissions"].as_array().unwrap().len(), 1);
+        assert_eq!(body["permissions"][0]["tool_call_id"], "tc-1");
+        assert_eq!(body["permissions"][0]["tool_name"], "shell_exec");
+
+        // Peer cannot respond to permissions (Owner-only).
+        let (status, body) = send(
+            &state,
+            "POST",
+            "/api/v1/sessions/acp-sess-1/permissions/perm-1/respond",
+            PEER_TOKEN,
+            Some(json!({ "decision": "allow_once" })),
+        );
+        assert_eq!(status, 403);
+        assert_eq!(body["code"], "owner_required");
+        assert!(driver.recorded_decisions.lock().unwrap().is_empty());
+
+        // Any decision other than allow_once / deny is refused with 400 permission_decision_refused.
+        for forbidden in [
+            "allow_always",
+            "allow_all",
+            "approve_session",
+            "unknown",
+            "",
+        ] {
+            let (status, body) = send(
+                &state,
+                "POST",
+                "/api/v1/sessions/acp-sess-1/permissions/perm-1/respond",
+                OWNER_TOKEN,
+                Some(json!({ "decision": forbidden })),
+            );
+            assert_eq!(status, 400, "decision={forbidden}");
+            assert_eq!(
+                body["code"], "permission_decision_refused",
+                "decision={forbidden}"
+            );
+        }
+        assert!(driver.recorded_decisions.lock().unwrap().is_empty());
+
+        // Owner allow_once succeeds, broadcasts acp.permission_resolved, and consumes the pending item.
+        let (status, body) = send(
+            &state,
+            "POST",
+            "/api/v1/sessions/acp-sess-1/permissions/perm-1/respond",
+            OWNER_TOKEN,
+            Some(json!({ "decision": "allow_once" })),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body["session_id"], "acp-sess-1");
+        assert_eq!(body["permission_id"], "perm-1");
+        assert_eq!(body["outcome"], "confirmed");
+        assert_eq!(
+            *driver.recorded_decisions.lock().unwrap(),
+            vec![("perm-1".to_string(), PermissionDecision::AllowOnce)]
+        );
+        let frame = ws_rx.try_recv().expect("acp.permission_resolved ws frame");
+        assert_eq!(frame.channel, crate::ws::ACP_WS_CHANNEL);
+        assert_eq!(frame.event, crate::ws::ACP_EVENT_PERMISSION_RESOLVED);
+        assert_eq!(frame.data["outcome"], "confirmed");
+
+        // Re-submitting after it has been consumed reports cancelled_or_expired without
+        // emitting a WS frame that could overwrite another tab's confirmed status.
+        let (status, body) = send(
+            &state,
+            "POST",
+            "/api/v1/sessions/acp-sess-1/permissions/perm-1/respond",
+            OWNER_TOKEN,
+            Some(json!({ "decision": "deny" })),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body["session_id"], "acp-sess-1");
+        assert_eq!(body["permission_id"], "perm-1");
+        assert_eq!(body["outcome"], "cancelled_or_expired");
+        assert!(
+            ws_rx.try_recv().is_err(),
+            "stale/consumed permission_id must not broadcast acp.permission_resolved"
+        );
+
+        // Missing permission_id also reports cancelled_or_expired without broadcasting a WS frame.
+        let (status, body) = send(
+            &state,
+            "POST",
+            "/api/v1/sessions/acp-sess-1/permissions/perm-never-existed/respond",
+            OWNER_TOKEN,
+            Some(json!({ "decision": "allow_once" })),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body["session_id"], "acp-sess-1");
+        assert_eq!(body["permission_id"], "perm-never-existed");
+        assert_eq!(body["outcome"], "cancelled_or_expired");
+        assert!(
+            ws_rx.try_recv().is_err(),
+            "missing permission_id must not broadcast acp.permission_resolved"
+        );
+    }
+
+    #[test]
+    fn permission_deny_and_outcome_unknown_are_preserved_honestly() {
+        let tmp = TempDir::new().unwrap();
+        let state = hub(&tmp);
+        let mut ws_rx = state.subscribe();
+        let driver = FakeAcpDriver::new("acp-sess-2");
+        *driver.respond_outcome.lock().unwrap() = TurnDeliveryOutcome::OutcomeUnknown {
+            stage: "session/request_permission".into(),
+            message: "stdio pipe closed after write".into(),
+        };
+        let _guard = TestAcpDrivers::install([(
+            "acp-sess-2".into(),
+            driver.clone() as Arc<dyn InteractiveSessionDriver>,
+        )]);
+
+        let (status, body) = send(
+            &state,
+            "POST",
+            "/api/v1/sessions/acp-sess-2/permissions/perm-1/respond",
+            OWNER_TOKEN,
+            Some(json!({ "decision": "deny" })),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body["outcome"], "outcome_unknown");
+        assert!(
+            body["detail"]
+                .as_str()
+                .unwrap()
+                .contains("stdio pipe closed")
+        );
+        assert_eq!(
+            *driver.recorded_decisions.lock().unwrap(),
+            vec![("perm-1".to_string(), PermissionDecision::Deny)]
+        );
+        let frame = ws_rx.try_recv().expect("ws frame");
+        assert_eq!(frame.event, crate::ws::ACP_EVENT_PERMISSION_RESOLVED);
+        assert_eq!(frame.data["outcome"], "outcome_unknown");
+
+        // Unavailable allow_once option is refused with 400 permission_decision_refused.
+        driver.permissions.lock().unwrap()[0].allow_once_available = false;
+        let (status, body) = send(
+            &state,
+            "POST",
+            "/api/v1/sessions/acp-sess-2/permissions/perm-1/respond",
+            OWNER_TOKEN,
+            Some(json!({ "decision": "allow_once" })),
+        );
+        assert_eq!(status, 400);
+        assert_eq!(body["code"], "permission_decision_refused");
+    }
+
+    #[test]
+    fn acp_config_model_thought_and_mode_enforce_advertised_options_owner_and_non_escalation() {
+        let tmp = TempDir::new().unwrap();
+        let state = hub(&tmp);
+        let mut ws_rx = state.subscribe();
+        let driver = FakeAcpDriver::new("acp-sess-3");
+        let _guard = TestAcpDrivers::install([(
+            "acp-sess-3".into(),
+            driver.clone() as Arc<dyn InteractiveSessionDriver>,
+        )]);
+
+        // GET /api/v1/sessions/:id/acp/config returns config, operation_support, and usage.
+        let (status, body) = send(
+            &state,
+            "GET",
+            "/api/v1/sessions/acp-sess-3/acp/config",
+            PEER_TOKEN,
+            None,
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body["session_id"], "acp-sess-3");
+        assert_eq!(body["config"]["model"]["current_value"], "model-alpha");
+        assert_eq!(body["operation_support"]["reset"], "unsupported");
+        assert_eq!(body["operation_support"]["compact"], "unsupported");
+        assert_eq!(body["usage"]["used_tokens"], 42_000);
+        assert_eq!(body["usage"]["context_window_tokens"], 200_000);
+
+        // Peer cannot change model or mode.
+        let (status, body) = send(
+            &state,
+            "POST",
+            "/api/v1/sessions/acp-sess-3/acp/model",
+            PEER_TOKEN,
+            Some(json!({ "model": "model-beta" })),
+        );
+        assert_eq!(status, 403);
+        assert_eq!(body["code"], "owner_required");
+
+        let (status, body) = send(
+            &state,
+            "POST",
+            "/api/v1/sessions/acp-sess-3/acp/mode",
+            PEER_TOKEN,
+            Some(json!({ "mode": "auto", "confirm_escalation": true })),
+        );
+        assert_eq!(status, 403);
+        assert_eq!(body["code"], "owner_required");
+
+        // Unadvertised model, thinking_level, and mode are rejected with 400 before calling driver.
+        let (status, body) = send(
+            &state,
+            "POST",
+            "/api/v1/sessions/acp-sess-3/acp/model",
+            OWNER_TOKEN,
+            Some(json!({ "model": "retired-unadvertised-model" })),
+        );
+        assert_eq!(status, 400);
+        assert_eq!(body["code"], "unadvertised_model");
+
+        let (status, body) = send(
+            &state,
+            "POST",
+            "/api/v1/sessions/acp-sess-3/acp/model",
+            OWNER_TOKEN,
+            Some(json!({ "thinking_level": "extreme-unadvertised" })),
+        );
+        assert_eq!(status, 400);
+        assert_eq!(body["code"], "unadvertised_thinking_level");
+
+        let (status, body) = send(
+            &state,
+            "POST",
+            "/api/v1/sessions/acp-sess-3/acp/mode",
+            OWNER_TOKEN,
+            Some(json!({ "mode": "god-mode" })),
+        );
+        assert_eq!(status, 400);
+        assert_eq!(body["code"], "unadvertised_mode");
+
+        assert!(driver.recorded_model_calls.lock().unwrap().is_empty());
+        assert!(driver.recorded_thought_calls.lock().unwrap().is_empty());
+        assert!(driver.recorded_mode_calls.lock().unwrap().is_empty());
+
+        // Valid advertised model + thinking_level update succeeds and broadcasts acp.config_updated.
+        let (status, body) = send(
+            &state,
+            "POST",
+            "/api/v1/sessions/acp-sess-3/acp/model",
+            OWNER_TOKEN,
+            Some(json!({ "model": "model-beta", "thinking_level": "high" })),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body["config"]["model"]["current_value"], "model-beta");
+        assert_eq!(body["config"]["thought_level"]["current_value"], "high");
+        let frame = ws_rx.try_recv().expect("acp.config_updated ws frame");
+        assert_eq!(frame.event, crate::ws::ACP_EVENT_CONFIG_UPDATED);
+        assert_eq!(frame.data["config"]["model"]["current_value"], "model-beta");
+
+        // Escalating mode defaults confirm_escalation=false -> driver refuses -> 409 Conflict.
+        let (status, body) = send(
+            &state,
+            "POST",
+            "/api/v1/sessions/acp-sess-3/acp/mode",
+            OWNER_TOKEN,
+            Some(json!({ "mode": "auto" })),
+        );
+        assert_eq!(status, 409);
+        assert_eq!(body["code"], "escalation_confirmation_required");
+        assert_eq!(body["requires_escalation_confirmation"], true);
+        assert_eq!(
+            *driver.recorded_mode_calls.lock().unwrap(),
+            vec![("auto".to_string(), false)]
+        );
+
+        // Downgrading mode without confirm_escalation succeeds (non-escalating).
+        let (status, body) = send(
+            &state,
+            "POST",
+            "/api/v1/sessions/acp-sess-3/acp/mode",
+            OWNER_TOKEN,
+            Some(json!({ "mode": "plan" })),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body["config"]["mode"]["current_value"], "plan");
+        let _ = ws_rx.try_recv();
+
+        // Owner with explicit confirm_escalation=true succeeds and forwards allow_escalation=true.
+        let (status, body) = send(
+            &state,
+            "POST",
+            "/api/v1/sessions/acp-sess-3/acp/mode",
+            OWNER_TOKEN,
+            Some(json!({ "mode": "auto", "confirm_escalation": true })),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body["config"]["mode"]["current_value"], "auto");
+        assert_eq!(
+            driver.recorded_mode_calls.lock().unwrap().last().unwrap(),
+            &("auto".to_string(), true)
+        );
+        let frame = ws_rx.try_recv().expect("mode config_updated ws frame");
+        assert_eq!(frame.event, crate::ws::ACP_EVENT_CONFIG_UPDATED);
+        assert_eq!(frame.data["config"]["mode"]["current_value"], "auto");
+    }
+
+    #[test]
+    fn missing_session_returns_404_and_wrong_method_returns_405() {
+        let tmp = TempDir::new().unwrap();
+        let state = hub(&tmp);
+        let (status, body) = send(
+            &state,
+            "GET",
+            "/api/v1/sessions/missing/permissions",
+            OWNER_TOKEN,
+            None,
+        );
+        assert_eq!(status, 404);
+        assert_eq!(body["code"], "acp_session_not_found");
+
+        let (status, body) = send(
+            &state,
+            "GET",
+            "/api/v1/sessions/missing/acp/config",
+            OWNER_TOKEN,
+            None,
+        );
+        assert_eq!(status, 404);
+        assert_eq!(body["code"], "acp_session_not_found");
+
+        let (status, _) = send(
+            &state,
+            "POST",
+            "/api/v1/sessions/missing/permissions",
+            OWNER_TOKEN,
+            Some(json!({})),
+        );
+        assert_eq!(status, 405);
+    }
+
+    #[test]
+    fn production_admitted_is_always_false_when_reset_or_compact_unsupported_or_no_proof() {
+        let partial = InteractiveOperationSupport {
+            approvals: InteractiveOperationCapability::Supported,
+            interrupt: InteractiveOperationCapability::Supported,
+            reset: InteractiveOperationCapability::Unsupported,
+            compact: InteractiveOperationCapability::Unsupported,
+            thread_identity: InteractiveOperationCapability::Supported,
+            usage: InteractiveOperationCapability::Unproven,
+        };
+        assert!(!acp_production_admitted(Some(&partial), None));
+
+        let all_supported = InteractiveOperationSupport {
+            approvals: InteractiveOperationCapability::Supported,
+            interrupt: InteractiveOperationCapability::Supported,
+            reset: InteractiveOperationCapability::Supported,
+            compact: InteractiveOperationCapability::Supported,
+            thread_identity: InteractiveOperationCapability::Supported,
+            usage: InteractiveOperationCapability::Supported,
+        };
+        // Even if all 6 ops are advertised Supported, without a verified AcpProfileProofRecord
+        // production admission remains false.
+        assert!(!acp_production_admitted(Some(&all_supported), None));
+        assert!(!acp_production_admitted(None, None));
+    }
+
+    #[test]
+    fn model_and_thought_permission_refused_returns_403_not_409() {
+        let tmp = TempDir::new().unwrap();
+        let state = hub(&tmp);
+        let driver = FakeAcpDriver::new("acp-sess-refuse");
+        let _guard = TestAcpDrivers::install([(
+            "acp-sess-refuse".into(),
+            driver.clone() as Arc<dyn InteractiveSessionDriver>,
+        )]);
+
+        *driver.refuse_model_reason.lock().unwrap() = Some("model change refused by policy".into());
+        let (status, body) = send(
+            &state,
+            "POST",
+            "/api/v1/sessions/acp-sess-refuse/acp/model",
+            OWNER_TOKEN,
+            Some(json!({ "model": "model-beta" })),
+        );
+        assert_eq!(status, 403);
+        assert_eq!(body["code"], "permission_refused");
+        assert!(body.get("requires_escalation_confirmation").is_none());
+
+        *driver.refuse_model_reason.lock().unwrap() = None;
+        *driver.refuse_thought_reason.lock().unwrap() =
+            Some("thought level change refused by policy".into());
+        let (status, body) = send(
+            &state,
+            "POST",
+            "/api/v1/sessions/acp-sess-refuse/acp/model",
+            OWNER_TOKEN,
+            Some(json!({ "thinking_level": "high" })),
+        );
+        assert_eq!(status, 403);
+        assert_eq!(body["code"], "permission_refused");
+        assert!(body.get("requires_escalation_confirmation").is_none());
+
+        // Mode refusal when confirm_escalation is already true also returns 403 permission_refused.
+        *driver.refuse_mode_always_reason.lock().unwrap() =
+            Some("mode permanently refused by policy".into());
+        let (status, body) = send(
+            &state,
+            "POST",
+            "/api/v1/sessions/acp-sess-refuse/acp/mode",
+            OWNER_TOKEN,
+            Some(json!({ "mode": "auto", "confirm_escalation": true })),
+        );
+        assert_eq!(status, 403);
+        assert_eq!(body["code"], "permission_refused");
+    }
+
+    #[test]
+    fn permission_rejected_while_still_pending_returns_503_without_ws_broadcast() {
+        let tmp = TempDir::new().unwrap();
+        let state = hub(&tmp);
+        let mut ws_rx = state.subscribe();
+        let driver = FakeAcpDriver::new("acp-sess-rej-pending");
+        *driver.remove_permission_on_reject.lock().unwrap() = false;
+        *driver.respond_outcome.lock().unwrap() = TurnDeliveryOutcome::Rejected {
+            reason: "driver bridge temporarily unavailable".into(),
+        };
+        let _guard = TestAcpDrivers::install([(
+            "acp-sess-rej-pending".into(),
+            driver.clone() as Arc<dyn InteractiveSessionDriver>,
+        )]);
+
+        let (status, body) = send(
+            &state,
+            "POST",
+            "/api/v1/sessions/acp-sess-rej-pending/permissions/perm-1/respond",
+            OWNER_TOKEN,
+            Some(json!({ "decision": "allow_once" })),
+        );
+        assert_eq!(status, 503);
+        assert_eq!(body["code"], "driver_unavailable");
+        assert_eq!(body["error"], "driver bridge temporarily unavailable");
+        assert!(
+            ws_rx.try_recv().is_err(),
+            "rejected respond while permission remains pending must not broadcast acp.permission_resolved"
+        );
+        assert!(
+            driver
+                .pending_permissions()
+                .iter()
+                .any(|p| p.request.request_id == "perm-1"),
+            "permission must remain pending for operator retry"
+        );
+    }
+
+    #[test]
+    fn permission_rejected_when_gone_returns_200_cancelled_or_expired_without_ws_broadcast() {
+        let tmp = TempDir::new().unwrap();
+        let state = hub(&tmp);
+        let mut ws_rx = state.subscribe();
+        let driver = FakeAcpDriver::new("acp-sess-rej-gone");
+        *driver.remove_permission_on_reject.lock().unwrap() = true;
+        *driver.respond_outcome.lock().unwrap() = TurnDeliveryOutcome::Rejected {
+            reason: "permission prompt already answered".into(),
+        };
+        let _guard = TestAcpDrivers::install([(
+            "acp-sess-rej-gone".into(),
+            driver.clone() as Arc<dyn InteractiveSessionDriver>,
+        )]);
+
+        let (status, body) = send(
+            &state,
+            "POST",
+            "/api/v1/sessions/acp-sess-rej-gone/permissions/perm-1/respond",
+            OWNER_TOKEN,
+            Some(json!({ "decision": "deny" })),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body["session_id"], "acp-sess-rej-gone");
+        assert_eq!(body["permission_id"], "perm-1");
+        assert_eq!(body["outcome"], "cancelled_or_expired");
+        assert_eq!(body["detail"], "permission prompt already answered");
+        assert!(
+            ws_rx.try_recv().is_err(),
+            "rejected respond when permission is gone must not broadcast acp.permission_resolved"
+        );
+        assert!(driver.pending_permissions().is_empty());
+    }
+
+    #[test]
+    fn acp_config_preserves_unmeasured_context_distinct_from_zero_and_forwards_cached_write_tokens()
+    {
+        let tmp = TempDir::new().unwrap();
+        let state = hub(&tmp);
+        let driver = FakeAcpDriver::new("acp-sess-usage");
+        *driver.usage.lock().unwrap() = Some(InteractiveUsageSnapshot {
+            used_tokens: None,
+            context_window_tokens: None,
+            input_tokens: Some(2_000),
+            output_tokens: Some(500),
+            cached_read_tokens: Some(300),
+            cached_write_tokens: Some(900),
+            thought_tokens: None,
+            total_tokens: Some(2_500),
+        });
+        let _guard = TestAcpDrivers::install([(
+            "acp-sess-usage".into(),
+            driver.clone() as Arc<dyn InteractiveSessionDriver>,
+        )]);
+
+        let (status, body) = send(
+            &state,
+            "GET",
+            "/api/v1/sessions/acp-sess-usage/acp/config",
+            PEER_TOKEN,
+            None,
+        );
+        assert_eq!(status, 200);
+        assert!(body["usage"].get("used_tokens").is_none());
+        assert!(body["usage"].get("context_window_tokens").is_none());
+        assert_eq!(body["usage"]["cached_write_tokens"], 900);
+        assert_eq!(body["usage"]["total_tokens"], 2_500);
+
+        *driver.usage.lock().unwrap() = Some(InteractiveUsageSnapshot {
+            used_tokens: Some(0),
+            context_window_tokens: Some(200_000),
+            input_tokens: Some(0),
+            output_tokens: Some(0),
+            cached_read_tokens: None,
+            cached_write_tokens: Some(0),
+            thought_tokens: None,
+            total_tokens: Some(0),
+        });
+        let (status, body) = send(
+            &state,
+            "GET",
+            "/api/v1/sessions/acp-sess-usage/acp/config",
+            PEER_TOKEN,
+            None,
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body["usage"]["used_tokens"], 0);
+        assert_eq!(body["usage"]["context_window_tokens"], 200_000);
+        assert_eq!(body["usage"]["cached_write_tokens"], 0);
+    }
+}
