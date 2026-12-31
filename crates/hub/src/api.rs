@@ -6172,9 +6172,8 @@ fn handle_dynamic_api_routes(
         let edit = segments.len() == 6 && matches!(method, "PATCH" | "PUT");
         let delete = segments.len() == 6 && method == "DELETE";
         let session_id = percent_decode(segments[3]);
-        if (send_now || edit || delete) && acp::is_managed_route(state, &session_id) {
-            // These verbs offer Native queue semantics. A managed item retains its
-            // original binding and Wire deduplication receipt until reconciliation.
+        if (send_now || edit) && acp::is_managed_route(state, &session_id) {
+            // Managed prompts keep their original content and FIFO position.
             let operation = if send_now {
                 "send_now"
             } else {
@@ -8970,6 +8969,21 @@ fn handle_delete_queued_prompt(
     raw_session_id: &str,
     prompt_id: &str,
 ) -> HttpResponse {
+    if state
+        .find_queued_prompt(raw_session_id, raw_session_id, None, prompt_id)
+        .is_some_and(|item| item.session_id == raw_session_id && item.acp_binding.is_some())
+    {
+        if !authority.is_owner() {
+            return HttpResponse::json(
+                403,
+                json!({ "error": "only the owner may cancel an ACP prompt" }),
+            );
+        }
+        return acp::cancel_pending_prompt(state, raw_session_id, prompt_id);
+    }
+    if acp::is_managed_route(state, raw_session_id) {
+        return acp::legacy_control_refused("queue_mutation");
+    }
     let raw_antigravity = fl_wire::identity::parse_hosted_identity(raw_session_id)
         .is_ok_and(|(vendor, _)| vendor == ANTIGRAVITY_VENDOR);
     let (canonical_id, target_persona, codex_legacy) = if raw_antigravity {

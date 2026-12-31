@@ -186,6 +186,54 @@ pub(super) fn queue_view(state: &HubState, record: &HostedSessionRecord) -> Http
     )
 }
 
+pub(super) fn cancel_pending_prompt(state: &HubState, id: &str, prompt_id: &str) -> HttpResponse {
+    let Some((item, queue)) = state.remove_queued_prompt(id, prompt_id) else {
+        if !state.queue_available() {
+            return queue_unavailable(id);
+        }
+        return operator_prompt_refusal(
+            id,
+            409,
+            "acp_prompt_not_cancellable",
+            "Only unclaimed ACP prompts awaiting delivery can be cancelled.",
+        );
+    };
+    let in_flight_unconfirmed = queue
+        .iter()
+        .any(|item| item.delivery_state == QueuedDeliveryState::Unconfirmed);
+    let is_busy = in_flight_unconfirmed
+        || state.acp_driver(id).is_none_or(|driver| {
+            !matches!(
+                driver.observe(&driver.binding(), Duration::from_millis(250)),
+                Ok(AdapterReadiness::ReadyIdle)
+            )
+        });
+    state.broadcast(
+        "session",
+        "queue_updated",
+        json!({
+            "session_id": id,
+            "persona": item.persona,
+            "queue": queue,
+            "is_busy": is_busy,
+            "in_flight_unconfirmed": in_flight_unconfirmed,
+        }),
+    );
+    state.schedule_acp_queue_drain(id);
+    HttpResponse::json(
+        200,
+        json!({
+            "session_id": id,
+            "status": "cancelled",
+            "prompt_id": prompt_id,
+            "queue": queue,
+            "queue_epoch": state.queue_epoch,
+            "is_busy": is_busy,
+            "in_flight_unconfirmed": in_flight_unconfirmed,
+        }),
+    )
+}
+
 pub(super) fn unavailable(id: &str) -> HttpResponse {
     operator_prompt_refusal(
         id,
@@ -257,17 +305,16 @@ pub(super) fn interrupt(
         );
     };
     let binding = driver.binding();
-    let owned = with_owned_binding(state, id, |_, active| {
+    let Some(outcome) = with_owned_binding(state, id, |_, active| {
         (*active == binding
             && state
                 .acp_driver(id)
                 .is_some_and(|current| Arc::ptr_eq(&current, &driver)))
-        .then_some(())
-    });
-    if owned.is_none() {
+        .then(|| driver.interrupt(&binding, &turn_id, Duration::from_secs(5)))
+    }) else {
         return unavailable(id);
-    }
-    match driver.interrupt(&binding, &turn_id, Duration::from_secs(5)) {
+    };
+    match outcome {
         TurnDeliveryOutcome::Accepted { .. } => {
             let data = json!({
                 "session_id": id,
@@ -341,12 +388,12 @@ impl WireIngress {
     }
 }
 
-/// Recheck the durable owner and route under shared registry authority. Neither
-/// admission path holds authority across a driver operation.
+/// Recheck the durable owner and route and retain shared authority for the operation.
+/// The callback runs with the Store released.
 fn with_owned_binding<T>(
     state: &HubState,
     session_id: &str,
-    admit: impl FnOnce(&HostedSessionRecord, &AdapterIdentityBinding) -> Option<T>,
+    operation: impl FnOnce(&HostedSessionRecord, &AdapterIdentityBinding) -> Option<T>,
 ) -> Option<T> {
     let store = state.open_store().ok()?;
     let _authority = RegistryAuthorityGuard::acquire(&store, false).ok()?;
@@ -368,7 +415,8 @@ fn with_owned_binding<T>(
     if binding.agent_id != agent.id.as_str() || !route.explicit || route.route != expected {
         return None;
     }
-    admit(&record, &binding)
+    drop(store);
+    operation(&record, &binding)
 }
 
 pub(super) fn enqueue_operator(
@@ -444,12 +492,16 @@ mod tests {
     use fl_core::ferrowire::{MessageKind, MessageUrgency, SendWireArgs, WireAddress};
     use fl_core::store::MessageStore;
     use fl_core::vendor_adapter::Adapter;
+    use fl_store::registry_authority::RegistryAuthorityGuard;
     use fl_wire::dispatcher::dispatch_to_route_with_status;
     use serde_json::{Value, json};
 
     use super::{HubState, RouteTable, VendorRoute, WireIngress};
     use crate::acp_sessions::tests::FakeFactory;
-    use crate::api::{HttpRequest, HttpResponse, handle_http_request};
+    use crate::api::{
+        HttpRequest, HttpResponse, HubAuthority, handle_delete_queued_prompt, handle_http_request,
+    };
+    use crate::{DirectPromptInput, QueuedDeliveryState};
 
     const SETTINGS: &str = "/api/v1/settings";
     const SESSIONS: &str = "/api/v1/sessions";
@@ -535,6 +587,126 @@ mod tests {
             legacy.session_protocol,
             fl_core::SessionProtocolKind::Native
         );
+    }
+
+    #[tokio::test]
+    async fn interrupt_holds_assignment_authority_through_driver_call() {
+        let (home, state, factory) = fixture();
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        let response = spin_up(&state, &home, factory.vendor_id());
+        assert!(
+            matches!(response.status, 200 | 201),
+            "{:?}",
+            response.json_value()
+        );
+        let hosted_id = format!("{}:acp-test", factory.vendor_id());
+        let (path, backend) = {
+            let store = state.open_store().unwrap();
+            (store.registry_path().unwrap(), store.kind())
+        };
+        *factory.interrupt_registry_probe.lock().unwrap() = Some((path.clone(), backend));
+        *factory.active_turn.lock().unwrap() = Some("active-turn".into());
+
+        check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/interrupt"),
+                None,
+            ),
+            200,
+        );
+        assert!(factory.interrupt_registry_probe.lock().unwrap().is_none());
+        assert!(RegistryAuthorityGuard::acquire_for_bound_file(path, backend, true).is_ok());
+    }
+
+    #[tokio::test]
+    async fn owner_can_cancel_only_exact_unsent_acp_items_without_forgetting_wire_receipts() {
+        let (home, state, factory) = fixture();
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        let response = spin_up(&state, &home, factory.vendor_id());
+        assert!(
+            matches!(response.status, 200 | 201),
+            "{:?}",
+            response.json_value()
+        );
+        let hosted_id = format!("{}:acp-test", factory.vendor_id());
+        let binding = state.acp_driver(&hosted_id).unwrap().binding();
+        let wire_id = format!("urn:uuid:{}", uuid::Uuid::now_v7());
+        let input = || DirectPromptInput {
+            queue_target: None,
+            claude_terminal: false,
+            claude_binding: None,
+            intended_vendor: None,
+            intended_codex_thread_id: None,
+            codex_registration: None,
+            persona: Some("acp-test".into()),
+            prompt: "Wire prompt".into(),
+            effective_body: "Wire prompt".into(),
+            by: "same-peer".into(),
+            attachments: Vec::new(),
+        };
+        let (item, _) = state
+            .enqueue_acp_prompt(&hosted_id, &binding, input(), Some(&wire_id))
+            .ok()
+            .flatten()
+            .expect("Wire prompt admission");
+        let canonical = format!("{SESSIONS}/{hosted_id}/queue/{}", item.id);
+        let alias = format!("{SESSIONS}/acp-test/queue/{}", item.id);
+        assert_eq!(request(&state, "DELETE", &alias, None).status, 409);
+        let peer = HubAuthority::Peer {
+            agent: Some("same-peer".into()),
+        };
+        assert_eq!(
+            handle_delete_queued_prompt(&state, &peer, &hosted_id, &item.id).status,
+            403
+        );
+
+        for status in [
+            QueuedDeliveryState::Sending,
+            QueuedDeliveryState::Unconfirmed,
+        ] {
+            state
+                .prompt_queues
+                .lock()
+                .unwrap()
+                .queues
+                .get_mut(&hosted_id)
+                .unwrap()[0]
+                .delivery_state = status;
+            assert_eq!(request(&state, "DELETE", &canonical, None).status, 409);
+            assert_eq!(state.session_queue(&hosted_id)[0].delivery_state, status);
+        }
+        {
+            let mut queue = state.prompt_queues.lock().unwrap();
+            queue.queues.get_mut(&hosted_id).unwrap()[0].delivery_state =
+                QueuedDeliveryState::Pending;
+            queue.active_queue_sends.insert(hosted_id.clone());
+        }
+        assert_eq!(request(&state, "DELETE", &canonical, None).status, 409);
+        state
+            .prompt_queues
+            .lock()
+            .unwrap()
+            .active_queue_sends
+            .remove(&hosted_id);
+        assert_eq!(
+            check(request(&state, "DELETE", &canonical, None), 200)["status"],
+            "cancelled"
+        );
+        assert!(state.session_queue(&hosted_id).is_empty());
+        assert!(matches!(
+            state.enqueue_acp_prompt(&hosted_id, &binding, input(), Some(&wire_id)),
+            Ok(None)
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

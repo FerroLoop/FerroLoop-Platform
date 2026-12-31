@@ -2999,8 +2999,9 @@ impl HubState {
         let pos = queue.iter().position(|item| {
             item.id == prompt_id
                 && item.delivery_state != QueuedDeliveryState::Sending
-                && !(item.acp_binding.is_some()
-                    && item.delivery_state == QueuedDeliveryState::Unconfirmed)
+                && (item.acp_binding.is_none()
+                    || (item.session_id == session_key
+                        && item.delivery_state == QueuedDeliveryState::Pending))
         })?;
         let item = queue.remove(pos);
         let remaining = queue.clone();
@@ -17058,6 +17059,7 @@ default_target = "connector:parity:get_thing"
             "attachment_retention_days": 7,
             "artifacts_dir": null,
             "project_artifacts_dirs": {},
+            "acp_opt_in": false,
             "home_dir": tmp.path().display().to_string(),
             "default_artifacts_dir": tmp.path().join("artifacts").display().to_string(),
             "effective_artifacts_dir": tmp.path().join("artifacts").display().to_string(),

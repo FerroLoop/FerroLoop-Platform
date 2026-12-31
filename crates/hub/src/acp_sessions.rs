@@ -410,6 +410,7 @@ pub(crate) mod tests {
         readiness: Arc<Mutex<Option<AdapterReadiness>>>,
         config_store: Option<PathBuf>,
         pub(crate) interrupts: Arc<Mutex<Vec<String>>>,
+        pub(crate) interrupt_registry_probe: Arc<Mutex<Option<(PathBuf, fl_store::BackendKind)>>>,
     }
 
     impl Adapter for FakeFactory {
@@ -432,6 +433,7 @@ pub(crate) mod tests {
                 readiness: self.readiness.clone(),
                 config_store: self.config_store.clone(),
                 interrupts: self.interrupts.clone(),
+                interrupt_registry_probe: self.interrupt_registry_probe.clone(),
             }))
         }
 
@@ -460,6 +462,7 @@ pub(crate) mod tests {
         readiness: Arc<Mutex<Option<AdapterReadiness>>>,
         config_store: Option<PathBuf>,
         interrupts: Arc<Mutex<Vec<String>>>,
+        interrupt_registry_probe: Arc<Mutex<Option<(PathBuf, fl_store::BackendKind)>>>,
     }
 
     impl Adapter for FakeDriver {
@@ -509,6 +512,16 @@ pub(crate) mod tests {
                 return TurnDeliveryOutcome::Rejected {
                     reason: "stale test turn".into(),
                 };
+            }
+            if let Some((path, backend)) = self.interrupt_registry_probe.lock().unwrap().take() {
+                use fl_store::registry_authority::{
+                    RegistryAuthorityError, RegistryAuthorityGuard,
+                };
+
+                assert!(matches!(
+                    RegistryAuthorityGuard::acquire_for_bound_file(path, backend, true),
+                    Err(RegistryAuthorityError::Busy)
+                ));
             }
             self.interrupts.lock().unwrap().push(turn_id.into());
             TurnDeliveryOutcome::Accepted {

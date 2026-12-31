@@ -676,6 +676,7 @@ mod tests {
                 "attachment_retention_days": 7,
                 "artifacts_dir": null,
                 "project_artifacts_dirs": {},
+                "acp_opt_in": false,
             })
         );
     }
