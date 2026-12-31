@@ -1,5 +1,5 @@
 //! Hub-owned live handles for explicitly selected ACP sessions.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -8,7 +8,7 @@ use fl_core::permissions::{LaunchPermission, SandboxChoice};
 use fl_core::vendor_adapter::{
     AdapterIdentityBinding, AdapterReadiness, AttachOrResumeRequest, InteractiveLaunchRequest,
     InteractiveResumeMode, InteractiveResumeRequest, InteractiveSessionDriver,
-    InteractiveSessionFactory,
+    InteractiveSessionFactory, InteractiveUsageSnapshot,
 };
 use fl_core::{AcpOptInDecision, AcpProfileProofRecord, SessionProtocolKind, evaluate_acp_opt_in};
 
@@ -31,6 +31,21 @@ pub(crate) struct AcpSessions {
 struct LiveDriver {
     driver: Arc<dyn InteractiveSessionDriver>,
     closing: bool,
+    announced_permission_ids: BTreeSet<String>,
+    last_broadcast_usage: Option<InteractiveUsageSnapshot>,
+    event_sync_lock: Arc<Mutex<()>>,
+}
+
+impl LiveDriver {
+    fn new(driver: Arc<dyn InteractiveSessionDriver>, closing: bool) -> Self {
+        Self {
+            driver,
+            closing,
+            announced_permission_ids: BTreeSet::new(),
+            last_broadcast_usage: None,
+            event_sync_lock: Arc::new(Mutex::new(())),
+        }
+    }
 }
 
 impl HubState {
@@ -117,14 +132,88 @@ impl HubState {
                 "ACP driver is already installed",
             ));
         }
-        drivers.insert(
-            record.session_id.clone(),
-            LiveDriver {
-                driver,
-                closing: false,
-            },
-        );
+        drivers.insert(record.session_id.clone(), LiveDriver::new(driver, false));
         Ok(())
+    }
+
+    /// Synchronize live ACP driver state (newly appeared pending permissions and changed usage
+    /// snapshots) into `/ws/v1` broadcasts. Driver snapshots and WS broadcasts run outside the
+    /// `acp_sessions.drivers` mutex; a per-driver sync lock serializes concurrent observers so
+    /// stale snapshots cannot re-announce resolved permissions or emit out-of-order usage.
+    pub(crate) fn sync_acp_driver_events(
+        &self,
+        session_id: &str,
+        driver: &Arc<dyn InteractiveSessionDriver>,
+    ) {
+        let Some(event_sync_lock) = ({
+            let drivers = self
+                .acp_sessions
+                .drivers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            drivers
+                .get(session_id)
+                .filter(|entry| !entry.closing && Arc::ptr_eq(&entry.driver, driver))
+                .map(|entry| Arc::clone(&entry.event_sync_lock))
+        }) else {
+            return;
+        };
+
+        let _sync_guard = event_sync_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        let pending = driver.pending_permissions();
+        let usage = driver.usage_snapshot();
+
+        let (new_permissions, updated_usage) = {
+            let mut drivers = self
+                .acp_sessions
+                .drivers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(entry) = drivers.get_mut(session_id) else {
+                return;
+            };
+            if entry.closing || !Arc::ptr_eq(&entry.driver, driver) {
+                return;
+            }
+
+            let current_ids: BTreeSet<&str> = pending
+                .iter()
+                .map(|perm| perm.request.request_id.as_str())
+                .collect();
+            entry
+                .announced_permission_ids
+                .retain(|id| current_ids.contains(id.as_str()));
+
+            let mut new_permissions = Vec::new();
+            for perm in pending {
+                if entry
+                    .announced_permission_ids
+                    .insert(perm.request.request_id.clone())
+                {
+                    new_permissions.push(perm);
+                }
+            }
+
+            let updated_usage = match usage {
+                Some(snapshot) if entry.last_broadcast_usage.as_ref() != Some(&snapshot) => {
+                    entry.last_broadcast_usage = Some(snapshot.clone());
+                    Some(snapshot)
+                }
+                _ => None,
+            };
+
+            (new_permissions, updated_usage)
+        };
+
+        for perm in new_permissions {
+            crate::ws::broadcast_acp_permission_requested(self, session_id, perm);
+        }
+        if let Some(usage) = updated_usage {
+            crate::ws::broadcast_acp_usage_updated(self, session_id, usage);
+        }
     }
 
     /// Keep a failed activation's exact handle quarantined if shutdown could not be proved.
@@ -140,10 +229,7 @@ impl HubState {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .entry(record.session_id.clone())
-                    .or_insert(LiveDriver {
-                        driver,
-                        closing: true,
-                    });
+                    .or_insert_with(|| LiveDriver::new(driver, true));
             }
             return Err(error);
         }

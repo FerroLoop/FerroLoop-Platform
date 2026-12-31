@@ -11638,6 +11638,22 @@ pub(crate) fn handle_post_session_model_with(
             json!({ "error": "only Owner authority may change a session's model" }),
         );
     }
+    let snap = load_discovery_snapshot(state);
+    if let Some(record) = acp::target(&snap.acp_records, session_id) {
+        let Some(driver) = acp::active_driver(state, record) else {
+            return acp::unavailable(&record.session_id);
+        };
+        return crate::acp_controls_api::handle_post_acp_model_for_driver(
+            state,
+            authority,
+            &record.session_id,
+            driver.as_ref(),
+            req,
+        );
+    }
+    if acp::is_managed_route(state, session_id) {
+        return acp::legacy_control_refused("model");
+    }
     let body = match json_object_body(req) {
         Ok(body) => body,
         Err(resp) => return resp,
@@ -11680,12 +11696,6 @@ pub(crate) fn handle_post_session_model_with(
             })
     };
 
-    let snap = load_discovery_snapshot(state);
-    if acp::target(&snap.acp_records, session_id).is_some()
-        || acp::is_managed_route(state, session_id)
-    {
-        return acp::legacy_control_refused("model");
-    }
     // Only `id`, `persona` and `adapter` are read, so skip model discovery.
     let sessions = lookup_sessions(&snap, state.route_files());
     let trimmed = session_id.trim();

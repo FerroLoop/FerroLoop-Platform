@@ -14,7 +14,8 @@ use fl_core::vendor_adapter::{
 use fl_store::registry_authority::RegistryAuthorityGuard;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 const OBSERVE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -22,6 +23,7 @@ const OBSERVE_TIMEOUT: Duration = Duration::from_secs(1);
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const RECONCILE_TIMEOUT: Duration = Duration::from_secs(5);
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
+const EVENT_SYNC_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Wire can retry after losing a durable enqueue response, including after a Hub restart.
 /// Keep the receipts in the same image as the queue and refuse new Wire IDs at the bound.
@@ -485,6 +487,59 @@ impl HubState {
     }
 }
 
+struct AcpEventWatcherGuard {
+    stopped: Arc<AtomicBool>,
+    signal: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AcpEventWatcherGuard {
+    fn start(
+        state: HubState,
+        session_id: String,
+        driver: Arc<dyn InteractiveSessionDriver>,
+    ) -> Self {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let thread_stopped = Arc::clone(&stopped);
+        let thread_signal = Arc::clone(&signal);
+        let handle = std::thread::Builder::new()
+            .name("hub-acp-events".into())
+            .spawn(move || {
+                let (lock, cvar) = &*thread_signal;
+                while !thread_stopped.load(Ordering::Acquire) {
+                    state.sync_acp_driver_events(&session_id, &driver);
+                    let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    if *guard || thread_stopped.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = cvar.wait_timeout(guard, EVENT_SYNC_POLL_INTERVAL);
+                }
+            })
+            .ok();
+        Self {
+            stopped,
+            signal,
+            handle,
+        }
+    }
+}
+
+impl Drop for AcpEventWatcherGuard {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.signal;
+        {
+            let mut done = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            *done = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 struct AcpDrainClaim {
     state: HubState,
     item: QueuedOperatorPrompt,
@@ -506,7 +561,7 @@ impl AcpDrainClaim {
         };
         // The per-session claim still fences driver replacement and the next prompt.
         drop(authority);
-        self.execute(driver.as_ref(), request, is_current);
+        self.execute_driver(driver.as_ref(), Some(&driver), request, is_current);
     }
 
     fn dispatch_authority(
@@ -548,9 +603,20 @@ impl AcpDrainClaim {
         Some(request)
     }
 
+    #[cfg(test)]
     fn execute(
         &self,
         driver: &dyn InteractiveSessionDriver,
+        request: TurnRequest<'_>,
+        is_current: impl Fn() -> bool,
+    ) {
+        self.execute_driver(driver, None, request, is_current);
+    }
+
+    fn execute_driver(
+        &self,
+        driver: &dyn InteractiveSessionDriver,
+        live_driver: Option<&Arc<dyn InteractiveSessionDriver>>,
         request: TurnRequest<'_>,
         is_current: impl Fn() -> bool,
     ) {
@@ -562,11 +628,22 @@ impl AcpDrainClaim {
         }
         let outcome = match self.item.delivery_state {
             QueuedDeliveryState::Pending => {
+                let _watcher = live_driver.map(|live| {
+                    AcpEventWatcherGuard::start(
+                        self.state.clone(),
+                        self.item.session_id.clone(),
+                        Arc::clone(live),
+                    )
+                });
                 driver.deliver(request, &self.item.effective_body, PROMPT_TIMEOUT)
             }
             QueuedDeliveryState::Unconfirmed => driver.reconcile(request, RECONCILE_TIMEOUT),
             _ => return,
         };
+        if let Some(live) = live_driver {
+            self.state
+                .sync_acp_driver_events(&self.item.session_id, live);
+        }
         self.settle(outcome);
     }
 

@@ -24,7 +24,7 @@ use crate::{
     SavedPromptAttachment,
 };
 
-pub(super) fn target<'a>(
+pub(crate) fn target<'a>(
     records: &'a [HostedSessionRecord],
     raw: &str,
 ) -> Option<&'a HostedSessionRecord> {
@@ -66,7 +66,7 @@ pub(super) fn is_managed_route(state: &HubState, raw: &str) -> bool {
         })
 }
 
-pub(super) fn active_driver(
+pub(crate) fn active_driver(
     state: &HubState,
     record: &HostedSessionRecord,
 ) -> Option<Arc<dyn InteractiveSessionDriver>> {
@@ -99,13 +99,22 @@ pub(super) fn sessions_view(
         item["acp_generation"] = Value::Null;
         item["acp_production_admitted"] = json!(false);
         item["operation_support"] = Value::Null;
+        item["acp_operation_support"] = Value::Null;
         item["acp_config"] = Value::Null;
         item["acp_usage"] = Value::Null;
         item["pending_permissions_count"] = json!(0);
+        item["acp_pending_permissions"] = json!([]);
         sessions.push(item);
     }
     for record in records {
         let live = active_driver(state, record);
+        if let Some(driver) = live.as_ref() {
+            state.sync_acp_driver_events(&record.session_id, driver);
+        }
+        let operation_support = live.as_ref().map(|driver| driver.operation_support());
+        let pending_permissions = live
+            .as_ref()
+            .map_or_else(Vec::new, |driver| driver.pending_permissions());
         sessions.push(json!({
             "id": record.session_id,
             "source": if live.is_some() { "route" } else { "hosted" },
@@ -120,10 +129,12 @@ pub(super) fn sessions_view(
             "acp_session_id": record.acp_session_id,
             "acp_generation": record.acp_generation,
             "acp_production_admitted": production_admitted(None, None),
-            "operation_support": live.as_ref().map(|driver| driver.operation_support()),
+            "operation_support": operation_support,
+            "acp_operation_support": operation_support,
             "acp_config": live.as_ref().map(|driver| driver.config()),
             "acp_usage": live.as_ref().and_then(|driver| driver.usage_snapshot()),
-            "pending_permissions_count": live.as_ref().map_or(0, |driver| driver.pending_permissions().len()),
+            "pending_permissions_count": pending_permissions.len(),
+            "acp_pending_permissions": pending_permissions,
         }));
     }
     sessions
@@ -529,7 +540,7 @@ mod tests {
     use fl_core::At;
     use fl_core::ferrowire::{MessageKind, MessageUrgency, SendWireArgs, WireAddress};
     use fl_core::store::MessageStore;
-    use fl_core::vendor_adapter::Adapter;
+    use fl_core::vendor_adapter::{Adapter, InteractiveSessionDriver};
     use fl_store::registry_authority::RegistryAuthorityGuard;
     use fl_wire::dispatcher::dispatch_to_route_with_status;
     use serde_json::{Value, json};
@@ -1410,8 +1421,10 @@ mod tests {
         assert!(row["acp_generation"].as_u64().is_some());
         assert_eq!(row["acp_production_admitted"], false);
         assert!(row["operation_support"].is_object());
+        assert_eq!(row["acp_operation_support"], row["operation_support"]);
         assert!(row["acp_config"].is_object());
         assert_eq!(row["pending_permissions_count"], 0);
+        assert_eq!(row["acp_pending_permissions"], json!([]));
 
         let routes = RouteTable::read_writer_file(&state.route_files().primary())
             .unwrap()
@@ -1533,5 +1546,899 @@ mod tests {
             assert_eq!(result["operation"], operation);
         }
         assert_eq!(factory.launches.lock().unwrap().len(), 1);
+    }
+
+    #[derive(Debug)]
+    struct InteractiveControlDriver {
+        vendor: &'static str,
+        binding: fl_core::vendor_adapter::AdapterIdentityBinding,
+        config: std::sync::Mutex<fl_core::vendor_adapter::InteractiveSessionConfig>,
+        permissions: std::sync::Mutex<Vec<fl_core::vendor_adapter::InteractivePendingPermission>>,
+        usage: std::sync::Mutex<Option<fl_core::vendor_adapter::InteractiveUsageSnapshot>>,
+        readiness: std::sync::Mutex<fl_core::vendor_adapter::AdapterReadiness>,
+        approval_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        approval_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        post_approval_usage:
+            std::sync::Mutex<Option<fl_core::vendor_adapter::InteractiveUsageSnapshot>>,
+    }
+
+    impl InteractiveControlDriver {
+        fn new(
+            vendor: &'static str,
+            binding: fl_core::vendor_adapter::AdapterIdentityBinding,
+            initial_permission: bool,
+            block_for_approval: bool,
+        ) -> Arc<Self> {
+            use fl_core::vendor_adapter::{
+                InteractiveConfigAxis, InteractiveConfigOption, InteractivePendingPermission,
+                InteractiveSessionConfig, PermissionRequest,
+            };
+            let permissions = if initial_permission {
+                vec![InteractivePendingPermission {
+                    request: PermissionRequest {
+                        binding: binding.clone(),
+                        turn_id: "turn-init-1".into(),
+                        request_id: "perm-init-1".into(),
+                    },
+                    tool_call_id: "tc-init-1".into(),
+                    tool_name: Some("shell_exec".into()),
+                    title: Some("Run check".into()),
+                    allow_once_available: true,
+                    deny_available: true,
+                }]
+            } else {
+                Vec::new()
+            };
+            let (approval_tx, approval_rx) = if block_for_approval {
+                let (tx, rx) = std::sync::mpsc::channel();
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
+            Arc::new(Self {
+                vendor,
+                binding,
+                config: std::sync::Mutex::new(InteractiveSessionConfig {
+                    model: Some(InteractiveConfigAxis {
+                        id: "model".into(),
+                        name: "Model".into(),
+                        current_value: "model-alpha".into(),
+                        options: vec![
+                            InteractiveConfigOption {
+                                value: "model-alpha".into(),
+                                name: "Model Alpha".into(),
+                                description: None,
+                            },
+                            InteractiveConfigOption {
+                                value: "model-beta".into(),
+                                name: "Model Beta".into(),
+                                description: None,
+                            },
+                        ],
+                    }),
+                    thought_level: Some(InteractiveConfigAxis {
+                        id: "thought_level".into(),
+                        name: "Thought Level".into(),
+                        current_value: "medium".into(),
+                        options: vec![
+                            InteractiveConfigOption {
+                                value: "low".into(),
+                                name: "Low".into(),
+                                description: None,
+                            },
+                            InteractiveConfigOption {
+                                value: "medium".into(),
+                                name: "Medium".into(),
+                                description: None,
+                            },
+                            InteractiveConfigOption {
+                                value: "high".into(),
+                                name: "High".into(),
+                                description: None,
+                            },
+                        ],
+                    }),
+                    mode: Some(InteractiveConfigAxis {
+                        id: "mode".into(),
+                        name: "Mode".into(),
+                        current_value: "default".into(),
+                        options: vec![
+                            InteractiveConfigOption {
+                                value: "plan".into(),
+                                name: "Plan".into(),
+                                description: None,
+                            },
+                            InteractiveConfigOption {
+                                value: "default".into(),
+                                name: "Default".into(),
+                                description: None,
+                            },
+                            InteractiveConfigOption {
+                                value: "auto".into(),
+                                name: "Auto".into(),
+                                description: None,
+                            },
+                        ],
+                    }),
+                    tier_name: Some("Standard".into()),
+                }),
+                permissions: std::sync::Mutex::new(permissions),
+                usage: std::sync::Mutex::new(None),
+                readiness: std::sync::Mutex::new(
+                    fl_core::vendor_adapter::AdapterReadiness::ReadyIdle,
+                ),
+                approval_tx: std::sync::Mutex::new(approval_tx),
+                approval_rx: std::sync::Mutex::new(approval_rx),
+                post_approval_usage: std::sync::Mutex::new(None),
+            })
+        }
+
+        fn support() -> fl_core::vendor_adapter::InteractiveOperationSupport {
+            use fl_core::vendor_adapter::InteractiveOperationCapability::{
+                Supported, Unproven, Unsupported,
+            };
+            fl_core::vendor_adapter::InteractiveOperationSupport {
+                approvals: Supported,
+                interrupt: Supported,
+                reset: Unsupported,
+                compact: Unsupported,
+                thread_identity: Supported,
+                usage: Unproven,
+            }
+        }
+    }
+
+    impl Adapter for InteractiveControlDriver {
+        fn vendor_id(&self) -> &'static str {
+            self.vendor
+        }
+    }
+
+    impl fl_core::vendor_adapter::SessionObserver for InteractiveControlDriver {
+        fn observe(
+            &self,
+            binding: &fl_core::vendor_adapter::AdapterIdentityBinding,
+            _: std::time::Duration,
+        ) -> Result<
+            fl_core::vendor_adapter::AdapterReadiness,
+            fl_core::vendor_adapter::VendorAdapterError,
+        > {
+            assert_eq!(binding, &self.binding);
+            Ok(*self.readiness.lock().unwrap())
+        }
+    }
+
+    impl fl_core::vendor_adapter::TurnDelivery for InteractiveControlDriver {
+        fn deliver(
+            &self,
+            _request: fl_core::vendor_adapter::TurnRequest<'_>,
+            _body: &str,
+            _timeout: std::time::Duration,
+        ) -> fl_core::vendor_adapter::TurnDeliveryOutcome {
+            if let Some(rx) = self.approval_rx.lock().unwrap().take() {
+                self.permissions.lock().unwrap().push(
+                    fl_core::vendor_adapter::InteractivePendingPermission {
+                        request: fl_core::vendor_adapter::PermissionRequest {
+                            binding: self.binding.clone(),
+                            turn_id: "turn-live-1".into(),
+                            request_id: "perm-live-1".into(),
+                        },
+                        tool_call_id: "tc-live-1".into(),
+                        tool_name: Some("shell_exec".into()),
+                        title: Some("Run verification".into()),
+                        allow_once_available: true,
+                        deny_available: true,
+                    },
+                );
+                let _ = rx.recv_timeout(std::time::Duration::from_secs(10));
+            }
+            if let Some(usage) = self.post_approval_usage.lock().unwrap().take() {
+                *self.usage.lock().unwrap() = Some(usage);
+            }
+            fl_core::vendor_adapter::TurnDeliveryOutcome::Accepted {
+                turn_id: Some("turn-live-1".into()),
+            }
+        }
+    }
+
+    impl fl_core::vendor_adapter::TurnReconciliation for InteractiveControlDriver {
+        fn reconcile(
+            &self,
+            _: fl_core::vendor_adapter::TurnRequest<'_>,
+            _: std::time::Duration,
+        ) -> fl_core::vendor_adapter::TurnDeliveryOutcome {
+            fl_core::vendor_adapter::TurnDeliveryOutcome::Accepted { turn_id: None }
+        }
+    }
+
+    impl fl_core::vendor_adapter::TurnInterrupt for InteractiveControlDriver {
+        fn interrupt(
+            &self,
+            _: &fl_core::vendor_adapter::AdapterIdentityBinding,
+            _: &str,
+            _: std::time::Duration,
+        ) -> fl_core::vendor_adapter::TurnDeliveryOutcome {
+            fl_core::vendor_adapter::TurnDeliveryOutcome::Accepted { turn_id: None }
+        }
+    }
+
+    impl fl_core::vendor_adapter::PermissionResponder for InteractiveControlDriver {
+        fn respond(
+            &self,
+            response: fl_core::vendor_adapter::PermissionResponse,
+            _: std::time::Duration,
+        ) -> fl_core::vendor_adapter::TurnDeliveryOutcome {
+            let req_id = response.request().request_id.clone();
+            self.permissions
+                .lock()
+                .unwrap()
+                .retain(|p| p.request.request_id != req_id);
+            if response.decision() == fl_core::vendor_adapter::PermissionDecision::AllowOnce
+                && let Some(tx) = self.approval_tx.lock().unwrap().take()
+            {
+                let _ = tx.send(());
+            }
+            fl_core::vendor_adapter::TurnDeliveryOutcome::Accepted {
+                turn_id: Some(response.request().turn_id.clone()),
+            }
+        }
+    }
+
+    impl fl_core::vendor_adapter::InteractiveSessionDriver for InteractiveControlDriver {
+        fn binding(&self) -> fl_core::vendor_adapter::AdapterIdentityBinding {
+            self.binding.clone()
+        }
+
+        fn vendor_session_id(&self) -> String {
+            self.binding.vendor_session_id.clone().unwrap_or_default()
+        }
+
+        fn active_turn_id(&self) -> Option<String> {
+            None
+        }
+
+        fn config(&self) -> fl_core::vendor_adapter::InteractiveSessionConfig {
+            self.config.lock().unwrap().clone()
+        }
+
+        fn set_model(
+            &self,
+            model: &str,
+            _: std::time::Duration,
+        ) -> Result<
+            fl_core::vendor_adapter::InteractiveSessionConfig,
+            fl_core::vendor_adapter::VendorAdapterError,
+        > {
+            let mut cfg = self.config.lock().unwrap();
+            if let Some(axis) = cfg.model.as_mut() {
+                axis.current_value = model.to_string();
+            }
+            Ok(cfg.clone())
+        }
+
+        fn set_thought_level(
+            &self,
+            level: &str,
+            _: std::time::Duration,
+        ) -> Result<
+            fl_core::vendor_adapter::InteractiveSessionConfig,
+            fl_core::vendor_adapter::VendorAdapterError,
+        > {
+            let mut cfg = self.config.lock().unwrap();
+            if let Some(axis) = cfg.thought_level.as_mut() {
+                axis.current_value = level.to_string();
+            }
+            Ok(cfg.clone())
+        }
+
+        fn set_mode(
+            &self,
+            mode: &str,
+            allow_escalation: bool,
+            _: std::time::Duration,
+        ) -> Result<
+            fl_core::vendor_adapter::InteractiveSessionConfig,
+            fl_core::vendor_adapter::VendorAdapterError,
+        > {
+            let mut cfg = self.config.lock().unwrap();
+            if mode == "auto" && !allow_escalation {
+                return Err(
+                    fl_core::vendor_adapter::VendorAdapterError::PermissionRefused {
+                        vendor: self.vendor.into(),
+                        reason: "mode escalation requires confirmation".into(),
+                    },
+                );
+            }
+            if let Some(axis) = cfg.mode.as_mut() {
+                axis.current_value = mode.to_string();
+            }
+            Ok(cfg.clone())
+        }
+
+        fn pending_permissions(
+            &self,
+        ) -> Vec<fl_core::vendor_adapter::InteractivePendingPermission> {
+            self.permissions.lock().unwrap().clone()
+        }
+
+        fn usage_snapshot(&self) -> Option<fl_core::vendor_adapter::InteractiveUsageSnapshot> {
+            self.usage.lock().unwrap().clone()
+        }
+
+        fn operation_support(&self) -> fl_core::vendor_adapter::InteractiveOperationSupport {
+            Self::support()
+        }
+
+        fn close_session(
+            &self,
+            _: std::time::Duration,
+        ) -> Result<(), fl_core::vendor_adapter::VendorAdapterError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct InteractiveControlFactory {
+        vendor: &'static str,
+        initial_permission: bool,
+        block_for_approval: bool,
+        drivers: std::sync::Mutex<Vec<Arc<InteractiveControlDriver>>>,
+    }
+
+    impl InteractiveControlFactory {
+        fn new(initial_permission: bool, block_for_approval: bool) -> Arc<Self> {
+            Arc::new(Self {
+                vendor: FakeFactory::default().vendor_id(),
+                initial_permission,
+                block_for_approval,
+                drivers: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn latest_driver(&self) -> Arc<InteractiveControlDriver> {
+            self.drivers.lock().unwrap().last().unwrap().clone()
+        }
+    }
+
+    impl Adapter for InteractiveControlFactory {
+        fn vendor_id(&self) -> &'static str {
+            self.vendor
+        }
+    }
+
+    impl fl_core::vendor_adapter::InteractiveSessionFactory for InteractiveControlFactory {
+        fn launch(
+            &self,
+            request: &fl_core::vendor_adapter::InteractiveLaunchRequest,
+            _: std::time::Duration,
+        ) -> Result<
+            Arc<dyn fl_core::vendor_adapter::InteractiveSessionDriver>,
+            fl_core::vendor_adapter::VendorAdapterError,
+        > {
+            let mut drivers = self.drivers.lock().unwrap();
+            let native_id = format!("live-acp-native-{}", drivers.len() + 1);
+            let binding = request.binding.clone().with_vendor_session_id(native_id);
+            let driver = InteractiveControlDriver::new(
+                self.vendor,
+                binding,
+                self.initial_permission,
+                self.block_for_approval,
+            );
+            drivers.push(driver.clone());
+            Ok(driver)
+        }
+
+        fn resume(
+            &self,
+            _: &fl_core::vendor_adapter::InteractiveResumeRequest,
+            _: std::time::Duration,
+        ) -> Result<
+            Arc<dyn fl_core::vendor_adapter::InteractiveSessionDriver>,
+            fl_core::vendor_adapter::VendorAdapterError,
+        > {
+            Err(fl_core::vendor_adapter::VendorAdapterError::Transport {
+                vendor: self.vendor.into(),
+                reason: "synthetic resume refusal".into(),
+            })
+        }
+
+        fn operation_support(&self) -> fl_core::vendor_adapter::InteractiveOperationSupport {
+            InteractiveControlDriver::support()
+        }
+    }
+
+    fn interactive_fixture(
+        initial_permission: bool,
+        block_for_approval: bool,
+    ) -> (tempfile::TempDir, HubState, Arc<InteractiveControlFactory>) {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state = HubState::new(crate::HubServerConfig {
+            repo_root: home.path().into(),
+            store_path: home.path().join("store.redb"),
+            home_override: Some(home.path().into()),
+            owner_token: Some("owner-token".into()),
+            peer_token: Some("peer-token".into()),
+            ..Default::default()
+        });
+        let factory = InteractiveControlFactory::new(initial_permission, block_for_approval);
+        state.acp_sessions.registry.register(factory.clone());
+        (home, state, factory)
+    }
+
+    fn peer_request(
+        state: &HubState,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> HttpResponse {
+        let mut request =
+            HttpRequest::new(method, path).with_header("Authorization", "Bearer peer-token");
+        if let Some(body) = body {
+            request = request.with_json_body(&body);
+        }
+        handle_http_request(state, &request)
+    }
+
+    #[tokio::test]
+    async fn live_acp_controls_sessions_parity_and_model_route_work_without_test_override() {
+        let (home, state, factory) = interactive_fixture(true, false);
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        let response = spin_up(&state, &home, factory.vendor_id());
+        assert!(
+            matches!(response.status, 200 | 201),
+            "{:?}",
+            response.json_value()
+        );
+        let hosted_id = format!("{}:acp-test", factory.vendor_id());
+        let driver = factory.latest_driver();
+        let native_id = driver.vendor_session_id();
+
+        // Add a sibling native route so GET /api/v1/sessions exercises both Native and ACP parity.
+        let mut routes = RouteTable::read_writer_file(&state.route_files().primary())
+            .unwrap()
+            .unwrap();
+        routes.upsert_explicit(
+            "native-peer",
+            VendorRoute::Agy {
+                conversation_id: "native-conv-1".into(),
+                ls_pid: None,
+                ls_address: None,
+                csrf_token: None,
+                agentapi_exe: None,
+            },
+            crate::stamp::now(),
+        );
+        routes.save(Some(&state.route_files().primary())).unwrap();
+
+        let mut ws_rx = state.subscribe();
+
+        // 1. GET /api/v1/sessions emits both Phase 2B and Phase 2C fields cleanly.
+        let sessions = check(request(&state, "GET", SESSIONS, None), 200);
+        let rows = sessions["sessions"].as_array().unwrap();
+        let acp_row = rows.iter().find(|r| r["id"] == hosted_id).unwrap();
+        assert_eq!(acp_row["operation_support"]["reset"], "unsupported");
+        assert_eq!(acp_row["operation_support"]["compact"], "unsupported");
+        assert_eq!(
+            acp_row["acp_operation_support"],
+            acp_row["operation_support"]
+        );
+        assert_eq!(acp_row["pending_permissions_count"], 1);
+        assert_eq!(
+            acp_row["acp_pending_permissions"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            acp_row["acp_pending_permissions"][0]["request"]["request_id"],
+            "perm-init-1"
+        );
+        let native_row = rows.iter().find(|r| r["id"] == "native-conv-1").unwrap();
+        assert!(native_row["operation_support"].is_null());
+        assert!(native_row["acp_operation_support"].is_null());
+        assert_eq!(native_row["pending_permissions_count"], 0);
+        assert_eq!(native_row["acp_pending_permissions"], json!([]));
+
+        // sessions_view synced the initial pending permission once; drain it.
+        let init_perm_frame = ws_rx.try_recv().expect("initial acp.permission_requested");
+        assert_eq!(init_perm_frame.channel, crate::ws::ACP_WS_CHANNEL);
+        assert_eq!(
+            init_perm_frame.event,
+            crate::ws::ACP_EVENT_PERMISSION_REQUESTED
+        );
+        assert_eq!(init_perm_frame.data["session_id"], hosted_id);
+
+        // 2. acp_controls_api resolves live driver WITHOUT TestAcpDrivers and normalizes aliases.
+        use crate::acp_controls_api::AcpDriverLookup;
+        assert!(state.lookup_driver(&hosted_id).is_some());
+        assert!(state.lookup_driver("acp-test").is_some());
+        assert!(state.lookup_driver(&native_id).is_some());
+        let perms = check(
+            peer_request(
+                &state,
+                "GET",
+                &format!("{SESSIONS}/acp-test/permissions"),
+                None,
+            ),
+            200,
+        );
+        assert_eq!(perms["session_id"], hosted_id);
+        assert_eq!(perms["permissions"].as_array().unwrap().len(), 1);
+        assert!(
+            ws_rx.try_recv().is_err(),
+            "already-announced permission must not be broadcast twice"
+        );
+
+        let cfg = check(
+            peer_request(
+                &state,
+                "GET",
+                &format!("{SESSIONS}/{native_id}/acp/config"),
+                None,
+            ),
+            200,
+        );
+        assert_eq!(cfg["session_id"], hosted_id);
+        assert_eq!(cfg["config"]["model"]["current_value"], "model-alpha");
+        assert_eq!(cfg["operation_support"]["reset"], "unsupported");
+
+        // POST /acp/model via alias normalizes canonical session_id and persists model.
+        let acp_model = check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/acp-test/acp/model"),
+                Some(json!({"model": "model-beta"})),
+            ),
+            200,
+        );
+        assert_eq!(acp_model["session_id"], hosted_id);
+        assert_eq!(acp_model["config"]["model"]["current_value"], "model-beta");
+        let cfg_frame = ws_rx
+            .try_recv()
+            .expect("acp.config_updated from /acp/model");
+        assert_eq!(cfg_frame.event, crate::ws::ACP_EVENT_CONFIG_UPDATED);
+        assert_eq!(cfg_frame.data["session_id"], hosted_id);
+        assert_eq!(
+            cfg_frame.data["config"]["model"]["current_value"],
+            "model-beta"
+        );
+
+        // POST /acp/mode enforces escalation confirmation and normalizes session_id.
+        let refused_mode = check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/acp-test/acp/mode"),
+                Some(json!({"mode": "auto"})),
+            ),
+            409,
+        );
+        assert_eq!(refused_mode["code"], "escalation_confirmation_required");
+        let confirmed_mode = check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/acp-test/acp/mode"),
+                Some(json!({"mode": "auto", "confirm_escalation": true})),
+            ),
+            200,
+        );
+        assert_eq!(confirmed_mode["session_id"], hosted_id);
+        assert_eq!(confirmed_mode["config"]["mode"]["current_value"], "auto");
+        let mode_frame = ws_rx.try_recv().expect("acp.config_updated from /acp/mode");
+        assert_eq!(mode_frame.event, crate::ws::ACP_EVENT_CONFIG_UPDATED);
+        assert_eq!(mode_frame.data["session_id"], hosted_id);
+
+        // 3. Core POST /api/v1/sessions/:id/model delegates to validated ACP driver path.
+        assert_eq!(
+            peer_request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/model"),
+                Some(json!({"model": "model-alpha"})),
+            )
+            .status,
+            403
+        );
+        let unadvertised = check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/model"),
+                Some(json!({"model": "not-advertised"})),
+            ),
+            400,
+        );
+        assert_eq!(unadvertised["code"], "unadvertised_model");
+        let unadvertised_level = check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/model"),
+                Some(json!({"thinking_level": "extreme"})),
+            ),
+            400,
+        );
+        assert_eq!(unadvertised_level["code"], "unadvertised_thinking_level");
+
+        let switched = check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/acp-test/model"),
+                Some(json!({"model": "model-alpha", "thinking_level": "high"})),
+            ),
+            200,
+        );
+        assert_eq!(switched["session_id"], hosted_id);
+        assert_eq!(switched["config"]["model"]["current_value"], "model-alpha");
+        assert_eq!(switched["config"]["thought_level"]["current_value"], "high");
+        let model_frame = ws_rx.try_recv().expect("acp.config_updated from /model");
+        assert_eq!(model_frame.event, crate::ws::ACP_EVENT_CONFIG_UPDATED);
+        assert_eq!(model_frame.data["session_id"], hosted_id);
+        assert_eq!(
+            model_frame.data["config"]["model"]["current_value"],
+            "model-alpha"
+        );
+        assert_eq!(
+            model_frame.data["config"]["thought_level"]["current_value"],
+            "high"
+        );
+
+        // Store and GET /api/v1/sessions reflect the persisted model and thinking_level.
+        let sessions_after = check(request(&state, "GET", SESSIONS, None), 200);
+        let row_after = sessions_after["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == hosted_id)
+            .unwrap();
+        assert_eq!(row_after["model"], "model-alpha");
+        assert_eq!(row_after["thinking_level"], "high");
+
+        // POST /permissions/:id/respond via alias resolves and normalizes session_id.
+        let responded = check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/acp-test/permissions/perm-init-1/respond"),
+                Some(json!({"decision": "allow_once"})),
+            ),
+            200,
+        );
+        assert_eq!(responded["session_id"], hosted_id);
+        assert_eq!(responded["outcome"], "confirmed");
+        let resolved_frame = ws_rx.try_recv().expect("acp.permission_resolved");
+        assert_eq!(
+            resolved_frame.event,
+            crate::ws::ACP_EVENT_PERMISSION_RESOLVED
+        );
+        assert_eq!(resolved_frame.data["session_id"], hosted_id);
+        assert_eq!(resolved_frame.data["permission_id"], "perm-init-1");
+        assert_eq!(resolved_frame.data["outcome"], "confirmed");
+
+        // 4. Stopped ACP session returns 404 on control routes and 409 unavailable on /model.
+        *driver.readiness.lock().unwrap() = fl_core::vendor_adapter::AdapterReadiness::Exited;
+        lifecycle::reconcile_and_respawn_hosted_sessions_in_hub(&state).unwrap();
+        assert!(state.lookup_driver(&hosted_id).is_none());
+        assert!(state.lookup_driver("acp-test").is_none());
+        for (method, path, body) in [
+            ("GET", format!("{SESSIONS}/{hosted_id}/permissions"), None),
+            ("GET", format!("{SESSIONS}/{hosted_id}/acp/config"), None),
+            (
+                "POST",
+                format!("{SESSIONS}/{hosted_id}/acp/model"),
+                Some(json!({"model": "model-beta"})),
+            ),
+            (
+                "POST",
+                format!("{SESSIONS}/{hosted_id}/acp/mode"),
+                Some(json!({"mode": "plan"})),
+            ),
+        ] {
+            let resp = check(request(&state, method, &path, body), 404);
+            assert_eq!(resp["code"], "acp_session_not_found", "{path}");
+        }
+        let stopped_model = check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/model"),
+                Some(json!({"model": "model-beta"})),
+            ),
+            409,
+        );
+        assert_eq!(stopped_model["refusal_reason"], "acp_session_unavailable");
+
+        // 5. Retired/decommissioned ACP session is unreachable through control routes (404).
+        check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/decommission"),
+                Some(json!({"mode": "teardown"})),
+            ),
+            200,
+        );
+        assert_eq!(
+            request(
+                &state,
+                "GET",
+                &format!("{SESSIONS}/{hosted_id}/permissions"),
+                None
+            )
+            .status,
+            404
+        );
+        assert_eq!(
+            request(
+                &state,
+                "GET",
+                &format!("{SESSIONS}/{hosted_id}/acp/config"),
+                None
+            )
+            .status,
+            404
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn in_flight_acp_delivery_streams_permission_request_approval_and_usage_over_ws() {
+        let (home, state, factory) = interactive_fixture(false, true);
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        let response = spin_up(&state, &home, factory.vendor_id());
+        assert!(
+            matches!(response.status, 200 | 201),
+            "{:?}",
+            response.json_value()
+        );
+        let hosted_id = format!("{}:acp-test", factory.vendor_id());
+        let driver = factory.latest_driver();
+        *driver.post_approval_usage.lock().unwrap() =
+            Some(fl_core::vendor_adapter::InteractiveUsageSnapshot {
+                used_tokens: None,
+                context_window_tokens: None,
+                input_tokens: Some(1_200),
+                output_tokens: Some(350),
+                cached_read_tokens: Some(100),
+                cached_write_tokens: Some(450),
+                thought_tokens: None,
+                total_tokens: Some(1_550),
+            });
+
+        let mut ws_rx = state.subscribe();
+
+        // Enqueue prompt; AcpDrainClaim starts deliver() and blocks waiting on permission approval.
+        check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/prompt"),
+                Some(json!({"prompt": "Run check"})),
+            ),
+            200,
+        );
+
+        // Watcher thread must broadcast acp.permission_requested in real time while deliver() blocks.
+        let perm_requested = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let frame = ws_rx.recv().await.unwrap();
+                if frame.event == crate::ws::ACP_EVENT_PERMISSION_REQUESTED {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for real-time acp.permission_requested");
+        assert_eq!(perm_requested.channel, crate::ws::ACP_WS_CHANNEL);
+        assert_eq!(perm_requested.data["session_id"], hosted_id);
+        assert_eq!(
+            perm_requested.data["permission"]["request"]["request_id"],
+            "perm-live-1"
+        );
+
+        // Wait across multiple watcher ticks + explicit GETs: permission must NOT be broadcast again.
+        tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+        let sessions = check(request(&state, "GET", SESSIONS, None), 200);
+        let row = sessions["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == hosted_id)
+            .unwrap();
+        assert_eq!(row["pending_permissions_count"], 1);
+        assert_eq!(row["acp_pending_permissions"].as_array().unwrap().len(), 1);
+        check(
+            request(
+                &state,
+                "GET",
+                &format!("{SESSIONS}/{hosted_id}/permissions"),
+                None,
+            ),
+            200,
+        );
+        while let Ok(frame) = ws_rx.try_recv() {
+            assert_ne!(
+                frame.event,
+                crate::ws::ACP_EVENT_PERMISSION_REQUESTED,
+                "duplicate acp.permission_requested must never be broadcast"
+            );
+        }
+
+        // Approving with allow_once unblocks deliver(), broadcasts acp.permission_resolved, and
+        // completion broadcasts acp.usage_updated with nullable context + cached_write_tokens.
+        let respond = check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/permissions/perm-live-1/respond"),
+                Some(json!({"decision": "allow_once"})),
+            ),
+            200,
+        );
+        assert_eq!(respond["outcome"], "confirmed");
+
+        let mut saw_resolved = false;
+        let mut saw_usage = None;
+        let mut saw_prompt_sent = false;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !(saw_resolved && saw_usage.is_some() && saw_prompt_sent) {
+                let frame = ws_rx.recv().await.unwrap();
+                match frame.event.as_str() {
+                    crate::ws::ACP_EVENT_PERMISSION_RESOLVED => {
+                        assert_eq!(frame.data["session_id"], hosted_id);
+                        assert_eq!(frame.data["permission_id"], "perm-live-1");
+                        assert_eq!(frame.data["outcome"], "confirmed");
+                        saw_resolved = true;
+                    }
+                    crate::ws::ACP_EVENT_USAGE_UPDATED => {
+                        assert_eq!(frame.channel, crate::ws::ACP_WS_CHANNEL);
+                        assert_eq!(frame.data["session_id"], hosted_id);
+                        saw_usage = Some(frame.data["usage"].clone());
+                    }
+                    "prompt_sent" => {
+                        saw_prompt_sent = true;
+                    }
+                    crate::ws::ACP_EVENT_PERMISSION_REQUESTED => {
+                        panic!("unexpected duplicate acp.permission_requested: {frame:?}");
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for permission_resolved, usage_updated, and prompt_sent");
+
+        let usage = saw_usage.unwrap();
+        assert!(usage.get("used_tokens").is_none());
+        assert!(usage.get("context_window_tokens").is_none());
+        assert_eq!(usage["cached_write_tokens"], 450);
+        assert_eq!(usage["total_tokens"], 1_550);
+
+        // Polling config again when usage is unchanged must not emit a duplicate usage frame.
+        check(
+            request(
+                &state,
+                "GET",
+                &format!("{SESSIONS}/{hosted_id}/acp/config"),
+                None,
+            ),
+            200,
+        );
+        while let Ok(frame) = ws_rx.try_recv() {
+            assert_ne!(
+                frame.event,
+                crate::ws::ACP_EVENT_USAGE_UPDATED,
+                "unchanged usage must not re-broadcast acp.usage_updated"
+            );
+        }
     }
 }
