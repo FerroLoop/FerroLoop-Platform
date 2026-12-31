@@ -1399,6 +1399,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsSaved, setSettingsSaved] = useState(false);
   const [acpOptInTouched, setAcpOptInTouched] = useState(false);
+  const [hubAdvertisedAcpOptIn, setHubAdvertisedAcpOptIn] = useState(false);
   const [autoApprovalDraft, setAutoApprovalDraft] = useState<
     Record<string, AutoApproval | null>
   >({});
@@ -1664,6 +1665,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setAutoApprovalDraft({});
     setLastResult(null);
     setSettingsSaved(false);
+    setAcpOptInTouched(false);
     setCurrencyPref(getActiveCurrency());
     setPruneStatusMessage(null);
     setArtifactsDirModalTarget(null);
@@ -1700,6 +1702,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       .then((loaded) => {
         if (!cancelled) {
           setSettings(loaded);
+          setAcpOptInTouched(false);
+          setHubAdvertisedAcpOptIn(loaded.acp_opt_in !== undefined);
           setAutoApprovalDraft({});
         }
       })
@@ -1810,8 +1814,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         frame.data &&
         typeof frame.data === "object"
       ) {
-        const next = normalizeHubSettings(frame.data, settingsRef.current);
+        const frameObj =
+          "settings" in (frame.data as Record<string, unknown>) &&
+          (frame.data as Record<string, unknown>).settings &&
+          typeof (frame.data as Record<string, unknown>).settings === "object"
+            ? ((frame.data as Record<string, unknown>).settings as Record<
+                string,
+                unknown
+              >)
+            : (frame.data as Record<string, unknown>);
+        const frameHasAcpOptIn = typeof frameObj.acp_opt_in === "boolean";
+        const fallback = frameHasAcpOptIn
+          ? settingsRef.current
+          : { ...settingsRef.current, acp_opt_in: undefined };
+        const next = normalizeHubSettings(frame.data, fallback);
         setSettings(next);
+        setAcpOptInTouched(false);
+        setHubAdvertisedAcpOptIn(frameHasAcpOptIn);
         onSettingsUpdatedRef.current?.(next);
         setAutoApprovalDraft({});
         setAutoApprovalError(null);
@@ -2174,25 +2193,32 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       const draftKeys = Object.keys(autoApprovalDraft);
       const autoApprovalPatch: Record<string, AutoApproval | null> | undefined =
         draftKeys.length > 0 ? { ...autoApprovalDraft } : undefined;
+      const includeAcpOptIn =
+        hubAdvertisedAcpOptIn ||
+        (acpOptInTouched && Boolean(settings.acp_opt_in));
       const patch: HubSettingsPatch = {
         ...settings,
-        ...(acpOptInTouched || settings.acp_opt_in !== undefined
+        ...(includeAcpOptIn
           ? { acp_opt_in: Boolean(settings.acp_opt_in) }
           : {}),
         ...(autoApprovalPatch !== undefined
           ? { auto_approval: autoApprovalPatch }
           : { auto_approval: undefined }),
       };
-      if (!acpOptInTouched && settings.acp_opt_in === undefined) {
+      if (!includeAcpOptIn) {
         delete patch.acp_opt_in;
       }
       if (patch.auto_approval === undefined) {
         delete patch.auto_approval;
       }
       const updated = await client.updateSettings(patch);
-      const merged = normalizeHubSettings(updated, settings);
+      const mergeFallback = includeAcpOptIn
+        ? settings
+        : { ...settings, acp_opt_in: undefined };
+      const merged = normalizeHubSettings(updated, mergeFallback);
       setSettings(merged);
       setAcpOptInTouched(false);
+      setHubAdvertisedAcpOptIn(updated.acp_opt_in !== undefined);
       setAutoApprovalDraft({});
       setActiveTimeZone(merged.timezone);
       setActiveCurrency(currencyPref);

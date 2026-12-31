@@ -167,7 +167,7 @@ export const AcpPermissionBanner: React.FC<AcpPermissionBannerProps> = ({
   );
 
   const effectiveOutcome = lastOutcome ?? localOutcome;
-  const isOwner = authority ? authority.tier === "owner" : true;
+  const isOwner = authority?.tier === "owner";
 
   if (permissions.length === 0 && !effectiveOutcome && !errorMsg) {
     return null;
@@ -433,7 +433,7 @@ export const AcpLiveControlsBar: React.FC<AcpLiveControlsBarProps> = ({
     );
   }, [currentMode]);
 
-  const isOwner = authority ? authority.tier === "owner" : true;
+  const isOwner = authority?.tier === "owner";
   const formattedUsage = formatAcpUsage(usage);
 
   const modelOptions = config?.model?.options ?? [];
@@ -485,7 +485,9 @@ export const AcpLiveControlsBar: React.FC<AcpLiveControlsBarProps> = ({
       if (
         !confirmEscalation &&
         err instanceof HubApiError &&
-        err.status === 409
+        err.status === 409 &&
+        (err.details?.code === "escalation_confirmation_required" ||
+          err.details?.requires_escalation_confirmation === true)
       ) {
         setPendingEscalationMode(targetMode);
         setErrorMsg(null);

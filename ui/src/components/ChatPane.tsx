@@ -4694,6 +4694,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
       {isAcpSession && (
         <AcpLiveControlsBar
+          key={`acp-controls-${sessionId ?? ""}`}
           config={effectiveAcpConfig}
           operationSupport={effectiveAcpOperationSupport}
           usage={effectiveAcpUsage}
@@ -4706,6 +4707,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
       {(isAcpSession || effectiveAcpPermissions.length > 0 || effectiveAcpLastOutcome !== null) && (
         <AcpPermissionBanner
+          key={`acp-permissions-${sessionId ?? ""}`}
           permissions={effectiveAcpPermissions}
           authority={authority}
           lastOutcome={effectiveAcpLastOutcome}

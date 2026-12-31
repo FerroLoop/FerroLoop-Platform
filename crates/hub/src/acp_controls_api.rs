@@ -443,7 +443,6 @@ fn handle_post_permission_respond<L: AcpDriverLookup + ?Sized>(
         .find(|perm| perm.request.request_id == permission_id);
     let Some(matched) = matched else {
         let outcome = AcpPermissionOutcome::CancelledOrExpired;
-        broadcast_acp_permission_resolved(state, session_id, permission_id, outcome);
         return HttpResponse::json(
             200,
             json!({
@@ -575,24 +574,24 @@ fn validate_advertised_option(
     ))
 }
 
-fn map_driver_config_error(err: VendorAdapterError, confirm_escalation: bool) -> HttpResponse {
+fn map_driver_config_error(err: VendorAdapterError, escalation_promptable: bool) -> HttpResponse {
     match err {
         VendorAdapterError::PermissionRefused { reason, .. } => {
-            if confirm_escalation {
-                HttpResponse::json(
-                    403,
-                    json!({
-                        "error": reason,
-                        "code": "permission_refused",
-                    }),
-                )
-            } else {
+            if escalation_promptable {
                 HttpResponse::json(
                     409,
                     json!({
                         "error": reason,
                         "code": "escalation_confirmation_required",
                         "requires_escalation_confirmation": true,
+                    }),
+                )
+            } else {
+                HttpResponse::json(
+                    403,
+                    json!({
+                        "error": reason,
+                        "code": "permission_refused",
                     }),
                 )
             }
@@ -847,7 +846,7 @@ fn handle_post_acp_mode<L: AcpDriverLookup + ?Sized>(
                 }),
             )
         }
-        Err(err) => map_driver_config_error(err, body.confirm_escalation),
+        Err(err) => map_driver_config_error(err, !body.confirm_escalation),
     }
 }
 
@@ -882,6 +881,9 @@ mod tests {
         recorded_mode_calls: Mutex<Vec<(String, bool)>>,
         recorded_model_calls: Mutex<Vec<String>>,
         recorded_thought_calls: Mutex<Vec<String>>,
+        refuse_model_reason: Mutex<Option<String>>,
+        refuse_thought_reason: Mutex<Option<String>>,
+        refuse_mode_always_reason: Mutex<Option<String>>,
     }
 
     impl FakeAcpDriver {
@@ -1001,6 +1003,9 @@ mod tests {
                 recorded_mode_calls: Mutex::new(Vec::new()),
                 recorded_model_calls: Mutex::new(Vec::new()),
                 recorded_thought_calls: Mutex::new(Vec::new()),
+                refuse_model_reason: Mutex::new(None),
+                refuse_thought_reason: Mutex::new(None),
+                refuse_mode_always_reason: Mutex::new(None),
             })
         }
 
@@ -1106,6 +1111,12 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(model.to_string());
+            if let Some(reason) = self.refuse_model_reason.lock().unwrap().clone() {
+                return Err(VendorAdapterError::PermissionRefused {
+                    vendor: "synthetic-acp".into(),
+                    reason,
+                });
+            }
             let mut cfg = self.config.lock().unwrap();
             if let Some(axis) = cfg.model.as_mut() {
                 axis.current_value = model.to_string();
@@ -1122,6 +1133,12 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(level.to_string());
+            if let Some(reason) = self.refuse_thought_reason.lock().unwrap().clone() {
+                return Err(VendorAdapterError::PermissionRefused {
+                    vendor: "synthetic-acp".into(),
+                    reason,
+                });
+            }
             let mut cfg = self.config.lock().unwrap();
             if let Some(axis) = cfg.thought_level.as_mut() {
                 axis.current_value = level.to_string();
@@ -1139,6 +1156,12 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((mode.to_string(), allow_escalation));
+            if let Some(reason) = self.refuse_mode_always_reason.lock().unwrap().clone() {
+                return Err(VendorAdapterError::PermissionRefused {
+                    vendor: "synthetic-acp".into(),
+                    reason,
+                });
+            }
             let mut cfg = self.config.lock().unwrap();
             let current = cfg
                 .mode
@@ -1291,7 +1314,8 @@ mod tests {
         assert_eq!(frame.event, crate::ws::ACP_EVENT_PERMISSION_RESOLVED);
         assert_eq!(frame.data["outcome"], "confirmed");
 
-        // Re-submitting after it has been consumed reports cancelled_or_expired.
+        // Re-submitting after it has been consumed reports cancelled_or_expired without
+        // emitting a WS frame that could overwrite another tab's confirmed status.
         let (status, body) = send(
             &state,
             "POST",
@@ -1300,7 +1324,30 @@ mod tests {
             Some(json!({ "decision": "deny" })),
         );
         assert_eq!(status, 200);
+        assert_eq!(body["session_id"], "acp-sess-1");
+        assert_eq!(body["permission_id"], "perm-1");
         assert_eq!(body["outcome"], "cancelled_or_expired");
+        assert!(
+            ws_rx.try_recv().is_err(),
+            "stale/consumed permission_id must not broadcast acp.permission_resolved"
+        );
+
+        // Missing permission_id also reports cancelled_or_expired without broadcasting a WS frame.
+        let (status, body) = send(
+            &state,
+            "POST",
+            "/api/v1/sessions/acp-sess-1/permissions/perm-never-existed/respond",
+            OWNER_TOKEN,
+            Some(json!({ "decision": "allow_once" })),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body["session_id"], "acp-sess-1");
+        assert_eq!(body["permission_id"], "perm-never-existed");
+        assert_eq!(body["outcome"], "cancelled_or_expired");
+        assert!(
+            ws_rx.try_recv().is_err(),
+            "missing permission_id must not broadcast acp.permission_resolved"
+        );
     }
 
     #[test]
@@ -1557,5 +1604,55 @@ mod tests {
         // production admission remains false.
         assert!(!acp_production_admitted(Some(&all_supported), None));
         assert!(!acp_production_admitted(None, None));
+    }
+
+    #[test]
+    fn model_and_thought_permission_refused_returns_403_not_409() {
+        let tmp = TempDir::new().unwrap();
+        let state = hub(&tmp);
+        let driver = FakeAcpDriver::new("acp-sess-refuse");
+        let _guard = TestAcpDrivers::install([(
+            "acp-sess-refuse".into(),
+            driver.clone() as Arc<dyn InteractiveSessionDriver>,
+        )]);
+
+        *driver.refuse_model_reason.lock().unwrap() = Some("model change refused by policy".into());
+        let (status, body) = send(
+            &state,
+            "POST",
+            "/api/v1/sessions/acp-sess-refuse/acp/model",
+            OWNER_TOKEN,
+            Some(json!({ "model": "model-beta" })),
+        );
+        assert_eq!(status, 403);
+        assert_eq!(body["code"], "permission_refused");
+        assert!(body.get("requires_escalation_confirmation").is_none());
+
+        *driver.refuse_model_reason.lock().unwrap() = None;
+        *driver.refuse_thought_reason.lock().unwrap() =
+            Some("thought level change refused by policy".into());
+        let (status, body) = send(
+            &state,
+            "POST",
+            "/api/v1/sessions/acp-sess-refuse/acp/model",
+            OWNER_TOKEN,
+            Some(json!({ "thinking_level": "high" })),
+        );
+        assert_eq!(status, 403);
+        assert_eq!(body["code"], "permission_refused");
+        assert!(body.get("requires_escalation_confirmation").is_none());
+
+        // Mode refusal when confirm_escalation is already true also returns 403 permission_refused.
+        *driver.refuse_mode_always_reason.lock().unwrap() =
+            Some("mode permanently refused by policy".into());
+        let (status, body) = send(
+            &state,
+            "POST",
+            "/api/v1/sessions/acp-sess-refuse/acp/mode",
+            OWNER_TOKEN,
+            Some(json!({ "mode": "auto", "confirm_escalation": true })),
+        );
+        assert_eq!(status, 403);
+        assert_eq!(body["code"], "permission_refused");
     }
 }

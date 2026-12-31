@@ -1,8 +1,9 @@
 import React from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { HubApiClient } from "../api/client";
+import { HubApiClient, HubApiError } from "../api/client";
 import { parseVendorsResponse } from "../api/vendors";
+import { AcpLiveControlsBar, AcpPermissionBanner } from "../components/AcpSessionControls";
 import { ChatPane } from "../components/ChatPane";
 import { ContextHeader } from "../components/ContextHeader";
 import { PromptQueueObservatory } from "../components/PromptQueueObservatory";
@@ -584,5 +585,287 @@ describe("Phase 2C: Opt-in ACP controls, permissions, usage, and Native PTY pres
       />,
     );
     expect(screen.getByTestId("terminal-pane")).toBeInTheDocument();
+  });
+
+  it("resets armed escalation dialog and stale localOutcome when switching from ACP session A to ACP session B", async () => {
+    const onRespond = vi.fn().mockResolvedValueOnce({
+      session_id: "acp-sess-a",
+      permission_id: "perm-101",
+      outcome: "outcome_unknown",
+      detail: "pipe closed",
+    });
+    const onSetMode = vi.fn();
+
+    const { rerender } = render(
+      <ChatPane
+        agentName="fiona"
+        agentDisplayName="Fiona"
+        adapter="synthetic"
+        sessionId="acp-sess-a"
+        sessionProtocol="acp_v1_stdio"
+        acpConfig={ACP_CONFIG}
+        acpOperationSupport={ACP_SUPPORT_EXPERIMENTAL}
+        acpPendingPermissions={[PENDING_PERM]}
+        onRespondAcpPermission={onRespond}
+        onSetAcpMode={onSetMode}
+        authority={OWNER}
+        agentSettingsOpen={true}
+      />,
+    );
+
+    // Arm escalation in both ChatPane and AgentSettingsModal, and record a localOutcome in session A.
+    fireEvent.change(screen.getByTestId("acp-mode-select"), {
+      target: { value: "auto" },
+    });
+    expect(await screen.findByTestId("acp-mode-escalation-confirm")).toBeVisible();
+
+    fireEvent.change(screen.getByTestId("agent-settings-acp-mode-select"), {
+      target: { value: "auto" },
+    });
+    expect(
+      await screen.findByTestId("agent-settings-acp-mode-escalation-confirm"),
+    ).toBeVisible();
+
+    fireEvent.click(screen.getByTestId("acp-perm-allow-once-perm-101"));
+    expect(await screen.findByTestId("acp-permission-outcome-status")).toHaveAttribute(
+      "data-outcome",
+      "outcome_unknown",
+    );
+
+    // Switch to ACP session B: armed escalation dialogs and stale localOutcome must clear.
+    rerender(
+      <ChatPane
+        agentName="fiona"
+        agentDisplayName="Fiona"
+        adapter="synthetic"
+        sessionId="acp-sess-b"
+        sessionProtocol="acp_v1_stdio"
+        acpConfig={ACP_CONFIG}
+        acpOperationSupport={ACP_SUPPORT_EXPERIMENTAL}
+        acpPendingPermissions={[]}
+        onRespondAcpPermission={onRespond}
+        onSetAcpMode={onSetMode}
+        authority={OWNER}
+        agentSettingsOpen={true}
+      />,
+    );
+
+    expect(screen.queryByTestId("acp-mode-escalation-confirm")).toBeNull();
+    expect(screen.queryByTestId("agent-settings-acp-mode-escalation-confirm")).toBeNull();
+    expect(screen.queryByTestId("acp-permission-outcome-status")).toBeNull();
+    expect((screen.getByTestId("acp-mode-select") as HTMLSelectElement).value).toBe(
+      "default",
+    );
+  });
+
+  it("SettingsModal omits acp_opt_in after toggle-on -> close without save -> reopen -> save and after toggle-on -> toggle-off -> save", async () => {
+    const putPayloads: Record<string, unknown>[] = [];
+    const ws = makeMockWs();
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/api/v1/settings") && method === "GET") {
+        return Response.json(DEFAULT_HUB_SETTINGS);
+      }
+      if (url.endsWith("/api/v1/settings") && method === "PUT") {
+        const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        putPayloads.push(parsed);
+        return Response.json(parsed);
+      }
+      return Response.json({});
+    });
+    const apiClient = new HubApiClient({ fetchImpl: fetchImpl as unknown as typeof fetch });
+
+    const { rerender } = render(
+      <SettingsModal
+        isOpen={true}
+        onClose={vi.fn()}
+        initialTab="system"
+        apiClient={apiClient}
+        wsClient={ws}
+      />,
+    );
+
+    const toggle = (await screen.findByTestId("toggle-acp-opt-in")) as HTMLInputElement;
+    expect(toggle.checked).toBe(false);
+
+    // Toggle on -> close without save -> reopen -> save omits acp_opt_in.
+    fireEvent.click(toggle);
+    expect(toggle.checked).toBe(true);
+    rerender(
+      <SettingsModal
+        isOpen={false}
+        onClose={vi.fn()}
+        initialTab="system"
+        apiClient={apiClient}
+        wsClient={ws}
+      />,
+    );
+    rerender(
+      <SettingsModal
+        isOpen={true}
+        onClose={vi.fn()}
+        initialTab="system"
+        apiClient={apiClient}
+        wsClient={ws}
+      />,
+    );
+    const reopenedToggle = (await screen.findByTestId(
+      "toggle-acp-opt-in",
+    )) as HTMLInputElement;
+    await waitFor(() => expect(reopenedToggle.checked).toBe(false));
+    fireEvent.click(screen.getByTestId("save-settings-btn"));
+    await waitFor(() => expect(putPayloads).toHaveLength(1));
+    expect(putPayloads[0]).not.toHaveProperty("acp_opt_in");
+
+    // Toggle on -> toggle back off -> save omits acp_opt_in.
+    fireEvent.click(reopenedToggle);
+    expect(reopenedToggle.checked).toBe(true);
+    fireEvent.click(reopenedToggle);
+    expect(reopenedToggle.checked).toBe(false);
+    fireEvent.click(screen.getByTestId("save-settings-btn"));
+    await waitFor(() => expect(putPayloads).toHaveLength(2));
+    expect(putPayloads[1]).not.toHaveProperty("acp_opt_in");
+
+    // Toggle on -> settings.updated WS frame without acp_opt_in resets dirty state -> save omits acp_opt_in.
+    fireEvent.click(reopenedToggle);
+    expect(reopenedToggle.checked).toBe(true);
+    act(() => {
+      ws.emit("settings", "settings.updated", DEFAULT_HUB_SETTINGS);
+    });
+    expect(reopenedToggle.checked).toBe(false);
+    fireEvent.click(screen.getByTestId("save-settings-btn"));
+    await waitFor(() => expect(putPayloads).toHaveLength(3));
+    expect(putPayloads[2]).not.toHaveProperty("acp_opt_in");
+  });
+
+  it("AcpLiveControlsBar and AcpPermissionBanner fail closed when authority is undefined, null, or peer", () => {
+    const authorities: Array<HubAuthority | null | undefined> = [
+      undefined,
+      null,
+      { tier: "peer", agent: "peer-agent" },
+    ];
+    for (const auth of authorities) {
+      const { unmount } = render(
+        <>
+          <AcpLiveControlsBar
+            config={ACP_CONFIG}
+            operationSupport={ACP_SUPPORT_EXPERIMENTAL}
+            usage={null}
+            authority={auth}
+            onSetModel={vi.fn()}
+            onSetMode={vi.fn()}
+          />
+          <AcpPermissionBanner
+            permissions={[PENDING_PERM]}
+            authority={auth}
+            onRespond={vi.fn()}
+          />
+        </>,
+      );
+      expect(screen.getByTestId("acp-model-select")).toBeDisabled();
+      expect(screen.getByTestId("acp-thought-select")).toBeDisabled();
+      expect(screen.getByTestId("acp-mode-select")).toBeDisabled();
+      expect(screen.getByTestId("acp-perm-allow-once-perm-101")).toBeDisabled();
+      expect(screen.getByTestId("acp-perm-deny-perm-101")).toBeDisabled();
+      unmount();
+    }
+  });
+
+  it("AcpLiveControlsBar opens escalation dialog only for 409 escalation_confirmation_required and surfaces 409 session_identity_conflict as an error", async () => {
+    const configWithCustomMode: InteractiveSessionConfig = {
+      ...ACP_CONFIG,
+      mode: {
+        id: "mode",
+        name: "Mode",
+        current_value: "default",
+        options: [
+          { value: "default", name: "Default" },
+          { value: "vendor-elevated", name: "Vendor Elevated" },
+          { value: "plan", name: "Plan" },
+        ],
+      },
+    };
+    const onSetMode = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new HubApiError(409, "escalation confirmation required", undefined, undefined, {
+          code: "escalation_confirmation_required",
+          requires_escalation_confirmation: true,
+        }),
+      )
+      .mockRejectedValueOnce(
+        new HubApiError(409, "session generation mismatch", undefined, undefined, {
+          code: "session_identity_conflict",
+        }),
+      );
+
+    render(
+      <AcpLiveControlsBar
+        config={configWithCustomMode}
+        operationSupport={ACP_SUPPORT_EXPERIMENTAL}
+        usage={null}
+        authority={OWNER}
+        onSetMode={onSetMode}
+      />,
+    );
+
+    const modeSelect = screen.getByTestId("acp-mode-select") as HTMLSelectElement;
+
+    // 409 escalation_confirmation_required opens the confirmation dialog without showing an error alert.
+    fireEvent.change(modeSelect, { target: { value: "vendor-elevated" } });
+    expect(await screen.findByTestId("acp-mode-escalation-confirm")).toBeVisible();
+    expect(screen.queryByTestId("acp-controls-error")).toBeNull();
+    fireEvent.click(screen.getByTestId("acp-mode-escalation-cancel-btn"));
+    expect(screen.queryByTestId("acp-mode-escalation-confirm")).toBeNull();
+
+    // 409 session_identity_conflict surfaces in errorMsg and does NOT open escalation dialog.
+    fireEvent.change(modeSelect, { target: { value: "plan" } });
+    expect(await screen.findByTestId("acp-controls-error")).toHaveTextContent(
+      "session generation mismatch",
+    );
+    expect(screen.queryByTestId("acp-mode-escalation-confirm")).toBeNull();
+  });
+
+  it("RosterSidebar renders ACP Experimental badge when route omits session_protocol and matchedSession sets acp_v1_stdio", () => {
+    const agent = {
+      id: "agent-fiona",
+      name_key: "fiona",
+      display_name: "Fiona",
+      project: "FerroLoop",
+      role: "assistant",
+      status: "active",
+    };
+    const routeWithoutProtocol: DiscoveredSessionSummary = {
+      id: "route-fiona-1",
+      source: "route",
+      adapter: "synthetic",
+      persona: "fiona",
+      status: "active",
+    };
+    const matchedAcpSession: DiscoveredSessionSummary = {
+      id: "acp-sess-1",
+      source: "route",
+      adapter: "synthetic",
+      persona: "fiona",
+      status: "active",
+      session_protocol: "acp_v1_stdio",
+    };
+
+    render(
+      <RosterSidebar
+        agents={[agent]}
+        routes={[routeWithoutProtocol]}
+        sessions={[matchedAcpSession]}
+        liveness={[]}
+        unreadByAgent={{}}
+        selectedAgentName="fiona"
+        onSelectAgent={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId("roster-acp-badge-fiona")).toHaveTextContent(
+      "ACP Experimental",
+    );
   });
 });

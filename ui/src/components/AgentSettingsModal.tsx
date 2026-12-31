@@ -1562,6 +1562,7 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
                   </span>
                 </div>
                 <AcpLiveControlsBar
+                  key={sessionId ?? ""}
                   config={acpConfig}
                   operationSupport={acpOperationSupport}
                   usage={acpUsage}
