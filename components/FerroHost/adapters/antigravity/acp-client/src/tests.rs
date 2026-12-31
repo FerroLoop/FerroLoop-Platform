@@ -458,6 +458,7 @@ fn model_specific_settings_live_switching_and_non_escalation() {
         let req6 = s.expect_method("session/close");
         assert_eq!(req6["params"]["sessionId"], TEST_SESSION_ID);
         s.send_result(&req6["id"], json!({}));
+        while s.read_frame().is_some() {}
     });
 
     let session =
@@ -11242,8 +11243,10 @@ mod acp_receive_ordering_3b_tests {
                 use std::io::{BufReader, Write};
                 let mut reader = BufReader::new(c2s_reader);
                 let send = |w: &mut crate::fake_server::PipeWriter, val: &serde_json::Value| {
-                    writeln!(w, "{val}").unwrap();
-                    w.flush().unwrap();
+                    let mut line = val.to_string();
+                    line.push('\n');
+                    let _ = w.write_all(line.as_bytes());
+                    let _ = w.flush();
                 };
                 let read = |r: &mut BufReader<PipeReader>| -> Option<serde_json::Value> {
                     let line = crate::process::read_acp_frame_line(r).unwrap()?;
@@ -12266,8 +12269,10 @@ mod acp_receive_ordering_3b_tests {
             use std::io::{BufReader, Write};
             let mut reader = BufReader::new(c2s_reader);
             let send = |w: &mut crate::fake_server::PipeWriter, val: &serde_json::Value| {
-                writeln!(w, "{val}").unwrap();
-                w.flush().unwrap();
+                let mut line = val.to_string();
+                line.push('\n');
+                let _ = w.write_all(line.as_bytes());
+                let _ = w.flush();
             };
             let read = |r: &mut BufReader<PipeReader>| -> Option<serde_json::Value> {
                 let line = crate::process::read_acp_frame_line(r).unwrap()?;
@@ -12508,8 +12513,10 @@ mod acp_receive_ordering_3b_tests {
                     use std::io::{BufReader, Write};
                     let mut reader = BufReader::new(c2s_reader);
                     let send = |w: &mut crate::fake_server::PipeWriter, val: &serde_json::Value| {
-                        writeln!(w, "{val}").unwrap();
-                        w.flush().unwrap();
+                        let mut line = val.to_string();
+                        line.push('\n');
+                        let _ = w.write_all(line.as_bytes());
+                        let _ = w.flush();
                     };
                     let read = |r: &mut BufReader<PipeReader>| -> Option<serde_json::Value> {
                         let line = crate::process::read_acp_frame_line(r).unwrap()?;
@@ -12675,8 +12682,10 @@ mod acp_receive_ordering_3b_tests {
         let server_thread = thread::spawn(move || {
             let mut reader = BufReader::new(server_reader_file);
             let send = |w: &mut File, val: &serde_json::Value| {
-                writeln!(w, "{val}").unwrap();
-                w.flush().unwrap();
+                let mut line = val.to_string();
+                line.push('\n');
+                let _ = w.write_all(line.as_bytes());
+                let _ = w.flush();
             };
             let read = |r: &mut BufReader<File>| -> Option<serde_json::Value> {
                 let line = crate::process::read_acp_frame_line(r).unwrap()?;
@@ -12928,8 +12937,10 @@ mod acp_receive_ordering_3b_tests {
                 use std::io::{BufReader, Read, Write};
                 let mut reader = BufReader::new(c2s_reader);
                 let send = |w: &mut crate::fake_server::PipeWriter, val: &serde_json::Value| {
-                    writeln!(w, "{val}").unwrap();
-                    w.flush().unwrap();
+                    let mut line = val.to_string();
+                    line.push('\n');
+                    let _ = w.write_all(line.as_bytes());
+                    let _ = w.flush();
                 };
                 let read = |r: &mut BufReader<PipeReader>| -> serde_json::Value {
                     let line = crate::process::read_acp_frame_line(r).unwrap().unwrap();
@@ -13082,8 +13093,10 @@ mod acp_receive_ordering_3b_tests {
                 use std::io::{BufReader, Write};
                 let mut reader = BufReader::new(c2s_reader);
                 let send = |w: &mut crate::fake_server::PipeWriter, val: &serde_json::Value| {
-                    writeln!(w, "{val}").unwrap();
-                    w.flush().unwrap();
+                    let mut line = val.to_string();
+                    line.push('\n');
+                    let _ = w.write_all(line.as_bytes());
+                    let _ = w.flush();
                 };
                 let read = |r: &mut BufReader<PipeReader>| -> serde_json::Value {
                     let line = crate::process::read_acp_frame_line(r).unwrap().unwrap();
