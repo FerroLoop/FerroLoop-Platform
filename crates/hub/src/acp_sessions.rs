@@ -17,7 +17,7 @@ use crate::lifecycle::{HostedSessionRecord, LifecycleError};
 
 pub(crate) const DRIVER_TIMEOUT: Duration = Duration::from_secs(20);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-const EXIT_OBSERVATION_TIMEOUT: Duration = Duration::from_millis(250);
+pub(crate) const EXIT_OBSERVATION_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Default)]
 pub(crate) struct AcpSessions {
@@ -42,6 +42,38 @@ impl HubState {
             .get(session_id)
             .filter(|entry| !entry.closing)
             .map(|entry| Arc::clone(&entry.driver))
+    }
+
+    pub(crate) fn active_acp_drivers(&self) -> Vec<(String, Arc<dyn InteractiveSessionDriver>)> {
+        self.acp_sessions
+            .drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(_, entry)| !entry.closing)
+            .map(|(id, entry)| (id.clone(), Arc::clone(&entry.driver)))
+            .collect()
+    }
+
+    /// Definitive exit was verified under the exact hosted binding. Remove only
+    /// that handle, even when a dead transport cannot acknowledge a close request.
+    pub(crate) fn remove_exited_acp_driver(
+        &self,
+        id: &str,
+        expected: &Arc<dyn InteractiveSessionDriver>,
+    ) -> Option<Arc<dyn InteractiveSessionDriver>> {
+        let mut drivers = self
+            .acp_sessions
+            .drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if drivers
+            .get(id)
+            .is_some_and(|entry| !entry.closing && Arc::ptr_eq(&entry.driver, expected))
+        {
+            return drivers.remove(id).map(|entry| entry.driver);
+        }
+        None
     }
 
     pub(crate) fn acp_wire_socket(&self) -> Option<PathBuf> {
@@ -375,6 +407,8 @@ pub(crate) mod tests {
         pub(crate) resumes: Mutex<Vec<InteractiveResumeRequest>>,
         pub(crate) closes: Arc<AtomicUsize>,
         pub(crate) active_turn: Arc<Mutex<Option<String>>>,
+        readiness: Arc<Mutex<Option<AdapterReadiness>>>,
+        config_store: Option<PathBuf>,
         pub(crate) interrupts: Arc<Mutex<Vec<String>>>,
     }
 
@@ -395,6 +429,8 @@ pub(crate) mod tests {
                 binding: request.binding.clone().with_vendor_session_id(NATIVE_ID),
                 closes: self.closes.clone(),
                 active_turn: self.active_turn.clone(),
+                readiness: self.readiness.clone(),
+                config_store: self.config_store.clone(),
                 interrupts: self.interrupts.clone(),
             }))
         }
@@ -421,6 +457,8 @@ pub(crate) mod tests {
         binding: AdapterIdentityBinding,
         closes: Arc<AtomicUsize>,
         active_turn: Arc<Mutex<Option<String>>>,
+        readiness: Arc<Mutex<Option<AdapterReadiness>>>,
+        config_store: Option<PathBuf>,
         interrupts: Arc<Mutex<Vec<String>>>,
     }
 
@@ -433,9 +471,13 @@ pub(crate) mod tests {
     impl SessionObserver for FakeDriver {
         fn observe(
             &self,
-            _: &AdapterIdentityBinding,
+            binding: &AdapterIdentityBinding,
             _: Duration,
         ) -> Result<AdapterReadiness, VendorAdapterError> {
+            assert_eq!(binding, &self.binding);
+            if let Some(readiness) = *self.readiness.lock().unwrap() {
+                return Ok(readiness);
+            }
             Ok(if self.active_turn_id().is_some() {
                 AdapterReadiness::Busy
             } else {
@@ -500,10 +542,28 @@ pub(crate) mod tests {
 
         fn set_model(
             &self,
-            _: &str,
+            model: &str,
             _: Duration,
         ) -> Result<InteractiveSessionConfig, VendorAdapterError> {
-            Ok(self.config())
+            if let Some(path) = &self.config_store {
+                let store = fl_store::open_store(path).unwrap();
+                let saved = lifecycle::get_hosted_session_by_id(&store, &self.binding.host_session)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(saved.acp_session_id, self.binding.vendor_session_id);
+                assert_eq!(saved.acp_generation, Some(self.binding.generation));
+                assert_eq!(saved.status, STATUS_STOPPED);
+                assert_eq!(saved.stop_reason.as_deref(), Some("acp_launch_pending"));
+            }
+            Ok(InteractiveSessionConfig {
+                model: Some(fl_core::vendor_adapter::InteractiveConfigAxis {
+                    id: "model".into(),
+                    name: "Model".into(),
+                    current_value: model.into(),
+                    options: Vec::new(),
+                }),
+                ..InteractiveSessionConfig::default()
+            })
         }
 
         fn set_thought_level(
@@ -576,7 +636,10 @@ pub(crate) mod tests {
                 ..crate::HubServerConfig::default()
             });
             state.set_acp_wire_socket(Some(home.path().join("hub-acp.sock")));
-            let factory = Arc::new(FakeFactory::default());
+            let factory = Arc::new(FakeFactory {
+                config_store: Some(state.config.store_path.clone()),
+                ..FakeFactory::default()
+            });
             state.acp_sessions.registry.register(factory.clone());
             Self {
                 home: home,
@@ -593,8 +656,8 @@ pub(crate) mod tests {
             .unwrap();
         }
 
-        fn spin_up(&self, vendor: &str) -> Result<lifecycle::SpinUpResponse, LifecycleError> {
-            let request = SpinUpRequest {
+        fn request(&self, vendor: &str) -> SpinUpRequest {
+            SpinUpRequest {
                 session_protocol: SessionProtocolKind::AcpV1Stdio,
                 persona: "acp-test".into(),
                 project: "test-project".into(),
@@ -611,11 +674,14 @@ pub(crate) mod tests {
                 ),
                 posture: fl_core::permissions::Posture::Auto,
                 ..SpinUpRequest::default()
-            };
+            }
+        }
+
+        fn spin_up(&self, vendor: &str) -> Result<lifecycle::SpinUpResponse, LifecycleError> {
             lifecycle::spin_up_acp_http(
                 &self.state,
                 &crate::api::lifecycle_env(&self.state),
-                &request,
+                &self.request(vendor),
                 "owner",
                 Caller::Owner,
             )
@@ -753,6 +819,90 @@ pub(crate) mod tests {
         ));
         assert!(fx.factory.resumes.lock().unwrap().is_empty());
         assert_eq!(fx.factory.closes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn launch_persists_exact_acp_binding_before_configuration() {
+        let fx = Fixture::new();
+        fx.opt_in();
+        let request = SpinUpRequest {
+            model: Some("fixture-model".into()),
+            ..fx.request(VENDOR)
+        };
+        lifecycle::spin_up_acp_http(
+            &fx.state,
+            &crate::api::lifecycle_env(&fx.state),
+            &request,
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap();
+        let saved = record(&fx.state);
+        assert_eq!(saved.status, STATUS_RUNNING);
+        assert_eq!(saved.acp_session_id.as_deref(), Some(NATIVE_ID));
+    }
+
+    #[test]
+    fn cold_boot_loads_pending_launch_with_exact_persisted_identity() {
+        let fx = Fixture::new();
+        fx.opt_in();
+        fx.spin_up(VENDOR).unwrap();
+        let mut pending = record(&fx.state);
+        pending.status = STATUS_STOPPED.into();
+        pending.stop_reason = Some("acp_launch_pending".into());
+        {
+            let store = fx.state.open_store().unwrap();
+            lifecycle::persist_hosted_session(&*store, &pending, "owner").unwrap();
+        }
+
+        let cold = HubState::new(fx.state.config.clone());
+        cold.set_acp_wire_socket(Some(fx.home.path().join("new-hub-acp.sock")));
+        cold.acp_sessions.registry.register(fx.factory.clone());
+        lifecycle::reconcile_acp_sessions_at_boot(&cold, std::slice::from_ref(&pending));
+
+        let attempts = fx.factory.resumes.lock().unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].mode, InteractiveResumeMode::Load);
+        assert_eq!(attempts[0].request.vendor_session_id, NATIVE_ID);
+        assert_eq!(fx.factory.launches.lock().unwrap().len(), 1);
+        let saved = record(&cold);
+        assert_eq!(saved.status, STATUS_STOPPED);
+        assert_eq!(saved.stop_reason.as_deref(), Some("acp_resume_failed"));
+        assert_eq!(saved.acp_session_id, pending.acp_session_id);
+    }
+
+    #[test]
+    fn definitive_acp_exit_stops_exact_driver_and_preserves_route() {
+        let fx = Fixture::new();
+        fx.opt_in();
+        fx.spin_up(VENDOR).unwrap();
+        let launched = record(&fx.state);
+        let route = fx
+            .state
+            .route_files()
+            .load()
+            .get("acp-test")
+            .unwrap()
+            .clone();
+        for transient in [AdapterReadiness::Unknown, AdapterReadiness::Busy] {
+            *fx.factory.readiness.lock().unwrap() = Some(transient);
+            lifecycle::reconcile_and_respawn_hosted_sessions_in_hub(&fx.state).unwrap();
+            assert_eq!(record(&fx.state).status, STATUS_RUNNING);
+            assert!(fx.state.acp_driver(HOSTED_ID).is_some());
+        }
+
+        *fx.factory.readiness.lock().unwrap() = Some(AdapterReadiness::Exited);
+        lifecycle::reconcile_and_respawn_hosted_sessions_in_hub(&fx.state).unwrap();
+        let stopped = record(&fx.state);
+        assert_eq!(stopped.status, STATUS_STOPPED);
+        assert_eq!(stopped.stop_reason.as_deref(), Some("acp_driver_exited"));
+        assert_eq!(stopped.acp_session_id, launched.acp_session_id);
+        assert_eq!(stopped.acp_generation, launched.acp_generation);
+        assert!(fx.state.acp_driver(HOSTED_ID).is_none());
+        assert_eq!(fx.state.route_files().load().get("acp-test"), Some(&route));
+        assert_eq!(fx.factory.closes.load(Ordering::Relaxed), 1);
+        assert_eq!(fx.factory.launches.lock().unwrap().len(), 1);
+        assert!(fx.factory.resumes.lock().unwrap().is_empty());
     }
 
     #[test]

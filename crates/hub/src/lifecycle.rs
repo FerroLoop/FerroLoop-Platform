@@ -13417,8 +13417,9 @@ where
 pub fn reconcile_and_respawn_hosted_sessions_in_hub(
     state: &crate::HubState,
 ) -> Result<Vec<RestartResponse>, LifecycleError> {
-    let store_guard = state.try_open_lifecycle_store()?;
     let env = crate::api::lifecycle_env(state);
+    acp::reconcile_exited_acp_drivers(state, &env)?;
+    let store_guard = state.try_open_lifecycle_store()?;
     let auto_respawn =
         AutoRespawn::from_env_value(std::env::var("FL_HUB_AUTO_RESPAWN").ok().as_deref());
     reconcile_and_respawn_with_launch_guard(

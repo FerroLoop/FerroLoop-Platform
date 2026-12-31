@@ -1,6 +1,12 @@
 //! Hosted lifecycle for opt-in ACP sessions. The caller never falls back to a native launch.
 
+use std::sync::Arc;
+
+use fl_core::vendor_adapter::{AdapterReadiness, InteractiveSessionDriver};
+
 use super::*;
+
+const ACP_LAUNCH_PENDING: &str = "acp_launch_pending";
 
 /// Open the experimental Hub transport only on an explicit ACP request.
 pub(crate) fn spin_up_acp_http(
@@ -112,7 +118,7 @@ pub(crate) fn spin_up_acp_http(
             hosted: true,
             status: STATUS_STOPPED.into(),
             block: None,
-            stop_reason: Some("acp_launch_pending".into()),
+            stop_reason: Some(ACP_LAUNCH_PENDING.into()),
             launch_prerequisite_detail: None,
             restart_policy: "never".into(),
             restart_count: 0,
@@ -329,10 +335,7 @@ fn complete_acp_activation(
     assignments: &RegistryAuthorityGuard,
     socket: &Path,
     record: &mut HostedSessionRecord,
-    activation: Result<
-        std::sync::Arc<dyn fl_core::vendor_adapter::InteractiveSessionDriver>,
-        LifecycleError,
-    >,
+    activation: Result<Arc<dyn InteractiveSessionDriver>, LifecycleError>,
     by: &str,
 ) -> Result<(), LifecycleError> {
     use crate::acp_sessions;
@@ -348,6 +351,19 @@ fn complete_acp_activation(
         let native_id = driver.vendor_session_id();
         record.acp_session_id = Some(native_id.clone());
         record.vendor_session_id = Some(native_id.clone());
+        {
+            let store = state.reopen_registry_store(assignments)?;
+            reload_acp_record(&*store, &before_activation)?;
+            verify_activation_binding(&*store, record, driver.as_ref())?;
+            // The factory has returned an exact native identity. Record it while
+            // still pending so a crash during profile changes can only load that
+            // conversation. Keeping the store closed during the RPCs avoids
+            // blocking unrelated workspace reads.
+            if before_activation.acp_session_id.is_none() {
+                record.updated_at_ms = now_ms();
+                persist_hosted_session(&*store, record, by)?;
+            }
+        }
         if let Some(model) = record.model.as_deref() {
             let error = || {
                 acp_sessions::conflict(
@@ -380,14 +396,15 @@ fn complete_acp_activation(
             }
         }
         let store = state.reopen_registry_store(assignments)?;
-        reload_acp_record(&*store, &before_activation)?;
-        let agent = ensure_acp_assignment(&*store, record)?;
-        if driver.binding().agent_id != agent.id.as_str() {
-            return Err(acp_sessions::conflict(
-                "acp_assignment_changed",
-                "ACP driver assignment changed",
-            ));
-        }
+        reload_acp_record(&*store, record)?;
+        verify_activation_binding(&*store, record, driver.as_ref())?;
+        check_acp_routes(
+            env,
+            &record.persona,
+            &record.session_id,
+            Some(record),
+            socket,
+        )?;
         let route = VendorRoute::HubManaged {
             vendor: record.vendor.clone(),
             hosted_id: record.session_id.clone(),
@@ -428,6 +445,22 @@ fn complete_acp_activation(
         return Err(error);
     }
     Ok(())
+}
+
+fn verify_activation_binding(
+    store: &impl AgentRegistry,
+    record: &HostedSessionRecord,
+    driver: &dyn InteractiveSessionDriver,
+) -> Result<(), LifecycleError> {
+    ensure_acp_assignment(store, record)?;
+    if crate::acp_sessions::record_matches_driver(record, driver) {
+        Ok(())
+    } else {
+        Err(crate::acp_sessions::conflict(
+            "acp_binding_changed",
+            "ACP driver assignment changed",
+        ))
+    }
 }
 
 pub(crate) fn restart_acp_http(
@@ -568,7 +601,10 @@ pub(crate) fn reconcile_acp_sessions_at_boot(
     for record in records.iter().filter(|record| {
         record.session_protocol == SessionProtocolKind::AcpV1Stdio
             && record.hosted
-            && record.status == STATUS_RUNNING
+            && (record.status == STATUS_RUNNING
+                || (record.status == STATUS_STOPPED
+                    && record.stop_reason.as_deref() == Some(ACP_LAUNCH_PENDING)
+                    && record.acp_session_id.is_some()))
             && state.acp_driver(&record.session_id).is_none()
     }) {
         with_background_lifecycle_fence(&env, record, "ACP boot reconciliation", |env| {
@@ -585,6 +621,61 @@ pub(crate) fn reconcile_acp_sessions_at_boot(
             Ok(())
         });
     }
+}
+
+pub(super) fn reconcile_exited_acp_drivers(
+    state: &crate::HubState,
+    env: &LifecycleEnv<'_>,
+) -> Result<(), LifecycleError> {
+    use crate::acp_sessions::{EXIT_OBSERVATION_TIMEOUT, record_matches_driver};
+
+    for (id, driver) in state.active_acp_drivers() {
+        let binding = driver.binding();
+        if !matches!(
+            driver.observe(&binding, EXIT_OBSERVATION_TIMEOUT),
+            Ok(AdapterReadiness::Exited)
+        ) {
+            continue;
+        }
+
+        let candidate = {
+            let store = state.try_open_lifecycle_store()?;
+            get_hosted_session_record(&*store, &id)?
+        };
+        let Some(candidate) = candidate.filter(|record| record.status == STATUS_RUNNING) else {
+            continue;
+        };
+
+        with_background_lifecycle_fence(env, &candidate, "ACP exit reconciliation", |_| {
+            let store = state.open_store()?;
+            let _assignments = protect_hosted_launch(&store)?;
+            let mut record = reload_acp_record(&*store, &candidate)?;
+            ensure_acp_assignment(&*store, &record)?;
+            if driver.binding() != binding
+                || !record_matches_driver(&record, driver.as_ref())
+                || !state
+                    .acp_driver(&id)
+                    .is_some_and(|active| Arc::ptr_eq(&active, &driver))
+            {
+                return Ok(());
+            }
+
+            record.status = STATUS_STOPPED.into();
+            record.stop_reason = Some("acp_driver_exited".into());
+            record.launch_prerequisite_detail = None;
+            record.acp_profile_fingerprint = None;
+            record.updated_at_ms = now_ms();
+            persist_hosted_session(&*store, &record, "hub")?;
+            let removed = state.remove_exited_acp_driver(&id, &driver);
+            drop(store);
+            if let Some(removed) = removed {
+                let _ = crate::acp_sessions::close(removed.as_ref());
+            }
+            crate::discovery::invalidate_route_discovery_cache();
+            Ok(())
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn decommission_acp_http(
