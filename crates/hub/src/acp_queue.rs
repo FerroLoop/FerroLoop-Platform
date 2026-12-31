@@ -122,10 +122,7 @@ impl QueuedOperatorPrompt {
 }
 
 fn acp_retirement_unavailable() -> lifecycle::LifecycleError {
-    crate::acp_sessions::conflict(
-        "acp_queue_unavailable",
-        "The ACP queue is unavailable for teardown",
-    )
+    crate::acp_sessions::conflict("acp_queue_unavailable", "The ACP queue is unavailable")
 }
 
 impl PromptQueueState {
@@ -208,6 +205,25 @@ impl PromptQueueState {
 }
 
 impl HubState {
+    /// Hold exclusive registry authority while checking the claim and replacing or
+    /// closing the driver. A worker starting later cannot prepare under that authority.
+    pub(crate) fn preflight_acp_queue_idle(
+        &self,
+        session_id: &str,
+    ) -> Result<(), lifecycle::LifecycleError> {
+        let queues = self
+            .prompt_queues
+            .lock()
+            .map_err(|_| acp_retirement_unavailable())?;
+        if queues.active_queue_sends.contains(session_id) {
+            return Err(crate::acp_sessions::conflict(
+                "acp_queue_busy",
+                "The ACP queue is delivering or reconciling a prompt. Retry when the driver call finishes.",
+            ));
+        }
+        Ok(())
+    }
+
     /// The caller holds the workspace's exclusive registry authority through teardown,
     /// so Operator and Wire admission cannot add more ACP work after this check.
     pub(crate) fn preflight_acp_queue_retirement(
@@ -476,14 +492,21 @@ struct AcpDrainClaim {
 
 impl AcpDrainClaim {
     fn run_protected(&self, driver: Arc<dyn InteractiveSessionDriver>) {
-        let Some(_authority) = self.dispatch_authority(driver.as_ref()) else {
-            return;
-        };
-        self.run(driver.as_ref(), || {
+        let is_current = || {
             self.state
                 .acp_driver(&self.item.session_id)
                 .is_some_and(|current| Arc::ptr_eq(&current, &driver))
-        });
+        };
+        let Some(authority) = self.dispatch_authority(driver.as_ref()) else {
+            return;
+        };
+        let binding = driver.binding();
+        let Some(request) = self.prepare(driver.as_ref(), &binding, &is_current) else {
+            return;
+        };
+        // The per-session claim still fences driver replacement and the next prompt.
+        drop(authority);
+        self.execute(driver.as_ref(), request, is_current);
     }
 
     fn dispatch_authority(
@@ -500,40 +523,45 @@ impl AcpDrainClaim {
             return None;
         }
         lifecycle::ensure_acp_assignment(&*store, &record).ok()?;
-        // Keep the assignment stable while the driver runs without keeping the Store open.
         Some(authority)
     }
 
-    fn run(&self, driver: &dyn InteractiveSessionDriver, is_current: impl Fn() -> bool) {
-        let binding = driver.binding();
-        let Some(pin) = &self.item.acp_binding else {
-            return;
-        };
-        if !pin.matches(&binding) || !is_current() {
+    fn prepare<'a>(
+        &'a self,
+        driver: &dyn InteractiveSessionDriver,
+        binding: &'a AdapterIdentityBinding,
+        is_current: &impl Fn() -> bool,
+    ) -> Option<TurnRequest<'a>> {
+        if !self.item.acp_binding.as_ref()?.matches(binding) || !is_current() {
+            return None;
+        }
+        let request = TurnRequest::new(binding, self.item.acp_request_id.as_deref()?).ok()?;
+        if self.item.delivery_state == QueuedDeliveryState::Pending
+            && (!matches!(
+                driver.observe(binding, OBSERVE_TIMEOUT),
+                Ok(AdapterReadiness::ReadyIdle)
+            ) || !is_current()
+                || !self.persist_sending())
+        {
+            return None;
+        }
+        Some(request)
+    }
+
+    fn execute(
+        &self,
+        driver: &dyn InteractiveSessionDriver,
+        request: TurnRequest<'_>,
+        is_current: impl Fn() -> bool,
+    ) {
+        if !is_current() {
+            if self.item.delivery_state == QueuedDeliveryState::Pending {
+                self.restore_unsent_head();
+            }
             return;
         }
-        let Some(request) = self
-            .item
-            .acp_request_id
-            .as_deref()
-            .and_then(|id| TurnRequest::new(&binding, id).ok())
-        else {
-            return;
-        };
         let outcome = match self.item.delivery_state {
             QueuedDeliveryState::Pending => {
-                if !matches!(
-                    driver.observe(&binding, OBSERVE_TIMEOUT),
-                    Ok(AdapterReadiness::ReadyIdle)
-                ) || !is_current()
-                    || !self.persist_sending()
-                {
-                    return;
-                }
-                if !is_current() {
-                    self.restore_unsent_head();
-                    return;
-                }
                 driver.deliver(request, &self.item.effective_body, PROMPT_TIMEOUT)
             }
             QueuedDeliveryState::Unconfirmed => driver.reconcile(request, RECONCILE_TIMEOUT),

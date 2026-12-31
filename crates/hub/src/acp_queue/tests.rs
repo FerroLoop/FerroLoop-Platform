@@ -8,7 +8,7 @@ use fl_core::vendor_adapter::{
     PermissionResponder, PermissionResponse, SessionObserver, TurnDelivery, TurnInterrupt,
     TurnReconciliation, VendorAdapterError,
 };
-use std::sync::{Barrier, Mutex};
+use std::sync::{Barrier, Mutex, mpsc};
 use tempfile::TempDir;
 
 const HOSTED_ID: &str = "claude:queue";
@@ -68,6 +68,20 @@ fn operation_support() -> InteractiveOperationSupport {
 }
 
 #[derive(Debug)]
+struct BlockedDriverCall {
+    entered: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
+}
+
+impl BlockedDriverCall {
+    fn wait(self) {
+        if self.entered.send(()).is_ok() {
+            let _ = self.release.recv();
+        }
+    }
+}
+
+#[derive(Debug)]
 struct FakeDriver {
     binding: AdapterIdentityBinding,
     readiness: Mutex<AdapterReadiness>,
@@ -76,6 +90,8 @@ struct FakeDriver {
     closes: Mutex<usize>,
     delivery_outcome: TurnDeliveryOutcome,
     reconciliation_outcome: Mutex<TurnDeliveryOutcome>,
+    delivery_block: Mutex<Option<BlockedDriverCall>>,
+    reconciliation_block: Mutex<Option<BlockedDriverCall>>,
 }
 
 impl FakeDriver {
@@ -88,12 +104,16 @@ impl FakeDriver {
             closes: Mutex::new(0),
             delivery_outcome,
             reconciliation_outcome: Mutex::new(unknown()),
+            delivery_block: Mutex::new(None),
+            reconciliation_block: Mutex::new(None),
         }
     }
 
     fn drain_step(&self, hub: &HubState) {
-        if let Some(claim) = hub.claim_acp_queue_head(HOSTED_ID, &self.binding, false) {
-            claim.run(self, || true);
+        if let Some(claim) = hub.claim_acp_queue_head(HOSTED_ID, &self.binding, false)
+            && let Some(request) = claim.prepare(self, &self.binding, &|| true)
+        {
+            claim.execute(self, request, || true);
         }
     }
 }
@@ -123,6 +143,9 @@ impl TurnDelivery for FakeDriver {
             .lock()
             .unwrap()
             .push((request.request_id().into(), body.into()));
+        if let Some(block) = self.delivery_block.lock().unwrap().take() {
+            block.wait();
+        }
         self.delivery_outcome.clone()
     }
 }
@@ -134,6 +157,9 @@ impl TurnReconciliation for FakeDriver {
             .lock()
             .unwrap()
             .push(request.request_id().into());
+        if let Some(block) = self.reconciliation_block.lock().unwrap().take() {
+            block.wait();
+        }
         self.reconciliation_outcome.lock().unwrap().clone()
     }
 }
@@ -507,6 +533,107 @@ impl HostedQueueFixture {
             Ok(Some(_))
         ));
     }
+}
+
+#[test]
+fn blocking_driver_calls_release_workspace_authority_and_fence_only_their_session() {
+    let fixture = HostedQueueFixture::new();
+    let hub = &fixture.hub;
+    let driver = fixture.start();
+    fixture.enqueue(&driver, "head", None);
+    fixture.enqueue(&driver, "tail", Some(WIRE_ID));
+    let request_id = hub.session_queue(HOSTED_ID)[0]
+        .acp_request_id
+        .clone()
+        .unwrap();
+
+    for (block, head_state) in [
+        (&driver.delivery_block, QueuedDeliveryState::Sending),
+        (
+            &driver.reconciliation_block,
+            QueuedDeliveryState::Unconfirmed,
+        ),
+    ] {
+        std::thread::scope(|scope| {
+            let (entered, entered_rx) = mpsc::channel();
+            let (release_tx, release) = mpsc::channel();
+            *block.lock().unwrap() = Some(BlockedDriverCall { entered, release });
+            let claim = hub
+                .claim_acp_queue_head(HOSTED_ID, &driver.binding, false)
+                .unwrap();
+            let active_driver: Arc<dyn InteractiveSessionDriver> = driver.clone();
+            scope.spawn(move || claim.run_protected(active_driver));
+            entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+            let journal = fixture
+                ._dir
+                .path()
+                .join("state.fls.operator-queue/queue.json");
+            let snapshot: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(journal).unwrap()).unwrap();
+            assert_eq!(
+                snapshot["rows"][0]["item"]["delivery_state"],
+                json!(head_state)
+            );
+            assert_eq!(snapshot["rows"][0]["item"]["acp_request_id"], request_id);
+            assert_eq!(snapshot["rows"][1]["item"]["delivery_state"], "pending");
+
+            let record = {
+                let store = hub.open_store().unwrap();
+                let authority = RegistryAuthorityGuard::acquire(&store, true)
+                    .expect("a blocked ACP driver call must leave workspace authority available");
+                let record = lifecycle::get_hosted_session_by_id(&*store, HOSTED_ID)
+                    .unwrap()
+                    .unwrap();
+                drop(authority);
+                record
+            };
+            assert!(
+                hub.claim_acp_queue_head(HOSTED_ID, &driver.binding, false)
+                    .is_none()
+            );
+            let env = crate::api::lifecycle_env(hub);
+            let restart = lifecycle::restart_acp_http(hub, &env, &record, "owner");
+            assert!(matches!(
+                restart,
+                Err(lifecycle::LifecycleError::ProtocolConflict {
+                    code: "acp_queue_busy",
+                    ..
+                })
+            ));
+            for mode in [DecommissionMode::Prepare, DecommissionMode::Teardown] {
+                let result = lifecycle::decommission_acp_http(
+                    hub,
+                    &env,
+                    &record,
+                    mode,
+                    "owner",
+                    Caller::Owner,
+                );
+                assert!(matches!(
+                    result,
+                    Err(lifecycle::LifecycleError::ProtocolConflict {
+                        code: "acp_queue_busy",
+                        ..
+                    })
+                ));
+            }
+            release_tx.send(()).unwrap();
+        });
+    }
+
+    assert_eq!(*driver.closes.lock().unwrap(), 0);
+    assert_eq!(
+        driver.deliveries.lock().unwrap().as_slice(),
+        &[(request_id.clone(), "head".into())]
+    );
+    assert_eq!(
+        driver.reconciliations.lock().unwrap().as_slice(),
+        &[request_id]
+    );
+    let queue = hub.session_queue(HOSTED_ID);
+    assert_eq!(queue[0].delivery_state, QueuedDeliveryState::Unconfirmed);
+    assert_eq!(queue[1].delivery_state, QueuedDeliveryState::Pending);
 }
 
 #[test]
