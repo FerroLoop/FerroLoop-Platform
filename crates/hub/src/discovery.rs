@@ -1561,11 +1561,22 @@ fn agy_built_in_model_ids() -> Vec<String> {
     crate::vendors_api::built_in_model_ids(AdapterKind::Antigravity.vendor_id())
 }
 
+fn agy_catalog_ids_for_config(config: &agy_model::ModelConfig) -> Vec<String> {
+    let mut ids = config.base_model_ids();
+    for id in agy_built_in_model_ids() {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
 fn resolve_agy_model_info(
     config: &agy_model::ModelConfig,
     placeholder: Option<&str>,
 ) -> SessionModelInfo {
-    let resolved = agy_model::resolve_model(config, placeholder, &agy_built_in_model_ids);
+    let catalog_ids = || agy_catalog_ids_for_config(config);
+    let resolved = agy_model::resolve_model(config, placeholder, &catalog_ids);
     SessionModelInfo {
         model: resolved.model,
         thinking_level: resolved.thinking_level,
@@ -1678,11 +1689,13 @@ fn agy_cached_generator_model(
     csrf: &str,
     session_id: &str,
     transcript_path: Option<&str>,
+    config: &agy_model::ModelConfig,
 ) -> Option<String> {
     let key = (port, session_id.to_string());
     if let Some(hit) = agy_cache_get(&AGY_PLACEHOLDER_CACHE, &key) {
         return hit;
     }
+    let catalog_ids = || agy_catalog_ids_for_config(config);
     let placeholder = agy_model::observe_generator_model(
         || agy_transcript_tail(transcript_path),
         |query| {
@@ -1699,7 +1712,7 @@ fn agy_cached_generator_model(
             };
             agy_model_rpc(port, csrf, request, AGY_TRAJECTORY_MAX_BYTES)
         },
-        &agy_built_in_model_ids,
+        &catalog_ids,
     );
     agy_cache_put(&AGY_PLACEHOLDER_CACHE, key, placeholder.clone());
     placeholder
@@ -1752,7 +1765,7 @@ fn agy_live_model_info_for_transcript(
     let Some(config) = agy_cached_model_config(port, &csrf) else {
         return offline_agy_model_info();
     };
-    let placeholder = agy_cached_generator_model(port, &csrf, session_id, transcript_path);
+    let placeholder = agy_cached_generator_model(port, &csrf, session_id, transcript_path, &config);
     resolve_agy_model_info(&config, placeholder.as_deref())
 }
 
@@ -8498,6 +8511,54 @@ not json
         );
         assert_eq!(info.model.as_deref(), Some("gemini-4-argon"));
         assert_eq!(info.thinking_level.as_deref(), Some("low"));
+        stub.shutdown();
+    }
+
+    #[test]
+    fn agy_live_model_normalizes_dotted_settings_change_against_config_when_built_in_is_empty() {
+        let _catalog = TestCatalogRegistry::install_defaults();
+        assert!(
+            agy_built_in_model_ids().is_empty(),
+            "production Antigravity built-in catalog must be empty"
+        );
+        let tmp = TempDir::new().unwrap();
+        let tx_with_settings = write_agy_transcript(
+            tmp.path(),
+            concat!(
+                "{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"Start\"}\n",
+                "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"content\":\"Done\"}\n",
+                "{\"step_index\":2,\"type\":\"USER_INPUT\",\"content\":\"<USER_SETTINGS_CHANGE>\\nThe user changed setting `Model Selection` from Gemini 4 Argon (Low) to Claude Sonnet 5.5 (High).\\n</USER_SETTINGS_CHANGE>\"}\n"
+            ),
+        );
+        let [full, _] = agy_step_bodies(&[
+            user_input_step(Some("MODEL_PLACEHOLDER_M419"), None),
+            planner_step("MODEL_PLACEHOLDER_M419"),
+        ]);
+        let full: &'static str = Box::leak(full.into_boxed_str());
+        let stub = spawn_agy_stub_with_steps(
+            AGY_PENDING_CONFIG_FIXTURE,
+            full,
+            "agy-live-dotted-settings-empty-builtin",
+            None,
+        );
+        let addr = format!("127.0.0.1:{}", stub.port);
+        let info = agy_live_model_info_for_transcript(
+            Some(&addr),
+            Some("stub-csrf"),
+            "agy-live-dotted-settings-empty-builtin",
+            Some(&tx_with_settings),
+            false,
+        );
+        assert_eq!(info.model.as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!(info.thinking_level.as_deref(), Some("high"));
+        assert!(
+            info.available_models
+                .iter()
+                .any(|model| model == "claude-sonnet-5-5"),
+            "available_models should include claude-sonnet-5-5: {:?}",
+            info.available_models
+        );
+        assert!(!info.model_is_default);
         stub.shutdown();
     }
 

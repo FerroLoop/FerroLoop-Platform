@@ -1140,8 +1140,13 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
       : null;
   const vendorsReady =
     !vendorList.loading && !vendorList.error && vendorOptions.length > 0;
+  const backgroundColdReloading =
+    vendorCatalog.loading && modelCatalog !== null && pendingLiveCatalog && !vendorCatalog.error;
   const catalogReady =
-    vendor !== "" && modelCatalog !== null && !vendorCatalog.loading && !vendorCatalog.error;
+    vendor !== "" &&
+    modelCatalog !== null &&
+    (!vendorCatalog.loading || backgroundColdReloading) &&
+    !vendorCatalog.error;
   // The permission comes from the vendor catalog's presets (#635 slice E): the catalog's default
   // preset until the user picks another one or Advanced. A choice belongs to one vendor; another
   // vendor starts at its own default. A vendor with no preset the user can pick without
@@ -1198,7 +1203,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
       ? `The vendor list could not be loaded: ${vendorList.error}`
       : vendorOptions.length === 0
         ? "The Hub offers no vendor that can launch."
-        : vendorCatalog.loading
+        : vendorCatalog.loading && !backgroundColdReloading
           ? "The vendor's models are still loading."
           : vendorCatalog.error
             ? `The vendor's models could not be loaded: ${vendorCatalog.error}`
@@ -1788,7 +1793,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                   ? "The Hub offers no vendor that can launch."
                   : vendorCatalog.error
                     ? `Models unavailable: ${vendorCatalog.error}`
-                    : modelCatalog === null || vendorCatalog.loading
+                    : modelCatalog === null || (vendorCatalog.loading && !backgroundColdReloading)
                       ? "Loading models…"
                       : (
                         <span data-testid="spin-up-catalog-source">

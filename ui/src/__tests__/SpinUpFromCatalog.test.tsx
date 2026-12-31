@@ -1262,4 +1262,64 @@ describe("cold startup stale built-in catalog handling (antigravity-stale-picker
       vi.useRealTimers();
     }
   });
+
+  it("keeps permission presets, vendor-default spin-up, and catalog status steady while a background cold reload is in flight", async () => {
+    vi.useFakeTimers();
+    try {
+      const staleBuiltIn = makeStaleBuiltIn();
+      const liveCatalog = makeLiveCatalog();
+      let resolveReload!: (catalog: ReturnType<typeof makeLiveCatalog>) => void;
+      const deferredReload = new Promise<ReturnType<typeof makeLiveCatalog>>((resolve) => {
+        resolveReload = resolve;
+      });
+      const { catalog } = stubGoldenVendors();
+      catalog
+        .mockResolvedValueOnce(staleBuiltIn)
+        .mockImplementationOnce(() => deferredReload);
+
+      renderDialog();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(catalog).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("spin-up-preset-group")).toBeInTheDocument();
+      expect(screen.getByTestId("spin-up-preset-option-ask")).toBeChecked();
+      expect(screen.queryByText(/Loading permission presets/)).toBeNull();
+      expect(submit()).toBeEnabled();
+      expect(screen.getByTestId("spin-up-catalog-source")).toHaveTextContent(
+        "Models: refreshing live list from the vendor…",
+      );
+
+      // Advance to the 1.5s background cold reload while leaving the second request unresolved.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_500);
+      });
+      expect(catalog).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId("spin-up-preset-group")).toBeInTheDocument();
+      expect(screen.getByTestId("spin-up-preset-option-ask")).toBeChecked();
+      expect(screen.queryByTestId("spin-up-presets-status")).toBeNull();
+      expect(screen.queryByText(/Loading permission presets/)).toBeNull();
+      expect(submit()).toBeEnabled();
+      expect(screen.getByTestId("spin-up-catalog-source")).toHaveTextContent(
+        "Models: refreshing live list from the vendor…",
+      );
+      expect(screen.queryByText("Loading models…")).toBeNull();
+
+      // Resolving the deferred promise populates the live models cleanly.
+      await act(async () => {
+        resolveReload(liveCatalog);
+        await deferredReload;
+      });
+      expect(options(modelSelect())).toEqual([
+        ["", "Vendor default"],
+        ["gemini-4-carbon", "Gemini Carbon"],
+      ]);
+      expect(screen.getByTestId("spin-up-catalog-source")).toHaveTextContent(
+        /^Models: read from the vendor$/,
+      );
+      expect(submit()).toBeEnabled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

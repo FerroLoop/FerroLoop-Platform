@@ -52,6 +52,20 @@ pub struct ModelConfig {
     default_placeholder: Option<String>,
 }
 
+impl ModelConfig {
+    /// Base model IDs exposed by the language server, deduplicated in config order.
+    pub fn base_model_ids(&self) -> Vec<String> {
+        let mut base_ids = Vec::new();
+        for entry in &self.models {
+            let (base, _) = split_agy_thinking_suffix(&entry.model_id);
+            if !base_ids.contains(&base) {
+                base_ids.push(base);
+            }
+        }
+        base_ids
+    }
+}
+
 fn default_model_placeholder(config: &Value) -> Option<String> {
     non_empty_str(config.pointer("/defaultOverrideModelConfig/modelOrAlias/model"))
 }
@@ -477,13 +491,21 @@ pub fn resolve_model(
     placeholder: Option<&str>,
     catalog_ids: CatalogIds<'_>,
 ) -> ResolvedModel {
-    let mut available_models: Vec<String> = Vec::new();
-    for entry in &config.models {
-        let (base, _) = split_agy_thinking_suffix(&entry.model_id);
-        if !available_models.contains(&base) {
-            available_models.push(base);
-        }
-    }
+    let available_models = config.base_model_ids();
+    let merged_catalog_ids_cache = std::cell::OnceCell::new();
+    let merged_catalog_ids = || {
+        merged_catalog_ids_cache
+            .get_or_init(|| {
+                let mut ids = available_models.clone();
+                for id in catalog_ids() {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+                ids
+            })
+            .clone()
+    };
     let matched = [
         (ModelSource::Observed, placeholder),
         (
@@ -494,10 +516,10 @@ pub fn resolve_model(
     .into_iter()
     .find_map(|(source, wanted)| {
         let wanted = wanted?;
-        let found = match match_agy_config_model(config, wanted, catalog_ids) {
+        let found = match match_agy_config_model(config, wanted, &merged_catalog_ids) {
             Some(found) => Some(found),
             None if !wanted.starts_with("MODEL_") => {
-                normalize_agy_settings_model_target(wanted, catalog_ids)
+                normalize_agy_settings_model_target(wanted, &merged_catalog_ids)
                     .map(|normalized| split_agy_thinking_suffix(&normalized))
             }
             None => None,
