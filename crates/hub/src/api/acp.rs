@@ -187,6 +187,24 @@ pub(super) fn queue_view(state: &HubState, record: &HostedSessionRecord) -> Http
     )
 }
 
+pub(super) fn retired_queue_view(state: &HubState, id: &str) -> Option<HttpResponse> {
+    let queue = state.retired_acp_queue(id);
+    if queue.is_empty() {
+        return None;
+    }
+    if !state.queue_available() {
+        return Some(queue_unavailable(id));
+    }
+    Some(HttpResponse::json(
+        200,
+        json!({
+            "session_id": id,
+            "queue": queue,
+            "queue_epoch": state.queue_epoch,
+        }),
+    ))
+}
+
 pub(super) fn cancel_pending_prompt(state: &HubState, id: &str, prompt_id: &str) -> HttpResponse {
     let removed = state
         .remove_queued_prompt(id, prompt_id)
@@ -203,43 +221,36 @@ pub(super) fn cancel_pending_prompt(state: &HubState, id: &str, prompt_id: &str)
             "Only unclaimed ACP prompts awaiting delivery can be cancelled.",
         );
     };
-    let in_flight_unconfirmed = queue
-        .iter()
-        .any(|item| !item.retired_acp && item.delivery_state == QueuedDeliveryState::Unconfirmed);
-    let is_busy = in_flight_unconfirmed
-        || queue
-            .iter()
-            .any(|item| item.delivery_state == QueuedDeliveryState::Sending)
-        || state.acp_driver(id).is_none_or(|driver| {
-            !matches!(
-                driver.observe(&driver.binding(), Duration::from_millis(250)),
-                Ok(AdapterReadiness::ReadyIdle)
-            )
+    let mut update = json!({
+        "session_id": id,
+        "queue": queue,
+    });
+    // A history-only mutation gives no activity information about a successor.
+    if !item.retired_acp {
+        let in_flight_unconfirmed = queue.iter().any(|item| {
+            !item.retired_acp && item.delivery_state == QueuedDeliveryState::Unconfirmed
         });
-    state.broadcast(
-        "session",
-        "queue_updated",
-        json!({
-            "session_id": id,
-            "persona": item.persona,
-            "queue": queue,
-            "is_busy": is_busy,
-            "in_flight_unconfirmed": in_flight_unconfirmed,
-        }),
-    );
+        let is_busy = in_flight_unconfirmed
+            || queue
+                .iter()
+                .any(|item| item.delivery_state == QueuedDeliveryState::Sending)
+            || state.acp_driver(id).is_none_or(|driver| {
+                !matches!(
+                    driver.observe(&driver.binding(), Duration::from_millis(250)),
+                    Ok(AdapterReadiness::ReadyIdle)
+                )
+            });
+        update["is_busy"] = json!(is_busy);
+        update["in_flight_unconfirmed"] = json!(in_flight_unconfirmed);
+    }
+    let mut event = update.clone();
+    event["persona"] = json!(item.persona);
+    state.broadcast("session", "queue_updated", event);
     state.schedule_acp_queue_drain(id);
-    HttpResponse::json(
-        200,
-        json!({
-            "session_id": id,
-            "status": "cancelled",
-            "prompt_id": prompt_id,
-            "queue": queue,
-            "queue_epoch": state.queue_epoch,
-            "is_busy": is_busy,
-            "in_flight_unconfirmed": in_flight_unconfirmed,
-        }),
-    )
+    update["status"] = json!("cancelled");
+    update["prompt_id"] = json!(prompt_id);
+    update["queue_epoch"] = json!(state.queue_epoch);
+    HttpResponse::json(200, update)
 }
 
 pub(super) fn unavailable(id: &str) -> HttpResponse {
@@ -507,8 +518,10 @@ mod tests {
     use super::{HubState, RouteTable, VendorRoute, WireIngress};
     use crate::acp_sessions::tests::FakeFactory;
     use crate::api::{
-        HttpRequest, HttpResponse, HubAuthority, handle_delete_queued_prompt, handle_http_request,
+        ANTIGRAVITY_VENDOR, HttpRequest, HttpResponse, HubAuthority, handle_delete_queued_prompt,
+        handle_http_request, lifecycle_env,
     };
+    use crate::lifecycle::{self, Caller, SpinUpRequest};
     use crate::{DirectPromptInput, QueuedDeliveryState};
 
     const SETTINGS: &str = "/api/v1/settings";
@@ -516,6 +529,12 @@ mod tests {
     const SPIN_UP: &str = "/api/v1/sessions/spin-up";
 
     fn fixture() -> (tempfile::TempDir, HubState, Arc<FakeFactory>) {
+        fixture_with_factory(FakeFactory::default())
+    }
+
+    fn fixture_with_factory(
+        factory: FakeFactory,
+    ) -> (tempfile::TempDir, HubState, Arc<FakeFactory>) {
         let home = tempfile::tempdir().unwrap();
         std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let state = HubState::new(crate::HubServerConfig {
@@ -525,7 +544,7 @@ mod tests {
             owner_token: Some("owner-token".into()),
             ..Default::default()
         });
-        let factory = Arc::new(FakeFactory::default());
+        let factory = Arc::new(factory);
         state.acp_sessions.registry.register(factory.clone());
         (home, state, factory)
     }
@@ -634,7 +653,8 @@ mod tests {
 
     #[tokio::test]
     async fn owner_can_cancel_only_exact_unsent_acp_items_without_forgetting_wire_receipts() {
-        let (home, state, factory) = fixture();
+        let (home, state, factory) =
+            fixture_with_factory(FakeFactory::with_vendor(ANTIGRAVITY_VENDOR));
         let _ingress = WireIngress::start(&state).unwrap();
         check(
             request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
@@ -747,8 +767,35 @@ mod tests {
         assert_eq!(history.len(), 2);
         assert!(history.iter().all(|item| item.retired_acp));
 
+        let mut env = lifecycle_env(&state);
+        env.spawn_runtime = false;
+        let native: SpinUpRequest = serde_json::from_value(json!({
+            "persona": "acp-test",
+            "project": "test-project",
+            "role": "assistant",
+            "vendor": factory.vendor_id(),
+            "cwd": home.path().canonicalize().unwrap(),
+        }))
+        .unwrap();
+        lifecycle::spin_up(
+            &*state.open_store().unwrap(),
+            &env,
+            &native,
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap();
+        assert!(state.acp_driver(&hosted_id).is_none());
+
+        let no_history = format!("{SESSIONS}/{}:missing/queue", factory.vendor_id());
+        assert_eq!(request(&state, "GET", &no_history, None).status, 409);
+        let alias = format!("{SESSIONS}/acp-test.{}/queue", factory.vendor_id());
+        assert_eq!(request(&state, "GET", &alias, None).status, 409);
+
         let retired_path = format!("{SESSIONS}/{hosted_id}/queue");
         let history = check(request(&state, "GET", &retired_path, None), 200);
+        assert!(history.get("is_busy").is_none());
+        assert!(history.get("in_flight_unconfirmed").is_none());
         assert_eq!(history["queue"][0]["id"], uncertain.id);
         assert_eq!(history["queue"][0]["delivery_state"], "unconfirmed");
         assert_eq!(history["queue"][1]["id"], pending.id);
@@ -771,6 +818,8 @@ mod tests {
             ),
             200,
         );
+        assert!(cancelled.get("is_busy").is_none());
+        assert!(cancelled.get("in_flight_unconfirmed").is_none());
         assert_eq!(cancelled["queue"].as_array().unwrap().len(), 1);
         assert_eq!(cancelled["queue"][0]["id"], uncertain.id);
         assert_eq!(cancelled["queue"][0]["delivery_state"], "unconfirmed");

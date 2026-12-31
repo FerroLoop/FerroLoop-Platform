@@ -10641,8 +10641,9 @@ fn antigravity_hosted_queue(
 ) -> HttpResponse {
     // Prepare can leave a pending handshake under the raw alias with no running
     // registration. Show that exact queue for cancellation without draining it.
-    let raw_queue = state.session_queue(session_id);
+    let mut raw_queue = state.session_queue(session_id);
     if !raw_queue.is_empty() {
+        raw_queue.extend(state.retired_acp_queue(session_id));
         let observation_started_at = state.begin_qualified_antigravity_observation();
         return antigravity_queue_response(
             state,
@@ -10658,12 +10659,17 @@ fn antigravity_hosted_queue(
     }
 
     let files = state.route_files();
+    let unresolved = || {
+        acp::retired_queue_view(state, session_id).unwrap_or_else(|| {
+            antigravity_hosted_missing_or_unverified_refusal(state, files, session_id, persona)
+        })
+    };
     let Some((session, routes)) = lookup_qualified_antigravity_session(snap, files, persona, false)
     else {
-        return antigravity_hosted_missing_or_unverified_refusal(state, files, session_id, persona);
+        return unresolved();
     };
     let Some(observed) = routes.get(persona) else {
-        return antigravity_hosted_missing_or_unverified_refusal(state, files, session_id, persona);
+        return unresolved();
     };
     let native = &session.id;
     // Load the exact transcript outside the route writer lock. Lifecycle
@@ -10697,7 +10703,10 @@ fn antigravity_hosted_queue(
     });
     let (mut queue, is_busy, in_flight_unconfirmed) = match queue {
         Ok(values) => values,
-        Err(error) => return antigravity_hosted_error_response(session_id, &error),
+        Err(error) => {
+            return acp::retired_queue_view(state, session_id)
+                .unwrap_or_else(|| antigravity_hosted_error_response(session_id, &error));
+        }
     };
     queue.extend(state.retired_acp_queue(session_id));
     antigravity_queue_response(state, native, queue, is_busy, in_flight_unconfirmed)

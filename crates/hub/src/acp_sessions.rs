@@ -403,6 +403,7 @@ pub(crate) mod tests {
 
     #[derive(Debug, Default)]
     pub(crate) struct FakeFactory {
+        vendor: Option<&'static str>,
         pub(crate) launches: Mutex<Vec<InteractiveLaunchRequest>>,
         pub(crate) resumes: Mutex<Vec<InteractiveResumeRequest>>,
         pub(crate) closes: Arc<AtomicUsize>,
@@ -413,9 +414,18 @@ pub(crate) mod tests {
         pub(crate) interrupt_registry_probe: Arc<Mutex<Option<(PathBuf, fl_store::BackendKind)>>>,
     }
 
+    impl FakeFactory {
+        pub(crate) fn with_vendor(vendor: &'static str) -> Self {
+            Self {
+                vendor: Some(vendor),
+                ..Self::default()
+            }
+        }
+    }
+
     impl Adapter for FakeFactory {
         fn vendor_id(&self) -> &'static str {
-            VENDOR
+            self.vendor.unwrap_or(VENDOR)
         }
     }
 
@@ -427,6 +437,7 @@ pub(crate) mod tests {
         ) -> Result<Arc<dyn InteractiveSessionDriver>, VendorAdapterError> {
             self.launches.lock().unwrap().push(request.clone());
             Ok(Arc::new(FakeDriver {
+                vendor: self.vendor_id(),
                 binding: request.binding.clone().with_vendor_session_id(NATIVE_ID),
                 closes: self.closes.clone(),
                 active_turn: self.active_turn.clone(),
@@ -444,7 +455,7 @@ pub(crate) mod tests {
         ) -> Result<Arc<dyn InteractiveSessionDriver>, VendorAdapterError> {
             self.resumes.lock().unwrap().push(request.clone());
             Err(VendorAdapterError::Transport {
-                vendor: VENDOR.into(),
+                vendor: self.vendor_id().into(),
                 reason: "synthetic resume refusal".into(),
             })
         }
@@ -456,6 +467,7 @@ pub(crate) mod tests {
 
     #[derive(Debug)]
     struct FakeDriver {
+        vendor: &'static str,
         binding: AdapterIdentityBinding,
         closes: Arc<AtomicUsize>,
         active_turn: Arc<Mutex<Option<String>>>,
@@ -467,7 +479,7 @@ pub(crate) mod tests {
 
     impl Adapter for FakeDriver {
         fn vendor_id(&self) -> &'static str {
-            VENDOR
+            self.vendor
         }
     }
 
