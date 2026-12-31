@@ -392,6 +392,7 @@ pub(crate) mod tests {
         PermissionResponder, PermissionResponse, SessionObserver, TurnDelivery,
         TurnDeliveryOutcome, TurnInterrupt, TurnReconciliation, TurnRequest, VendorAdapterError,
     };
+    use fl_core::{AcpOperation, AcpProfileFingerprint, ConformanceState, OperationEvidence};
     use tempfile::TempDir;
 
     use super::*;
@@ -400,6 +401,51 @@ pub(crate) mod tests {
     const VENDOR: &str = "claude";
     const HOSTED_ID: &str = "claude:acp-test";
     const NATIVE_ID: &str = "disposable-fake-id";
+
+    #[test]
+    fn production_admission_requires_proven_exact_active_profile() {
+        let fingerprint = AcpProfileFingerprint {
+            vendor_id: VENDOR.into(),
+            bridge_artifact_digest: "bridge-digest".into(),
+            bridge_version: "1.0".into(),
+            native_artifact_digest: "native-digest".into(),
+            native_version: "2.0".into(),
+            protocol_major: 1,
+            schema_digest: "schema-digest".into(),
+            extension_manifest_digest: "extensions-digest".into(),
+            platform: "fixture-platform".into(),
+            auth_billing_binding: "fixture-billing".into(),
+            auth_provisioning_state: "provisioned".into(),
+            auth_authority_receipt: "fixture-receipt".into(),
+            auth_config_home_binding: "isolated-home".into(),
+            config_digest: "config-digest".into(),
+            permission_policy_digest: "policy-digest".into(),
+        };
+        let mut proof = AcpProfileProofRecord {
+            fingerprint: fingerprint.clone(),
+            test_suite_revision: "fixture-revision".into(),
+            source_references: vec!["fixture-source".into()],
+            redacted_transcripts: vec!["fixture-transcript".into()],
+            operations: AcpOperation::ALL
+                .into_iter()
+                .map(|operation| OperationEvidence {
+                    state: ConformanceState::RuntimePassed,
+                    ..OperationEvidence::unproven(operation)
+                })
+                .collect(),
+        };
+
+        assert!(production_admitted(Some(&fingerprint), Some(&proof)));
+        let updated = AcpProfileFingerprint {
+            native_version: "2.1".into(),
+            ..fingerprint.clone()
+        };
+        assert!(!production_admitted(Some(&updated), Some(&proof)));
+        assert!(!production_admitted(None, Some(&proof)));
+        assert!(!production_admitted(Some(&fingerprint), None));
+        proof.operations[0].state = ConformanceState::Unproven;
+        assert!(!production_admitted(Some(&fingerprint), Some(&proof)));
+    }
 
     #[derive(Debug, Default)]
     pub(crate) struct FakeFactory {
