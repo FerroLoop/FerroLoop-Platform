@@ -13498,6 +13498,15 @@ where
     Ok(respawned)
 }
 
+/// Reattach persisted opt-in ACP sessions via exact-session `session/load` during Hub boot.
+pub fn reconcile_acp_sessions_at_boot_in_hub(state: &crate::HubState) {
+    let records = match state.open_store() {
+        Ok(store) => list_hosted_sessions(&*store).unwrap_or_default(),
+        Err(_) => return,
+    };
+    acp::reconcile_acp_sessions_at_boot(state, &records);
+}
+
 pub fn reconcile_and_respawn_hosted_sessions_in_hub(
     state: &crate::HubState,
 ) -> Result<Vec<RestartResponse>, LifecycleError> {

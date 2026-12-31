@@ -1219,6 +1219,11 @@ impl Default for HubServerConfig {
     }
 }
 
+/// Running local Unix socket ingress for Hub-managed ACP Wire dispatches.
+pub struct AcpWireIngress {
+    _inner: api::acp::WireIngress,
+}
+
 /// Shared Hub server state holding configuration, [`AuthManager`], on-demand `AnyStore`
 /// access (so CLI commands like `fl hub pair` can concurrently access the `.redb` file),
 /// and the live [`HubWsFrame`] broadcast channel.
@@ -1508,6 +1513,11 @@ impl HubState {
             primary_override: self.wire_routes_path.as_deref(),
             socket: Some(&self.wire_socket),
         }
+    }
+
+    /// Start the authenticated local Unix socket ingress for Hub-managed ACP Wire dispatches.
+    pub fn start_acp_wire_ingress(&self) -> std::io::Result<AcpWireIngress> {
+        api::acp::WireIngress::start(self).map(|inner| AcpWireIngress { _inner: inner })
     }
 
     pub fn set_wire_socket(&self, socket: Option<PathBuf>) {
