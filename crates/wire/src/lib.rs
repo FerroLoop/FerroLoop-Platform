@@ -12,6 +12,7 @@ pub mod dispatcher;
 pub mod host_runtime;
 pub mod hosted_recovery_notice;
 pub mod hosted_socket_hook;
+pub mod hub_managed;
 pub mod identity;
 pub mod peer;
 pub mod recipient_backlog;

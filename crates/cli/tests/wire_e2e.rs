@@ -355,6 +355,11 @@ fn assert_daemon_binds_codex_native_route_from_hosted_generation(
     let generation = next_hydration_generation();
     let ack_slug = hydration_ack_slug(&generation);
     let mut hosted = HostedSessionRecord {
+        session_protocol: fl_core::SessionProtocolKind::Native,
+        acp_session_id: None,
+        acp_generation: None,
+        acp_profile_fingerprint: None,
+        acp_assignment: None,
         session_id: "codex:feira".into(),
         persona: "feira".into(),
         project: "FerroLoop".into(),
@@ -728,6 +733,11 @@ fn claude_hosted_fixture_for(
     let pid = std::process::id();
     (
         HostedSessionRecord {
+            session_protocol: fl_core::SessionProtocolKind::Native,
+            acp_session_id: None,
+            acp_generation: None,
+            acp_profile_fingerprint: None,
+            acp_assignment: None,
             session_id: format!("claude:{persona}"),
             persona: persona.into(),
             project: "FerroLoop".into(),
@@ -3467,6 +3477,11 @@ fn daemon_hosted_replace_operator_replace_and_foreign_child_replace_e2e() {
     let g2 = fl_hub::lifecycle::next_hydration_generation();
 
     let hosted_agy = fl_hub::lifecycle::HostedSessionRecord {
+        session_protocol: fl_core::SessionProtocolKind::Native,
+        acp_session_id: None,
+        acp_generation: None,
+        acp_profile_fingerprint: None,
+        acp_assignment: None,
         session_id: "antigravity:feira".into(),
         persona: "feira".into(),
         project: "ferroloop".into(),

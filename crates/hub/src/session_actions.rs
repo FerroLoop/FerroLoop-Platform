@@ -240,6 +240,7 @@ pub fn route_vendor(route: &VendorRoute) -> &'static str {
             "ollama" => "ollama",
             _ => "host_cli",
         },
+        VendorRoute::HubManaged { .. } => "hub_managed",
         VendorRoute::Webhook { .. } => "webhook",
     }
 }

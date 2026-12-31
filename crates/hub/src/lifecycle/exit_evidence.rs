@@ -24,22 +24,26 @@ struct HostedLaunch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     startup: Option<CodexStartupBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    agy_registry_anchor: Option<AgyRegistryAnchor>,
+    agy_registry_anchor: Option<HostedRegistryAssignment>,
     /// An inferred native ID never acquires registration authority on a stop retry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_teardown: Option<TeardownPresence>,
     attempt: LaunchAttempt,
 }
 
-/// The local registry journal position for the outgoing Antigravity assignment.
+/// The local registry journal position that anchors a hosted assignment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct AgyRegistryAnchor {
+pub struct HostedRegistryAssignment {
     pub(super) agent_id: Option<fl_core::AgentId>,
     pub(super) last_event: Option<(u64, fl_core::Iri)>,
 }
 
-impl AgyRegistryAnchor {
-    fn capture<S: AgentRegistry>(
+impl HostedRegistryAssignment {
+    pub(crate) fn agent_id(&self) -> Option<&fl_core::AgentId> {
+        self.agent_id.as_ref()
+    }
+
+    pub(super) fn capture<S: AgentRegistry>(
         store: &S,
         record: &HostedSessionRecord,
     ) -> Result<Self, LifecycleError> {
@@ -250,7 +254,7 @@ impl HostedExitIncident {
     pub(super) fn agy_registry_anchor(
         &self,
         record: &HostedSessionRecord,
-    ) -> Option<&AgyRegistryAnchor> {
+    ) -> Option<&HostedRegistryAssignment> {
         self.matching_launch(record)?.agy_registry_anchor.as_ref()
     }
 
@@ -457,7 +461,7 @@ pub(super) fn spawn_and_remember_admitted<S: StateStore + AgentRegistry>(
         && record.hydration_generation.is_some()
         && admission != NativeSpawnAdmission::NativeOccupied
     {
-        Some(AgyRegistryAnchor::capture(store, record)?)
+        Some(HostedRegistryAssignment::capture(store, record)?)
     } else {
         None
     };
@@ -620,7 +624,7 @@ fn remember_spawn<S: StateStore>(
     record: &HostedSessionRecord,
     stream: Option<StreamId>,
     startup: Option<CodexStartupBinding>,
-    agy_registry_anchor: Option<AgyRegistryAnchor>,
+    agy_registry_anchor: Option<HostedRegistryAssignment>,
     by: &str,
 ) -> Result<(), LifecycleError> {
     let (Some(stream), Some(generation)) = (stream, record.hydration_generation.as_ref()) else {

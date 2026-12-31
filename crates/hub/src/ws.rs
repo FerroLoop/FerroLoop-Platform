@@ -296,6 +296,9 @@ impl HubServer {
         } = self;
         let mut acceptor = make_acceptor(listener);
         crate::artifact_dirs::ensure_startup_dirs(&state)?;
+        let _wire_ingress = crate::api::acp::WireIngress::start(&state)
+            .inspect_err(|error| eprintln!("hub: ACP Wire endpoint unavailable: {error}"))
+            .ok();
         let run_hosted_reconcile = boot_reconcile.is_some();
         if let Some(plan) = boot_reconcile {
             // Not awaited: the reconciliation never holds up the accept loop. It ends with

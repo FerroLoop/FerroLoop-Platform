@@ -256,6 +256,7 @@ pub enum RouteAdapter {
     Muse,
     Grok,
     HostCli,
+    HubManaged,
     Webhook,
 }
 
@@ -268,6 +269,7 @@ impl RouteAdapter {
             VendorRoute::Muse { .. } => Self::Muse,
             VendorRoute::Grok { .. } => Self::Grok,
             VendorRoute::HostCli { .. } => Self::HostCli,
+            VendorRoute::HubManaged { .. } => Self::HubManaged,
             VendorRoute::Webhook { .. } => Self::Webhook,
         }
     }

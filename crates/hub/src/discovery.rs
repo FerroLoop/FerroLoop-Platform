@@ -286,6 +286,17 @@ pub struct DiscoveryStoreSnapshot {
     /// Hosted `vendor:persona` ids and native vendor ids of records whose status is
     /// `decommissioned`. Discovery skips a route that still names one of them.
     decommissioned_session_ids: BTreeSet<String>,
+    pub(crate) acp_records: Vec<crate::lifecycle::HostedSessionRecord>,
+    pub(crate) retired_acp_ids: BTreeSet<String>,
+    hosted_slots: BTreeMap<String, HostedSlot>,
+}
+
+#[derive(Debug, Clone)]
+struct HostedSlot {
+    session_id: String,
+    vendor: String,
+    persona: String,
+    live_native: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -757,7 +768,7 @@ fn snapshot_agent_name_sets(store: &AnyStore) -> (BTreeSet<String>, BTreeSet<Str
 pub fn snapshot_discovery_store(store: &AnyStore) -> DiscoveryStoreSnapshot {
     #[cfg(test)]
     cost_counters::bump(&cost_counters::STORE_SNAPSHOTS);
-    let (registered_names, retired_names) = snapshot_agent_name_sets(store);
+    let mut snapshot = snapshot_discovery_names(store);
     let mut attempts = Vec::new();
     if let Ok(projects) = store.list_projects() {
         for project in projects {
@@ -784,36 +795,14 @@ pub fn snapshot_discovery_store(store: &AnyStore) -> DiscoveryStoreSnapshot {
             }
         }
     }
-    DiscoveryStoreSnapshot {
-        registered_names,
-        retired_names,
-        attempts,
-        decommissioned_session_ids: decommissioned_session_ids(store),
-    }
+    snapshot.attempts = attempts;
+    snapshot
 }
 
-/// Native ids of hosted records that are still decommissioned.
-/// Persona-derived ids stored on an old record are left out, so a stale
-/// `vendor:persona` tombstone does not keep banning the name.
-fn decommissioned_session_ids(store: &AnyStore) -> BTreeSet<String> {
-    let Ok(records) = crate::lifecycle::list_hosted_sessions(store) else {
-        return BTreeSet::new();
-    };
-    records
-        .iter()
-        .flat_map(crate::lifecycle::record_native_ids)
-        .collect()
-}
-
-/// The route ordering needs agent names, but not attempt history.
+/// The route ordering needs agent names and hosted ownership, but not attempt history.
 pub(crate) fn snapshot_discovery_names(store: &AnyStore) -> DiscoveryStoreSnapshot {
-    let (registered_names, retired_names) = snapshot_agent_name_sets(store);
-    DiscoveryStoreSnapshot {
-        registered_names,
-        retired_names,
-        attempts: Vec::new(),
-        decommissioned_session_ids: decommissioned_session_ids(store),
-    }
+    let hosted = crate::lifecycle::list_hosted_sessions(store).unwrap_or_default();
+    snapshot_discovery_names_with_records(store, &hosted)
 }
 
 pub(crate) fn snapshot_discovery_names_with_records(
@@ -828,6 +817,35 @@ pub(crate) fn snapshot_discovery_names_with_records(
         decommissioned_session_ids: hosted
             .iter()
             .flat_map(crate::lifecycle::record_native_ids)
+            .collect(),
+        acp_records: hosted
+            .iter()
+            .filter(|record| {
+                record.session_protocol == fl_core::SessionProtocolKind::AcpV1Stdio
+                    && crate::lifecycle::is_live_hosted(record)
+            })
+            .cloned()
+            .collect(),
+        retired_acp_ids: hosted
+            .iter()
+            .filter(|record| crate::lifecycle::is_retired_acp(record))
+            .map(|record| record.session_id.clone())
+            .collect(),
+        hosted_slots: hosted
+            .iter()
+            .map(|record| {
+                (
+                    crate::lifecycle::hosted_session_slug(&record.session_id),
+                    HostedSlot {
+                        session_id: record.session_id.clone(),
+                        vendor: record.vendor.clone(),
+                        persona: record.persona.clone(),
+                        live_native: record.session_protocol
+                            == fl_core::SessionProtocolKind::Native
+                            && crate::lifecycle::is_live_hosted(record),
+                    },
+                )
+            })
             .collect(),
     }
 }
@@ -1129,6 +1147,7 @@ fn route_session_id(persona: &str, route: &VendorRoute) -> String {
             vendor, session_id, ..
         } if session_id.is_empty() => format!("{vendor}-{persona}"),
         VendorRoute::HostCli { session_id, .. } => session_id.clone(),
+        VendorRoute::HubManaged { hosted_id, .. } => hosted_id.clone(),
         VendorRoute::Webhook { .. } => format!("webhook-{persona}"),
     }
 }
@@ -1207,6 +1226,57 @@ pub(crate) fn lookup_one_saved_persona_route(
             .into_iter()
             .find(|session| session.source == "route")?;
     Some((session, routes))
+}
+
+/// Follow a retired managed slot only to an explicitly registered native successor.
+pub(crate) fn lookup_retired_acp_successor(
+    snap: &DiscoveryStoreSnapshot,
+    files: RouteFiles<'_>,
+    hosted_id: &str,
+) -> Option<(DiscoveredSessionSummary, RouteTable)> {
+    if !snap.retired_acp_ids.contains(hosted_id) {
+        return None;
+    }
+    let (vendor, persona) = fl_wire::identity::parse_hosted_identity(hosted_id).ok()?;
+    if !snap.registered_names.contains(&persona) || snap.retired_names.contains(&persona) {
+        return None;
+    }
+    let (session, routes) = lookup_one_saved_persona_route(snap, files, &persona)?;
+    let entry = routes.get(&persona)?;
+    if session.id == hosted_id || !native_successor_entry(entry, &vendor, &persona, &session.id) {
+        return None;
+    }
+    let slot = crate::lifecycle::hosted_session_slug(&session.id);
+    if snap.hosted_slots.get(&slot).is_some_and(|occupied| {
+        !occupied.live_native
+            || occupied.session_id != session.id
+            || occupied.vendor != vendor
+            || occupied.persona != persona
+    }) {
+        return None;
+    }
+    Some((session, routes))
+}
+
+pub(crate) fn native_successor_entry(
+    entry: &fl_wire::identity::RouteEntry,
+    vendor: &str,
+    persona: &str,
+    native_id: &str,
+) -> bool {
+    entry.explicit
+        && entry.persona == persona
+        && entry.hosted_id.is_none()
+        && entry.hydration_generation.is_none()
+        && entry.external_rebind_from.is_none()
+        && entry.registered_hosted_native_id.is_none()
+        && !entry.route.is_hub_managed()
+        && entry.route.canonical_vendor() == vendor
+        && is_native_session_id(native_id)
+        && entry
+            .route
+            .session_identity()
+            .is_some_and(|(_, id)| id == native_id)
 }
 
 fn discover_sessions_from_routes(
@@ -1330,6 +1400,7 @@ fn discover_sessions_from_routes(
                     tpath,
                 )
             }
+            VendorRoute::HubManaged { vendor, .. } => (vendor.as_str(), None, None),
             VendorRoute::Webhook { socket_path } => {
                 ("webhook", Some(socket_path.display().to_string()), None)
             }
@@ -1338,7 +1409,12 @@ fn discover_sessions_from_routes(
         if seen_ids.insert(raw_id.clone()) {
             out.push(DiscoveredSessionSummary {
                 id: raw_id,
-                source: "route".to_string(),
+                source: if entry.route.is_hub_managed() {
+                    "hub_managed"
+                } else {
+                    "route"
+                }
+                .into(),
                 adapter: adapter.to_string(),
                 persona: Some(persona.clone()),
                 hosted_launch: entry.registered_hosted_launch(persona).map(
@@ -10405,6 +10481,9 @@ not json
         let path = home.join(".cache").join("agent-bus").join("routes.json");
         routes.save(Some(&path)).unwrap();
         let snap = DiscoveryStoreSnapshot {
+            acp_records: Vec::new(),
+            retired_acp_ids: BTreeSet::new(),
+            hosted_slots: BTreeMap::new(),
             registered_names: BTreeSet::new(),
             retired_names: BTreeSet::new(),
             attempts: Vec::new(),
@@ -10476,6 +10555,9 @@ not json
         )
         .unwrap();
         let snap = DiscoveryStoreSnapshot {
+            acp_records: Vec::new(),
+            retired_acp_ids: BTreeSet::new(),
+            hosted_slots: BTreeMap::new(),
             registered_names: BTreeSet::from(["registered".into()]),
             retired_names: BTreeSet::from(["retired-passive".into(), "retired-explicit".into()]),
             decommissioned_session_ids: BTreeSet::from(["snapshot-thread".into()]),
@@ -10521,6 +10603,9 @@ not json
         let path = home.join(".cache").join("agent-bus").join("routes.json");
         routes.save(Some(&path)).unwrap();
         let snap = DiscoveryStoreSnapshot {
+            acp_records: Vec::new(),
+            retired_acp_ids: BTreeSet::new(),
+            hosted_slots: BTreeMap::new(),
             registered_names: BTreeSet::from(["fiona".to_string(), "mira".to_string()]),
             retired_names: BTreeSet::from(["fiona".to_string(), "mira".to_string()]),
             attempts: Vec::new(),
@@ -10559,6 +10644,9 @@ not json
         let path = home.join(".cache").join("agent-bus").join("routes.json");
         routes.save(Some(&path)).unwrap();
         let snap = DiscoveryStoreSnapshot {
+            acp_records: Vec::new(),
+            retired_acp_ids: BTreeSet::new(),
+            hosted_slots: BTreeMap::new(),
             registered_names: BTreeSet::new(),
             retired_names: BTreeSet::new(),
             attempts: Vec::new(),
@@ -10603,6 +10691,9 @@ not json
         let path = home.join(".cache").join("agent-bus").join("routes.json");
         routes.save(Some(&path)).unwrap();
         let snap = DiscoveryStoreSnapshot {
+            acp_records: Vec::new(),
+            retired_acp_ids: BTreeSet::new(),
+            hosted_slots: BTreeMap::new(),
             registered_names: BTreeSet::new(),
             retired_names: BTreeSet::new(),
             attempts: Vec::new(),
@@ -10799,6 +10890,9 @@ not json
     fn attempt_rows_carry_no_model_fields() {
         let tmp = TempDir::new().unwrap();
         let snap = DiscoveryStoreSnapshot {
+            acp_records: Vec::new(),
+            retired_acp_ids: BTreeSet::new(),
+            hosted_slots: BTreeMap::new(),
             registered_names: BTreeSet::new(),
             retired_names: BTreeSet::new(),
             decommissioned_session_ids: BTreeSet::new(),

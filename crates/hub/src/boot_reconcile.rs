@@ -868,6 +868,7 @@ pub(crate) fn reconcile_pass_with(
         let hosted = list_hosted_sessions(&*store).unwrap_or_default();
         (agents, hosted, epoch_state(&*store))
     };
+    crate::lifecycle::reconcile_acp_sessions_at_boot(state, &hosted);
     let active = |name: &str| {
         agents
             .iter()
