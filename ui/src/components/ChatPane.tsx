@@ -1912,6 +1912,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           outcomeRaw === "outcome_unknown"
             ? outcomeRaw
             : "outcome_unknown";
+        const frameDetail =
+          typeof data.detail === "string" && data.detail ? data.detail : null;
         setLiveAcpState((prev) => {
           if (prev.sessionId !== targetId) return prev;
           const base = prev.permissions ?? acpPendingPermissions ?? [];
@@ -1919,10 +1921,19 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             outcome === "outcome_unknown"
               ? base
               : base.filter((item) => item.request.request_id !== permId);
+          const preservedDetail =
+            prev.lastOutcome?.permissionId === permId &&
+            prev.lastOutcome.outcome === outcome
+              ? (prev.lastOutcome.detail ?? null)
+              : null;
           return {
             ...prev,
             permissions: nextPermissions,
-            lastOutcome: { permissionId: permId, outcome },
+            lastOutcome: {
+              permissionId: permId,
+              outcome,
+              detail: frameDetail ?? preservedDetail,
+            },
           };
         });
       } else if (frame.event === "acp.config_updated" && data.config && typeof data.config === "object") {
@@ -4705,7 +4716,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         />
       )}
 
-      {(isAcpSession || effectiveAcpPermissions.length > 0 || effectiveAcpLastOutcome !== null) && (
+      {isAcpSession && (
         <AcpPermissionBanner
           key={`acp-permissions-${sessionId ?? ""}`}
           permissions={effectiveAcpPermissions}

@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HubApiClient, HubApiError } from "../api/client";
 import { parseVendorsResponse } from "../api/vendors";
+import { resolveActiveSessionAcpProps } from "../App";
 import { AcpLiveControlsBar, AcpPermissionBanner } from "../components/AcpSessionControls";
 import { ChatPane } from "../components/ChatPane";
 import { ContextHeader } from "../components/ContextHeader";
@@ -15,6 +16,7 @@ import { clearVendorCaches } from "../hooks/useVendors";
 import {
   DEFAULT_HUB_SETTINGS,
   type DiscoveredSessionSummary,
+  type HostedSessionSummary,
   type HubAuthority,
   type HubWsFrame,
   type InteractiveOperationSupport,
@@ -867,5 +869,193 @@ describe("Phase 2C: Opt-in ACP controls, permissions, usage, and Native PTY pres
     expect(screen.getByTestId("roster-acp-badge-fiona")).toHaveTextContent(
       "ACP Experimental",
     );
+  });
+
+  it("resolveActiveSessionAcpProps prevents cross-session ACP leakage onto a Native activeSession and resolves matching route/hosted identities", () => {
+    const acpUsage: InteractiveUsageSnapshot = {
+      used_tokens: 12_000,
+      context_window_tokens: 200_000,
+      input_tokens: 8_000,
+      output_tokens: 4_000,
+    };
+    const siblingAcpRoute: DiscoveredSessionSummary = {
+      id: "acp-sess-1",
+      source: "route",
+      adapter: "synthetic",
+      persona: "fiona",
+      status: "active",
+      session_protocol: "acp_v1_stdio",
+      acp_config: ACP_CONFIG,
+      acp_operation_support: ACP_SUPPORT_EXPERIMENTAL,
+      acp_usage: acpUsage,
+      acp_pending_permissions: [PENDING_PERM],
+    };
+    const siblingAcpHosted: HostedSessionSummary = {
+      session_id: "acp-sess-1",
+      vendor_session_id: "vendor-acp-sess-1",
+      persona: "fiona",
+      project: "FerroLoop",
+      role: "assistant",
+      vendor: "synthetic",
+      node_id: "hub-1",
+      hosted: true,
+      status: "running",
+      hydration_dispatched: true,
+      session_protocol: "acp_v1_stdio",
+    };
+
+    // (a1) Native activeSession with omitted session_protocol alongside sibling ACP route/hosted: zero leakage.
+    const nativeOmitted: DiscoveredSessionSummary = {
+      id: "native-pty-1",
+      source: "route",
+      adapter: "synthetic",
+      persona: "fiona",
+      status: "active",
+    };
+    expect(
+      resolveActiveSessionAcpProps(nativeOmitted, siblingAcpRoute, siblingAcpHosted),
+    ).toEqual({
+      sessionProtocol: null,
+      acpConfig: null,
+      acpOperationSupport: null,
+      acpUsage: null,
+      acpPendingPermissions: undefined,
+    });
+
+    // (a2) Native activeSession with explicit session_protocol: "native" alongside sibling ACP route/hosted: zero leakage.
+    const nativeExplicit: DiscoveredSessionSummary = {
+      ...nativeOmitted,
+      session_protocol: "native",
+    };
+    expect(
+      resolveActiveSessionAcpProps(nativeExplicit, siblingAcpRoute, siblingAcpHosted),
+    ).toEqual({
+      sessionProtocol: "native",
+      acpConfig: null,
+      acpOperationSupport: null,
+      acpUsage: null,
+      acpPendingPermissions: undefined,
+    });
+
+    // (b1) Matching activeRoute.id === activeSession.id resolves all ACP metadata properly.
+    const matchingRouteActiveSession: DiscoveredSessionSummary = {
+      id: "acp-sess-1",
+      source: "route",
+      adapter: "synthetic",
+      persona: "fiona",
+      status: "active",
+    };
+    expect(
+      resolveActiveSessionAcpProps(matchingRouteActiveSession, siblingAcpRoute, null),
+    ).toEqual({
+      sessionProtocol: "acp_v1_stdio",
+      acpConfig: ACP_CONFIG,
+      acpOperationSupport: ACP_SUPPORT_EXPERIMENTAL,
+      acpUsage: acpUsage,
+      acpPendingPermissions: [PENDING_PERM],
+    });
+
+    // (b2) Matching activeHostedSession.session_id === activeSession.id resolves session_protocol.
+    expect(
+      resolveActiveSessionAcpProps(matchingRouteActiveSession, null, siblingAcpHosted),
+    ).toEqual({
+      sessionProtocol: "acp_v1_stdio",
+      acpConfig: null,
+      acpOperationSupport: null,
+      acpUsage: null,
+      acpPendingPermissions: undefined,
+    });
+
+    // (b3) Matching activeHostedSession.vendor_session_id === activeSession.id resolves session_protocol.
+    const vendorMatchedActiveSession: DiscoveredSessionSummary = {
+      id: "vendor-acp-sess-1",
+      source: "route",
+      adapter: "synthetic",
+      persona: "fiona",
+      status: "active",
+    };
+    expect(
+      resolveActiveSessionAcpProps(vendorMatchedActiveSession, null, siblingAcpHosted),
+    ).toEqual({
+      sessionProtocol: "acp_v1_stdio",
+      acpConfig: null,
+      acpOperationSupport: null,
+      acpUsage: null,
+      acpPendingPermissions: undefined,
+    });
+  });
+
+  it("ChatPane with Native protocol never renders acp-permission-banner even if acpPendingPermissions is passed", () => {
+    const { rerender } = render(
+      <ChatPane
+        agentName="fiona"
+        agentDisplayName="Fiona"
+        adapter="synthetic"
+        sessionId="native-pty-1"
+        sessionProtocol="native"
+        acpPendingPermissions={[PENDING_PERM]}
+        authority={OWNER}
+      />,
+    );
+    expect(screen.queryByTestId("acp-permission-banner")).toBeNull();
+
+    rerender(
+      <ChatPane
+        agentName="fiona"
+        agentDisplayName="Fiona"
+        adapter="synthetic"
+        sessionId="native-pty-1"
+        sessionProtocol={null}
+        acpPendingPermissions={[PENDING_PERM]}
+        authority={OWNER}
+      />,
+    );
+    expect(screen.queryByTestId("acp-permission-banner")).toBeNull();
+  });
+
+  it("ChatPane preserves outcome_unknown diagnostic detail when a matching acp.permission_resolved WS frame arrives without detail", async () => {
+    const onRespond = vi.fn().mockResolvedValueOnce({
+      session_id: "acp-sess-1",
+      permission_id: "perm-101",
+      outcome: "outcome_unknown",
+      detail: "pipe closed after write",
+    });
+    const ws = makeMockWs();
+
+    render(
+      <ChatPane
+        agentName="fiona"
+        agentDisplayName="Fiona"
+        adapter="synthetic"
+        sessionId="acp-sess-1"
+        sessionProtocol="acp_v1_stdio"
+        acpConfig={ACP_CONFIG}
+        acpOperationSupport={ACP_SUPPORT_EXPERIMENTAL}
+        acpPendingPermissions={[PENDING_PERM]}
+        onRespondAcpPermission={onRespond}
+        authority={OWNER}
+        wsClient={ws}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("acp-perm-allow-once-perm-101"));
+    await waitFor(() => expect(onRespond).toHaveBeenCalledWith("perm-101", "allow_once"));
+
+    const outcomeBeforeWs = await screen.findByTestId("acp-permission-outcome-status");
+    expect(outcomeBeforeWs).toHaveAttribute("data-outcome", "outcome_unknown");
+    expect(outcomeBeforeWs).toHaveTextContent("pipe closed after write");
+
+    // Subsequent matching WS acp.permission_resolved frame without detail must preserve the diagnostic detail.
+    act(() => {
+      ws.emit("acp", "acp.permission_resolved", {
+        session_id: "acp-sess-1",
+        permission_id: "perm-101",
+        outcome: "outcome_unknown",
+      });
+    });
+
+    const outcomeAfterWs = screen.getByTestId("acp-permission-outcome-status");
+    expect(outcomeAfterWs).toHaveAttribute("data-outcome", "outcome_unknown");
+    expect(outcomeAfterWs).toHaveTextContent("pipe closed after write");
   });
 });

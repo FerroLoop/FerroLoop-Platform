@@ -495,7 +495,28 @@ fn handle_post_permission_respond<L: AcpDriverLookup + ?Sized>(
     let (outcome, detail) = match driver.respond(response, ACP_CONTROL_TIMEOUT) {
         TurnDeliveryOutcome::Accepted { .. } => (AcpPermissionOutcome::Confirmed, None),
         TurnDeliveryOutcome::Rejected { reason } => {
-            (AcpPermissionOutcome::CancelledOrExpired, Some(reason))
+            let still_pending = driver
+                .pending_permissions()
+                .iter()
+                .any(|p| p.request.request_id == permission_id);
+            if still_pending {
+                return HttpResponse::json(
+                    503,
+                    json!({
+                        "error": reason,
+                        "code": "driver_unavailable",
+                    }),
+                );
+            }
+            return HttpResponse::json(
+                200,
+                json!({
+                    "session_id": session_id,
+                    "permission_id": permission_id,
+                    "outcome": AcpPermissionOutcome::CancelledOrExpired,
+                    "detail": reason,
+                }),
+            );
         }
         TurnDeliveryOutcome::OutcomeUnknown { stage, message } => (
             AcpPermissionOutcome::OutcomeUnknown,
@@ -877,6 +898,7 @@ mod tests {
         usage: Mutex<Option<InteractiveUsageSnapshot>>,
         support: InteractiveOperationSupport,
         respond_outcome: Mutex<TurnDeliveryOutcome>,
+        remove_permission_on_reject: Mutex<bool>,
         recorded_decisions: Mutex<Vec<(String, PermissionDecision)>>,
         recorded_mode_calls: Mutex<Vec<(String, bool)>>,
         recorded_model_calls: Mutex<Vec<String>>,
@@ -999,6 +1021,7 @@ mod tests {
                 respond_outcome: Mutex::new(TurnDeliveryOutcome::Accepted {
                     turn_id: Some("turn-1".into()),
                 }),
+                remove_permission_on_reject: Mutex::new(true),
                 recorded_decisions: Mutex::new(Vec::new()),
                 recorded_mode_calls: Mutex::new(Vec::new()),
                 recorded_model_calls: Mutex::new(Vec::new()),
@@ -1072,10 +1095,14 @@ mod tests {
                 .unwrap()
                 .push((req_id.clone(), response.decision()));
             let outcome = self.respond_outcome.lock().unwrap().clone();
-            if matches!(
-                outcome,
-                TurnDeliveryOutcome::Accepted { .. } | TurnDeliveryOutcome::Rejected { .. }
-            ) {
+            let remove = match outcome {
+                TurnDeliveryOutcome::Accepted { .. } => true,
+                TurnDeliveryOutcome::Rejected { .. } => {
+                    *self.remove_permission_on_reject.lock().unwrap()
+                }
+                TurnDeliveryOutcome::OutcomeUnknown { .. } => false,
+            };
+            if remove {
                 self.permissions
                     .lock()
                     .unwrap()
@@ -1654,5 +1681,77 @@ mod tests {
         );
         assert_eq!(status, 403);
         assert_eq!(body["code"], "permission_refused");
+    }
+
+    #[test]
+    fn permission_rejected_while_still_pending_returns_503_without_ws_broadcast() {
+        let tmp = TempDir::new().unwrap();
+        let state = hub(&tmp);
+        let mut ws_rx = state.subscribe();
+        let driver = FakeAcpDriver::new("acp-sess-rej-pending");
+        *driver.remove_permission_on_reject.lock().unwrap() = false;
+        *driver.respond_outcome.lock().unwrap() = TurnDeliveryOutcome::Rejected {
+            reason: "driver bridge temporarily unavailable".into(),
+        };
+        let _guard = TestAcpDrivers::install([(
+            "acp-sess-rej-pending".into(),
+            driver.clone() as Arc<dyn InteractiveSessionDriver>,
+        )]);
+
+        let (status, body) = send(
+            &state,
+            "POST",
+            "/api/v1/sessions/acp-sess-rej-pending/permissions/perm-1/respond",
+            OWNER_TOKEN,
+            Some(json!({ "decision": "allow_once" })),
+        );
+        assert_eq!(status, 503);
+        assert_eq!(body["code"], "driver_unavailable");
+        assert_eq!(body["error"], "driver bridge temporarily unavailable");
+        assert!(
+            ws_rx.try_recv().is_err(),
+            "rejected respond while permission remains pending must not broadcast acp.permission_resolved"
+        );
+        assert!(
+            driver
+                .pending_permissions()
+                .iter()
+                .any(|p| p.request.request_id == "perm-1"),
+            "permission must remain pending for operator retry"
+        );
+    }
+
+    #[test]
+    fn permission_rejected_when_gone_returns_200_cancelled_or_expired_without_ws_broadcast() {
+        let tmp = TempDir::new().unwrap();
+        let state = hub(&tmp);
+        let mut ws_rx = state.subscribe();
+        let driver = FakeAcpDriver::new("acp-sess-rej-gone");
+        *driver.remove_permission_on_reject.lock().unwrap() = true;
+        *driver.respond_outcome.lock().unwrap() = TurnDeliveryOutcome::Rejected {
+            reason: "permission prompt already answered".into(),
+        };
+        let _guard = TestAcpDrivers::install([(
+            "acp-sess-rej-gone".into(),
+            driver.clone() as Arc<dyn InteractiveSessionDriver>,
+        )]);
+
+        let (status, body) = send(
+            &state,
+            "POST",
+            "/api/v1/sessions/acp-sess-rej-gone/permissions/perm-1/respond",
+            OWNER_TOKEN,
+            Some(json!({ "decision": "deny" })),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body["session_id"], "acp-sess-rej-gone");
+        assert_eq!(body["permission_id"], "perm-1");
+        assert_eq!(body["outcome"], "cancelled_or_expired");
+        assert_eq!(body["detail"], "permission prompt already answered");
+        assert!(
+            ws_rx.try_recv().is_err(),
+            "rejected respond when permission is gone must not broadcast acp.permission_resolved"
+        );
+        assert!(driver.pending_permissions().is_empty());
     }
 }
