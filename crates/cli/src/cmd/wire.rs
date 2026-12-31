@@ -2832,6 +2832,8 @@ pub fn run_agent_msg(env: &StateEnv<'_>, cli: AgentMsgCli) -> Result<i32, (i32, 
             let store = env
                 .open_for_scope(Some(&StateScope::Workspace))
                 .map_err(|e| (1, e))?;
+            let _assignments = RegistryAuthorityGuard::acquire(&store, true)
+                .map_err(|error| (1, error.to_string()))?;
             let target = resolve_agent(&store, &name).map_err(|e| (1, e))?;
             let by = target.name_key.clone();
             let retired = store
@@ -4249,6 +4251,7 @@ pub(crate) mod tests {
                 by: "ada".into(),
             })
             .unwrap();
+        let owner = RegistryAuthorityGuard::acquire(&store, true).unwrap();
         drop(store);
         let path = rig.home().join(".config/muse/active-sessions.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -4258,7 +4261,18 @@ pub(crate) mod tests {
         )
         .unwrap();
         rig.seed("ada", grok_route("old"));
-        let cli = AgentMsgCli::parse_from(["agent-msg", "unregister", "Ada"]);
+        let unregister = || AgentMsgCli::parse_from(["agent-msg", "unregister", "Ada"]);
+        let (_, error) = run_agent_msg(&env, unregister()).unwrap_err();
+        assert!(error.contains("operation is in progress"));
+        assert!(rig.route_of("ada").is_some());
+        let store = env.open_for_scope(Some(&StateScope::Workspace)).unwrap();
+        assert_eq!(
+            store.agent_by_name("ada").unwrap().unwrap().status,
+            AgentStatus::Active
+        );
+        drop(store);
+        drop(owner);
+        let cli = unregister();
         assert_eq!(run_agent_msg(&env, cli).unwrap(), 0);
         assert!(
             RouteTable::load(Some(&rig.routes_path()))

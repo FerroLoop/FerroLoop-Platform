@@ -23,10 +23,45 @@ struct HostedLaunch {
     prepared_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     startup: Option<CodexStartupBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agy_registry_anchor: Option<AgyRegistryAnchor>,
     /// An inferred native ID never acquires registration authority on a stop retry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_teardown: Option<TeardownPresence>,
     attempt: LaunchAttempt,
+}
+
+/// The local registry journal position for the outgoing Antigravity assignment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct AgyRegistryAnchor {
+    pub(super) agent_id: Option<fl_core::AgentId>,
+    pub(super) last_event: Option<(u64, fl_core::Iri)>,
+}
+
+impl AgyRegistryAnchor {
+    fn capture<S: AgentRegistry>(
+        store: &S,
+        record: &HostedSessionRecord,
+    ) -> Result<Self, LifecycleError> {
+        let agent = store.agent_by_name(&record.persona)?.filter(|agent| {
+            agent.status == AgentStatus::Active
+                && agent.project.eq_ignore_ascii_case(&record.project)
+                && agent.role == agent_role_from_label(&record.role)
+        });
+        let last_event = if agent.is_some() {
+            store
+                .registry_events_after(0)?
+                .into_iter()
+                .max_by_key(|(sequence, _)| *sequence)
+                .map(|(sequence, event)| (sequence, event.event_id))
+        } else {
+            None
+        };
+        Ok(Self {
+            agent_id: agent.map(|agent| agent.id),
+            last_event,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,6 +245,13 @@ impl HostedExitIncident {
     ) -> Option<(&StreamId, &CodexStartupBinding)> {
         let launch = self.matching_launch(record)?;
         Some((&launch.stream, launch.startup.as_ref()?))
+    }
+
+    pub(super) fn agy_registry_anchor(
+        &self,
+        record: &HostedSessionRecord,
+    ) -> Option<&AgyRegistryAnchor> {
+        self.matching_launch(record)?.agy_registry_anchor.as_ref()
     }
 
     pub(crate) fn bound_stream(&self, record: &HostedSessionRecord) -> Option<&StreamId> {
@@ -409,6 +451,16 @@ pub(super) fn spawn_and_remember_admitted<S: StateStore + AgentRegistry>(
     by: &str,
     admission: NativeSpawnAdmission,
 ) -> Result<(bool, Option<StreamId>), LifecycleError> {
+    let agy_registry_anchor = if record.hosted
+        && record.vendor == ANTIGRAVITY_VENDOR_ID
+        && record.vendor_session_id.is_none()
+        && record.hydration_generation.is_some()
+        && admission != NativeSpawnAdmission::NativeOccupied
+    {
+        Some(AgyRegistryAnchor::capture(store, record)?)
+    } else {
+        None
+    };
     let (session, window) = runtime_names(&record.vendor, &record.persona);
     let launched = if record.supervisor_transfer {
         if admission != NativeSpawnAdmission::NativeVacant {
@@ -506,7 +558,16 @@ pub(super) fn spawn_and_remember_admitted<S: StateStore + AgentRegistry>(
         } else {
             None
         };
-        remember_spawn(store, env, state, record, stream.clone(), startup, by)?;
+        remember_spawn(
+            store,
+            env,
+            state,
+            record,
+            stream.clone(),
+            startup,
+            agy_registry_anchor,
+            by,
+        )?;
         launch_versions::remember_launch(store, env, record, stream.clone(), leader, config, by);
         return Ok((true, stream));
     }
@@ -551,6 +612,7 @@ fn persist_counted_exit<S: StateStore>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn remember_spawn<S: StateStore>(
     store: &S,
     env: &LifecycleEnv<'_>,
@@ -558,6 +620,7 @@ fn remember_spawn<S: StateStore>(
     record: &HostedSessionRecord,
     stream: Option<StreamId>,
     startup: Option<CodexStartupBinding>,
+    agy_registry_anchor: Option<AgyRegistryAnchor>,
     by: &str,
 ) -> Result<(), LifecycleError> {
     let (Some(stream), Some(generation)) = (stream, record.hydration_generation.as_ref()) else {
@@ -583,6 +646,7 @@ fn remember_spawn<S: StateStore>(
         pending_teardown: None,
         attempt,
         startup,
+        agy_registry_anchor,
     });
     if let Err(err) = save_hosted_respawn_state(store, &record.session_id, state, by) {
         // The initial running record already exists. Do not leave a new child alive
