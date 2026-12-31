@@ -35,6 +35,7 @@ pub(crate) fn hub_with_ferris(tmp: &TempDir, turns: usize) -> HubState {
         enable_terminal: false,
         session_ttl_secs: 3600,
         home_override: Some(tmp.path().to_path_buf()),
+        isolate_lifecycle_runtime: false,
     });
     // Each fixture owns its transport; direct dispatch must never reach a live CLI.
     #[cfg(unix)]

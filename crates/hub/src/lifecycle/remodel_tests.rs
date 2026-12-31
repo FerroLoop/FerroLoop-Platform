@@ -11,6 +11,7 @@ fn env(home: &TempDir) -> LifecycleEnv<'_> {
     LifecycleEnv {
         hub_route_files: None,
         home_override: Some(home.path()),
+        isolate_lifecycle_runtime: false,
         spawn_runtime: false,
         runtime: &TmuxRuntime,
         key_probe: &ProvisionedKeys,

@@ -1849,11 +1849,22 @@ mod tests {
                 override_outcome,
                 Some(fl_core::vendor_adapter::TurnDeliveryOutcome::OutcomeUnknown { .. })
             );
-            if remove_pending {
+            let present = if remove_pending {
+                let mut perms = self.permissions.lock().unwrap();
+                let before = perms.len();
+                perms.retain(|p| p.request.request_id != req_id);
+                perms.len() < before
+            } else {
                 self.permissions
                     .lock()
                     .unwrap()
-                    .retain(|p| p.request.request_id != req_id);
+                    .iter()
+                    .any(|p| p.request.request_id == req_id)
+            };
+            if !present && override_outcome.is_none() {
+                return fl_core::vendor_adapter::TurnDeliveryOutcome::Rejected {
+                    reason: format!("permission `{req_id}` is no longer pending"),
+                };
             }
             let gate = self.respond_gate.lock().unwrap().take();
             if let Some((entered_tx, release_rx)) = gate {
@@ -3814,5 +3825,278 @@ mod tests {
             200,
         );
         assert!(ws.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_permission_respond_emits_only_winning_outcome() {
+        let (home, state, factory) = interactive_fixture(true, false);
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let hosted_id = format!("{}:acp-test", factory.vendor_id());
+        let driver = factory.latest_driver();
+        let perms_path = format!("{SESSIONS}/{hosted_id}/permissions");
+        let make_perm =
+            |id: &str, tc: &str| fl_core::vendor_adapter::InteractivePendingPermission {
+                request: fl_core::vendor_adapter::PermissionRequest {
+                    binding: driver.binding(),
+                    turn_id: format!("turn-{tc}"),
+                    request_id: id.into(),
+                },
+                tool_call_id: tc.into(),
+                tool_name: Some("shell_exec".into()),
+                title: Some(format!("Run {tc}")),
+                allow_once_available: true,
+                deny_available: true,
+            };
+        let mut ws = state.subscribe();
+
+        // 1. Primary race: Responder A removes perm-init-1 and pauses awaiting confirmation;
+        //    concurrent Responder B (which observed perm-init-1 pending before A removed it)
+        //    immediately receives Rejected (not still pending) and finishes CancelledOrExpired
+        //    while Responder A is still in-flight. Only ONE acp.permission_resolved WS event
+        //    fires — `confirmed` from Responder A — with ZERO `cancelled_or_expired` WS events.
+        check(request(&state, "GET", &perms_path, None), 200);
+        assert_eq!(
+            ws.try_recv().unwrap().event,
+            crate::ws::ACP_EVENT_PERMISSION_REQUESTED
+        );
+
+        let (b_read_entered_tx, b_read_entered_rx) = std::sync::mpsc::channel();
+        let (b_read_release_tx, b_read_release_rx) = std::sync::mpsc::channel();
+        *driver.pending_read_gate.lock().unwrap() = Some((b_read_entered_tx, b_read_release_rx));
+        let b_state = state.clone();
+        let respond_path = format!("{perms_path}/perm-init-1/respond");
+        let b_path = respond_path.clone();
+        let responder_b = std::thread::spawn(move || {
+            check(
+                request(&b_state, "POST", &b_path, Some(json!({"decision": "deny"}))),
+                200,
+            )
+        });
+        b_read_entered_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("Responder B should observe perm-init-1 pending and pause");
+
+        let (a_respond_entered_tx, a_respond_entered_rx) = std::sync::mpsc::channel();
+        let (a_respond_release_tx, a_respond_release_rx) = std::sync::mpsc::channel();
+        *driver.respond_gate.lock().unwrap() = Some((a_respond_entered_tx, a_respond_release_rx));
+        let a_state = state.clone();
+        let a_path = respond_path.clone();
+        let responder_a = std::thread::spawn(move || {
+            check(
+                request(
+                    &a_state,
+                    "POST",
+                    &a_path,
+                    Some(json!({"decision": "allow_once"})),
+                ),
+                200,
+            )
+        });
+        a_respond_entered_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("Responder A should remove perm-init-1 and pause awaiting confirmation");
+
+        b_read_release_tx.send(()).unwrap();
+        let b_body = responder_b.join().unwrap();
+        assert_eq!(b_body["outcome"], "cancelled_or_expired");
+        assert!(
+            b_body["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("no longer pending")),
+            "Responder B must hit driver.respond Rejected -> in_flight_guard.finish(CancelledOrExpired): {b_body}"
+        );
+        assert!(
+            ws.try_recv().is_err(),
+            "losing concurrent responder must not emit cancelled_or_expired while winner is in-flight"
+        );
+
+        a_respond_release_tx.send(()).unwrap();
+        let a_body = responder_a.join().unwrap();
+        assert_eq!(a_body["outcome"], "confirmed");
+
+        let phase1_resolved: Vec<_> = std::iter::from_fn(|| ws.try_recv().ok())
+            .filter(|f| f.event == crate::ws::ACP_EVENT_PERMISSION_RESOLVED)
+            .collect();
+        assert_eq!(phase1_resolved.len(), 1, "{phase1_resolved:?}");
+        assert_eq!(phase1_resolved[0].data["permission_id"], "perm-init-1");
+        assert_eq!(phase1_resolved[0].data["outcome"], "confirmed");
+
+        // 2. Reverse completion order (Confirmed winner finishes before CancelledOrExpired loser):
+        //    Responder B pauses right before finish() acquires drivers.lock(), Responder A finishes
+        //    Confirmed first, then Responder B finishes CancelledOrExpired -> still ONLY ONE
+        //    `confirmed` WS event and ZERO `cancelled_or_expired` WS events.
+        *driver.permissions.lock().unwrap() = vec![make_perm("perm-race-confirmed", "tc-rc")];
+        check(request(&state, "GET", &perms_path, None), 200);
+        assert_eq!(
+            ws.try_recv().unwrap().event,
+            crate::ws::ACP_EVENT_PERMISSION_REQUESTED
+        );
+
+        let (b_read_entered_tx, b_read_entered_rx) = std::sync::mpsc::channel();
+        let (b_read_release_tx, b_read_release_rx) = std::sync::mpsc::channel();
+        *driver.pending_read_gate.lock().unwrap() = Some((b_read_entered_tx, b_read_release_rx));
+        let (b_fin_entered_tx, b_fin_entered_rx) = std::sync::mpsc::channel();
+        let (b_fin_release_tx, b_fin_release_rx) = std::sync::mpsc::channel();
+        let b_state = state.clone();
+        let respond_path_2 = format!("{perms_path}/perm-race-confirmed/respond");
+        let b_path_2 = respond_path_2.clone();
+        let responder_b2 = std::thread::spawn(move || {
+            let _gate = crate::acp_sessions::test_hooks::arm_pre_publish_lock_gate(
+                b_fin_entered_tx,
+                b_fin_release_rx,
+            );
+            check(
+                request(
+                    &b_state,
+                    "POST",
+                    &b_path_2,
+                    Some(json!({"decision": "deny"})),
+                ),
+                200,
+            )
+        });
+        b_read_entered_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+
+        let (a_respond_entered_tx, a_respond_entered_rx) = std::sync::mpsc::channel();
+        let (a_respond_release_tx, a_respond_release_rx) = std::sync::mpsc::channel();
+        *driver.respond_gate.lock().unwrap() = Some((a_respond_entered_tx, a_respond_release_rx));
+        let a_state = state.clone();
+        let a_path_2 = respond_path_2.clone();
+        let responder_a2 = std::thread::spawn(move || {
+            check(
+                request(
+                    &a_state,
+                    "POST",
+                    &a_path_2,
+                    Some(json!({"decision": "allow_once"})),
+                ),
+                200,
+            )
+        });
+        a_respond_entered_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+
+        b_read_release_tx.send(()).unwrap();
+        b_fin_entered_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("Responder B should pause before finish(CancelledOrExpired) acquires lock");
+
+        a_respond_release_tx.send(()).unwrap();
+        assert_eq!(responder_a2.join().unwrap()["outcome"], "confirmed");
+
+        b_fin_release_tx.send(()).unwrap();
+        let b2_body = responder_b2.join().unwrap();
+        assert_eq!(b2_body["outcome"], "cancelled_or_expired");
+        assert!(b2_body["detail"].is_string());
+
+        let phase2_resolved: Vec<_> = std::iter::from_fn(|| ws.try_recv().ok())
+            .filter(|f| f.event == crate::ws::ACP_EVENT_PERMISSION_RESOLVED)
+            .collect();
+        assert_eq!(phase2_resolved.len(), 1, "{phase2_resolved:?}");
+        assert_eq!(
+            phase2_resolved[0].data["permission_id"],
+            "perm-race-confirmed"
+        );
+        assert_eq!(phase2_resolved[0].data["outcome"], "confirmed");
+
+        // 3. Reverse completion order (OutcomeUnknown winner finishes before CancelledOrExpired
+        //    loser): only ONE `outcome_unknown` WS event and ZERO `cancelled_or_expired` events.
+        *driver.permissions.lock().unwrap() = vec![make_perm("perm-race-unknown", "tc-ru")];
+        check(request(&state, "GET", &perms_path, None), 200);
+        assert_eq!(
+            ws.try_recv().unwrap().event,
+            crate::ws::ACP_EVENT_PERMISSION_REQUESTED
+        );
+
+        let (b_read_entered_tx, b_read_entered_rx) = std::sync::mpsc::channel();
+        let (b_read_release_tx, b_read_release_rx) = std::sync::mpsc::channel();
+        *driver.pending_read_gate.lock().unwrap() = Some((b_read_entered_tx, b_read_release_rx));
+        let (b_fin_entered_tx, b_fin_entered_rx) = std::sync::mpsc::channel();
+        let (b_fin_release_tx, b_fin_release_rx) = std::sync::mpsc::channel();
+        let b_state = state.clone();
+        let respond_path_3 = format!("{perms_path}/perm-race-unknown/respond");
+        let b_path_3 = respond_path_3.clone();
+        let responder_b3 = std::thread::spawn(move || {
+            let _gate = crate::acp_sessions::test_hooks::arm_pre_publish_lock_gate(
+                b_fin_entered_tx,
+                b_fin_release_rx,
+            );
+            check(
+                request(
+                    &b_state,
+                    "POST",
+                    &b_path_3,
+                    Some(json!({"decision": "deny"})),
+                ),
+                200,
+            )
+        });
+        b_read_entered_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+
+        *driver.respond_outcome_override.lock().unwrap() = Some(
+            fl_core::vendor_adapter::TurnDeliveryOutcome::OutcomeUnknown {
+                stage: "session/request_permission".into(),
+                message: "stdio closed after write".into(),
+            },
+        );
+        let (a_respond_entered_tx, a_respond_entered_rx) = std::sync::mpsc::channel();
+        let (a_respond_release_tx, a_respond_release_rx) = std::sync::mpsc::channel();
+        *driver.respond_gate.lock().unwrap() = Some((a_respond_entered_tx, a_respond_release_rx));
+        let a_state = state.clone();
+        let a_path_3 = respond_path_3.clone();
+        let responder_a3 = std::thread::spawn(move || {
+            check(
+                request(
+                    &a_state,
+                    "POST",
+                    &a_path_3,
+                    Some(json!({"decision": "allow_once"})),
+                ),
+                200,
+            )
+        });
+        a_respond_entered_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+
+        // Simulate transport dropping pending permissions after A wrote with unknown outcome.
+        *driver.respond_outcome_override.lock().unwrap() = None;
+        driver.permissions.lock().unwrap().clear();
+
+        b_read_release_tx.send(()).unwrap();
+        b_fin_entered_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+
+        a_respond_release_tx.send(()).unwrap();
+        assert_eq!(responder_a3.join().unwrap()["outcome"], "outcome_unknown");
+
+        b_fin_release_tx.send(()).unwrap();
+        let b3_body = responder_b3.join().unwrap();
+        assert_eq!(b3_body["outcome"], "cancelled_or_expired");
+        assert!(b3_body["detail"].is_string());
+
+        let phase3_resolved: Vec<_> = std::iter::from_fn(|| ws.try_recv().ok())
+            .filter(|f| f.event == crate::ws::ACP_EVENT_PERMISSION_RESOLVED)
+            .collect();
+        assert_eq!(phase3_resolved.len(), 1, "{phase3_resolved:?}");
+        assert_eq!(
+            phase3_resolved[0].data["permission_id"],
+            "perm-race-unknown"
+        );
+        assert_eq!(phase3_resolved[0].data["outcome"], "outcome_unknown");
     }
 }

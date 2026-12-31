@@ -1197,6 +1197,10 @@ pub struct HubServerConfig {
     pub enable_terminal: bool,
     pub session_ttl_secs: u64,
     pub home_override: Option<PathBuf>,
+    /// Explicit opt-in that isolates lifecycle host/tmux fence sockets strictly inside
+    /// `home_override` (failing closed if `home_override` is `None`) without consulting
+    /// ambient `FL_HOST_SOCK`, `FL_WIRE_TMUX_BIN`, `TMUX`, or `TMUX_TMPDIR`.
+    pub isolate_lifecycle_runtime: bool,
 }
 
 impl Default for HubServerConfig {
@@ -1215,6 +1219,7 @@ impl Default for HubServerConfig {
             enable_terminal: true,
             session_ttl_secs: DEFAULT_SESSION_TTL_SECS,
             home_override: None,
+            isolate_lifecycle_runtime: false,
         }
     }
 }
@@ -4937,6 +4942,7 @@ mod tests {
             enable_terminal: true,
             session_ttl_secs: 3600,
             home_override: Some(home.to_path_buf()),
+            isolate_lifecycle_runtime: false,
         })
     }
 

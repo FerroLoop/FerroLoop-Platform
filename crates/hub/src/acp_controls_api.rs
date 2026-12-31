@@ -1574,6 +1574,7 @@ mod tests {
             enable_terminal: false,
             session_ttl_secs: 3600,
             home_override: Some(tmp.path().to_path_buf()),
+            isolate_lifecycle_runtime: false,
         })
     }
 

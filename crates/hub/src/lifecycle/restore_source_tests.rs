@@ -224,6 +224,7 @@ fn teardown_that_stops_nothing_leaves_the_restore_source_alone() {
         vendor_catalogs: None,
         direct_version_receipts: None,
         home_override: Some(home.path()),
+        isolate_lifecycle_runtime: false,
         spawn_runtime: false,
         runtime: &TmuxRuntime,
         key_probe: &ProvisionedKeys,

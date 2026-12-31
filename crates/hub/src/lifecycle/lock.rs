@@ -59,7 +59,8 @@ impl LifecycleFence {
         operation: &str,
     ) -> Result<Self, LifecycleError> {
         let endpoint = resolve_endpoint(env)?;
-        let tmux = if std::env::var_os("FL_WIRE_TMUX_BIN").is_some()
+        let tmux = if (!env.isolate_lifecycle_runtime
+            && std::env::var_os("FL_WIRE_TMUX_BIN").is_some())
             || env.runtime.requires_tmux_fence()
         {
             Some(resolve_tmux_socket(env)?)
@@ -252,21 +253,21 @@ fn failure(action: &str, error: impl std::fmt::Display) -> LifecycleError {
     LifecycleError::Store(format!("lifecycle fence {action}: {error}"))
 }
 fn resolve_endpoint(env: &LifecycleEnv<'_>) -> Result<HostEndpoint, LifecycleError> {
+    #[cfg(unix)]
+    if env.isolate_lifecycle_runtime {
+        let home = env.home_override.ok_or_else(|| {
+            failure(
+                "discovery",
+                "isolated lifecycle runtime requires home_override",
+            )
+        })?;
+        return HostEndpoint::unix(home.join("test-lifecycle-host.sock"))
+            .map_err(|e| failure("discovery", e));
+    }
     // Unit fixtures with an isolated home keep their own fence even when another
     // parallel test has registered its mock host for process-wide discovery.
     #[cfg(all(test, unix))]
     if let Some(home) = env.home_override {
-        return HostEndpoint::unix(home.join("test-lifecycle-host.sock"))
-            .map_err(|e| failure("discovery", e));
-    }
-    // External isolated-home fixtures (without an explicit `FL_HOST_SOCK` harness) also
-    // keep their lifecycle fence strictly inside their temporary home directory.
-    #[cfg(all(not(test), unix))]
-    if let Some(home) = env.home_override
-        && std::env::var_os("FL_HOST_SOCK")
-            .filter(|v| !v.is_empty())
-            .is_none()
-    {
         return HostEndpoint::unix(home.join("test-lifecycle-host.sock"))
             .map_err(|e| failure("discovery", e));
     }
@@ -423,16 +424,15 @@ fn safe_open(path: &Path) -> Result<File, LifecycleError> {
 }
 
 fn resolve_tmux_socket(env: &LifecycleEnv<'_>) -> Result<PathBuf, LifecycleError> {
-    #[cfg(all(test, unix))]
-    if let Some(home) = env.home_override {
+    #[cfg(unix)]
+    if env.isolate_lifecycle_runtime {
+        let home = env
+            .home_override
+            .ok_or_else(|| failure("tmux", "isolated lifecycle runtime requires home_override"))?;
         return Ok(home.join("test-lifecycle-tmux.sock"));
     }
-    #[cfg(all(not(test), unix))]
-    if let Some(home) = env.home_override
-        && std::env::var_os("FL_WIRE_TMUX_BIN")
-            .filter(|v| !v.is_empty())
-            .is_none()
-    {
+    #[cfg(all(test, unix))]
+    if let Some(home) = env.home_override {
         return Ok(home.join("test-lifecycle-tmux.sock"));
     }
     #[cfg(not(unix))]
@@ -566,5 +566,133 @@ mod tests {
         let _retained_alias = alias.expect("the native lock was acquired before tmux contention");
 
         LifecycleFence::acquire_endpoint(endpoint, None, "fiona", "restart").unwrap();
+    }
+
+    #[test]
+    fn isolated_lifecycle_runtime_isolates_locks_inside_home_override_and_fails_closed_without_it()
+    {
+        const CHILD: &str = "FL_TEST_ISOLATED_LIFECYCLE_RUNTIME_CHILD";
+        if let Some(ambient_raw) = std::env::var_os(CHILD) {
+            let ambient = PathBuf::from(ambient_raw);
+            let home = tempfile::TempDir::new().unwrap();
+            let canonical_home = home.path().canonicalize().unwrap();
+
+            assert!(!crate::HubServerConfig::default().isolate_lifecycle_runtime);
+            assert!(!LifecycleEnv::new(Some(home.path())).isolate_lifecycle_runtime);
+
+            let isolated_state = crate::HubState::new(crate::HubServerConfig {
+                store_path: home.path().join("store.redb"),
+                repo_root: home.path().to_path_buf(),
+                home_override: Some(home.path().to_path_buf()),
+                isolate_lifecycle_runtime: true,
+                ..Default::default()
+            });
+            let propagated = crate::api::lifecycle_env(&isolated_state);
+            assert!(propagated.isolate_lifecycle_runtime);
+
+            assert_eq!(
+                resolve_endpoint(&propagated).unwrap(),
+                HostEndpoint::unix(home.path().join("test-lifecycle-host.sock")).unwrap()
+            );
+            assert_eq!(
+                resolve_tmux_socket(&propagated).unwrap(),
+                home.path().join("test-lifecycle-tmux.sock")
+            );
+
+            // With HostRuntime (requires_tmux_fence == false), ambient FL_WIRE_TMUX_BIN must not
+            // trigger tmux fencing when isolate_lifecycle_runtime is true.
+            let host_only = LifecycleFence::acquire(&propagated, "ada", "restart").unwrap();
+            let expected_host_lock = lock_path(
+                &canonical_home.join("test-lifecycle-host.sock"),
+                "ada",
+                "host",
+            )
+            .unwrap();
+            assert_eq!(host_only.paths(), std::slice::from_ref(&expected_host_lock));
+            assert!(host_only.paths()[0].starts_with(&canonical_home));
+            drop(host_only);
+
+            // With TmuxRuntime (requires_tmux_fence == true), both host and tmux locks live
+            // strictly inside home_override regardless of ambient FL_HOST_SOCK/TMUX/TMUX_TMPDIR.
+            let mut tmux_env = propagated;
+            tmux_env.runtime = &crate::lifecycle::TmuxRuntime;
+            let host_and_tmux = LifecycleFence::acquire(&tmux_env, "ada", "restart").unwrap();
+            let expected_tmux_lock = lock_path(
+                &canonical_home.join("test-lifecycle-tmux.sock"),
+                "ada",
+                "tmux",
+            )
+            .unwrap();
+            assert_eq!(
+                host_and_tmux.paths(),
+                &[expected_host_lock, expected_tmux_lock]
+            );
+            assert!(
+                host_and_tmux
+                    .paths()
+                    .iter()
+                    .all(|path| path.starts_with(&canonical_home))
+            );
+            drop(host_and_tmux);
+
+            assert!(
+                std::fs::read_dir(&ambient).unwrap().next().is_none(),
+                "isolated lifecycle runtime leaked files into ambient runtime dir"
+            );
+
+            // Fail closed when isolate_lifecycle_runtime is true and home_override is None.
+            let mut missing_home = LifecycleEnv::new(None);
+            missing_home.isolate_lifecycle_runtime = true;
+            let endpoint_err = resolve_endpoint(&missing_home).unwrap_err();
+            assert!(
+                matches!(
+                    endpoint_err,
+                    LifecycleError::Store(ref msg)
+                        if msg.contains("isolated lifecycle runtime requires home_override")
+                ),
+                "unexpected endpoint error: {endpoint_err:?}"
+            );
+            let tmux_err = resolve_tmux_socket(&missing_home).unwrap_err();
+            assert!(
+                matches!(
+                    tmux_err,
+                    LifecycleError::Store(ref msg)
+                        if msg.contains("isolated lifecycle runtime requires home_override")
+                ),
+                "unexpected tmux error: {tmux_err:?}"
+            );
+            let acquire_err = LifecycleFence::acquire(&missing_home, "ada", "restart").unwrap_err();
+            assert!(
+                matches!(
+                    acquire_err,
+                    LifecycleError::Store(ref msg)
+                        if msg.contains("isolated lifecycle runtime requires home_override")
+                ),
+                "unexpected acquire error: {acquire_err:?}"
+            );
+            return;
+        }
+
+        let ambient = tempfile::TempDir::new().unwrap();
+        let ambient_host = ambient.path().join("ambient-host.sock");
+        let ambient_tmux = ambient.path().join("ambient-tmux.sock");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "lifecycle::lock::tests::isolated_lifecycle_runtime_isolates_locks_inside_home_override_and_fails_closed_without_it",
+            ])
+            .env(CHILD, ambient.path())
+            .env("FL_HOST_SOCK", &ambient_host)
+            .env("FL_WIRE_TMUX_BIN", "/bin/true")
+            .env("TMUX", format!("{},1234,0", ambient_tmux.display()))
+            .env("TMUX_TMPDIR", ambient.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated lifecycle runtime child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

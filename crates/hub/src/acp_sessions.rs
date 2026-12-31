@@ -184,6 +184,9 @@ impl AcpInFlightPermissionGuard {
                 );
             }
             AcpPermissionResponseOutcome::CancelledOrExpired => {
+                if entry.is_in_flight(&self.permission) {
+                    return;
+                }
                 let matches_announced = entry
                     .announced_permissions
                     .get(&perm_id)

@@ -12272,6 +12272,7 @@ fn lifecycle_error_response(err: &LifecycleError) -> HttpResponse {
 
 pub(crate) fn lifecycle_env(state: &HubState) -> LifecycleEnv<'_> {
     let mut env = LifecycleEnv::new(state.config.home_override.as_deref());
+    env.isolate_lifecycle_runtime = state.config.isolate_lifecycle_runtime;
     env.workspace_root = state.config.repo_root.parent();
     env.hub_route_files = Some(state.route_files());
     env.hydration_start = Some(&state.config.repo_root);
