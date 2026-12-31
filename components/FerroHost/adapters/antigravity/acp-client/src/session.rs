@@ -704,6 +704,13 @@ pub(crate) struct InFlightPermissionResponse {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct UnconfirmedPermissionExit {
+    pub(crate) prompt_rpc_id: Option<RpcId>,
+    pub(crate) published_seq: u64,
+    pub(crate) unprovable_receive_order: bool,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) enum PendingConfigRpc {
     SetConfigOption {
         config_rpc_seq: u64,
@@ -805,6 +812,7 @@ pub(crate) struct SessionState {
     pub(crate) tracked_permissions: Vec<TrackedPermission>,
     pub(crate) transmitting_permission: Option<TransmittingPermission>,
     pub(crate) in_flight_permissions: HashMap<RpcId, InFlightPermissionResponse>,
+    pub(crate) unconfirmed_permission_exits: HashMap<RpcId, UnconfirmedPermissionExit>,
     pub(crate) uncertain_permission_fence_ids: HashSet<RpcId>,
     pub(crate) active_permission_responders: Vec<ActivePermissionResponder>,
     pub(crate) unresolved_permission_scopes: HashMap<RpcId, PermissionTurnScope>,
@@ -864,6 +872,7 @@ impl SessionState {
             tracked_permissions: Vec::new(),
             transmitting_permission: None,
             in_flight_permissions: HashMap::new(),
+            unconfirmed_permission_exits: HashMap::new(),
             uncertain_permission_fence_ids: HashSet::new(),
             active_permission_responders: Vec::new(),
             unresolved_permission_scopes: HashMap::new(),
@@ -1210,13 +1219,16 @@ impl SessionState {
                 let _ = tracker.on_permission_resolved(rpc_id);
             }
         }
+        self.unconfirmed_permission_exits
+            .retain(|_, exit| exit.prompt_rpc_id.as_ref() != Some(prompt_rpc_id));
         self.prune_unresolved_permission_scopes();
     }
 
     /// Retain a strictly non-actionable uncertainty hold when an unrequested
     /// `PromptResult(Cancelled)` (no operator `TurnInterrupt::interrupt` in progress) arrives
-    /// before local post-write publication `P` could prove causality for an armed or unconfirmed
-    /// permission response (`WERP` / `WEPR` schedules).
+    /// before local post-write publication `P` could prove causality for an armed, in-flight, or
+    /// already-exited unconfirmed permission response (`WERP` / `WEPR` / unprovable-order
+    /// schedules).
     fn retain_uncertain_s5_permissions_on_cancel(
         &mut self,
         prompt_rpc_id: &RpcId,
@@ -1252,10 +1264,21 @@ impl SessionState {
                 self.uncertain_permission_fence_ids.insert(rpc_id.clone());
             }
         }
+        for (rpc_id, exit) in &self.unconfirmed_permission_exits {
+            if exit
+                .prompt_rpc_id
+                .as_ref()
+                .is_none_or(|pid| pid == prompt_rpc_id)
+                && (received_at_publish_seq < exit.published_seq || exit.unprovable_receive_order)
+            {
+                self.uncertain_permission_fence_ids.insert(rpc_id.clone());
+            }
+        }
     }
 
-    /// Cancel and retire all tracked and in-flight permissions bound to `prompt_rpc_id` (plus
-    /// removing them from `tracker.pending_permissions`) and bump `turn_cancelled_seq`.
+    /// Cancel and retire all tracked, in-flight, and exited-unconfirmed permissions bound to
+    /// `prompt_rpc_id` (plus removing them from `tracker.pending_permissions`) and bump
+    /// `turn_cancelled_seq`.
     fn cancel_permissions_for_prompt(&mut self, prompt_rpc_id: &RpcId) {
         let mut cancelled_rpc_ids = Vec::new();
         self.tracked_permissions.retain(|entry| {
@@ -1268,6 +1291,14 @@ impl SessionState {
         });
         self.in_flight_permissions.retain(|rpc_id, in_flight| {
             if in_flight.prompt_rpc_id.as_ref() == Some(prompt_rpc_id) {
+                cancelled_rpc_ids.push(rpc_id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        self.unconfirmed_permission_exits.retain(|rpc_id, exit| {
+            if exit.prompt_rpc_id.as_ref() == Some(prompt_rpc_id) {
                 cancelled_rpc_ids.push(rpc_id.clone());
                 false
             } else {
@@ -3465,6 +3496,7 @@ fn handle_incoming_message(
                             );
                             state.tracked_permissions.clear();
                             state.in_flight_permissions.clear();
+                            state.unconfirmed_permission_exits.clear();
                             state.prune_unresolved_permission_scopes();
                             state.turn_cancelled_seq = state.turn_cancelled_seq.wrapping_add(1);
                         } else {
@@ -3880,7 +3912,12 @@ fn handle_incoming_message(
                 ));
                 return;
             }
-            if pending_permission_has_id {
+            if pending_permission_has_id
+                || state
+                    .unconfirmed_permission_exits
+                    .keys()
+                    .any(|k| *k == id || k.to_string() == request_id_str)
+            {
                 state.record_rejected_permission_ambiguity(&id, &request_id_str, &tool_call_id);
                 state.latch_protocol_integrity_fence(format!(
                     "duplicate pending session/request_permission id `{request_id_str}`"

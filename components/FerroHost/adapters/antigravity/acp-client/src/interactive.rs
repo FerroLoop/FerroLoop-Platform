@@ -19,7 +19,7 @@ use ferrohost_contracts::{
 
 use crate::session::{
     AcpSession, ActivePermissionResponder, PermissionPublishTarget, PromptCompletion, SessionState,
-    TransmittingPermission, VENDOR_ID,
+    TransmittingPermission, UnconfirmedPermissionExit, VENDOR_ID,
 };
 
 struct CancelInProgressGuard {
@@ -711,7 +711,16 @@ impl PermissionResponder for AcpSession {
                     };
                 }
                 Some(in_flight) if in_flight.unprovable_receive_order => {
-                    guard.in_flight_permissions.remove(&rpc_id);
+                    if let Some(removed) = guard.in_flight_permissions.remove(&rpc_id) {
+                        guard.unconfirmed_permission_exits.insert(
+                            rpc_id.clone(),
+                            UnconfirmedPermissionExit {
+                                prompt_rpc_id: removed.prompt_rpc_id,
+                                published_seq: removed.published_seq,
+                                unprovable_receive_order: removed.unprovable_receive_order,
+                            },
+                        );
+                    }
                     return TurnDeliveryOutcome::OutcomeUnknown {
                         stage: "session/request_permission".to_owned(),
                         message: "receive ordering was unprovable due to unread stdout backlog or read error during publication"
@@ -749,7 +758,16 @@ impl PermissionResponder for AcpSession {
             }
             let now = Instant::now();
             if now >= deadline {
-                guard.in_flight_permissions.remove(&rpc_id);
+                if let Some(removed) = guard.in_flight_permissions.remove(&rpc_id) {
+                    guard.unconfirmed_permission_exits.insert(
+                        rpc_id.clone(),
+                        UnconfirmedPermissionExit {
+                            prompt_rpc_id: removed.prompt_rpc_id,
+                            published_seq: removed.published_seq,
+                            unprovable_receive_order: removed.unprovable_receive_order,
+                        },
+                    );
+                }
                 return TurnDeliveryOutcome::OutcomeUnknown {
                     stage: "session/request_permission".to_owned(),
                     message: format!(
