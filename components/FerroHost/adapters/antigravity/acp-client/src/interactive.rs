@@ -423,20 +423,10 @@ impl PermissionResponder for AcpSession {
                 };
             };
 
-            let turn_still_active = guard.tracked_permissions[pos].turn_cancelled_seq
-                == guard.turn_cancelled_seq
-                && match &guard.tracked_permissions[pos].prompt_rpc_id {
-                    Some(expected_prompt_rpc) => {
-                        guard
-                            .tracker
-                            .as_ref()
-                            .and_then(|t| t.active_prompt())
-                            .is_some_and(|a| &a.rpc_id == expected_prompt_rpc)
-                            || guard.timed_out_prompt_rpcs.contains(expected_prompt_rpc)
-                    }
-                    None => true,
-                };
-            if !turn_still_active {
+            if !self
+                .conn
+                .is_permission_entry_actionable(&guard, &guard.tracked_permissions[pos])
+            {
                 return TurnDeliveryOutcome::Rejected {
                     reason: "active turn finished or was cancelled before permission decision could be sent"
                         .to_owned(),

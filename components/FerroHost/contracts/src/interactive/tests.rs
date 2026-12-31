@@ -375,11 +375,12 @@ fn interactive_driver_dtos_round_trip_through_json() {
     );
 
     let usage = InteractiveUsageSnapshot {
-        used_tokens: 12_345,
-        context_window_tokens: 1_000_000,
+        used_tokens: Some(12_345),
+        context_window_tokens: Some(1_000_000),
         input_tokens: Some(8_000),
         output_tokens: Some(1_200),
         cached_read_tokens: Some(3_000),
+        cached_write_tokens: Some(250),
         thought_tokens: Some(145),
         total_tokens: Some(12_345),
     };
@@ -551,4 +552,52 @@ fn interactive_driver_and_factory_traits_are_object_safe_and_send_sync() {
         AdapterReadiness::Busy
     );
     assert!(driver.close_session(Duration::from_secs(1)).is_ok());
+}
+
+#[test]
+fn interactive_usage_snapshot_round_trips_none_vs_zero_context_and_cached_write_tokens() {
+    let turn_only = InteractiveUsageSnapshot {
+        used_tokens: None,
+        context_window_tokens: None,
+        input_tokens: None,
+        output_tokens: None,
+        cached_read_tokens: None,
+        cached_write_tokens: Some(12),
+        thought_tokens: None,
+        total_tokens: Some(44),
+    };
+    let turn_only_val = serde_json::to_value(&turn_only).unwrap();
+    assert!(
+        turn_only_val.get("used_tokens").is_none(),
+        "absent used_tokens must be omitted rather than serialized as 0: {turn_only_val}"
+    );
+    assert!(
+        turn_only_val.get("context_window_tokens").is_none(),
+        "absent context_window_tokens must be omitted rather than serialized as 0: {turn_only_val}"
+    );
+    assert_eq!(turn_only_val["cached_write_tokens"], 12);
+    assert_eq!(turn_only_val["total_tokens"], 44);
+    assert_eq!(
+        serde_json::from_value::<InteractiveUsageSnapshot>(turn_only_val).unwrap(),
+        turn_only
+    );
+
+    let measured_zero_context = InteractiveUsageSnapshot {
+        used_tokens: Some(0),
+        context_window_tokens: Some(1_000),
+        input_tokens: None,
+        output_tokens: None,
+        cached_read_tokens: None,
+        cached_write_tokens: Some(0),
+        thought_tokens: None,
+        total_tokens: None,
+    };
+    let zero_val = serde_json::to_value(&measured_zero_context).unwrap();
+    assert_eq!(zero_val["used_tokens"], 0);
+    assert_eq!(zero_val["context_window_tokens"], 1_000);
+    assert_eq!(zero_val["cached_write_tokens"], 0);
+    assert_eq!(
+        serde_json::from_value::<InteractiveUsageSnapshot>(zero_val).unwrap(),
+        measured_zero_context
+    );
 }

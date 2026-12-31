@@ -809,6 +809,7 @@ mod tests {
                             "inputTokens": 3000,
                             "outputTokens": 1200,
                             "cachedReadTokens": 500,
+                            "cachedWriteTokens": 125,
                             "thoughtTokens": 250,
                             "totalTokens": 4200
                         }
@@ -987,11 +988,12 @@ mod tests {
         let usage = driver
             .usage_snapshot()
             .expect("usage snapshot after usage_update + prompt result");
-        assert_eq!(usage.used_tokens, 4200);
-        assert_eq!(usage.context_window_tokens, 1_000_000);
+        assert_eq!(usage.used_tokens, Some(4200));
+        assert_eq!(usage.context_window_tokens, Some(1_000_000));
         assert_eq!(usage.input_tokens, Some(3000));
         assert_eq!(usage.output_tokens, Some(1200));
         assert_eq!(usage.cached_read_tokens, Some(500));
+        assert_eq!(usage.cached_write_tokens, Some(125));
         assert_eq!(usage.thought_tokens, Some(250));
         assert_eq!(usage.total_tokens, Some(4200));
 
@@ -1033,5 +1035,263 @@ mod tests {
 
         driver.close_session(Duration::from_secs(2)).unwrap();
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn driver_pending_permissions_hides_finished_turn_and_keeps_timed_out_permission_actionable() {
+        // (a) Ordinary `end_turn` removes/hides pending permissions from `driver.pending_permissions()`.
+        {
+            let (c2s_reader, c2s_writer) = mem_pipe();
+            let (s2c_reader, mut s2c_writer) = mem_pipe();
+            let control = Arc::new(MockControl::new());
+
+            let server_thread = thread::spawn(move || {
+                let mut reader = BufReader::new(c2s_reader);
+
+                let init_req = read_json(&mut reader).expect("initialize");
+                send_json(
+                    &mut s2c_writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": sample_initialize_result(true)
+                    }),
+                );
+
+                let new_req = read_json(&mut reader).expect("session/new");
+                send_json(
+                    &mut s2c_writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": new_req["id"],
+                        "result": {
+                            "sessionId": TEST_SESSION_ID,
+                            "configOptions": sample_config_options("gemini-4-carbon", "medium", "default")
+                        }
+                    }),
+                );
+
+                let prompt = read_json(&mut reader).expect("prompt");
+                send_json(
+                    &mut s2c_writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 901,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": TEST_SESSION_ID,
+                            "toolCall": {
+                                "toolCallId": "tc-ended",
+                                "title": "Check status",
+                                "kind": "execute",
+                                "status": "pending"
+                            },
+                            "options": [
+                                { "optionId": "allow-once", "name": "Allow once", "kind": "allow_once" },
+                                { "optionId": "deny-once", "name": "Reject once", "kind": "reject_once" }
+                            ]
+                        }
+                    }),
+                );
+                send_json(
+                    &mut s2c_writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn" }
+                    }),
+                );
+                while read_json(&mut reader).is_some() {}
+            });
+
+            let transport = AcpTransport {
+                reader: Box::new(BufReader::new(s2c_reader)),
+                writer: Box::new(c2s_writer),
+                control,
+            };
+            let seed =
+                AdapterIdentityBinding::new("test:ferris", 8, "Ferris.test", Some((43, 100)));
+            let session = AcpSession::launch_with_transport(
+                AcpLaunchConfig::new(test_abs_path("workspace")),
+                seed,
+                transport,
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            let driver: Arc<dyn InteractiveSessionDriver> =
+                Arc::new(AntigravityAcpSessionDriver::new(Arc::new(session)));
+            let bound = driver.binding();
+
+            let outcome = driver.deliver(
+                TurnRequest::new(&bound, "req-end-turn").unwrap(),
+                "check status",
+                Duration::from_secs(5),
+            );
+            assert!(outcome.is_accepted(), "expected Accepted, got {outcome:?}");
+            assert!(
+                driver.pending_permissions().is_empty(),
+                "finished turn must not advertise stale pending permissions"
+            );
+
+            drop(driver);
+            server_thread.join().unwrap();
+        }
+
+        // (b) Local wait timeout keeps a still-live permission actionable in
+        // `driver.pending_permissions()`, and `driver.respond(...)` succeeds (`Accepted`).
+        {
+            let (c2s_reader, c2s_writer) = mem_pipe();
+            let (s2c_reader, mut s2c_writer) = mem_pipe();
+            let control = Arc::new(MockControl::new());
+
+            let server_thread = thread::spawn(move || {
+                let mut reader = BufReader::new(c2s_reader);
+
+                let init_req = read_json(&mut reader).expect("initialize");
+                send_json(
+                    &mut s2c_writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": sample_initialize_result(true)
+                    }),
+                );
+
+                let new_req = read_json(&mut reader).expect("session/new");
+                send_json(
+                    &mut s2c_writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": new_req["id"],
+                        "result": {
+                            "sessionId": TEST_SESSION_ID,
+                            "configOptions": sample_config_options("gemini-4-carbon", "medium", "default")
+                        }
+                    }),
+                );
+
+                let prompt = read_json(&mut reader).expect("prompt");
+                send_json(
+                    &mut s2c_writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 902,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": TEST_SESSION_ID,
+                            "toolCall": {
+                                "toolCallId": "tc-timeout",
+                                "title": "Run build",
+                                "kind": "execute",
+                                "status": "pending"
+                            },
+                            "options": [
+                                { "optionId": "allow-once", "name": "Allow once", "kind": "allow_once" },
+                                { "optionId": "deny-once", "name": "Reject once", "kind": "reject_once" }
+                            ]
+                        }
+                    }),
+                );
+
+                let perm_reply = read_json(&mut reader).expect("permission reply after timeout");
+                assert_eq!(perm_reply["id"], 902);
+                assert_eq!(perm_reply["result"]["outcome"]["optionId"], "deny-once");
+
+                send_json(
+                    &mut s2c_writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": TEST_SESSION_ID,
+                            "update": {
+                                "sessionUpdate": "tool_call_update",
+                                "toolCallId": "tc-timeout",
+                                "status": "failed"
+                            }
+                        }
+                    }),
+                );
+                send_json(
+                    &mut s2c_writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn" }
+                    }),
+                );
+                while read_json(&mut reader).is_some() {}
+            });
+
+            let transport = AcpTransport {
+                reader: Box::new(BufReader::new(s2c_reader)),
+                writer: Box::new(c2s_writer),
+                control,
+            };
+            let seed =
+                AdapterIdentityBinding::new("test:ferris", 9, "Ferris.test", Some((44, 101)));
+            let session = Arc::new(
+                AcpSession::launch_with_transport(
+                    AcpLaunchConfig::new(test_abs_path("workspace")),
+                    seed,
+                    transport,
+                    None,
+                    Duration::from_secs(5),
+                )
+                .unwrap(),
+            );
+            let driver: Arc<dyn InteractiveSessionDriver> =
+                Arc::new(AntigravityAcpSessionDriver::new(Arc::clone(&session)));
+            let bound = driver.binding();
+
+            let handle = session
+                .start_turn(
+                    TurnRequest::new(&bound, "req-timeout").unwrap(),
+                    "run build",
+                )
+                .unwrap();
+
+            // Wait until the permission arrives, then expire the local turn wait.
+            let perm_deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if !driver.pending_permissions().is_empty() {
+                    break;
+                }
+                assert!(
+                    Instant::now() < perm_deadline,
+                    "timed out waiting for permission before local wait timeout"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            let wait_outcome = session.wait_for_turn(&handle, Duration::from_millis(5));
+            assert!(
+                wait_outcome.is_outcome_unknown(),
+                "expected OutcomeUnknown on local wait timeout, got {wait_outcome:?}"
+            );
+
+            // Permission MUST remain actionable in `driver.pending_permissions()` after local timeout.
+            let live_pending = driver.pending_permissions();
+            assert_eq!(live_pending.len(), 1);
+            let pending = &live_pending[0];
+            assert_eq!(pending.tool_call_id, "tc-timeout");
+            assert!(pending.allow_once_available);
+            assert!(pending.deny_available);
+
+            let mut gate = PendingPermission::new(pending.request.clone()).unwrap();
+            let response = gate
+                .decide(&pending.request, PermissionDecision::Deny)
+                .unwrap();
+            let respond_outcome = driver.respond(response, Duration::from_secs(5));
+            assert!(
+                respond_outcome.is_accepted(),
+                "live permission after local wait timeout must be accepted, got {respond_outcome:?}"
+            );
+            assert!(driver.pending_permissions().is_empty());
+
+            drop(driver);
+            drop(session);
+            server_thread.join().unwrap();
+        }
     }
 }
