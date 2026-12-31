@@ -25,7 +25,10 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use fl_core::agent::{AgentRecord, AgentRole, AgentStatus, RegistryEvent, RegistryEventKind};
+use fl_core::agent::{
+    AgentRecord, AgentRegistrationPolicy, AgentRole, AgentStatus, RegisterAgentArgs, RegistryEvent,
+    RegistryEventKind, validate_agent_identity,
+};
 use fl_core::at::At;
 use fl_core::ferrowire::{
     DeliveryReceipt, DeliveryStatus, SendWireArgs, TreeWireImport, WireDeliveryClaim,
@@ -318,6 +321,13 @@ pub enum LocalRequest {
     RegisterWorkspaceRoute {
         registry: RegistryAuthorityIdentity,
         expected_agent: Option<AgentRecord>,
+        #[serde(flatten)]
+        registration: WorkspaceRouteRegistration,
+    },
+    RegisterWorkspaceAssignment {
+        registry: RegistryAuthorityIdentity,
+        expected_agent: Option<AgentRecord>,
+        args: RegisterAgentArgs,
         #[serde(flatten)]
         registration: WorkspaceRouteRegistration,
     },
@@ -657,6 +667,9 @@ pub enum LocalResponse {
     WorkspaceReceiptAck(WorkspaceReceiptAck),
     RouteRegistered,
     RouteAlreadyRegistered,
+    WorkspaceAssignmentRegistered {
+        agent: AgentRecord,
+    },
     RegistrationDiagnosticRecorded,
     RoutesRefreshed,
     RouteUnregistered,
@@ -5487,11 +5500,12 @@ where
         self.handle_local_request_with_peer(req, PeerCred::default())
     }
 
-    fn protect_workspace_route(
+    fn protect_workspace_registration(
         &self,
         registry: &RegistryAuthorityIdentity,
         expected_agent: Option<&AgentRecord>,
         registration: &WorkspaceRouteRegistration,
+        exclusive: bool,
     ) -> Result<(RegistryAuthorityGuard, bool), String> {
         // Acquire before any daemon route or enqueue locks. Owner operations hold the exclusive
         // guard while calling Wire, so waiting for it here would deadlock against those operations.
@@ -5503,7 +5517,7 @@ where
                 .to_owned()
         })?;
         let assignments =
-            RegistryAuthorityGuard::acquire(store, false).map_err(|error| error.to_string())?;
+            RegistryAuthorityGuard::acquire(store, exclusive).map_err(|error| error.to_string())?;
         if assignments.identity() != registry {
             return Err("Wire daemon is bound to a different workspace registry".into());
         }
@@ -5524,6 +5538,378 @@ where
             Self::verify_supervisor_route(store, agent, registration)?;
         }
         Ok((assignments, supervisor.is_some()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_route_registration(
+        self: &Arc<Self>,
+        registration: WorkspaceRouteRegistration,
+        mut assignment_args: Option<RegisterAgentArgs>,
+        peer_cred: PeerCred,
+        now: At,
+        hosted_claude_route: bool,
+        hosted_claude_claim: Option<&HostedClaudeHook>,
+        assignment_checked: bool,
+        supervisor_route: bool,
+        report_route_write: bool,
+    ) -> LocalResponse {
+        let WorkspaceRouteRegistration {
+            persona,
+            route,
+            explicit,
+            replace,
+            hosted_id,
+            hydration_generation,
+            hosted_session_verified,
+            unverified_process,
+        } = registration;
+        let Some(norm) = normalize_persona(&persona) else {
+            return LocalResponse::Error {
+                message: "invalid persona".into(),
+            };
+        };
+        // This is a property of the adapter, not a trustworthy client claim.
+        let unverified_process = unverified_process
+            || (explicit
+                && (hosted_id.is_some() || hydration_generation.is_some())
+                && !crate::vendor_adapter::tool_processes_descend_from_cli(
+                    route.canonical_vendor(),
+                ));
+        let evidence = hold_evidence(
+            &norm,
+            None,
+            SuppressionPhase::RetainedFence,
+            FenceReason::WorkerSpawnFailure,
+            &DispatchReport::default(),
+        );
+        let mut first_holds = Vec::new();
+        let mut fence_release = None;
+        let mut registered_agent = None;
+        let allow_probes =
+            crate::identity::host_probes_allowed(self.config.home_override.as_deref());
+        let deadline = Instant::now() + REGISTER_ROUTE_DEADLINE;
+        for attempt in 0..MAX_REGISTER_ROUTE_ATTEMPTS {
+            let current_incumbent = lock(&self.routes).get(&norm).cloned();
+            let mut current_dead = None;
+            if explicit
+                && let Some(ref inc) = current_incumbent
+                && inc.explicit
+            {
+                let conflict = crate::identity::incumbent_conflict_reason(
+                    inc,
+                    route.canonical_vendor(),
+                    route.session_identity(),
+                    route.route_pid(),
+                    hosted_id.as_deref(),
+                    hydration_generation.as_deref(),
+                );
+                if conflict.is_some() || inc.route.route_pid().is_some() {
+                    // Run liveness / host probes completely outside all daemon locks.
+                    current_dead = Some(crate::identity::explicit_route_entry_is_dead(
+                        inc,
+                        Some(&norm),
+                        allow_probes,
+                    ));
+                }
+            }
+            let peer_matches = if !hosted_claude_route
+                && explicit
+                && (hosted_id.is_some() || hydration_generation.is_some())
+            {
+                verify_peer_cred_for_hosted_claim(
+                    peer_cred,
+                    (self.hosted_lookup)(
+                        self.store.as_ref(),
+                        &norm,
+                        route.canonical_vendor(),
+                        hosted_id.as_deref(),
+                        hydration_generation.as_deref(),
+                    ),
+                    replace,
+                    &route,
+                    hydration_generation.as_deref(),
+                    current_incumbent.as_ref(),
+                    current_dead.unwrap_or(false),
+                )
+            } else {
+                true
+            };
+            if !peer_matches {
+                return LocalResponse::Error {
+                    message: "process_mismatch: caller does not match hosted process".into(),
+                };
+            }
+            let effective_verified = hosted_session_verified && peer_matches;
+
+            #[cfg(test)]
+            if let Some(ref mut hook) = *lock(&self.registration_probe_hook) {
+                let mut routes = lock(&self.routes);
+                hook(&mut routes);
+            }
+
+            // Publish a route only while ordered with persistence and backlog enqueue.
+            // Otherwise a concurrent send could overtake older pending messages.
+            let _order = lock(&self.enqueue_gate);
+            let (writer, mut routes) = match self.lock_route_writer(deadline) {
+                Ok(writer) => writer,
+                Err(error) => {
+                    return LocalResponse::Error {
+                        message: format!("cannot update route table: {error}"),
+                    };
+                }
+            };
+            if !matches!(
+                (self.native_route_reserved)(self.store.as_ref(), &norm, &route),
+                Ok(false)
+            ) {
+                return LocalResponse::Error {
+                    message: format!("route for `{norm}` is reserved by the Hub"),
+                };
+            }
+            if let Some(claim) = hosted_claude_claim
+                && let Err(message) = self.verify_hosted_claude_hook(claim, Some(&route), peer_cred)
+            {
+                return LocalResponse::Error { message };
+            }
+            {
+                if let Some(registry) = self.workspace_registry.as_deref() {
+                    match routes.workspace_registration_needs_write(
+                        registry,
+                        &norm,
+                        &route,
+                        assignment_checked,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) if assignment_args.is_none() => {
+                            return if report_route_write {
+                                LocalResponse::RouteAlreadyRegistered
+                            } else {
+                                LocalResponse::RouteRegistered
+                            };
+                        }
+                        Ok(false) => {}
+                        Err(message) => return LocalResponse::Error { message },
+                    }
+                }
+                if explicit
+                    && !crate::identity::same_opt_registration_identity(
+                        routes.get(&norm),
+                        current_incumbent.as_ref(),
+                    )
+                {
+                    if attempt + 1 < MAX_REGISTER_ROUTE_ATTEMPTS && Instant::now() < deadline {
+                        continue;
+                    }
+                    if assignment_args.is_none() {
+                        let latest_inc = routes.get(&norm);
+                        let diag = RouteRegistrationDiagnostic {
+                            at: now.clone(),
+                            last_seen_at: None,
+                            count: 1,
+                            persona: norm,
+                            outcome: crate::dispatch_diagnostics::RegistrationDiagnosticOutcome::Refused,
+                            reason: crate::dispatch_diagnostics::RegistrationConflictReason::RegistrationContention,
+                            incumbent_adapter: latest_inc.map(|e| {
+                                crate::dispatch_diagnostics::RouteAdapter::from_route(&e.route)
+                            }),
+                            challenger_adapter:
+                                crate::dispatch_diagnostics::RouteAdapter::from_route(&route),
+                            incumbent_hosted_id: latest_inc.and_then(|e| e.hosted_id.clone()),
+                            challenger_hosted_id: hosted_id,
+                            incumbent_generation: latest_inc
+                                .and_then(|e| e.hydration_generation.clone()),
+                            challenger_generation: hydration_generation,
+                            replace,
+                            unverified_process,
+                        }
+                        .sanitized();
+                        let before = routes.clone();
+                        routes.push_registration_diagnostic(diag);
+                        if let Err(error) = self.persist_route_change(before, &mut routes) {
+                            warn(&format!("cannot save route diagnostic: {error}"));
+                        }
+                    }
+                    return LocalResponse::Error {
+                        message: "registration_contention: incumbent route changed concurrently; retry registration"
+                            .into(),
+                    };
+                }
+                if supervisor_route
+                    && !matches!(route, VendorRoute::Codex { .. })
+                    && routes.get(&norm).is_none_or(|entry| entry.route != route)
+                {
+                    return LocalResponse::Error {
+                        message: format!(
+                            "workspace route for supervisor `{norm}` must match the installed route"
+                        ),
+                    };
+                }
+                if !explicit {
+                    let conflicts_with_binding = routes.get(&norm).is_some_and(|entry| {
+                        entry.explicit
+                            && std::mem::discriminant(&entry.route)
+                                != std::mem::discriminant(&route)
+                    });
+                    let claims_bound_alias = route.session_identity().is_some_and(|identity| {
+                        routes.entries.iter().any(|(name, entry)| {
+                            name != &norm
+                                && entry.explicit
+                                && entry.route.session_identity() == Some(identity)
+                        })
+                    });
+                    if conflicts_with_binding || claims_bound_alias {
+                        return LocalResponse::Error {
+                            message: "observed route conflicts with an explicit binding".into(),
+                        };
+                    }
+                }
+                // Keep the worker from evicting its queue while a route is published.
+                let mut queues = lock(&self.dispatch_queues);
+                #[cfg(test)]
+                if let Some((entered, resume)) = lock(&self.registration_locked_hook).take() {
+                    let _ = entered.send(());
+                    let _ = resume.recv_timeout(Duration::from_secs(5));
+                }
+                let before = routes.clone();
+                if let Some(agent_args) = assignment_args.take() {
+                    // Validate ALL route checks on an in-memory clone BEFORE committing to
+                    // the registry store, mutating live routes, persisting disk, releasing
+                    // fences, or waking workers.
+                    let mut candidate = routes.clone();
+                    if let Err(refusal) = candidate.register_workspace_hosted_route_checked(
+                        crate::identity::RegisterRouteCheckArgs {
+                            persona: norm.clone(),
+                            route,
+                            explicit: true,
+                            replace,
+                            hosted_id,
+                            hydration_generation,
+                            hosted_session_verified: effective_verified,
+                            unverified_process,
+                            allow_host_probes: false,
+                            incumbent_dead_override: current_dead,
+                            at: now.clone(),
+                        },
+                        |name| (self.hosted_codex_lookup)(self.store.as_ref(), name),
+                    ) {
+                        return LocalResponse::Error {
+                            message: refusal.message,
+                        };
+                    }
+                    // Commit the registry assignment under exclusive authority BEFORE writing
+                    // routes to disk, releasing fences, or waking workers. Policy is always
+                    // MemberOnly daemon-side.
+                    let rec = match self
+                        .store
+                        .register_agent_with_policy(agent_args, AgentRegistrationPolicy::MemberOnly)
+                    {
+                        Ok(rec) => rec,
+                        Err(error) => {
+                            return LocalResponse::Error {
+                                message: error.to_string(),
+                            };
+                        }
+                    };
+                    *routes = candidate;
+                    let route_gone_before = !before.entries.contains_key(&norm);
+                    if let Err(error) = self.persist_route_change(before, &mut routes) {
+                        return LocalResponse::Error {
+                            message: format!("cannot save route: {error}"),
+                        };
+                    }
+                    registered_agent = Some(rec);
+                    if let Some(new_entry) = routes.get(&norm)
+                        && self.should_release_fence_for(
+                            &norm,
+                            &new_entry.route,
+                            true,
+                            route_gone_before,
+                        )
+                    {
+                        fence_release = Some(RouteFenceRelease {
+                            winning: new_entry.route.clone(),
+                            explicit: true,
+                            route_gone_before,
+                            at: now.clone(),
+                        });
+                    }
+                } else {
+                    if explicit {
+                        if let Err(refusal) = routes.register_workspace_hosted_route_checked(
+                            crate::identity::RegisterRouteCheckArgs {
+                                persona: norm.clone(),
+                                route,
+                                explicit: true,
+                                replace,
+                                hosted_id,
+                                hydration_generation,
+                                hosted_session_verified: effective_verified,
+                                unverified_process,
+                                allow_host_probes: false,
+                                incumbent_dead_override: current_dead,
+                                at: now.clone(),
+                            },
+                            |name| (self.hosted_codex_lookup)(self.store.as_ref(), name),
+                        ) {
+                            if let Err(error) = self.persist_route_change(before, &mut routes) {
+                                warn(&format!("cannot save route diagnostic: {error}"));
+                            }
+                            return LocalResponse::Error {
+                                message: refusal.message,
+                            };
+                        }
+                    } else {
+                        routes.upsert(&persona, route, now.clone());
+                    }
+                    let route_gone_before = !before.entries.contains_key(&norm);
+                    if let Err(error) = self.persist_route_change(before, &mut routes) {
+                        return LocalResponse::Error {
+                            message: format!("cannot save route: {error}"),
+                        };
+                    }
+                    // Any route-identity change (explicit `--replace`, a different
+                    // vendor, or a new session identity on the same vendor) creates a
+                    // new route identity when the new entry won registration: the
+                    // retained fence belonged to the old route and must be released
+                    // after publication. A passive same-identity re-registration
+                    // keeps the fence, since the unconfirmed delivery may have
+                    // reached that same session.
+                    if let Some(new_entry) = routes.get(&norm) {
+                        let gone = route_gone_before;
+                        if self.should_release_fence_for(&norm, &new_entry.route, explicit, gone) {
+                            fence_release = Some(RouteFenceRelease {
+                                winning: new_entry.route.clone(),
+                                explicit,
+                                route_gone_before: gone,
+                                at: now.clone(),
+                            });
+                        }
+                    }
+                }
+                // Route publication and the worker's wake generation must be observed
+                // together: a no-route worker may not evict in between them.
+                self.wake_recipient_after_registration(
+                    &mut queues,
+                    &norm,
+                    &evidence,
+                    &mut first_holds,
+                );
+            }
+            drop(routes);
+            drop(writer);
+            drop(_order);
+            break;
+        }
+        log_first_holds(first_holds);
+        if let Some(release) = fence_release {
+            self.release_fence_for_new_route(&norm, release, None);
+        }
+        self.drain_awaiting_daemon_messages(true);
+        if let Some(agent) = registered_agent {
+            LocalResponse::WorkspaceAssignmentRegistered { agent }
+        } else {
+            LocalResponse::RouteRegistered
+        }
     }
 
     fn verify_supervisor_route(
@@ -5815,19 +6201,64 @@ where
         let now = now_at();
         // The client may have timed out or disconnected before this handler publishes. Its
         // own fence cannot cover this thread, so keep this guard through the whole request.
-        let assignment_checked =
-            hosted_claude_route || matches!(&req, LocalRequest::RegisterWorkspaceRoute { .. });
+        let assignment_checked = hosted_claude_route
+            || matches!(
+                &req,
+                LocalRequest::RegisterWorkspaceRoute { .. }
+                    | LocalRequest::RegisterWorkspaceAssignment { .. }
+            );
         let (_assignments, supervisor_route) = match &req {
             LocalRequest::RegisterWorkspaceRoute {
                 registry,
                 expected_agent,
                 registration,
+            } => match self.protect_workspace_registration(
+                registry,
+                expected_agent.as_ref(),
+                registration,
+                false,
+            ) {
+                Ok((guard, supervisor)) => (Some(guard), supervisor),
+                Err(message) => return (LocalResponse::Error { message }, None),
+            },
+            LocalRequest::RegisterWorkspaceAssignment {
+                registry,
+                expected_agent,
+                args,
+                registration,
             } => {
-                match self.protect_workspace_route(registry, expected_agent.as_ref(), registration)
-                {
-                    Ok((guard, supervisor)) => (Some(guard), supervisor),
+                let (guard, supervisor) = match self.protect_workspace_registration(
+                    registry,
+                    expected_agent.as_ref(),
+                    registration,
+                    true,
+                ) {
+                    Ok(protected) => protected,
+                    Err(message) => return (LocalResponse::Error { message }, None),
+                };
+                let Some(persona) = normalize_persona(&registration.persona) else {
+                    return (
+                        LocalResponse::Error {
+                            message: "invalid persona".into(),
+                        },
+                        None,
+                    );
+                };
+                match validate_agent_identity(&args.display_name, args.email.as_deref()) {
+                    Ok((name_key, _, _)) if name_key == persona => {}
+                    Ok((name_key, _, _)) => {
+                        return (
+                            LocalResponse::Error {
+                                message: format!(
+                                    "workspace assignment display_name `{name_key}` does not match route persona `{persona}`"
+                                ),
+                            },
+                            None,
+                        );
+                    }
                     Err(message) => return (LocalResponse::Error { message }, None),
                 }
+                (Some(guard), supervisor)
             }
             LocalRequest::RegisterRoute { .. } if hosted_claude_route => (None, false),
             LocalRequest::RegisterRoute { .. } => match &self.workspace_registry {
@@ -6174,337 +6605,59 @@ where
                 hydration_generation,
                 hosted_session_verified,
                 unverified_process,
-            }
-            | LocalRequest::RegisterWorkspaceRoute {
-                registration:
-                    WorkspaceRouteRegistration {
-                        persona,
-                        route,
-                        explicit,
-                        replace,
-                        hosted_id,
-                        hydration_generation,
-                        hosted_session_verified,
-                        unverified_process,
-                    },
-                ..
             } => {
-                let Some(norm) = normalize_persona(&persona) else {
-                    return (
-                        LocalResponse::Error {
-                            message: "invalid persona".into(),
-                        },
-                        None,
-                    );
+                let registration = WorkspaceRouteRegistration {
+                    persona,
+                    route,
+                    explicit,
+                    replace,
+                    hosted_id,
+                    hydration_generation,
+                    hosted_session_verified,
+                    unverified_process,
                 };
-                // This is a property of the adapter, not a trustworthy client claim.
-                let unverified_process = unverified_process
-                    || (explicit
-                        && (hosted_id.is_some() || hydration_generation.is_some())
-                        && !crate::vendor_adapter::tool_processes_descend_from_cli(
-                            route.canonical_vendor(),
-                        ));
-                let evidence = hold_evidence(
-                    &norm,
+                let response = self.handle_route_registration(
+                    registration,
                     None,
-                    SuppressionPhase::RetainedFence,
-                    FenceReason::WorkerSpawnFailure,
-                    &DispatchReport::default(),
+                    peer_cred,
+                    now,
+                    hosted_claude_route,
+                    hosted_claude_claim.as_ref(),
+                    assignment_checked,
+                    supervisor_route,
+                    report_route_write,
                 );
-                let mut first_holds = Vec::new();
-                let mut fence_release = None;
-                let allow_probes =
-                    crate::identity::host_probes_allowed(self.config.home_override.as_deref());
-                let deadline = Instant::now() + REGISTER_ROUTE_DEADLINE;
-                for attempt in 0..MAX_REGISTER_ROUTE_ATTEMPTS {
-                    let current_incumbent = lock(&self.routes).get(&norm).cloned();
-                    let mut current_dead = None;
-                    if explicit
-                        && let Some(ref inc) = current_incumbent
-                        && inc.explicit
-                    {
-                        let conflict = crate::identity::incumbent_conflict_reason(
-                            inc,
-                            route.canonical_vendor(),
-                            route.session_identity(),
-                            route.route_pid(),
-                            hosted_id.as_deref(),
-                            hydration_generation.as_deref(),
-                        );
-                        if conflict.is_some() || inc.route.route_pid().is_some() {
-                            // Run liveness / host probes completely outside all daemon locks.
-                            current_dead = Some(crate::identity::explicit_route_entry_is_dead(
-                                inc,
-                                Some(&norm),
-                                allow_probes,
-                            ));
-                        }
-                    }
-                    let peer_matches = if !hosted_claude_route
-                        && explicit
-                        && (hosted_id.is_some() || hydration_generation.is_some())
-                    {
-                        verify_peer_cred_for_hosted_claim(
-                            peer_cred,
-                            (self.hosted_lookup)(
-                                self.store.as_ref(),
-                                &norm,
-                                route.canonical_vendor(),
-                                hosted_id.as_deref(),
-                                hydration_generation.as_deref(),
-                            ),
-                            replace,
-                            &route,
-                            hydration_generation.as_deref(),
-                            current_incumbent.as_ref(),
-                            current_dead.unwrap_or(false),
-                        )
-                    } else {
-                        true
-                    };
-                    if !peer_matches {
-                        return (
-                            LocalResponse::Error {
-                                message: "process_mismatch: caller does not match hosted process"
-                                    .into(),
-                            },
-                            None,
-                        );
-                    }
-                    let effective_verified = hosted_session_verified && peer_matches;
-
-                    #[cfg(test)]
-                    if let Some(ref mut hook) = *lock(&self.registration_probe_hook) {
-                        let mut routes = lock(&self.routes);
-                        hook(&mut routes);
-                    }
-
-                    // Publish a route only while ordered with persistence and backlog enqueue.
-                    // Otherwise a concurrent send could overtake older pending messages.
-                    let _order = lock(&self.enqueue_gate);
-                    let (writer, mut routes) = match self.lock_route_writer(deadline) {
-                        Ok(writer) => writer,
-                        Err(error) => {
-                            return (
-                                LocalResponse::Error {
-                                    message: format!("cannot update route table: {error}"),
-                                },
-                                None,
-                            );
-                        }
-                    };
-                    if !matches!(
-                        (self.native_route_reserved)(self.store.as_ref(), &norm, &route),
-                        Ok(false)
-                    ) {
-                        return (
-                            LocalResponse::Error {
-                                message: format!("route for `{norm}` is reserved by the Hub"),
-                            },
-                            None,
-                        );
-                    }
-                    if let Some(claim) = &hosted_claude_claim
-                        && let Err(message) =
-                            self.verify_hosted_claude_hook(claim, Some(&route), peer_cred)
-                    {
-                        return (LocalResponse::Error { message }, None);
-                    }
-                    {
-                        if let Some(registry) = self.workspace_registry.as_deref() {
-                            match routes.workspace_registration_needs_write(
-                                registry,
-                                &norm,
-                                &route,
-                                assignment_checked,
-                            ) {
-                                Ok(true) => {}
-                                Ok(false) => {
-                                    let response = if report_route_write {
-                                        LocalResponse::RouteAlreadyRegistered
-                                    } else {
-                                        LocalResponse::RouteRegistered
-                                    };
-                                    return (response, None);
-                                }
-                                Err(message) => return (LocalResponse::Error { message }, None),
-                            }
-                        }
-                        if explicit
-                            && !crate::identity::same_opt_registration_identity(
-                                routes.get(&norm),
-                                current_incumbent.as_ref(),
-                            )
-                        {
-                            if attempt + 1 < MAX_REGISTER_ROUTE_ATTEMPTS
-                                && Instant::now() < deadline
-                            {
-                                continue;
-                            }
-                            let latest_inc = routes.get(&norm);
-                            let diag = RouteRegistrationDiagnostic {
-                                at: now.clone(),
-                                last_seen_at: None,
-                                count: 1,
-                                persona: norm,
-                                outcome: crate::dispatch_diagnostics::RegistrationDiagnosticOutcome::Refused,
-                                reason: crate::dispatch_diagnostics::RegistrationConflictReason::RegistrationContention,
-                                incumbent_adapter: latest_inc.map(|e| {
-                                    crate::dispatch_diagnostics::RouteAdapter::from_route(&e.route)
-                                }),
-                                challenger_adapter:
-                                    crate::dispatch_diagnostics::RouteAdapter::from_route(&route),
-                                incumbent_hosted_id: latest_inc.and_then(|e| e.hosted_id.clone()),
-                                challenger_hosted_id: hosted_id,
-                                incumbent_generation: latest_inc
-                                    .and_then(|e| e.hydration_generation.clone()),
-                                challenger_generation: hydration_generation,
-                                replace,
-                                unverified_process,
-                            }
-                            .sanitized();
-                            let before = routes.clone();
-                            routes.push_registration_diagnostic(diag);
-                            if let Err(error) = self.persist_route_change(before, &mut routes) {
-                                warn(&format!("cannot save route diagnostic: {error}"));
-                            }
-                            return (
-                                LocalResponse::Error {
-                                    message: "registration_contention: incumbent route changed concurrently; retry registration"
-                                        .into(),
-                                },
-                                None,
-                            );
-                        }
-                        if supervisor_route
-                            && !matches!(route, VendorRoute::Codex { .. })
-                            && routes.get(&norm).is_none_or(|entry| entry.route != route)
-                        {
-                            return (
-                                LocalResponse::Error {
-                                    message: format!(
-                                        "workspace route for supervisor `{norm}` must match the installed route"
-                                    ),
-                                },
-                                None,
-                            );
-                        }
-                        if !explicit {
-                            let conflicts_with_binding = routes.get(&norm).is_some_and(|entry| {
-                                entry.explicit
-                                    && std::mem::discriminant(&entry.route)
-                                        != std::mem::discriminant(&route)
-                            });
-                            let claims_bound_alias =
-                                route.session_identity().is_some_and(|identity| {
-                                    routes.entries.iter().any(|(name, entry)| {
-                                        name != &norm
-                                            && entry.explicit
-                                            && entry.route.session_identity() == Some(identity)
-                                    })
-                                });
-                            if conflicts_with_binding || claims_bound_alias {
-                                return (
-                                    LocalResponse::Error {
-                                        message:
-                                            "observed route conflicts with an explicit binding"
-                                                .into(),
-                                    },
-                                    None,
-                                );
-                            }
-                        }
-                        // Keep the worker from evicting its queue while a route is published.
-                        let mut queues = lock(&self.dispatch_queues);
-                        #[cfg(test)]
-                        if let Some((entered, resume)) = lock(&self.registration_locked_hook).take()
-                        {
-                            let _ = entered.send(());
-                            let _ = resume.recv_timeout(Duration::from_secs(5));
-                        }
-                        let before = routes.clone();
-                        if explicit {
-                            if let Err(refusal) = routes.register_workspace_hosted_route_checked(
-                                crate::identity::RegisterRouteCheckArgs {
-                                    persona: norm.clone(),
-                                    route,
-                                    explicit: true,
-                                    replace,
-                                    hosted_id,
-                                    hydration_generation,
-                                    hosted_session_verified: effective_verified,
-                                    unverified_process,
-                                    allow_host_probes: false,
-                                    incumbent_dead_override: current_dead,
-                                    at: now.clone(),
-                                },
-                                |name| (self.hosted_codex_lookup)(self.store.as_ref(), name),
-                            ) {
-                                if let Err(error) = self.persist_route_change(before, &mut routes) {
-                                    warn(&format!("cannot save route diagnostic: {error}"));
-                                }
-                                return (
-                                    LocalResponse::Error {
-                                        message: refusal.message,
-                                    },
-                                    None,
-                                );
-                            }
-                        } else {
-                            routes.upsert(&persona, route, now.clone());
-                        }
-                        let route_gone_before = !before.entries.contains_key(&norm);
-                        if let Err(error) = self.persist_route_change(before, &mut routes) {
-                            return (
-                                LocalResponse::Error {
-                                    message: format!("cannot save route: {error}"),
-                                },
-                                None,
-                            );
-                        }
-                        // Any route-identity change (explicit `--replace`, a different
-                        // vendor, or a new session identity on the same vendor) creates a
-                        // new route identity when the new entry won registration: the
-                        // retained fence belonged to the old route and must be released
-                        // after publication. A passive same-identity re-registration
-                        // keeps the fence, since the unconfirmed delivery may have
-                        // reached that same session.
-                        if let Some(new_entry) = routes.get(&norm) {
-                            let gone = route_gone_before;
-                            if self.should_release_fence_for(
-                                &norm,
-                                &new_entry.route,
-                                explicit,
-                                gone,
-                            ) {
-                                fence_release = Some(RouteFenceRelease {
-                                    winning: new_entry.route.clone(),
-                                    explicit,
-                                    route_gone_before: gone,
-                                    at: now.clone(),
-                                });
-                            }
-                        }
-                        // Route publication and the worker's wake generation must be observed
-                        // together: a no-route worker may not evict in between them.
-                        self.wake_recipient_after_registration(
-                            &mut queues,
-                            &norm,
-                            &evidence,
-                            &mut first_holds,
-                        );
-                    }
-                    drop(routes);
-                    drop(writer);
-                    drop(_order);
-                    break;
-                }
-                log_first_holds(first_holds);
-                if let Some(release) = fence_release {
-                    self.release_fence_for_new_route(&norm, release, None);
-                }
-                self.drain_awaiting_daemon_messages(true);
-                (LocalResponse::RouteRegistered, None)
+                (response, None)
+            }
+            LocalRequest::RegisterWorkspaceRoute { registration, .. } => {
+                let response = self.handle_route_registration(
+                    registration,
+                    None,
+                    peer_cred,
+                    now,
+                    hosted_claude_route,
+                    hosted_claude_claim.as_ref(),
+                    assignment_checked,
+                    supervisor_route,
+                    report_route_write,
+                );
+                (response, None)
+            }
+            LocalRequest::RegisterWorkspaceAssignment {
+                args, registration, ..
+            } => {
+                let response = self.handle_route_registration(
+                    registration,
+                    Some(args),
+                    peer_cred,
+                    now,
+                    hosted_claude_route,
+                    hosted_claude_claim.as_ref(),
+                    assignment_checked,
+                    supervisor_route,
+                    report_route_write,
+                );
+                (response, None)
             }
             LocalRequest::RegisterRouteWithReceipt { .. }
             | LocalRequest::RegisterHostedClaudeRoute { .. }
@@ -9126,6 +9279,20 @@ mod tests {
         fn register_agent(&self, args: RegisterAgentArgs) -> Result<AgentRecord, StoreError> {
             self.inner.register_agent(args)
         }
+        fn register_agent_with_policy(
+            &self,
+            args: RegisterAgentArgs,
+            policy: AgentRegistrationPolicy,
+        ) -> Result<AgentRecord, StoreError> {
+            lock(&self.calls).push("register_agent");
+            match self.fault(&self.writes) {
+                Fault::Error => Err(StoreError::Backend(SECRET_FAULT.into())),
+                Fault::Panic => panic!("{SECRET_FAULT}"),
+                Fault::Forward | Fault::Missing | Fault::LeaveReceiptPending => {
+                    self.inner.register_agent_with_policy(args, policy)
+                }
+            }
+        }
         fn retire_agent(&self, id: &AgentId, at: At, by: &str) -> Result<AgentRecord, StoreError> {
             self.inner.retire_agent(id, at, by)
         }
@@ -9240,7 +9407,10 @@ mod tests {
         inner
     }
 
-    fn run_fault_job(inner: &Arc<DaemonInner<FaultStore>>, recipient: &str) -> MessageId {
+    fn run_fault_job<S>(inner: &Arc<DaemonInner<FaultStore<S>>>, recipient: &str) -> MessageId
+    where
+        S: MessageStore + StateStore + AgentRegistry + Send + Sync + 'static,
+    {
         let (msg, _) = inner
             .store
             .send_wire(mail(recipient, "BODY_SECRET"))
@@ -12322,6 +12492,400 @@ mod tests {
                 !lock(&inner.overflow_recipients).contains("held"),
                 "explicit new-session registration must release the old fence (S2)"
             );
+        });
+    }
+
+    fn fault_workspace_assignment_rig() -> (
+        TempDir,
+        Arc<DaemonInner<FaultStore<AnyStore>>>,
+        Arc<AnyStore>,
+        AgentRecord,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("workspace.fls");
+        let primary = fl_store::open_store(&db_path).unwrap();
+        let existing = primary
+            .register_agent(RegisterAgentArgs {
+                display_name: "Held".into(),
+                email: None,
+                project: "old".into(),
+                role: AgentRole::Assistant,
+                extra_areas: vec![],
+                create_area: true,
+                replace: false,
+                at: At::from_unix_millis(1),
+                by: "held".into(),
+            })
+            .unwrap();
+        let registry = Arc::new(fl_store::open_store(&db_path).unwrap());
+        let mut inner = fault_rig_with_store(&tmp, primary);
+        Arc::get_mut(&mut inner).unwrap().workspace_registry = Some(Arc::clone(&registry));
+        let routes_path = inner.config.routes_path.as_deref().unwrap();
+        let seeded = lock(&inner.routes).clone();
+        seeded.save(Some(routes_path)).unwrap();
+        *lock(&inner.routes_disk) = seeded;
+        (tmp, inner, registry, existing)
+    }
+
+    fn assignment_request(
+        registry: &AnyStore,
+        expected: Option<AgentRecord>,
+        project: &str,
+        role: AgentRole,
+        route: VendorRoute,
+    ) -> LocalRequest {
+        LocalRequest::RegisterWorkspaceAssignment {
+            registry: RegistryAuthorityIdentity::from_store(registry).unwrap(),
+            expected_agent: expected,
+            args: RegisterAgentArgs {
+                display_name: "Held".into(),
+                email: None,
+                project: project.into(),
+                role,
+                extra_areas: vec![],
+                create_area: true,
+                replace: true,
+                at: now_at(),
+                by: "held".into(),
+            },
+            registration: WorkspaceRouteRegistration {
+                persona: "held".into(),
+                route,
+                explicit: true,
+                replace: true,
+                hosted_id: None,
+                hydration_generation: None,
+                hosted_session_verified: false,
+                unverified_process: false,
+            },
+        }
+    }
+
+    #[test]
+    fn workspace_assignment_registration_releases_retained_fence_and_updates_store() {
+        // 1. Codex-to-Codex new session identity releases the old retained fence and wakes delivery.
+        {
+            let (_tmp, inner, registry, existing) = fault_workspace_assignment_rig();
+            let old_route = lock(&inner.routes).get("held").unwrap().route.clone();
+            lock(&inner.store.writes).push_back(Fault::Error);
+            with_transport(Ok(()), || {
+                let _first = run_fault_job(&inner, "held");
+                assert!(lock(&inner.overflow_recipients).contains("held"));
+                assert_eq!(lock(&inner.fence_routes).get("held"), Some(&old_route));
+                let new_route = VendorRoute::Codex {
+                    thread_id: "new-session".into(),
+                    cwd: None,
+                };
+                let req = assignment_request(
+                    &registry,
+                    Some(existing),
+                    "new",
+                    AgentRole::Assistant,
+                    new_route.clone(),
+                );
+                let (response, _) = inner.handle_local_request(req);
+                assert!(
+                    matches!(&response, LocalResponse::WorkspaceAssignmentRegistered { agent }
+                    if agent.name_key == "held" && agent.project == "new"),
+                    "{response:?}"
+                );
+                assert_eq!(
+                    registry.agent_by_name("held").unwrap().unwrap().project,
+                    "new"
+                );
+                assert_eq!(lock(&inner.routes).get("held").unwrap().route, new_route);
+                let saved = RouteTable::load(inner.config.routes_path.as_deref());
+                assert_eq!(saved.get("held").unwrap().route, new_route);
+                // The old retained fence identity was released (mirroring wire.patch).
+                assert_ne!(
+                    lock(&inner.fence_routes).get("held"),
+                    Some(&old_route),
+                    "assignment registration with new Codex session must release the old retained fence"
+                );
+            });
+        }
+
+        // 2. Switching to a reachable webhook route releases the fence and delivers the held mail.
+        {
+            let (tmp, inner, registry, existing) = fault_workspace_assignment_rig();
+            let sock = tmp.path().join("held-webhook.sock");
+            let listener = crate::test_isolation::bind_unix_fixture(&sock).unwrap();
+            let receiver = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(stream).read_line(&mut line).unwrap();
+                line
+            });
+            lock(&inner.store.writes).push_back(Fault::Error);
+            with_transport(Ok(()), || {
+                let first = run_fault_job(&inner, "held");
+                assert!(lock(&inner.overflow_recipients).contains("held"));
+                let new_route = VendorRoute::Webhook { socket_path: sock };
+                let req = assignment_request(
+                    &registry,
+                    Some(existing),
+                    "new",
+                    AgentRole::Assistant,
+                    new_route.clone(),
+                );
+                let (response, _) = inner.handle_local_request(req);
+                assert!(
+                    matches!(&response, LocalResponse::WorkspaceAssignmentRegistered { agent }
+                    if agent.name_key == "held" && agent.project == "new"),
+                    "{response:?}"
+                );
+                let delivered = receiver.join().unwrap();
+                assert!(
+                    delivered.contains("BODY_SECRET"),
+                    "woken worker did not deliver held message: {delivered}"
+                );
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while inner.store.list_wire_receipts(&first).unwrap()[0].status
+                    != DeliveryStatus::Acked
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "receipt was not marked Acked after fence release"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(
+                    !lock(&inner.overflow_recipients).contains("held"),
+                    "retained fence must stay cleared after successful redelivery"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn workspace_assignment_failed_store_commit_leaves_routes_and_fence_intact() {
+        let (_tmp, inner, registry, existing) = fault_workspace_assignment_rig();
+        lock(&inner.store.writes).push_back(Fault::Error);
+        with_transport(Ok(()), || {
+            let first = run_fault_job(&inner, "held");
+            assert!(lock(&inner.overflow_recipients).contains("held"));
+            let routes_path = inner.config.routes_path.as_deref().unwrap();
+            let before_bytes = fs::read(routes_path).unwrap();
+            let before_route = lock(&inner.routes).get("held").unwrap().clone();
+            let gen_before = lock(&inner.dispatch_queues)
+                .get("held")
+                .map(|q| q.route_generation);
+
+            // Inject a store write fault for register_agent_with_policy.
+            lock(&inner.store.writes).push_back(Fault::Error);
+            let req = assignment_request(
+                &registry,
+                Some(existing),
+                "new",
+                AgentRole::Assistant,
+                VendorRoute::Codex {
+                    thread_id: "new-session".into(),
+                    cwd: None,
+                },
+            );
+            let (response, _) = inner.handle_local_request(req);
+            assert!(
+                matches!(response, LocalResponse::Error { .. }),
+                "{response:?}"
+            );
+            assert_eq!(
+                registry.agent_by_name("held").unwrap().unwrap().project,
+                "old"
+            );
+            assert_eq!(lock(&inner.routes).get("held"), Some(&before_route));
+            assert_eq!(lock(&inner.routes_disk).get("held"), Some(&before_route));
+            assert_eq!(fs::read(routes_path).unwrap(), before_bytes);
+            assert!(
+                lock(&inner.overflow_recipients).contains("held"),
+                "failed store commit must leave retained fence intact"
+            );
+            let queues = lock(&inner.dispatch_queues);
+            assert_eq!(
+                queues.get("held").map(|q| q.route_generation),
+                gen_before,
+                "failed store commit must not wake recipient worker"
+            );
+            assert!(!queues.get("held").is_some_and(|q| q.worker_active));
+            drop(queues);
+            assert_eq!(
+                inner.store.list_wire_receipts(&first).unwrap()[0].status,
+                DeliveryStatus::Pending
+            );
+        });
+    }
+
+    #[test]
+    fn workspace_assignment_failed_route_save_rolls_back_route_and_keeps_fence() {
+        let (_tmp, inner, registry, existing) = fault_workspace_assignment_rig();
+        lock(&inner.store.writes).push_back(Fault::Error);
+        with_transport(Ok(()), || {
+            let first = run_fault_job(&inner, "held");
+            assert!(lock(&inner.overflow_recipients).contains("held"));
+            let routes_path = inner.config.routes_path.as_deref().unwrap().to_path_buf();
+            let before_bytes = fs::read(&routes_path).unwrap();
+            let before_route = lock(&inner.routes).get("held").unwrap().clone();
+            let gen_before = lock(&inner.dispatch_queues)
+                .get("held")
+                .map(|q| q.route_generation);
+
+            let (entered, inside) = mpsc::channel();
+            let (resume, blocked) = mpsc::channel();
+            *lock(&inner.registration_locked_hook) = Some((entered, blocked));
+            let backup = routes_path.with_extension("backup");
+            let req = assignment_request(
+                &registry,
+                Some(existing),
+                "new",
+                AgentRole::Assistant,
+                VendorRoute::Codex {
+                    thread_id: "new-session".into(),
+                    cwd: None,
+                },
+            );
+            let response = std::thread::scope(|scope| {
+                let worker = scope.spawn(|| inner.handle_local_request(req).0);
+                inside.recv_timeout(Duration::from_secs(5)).unwrap();
+                // Replace routes.json with a directory after snapshot load so atomic save fails.
+                fs::rename(&routes_path, &backup).unwrap();
+                fs::create_dir(&routes_path).unwrap();
+                resume.send(()).unwrap();
+                worker.join().unwrap()
+            });
+            assert!(
+                matches!(&response, LocalResponse::Error { message }
+                if message.contains("cannot save route")),
+                "{response:?}"
+            );
+            assert_eq!(lock(&inner.routes).get("held"), Some(&before_route));
+            assert_eq!(lock(&inner.routes_disk).get("held"), Some(&before_route));
+            assert_eq!(fs::read(&backup).unwrap(), before_bytes);
+            assert!(
+                lock(&inner.overflow_recipients).contains("held"),
+                "failed route save must leave retained fence intact"
+            );
+            let queues = lock(&inner.dispatch_queues);
+            assert_eq!(
+                queues.get("held").map(|q| q.route_generation),
+                gen_before,
+                "failed route save must not wake recipient worker"
+            );
+            assert!(!queues.get("held").is_some_and(|q| q.worker_active));
+            drop(queues);
+            assert_eq!(
+                inner.store.list_wire_receipts(&first).unwrap()[0].status,
+                DeliveryStatus::Pending
+            );
+            fs::remove_dir(&routes_path).unwrap();
+            fs::rename(&backup, &routes_path).unwrap();
+        });
+    }
+
+    #[test]
+    fn workspace_assignment_rejects_registry_mismatch() {
+        let (tmp, inner, registry, existing) = fault_workspace_assignment_rig();
+        let other = fl_store::open_store(&tmp.path().join("other.fls")).unwrap();
+        let routes_path = inner.config.routes_path.as_deref().unwrap();
+        let before_bytes = fs::read(routes_path).unwrap();
+        let before_route = lock(&inner.routes).get("held").unwrap().clone();
+
+        let req = assignment_request(
+            &other,
+            Some(existing),
+            "new",
+            AgentRole::Assistant,
+            VendorRoute::Codex {
+                thread_id: "new-session".into(),
+                cwd: None,
+            },
+        );
+        let (response, _) = inner.handle_local_request(req);
+        assert!(
+            matches!(&response, LocalResponse::Error { message }
+            if message.contains("Wire daemon is bound to a different workspace registry")),
+            "{response:?}"
+        );
+        assert_eq!(
+            registry.agent_by_name("held").unwrap().unwrap().project,
+            "old"
+        );
+        assert!(other.agent_by_name("held").unwrap().is_none());
+        assert_eq!(lock(&inner.routes).get("held"), Some(&before_route));
+        assert_eq!(fs::read(routes_path).unwrap(), before_bytes);
+    }
+
+    #[test]
+    fn workspace_assignment_blocked_by_shared_authority_guard_and_enforces_member_policy() {
+        let (_tmp, inner, registry, existing) = fault_workspace_assignment_rig();
+        lock(&inner.store.writes).push_back(Fault::Error);
+        with_transport(Ok(()), || {
+            let _first = run_fault_job(&inner, "held");
+            assert!(lock(&inner.overflow_recipients).contains("held"));
+            let routes_path = inner.config.routes_path.as_deref().unwrap();
+            let before_bytes = fs::read(routes_path).unwrap();
+            let before_route = lock(&inner.routes).get("held").unwrap().clone();
+
+            let shared = RegistryAuthorityGuard::acquire(&registry, false).unwrap();
+            let req = assignment_request(
+                &registry,
+                Some(existing.clone()),
+                "new",
+                AgentRole::Assistant,
+                VendorRoute::Codex {
+                    thread_id: "new-session".into(),
+                    cwd: None,
+                },
+            );
+            let (response, _) = inner.handle_local_request(req.clone());
+            assert!(
+                matches!(&response, LocalResponse::Error { message }
+                if message.contains("operation is in progress")),
+                "{response:?}"
+            );
+            assert_eq!(
+                registry.agent_by_name("held").unwrap().unwrap().project,
+                "old"
+            );
+            assert_eq!(lock(&inner.routes).get("held"), Some(&before_route));
+            assert_eq!(fs::read(routes_path).unwrap(), before_bytes);
+            assert!(lock(&inner.overflow_recipients).contains("held"));
+            drop(shared);
+
+            // Daemon always enforces MemberOnly policy (cannot promote to Lead via RPC).
+            let lead_req = assignment_request(
+                &registry,
+                Some(existing),
+                "new",
+                AgentRole::Lead,
+                VendorRoute::Codex {
+                    thread_id: "new-session".into(),
+                    cwd: None,
+                },
+            );
+            let (lead_resp, _) = inner.handle_local_request(lead_req);
+            assert!(
+                matches!(&lead_resp, LocalResponse::Error { message }
+                if message.contains("owner") || message.contains("Owner") || message.contains("supervisor")),
+                "{lead_resp:?}"
+            );
+            assert_eq!(
+                registry.agent_by_name("held").unwrap().unwrap().project,
+                "old"
+            );
+            assert_eq!(lock(&inner.routes).get("held"), Some(&before_route));
+            assert_eq!(fs::read(routes_path).unwrap(), before_bytes);
+            assert!(lock(&inner.overflow_recipients).contains("held"));
+
+            // Releasing the shared guard lets the member assignment succeed.
+            let (ok_resp, _) = inner.handle_local_request(req);
+            assert!(
+                matches!(ok_resp, LocalResponse::WorkspaceAssignmentRegistered { .. }),
+                "{ok_resp:?}"
+            );
+            assert_eq!(
+                registry.agent_by_name("held").unwrap().unwrap().project,
+                "new"
+            );
+            assert!(!lock(&inner.overflow_recipients).contains("held"));
         });
     }
 
