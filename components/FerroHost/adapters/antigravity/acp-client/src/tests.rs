@@ -5571,3 +5571,647 @@ fn late_prompt_result_or_error_for_timed_out_prompt_retires_permissions_and_pres
         server.join();
     }
 }
+
+#[test]
+fn set_mode_stale_reply_after_newer_uncertainty_and_out_of_order_pending_set_mode() {
+    // Subcase A: `SetMode(accept-edits, seq=1)` times out, then newer `SetMode(plan, seq=2)`
+    // returns a malformed reply (latching `last_mode_uncertain_seq = 2` with
+    // `last_applied_config_rpc_seq = 0`). A late bare `{}` reply for `seq=1` MUST NOT overwrite
+    // cached mode or clear `mode_uncertain`.
+    {
+        let (transport, server) = spawn_fake_server(|s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+
+            let first = s.expect_method("session/set_mode");
+            assert_eq!(first["params"]["modeId"], "accept-edits");
+
+            let second = s.expect_method("session/set_mode");
+            assert_eq!(second["params"]["modeId"], "plan");
+            s.send_result(&second["id"], json!("malformed-non-object"));
+
+            let list = s.expect_method("session/list");
+            s.send_burst(&[
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": first["id"],
+                    "result": {}
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": list["id"],
+                    "result": { "sessions": [] }
+                }),
+            ]);
+            while s.read_frame().is_some() {}
+        });
+
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+
+        let err1 = session
+            .set_mode("accept-edits", true, Duration::from_millis(30))
+            .unwrap_err();
+        assert!(matches!(err1, AcpClientError::Timeout { .. }), "{err1:?}");
+
+        let err2 = session.set_mode("plan", true, TIMEOUT).unwrap_err();
+        assert!(matches!(err2, AcpClientError::Protocol(_)), "{err2:?}");
+
+        // Sync barrier guarantees `reader_loop` has processed the late `seq=1` reply.
+        session.list_sessions(None, TIMEOUT).unwrap();
+
+        assert_eq!(
+            session.config().mode.as_ref().unwrap().current_value,
+            "default",
+            "late seq=1 bare {{}} reply must not overwrite cached mode"
+        );
+        let escalation_err = session.set_mode("default", false, TIMEOUT).unwrap_err();
+        assert!(
+            matches!(
+                escalation_err,
+                AcpClientError::PrivilegeEscalationRefused { ref from, ref to }
+                    if from == "unknown" && to == "default"
+            ),
+            "late seq=1 reply must not clear mode_uncertain, got {escalation_err:?}"
+        );
+
+        drop(session);
+        let rec = server.recorder.clone();
+        server.join();
+        let sent_modes: Vec<_> = rec
+            .snapshot()
+            .frames
+            .iter()
+            .filter_map(|f| f["params"]["modeId"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(sent_modes, vec!["accept-edits", "plan"]);
+    }
+
+    // Subcase B: `SetMode(accept-edits, seq=1)` times out, then newer `SetMode(plan, seq=2)`
+    // times out (`last_mode_uncertain_seq = 2`, `last_applied_config_rpc_seq = 0`) and receives
+    // an `ErrorResponse`. A late `configOptions` reply for `seq=1` carrying `mode="accept-edits"`
+    // MUST NOT overwrite cached mode or clear `mode_uncertain`.
+    {
+        let (transport, server) = spawn_fake_server(|s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+
+            let first = s.expect_method("session/set_mode");
+            assert_eq!(first["params"]["modeId"], "accept-edits");
+
+            let second = s.expect_method("session/set_mode");
+            assert_eq!(second["params"]["modeId"], "plan");
+
+            let list = s.expect_method("session/list");
+            let mut accept_opts = carbon_config_options();
+            accept_opts[2]["currentValue"] = json!("accept-edits");
+            s.send_burst(&[
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": second["id"],
+                    "error": { "code": -32603, "message": "internal error" }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": first["id"],
+                    "result": { "configOptions": accept_opts }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": list["id"],
+                    "result": { "sessions": [] }
+                }),
+            ]);
+            while s.read_frame().is_some() {}
+        });
+
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            session.set_mode("accept-edits", true, Duration::from_millis(30)),
+            Err(AcpClientError::Timeout { .. })
+        ));
+        assert!(matches!(
+            session.set_mode("plan", true, Duration::from_millis(30)),
+            Err(AcpClientError::Timeout { .. })
+        ));
+
+        session.list_sessions(None, TIMEOUT).unwrap();
+
+        assert_eq!(
+            session.config().mode.as_ref().unwrap().current_value,
+            "default",
+            "late seq=1 configOptions reply must not overwrite cached mode"
+        );
+        let escalation_err = session.set_mode("default", false, TIMEOUT).unwrap_err();
+        assert!(
+            matches!(
+                escalation_err,
+                AcpClientError::PrivilegeEscalationRefused { ref from, ref to }
+                    if from == "unknown" && to == "default"
+            ),
+            "late seq=1 configOptions reply must not clear mode_uncertain, got {escalation_err:?}"
+        );
+
+        drop(session);
+        server.join();
+    }
+
+    // Subcase C: Out-of-order `SetMode` completing while another `SetMode` is still pending
+    // (`has_pending_set_mode() == true`) MUST latch `mode_uncertain` and MUST NOT return `Ok`
+    // claiming a confirmed mode (tested for both bare `{}` and `configOptions` replies).
+    for use_config_options in [false, true] {
+        let (transport, server) = spawn_fake_server(move |s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+
+            let first = s.expect_method("session/set_mode");
+            assert_eq!(first["params"]["modeId"], "accept-edits");
+
+            let second = s.expect_method("session/set_mode");
+            assert_eq!(second["params"]["modeId"], "plan");
+
+            // Reply to `second` while `first` is STILL pending on the server.
+            if use_config_options {
+                let mut plan_opts = carbon_config_options();
+                plan_opts[2]["currentValue"] = json!("plan");
+                s.send_result(&second["id"], json!({ "configOptions": plan_opts }));
+            } else {
+                s.send_result(&second["id"], json!({}));
+            }
+            while s.read_frame().is_some() {}
+        });
+
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            session.set_mode("accept-edits", true, Duration::from_millis(30)),
+            Err(AcpClientError::Timeout { .. })
+        ));
+
+        let second_res = session.set_mode("plan", true, TIMEOUT);
+        assert!(
+            matches!(second_res, Err(AcpClientError::Protocol(_))),
+            "set_mode completing while another SetMode is pending (configOptions={use_config_options}) must fail closed, got {second_res:?}"
+        );
+
+        let follow_up_err = session.set_mode("default", false, TIMEOUT).unwrap_err();
+        assert!(
+            matches!(
+                follow_up_err,
+                AcpClientError::PrivilegeEscalationRefused { ref from, ref to }
+                    if from == "unknown" && to == "default"
+            ),
+            "mode_uncertain must remain latched after out-of-order SetMode reply, got {follow_up_err:?}"
+        );
+
+        drop(session);
+        server.join();
+    }
+}
+
+#[test]
+fn open_rpc_seals_pre_reply_vs_post_reply_updates_on_resume_and_new() {
+    // Subcase A: Pre-reply `current_mode_update("plan")` arriving BEFORE `session/resume` reply
+    // carrying `mode = "default"` MUST NOT override `res.config`'s `"default"`, so `Plan` posture
+    // still enforces `session/set_mode("plan")`.
+    {
+        let (transport, server) = spawn_fake_server(|s| {
+            s.handle_standard_initialize();
+            let resume_req = s.expect_method("session/resume");
+            s.send_burst(&[
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": TEST_SESSION_ID,
+                        "update": {
+                            "sessionUpdate": "current_mode_update",
+                            "currentModeId": "plan"
+                        }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": resume_req["id"],
+                    "result": {
+                        "sessionId": TEST_SESSION_ID,
+                        "configOptions": carbon_config_options()
+                    }
+                }),
+            ]);
+
+            let set_mode = s.expect_method("session/set_mode");
+            assert_eq!(set_mode["params"]["modeId"], "plan");
+            s.send_result(&set_mode["id"], json!({}));
+            while s.read_frame().is_some() {}
+        });
+
+        let mut cfg = launch_cfg();
+        cfg.posture = crate::AcpLaunchPosture::Plan;
+        let resume_req =
+            AttachOrResumeRequest::new(bound_binding(TEST_SESSION_ID), TEST_SESSION_ID);
+        let session = AcpSession::resume_with_transport(
+            cfg,
+            &resume_req,
+            AcpResumeMode::Resume,
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+
+        assert_eq!(
+            session.config().mode.as_ref().unwrap().current_value,
+            "plan"
+        );
+        drop(session);
+        let rec = server.recorder.clone();
+        server.join();
+        let sent_modes: Vec<_> = rec
+            .snapshot()
+            .frames
+            .iter()
+            .filter_map(|f| f["params"]["modeId"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(sent_modes, vec!["plan"]);
+    }
+
+    // Subcase B: Pre-reply `current_mode_update("plan")` arriving BEFORE `session/new` reply
+    // carrying `mode = "default"` MUST NOT override `res.config`'s `"default"`, so `Plan` posture
+    // still enforces `session/set_mode("plan")`.
+    {
+        let (transport, server) = spawn_fake_server(|s| {
+            s.handle_standard_initialize();
+            let new_req = s.expect_method("session/new");
+            s.send_burst(&[
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": TEST_SESSION_ID,
+                        "update": {
+                            "sessionUpdate": "current_mode_update",
+                            "currentModeId": "plan"
+                        }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": new_req["id"],
+                    "result": {
+                        "sessionId": TEST_SESSION_ID,
+                        "configOptions": carbon_config_options()
+                    }
+                }),
+            ]);
+
+            let set_mode = s.expect_method("session/set_mode");
+            assert_eq!(set_mode["params"]["modeId"], "plan");
+            s.send_result(&set_mode["id"], json!({}));
+            while s.read_frame().is_some() {}
+        });
+
+        let mut cfg = launch_cfg();
+        cfg.posture = crate::AcpLaunchPosture::Plan;
+        let session =
+            AcpSession::launch_with_transport(cfg, binding_seed(), transport, None, TIMEOUT)
+                .unwrap();
+
+        assert_eq!(
+            session.config().mode.as_ref().unwrap().current_value,
+            "plan"
+        );
+        drop(session);
+        let rec = server.recorder.clone();
+        server.join();
+        let sent_modes: Vec<_> = rec
+            .snapshot()
+            .frames
+            .iter()
+            .filter_map(|f| f["params"]["modeId"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(sent_modes, vec!["plan"]);
+    }
+
+    // Subcase C: Post-reply pre-bind `current_mode_update("default")` arriving AFTER
+    // `session/resume` reply carrying `mode = "plan"` (and before `bind_session`) MUST override
+    // `res.config`'s `"plan"`, so `Plan` posture enforces `session/set_mode("plan")`.
+    {
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (processed_tx, processed_rx) = std::sync::mpsc::channel();
+        let (mut transport, server) = spawn_fake_server(|s| {
+            s.handle_standard_initialize();
+            let resume_req = s.expect_method("session/resume");
+            let mut plan_opts = carbon_config_options();
+            plan_opts[2]["currentValue"] = json!("plan");
+            s.send_burst(&[
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": resume_req["id"],
+                    "result": {
+                        "sessionId": TEST_SESSION_ID,
+                        "configOptions": plan_opts
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": TEST_SESSION_ID,
+                        "update": {
+                            "sessionUpdate": "current_mode_update",
+                            "currentModeId": "default"
+                        }
+                    }
+                }),
+            ]);
+
+            let set_mode = s.expect_method("session/set_mode");
+            assert_eq!(set_mode["params"]["modeId"], "plan");
+            s.send_result(&set_mode["id"], json!({}));
+            while s.read_frame().is_some() {}
+        });
+
+        transport.writer = Box::new(FlushPauseOnMatchWriter {
+            inner: transport.writer,
+            needle: "\"session/resume\"",
+            matched: false,
+            paused_tx: Some(paused_tx),
+            release_rx: Some(release_rx),
+        });
+        // 3 lines: initialize result (1) + session/resume result (2) + post-reply mode update (3).
+        transport.reader = Box::new(LineCountObserverBufRead {
+            inner: transport.reader,
+            target_newlines: 3,
+            seen_newlines: 0,
+            notified: false,
+            on_next_fill_after_target: Some(processed_tx),
+        });
+
+        let mut cfg = launch_cfg();
+        cfg.posture = crate::AcpLaunchPosture::Plan;
+        let resume_req =
+            AttachOrResumeRequest::new(bound_binding(TEST_SESSION_ID), TEST_SESSION_ID);
+        let session = thread::scope(|scope| {
+            let resume_handle = scope.spawn(|| {
+                AcpSession::resume_with_transport(
+                    cfg,
+                    &resume_req,
+                    AcpResumeMode::Resume,
+                    transport,
+                    None,
+                    TIMEOUT,
+                )
+            });
+            paused_rx.recv_timeout(TIMEOUT).unwrap();
+            processed_rx.recv_timeout(TIMEOUT).unwrap();
+            release_tx.send(()).unwrap();
+            resume_handle.join().unwrap()
+        })
+        .unwrap();
+
+        assert_eq!(
+            session.config().mode.as_ref().unwrap().current_value,
+            "plan"
+        );
+        drop(session);
+        let rec = server.recorder.clone();
+        server.join();
+        let sent_modes: Vec<_> = rec
+            .snapshot()
+            .frames
+            .iter()
+            .filter_map(|f| f["params"]["modeId"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(sent_modes, vec!["plan"]);
+    }
+}
+
+#[test]
+fn permission_respond_exits_immediately_on_prompt_error_and_turn_completed_before_arm_with_pending_tool()
+ {
+    let long_timeout = Duration::from_secs(5);
+    let fast_bound = Duration::from_millis(500);
+
+    // Subcase A1: Active prompt settles with an `ErrorResponse` after permission transmission.
+    // `PermissionResponder::respond()` MUST wake and return `OutcomeUnknown` immediately instead
+    // of stalling until `long_timeout`.
+    {
+        let (transport, server) = spawn_fake_server(|s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+            let p = s.expect_method("session/prompt");
+            s.send_permission_request(
+                json!("perm-prompt-err"),
+                TEST_SESSION_ID,
+                "tc-prompt-err",
+                standard_permission_options(),
+            );
+            let reply = s.read_frame().expect("permission reply");
+            assert_eq!(reply["id"], json!("perm-prompt-err"));
+            s.send_error(&p["id"], -32603, "prompt failed after permission reply");
+            while s.read_frame().is_some() {}
+        });
+
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+        let h = session
+            .start_turn(
+                TurnRequest::new(session.binding(), "req-perm-prompt-err").unwrap(),
+                "run",
+            )
+            .unwrap();
+        let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+        let resp = PendingPermission::new(req.clone())
+            .unwrap()
+            .decide(&req, PermissionDecision::AllowOnce)
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let outcome = session.respond(resp, long_timeout);
+        let elapsed = started.elapsed();
+
+        assert!(
+            outcome.is_outcome_unknown(),
+            "expected OutcomeUnknown when prompt fails with ErrorResponse, got {outcome:?}"
+        );
+        assert!(
+            elapsed < fast_bound,
+            "respond() stalled for {elapsed:?} instead of exiting immediately on prompt ErrorResponse"
+        );
+        assert!(session.wait_for_turn(&h, TIMEOUT).is_outcome_unknown());
+
+        drop(session);
+        server.join();
+    }
+
+    // Subcase A2: Locally timed-out prompt settles with a late `ErrorResponse` after permission
+    // transmission. `respond()` MUST also wake and return `OutcomeUnknown` immediately.
+    {
+        let (transport, server) = spawn_fake_server(|s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+            let p = s.expect_method("session/prompt");
+            s.send_permission_request(
+                json!("perm-timed-out-prompt-err"),
+                TEST_SESSION_ID,
+                "tc-timed-out-prompt-err",
+                standard_permission_options(),
+            );
+            let reply = s.read_frame().expect("permission reply");
+            assert_eq!(reply["id"], json!("perm-timed-out-prompt-err"));
+            s.send_error(&p["id"], -32603, "late prompt failure");
+            while s.read_frame().is_some() {}
+        });
+
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+        let h = session
+            .start_turn(
+                TurnRequest::new(session.binding(), "req-perm-timed-out-err").unwrap(),
+                "run",
+            )
+            .unwrap();
+        let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+        assert!(
+            session
+                .wait_for_turn(&h, Duration::from_millis(5))
+                .is_outcome_unknown()
+        );
+        let resp = PendingPermission::new(req.clone())
+            .unwrap()
+            .decide(&req, PermissionDecision::AllowOnce)
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let outcome = session.respond(resp, long_timeout);
+        let elapsed = started.elapsed();
+
+        assert!(
+            outcome.is_outcome_unknown(),
+            "expected OutcomeUnknown on late ErrorResponse for timed-out prompt, got {outcome:?}"
+        );
+        assert!(
+            elapsed < fast_bound,
+            "respond() stalled for {elapsed:?} instead of exiting immediately on late ErrorResponse"
+        );
+
+        drop(session);
+        server.join();
+    }
+
+    // Subcase B: `turn_completed_before_arm` happens while a `ToolCall(Pending)` was previously
+    // emitted for the permission's `tool_call_id`. `respond()` MUST return `OutcomeUnknown`
+    // immediately instead of stalling until `long_timeout`.
+    {
+        let (entered, rx) = std::sync::mpsc::channel();
+        let (tx, release) = std::sync::mpsc::channel();
+        let (mut transport, server) = spawn_fake_server(move |s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+            let p = s.expect_method("session/prompt");
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-pending-before-arm",
+                    "title": "Run tool",
+                    "kind": "execute",
+                    "status": "pending"
+                }),
+                None,
+            );
+            s.send_permission_request(
+                json!("perm-pending-before-arm"),
+                TEST_SESSION_ID,
+                "tc-pending-before-arm",
+                standard_permission_options(),
+            );
+            rx.recv_timeout(TIMEOUT).unwrap();
+            s.send_result(&p["id"], json!({ "stopReason": "end_turn" }));
+            while s.read_frame().is_some() {}
+        });
+        transport.writer = Box::new(R2StalledWrite {
+            inner: transport.writer,
+            entered,
+            release,
+        });
+
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+        let h = session
+            .start_turn(
+                TurnRequest::new(session.binding(), "req-pending-before-arm").unwrap(),
+                "run",
+            )
+            .unwrap();
+        let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+        let resp = PendingPermission::new(req.clone())
+            .unwrap()
+            .decide(&req, PermissionDecision::AllowOnce)
+            .unwrap();
+
+        let (outcome, elapsed) = thread::scope(|scope| {
+            let replied = scope.spawn(|| session.respond(resp, long_timeout));
+            let before = session.wait_for_turn(&h, TIMEOUT);
+            assert!(before.is_accepted());
+            assert_eq!(server.recorder.permission_responses().len(), 0);
+            let released_at = std::time::Instant::now();
+            tx.send(()).unwrap();
+            let outcome = replied.join().unwrap();
+            (outcome, released_at.elapsed())
+        });
+
+        assert!(
+            outcome.is_outcome_unknown(),
+            "expected OutcomeUnknown when turn completed before arm with pending tool, got {outcome:?}"
+        );
+        assert!(
+            elapsed < fast_bound,
+            "respond() stalled for {elapsed:?} instead of exiting immediately on turn_completed_before_arm"
+        );
+
+        drop(session);
+        server.join();
+    }
+}

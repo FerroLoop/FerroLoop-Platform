@@ -545,8 +545,8 @@ impl PermissionResponder for AcpSession {
                 guard.in_flight_permissions.insert(
                     rpc_id.clone(),
                     InFlightPermissionResponse {
-                        tool_call_id: tool_call_id.clone(),
-                        prompt_rpc_id: prompt_rpc_id.clone(),
+                        tool_call_id,
+                        prompt_rpc_id,
                         decision,
                         confirmed: initial_confirmed,
                     },
@@ -582,26 +582,28 @@ impl PermissionResponder for AcpSession {
                             .to_owned(),
                 };
             }
-            if guard
-                .in_flight_permissions
-                .get(&rpc_id)
-                .is_some_and(|in_flight| in_flight.confirmed)
-            {
-                guard.in_flight_permissions.remove(&rpc_id);
-                if let Some(tracker) = guard.tracker.as_mut() {
-                    let _ = tracker.on_permission_resolved(&rpc_id);
+            match guard.in_flight_permissions.get(&rpc_id) {
+                Some(in_flight) if in_flight.confirmed => {
+                    guard.in_flight_permissions.remove(&rpc_id);
+                    if let Some(tracker) = guard.tracker.as_mut() {
+                        let _ = tracker.on_permission_resolved(&rpc_id);
+                    }
+                    cvar.notify_all();
+                    return TurnDeliveryOutcome::Accepted {
+                        turn_id: Some(turn_id),
+                    };
                 }
-                cvar.notify_all();
-                return TurnDeliveryOutcome::Accepted {
-                    turn_id: Some(turn_id),
-                };
+                None => {
+                    return TurnDeliveryOutcome::OutcomeUnknown {
+                        stage: "session/request_permission".to_owned(),
+                        message:
+                            "active turn ended before permission decision progress was confirmed"
+                                .to_owned(),
+                    };
+                }
+                Some(_) => {}
             }
-            if turn_completed_before_arm
-                && !guard
-                    .tracker
-                    .as_ref()
-                    .is_some_and(|t| t.active_tools().contains_key(&tool_call_id))
-            {
+            if turn_completed_before_arm {
                 guard.in_flight_permissions.remove(&rpc_id);
                 return TurnDeliveryOutcome::OutcomeUnknown {
                     stage: "session/request_permission".to_owned(),

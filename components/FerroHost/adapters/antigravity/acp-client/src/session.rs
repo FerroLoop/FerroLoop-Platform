@@ -119,7 +119,7 @@ pub fn load_replay_over_transport(
     verify_required_capabilities(&init)?;
 
     let rpc_id = conn.allocate_rpc_id();
-    conn.enable_replay_buffering(rpc_id.clone());
+    let open_guard = conn.begin_session_open(rpc_id.clone(), true);
     let cwd = sanitized.cwd_str()?;
     let frame = encode_session_load(rpc_id.clone(), session_id, cwd, &sanitized.mcp_servers)?;
     let result = conn.call_rpc_with_id(rpc_id, frame, "session/load", deadline)?;
@@ -132,6 +132,7 @@ pub fn load_replay_over_transport(
         )));
     }
     let replayed = conn.take_replayed_updates()?;
+    drop(open_guard);
     conn.shutdown();
     Ok(replayed)
 }
@@ -616,8 +617,8 @@ pub(crate) struct SessionState {
     pre_bind_updates: Vec<AcpSessionUpdate>,
     pre_bind_updates_overflowed: bool,
     pre_bind_corrupt_updates: Vec<(Option<String>, String)>,
-    replay_rpc_id: Option<RpcId>,
-    replay_sealed: bool,
+    open_rpc_id: Option<RpcId>,
+    open_sealed: bool,
     replay_buffer: Option<Vec<AcpSessionUpdate>>,
     replay_error: Option<AcpClientError>,
     pub(crate) reader_closed: bool,
@@ -663,8 +664,8 @@ impl SessionState {
             pre_bind_updates: Vec::new(),
             pre_bind_updates_overflowed: false,
             pre_bind_corrupt_updates: Vec::new(),
-            replay_rpc_id: None,
-            replay_sealed: false,
+            open_rpc_id: None,
+            open_sealed: false,
             replay_buffer: None,
             replay_error: None,
             reader_closed: false,
@@ -1245,22 +1246,41 @@ impl RawConnection {
         Ok(InitializeResult::from_value(&result)?)
     }
 
-    fn enable_replay_buffering(&self, rpc_id: RpcId) {
+    fn begin_session_open(&self, rpc_id: RpcId, buffer_replay: bool) -> SessionOpenGuard<'_> {
         let (lock, _) = &*self.state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.replay_rpc_id = Some(rpc_id);
-        guard.replay_sealed = false;
-        guard.replay_buffer = Some(Vec::new());
+        guard.open_rpc_id = Some(rpc_id);
+        guard.open_sealed = false;
+        guard.replay_buffer = buffer_replay.then(Vec::new);
         guard.replay_error = None;
+        guard.pre_bind_updates.clear();
+        guard.pre_bind_updates_overflowed = false;
+        guard.pre_bind_corrupt_updates.clear();
+        SessionOpenGuard {
+            conn: self,
+            active: true,
+        }
+    }
+
+    fn clear_session_open(&self) {
+        let (lock, _) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.open_rpc_id = None;
+        guard.open_sealed = false;
+        guard.replay_buffer = None;
+        guard.replay_error = None;
+        guard.pre_bind_updates.clear();
+        guard.pre_bind_updates_overflowed = false;
+        guard.pre_bind_corrupt_updates.clear();
     }
 
     fn take_replayed_updates(&self) -> Result<Vec<AcpSessionUpdate>, AcpClientError> {
         let (lock, _) = &*self.state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.replay_rpc_id = None;
-        guard.replay_sealed = false;
         let buf = guard.replay_buffer.take().unwrap_or_default();
         if let Some(err) = guard.replay_error.take() {
+            guard.open_rpc_id = None;
+            guard.open_sealed = false;
             return Err(err);
         }
         Ok(buf)
@@ -1275,6 +1295,10 @@ impl RawConnection {
     ) {
         let (lock, cvar) = &*self.state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.open_rpc_id = None;
+        guard.open_sealed = false;
+        guard.replay_buffer = None;
+        guard.replay_error = None;
         let mut tracker = AcpTurnTracker::new(session_id.clone());
         if let Some(updates) = replayed {
             tracker.seed_from_replay(updates);
@@ -1393,6 +1417,25 @@ impl RawConnection {
 impl Drop for RawConnection {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+struct SessionOpenGuard<'a> {
+    conn: &'a RawConnection,
+    active: bool,
+}
+
+impl SessionOpenGuard<'_> {
+    fn disarm(mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for SessionOpenGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.conn.clear_session_open();
+        }
     }
 }
 
@@ -1574,7 +1617,8 @@ fn apply_config_rpc_response_in_receive_order(
 
             let has_config_options =
                 obj.contains_key("configOptions") || obj.contains_key("config_options");
-            let is_stale = config_rpc_seq < state.last_applied_config_rpc_seq;
+            let is_stale = config_rpc_seq < state.last_applied_config_rpc_seq
+                || config_rpc_seq < state.last_mode_uncertain_seq;
 
             if has_config_options {
                 match decode_set_config_option_result(result) {
@@ -1590,9 +1634,13 @@ fn apply_config_rpc_response_in_receive_order(
                             state.config.mode.as_ref().map(|m| m.current_value.clone())
                         };
                         if is_stale {
-                            // Strictly older than a newer applied config RPC: NEVER overwrite a
-                            // newer confirmed mode or clear a newer `mode_uncertain`.
-                            if effective_mode.is_none() || effective_mode != current_mode {
+                            // Strictly older than a newer applied config RPC or newer mode
+                            // uncertainty: NEVER overwrite a newer confirmed mode or clear a
+                            // newer `mode_uncertain`.
+                            if effective_mode.is_none()
+                                || effective_mode != current_mode
+                                || state.has_pending_set_mode()
+                            {
                                 state.latch_mode_uncertain(config_rpc_seq);
                             }
                             if record_outcome {
@@ -1615,7 +1663,10 @@ fn apply_config_rpc_response_in_receive_order(
                             // A server notification arrived AFTER this `SetMode` was sent: do NOT
                             // overwrite the newer notification's mode with a potentially stale reply.
                             state.last_applied_config_rpc_seq = config_rpc_seq;
-                            if effective_mode.is_none() || effective_mode != current_mode {
+                            if effective_mode.is_none()
+                                || effective_mode != current_mode
+                                || state.has_pending_set_mode()
+                            {
                                 state.latch_mode_uncertain(config_rpc_seq);
                             }
                             if record_outcome {
@@ -1649,7 +1700,11 @@ fn apply_config_rpc_response_in_receive_order(
                                 state.config_rpc_outcomes.insert(
                                     id.clone(),
                                     ConfigRpcApplied::Mode {
-                                        effective_mode,
+                                        effective_mode: if state.mode_uncertain {
+                                            None
+                                        } else {
+                                            effective_mode
+                                        },
                                         decode_error: None,
                                     },
                                 );
@@ -1690,7 +1745,11 @@ fn apply_config_rpc_response_in_receive_order(
                             state.config_rpc_outcomes.insert(
                                 id.clone(),
                                 ConfigRpcApplied::Mode {
-                                    effective_mode: Some(requested_mode),
+                                    effective_mode: if state.mode_uncertain {
+                                        None
+                                    } else {
+                                        Some(requested_mode)
+                                    },
                                     decode_error: None,
                                 },
                             );
@@ -1710,24 +1769,33 @@ fn apply_config_rpc_response_in_receive_order(
                     }
                 }
             } else {
-                // Stale (`config_rpc_seq < last_applied_config_rpc_seq`) OR an intervening server
+                // Stale (`config_rpc_seq < last_applied_config_rpc_seq` or
+                // `config_rpc_seq < last_mode_uncertain_seq`) OR an intervening server
                 // notification (`current_mode_update` / `config_option_update`) or explicit config
                 // snapshot arrived before this bare `{}` reply. Never overwrite a newer confirmed
                 // mode or clear a newer `mode_uncertain`; if the current authoritative effective
-                // mode does not match `requested_mode`, fail closed with `mode_uncertain = true`.
+                // mode does not match `requested_mode` or another `SetMode` is still pending, fail
+                // closed with `mode_uncertain = true`.
                 let effective_mode = if state.mode_uncertain {
                     None
                 } else {
                     state.config.mode.as_ref().map(|m| m.current_value.clone())
                 };
-                if effective_mode.as_deref() != Some(requested_mode.as_str()) {
+                if effective_mode.as_deref() != Some(requested_mode.as_str())
+                    || state.has_pending_set_mode()
+                {
                     state.latch_mode_uncertain(config_rpc_seq);
                 }
                 if record_outcome {
+                    let reported = if state.mode_uncertain {
+                        None
+                    } else {
+                        effective_mode
+                    };
                     state.config_rpc_outcomes.insert(
                         id.clone(),
                         ConfigRpcApplied::Mode {
-                            effective_mode,
+                            effective_mode: reported,
                             decode_error: None,
                         },
                     );
@@ -1760,9 +1828,9 @@ fn is_params_relevant_to_bound_session(state: &SessionState, params: &Value) -> 
 fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
     match msg {
         IncomingMessage::Response { id, result } => {
-            if state.replay_rpc_id.as_ref() == Some(&id) {
-                state.replay_rpc_id = None;
-                state.replay_sealed = true;
+            if state.open_rpc_id.as_ref() == Some(&id) {
+                state.open_rpc_id = None;
+                state.open_sealed = true;
             }
             // Apply config RPC responses strictly in receive order inside `reader_loop` BEFORE
             // waking callers, including late replies to previously timed-out config RPCs!
@@ -1846,9 +1914,9 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
             }
         }
         IncomingMessage::ErrorResponse { id, error } => {
-            if state.replay_rpc_id.as_ref() == Some(&id) {
-                state.replay_rpc_id = None;
-                state.replay_sealed = true;
+            if state.open_rpc_id.as_ref() == Some(&id) {
+                state.open_rpc_id = None;
+                state.open_sealed = true;
             }
             let _ = state.remove_pending_config_rpc(&id);
             if let Some(slot) = state.pending_rpcs.get_mut(&id) {
@@ -1924,14 +1992,12 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
             }
             match decode_session_update(&params) {
                 Ok(update) => {
-                    if !state.replay_sealed
-                        && let Some(buf) = state.replay_buffer.as_mut()
-                    {
-                        buf.push(update);
-                        return;
-                    }
                     if state.tracker.is_none() {
-                        if state.pre_bind_updates.len() < MAX_PRE_BIND_UPDATES {
+                        if !state.open_sealed {
+                            if let Some(buf) = state.replay_buffer.as_mut() {
+                                buf.push(update);
+                            }
+                        } else if state.pre_bind_updates.len() < MAX_PRE_BIND_UPDATES {
                             state.pre_bind_updates.push(update);
                         } else {
                             state.pre_bind_updates_overflowed = true;
@@ -1989,19 +2055,23 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                     }
                 }
                 Err(proto_err) => {
-                    if !state.replay_sealed && state.replay_buffer.is_some() {
+                    if !state.open_sealed && state.replay_buffer.is_some() {
                         if state.replay_error.is_none() {
                             state.replay_error = Some(AcpClientError::from(proto_err));
                         }
                     } else if state.tracker.is_none() {
-                        if state.pre_bind_corrupt_updates.len() < MAX_PRE_BIND_UPDATES {
-                            let raw_sid = extract_raw_session_id(&params).map(str::to_owned);
-                            state.pre_bind_corrupt_updates.push((
-                                raw_sid,
-                                format!("corrupt session/update before session bind: {proto_err}"),
-                            ));
-                        } else {
-                            state.pre_bind_updates_overflowed = true;
+                        if state.open_sealed || state.open_rpc_id.is_some() {
+                            if state.pre_bind_corrupt_updates.len() < MAX_PRE_BIND_UPDATES {
+                                let raw_sid = extract_raw_session_id(&params).map(str::to_owned);
+                                state.pre_bind_corrupt_updates.push((
+                                    raw_sid,
+                                    format!(
+                                        "corrupt session/update before session bind: {proto_err}"
+                                    ),
+                                ));
+                            } else {
+                                state.pre_bind_updates_overflowed = true;
+                            }
                         }
                     } else if is_params_relevant_to_bound_session(state, &params) {
                         state.latch_protocol_integrity_fence(format!(
@@ -2018,7 +2088,7 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
             let perm_req = match decode_permission_request(&params) {
                 Ok(req) => req,
                 Err(proto_err) => {
-                    if (state.replay_sealed || state.replay_buffer.is_none())
+                    if (state.open_sealed || state.replay_buffer.is_none())
                         && is_params_relevant_to_bound_session(state, &params)
                     {
                         state.latch_protocol_integrity_fence(format!(
@@ -2288,6 +2358,7 @@ impl AcpSession {
 
         let cwd = config.cwd_str()?;
         let rpc_id = conn.allocate_rpc_id();
+        let open_guard = conn.begin_session_open(rpc_id.clone(), false);
         let new_frame = encode_session_new(
             rpc_id.clone(),
             cwd,
@@ -2299,6 +2370,7 @@ impl AcpSession {
 
         let binding = binding_seed.with_vendor_session_id(new_res.session_id.as_str());
         let operation_support = AcpOperationSupport::from_initialize(&init);
+        open_guard.disarm();
         conn.bind_session(
             binding.clone(),
             new_res.session_id.clone(),
@@ -2436,9 +2508,10 @@ impl AcpSession {
         validate_mcp_servers_capabilities(&config.mcp_servers, &init.capabilities)?;
 
         let cwd = config.cwd_str()?;
-        let (session_config, replayed) = match mode {
+        let (session_config, replayed, open_guard) = match mode {
             AcpResumeMode::Resume => {
                 let rpc_id = conn.allocate_rpc_id();
+                let open_guard = conn.begin_session_open(rpc_id.clone(), false);
                 let frame =
                     encode_session_resume(rpc_id.clone(), &session_id, cwd, &config.mcp_servers)?;
                 let result = conn.call_rpc_with_id(rpc_id, frame, "session/resume", deadline)?;
@@ -2450,11 +2523,11 @@ impl AcpSession {
                         "session/resume returned `{returned_id}`, expected `{session_id}`"
                     )));
                 }
-                (res.config, None)
+                (res.config, None, open_guard)
             }
             AcpResumeMode::Load => {
                 let rpc_id = conn.allocate_rpc_id();
-                conn.enable_replay_buffering(rpc_id.clone());
+                let open_guard = conn.begin_session_open(rpc_id.clone(), true);
                 let frame =
                     encode_session_load(rpc_id.clone(), &session_id, cwd, &config.mcp_servers)?;
                 let result = conn.call_rpc_with_id(rpc_id, frame, "session/load", deadline)?;
@@ -2467,12 +2540,13 @@ impl AcpSession {
                     )));
                 }
                 let replayed = conn.take_replayed_updates()?;
-                (res.config, Some(replayed))
+                (res.config, Some(replayed), open_guard)
             }
         };
 
         let binding = request.binding.clone();
         let operation_support = AcpOperationSupport::from_initialize(&init);
+        open_guard.disarm();
         conn.bind_session(
             binding.clone(),
             session_id.clone(),
