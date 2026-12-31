@@ -191,19 +191,39 @@ impl AcpInterruptGuard {
     }
 
     /// Complete a definite `Rejected` interrupt, ending `interrupt_in_progress` without
-    /// invalidating pre-interrupt observations or still-pending permissions.
+    /// invalidating pre-interrupt observations or still-pending permissions, and draining any
+    /// deferred permission resync once no other interrupt remains in progress.
     pub(crate) fn finish_rejected(mut self) {
         self.finished = true;
-        let mut drivers = self
-            .state
-            .acp_sessions
-            .drivers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = drivers.get_mut(&self.session_id)
-            && Arc::ptr_eq(&entry.driver, &self.driver)
-        {
-            entry.interrupt_in_progress = entry.interrupt_in_progress.saturating_sub(1);
+        let reconcile_lock = {
+            let mut drivers = self
+                .state
+                .acp_sessions
+                .drivers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = drivers.get_mut(&self.session_id)
+                && Arc::ptr_eq(&entry.driver, &self.driver)
+            {
+                entry.interrupt_in_progress = entry.interrupt_in_progress.saturating_sub(1);
+                if entry.interrupt_in_progress == 0
+                    && !entry.closing
+                    && entry.needs_permission_resync
+                {
+                    Some(Arc::clone(&entry.event_sync_lock))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(reconcile_lock) = reconcile_lock {
+            self.state.try_reconcile_acp_driver_events(
+                &self.session_id,
+                &self.driver,
+                &reconcile_lock,
+            );
         }
     }
 }
@@ -362,7 +382,14 @@ impl AcpInFlightPermissionGuard {
                     if matches_announced {
                         entry.announced_permissions.remove(&perm_id);
                     }
-                    entry.record_resolved_permission(self.permission.clone());
+                    let should_record_resolved = outcome
+                        == AcpPermissionResponseOutcome::CancelledOrExpired
+                        || matches_announced
+                        || (entry.interrupt_invalidated_through_epoch <= self.start_epoch
+                            && !entry.was_any_id_resolved_since(&perm_id, self.start_epoch));
+                    if should_record_resolved {
+                        entry.record_resolved_permission(self.permission.clone());
+                    }
                     if should_broadcast {
                         crate::ws::broadcast_acp_permission_resolved(
                             &self.state,
@@ -745,15 +772,21 @@ impl HubState {
     }
 
     /// Reconcile a permission observed absent while an interrupt is in progress without claiming
-    /// `in_flight_permissions`: if not in-flight and not superseded by a newer announced
-    /// incarnation, record resolution history and remove+broadcast `cancelled_or_expired` only if
-    /// this exact incarnation was already announced and not explicitly marked `OutcomeUnknown`.
+    /// `in_flight_permissions`: if not in-flight, not already resolved since `start_epoch`, and
+    /// not superseded by a newer announced incarnation, remove+broadcast `cancelled_or_expired`
+    /// only if this exact incarnation was already announced and not explicitly marked
+    /// `OutcomeUnknown`, and record resolution history only if it was announced or not already
+    /// invalidated by an interrupt advancing past `start_epoch`.
     pub(crate) fn reconcile_interrupted_absent_permission(
         &self,
         session_id: &str,
         driver: &Arc<dyn InteractiveSessionDriver>,
         permission: InteractivePendingPermission,
+        start_epoch: u64,
     ) {
+        #[cfg(test)]
+        test_hooks::maybe_pause_before_publish_lock();
+
         let perm_id = permission.request.request_id.clone();
         let mut drivers = self
             .acp_sessions
@@ -767,6 +800,9 @@ impl HubState {
             return;
         }
         if entry.in_flight_permissions.contains_key(&perm_id) {
+            return;
+        }
+        if entry.was_any_id_resolved_since(&perm_id, start_epoch) {
             return;
         }
         if entry
@@ -789,7 +825,9 @@ impl HubState {
         if matches_announced {
             entry.announced_permissions.remove(&perm_id);
         }
-        entry.record_resolved_permission(permission);
+        if matches_announced || entry.interrupt_invalidated_through_epoch <= start_epoch {
+            entry.record_resolved_permission(permission);
+        }
         if should_broadcast {
             crate::ws::broadcast_acp_permission_resolved(
                 self,

@@ -5532,4 +5532,434 @@ mod tests {
             "rejected pre-resolution Responder 2 must emit zero WS events"
         );
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn outcome_unknown_interrupt_without_withdrawal_returns_stale_conflict_not_cancellation()
+    {
+        use crate::ws::{
+            ACP_EVENT_PERMISSION_REQUESTED as REQ, ACP_EVENT_PERMISSION_RESOLVED as RES,
+        };
+
+        let (home, state, factory) = interactive_fixture(true, false);
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let id = format!("{}:acp-test", factory.vendor_id());
+        let driver = factory.latest_driver();
+        *driver.active_turn.lock().unwrap() = Some("turn-init-1".into());
+        // OutcomeUnknown interrupt does NOT withdraw A.
+        driver
+            .interrupt_clears_permissions
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+
+        let path = format!("{SESSIONS}/{id}/permissions");
+        let resp = format!("{path}/perm-init-1/respond");
+        let interrupt = format!("{SESSIONS}/{id}/interrupt");
+
+        // Announce A first via GET /permissions.
+        let mut ws = state.subscribe();
+        check(request(&state, "GET", &path, None), 200);
+        assert_eq!(ws.try_recv().unwrap().event, REQ);
+
+        // Claim A with a POST and pause at its post-claim second read.
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        let (go1, wait1) = std::sync::mpsc::channel();
+        let s = state.clone();
+        let p = resp.clone();
+        *driver.pending_read_gate.lock().unwrap() = Some((tx1, wait1));
+        let claimed_post = std::thread::spawn(move || {
+            request(&s, "POST", &p, Some(json!({"decision": "allow_once"})))
+        });
+        rx1.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let (go2, wait2) = std::sync::mpsc::channel();
+        *driver.pending_read_gate.lock().unwrap() = Some((tx2, wait2));
+        go1.send(()).unwrap();
+        rx2.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+
+        // OutcomeUnknown interrupt advances interrupt_invalidated_through_epoch without withdrawing A.
+        *driver.interrupt_outcome_override.lock().unwrap() = Some(
+            fl_core::vendor_adapter::TurnDeliveryOutcome::OutcomeUnknown {
+                stage: "session/cancel".into(),
+                message: "cancel confirmation timed out".into(),
+            },
+        );
+        let int_body = check(request(&state, "POST", &interrupt, None), 502);
+        assert_eq!(int_body["code"], "interrupt_unconfirmed");
+        assert_eq!(driver.pending_permissions().len(), 1);
+
+        // Resume paused POST -> EnsureAnnounced::InterruptedOrSuperseded sees A still pending -> 409 stale_permission.
+        go2.send(()).unwrap();
+        let conflict = check(claimed_post.join().unwrap(), 409);
+        assert_eq!(conflict["code"], "stale_permission");
+        assert_eq!(
+            driver
+                .respond_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "invalidated POST must not dispatch driver.respond()"
+        );
+        assert_eq!(driver.pending_permissions().len(), 1);
+
+        let mid_events: Vec<_> = std::iter::from_fn(|| ws.try_recv().ok())
+            .map(|frame| frame.event)
+            .collect();
+        assert!(
+            !mid_events.iter().any(|e| e == RES),
+            "still-pending permission must not emit bogus RES(A): {mid_events:?}"
+        );
+        assert!(
+            !mid_events.iter().any(|e| e == REQ),
+            "already-announced permission must not emit duplicate REQ(A): {mid_events:?}"
+        );
+        assert!(
+            !mid_events.iter().any(|e| e == "session.interrupted"),
+            "OutcomeUnknown interrupt must not emit session.interrupted: {mid_events:?}"
+        );
+
+        // A fresh POST confirms still-pending A cleanly.
+        let fresh = check(
+            request(
+                &state,
+                "POST",
+                &resp,
+                Some(json!({"decision": "allow_once"})),
+            ),
+            200,
+        );
+        assert_eq!(fresh["outcome"], "confirmed");
+        assert_eq!(
+            driver
+                .respond_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(driver.pending_permissions().is_empty());
+
+        let final_frames: Vec<_> = std::iter::from_fn(|| ws.try_recv().ok()).collect();
+        assert_eq!(final_frames.len(), 1, "{final_frames:?}");
+        assert_eq!(final_frames[0].event, RES);
+        assert_eq!(final_frames[0].data["outcome"], "confirmed");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_not_dispatched_after_interrupt_does_not_poison_fresh_post_interrupt_successor() {
+        assert_stale_absent_cleanup_does_not_poison_successor(true);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_reconcile_interrupted_absent_does_not_poison_fresh_post_interrupt_successor() {
+        assert_stale_absent_cleanup_does_not_poison_successor(false);
+    }
+
+    fn assert_stale_absent_cleanup_does_not_poison_successor(
+        via_claimed_stale_not_dispatched: bool,
+    ) {
+        let (home, state, factory) = interactive_fixture(true, false);
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let id = format!("{}:acp-test", factory.vendor_id());
+        let driver = factory.latest_driver();
+        *driver.active_turn.lock().unwrap() = Some("turn-init-1".into());
+        driver
+            .interrupt_clears_permissions
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let initial = driver.pending_permissions()[0].clone();
+        let mut successor = initial;
+        successor.request.turn_id = "later-turn".into();
+        successor.tool_call_id = "tool-B".into();
+        successor.title = Some("Second tool".into());
+
+        let path = format!("{SESSIONS}/{id}/permissions");
+        let resp = format!("{path}/perm-init-1/respond");
+        let interrupt = format!("{SESSIONS}/{id}/interrupt");
+
+        // Do NOT call GET /permissions: A is unannounced when the stale responder starts.
+        let (r1_read1_tx, r1_read1_rx) = std::sync::mpsc::channel();
+        let (r1_read1_go_tx, r1_read1_go_rx) = std::sync::mpsc::channel();
+        let (r1_pub_tx, r1_pub_rx) = std::sync::mpsc::channel();
+        let (r1_pub_go_tx, r1_pub_go_rx) = std::sync::mpsc::channel();
+        *driver.pending_read_gate.lock().unwrap() = Some((r1_read1_tx, r1_read1_go_rx));
+        let r1_state = state.clone();
+        let r1_path = resp.clone();
+        let stale_responder = std::thread::spawn(move || {
+            let _guard =
+                crate::acp_sessions::test_hooks::arm_pre_publish_lock_gate(r1_pub_tx, r1_pub_go_rx);
+            request(
+                &r1_state,
+                "POST",
+                &r1_path,
+                Some(json!({"decision": "deny"})),
+            )
+        });
+        r1_read1_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("stale responder should pause at first read");
+
+        let r1_resume_tx = if via_claimed_stale_not_dispatched {
+            let (r1_read2_tx, r1_read2_rx) = std::sync::mpsc::channel();
+            let (r1_read2_go_tx, r1_read2_go_rx) = std::sync::mpsc::channel();
+            *driver.pending_read_gate.lock().unwrap() = Some((r1_read2_tx, r1_read2_go_rx));
+            r1_read1_go_tx.send(()).unwrap();
+            r1_read2_rx
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .expect("stale responder should claim A and pause at post-claim second read");
+            r1_read2_go_tx
+        } else {
+            r1_read1_go_tx
+        };
+
+        // Start a paused interrupt that clears unannounced A.
+        let (int_tx, int_rx) = std::sync::mpsc::channel();
+        let (int_go_tx, int_go_rx) = std::sync::mpsc::channel();
+        *driver.interrupt_gate.lock().unwrap() = Some((int_tx, int_go_rx));
+        let int_state = state.clone();
+        let int_path = interrupt.clone();
+        let interrupt_thread =
+            std::thread::spawn(move || request(&int_state, "POST", &int_path, None));
+        int_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("interrupt should clear A and pause mid-interrupt");
+        assert!(driver.pending_permissions().is_empty());
+
+        // Resume stale responder: it observes InterruptInProgress + !still_pending and stalls
+        // right before locking drivers in finish(StaleNotDispatched) or reconcile_interrupted_absent_permission.
+        r1_resume_tx.send(()).unwrap();
+        r1_pub_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("stale responder should pause before acquiring drivers lock");
+
+        // Interrupt finishes (finish_invalidating advances interrupt_invalidated_through_epoch).
+        int_go_tx.send(()).unwrap();
+        check(interrupt_thread.join().unwrap(), 200);
+
+        // Turn 2 installs successor B on the same request_id.
+        *driver.active_turn.lock().unwrap() = Some("later-turn".into());
+        *driver.permissions.lock().unwrap() = vec![successor];
+
+        // Fresh post-interrupt responder captures post-interrupt start_epoch and reads B,
+        // pausing pre-claim while the stale responder wakes up and runs its cleanup.
+        let (r2_tx, r2_rx) = std::sync::mpsc::channel();
+        let (r2_go_tx, r2_go_rx) = std::sync::mpsc::channel();
+        *driver.pending_read_gate.lock().unwrap() = Some((r2_tx, r2_go_rx));
+        let r2_state = state.clone();
+        let r2_path = resp.clone();
+        let fresh_responder = std::thread::spawn(move || {
+            request(
+                &r2_state,
+                "POST",
+                &r2_path,
+                Some(json!({"decision": "allow_once"})),
+            )
+        });
+        r2_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("fresh post-interrupt responder should capture start_epoch and read B");
+
+        // Let stale responder finish its cleanup while fresh responder is waiting pre-claim.
+        r1_pub_go_tx.send(()).unwrap();
+        let stale_body = check(stale_responder.join().unwrap(), 200);
+        assert_eq!(stale_body["outcome"], "cancelled_or_expired");
+
+        // Fresh post-interrupt responder must NOT be poisoned and must confirm live B.
+        r2_go_tx.send(()).unwrap();
+        let fresh_body = check(fresh_responder.join().unwrap(), 200);
+        assert_eq!(
+            fresh_body["outcome"], "confirmed",
+            "stale cleanup must not poison fresh post-interrupt responder for B: {fresh_body}"
+        );
+        assert_eq!(
+            driver
+                .respond_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(driver.pending_permissions().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_reconcile_after_rejected_interrupt_and_confirmation_does_not_poison_successor() {
+        let (home, state, factory) = interactive_fixture(true, false);
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let id = format!("{}:acp-test", factory.vendor_id());
+        let driver = factory.latest_driver();
+        *driver.active_turn.lock().unwrap() = Some("turn-init-1".into());
+        driver
+            .interrupt_clears_permissions
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+
+        let perm_a = driver.pending_permissions()[0].clone();
+        let mut perm_b = perm_a.clone();
+        perm_b.request.turn_id = "later-turn".into();
+        perm_b.tool_call_id = "tool-B".into();
+        perm_b.title = Some("Second tool".into());
+
+        let driver_dyn: Arc<dyn InteractiveSessionDriver> = driver.clone();
+        let pre_confirm_epoch = state.acp_permission_state_epoch(&id, &driver_dyn).unwrap();
+
+        // A definite Rejected interrupt leaves interrupt_invalidated_through_epoch unchanged.
+        *driver.interrupt_outcome_override.lock().unwrap() =
+            Some(fl_core::vendor_adapter::TurnDeliveryOutcome::Rejected {
+                reason: "interrupt refused".into(),
+            });
+        check(
+            request(&state, "POST", &format!("{SESSIONS}/{id}/interrupt"), None),
+            409,
+        );
+
+        let resp = format!("{SESSIONS}/{id}/permissions/perm-init-1/respond");
+        // Another responder confirms A before successor B appears.
+        let confirm_a = check(
+            request(
+                &state,
+                "POST",
+                &resp,
+                Some(json!({"decision": "allow_once"})),
+            ),
+            200,
+        );
+        assert_eq!(confirm_a["outcome"], "confirmed");
+
+        driver
+            .respond_calls
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        *driver.active_turn.lock().unwrap() = Some("later-turn".into());
+        *driver.permissions.lock().unwrap() = vec![perm_b];
+
+        // Fresh responder for B captures post-confirmation start_epoch and reads B.
+        let (r2_tx, r2_rx) = std::sync::mpsc::channel();
+        let (r2_go_tx, r2_go_rx) = std::sync::mpsc::channel();
+        *driver.pending_read_gate.lock().unwrap() = Some((r2_tx, r2_go_rx));
+        let r2_state = state.clone();
+        let r2_path = resp.clone();
+        let fresh_responder = std::thread::spawn(move || {
+            request(
+                &r2_state,
+                "POST",
+                &r2_path,
+                Some(json!({"decision": "allow_once"})),
+            )
+        });
+        r2_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("fresh responder should capture post-confirm start_epoch and read B");
+
+        // Stale pre-confirmation cleanup wakes up late and must be a no-op because A already resolved since pre_confirm_epoch.
+        state.reconcile_interrupted_absent_permission(&id, &driver_dyn, perm_a, pre_confirm_epoch);
+
+        r2_go_tx.send(()).unwrap();
+        let fresh_body = check(fresh_responder.join().unwrap(), 200);
+        assert_eq!(fresh_body["outcome"], "confirmed");
+        assert_eq!(
+            driver
+                .respond_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(driver.pending_permissions().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejected_interrupt_drains_deferred_permission_resync_immediately() {
+        use crate::ws::{
+            ACP_EVENT_PERMISSION_REQUESTED as REQ, ACP_EVENT_PERMISSION_RESOLVED as RES,
+        };
+
+        let (home, state, factory) = interactive_fixture(true, false);
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let id = format!("{}:acp-test", factory.vendor_id());
+        let driver = factory.latest_driver();
+        *driver.active_turn.lock().unwrap() = Some("turn-init-1".into());
+        driver
+            .interrupt_clears_permissions
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+
+        let path = format!("{SESSIONS}/{id}/permissions");
+        let interrupt = format!("{SESSIONS}/{id}/interrupt");
+
+        // Unannounced A is pending on the driver. Pause a definite Rejected interrupt.
+        let mut ws = state.subscribe();
+        let (int_tx, int_rx) = std::sync::mpsc::channel();
+        let (int_go_tx, int_go_rx) = std::sync::mpsc::channel();
+        *driver.interrupt_gate.lock().unwrap() = Some((int_tx, int_go_rx));
+        *driver.interrupt_outcome_override.lock().unwrap() =
+            Some(fl_core::vendor_adapter::TurnDeliveryOutcome::Rejected {
+                reason: "interrupt refused by driver".into(),
+            });
+        let int_state = state.clone();
+        let int_path = interrupt.clone();
+        let interrupt_thread =
+            std::thread::spawn(move || request(&int_state, "POST", &int_path, None));
+        int_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("rejected interrupt should pause mid-flight");
+
+        // GET /permissions hits interrupt_in_progress > 0, sets needs_permission_resync = true, and returns early.
+        let during = check(request(&state, "GET", &path, None), 200);
+        assert!(
+            during["permissions"].as_array().unwrap().is_empty(),
+            "deferred GET during interrupt must not announce A yet: {during}"
+        );
+        assert!(
+            ws.try_recv().is_err(),
+            "deferred GET during interrupt must not broadcast REQ(A) yet"
+        );
+
+        // Complete the Rejected interrupt -> finish_rejected must drain try_reconcile_acp_driver_events immediately.
+        int_go_tx.send(()).unwrap();
+        let rejected = check(interrupt_thread.join().unwrap(), 409);
+        assert_eq!(rejected["code"], "interrupt_rejected");
+
+        let frames: Vec<_> = std::iter::from_fn(|| ws.try_recv().ok()).collect();
+        let events: Vec<&str> = frames.iter().map(|f| f.event.as_str()).collect();
+        assert_eq!(
+            events,
+            vec![REQ],
+            "finish_rejected must immediately drain deferred resync and broadcast REQ(A) without another HTTP poll: {frames:?}"
+        );
+        assert_eq!(frames[0].data["permission"]["tool_call_id"], "tc-init-1");
+        assert!(
+            !events.contains(&RES),
+            "rejected interrupt must not emit RES(A): {frames:?}"
+        );
+
+        // Subsequent GET /permissions returns A without emitting a duplicate REQ(A).
+        let after = check(request(&state, "GET", &path, None), 200);
+        assert_eq!(after["permissions"].as_array().unwrap().len(), 1);
+        assert!(
+            ws.try_recv().is_err(),
+            "subsequent GET /permissions must not emit duplicate REQ(A)"
+        );
+    }
 }
