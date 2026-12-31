@@ -138,6 +138,7 @@ pub(crate) enum BeginPermissionResponse {
     Claimed(Box<AcpInFlightPermissionGuard>),
     DriverUnavailable,
     AlreadyResolvedOrSuperseded,
+    StalePreviouslyAnnounced,
     InterruptInProgress,
     InFlightConflict,
 }
@@ -740,9 +741,6 @@ impl HubState {
         if entry.closing || !Arc::ptr_eq(&entry.driver, driver) {
             return BeginPermissionResponse::DriverUnavailable;
         }
-        if entry.interrupt_invalidated_through_epoch > start_epoch {
-            return BeginPermissionResponse::AlreadyResolvedOrSuperseded;
-        }
         let perm_id = permission.request.request_id.clone();
         if entry.was_any_id_resolved_since(&perm_id, start_epoch) {
             return BeginPermissionResponse::AlreadyResolvedOrSuperseded;
@@ -750,6 +748,20 @@ impl HubState {
         if let Some(announced) = entry.announced_permissions.get(&perm_id)
             && announced.permission != permission
         {
+            return BeginPermissionResponse::AlreadyResolvedOrSuperseded;
+        }
+        if entry.interrupt_invalidated_through_epoch > start_epoch {
+            let is_unchanged_previously_announced = entry
+                .announced_permissions
+                .get(&perm_id)
+                .is_some_and(|announced| {
+                    announced.permission == permission
+                        && announced.epoch <= start_epoch
+                        && !announced.explicitly_resolved_unknown
+                });
+            if is_unchanged_previously_announced {
+                return BeginPermissionResponse::StalePreviouslyAnnounced;
+            }
             return BeginPermissionResponse::AlreadyResolvedOrSuperseded;
         }
         if entry.in_flight_permissions.contains_key(&perm_id) {

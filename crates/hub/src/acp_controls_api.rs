@@ -561,6 +561,32 @@ fn handle_post_permission_respond<L: AcpDriverLookup + ?Sized>(
                     }),
                 ));
             }
+            BeginPermissionResponse::StalePreviouslyAnnounced => {
+                let still_pending = driver.pending_permissions().iter().any(|p| p == &matched);
+                if !still_pending {
+                    state.reconcile_interrupted_absent_permission(
+                        &canonical_id,
+                        &driver,
+                        matched,
+                        start_epoch,
+                    );
+                    return Some(HttpResponse::json(
+                        200,
+                        json!({
+                            "session_id": canonical_id,
+                            "permission_id": permission_id,
+                            "outcome": AcpPermissionOutcome::CancelledOrExpired,
+                        }),
+                    ));
+                }
+                return Some(HttpResponse::json(
+                    409,
+                    json!({
+                        "error": "permission observation was invalidated by an interrupt while still pending; retry the response",
+                        "code": "stale_permission",
+                    }),
+                ));
+            }
             BeginPermissionResponse::InterruptInProgress => {
                 let still_pending = driver.pending_permissions().iter().any(|p| p == &matched);
                 if !still_pending {
