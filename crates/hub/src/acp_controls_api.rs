@@ -515,6 +515,8 @@ fn handle_post_permission_respond<L: AcpDriverLookup + ?Sized>(
 
     crate::api::acp::with_owned_live_driver(state, &canonical_id, &driver, |_, _, _| {
         let start_epoch = state.acp_permission_state_epoch(&canonical_id, &driver)?;
+        #[cfg(test)]
+        crate::acp_sessions::test_hooks::maybe_pause_before_permission_lookup();
         let matched = driver
             .pending_permissions()
             .into_iter()

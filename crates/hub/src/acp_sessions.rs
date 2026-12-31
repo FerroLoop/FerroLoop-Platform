@@ -90,6 +90,12 @@ impl LiveDriver {
             .iter()
             .any(|(epoch, resolved)| *epoch > start_epoch && resolved == permission)
     }
+
+    fn was_any_id_resolved_since(&self, request_id: &str, start_epoch: u64) -> bool {
+        self.resolved_permissions.iter().any(|(epoch, resolved)| {
+            *epoch > start_epoch && resolved.request.request_id == request_id
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,7 +175,7 @@ impl AcpInFlightPermissionGuard {
                     );
                 }
                 AcpPermissionResponseOutcome::OutcomeUnknown => {
-                    let epoch = entry.bump_permission_epoch();
+                    let epoch = entry.record_resolved_permission(self.permission.clone());
                     match entry.announced_permissions.get_mut(&perm_id) {
                         Some(announced) if announced.permission == self.permission => {
                             announced.explicitly_resolved_unknown = true;
@@ -227,6 +233,9 @@ impl AcpInFlightPermissionGuard {
             Arc::clone(&entry.event_sync_lock)
         };
 
+        #[cfg(test)]
+        test_hooks::maybe_pause_before_post_finish_reconcile();
+
         self.state
             .try_reconcile_acp_driver_events(&self.session_id, &self.driver, &reconcile_lock);
     }
@@ -282,6 +291,10 @@ pub(crate) mod test_hooks {
 
     thread_local! {
         static PRE_PUBLISH_LOCK_GATE: RefCell<Option<PauseGate>> = const { RefCell::new(None) };
+        static PRE_POST_FINISH_RECONCILE_GATE: RefCell<Option<PauseGate>> =
+            const { RefCell::new(None) };
+        static PRE_PERMISSION_LOOKUP_GATE: RefCell<Option<PauseGate>> =
+            const { RefCell::new(None) };
     }
 
     pub(crate) struct PrePublishLockGateGuard(Option<PauseGate>);
@@ -301,6 +314,56 @@ pub(crate) mod test_hooks {
 
     pub(crate) fn maybe_pause_before_publish_lock() {
         let gate = PRE_PUBLISH_LOCK_GATE.with(|slot| slot.borrow_mut().take());
+        if let Some((entered_tx, release_rx)) = gate {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        }
+    }
+
+    pub(crate) struct PrePostFinishReconcileGateGuard(Option<PauseGate>);
+
+    impl Drop for PrePostFinishReconcileGateGuard {
+        fn drop(&mut self) {
+            PRE_POST_FINISH_RECONCILE_GATE.set(self.0.take());
+        }
+    }
+
+    pub(crate) fn arm_pre_post_finish_reconcile_gate(
+        entered_tx: Sender<()>,
+        release_rx: Receiver<()>,
+    ) -> PrePostFinishReconcileGateGuard {
+        PrePostFinishReconcileGateGuard(
+            PRE_POST_FINISH_RECONCILE_GATE.replace(Some((entered_tx, release_rx))),
+        )
+    }
+
+    pub(crate) fn maybe_pause_before_post_finish_reconcile() {
+        let gate = PRE_POST_FINISH_RECONCILE_GATE.with(|slot| slot.borrow_mut().take());
+        if let Some((entered_tx, release_rx)) = gate {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        }
+    }
+
+    pub(crate) struct PrePermissionLookupGateGuard(Option<PauseGate>);
+
+    impl Drop for PrePermissionLookupGateGuard {
+        fn drop(&mut self) {
+            PRE_PERMISSION_LOOKUP_GATE.set(self.0.take());
+        }
+    }
+
+    pub(crate) fn arm_pre_permission_lookup_gate(
+        entered_tx: Sender<()>,
+        release_rx: Receiver<()>,
+    ) -> PrePermissionLookupGateGuard {
+        PrePermissionLookupGateGuard(
+            PRE_PERMISSION_LOOKUP_GATE.replace(Some((entered_tx, release_rx))),
+        )
+    }
+
+    pub(crate) fn maybe_pause_before_permission_lookup() {
+        let gate = PRE_PERMISSION_LOOKUP_GATE.with(|slot| slot.borrow_mut().take());
         if let Some((entered_tx, release_rx)) = gate {
             let _ = entered_tx.send(());
             let _ = release_rx.recv_timeout(Duration::from_secs(10));
@@ -484,13 +547,26 @@ impl HubState {
         if entry.in_flight_permissions.contains_key(&perm_id) {
             return BeginPermissionResponse::InFlightConflict;
         }
-        if entry.was_resolved_since(&permission, start_epoch)
-            || entry
-                .announced_permissions
-                .get(&perm_id)
-                .is_some_and(|announced| announced.permission != permission)
-        {
+        if entry.was_any_id_resolved_since(&perm_id, start_epoch) {
             return BeginPermissionResponse::AlreadyResolvedOrSuperseded;
+        }
+        match entry.announced_permissions.get(&perm_id) {
+            Some(announced) if announced.permission != permission => {
+                return BeginPermissionResponse::AlreadyResolvedOrSuperseded;
+            }
+            Some(_) => {}
+            None => {
+                let epoch = entry.bump_permission_epoch();
+                entry.announced_permissions.insert(
+                    perm_id.clone(),
+                    AnnouncedPermission {
+                        permission: permission.clone(),
+                        explicitly_resolved_unknown: false,
+                        epoch,
+                    },
+                );
+                crate::ws::broadcast_acp_permission_requested(self, session_id, permission.clone());
+            }
         }
         entry
             .in_flight_permissions

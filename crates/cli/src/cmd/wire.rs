@@ -1035,7 +1035,7 @@ fn record_caller_route_with_provenance_meta(
             ));
         }
         let rpath = resolve_routes_path_for(env);
-        let (_lock, mut table, incumbent_dead_override) =
+        let (lock, mut table, incumbent_dead_override) =
             lock_standalone_route_registration(&rpath, persona, explicit, &route, &meta)?;
         if let Some(claim) = meta.hosted_claude_hook {
             let home =
@@ -1082,6 +1082,12 @@ fn record_caller_route_with_provenance_meta(
         table
             .save(Some(&rpath))
             .map_err(|error| error.to_string())?;
+        drop(lock);
+        if skip_daemon_rpc
+            && let Ok(mut client) = LocalClient::connect(&sock, DEFAULT_LOCAL_RPC_TIMEOUT)
+        {
+            let _ = client.request(&LocalRequest::RefreshRoutes);
+        }
     }
     if prune_roster {
         prune_muse_roster(persona).map_err(|error| {
@@ -8781,5 +8787,86 @@ pub(crate) mod tests {
             store.agent_by_name("acp-test").unwrap().unwrap().project,
             "new-area"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exclusive_authority_route_write_notifies_daemon_with_refresh_routes() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let rig = HookRig::new(Some("acp-test"));
+        let sock_path = rig.dir.path().join("none.sock");
+        let rpath = rig.routes_path();
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let req: LocalRequest = serde_json::from_str(&line).unwrap();
+            assert!(
+                matches!(req, LocalRequest::RefreshRoutes),
+                "expected LocalRequest::RefreshRoutes, got {req:?}"
+            );
+            // Route file lock must already be dropped and route saved before notifying the daemon.
+            let _probe_lock = RouteTable::lock_registration_file_until(
+                &rpath,
+                Instant::now() + Duration::from_millis(500),
+            )
+            .expect("route file lock must be released before sending RefreshRoutes");
+            let saved = RouteTable::load(Some(&rpath));
+            assert!(matches!(
+                saved.get("acp-test").map(|e| &e.route),
+                Some(VendorRoute::Codex { thread_id, .. }) if thread_id == "thread-refresh-1"
+            ));
+            writeln!(
+                stream,
+                "{}",
+                serde_json::to_string(&LocalResponse::RoutesRefreshed).unwrap()
+            )
+            .unwrap();
+        });
+
+        let env = StateEnv {
+            explicit_db: Some(&rig.db),
+            default_store: &rig.db,
+            cfg: &rig.cfg,
+            cwd: rig.dir.path(),
+        };
+        let store = env.open_for_scope(Some(&StateScope::Workspace)).unwrap();
+        let guard = RegistryAuthorityGuard::acquire(&store, true).unwrap();
+        record_caller_route_with_provenance_meta(
+            &env,
+            "acp-test",
+            VendorRoute::Codex {
+                thread_id: "thread-refresh-1".into(),
+                cwd: None,
+            },
+            true,
+            RouteRegistrationMeta {
+                replace: true,
+                hosted_id: None,
+                hydration_generation: None,
+                hosted_session_verified: false,
+                unverified_process: false,
+                workspace_assignment: Some(WorkspaceRouteAssignment {
+                    store: &store,
+                    guard: &guard,
+                    expected_agent: None,
+                    exclusive_authority: true,
+                }),
+                hosted_claude_hook: None,
+            },
+        )
+        .unwrap();
+
+        server.join().unwrap();
+        assert!(matches!(
+            rig.route_of("acp-test"),
+            Some(VendorRoute::Codex { ref thread_id, .. }) if thread_id == "thread-refresh-1"
+        ));
     }
 }
