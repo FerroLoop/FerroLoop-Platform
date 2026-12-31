@@ -405,15 +405,7 @@ impl PermissionResponder for AcpSession {
         };
 
         let decision = response.decision();
-        let (
-            frame,
-            rpc_id,
-            tool_call_id,
-            prompt_rpc_id,
-            turn_id,
-            cancelled_seq_before,
-            event_seq_before,
-        ) = {
+        let (frame, rpc_id, tool_call_id, prompt_rpc_id, turn_id, cancelled_seq_before) = {
             let (lock, _) = &*self.conn.state;
             let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             if !self.conn.is_alive(&guard) {
@@ -502,13 +494,12 @@ impl PermissionResponder for AcpSession {
                 prompt_rpc_id,
                 turn_id,
                 guard.turn_cancelled_seq,
-                guard.event_seq,
             )
         };
 
         // Do NOT remove `tracked_permissions` or arm `in_flight_permissions` before payload bytes
         // are actually written by `writer.write(...)`: a zero-byte write failure leaves the live
-        // permission unconsumed, and an `end_turn` arriving before transmission cannot falsely
+        // permission unconsumed, and any pre-transmission progress or `end_turn` cannot falsely
         // confirm an unsent decision.
         let mut turn_completed_before_arm = false;
         let write_result = lease.write_frame_until_with_after_write(
@@ -526,19 +517,6 @@ impl PermissionResponder for AcpSession {
                 {
                     guard.tracked_permissions.remove(pos);
                 }
-                let allow_seq = guard.last_allow_tool_confirm_seq.remove(&rpc_id);
-                let deny_seq = guard.last_deny_tool_confirm_seq.remove(&rpc_id);
-                let confirmed_by_tool = match decision {
-                    PermissionDecision::AllowOnce => allow_seq,
-                    PermissionDecision::Deny => deny_seq,
-                }
-                .is_some_and(|seq| seq > event_seq_before);
-                let confirmed_by_agent_chunk = decision == PermissionDecision::Deny
-                    && guard
-                        .last_sole_perm_agent_chunk
-                        .as_ref()
-                        .is_some_and(|(id, seq)| id == &rpc_id && *seq > event_seq_before);
-                let initial_confirmed = confirmed_by_tool || confirmed_by_agent_chunk;
                 turn_completed_before_arm = prompt_rpc_id
                     .as_ref()
                     .is_some_and(|pid| guard.server_settled_prompt_rpcs.contains(pid));
@@ -548,7 +526,7 @@ impl PermissionResponder for AcpSession {
                         tool_call_id,
                         prompt_rpc_id,
                         decision,
-                        confirmed: initial_confirmed,
+                        confirmed: false,
                     },
                 );
             },

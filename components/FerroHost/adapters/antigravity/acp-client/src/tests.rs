@@ -5064,8 +5064,9 @@ fn open_time_pre_bind_updates_are_retained_and_observed_by_launch_posture() {
         assert_eq!(sent_modes, vec!["plan"]);
     }
 
-    // Subcase D: Overflowing `pre_bind_updates` (>1,024 updates before `bind_session`) latches
-    // `mode_uncertain = true`, causing `Plan` posture to fail closed without trusting cached `plan`.
+    // Subcase D: Overflowing `pre_bind_updates` (>1,024 updates before `bind_session`) refuses
+    // session open cleanly with a protocol error and tears down the child without trusting
+    // dropped lifecycle or mode updates.
     {
         let (paused_tx, paused_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -5131,12 +5132,8 @@ fn open_time_pre_bind_updates_are_retained_and_observed_by_launch_posture() {
         .unwrap_err();
 
         assert!(
-            matches!(
-                err,
-                AcpClientError::PrivilegeEscalationRefused { ref from, ref to }
-                    if from == "unknown" && to == "plan"
-            ),
-            "pre-bind overflow must latch mode_uncertain and fail Plan launch closed, got {err:?}"
+            matches!(err, AcpClientError::Protocol(_)),
+            "pre-bind overflow must fail session open closed with Protocol error, got {err:?}"
         );
         assert!(server.control.was_shutdown());
         server.join();
@@ -6214,4 +6211,465 @@ fn permission_respond_exits_immediately_on_prompt_error_and_turn_completed_befor
         drop(session);
         server.join();
     }
+}
+
+struct R3PreByte {
+    inner: Box<dyn std::io::Write + Send>,
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+impl std::io::Write for R3PreByte {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let text = String::from_utf8_lossy(buf);
+        if text.contains("optionId") {
+            self.entered.send(()).unwrap();
+            self.release.recv_timeout(TIMEOUT).unwrap();
+        }
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+fn r3_pre_byte(deny: bool) {
+    let (entered, rx) = std::sync::mpsc::channel();
+    let (tx, release) = std::sync::mpsc::channel();
+    let (observed_tx, observed_rx) = std::sync::mpsc::channel();
+    let (mut transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let _p = s.expect_method("session/prompt");
+        s.send_permission_request(
+            json!("P"),
+            TEST_SESSION_ID,
+            "T",
+            standard_permission_options(),
+        );
+        rx.recv_timeout(TIMEOUT).unwrap();
+        let update = if deny {
+            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"a"}})
+        } else {
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"T","status":"in_progress"})
+        };
+        s.send_update(TEST_SESSION_ID, update, None);
+        while s.read_frame().is_some() {}
+    });
+    transport.reader = Box::new(LineCountObserverBufRead {
+        inner: transport.reader,
+        target_newlines: 4,
+        seen_newlines: 0,
+        notified: false,
+        on_next_fill_after_target: Some(observed_tx),
+    });
+    transport.writer = Box::new(R3PreByte {
+        inner: transport.writer,
+        entered,
+        release,
+    });
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let _h = session
+        .start_turn(TurnRequest::new(session.binding(), "R").unwrap(), "x")
+        .unwrap();
+    let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+    let response = PendingPermission::new(req.clone())
+        .unwrap()
+        .decide(
+            &req,
+            if deny {
+                PermissionDecision::Deny
+            } else {
+                PermissionDecision::AllowOnce
+            },
+        )
+        .unwrap();
+    let result = thread::scope(|scope| {
+        let replied = scope.spawn(|| session.respond(response, Duration::from_millis(350)));
+        observed_rx.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(server.recorder.permission_responses().len(), 0);
+        tx.send(()).unwrap();
+        replied.join().unwrap()
+    });
+    drop(session);
+    server.join();
+    assert!(
+        !result.is_accepted(),
+        "no progress after bytes, got {result:?}"
+    );
+}
+#[test]
+fn r3_772_pre_byte_tool() {
+    r3_pre_byte(false);
+}
+#[test]
+fn r3_772_pre_byte_chunk() {
+    r3_pre_byte(true);
+}
+
+#[test]
+fn r3_772_progress_then_prompt_error() {
+    let (go, paused) = std::sync::mpsc::channel();
+    let (transport, server, gate) = spawn_fake_server_with_flush_gate(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let p = s.expect_method("session/prompt");
+        s.send_permission_request(
+            json!("P"),
+            TEST_SESSION_ID,
+            "T",
+            standard_permission_options(),
+        );
+        paused.recv_timeout(TIMEOUT).unwrap();
+        let answer = s.read_frame().unwrap();
+        assert_eq!(answer["id"], json!("P"));
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"T","status":"completed"}),
+            None,
+        );
+        s.send_error(&p["id"], -32603, "later prompt failure");
+        while s.read_frame().is_some() {}
+    });
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap()
+            .with_reconcile_loader(StaticReplayLoader::ok(vec![user_chunk_update(
+                TEST_SESSION_ID,
+                "x",
+                Some("M"),
+                Some("R"),
+            )]));
+    let request = TurnRequest::new(session.binding(), "R").unwrap();
+    let h = session.start_turn(request, "x").unwrap();
+    let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+    let response = PendingPermission::new(req.clone())
+        .unwrap()
+        .decide(&req, PermissionDecision::AllowOnce)
+        .unwrap();
+    gate.arm_next_flush();
+    let result = thread::scope(|scope| {
+        let _g = gate.release_on_drop();
+        let r = scope.spawn(|| session.respond(response, TIMEOUT));
+        gate.wait_until_paused();
+        go.send(()).unwrap();
+        assert!(session.wait_for_turn(&h, TIMEOUT).is_outcome_unknown());
+        gate.release();
+        r.join().unwrap()
+    });
+    let reconciled = session.reconcile(request, TIMEOUT);
+    let state = session.observe(session.binding(), TIMEOUT);
+    let visible = session.pending_permissions().len();
+    drop(session);
+    server.join();
+    assert!(
+        result.is_accepted()
+            && reconciled.is_accepted()
+            && state == Ok(AdapterReadiness::ReadyIdle),
+        "decision={result:?}, reconciled={reconciled:?}, state={state:?}, visible={visible}"
+    );
+}
+
+#[test]
+fn r3_772_late_plan_snapshot() {
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let mode = s.expect_method("session/set_mode");
+        assert_eq!(mode["params"]["modeId"], "plan");
+        let list = s.expect_method("session/list");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({"sessionUpdate":"current_mode_update","currentModeId":"default"}),
+            None,
+        );
+        s.send_result(&list["id"], json!({"sessions":[]}));
+        let level = s.expect_method("session/set_config_option");
+        let mut opts = carbon_config_options();
+        opts[1]["currentValue"] = json!("high");
+        opts[2]["currentValue"] = json!("plan");
+        s.send_result(&level["id"], json!({"configOptions":opts}));
+        while let Some(frame) = s.read_frame() {
+            s.send_result(&frame["id"], json!({}));
+        }
+    });
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    assert!(matches!(
+        session.set_mode("plan", false, Duration::from_millis(40)),
+        Err(AcpClientError::Timeout { .. })
+    ));
+    session.list_sessions(None, TIMEOUT).unwrap();
+    let effort = session.set_thought_level("high", TIMEOUT);
+    let cached = session.config().mode.unwrap().current_value;
+    let follow = session.set_mode("default", false, TIMEOUT);
+    drop(session);
+    let rec = server.recorder.clone();
+    server.join();
+    let modes: Vec<_> = rec
+        .snapshot()
+        .frames
+        .iter()
+        .filter_map(|f| f["params"]["modeId"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        follow.is_err() && modes == ["plan"],
+        "cached={cached:?}, effort_ok={}, follow={follow:?}, sent={modes:?}",
+        effort.is_ok()
+    );
+}
+
+fn r3_overflow(complete: bool, events: usize) {
+    let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (processed_tx, processed_rx) = std::sync::mpsc::channel();
+    let (mut transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        for _ in 0..if complete { events - 2 } else { events - 1 } {
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"a"}}),
+                None,
+            );
+        }
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({"sessionUpdate":"tool_call","toolCallId":"T","status":"in_progress","title":"active"}),
+            None,
+        );
+        if complete {
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({"sessionUpdate":"tool_call_update","toolCallId":"T","status":"completed"}),
+                None,
+            );
+        }
+        while s.read_frame().is_some() {}
+    });
+    transport.writer = Box::new(FlushPauseOnMatchWriter {
+        inner: transport.writer,
+        needle: "\"session/new\"",
+        matched: false,
+        paused_tx: Some(paused_tx),
+        release_rx: Some(release_rx),
+    });
+    transport.reader = Box::new(LineCountObserverBufRead {
+        inner: transport.reader,
+        target_newlines: events + 2,
+        seen_newlines: 0,
+        notified: false,
+        on_next_fill_after_target: Some(processed_tx),
+    });
+    let mut cfg = launch_cfg();
+    cfg.posture = crate::AcpLaunchPosture::Bypass;
+    let opened = thread::scope(|scope| {
+        let h = scope.spawn(|| {
+            AcpSession::launch_with_transport(cfg, binding_seed(), transport, None, TIMEOUT)
+        });
+        paused_rx.recv_timeout(TIMEOUT).unwrap();
+        processed_rx.recv_timeout(TIMEOUT).unwrap();
+        release_tx.send(()).unwrap();
+        h.join().unwrap()
+    });
+    let state = opened
+        .as_ref()
+        .ok()
+        .map(|session| session.observe(session.binding(), TIMEOUT));
+    drop(opened);
+    server.join();
+    assert!(
+        match state {
+            None | Some(Ok(AdapterReadiness::Unknown)) => true,
+            Some(Ok(AdapterReadiness::ReadyIdle)) => complete,
+            Some(Ok(AdapterReadiness::Busy)) => !complete,
+            _ => false,
+        },
+        "completed={complete}, readiness={state:?}"
+    );
+}
+#[test]
+fn r3_772_prebind_lost_start() {
+    r3_overflow(false, 1025);
+}
+#[test]
+fn r3_772_prebind_lost_completion() {
+    r3_overflow(true, 1025);
+}
+#[test]
+fn r3_772_control_at_capacity() {
+    r3_overflow(false, 1024);
+    r3_overflow(true, 1024);
+}
+
+fn r4_boundary(complete: bool, events: usize) {
+    let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (processed_tx, processed_rx) = std::sync::mpsc::channel();
+    let (mut transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        for _ in 0..if complete { events - 2 } else { events - 1 } {
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"a"}}),
+                None,
+            );
+        }
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({"sessionUpdate":"tool_call","toolCallId":"T","status":"in_progress","title":"active"}),
+            None,
+        );
+        if complete {
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({"sessionUpdate":"tool_call_update","toolCallId":"T","status":"completed"}),
+                None,
+            );
+        }
+        while s.read_frame().is_some() {}
+    });
+    transport.writer = Box::new(FlushPauseOnMatchWriter {
+        inner: transport.writer,
+        needle: "\"session/new\"",
+        matched: false,
+        paused_tx: Some(paused_tx),
+        release_rx: Some(release_rx),
+    });
+    transport.reader = Box::new(LineCountObserverBufRead {
+        inner: transport.reader,
+        target_newlines: events + 2,
+        seen_newlines: 0,
+        notified: false,
+        on_next_fill_after_target: Some(processed_tx),
+    });
+    let mut cfg = launch_cfg();
+    cfg.posture = crate::AcpLaunchPosture::Bypass;
+    let opened = thread::scope(|scope| {
+        let h = scope.spawn(|| {
+            AcpSession::launch_with_transport(cfg, binding_seed(), transport, None, TIMEOUT)
+        });
+        paused_rx.recv_timeout(TIMEOUT).unwrap();
+        processed_rx.recv_timeout(TIMEOUT).unwrap();
+        release_tx.send(()).unwrap();
+        h.join().unwrap()
+    });
+    let shutdown_at_return = server.control.was_shutdown();
+    let state = opened
+        .as_ref()
+        .ok()
+        .map(|session| session.observe(session.binding(), TIMEOUT));
+    let protocol_refusal = matches!(&opened, Err(AcpClientError::Protocol(_)));
+    drop(opened);
+    server.join();
+    if events == 1024 {
+        let expected = if complete {
+            AdapterReadiness::ReadyIdle
+        } else {
+            AdapterReadiness::Busy
+        };
+        assert!(
+            !shutdown_at_return && state == Some(Ok(expected)),
+            "must open at capacity, completed={complete}, state={state:?}, shutdown={shutdown_at_return}"
+        );
+    } else {
+        assert!(
+            protocol_refusal && shutdown_at_return,
+            "overflow must refuse and tear down before return, completed={complete}, state={state:?}, protocol={protocol_refusal}, shutdown={shutdown_at_return}"
+        );
+    }
+}
+#[test]
+fn r4_772_exact_capacity_active() {
+    r4_boundary(false, 1024);
+}
+#[test]
+fn r4_772_exact_capacity_completed() {
+    r4_boundary(true, 1024);
+}
+#[test]
+fn r4_772_overflow_active() {
+    r4_boundary(false, 1025);
+}
+#[test]
+fn r4_772_overflow_completed() {
+    r4_boundary(true, 1025);
+}
+#[test]
+fn r4_772_progress_then_late_prompt_error() {
+    let (go, paused) = std::sync::mpsc::channel();
+    let (transport, server, gate) = spawn_fake_server_with_flush_gate(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let p = s.expect_method("session/prompt");
+        s.send_permission_request(
+            json!("P"),
+            TEST_SESSION_ID,
+            "T",
+            standard_permission_options(),
+        );
+        paused.recv_timeout(TIMEOUT).unwrap();
+        let answer = s.read_frame().unwrap();
+        assert_eq!(answer["id"], json!("P"));
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"T","status":"completed"}),
+            None,
+        );
+        s.send_error(&p["id"], -32603, "later prompt failure");
+        while s.read_frame().is_some() {}
+    });
+    let (processed_tx, processed_rx) = std::sync::mpsc::channel();
+    let mut transport = transport;
+    transport.reader = Box::new(LineCountObserverBufRead {
+        inner: transport.reader,
+        target_newlines: 5,
+        seen_newlines: 0,
+        notified: false,
+        on_next_fill_after_target: Some(processed_tx),
+    });
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap()
+            .with_reconcile_loader(StaticReplayLoader::ok(vec![user_chunk_update(
+                TEST_SESSION_ID,
+                "x",
+                Some("M"),
+                Some("R"),
+            )]));
+    let request = TurnRequest::new(session.binding(), "R").unwrap();
+    let h = session.start_turn(request, "x").unwrap();
+    let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+    let response = PendingPermission::new(req.clone())
+        .unwrap()
+        .decide(&req, PermissionDecision::AllowOnce)
+        .unwrap();
+    assert!(
+        session
+            .wait_for_turn(&h, Duration::from_millis(5))
+            .is_outcome_unknown()
+    );
+    gate.arm_next_flush();
+    let result = thread::scope(|scope| {
+        let _g = gate.release_on_drop();
+        let r = scope.spawn(|| session.respond(response, TIMEOUT));
+        gate.wait_until_paused();
+        go.send(()).unwrap();
+        processed_rx.recv_timeout(TIMEOUT).unwrap();
+        gate.release();
+        r.join().unwrap()
+    });
+    let reconciled = session.reconcile(request, TIMEOUT);
+    let state = session.observe(session.binding(), TIMEOUT);
+    let visible = session.pending_permissions().len();
+    drop(session);
+    server.join();
+    assert!(
+        result.is_accepted()
+            && reconciled.is_accepted()
+            && state == Ok(AdapterReadiness::ReadyIdle),
+        "decision={result:?}, reconciled={reconciled:?}, state={state:?}, visible={visible}"
+    );
 }

@@ -48,7 +48,6 @@ pub const ACP_CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_COMPLETED_PROMPTS: usize = 64;
 const MAX_PENDING_CONFIG_RPCS: usize = 64;
 const MAX_PRE_BIND_UPDATES: usize = 1024;
-const MAX_PRE_ARM_TOOL_CONFIRMS: usize = 64;
 
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -330,7 +329,10 @@ impl WriterLease<'_> {
         stage: &'static str,
         deadline: Option<Instant>,
     ) -> Result<(), WriteFrameError> {
-        self.write_frame_until_with_after_write(frame, control, stage, deadline, || {})
+        let mut payload = Vec::with_capacity(frame.len().saturating_add(1));
+        payload.extend_from_slice(frame.as_bytes());
+        payload.push(b'\n');
+        self.write_segments_until_with_hook(&payload, &[], control, stage, deadline, || {})
     }
 
     pub(crate) fn write_frame_until_with_after_write<F>(
@@ -344,10 +346,19 @@ impl WriterLease<'_> {
     where
         F: FnOnce(),
     {
-        let mut payload = Vec::with_capacity(frame.len().saturating_add(1));
-        payload.extend_from_slice(frame.as_bytes());
-        payload.push(b'\n');
-        self.write_payload_until_with_after_write(&payload, control, stage, deadline, after_write)
+        // Write the complete JSON frame body first (so zero-byte errors and pre-byte write stalls
+        // occur strictly before `after_write()` arms `in_flight_permissions`), then run
+        // `after_write()` BEFORE writing the NDJSON line terminator `'\n'` and flushing. That
+        // guarantees pre-byte server events can never confirm an unsent decision while preventing
+        // a fast server from replying to the completed line before `after_write()` runs.
+        self.write_segments_until_with_hook(
+            frame.as_bytes(),
+            b"\n",
+            control,
+            stage,
+            deadline,
+            after_write,
+        )
     }
 
     pub(crate) fn write_frames_until(
@@ -363,7 +374,7 @@ impl WriterLease<'_> {
             payload.extend_from_slice(frame.as_bytes());
             payload.push(b'\n');
         }
-        self.write_payload_until_with_after_write(&payload, control, stage, deadline, || {})
+        self.write_segments_until_with_hook(&payload, &[], control, stage, deadline, || {})
     }
 
     fn retire_stream(&mut self) {
@@ -372,13 +383,58 @@ impl WriterLease<'_> {
         drop(discarded);
     }
 
-    fn write_payload_until_with_after_write<F>(
+    fn write_all_segment(
+        writer: &mut dyn Write,
+        bytes: &[u8],
+        already_written: bool,
+        stage: &'static str,
+        started: Instant,
+    ) -> Result<bool, WriteFrameError> {
+        let mut written = 0usize;
+        while written < bytes.len() {
+            match writer.write(&bytes[written..]) {
+                Ok(0) => {
+                    return Err(WriteFrameError {
+                        error: AcpClientError::Transport(
+                            "ACP stdin closed unexpectedly (wrote 0 bytes)".to_owned(),
+                        ),
+                        partial_bytes_written: already_written || written > 0,
+                    });
+                }
+                Ok(n) => written += n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::TimedOut => {
+                    let timeout_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    return Err(WriteFrameError {
+                        error: AcpClientError::Timeout {
+                            stage: stage.to_owned(),
+                            timeout_ms,
+                        },
+                        partial_bytes_written: already_written || written > 0,
+                    });
+                }
+                Err(err) => {
+                    return Err(WriteFrameError {
+                        error: AcpClientError::Transport(format!(
+                            "failed writing ACP frame: {err}"
+                        )),
+                        partial_bytes_written: already_written || written > 0,
+                    });
+                }
+            }
+        }
+        Ok(already_written || written > 0)
+    }
+
+    fn write_segments_until_with_hook<F>(
         &mut self,
-        payload: &[u8],
+        head: &[u8],
+        tail: &[u8],
         control: &dyn AcpProcessControl,
         stage: &'static str,
         deadline: Option<Instant>,
-        after_write: F,
+        after_head: F,
     ) -> Result<(), WriteFrameError>
     where
         F: FnOnce(),
@@ -406,57 +462,49 @@ impl WriterLease<'_> {
         control.set_write_deadline(deadline);
         let _dl_guard = WriteDeadlineGuard(control);
 
-        let write_loop_result: Result<(), WriteFrameError> = {
-            let writer = self.writer.as_mut().expect("checked writer presence");
-            let mut written = 0usize;
-            loop {
-                if written >= payload.len() {
-                    break Ok(());
+        let any_written = match Self::write_all_segment(
+            self.writer
+                .as_mut()
+                .expect("checked writer presence")
+                .as_mut(),
+            head,
+            false,
+            stage,
+            started,
+        ) {
+            Ok(any_written) => any_written,
+            Err(err) => {
+                if err.partial_bytes_written {
+                    self.retire_stream();
                 }
-                match writer.write(&payload[written..]) {
-                    Ok(0) => {
-                        break Err(WriteFrameError {
-                            error: AcpClientError::Transport(
-                                "ACP stdin closed unexpectedly (wrote 0 bytes)".to_owned(),
-                            ),
-                            partial_bytes_written: written > 0,
-                        });
-                    }
-                    Ok(n) => written += n,
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(err) if err.kind() == io::ErrorKind::TimedOut => {
-                        let timeout_ms =
-                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                        break Err(WriteFrameError {
-                            error: AcpClientError::Timeout {
-                                stage: stage.to_owned(),
-                                timeout_ms,
-                            },
-                            partial_bytes_written: written > 0,
-                        });
-                    }
-                    Err(err) => {
-                        break Err(WriteFrameError {
-                            error: AcpClientError::Transport(format!(
-                                "failed writing ACP frame: {err}"
-                            )),
-                            partial_bytes_written: written > 0,
-                        });
-                    }
-                }
+                return Err(err);
             }
         };
 
-        if let Err(err) = write_loop_result {
-            if err.partial_bytes_written {
-                self.retire_stream();
-            }
-            return Err(err);
-        }
+        after_head();
 
-        // All payload bytes have been handed to `writer.write(...)`: run caller hook immediately
-        // before `writer.flush()`.
-        after_write();
+        let any_written = if !tail.is_empty() {
+            match Self::write_all_segment(
+                self.writer
+                    .as_mut()
+                    .expect("writer still present before tail")
+                    .as_mut(),
+                tail,
+                any_written,
+                stage,
+                started,
+            ) {
+                Ok(any_written) => any_written,
+                Err(err) => {
+                    if err.partial_bytes_written {
+                        self.retire_stream();
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            any_written
+        };
 
         let flush_result = self
             .writer
@@ -464,8 +512,7 @@ impl WriterLease<'_> {
             .expect("writer still present before flush")
             .flush();
         if let Err(err) = flush_result {
-            let partial_bytes_written = !payload.is_empty();
-            if partial_bytes_written {
+            if any_written {
                 self.retire_stream();
             }
             return Err(WriteFrameError {
@@ -478,7 +525,7 @@ impl WriterLease<'_> {
                 } else {
                     AcpClientError::Transport(format!("failed flushing ACP frame: {err}"))
                 },
-                partial_bytes_written,
+                partial_bytes_written: any_written,
             });
         }
 
@@ -604,11 +651,6 @@ pub(crate) struct SessionState {
     pub(crate) timed_out_prompt_rpcs: HashSet<RpcId>,
     pub(crate) tracked_permissions: Vec<TrackedPermission>,
     pub(crate) in_flight_permissions: HashMap<RpcId, InFlightPermissionResponse>,
-    pub(crate) event_seq: u64,
-    pub(crate) last_allow_tool_confirm_seq: HashMap<RpcId, u64>,
-    pub(crate) last_deny_tool_confirm_seq: HashMap<RpcId, u64>,
-    last_tool_confirm_order: VecDeque<RpcId>,
-    pub(crate) last_sole_perm_agent_chunk: Option<(RpcId, u64)>,
     pub(crate) turn_cancelled_seq: u64,
     pub(crate) cancel_in_progress: usize,
     pub(crate) active_prompt_saw_evidence: bool,
@@ -651,11 +693,6 @@ impl SessionState {
             timed_out_prompt_rpcs: HashSet::new(),
             tracked_permissions: Vec::new(),
             in_flight_permissions: HashMap::new(),
-            event_seq: 0,
-            last_allow_tool_confirm_seq: HashMap::new(),
-            last_deny_tool_confirm_seq: HashMap::new(),
-            last_tool_confirm_order: VecDeque::new(),
-            last_sole_perm_agent_chunk: None,
             turn_cancelled_seq: 0,
             cancel_in_progress: 0,
             active_prompt_saw_evidence: false,
@@ -757,31 +794,6 @@ impl SessionState {
         }
     }
 
-    fn record_tool_confirm_seq(&mut self, rpc_id: RpcId, allow_confirm: bool, deny_confirm: bool) {
-        if !allow_confirm && !deny_confirm {
-            return;
-        }
-        let tracked = self.last_allow_tool_confirm_seq.contains_key(&rpc_id)
-            || self.last_deny_tool_confirm_seq.contains_key(&rpc_id);
-        if !tracked {
-            while self.last_tool_confirm_order.len() >= MAX_PRE_ARM_TOOL_CONFIRMS {
-                if let Some(evicted) = self.last_tool_confirm_order.pop_front() {
-                    self.last_allow_tool_confirm_seq.remove(&evicted);
-                    self.last_deny_tool_confirm_seq.remove(&evicted);
-                }
-            }
-            self.last_tool_confirm_order.push_back(rpc_id.clone());
-        }
-        self.event_seq = self.event_seq.wrapping_add(1);
-        let seq = self.event_seq;
-        if allow_confirm {
-            self.last_allow_tool_confirm_seq.insert(rpc_id.clone(), seq);
-        }
-        if deny_confirm {
-            self.last_deny_tool_confirm_seq.insert(rpc_id, seq);
-        }
-    }
-
     /// Retire any unanswered `tracked_permissions` bound to `prompt_rpc_id`, removing them from
     /// both `tracked_permissions` and `tracker.pending_permissions` so `pending_permissions()`
     /// never exposes unanswerable entries after the prompt's actual terminal response.
@@ -838,10 +850,6 @@ impl SessionState {
     /// uniquely matches `tool_call_id` among unresolved permissions and whose decision accepts
     /// `status` as progress (`AllowOnce` rejects `Pending` and `Cancelled`; `Deny` accepts only
     /// terminal statuses).
-    ///
-    /// Also records confirming event sequence for a still-unarmed tracked permission so a fast
-    /// server that reads bytes and replies during `writer.write()` (before `after_write()` arms
-    /// `in_flight_permissions`) is preserved cleanly.
     fn latch_tool_permission_confirmation(
         &mut self,
         tool_call_id: &str,
@@ -864,22 +872,11 @@ impl SessionState {
             }
             sole_rpc_id.clone()
         };
-        if let Some(in_flight) = self.in_flight_permissions.get_mut(&sole_rpc_id) {
-            if in_flight.tool_call_id == tool_call_id
-                && status_confirms_permission_decision(in_flight.decision, status)
-            {
-                in_flight.confirmed = true;
-            }
-        } else if self
-            .tracked_permissions
-            .iter()
-            .any(|p| p.rpc_id == sole_rpc_id && p.tool_call_id == tool_call_id)
+        if let Some(in_flight) = self.in_flight_permissions.get_mut(&sole_rpc_id)
+            && in_flight.tool_call_id == tool_call_id
+            && status_confirms_permission_decision(in_flight.decision, status)
         {
-            let allow_confirm =
-                status_confirms_permission_decision(PermissionDecision::AllowOnce, status);
-            let deny_confirm =
-                status_confirms_permission_decision(PermissionDecision::Deny, status);
-            self.record_tool_confirm_seq(sole_rpc_id, allow_confirm, deny_confirm);
+            in_flight.confirmed = true;
         }
     }
 
@@ -906,24 +903,6 @@ impl SessionState {
             {
                 in_flight.confirmed = true;
             }
-        }
-    }
-
-    /// Record a post-deny assistant response chunk arriving while a single tracked permission is
-    /// the sole unresolved permission (covers fast servers replying during `writer.write()` before
-    /// `after_write()` pops `tracked_permissions` and arms `in_flight_permissions`).
-    fn record_sole_tracked_perm_agent_chunk(&mut self) {
-        if self.tracked_permissions.len() != 1 {
-            return;
-        }
-        let sole_rpc_id = self.tracked_permissions[0].rpc_id.clone();
-        let Some(tracker) = self.tracker.as_ref() else {
-            return;
-        };
-        let pending = tracker.pending_permissions();
-        if pending.len() == 1 && pending.contains_key(&sole_rpc_id) {
-            self.event_seq = self.event_seq.wrapping_add(1);
-            self.last_sole_perm_agent_chunk = Some((sole_rpc_id, self.event_seq));
         }
     }
 
@@ -961,7 +940,9 @@ impl SessionState {
                     self.notification_mode_version = self.notification_mode_version.wrapping_add(1);
                     self.async_mode_notification_version =
                         self.async_mode_notification_version.wrapping_add(1);
-                    self.mode_uncertain = false;
+                    if !self.has_pending_set_mode() {
+                        self.mode_uncertain = false;
+                    }
                 } else if prev_mode != next_mode {
                     self.mode_version = self.mode_version.wrapping_add(1);
                 }
@@ -973,7 +954,9 @@ impl SessionState {
                     self.async_mode_notification_version.wrapping_add(1);
                 if self.config.apply_current_mode(mode_id).is_ok() {
                     self.config_version = self.config_version.wrapping_add(1);
-                    self.mode_uncertain = false;
+                    if !self.has_pending_set_mode() {
+                        self.mode_uncertain = false;
+                    }
                 } else {
                     let seq = self.next_config_rpc_seq;
                     self.latch_mode_uncertain(seq);
@@ -1292,13 +1275,27 @@ impl RawConnection {
         session_id: AcpSessionId,
         config: AcpSessionConfig,
         replayed: Option<&[AcpSessionUpdate]>,
-    ) {
+    ) -> Result<(), AcpClientError> {
         let (lock, cvar) = &*self.state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.open_rpc_id = None;
         guard.open_sealed = false;
         guard.replay_buffer = None;
         guard.replay_error = None;
+        if std::mem::take(&mut guard.pre_bind_updates_overflowed) {
+            guard.pre_bind_updates.clear();
+            guard.pre_bind_corrupt_updates.clear();
+            let seq = guard.next_config_rpc_seq;
+            guard.latch_mode_uncertain(seq);
+            let reason =
+                "ACP pre-bind session/update buffer exceeded capacity before session binding; lifecycle evidence lost"
+                    .to_owned();
+            guard.latch_protocol_integrity_fence(reason.clone());
+            cvar.notify_all();
+            return Err(AcpClientError::Protocol(AcpProtocolError::InvalidJsonRpc(
+                reason,
+            )));
+        }
         let mut tracker = AcpTurnTracker::new(session_id.clone());
         if let Some(updates) = replayed {
             tracker.seed_from_replay(updates);
@@ -1337,7 +1334,6 @@ impl RawConnection {
         // response and before `bind_session`, applying them in receive order so
         // `apply_launch_posture` observes the latest server mode.
         let pre_bind = std::mem::take(&mut guard.pre_bind_updates);
-        let overflowed = std::mem::take(&mut guard.pre_bind_updates_overflowed);
         for update in &pre_bind {
             if update.session_id == session_id {
                 if let Some(tracker) = guard.tracker.as_mut() {
@@ -1345,10 +1341,6 @@ impl RawConnection {
                 }
                 guard.apply_config_update_notification(&update.kind);
             }
-        }
-        if overflowed {
-            let seq = guard.next_config_rpc_seq;
-            guard.latch_mode_uncertain(seq);
         }
         let pre_bind_corrupt = std::mem::take(&mut guard.pre_bind_corrupt_updates);
         for (raw_sid, reason) in pre_bind_corrupt {
@@ -1364,6 +1356,7 @@ impl RawConnection {
         }
 
         cvar.notify_all();
+        Ok(())
     }
 
     fn exited_error(&self, state: &SessionState) -> AcpClientError {
@@ -1552,6 +1545,9 @@ fn apply_config_rpc_response_in_receive_order(
                         || config_rpc_seq < state.last_mode_uncertain_seq;
                     if preserve_mode {
                         state.apply_non_mode_config_preserving_tier(decoded.config);
+                        if next_mode.is_some() && next_mode != prev_mode {
+                            state.latch_mode_uncertain(config_rpc_seq);
+                        }
                         if state.has_pending_set_mode()
                             && next_mode.is_some()
                             && state.notification_mode_version == notification_mode_version_at_send
@@ -1938,7 +1934,7 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                 state.retire_unanswered_permissions_for_prompt(&id);
                 state
                     .in_flight_permissions
-                    .retain(|_, inf| inf.prompt_rpc_id.as_ref() != Some(&id));
+                    .retain(|_, inf| inf.confirmed || inf.prompt_rpc_id.as_ref() != Some(&id));
                 if is_pre_execution_prompt_error(error.code)
                     && !saw_evidence
                     && !state.protocol_integrity_fence
@@ -1983,7 +1979,7 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                 state.retire_unanswered_permissions_for_prompt(&id);
                 state
                     .in_flight_permissions
-                    .retain(|_, inf| inf.prompt_rpc_id.as_ref() != Some(&id));
+                    .retain(|_, inf| inf.confirmed || inf.prompt_rpc_id.as_ref() != Some(&id));
             }
         }
         IncomingMessage::Notification { method, params } => {
@@ -2049,7 +2045,6 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                         AcpSessionUpdateKind::AgentMessageChunk { .. }
                         | AcpSessionUpdateKind::AgentThoughtChunk { .. } => {
                             state.latch_sole_in_flight_permission_confirmation(true);
-                            state.record_sole_tracked_perm_agent_chunk();
                         }
                         _ => {}
                     }
@@ -2371,12 +2366,15 @@ impl AcpSession {
         let binding = binding_seed.with_vendor_session_id(new_res.session_id.as_str());
         let operation_support = AcpOperationSupport::from_initialize(&init);
         open_guard.disarm();
-        conn.bind_session(
+        if let Err(err) = conn.bind_session(
             binding.clone(),
             new_res.session_id.clone(),
             new_res.config,
             None,
-        );
+        ) {
+            conn.shutdown_with_grace(DEFAULT_SHUTDOWN_GRACE);
+            return Err(err);
+        }
 
         let session = Self {
             conn,
@@ -2547,12 +2545,15 @@ impl AcpSession {
         let binding = request.binding.clone();
         let operation_support = AcpOperationSupport::from_initialize(&init);
         open_guard.disarm();
-        conn.bind_session(
+        if let Err(err) = conn.bind_session(
             binding.clone(),
             session_id.clone(),
             session_config,
             replayed.as_deref(),
-        );
+        ) {
+            conn.shutdown_with_grace(DEFAULT_SHUTDOWN_GRACE);
+            return Err(err);
+        }
 
         let session = Self {
             conn,
