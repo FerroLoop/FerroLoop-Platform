@@ -728,7 +728,9 @@ pub fn run<S: AgentRegistry + Handles + StateStore + Catalog + fl_core::MessageS
 pub fn run_for_workspace(store: &fl_store::AnyStore, cmd: AgentCmd) -> Result<(), (i32, String)> {
     let _assignments = if matches!(
         cmd,
-        AgentCmd::SpinUp { .. }
+        AgentCmd::Register { .. }
+            | AgentCmd::Retire { .. }
+            | AgentCmd::SpinUp { .. }
             | AgentCmd::Decommission { .. }
             | AgentCmd::Remodel { .. }
             | AgentCmd::Restart { .. }
@@ -1676,6 +1678,67 @@ mod tests {
         assert!(md.contains("**Ferris** (`ferris`)"));
         assert!(md.contains("**Alex** (`alex`)"));
         assert!(md.contains("Ferris"));
+    }
+
+    #[test]
+    fn workspace_register_and_retire_respect_the_lifecycle_assignment_fence() {
+        use clap::Parser;
+
+        let _env = crate::cmd::wire::tests::hook_env_lock();
+        assert!(crate::cmd::wire::resolve_routes_path().is_none());
+        let home = tempfile::tempdir().unwrap();
+        let store = fl_store::open_store(&home.path().join("registry.redb")).unwrap();
+        let parse = |args: &[&str]| AgentTestCli::try_parse_from(args).unwrap().cmd;
+        let register_ada = || {
+            parse(&[
+                "fl",
+                "register",
+                "Ada",
+                "--project",
+                "ferroloop",
+                "--role",
+                "assistant",
+                "--create-area",
+                "--by",
+                "owner",
+            ])
+        };
+        run_for_workspace(&store, register_ada()).unwrap();
+        let before = store.agent_by_name("ada").unwrap().unwrap();
+        let journal = store.registry_events_after(0).unwrap();
+        let guard = lifecycle::protect_hosted_launch(&store).unwrap();
+
+        let register = run_for_workspace(
+            &store,
+            parse(&[
+                "fl",
+                "register",
+                "Grace",
+                "--project",
+                "ferroloop",
+                "--role",
+                "assistant",
+                "--by",
+                "owner",
+            ]),
+        );
+        let retire = run_for_workspace(&store, parse(&["fl", "retire", "ada", "--by", "owner"]));
+        for result in [register, retire] {
+            assert!(matches!(
+                result,
+                Err((_, message)) if message.contains("lifecycle operation is in progress")
+            ));
+        }
+        assert_eq!(store.registry_events_after(0).unwrap(), journal);
+        assert_eq!(store.agent_by_name("ada").unwrap().unwrap(), before);
+        assert!(store.agent_by_name("grace").unwrap().is_none());
+
+        drop(guard);
+        run_for_workspace(&store, parse(&["fl", "retire", "ada", "--by", "owner"])).unwrap();
+        assert_eq!(
+            store.agent_by_name("ada").unwrap().unwrap().status,
+            AgentStatus::Retired
+        );
     }
 
     #[test]

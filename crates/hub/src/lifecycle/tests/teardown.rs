@@ -74,6 +74,17 @@ impl SessionRuntime for NativeRuntime {
         }
         Ok(())
     }
+    fn spawn_with_launch_identity(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: Option<&LaunchSpec>,
+        hosted_id: &str,
+    ) -> (bool, Option<StreamId>, Option<u32>) {
+        assert_eq!(hosted_id, self.owner);
+        (true, self.current.borrow().clone(), None)
+    }
     fn spawn(&self, _: &str, _: &str, _: Option<&str>, _: Option<&LaunchSpec>, _: &str) -> bool {
         unreachable!()
     }
@@ -575,19 +586,40 @@ fn antigravity_trust_exit_history_does_not_retire_a_reactivated_assignment() {
                 .unwrap()
         };
         let previous = assignment(5, false);
-        record.hydration_generation = Some("00000000-000a-7000-8000-000000000000".into());
-        record.status = STATUS_STOPPED.into();
-        record.updated_at_ms = 30;
-        persist_hosted_session(&store, &record, "owner").unwrap();
-        let stream = runtime.current.take().unwrap();
-        save_stream(&store, &record, &stream);
-        // A same-assignment registration refresh after launch is legitimate.
-        assert_eq!(assignment(12, true).id, previous.id);
         let fake = FakeRuntime::default();
         let env = LifecycleEnv {
             runtime: &runtime,
             ..fake.env(home.path())
         };
+        record.hydration_generation = Some("00000000-000a-7000-8000-000000000000".into());
+        if already_decommissioned {
+            // This assignment change predates the new launch in the local journal,
+            // even though the supplied retirement time is later than its generation.
+            store
+                .retire_agent(&previous.id, At::from_unix_millis(13), "owner")
+                .unwrap();
+            assert_eq!(assignment(14, true).id, previous.id);
+            let (_, stream) = exit_evidence::spawn_and_remember_admitted(
+                &store,
+                &env,
+                &mut HostedRespawnState::default(),
+                &record,
+                None,
+                None,
+                "owner",
+                NativeSpawnAdmission::NativeVacant,
+            )
+            .unwrap();
+            assert!(stream.is_some());
+        } else {
+            save_stream(&store, &record, runtime.current.borrow().as_ref().unwrap());
+        }
+        record.status = STATUS_STOPPED.into();
+        record.updated_at_ms = 30;
+        persist_hosted_session(&store, &record, "owner").unwrap();
+        runtime.current.take();
+        // A same-assignment registration refresh after launch is legitimate.
+        assert_eq!(assignment(12, true).id, previous.id);
         if already_decommissioned {
             for _ in 0..2 {
                 let target = SessionTarget::resolve(&store, &record.session_id, None).unwrap();
@@ -619,6 +651,83 @@ fn antigravity_trust_exit_history_does_not_retire_a_reactivated_assignment() {
         assert_eq!(hosted_status(&store, &record.session_id), status);
         assert!(!env.route_files().primary().exists());
         assert!(runtime.stopped.borrow().is_empty());
+    }
+}
+
+#[test]
+fn antigravity_trust_exit_does_not_retire_a_backdated_imported_assignment() {
+    use fl_core::agent::{RegistryEvent, RegistryEventKind};
+
+    for launch_recorded in [true, false] {
+        let store = MemStore::default();
+        let home = TempDir::new().unwrap();
+        register(&store, "ada", "ferroloop", AgentRole::Assistant);
+        let original = store.agent_by_name("ada").unwrap().unwrap();
+        let (mut record, runtime) = native_fixture(&store, ANTIGRAVITY_VENDOR_ID, false);
+        record.hydration_generation = Some(next_hydration_generation());
+        let fake = FakeRuntime::default();
+        let env = LifecycleEnv {
+            runtime: &runtime,
+            ..fake.env(home.path())
+        };
+        if launch_recorded {
+            let (_, stream) = exit_evidence::spawn_and_remember_admitted(
+                &store,
+                &env,
+                &mut HostedRespawnState::default(),
+                &record,
+                None,
+                None,
+                "owner",
+                NativeSpawnAdmission::NativeVacant,
+            )
+            .unwrap();
+            assert!(stream.is_some());
+        } else {
+            save_stream(&store, &record, runtime.current.borrow().as_ref().unwrap());
+        }
+        record.status = STATUS_STOPPED.into();
+        persist_hosted_session(&store, &record, "owner").unwrap();
+        runtime.current.take();
+
+        // The local journal observes these after spawn, regardless of the peer's clock.
+        let replacement = AgentRecord {
+            updated_at: At::from_unix_millis(2),
+            by: "peer".into(),
+            ..original.clone()
+        };
+        store
+            .import_registry_events(&[
+                RegistryEvent {
+                    event_id: fl_core::Iri::parse("urn:test:backdated-retirement").unwrap(),
+                    at: At::from_unix_millis(1),
+                    by: "peer".into(),
+                    kind: RegistryEventKind::AgentRetire {
+                        id: original.id.clone(),
+                    },
+                },
+                RegistryEvent {
+                    event_id: fl_core::Iri::parse("urn:test:backdated-registration").unwrap(),
+                    at: replacement.updated_at.clone(),
+                    by: "peer".into(),
+                    kind: RegistryEventKind::AgentUpsert(replacement.clone()),
+                },
+            ])
+            .unwrap();
+        assert_eq!(store.agent_by_name("ada").unwrap().unwrap(), replacement);
+
+        let target = SessionTarget::resolve(&store, &record.session_id, None).unwrap();
+        let mut cleared_queue = false;
+        let result = teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {
+            cleared_queue = true;
+        });
+        assert!(
+            matches!(result, Err(LifecycleError::Conflict(_))),
+            "{result:?}"
+        );
+        assert!(!cleared_queue);
+        assert_eq!(store.agent_by_name("ada").unwrap().unwrap(), replacement);
+        assert_eq!(hosted_status(&store, &record.session_id), STATUS_STOPPED);
     }
 }
 

@@ -1,4 +1,5 @@
 //! Native teardown operates on a single recorded launch, including across Prepare and retries.
+use super::exit_evidence::AgyRegistryAnchor;
 use super::*;
 use ferrohost_antigravity_route_evidence::control::TeardownPresence;
 use fl_core::agent::RegistryEventKind;
@@ -71,6 +72,7 @@ pub(super) struct NativeTeardown {
     stream: Option<StreamId>,
     generation: Option<String>,
     pinned: Option<TeardownPresence>,
+    agy_registry_anchor: Option<AgyRegistryAnchor>,
 }
 
 impl NativeTeardown {
@@ -97,9 +99,10 @@ impl NativeTeardown {
             && agent.role == agent_role_from_label(&record.role)
     }
 
-    pub(super) fn verify_agy_history_assignment<S: AgentRegistry>(
+    fn verify_agy_history_assignment<S: AgentRegistry>(
         store: &S,
         record: &HostedSessionRecord,
+        anchor: Option<&AgyRegistryAnchor>,
     ) -> Result<(), LifecycleError> {
         let Some(agent) = store
             .agent_by_name(&record.persona)?
@@ -116,22 +119,29 @@ impl NativeTeardown {
             return Err(replaced());
         }
 
-        // The registry reuses the same agent ID after retirement. Match the
-        // assignment across the launch, allowing registration refreshes that
-        // keep the same active ID, project and role.
-        let launched_at = record
-            .hydration_generation
-            .as_deref()
-            .filter(|value| is_valid_hydration_generation(value))
-            .and_then(|value| uuid::Uuid::parse_str(value).ok()?.get_timestamp())
-            .map_or(record.created_at_ms, |timestamp| {
-                let (seconds, nanos) = timestamp.to_unix();
-                seconds * 1_000 + u64::from(nanos / 1_000_000)
-            });
-        for (_, event) in store.registry_events_after(0)? {
-            if event.at.unix_millis() < launched_at {
-                continue;
+        // The registry reuses agent IDs after retirement. Only the local journal
+        // orders an imported event relative to launch. For a legacy launch with
+        // no anchor, any relevant transition makes active ownership ambiguous.
+        let events = if let Some(anchor) = anchor {
+            let (sequence, expected) = anchor
+                .last_event
+                .as_ref()
+                .filter(|_| anchor.agent_id.as_ref() == Some(&agent.id))
+                .ok_or_else(replaced)?;
+            let mut events = store
+                .registry_events_after(sequence.saturating_sub(1))?
+                .into_iter();
+            if !events
+                .next()
+                .is_some_and(|(actual, event)| actual == *sequence && event.event_id == *expected)
+            {
+                return Err(replaced());
             }
+            events
+        } else {
+            store.registry_events_after(0)?.into_iter()
+        };
+        for (_, event) in events {
             let boundary = match event.kind {
                 RegistryEventKind::AgentRetire { id } => {
                     id == agent.id
@@ -226,6 +236,7 @@ impl NativeTeardown {
             hosted_id: slot_owner,
             stream,
             pinned: state.exit_evidence.pending_teardown(&binding).cloned(),
+            agy_registry_anchor: state.exit_evidence.agy_registry_anchor(&binding).cloned(),
             generation: binding.hydration_generation,
         };
         plan.check(env.runtime)?;
@@ -388,8 +399,9 @@ impl NativeTeardown {
         Ok(())
     }
 
-    pub(super) fn verify_agy_history_vacant(
+    pub(super) fn verify_agy_history_vacant<S: AgentRegistry>(
         &self,
+        store: &S,
         runtime: &dyn SessionRuntime,
         record: &HostedSessionRecord,
     ) -> Result<(), LifecycleError> {
@@ -398,7 +410,8 @@ impl NativeTeardown {
                 "the selected native launch still has a live process; retry teardown".into(),
             ));
         }
-        runtime.stop_transfer_stream(Some(&self.host), None, &self.hosted_id)
+        runtime.stop_transfer_stream(Some(&self.host), None, &self.hosted_id)?;
+        Self::verify_agy_history_assignment(store, record, self.agy_registry_anchor.as_ref())
     }
 
     /// Remove a discovery placeholder only after the bound launch vacates
@@ -437,9 +450,13 @@ impl NativeTeardown {
             {
                 return Ok(());
             }
-            Self::verify_agy_history_assignment(store, record)?;
             env.runtime
                 .stop_transfer_stream(Some(&stream.host), None, &record.session_id)?;
+            Self::verify_agy_history_assignment(
+                store,
+                record,
+                evidence.agy_registry_anchor(record),
+            )?;
             for file in files {
                 let before = file.table.entries.len();
                 file.table.entries.retain(|key, entry| {

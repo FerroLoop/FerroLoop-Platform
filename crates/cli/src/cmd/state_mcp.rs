@@ -605,6 +605,8 @@ fn dispatch_tool(env: &StateEnv<'_>, name: &str, args: &Value) -> Result<String,
                 .unwrap_or_default();
 
             let store = env.open_for_scope(Some(&StateScope::Workspace))?;
+            let _assignments =
+                fl_hub::lifecycle::protect_hosted_launch(&store).map_err(|e| e.to_string())?;
             let rec = store
                 .register_agent_with_policy(
                     RegisterAgentArgs {
@@ -1758,6 +1760,43 @@ fn tool_definitions() -> Value {
 mod tests {
     use super::*;
     use fl_core::MemStore;
+
+    #[test]
+    fn agent_register_tool_respects_the_lifecycle_assignment_fence() {
+        let _env_guard = crate::cmd::wire::tests::hook_env_lock();
+        assert!(crate::cmd::wire::resolve_routes_path().is_none());
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("registry.fls");
+        let cfg = crate::config::Config::default();
+        let env = StateEnv {
+            explicit_db: Some(&path),
+            default_store: &path,
+            cfg: &cfg,
+            cwd: home.path(),
+        };
+        let store = env.open_for_scope(Some(&StateScope::Workspace)).unwrap();
+        let guard = fl_hub::lifecycle::protect_hosted_launch(&store).unwrap();
+        drop(store);
+
+        let args = json!({
+            "name": "Ada",
+            "project": "ferroloop",
+            "role": "assistant",
+            "create_area": true,
+            "by": "owner"
+        });
+        let result = dispatch_tool(&env, "agent_register", &args);
+        assert!(
+            matches!(&result, Err(message) if message.contains("lifecycle operation is in progress")),
+            "{result:?}"
+        );
+        let store = env.open_for_scope(Some(&StateScope::Workspace)).unwrap();
+        assert!(store.agent_by_name("ada").unwrap().is_none());
+        drop(store);
+        drop(guard);
+
+        dispatch_tool(&env, "agent_register", &args).unwrap();
+    }
 
     fn alias_entry(
         dir: &std::path::Path,

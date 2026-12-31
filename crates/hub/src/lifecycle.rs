@@ -11304,8 +11304,7 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
                     if agy_history {
                         // No conversation or child can be stopped here. Recheck
                         // the vacant slot before publishing under the route locks.
-                        NativeTeardown::verify_agy_history_assignment(store, owner)?;
-                        plan.verify_agy_history_vacant(env.runtime, owner)?;
+                        plan.verify_agy_history_vacant(store, env.runtime, owner)?;
                         return Ok(false);
                     }
                     plan.stop(
