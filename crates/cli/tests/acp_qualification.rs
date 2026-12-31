@@ -2160,12 +2160,15 @@ fn acp_qualification_pending_permissions_allow_once_deny_no_escalation() {
         },
     );
 
-    // Explicit safe recovery after outcome_unknown:
+    // Explicit safe recovery after post-write EOF `outcome_unknown`:
     // - GET /permissions is empty (no blind retry)
     // - POST /interrupt returns 409 no_active_turn (Turn 3 is no longer active)
     // - Queued follow-up Turn 4 stays pending (prompt_count stays 3) and cancels cleanly via DELETE
     // - POST /restart reattaches cleanly to the exact persisted session via session/resume (never
-    //   session/new), and POST /decommission teardown stops the resumed session cleanly.
+    //   session/new), while keeping the unconfirmed EOF head fenced as `[unconfirmed, pending]`
+    //   with zero blind retries or unsafe unblocking
+    // - Explicit safe recovery for an inconclusive unconfirmed EOF head is POST /decommission
+    //   (`{"mode": "teardown"}`), retrying strictly on transient `409 acp_queue_busy`.
     fx.update_control(json!({
         "session_id": session_uuid,
         "prompt_mode": "normal",
@@ -2241,17 +2244,66 @@ fn acp_qualification_pending_permissions_allow_once_deny_no_escalation() {
     );
     assert_eq!(post_restart_mock["prompt_count"], 3);
 
-    let teardown = check(
+    // Enqueue a new follow-up behind the unconfirmed EOF head and drive the queue: the fresh
+    // resumed driver does NOT hold the prior delivery fence, so the queue MUST remain safely
+    // fenced as `["unconfirmed", "pending"]` with zero blind retries and zero `session/load`.
+    let post_restart_prompt = check(
         fx.owner_request(
             "POST",
-            &format!("{SESSIONS}/{hosted_id}/decommission"),
-            Some(json!({"mode": "teardown"})),
+            &format!("{SESSIONS}/{hosted_id}/prompt"),
+            Some(json!({"prompt": "Post-restart turn behind unconfirmed EOF head"})),
         ),
         200,
     );
+    assert!(post_restart_prompt["prompt_id"].as_str().is_some());
+    drain_ready_session_queues(fx.state());
+    let post_restart_queue = check(
+        fx.owner_request("GET", &format!("{SESSIONS}/{hosted_id}/queue"), None),
+        200,
+    );
+    assert_eq!(post_restart_queue["is_busy"], true);
+    assert_eq!(post_restart_queue["in_flight_unconfirmed"], true);
+    let delivery_states: Vec<&str> = post_restart_queue["queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["delivery_state"].as_str().unwrap())
+        .collect();
+    assert_eq!(delivery_states, vec!["unconfirmed", "pending"]);
+    let post_drain_mock = fx.mock_state();
+    assert_eq!(post_drain_mock["prompt_count"], 3);
+    assert_eq!(post_drain_mock["session_resume_count"], 1);
+    assert_eq!(post_drain_mock["session_load_count"], 0);
+
+    // Explicit safe recovery for an inconclusive unconfirmed EOF head: teardown cleanly via
+    // `POST /decommission`, retrying strictly on transient `409 acp_queue_busy`.
+    let mut teardown = None;
+    wait_until(
+        Duration::from_secs(5),
+        "POST /decommission teardown succeeds once background queue drain claim releases",
+        || {
+            let resp = fx.owner_request(
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/decommission"),
+                Some(json!({"mode": "teardown"})),
+            );
+            let body = resp.json_value().unwrap();
+            if resp.status == 409 && body["code"] == "acp_queue_busy" {
+                return false;
+            }
+            assert_eq!(resp.status, 200, "{body:?}");
+            teardown = Some(body);
+            true
+        },
+    );
+    let teardown = teardown.expect("teardown succeeded with 200 response");
     assert_eq!(teardown["status"], "decommissioned");
     assert_eq!(teardown["runtime_stopped"], true);
     assert_eq!(teardown["unregistered"], true);
+    let final_mock = fx.mock_state();
+    assert_eq!(final_mock["prompt_count"], 3);
+    assert_eq!(final_mock["session_resume_count"], 1);
+    assert_eq!(final_mock["session_load_count"], 0);
 }
 
 // ===========================================================================

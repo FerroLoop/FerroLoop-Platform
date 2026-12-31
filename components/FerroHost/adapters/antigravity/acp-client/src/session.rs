@@ -805,6 +805,7 @@ pub(crate) struct SessionState {
     pub(crate) tracked_permissions: Vec<TrackedPermission>,
     pub(crate) transmitting_permission: Option<TransmittingPermission>,
     pub(crate) in_flight_permissions: HashMap<RpcId, InFlightPermissionResponse>,
+    pub(crate) uncertain_permission_fence_ids: HashSet<RpcId>,
     pub(crate) active_permission_responders: Vec<ActivePermissionResponder>,
     pub(crate) unresolved_permission_scopes: HashMap<RpcId, PermissionTurnScope>,
     pub(crate) seen_turn_permission_ids: BTreeMap<PermissionTurnScope, BTreeSet<String>>,
@@ -863,6 +864,7 @@ impl SessionState {
             tracked_permissions: Vec::new(),
             transmitting_permission: None,
             in_flight_permissions: HashMap::new(),
+            uncertain_permission_fence_ids: HashSet::new(),
             active_permission_responders: Vec::new(),
             unresolved_permission_scopes: HashMap::new(),
             seen_turn_permission_ids: BTreeMap::new(),
@@ -937,8 +939,9 @@ impl SessionState {
     pub(crate) fn prune_unresolved_permission_scopes(&mut self) {
         if let Some(tracker) = self.tracker.as_ref() {
             let pending = tracker.pending_permissions();
+            let uncertain = &self.uncertain_permission_fence_ids;
             self.unresolved_permission_scopes
-                .retain(|rpc_id, _| pending.contains_key(rpc_id));
+                .retain(|rpc_id, _| pending.contains_key(rpc_id) || uncertain.contains(rpc_id));
         } else {
             self.unresolved_permission_scopes.clear();
         }
@@ -1208,6 +1211,47 @@ impl SessionState {
             }
         }
         self.prune_unresolved_permission_scopes();
+    }
+
+    /// Retain a strictly non-actionable uncertainty hold when an unrequested
+    /// `PromptResult(Cancelled)` (no operator `TurnInterrupt::interrupt` in progress) arrives
+    /// before local post-write publication `P` could prove causality for an armed or unconfirmed
+    /// permission response (`WERP` / `WEPR` schedules).
+    fn retain_uncertain_s5_permissions_on_cancel(
+        &mut self,
+        prompt_rpc_id: &RpcId,
+        received_at_publish_seq: u64,
+    ) {
+        if self.cancel_in_progress > 0 {
+            return;
+        }
+        if let Some(tx) = self.transmitting_permission.as_ref()
+            && tx
+                .prompt_rpc_id
+                .as_ref()
+                .is_none_or(|pid| pid == prompt_rpc_id)
+        {
+            let pub_seq = tx.published_seq.load(Ordering::Acquire);
+            if pub_seq == 0
+                || received_at_publish_seq < pub_seq
+                || tx.unprovable_receive_order.load(Ordering::Acquire)
+            {
+                self.uncertain_permission_fence_ids
+                    .insert(tx.rpc_id.clone());
+            }
+        }
+        for (rpc_id, in_flight) in &self.in_flight_permissions {
+            if !in_flight.confirmed
+                && in_flight
+                    .prompt_rpc_id
+                    .as_ref()
+                    .is_none_or(|pid| pid == prompt_rpc_id)
+                && (received_at_publish_seq < in_flight.published_seq
+                    || in_flight.unprovable_receive_order)
+            {
+                self.uncertain_permission_fence_ids.insert(rpc_id.clone());
+            }
+        }
     }
 
     /// Cancel and retire all tracked and in-flight permissions bound to `prompt_rpc_id` (plus
@@ -3415,6 +3459,10 @@ fn handle_incoming_message(
                             let _ = tracker.on_prompt_result(&id, prompt_result.clone());
                         }
                         if cancelled {
+                            state.retain_uncertain_s5_permissions_on_cancel(
+                                &id,
+                                received_at_publish_seq,
+                            );
                             state.tracked_permissions.clear();
                             state.in_flight_permissions.clear();
                             state.prune_unresolved_permission_scopes();
@@ -3467,6 +3515,10 @@ fn handle_incoming_message(
                             state.record_prompt_result_usage(usage);
                         }
                         if prompt_result.stop_reason == AcpStopReason::Cancelled {
+                            state.retain_uncertain_s5_permissions_on_cancel(
+                                &id,
+                                received_at_publish_seq,
+                            );
                             state.cancel_permissions_for_prompt(&id);
                         } else {
                             state.latch_sole_in_flight_permission_confirmation(
@@ -3770,6 +3822,10 @@ fn handle_incoming_message(
                     .keys()
                     .any(|k| *k == id || k.to_string() == request_id_str)
                 || state
+                    .uncertain_permission_fence_ids
+                    .iter()
+                    .any(|k| *k == id || k.to_string() == request_id_str)
+                || state
                     .active_permission_responders
                     .iter()
                     .any(|r| r.rpc_id == id || r.request_id == request_id_str)
@@ -3947,7 +4003,11 @@ fn is_live_permission_scope(
     state
         .unresolved_permission_scopes
         .iter()
-        .any(|(rpc_id, unresolved_scope)| unresolved_scope == scope && pending.contains_key(rpc_id))
+        .any(|(rpc_id, unresolved_scope)| {
+            unresolved_scope == scope
+                && (pending.contains_key(rpc_id)
+                    || state.uncertain_permission_fence_ids.contains(rpc_id))
+        })
 }
 
 fn status_confirms_permission_decision(
@@ -4708,6 +4768,19 @@ impl AcpSession {
             if guard.cancel_in_progress > 0 {
                 return Err(TurnDeliveryOutcome::Rejected {
                     reason: "ACP session cancellation is currently in progress".to_owned(),
+                });
+            }
+            if !alive {
+                return Err(TurnDeliveryOutcome::Rejected {
+                    reason: "ACP session process has exited".to_owned(),
+                });
+            }
+            if guard.transmitting_permission.is_some()
+                || !guard.in_flight_permissions.is_empty()
+                || !guard.uncertain_permission_fence_ids.is_empty()
+            {
+                return Err(TurnDeliveryOutcome::Rejected {
+                    reason: "ACP session is fenced after an unconfirmed permission decision; inspect tool side effects and recover explicitly via session restart or teardown".to_owned(),
                 });
             }
             if !tracker.can_accept_prompt(alive) || !guard.timed_out_prompt_rpcs.is_empty() {

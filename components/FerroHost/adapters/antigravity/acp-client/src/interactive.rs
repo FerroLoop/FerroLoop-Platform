@@ -119,7 +119,12 @@ impl SessionObserver for AcpSession {
         let Some(tracker) = guard.tracker.as_ref() else {
             return Ok(AdapterReadiness::Starting);
         };
-        if !guard.timed_out_prompt_rpcs.is_empty() || guard.cancel_in_progress > 0 {
+        if !guard.timed_out_prompt_rpcs.is_empty()
+            || guard.cancel_in_progress > 0
+            || guard.transmitting_permission.is_some()
+            || !guard.in_flight_permissions.is_empty()
+            || !guard.uncertain_permission_fence_ids.is_empty()
+        {
             return Ok(AdapterReadiness::Busy);
         }
         Ok(tracker.readiness(alive))
@@ -641,17 +646,19 @@ impl PermissionResponder for AcpSession {
                     .is_some_and(|tx| Arc::ptr_eq(&tx.published_seq, &published_seq))
                 {
                     guard.transmitting_permission = None;
-                    if !err.partial_bytes_written
-                        && published_seq.load(Ordering::Acquire) == 0
-                        && !guard
+                    if !err.partial_bytes_written && published_seq.load(Ordering::Acquire) == 0 {
+                        let removed_uncertain =
+                            guard.uncertain_permission_fence_ids.remove(&rpc_id);
+                        let still_tracked = guard
                             .tracked_permissions
                             .iter()
-                            .any(|entry| entry.rpc_id == rpc_id)
-                    {
-                        if let Some(tracker) = guard.tracker.as_mut() {
+                            .any(|entry| entry.rpc_id == rpc_id);
+                        if !still_tracked && let Some(tracker) = guard.tracker.as_mut() {
                             let _ = tracker.on_permission_resolved(&rpc_id);
                         }
-                        guard.prune_unresolved_permission_scopes();
+                        if removed_uncertain || !still_tracked {
+                            guard.prune_unresolved_permission_scopes();
+                        }
                     }
                     cvar.notify_all();
                 }
@@ -676,11 +683,14 @@ impl PermissionResponder for AcpSession {
         loop {
             if guard.turn_cancelled_seq != cancelled_seq_before {
                 guard.in_flight_permissions.remove(&rpc_id);
+                let message = if guard.uncertain_permission_fence_ids.contains(&rpc_id) {
+                    "permission decision was written, but an unrequested turn cancellation arrived before local post-write publication could prove causality; inspect tool side effects and recover explicitly via session restart or teardown (do not blindly retry)"
+                } else {
+                    "active turn was cancelled before permission decision progress was confirmed"
+                };
                 return TurnDeliveryOutcome::OutcomeUnknown {
                     stage: "session/request_permission".to_owned(),
-                    message:
-                        "active turn was cancelled before permission decision progress was confirmed"
-                            .to_owned(),
+                    message: message.to_owned(),
                 };
             }
             match guard.in_flight_permissions.get(&rpc_id) {
