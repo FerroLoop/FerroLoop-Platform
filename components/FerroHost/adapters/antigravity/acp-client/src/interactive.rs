@@ -2,12 +2,13 @@
 //! [`AcpSession`]: `SessionObserver`, `TurnDelivery`, `TurnReconciliation`, `TurnInterrupt`,
 //! and `PermissionResponder`.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use ferrohost_antigravity_acp_protocol::{
-    AcpStopReason, encode_permission_cancelled, encode_permission_selected, encode_session_cancel,
+    AcpStopReason, RpcId, encode_permission_cancelled, encode_permission_selected,
+    encode_session_cancel,
 };
 use ferrohost_contracts::interactive::{
     PermissionDecision, PermissionResponder, PermissionResponse, SessionObserver, TurnDelivery,
@@ -18,7 +19,7 @@ use ferrohost_contracts::{
 };
 
 use crate::session::{
-    AcpSession, InFlightPermissionResponse, PromptCompletion, SessionState, VENDOR_ID,
+    AcpSession, PromptCompletion, SessionState, TransmittingPermission, VENDOR_ID,
 };
 
 struct CancelInProgressGuard {
@@ -31,6 +32,36 @@ impl Drop for CancelInProgressGuard {
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.cancel_in_progress = guard.cancel_in_progress.saturating_sub(1);
         cvar.notify_all();
+    }
+}
+
+struct TransmittingPermissionGuard {
+    state: Arc<(Mutex<SessionState>, Condvar)>,
+    rpc_id: RpcId,
+    active: bool,
+}
+
+impl TransmittingPermissionGuard {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TransmittingPermissionGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .transmitting_permission
+            .as_ref()
+            .is_some_and(|tx| tx.rpc_id == self.rpc_id)
+        {
+            guard.transmitting_permission = None;
+            cvar.notify_all();
+        }
     }
 }
 
@@ -405,9 +436,9 @@ impl PermissionResponder for AcpSession {
         };
 
         let decision = response.decision();
-        let (frame, rpc_id, tool_call_id, prompt_rpc_id, turn_id, cancelled_seq_before) = {
+        let (frame, rpc_id, turn_id, cancelled_seq_before, full_line_written, mut tx_guard) = {
             let (lock, _) = &*self.conn.state;
-            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             if !self.conn.is_alive(&guard) {
                 return TurnDeliveryOutcome::Rejected {
                     reason: "ACP session process has exited".to_owned(),
@@ -477,59 +508,73 @@ impl PermissionResponder for AcpSession {
                     };
                 }
             };
+            let cancelled_seq_before = guard.turn_cancelled_seq;
+            let full_line_written = Arc::new(AtomicBool::new(false));
+            // Keep `tracked_permissions` untouched until the complete NDJSON line including `'\n'`
+            // has been written so zero-byte write failures leave the live permission unconsumed,
+            // while installing `transmitting_permission` so `reader_loop` can promote it
+            // immediately upon observing `full_line_written` even before `after_write()` runs.
+            guard.transmitting_permission = Some(TransmittingPermission {
+                rpc_id: rpc_id.clone(),
+                tool_call_id,
+                prompt_rpc_id,
+                decision,
+                cancelled_seq_before,
+                full_line_written: Arc::clone(&full_line_written),
+                settled_before_write: false,
+            });
+            let tx_guard = TransmittingPermissionGuard {
+                state: Arc::clone(&self.conn.state),
+                rpc_id: rpc_id.clone(),
+                active: true,
+            };
             (
                 frame,
                 rpc_id,
-                tool_call_id,
-                prompt_rpc_id,
                 turn_id,
-                guard.turn_cancelled_seq,
+                cancelled_seq_before,
+                full_line_written,
+                tx_guard,
             )
         };
 
-        // Do NOT remove `tracked_permissions` or arm `in_flight_permissions` before payload bytes
-        // are actually written by `writer.write(...)`: a zero-byte write failure leaves the live
-        // permission unconsumed, and any pre-transmission progress or `end_turn` cannot falsely
-        // confirm an unsent decision.
-        let mut turn_completed_before_arm = false;
         let write_result = lease.write_frame_until_with_after_write(
             &frame,
             &*self.conn.control,
             "session/request_permission",
             Some(deadline),
+            Some(&*full_line_written),
             || {
+                #[cfg(test)]
+                crate::session::test_hooks::maybe_pause_after_full_line_before_arm(
+                    self.conn.conn_id,
+                    &rpc_id,
+                );
                 let (lock, _) = &*self.conn.state;
                 let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(pos) = guard
-                    .tracked_permissions
-                    .iter()
-                    .position(|entry| entry.rpc_id == rpc_id)
-                {
-                    guard.tracked_permissions.remove(pos);
-                }
-                turn_completed_before_arm = prompt_rpc_id
-                    .as_ref()
-                    .is_some_and(|pid| guard.server_settled_prompt_rpcs.contains(pid));
-                guard.in_flight_permissions.insert(
-                    rpc_id.clone(),
-                    InFlightPermissionResponse {
-                        tool_call_id,
-                        prompt_rpc_id,
-                        decision,
-                        confirmed: false,
-                    },
-                );
+                guard.promote_transmitting_permission_if_written();
+                tx_guard.disarm();
             },
         );
         drop(lease);
 
         if let Err(err) = write_result {
-            if err.partial_bytes_written {
+            {
+                let (lock, _) = &*self.conn.state;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if guard
+                    .transmitting_permission
+                    .as_ref()
+                    .is_some_and(|tx| tx.rpc_id == rpc_id)
                 {
-                    let (lock, _) = &*self.conn.state;
-                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.transmitting_permission = None;
+                }
+                if err.partial_bytes_written {
                     guard.in_flight_permissions.remove(&rpc_id);
                 }
+            }
+            tx_guard.disarm();
+            if err.partial_bytes_written {
                 self.conn.shutdown_with_grace(Duration::ZERO);
             }
             return TurnDeliveryOutcome::OutcomeUnknown {
@@ -551,6 +596,14 @@ impl PermissionResponder for AcpSession {
                 };
             }
             match guard.in_flight_permissions.get(&rpc_id) {
+                Some(in_flight) if in_flight.settled_before_write => {
+                    guard.in_flight_permissions.remove(&rpc_id);
+                    return TurnDeliveryOutcome::OutcomeUnknown {
+                        stage: "session/request_permission".to_owned(),
+                        message: "active turn completed before permission decision was transmitted"
+                            .to_owned(),
+                    };
+                }
                 Some(in_flight) if in_flight.confirmed => {
                     guard.in_flight_permissions.remove(&rpc_id);
                     if let Some(tracker) = guard.tracker.as_mut() {
@@ -570,14 +623,6 @@ impl PermissionResponder for AcpSession {
                     };
                 }
                 Some(_) => {}
-            }
-            if turn_completed_before_arm {
-                guard.in_flight_permissions.remove(&rpc_id);
-                return TurnDeliveryOutcome::OutcomeUnknown {
-                    stage: "session/request_permission".to_owned(),
-                    message: "active turn completed before permission decision was transmitted"
-                        .to_owned(),
-                };
             }
             if guard.reader_closed {
                 guard.in_flight_permissions.remove(&rpc_id);

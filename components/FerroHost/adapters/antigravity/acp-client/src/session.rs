@@ -330,7 +330,7 @@ impl WriterLease<'_> {
         stage: &'static str,
         deadline: Option<Instant>,
     ) -> Result<(), WriteFrameError> {
-        self.write_frame_until_with_after_write(frame, control, stage, deadline, || {})
+        self.write_frame_until_with_after_write(frame, control, stage, deadline, None, || {})
     }
 
     pub(crate) fn write_frame_until_with_after_write<F>(
@@ -339,19 +339,29 @@ impl WriterLease<'_> {
         control: &dyn AcpProcessControl,
         stage: &'static str,
         deadline: Option<Instant>,
+        full_line_written: Option<&AtomicBool>,
         after_write: F,
     ) -> Result<(), WriteFrameError>
     where
         F: FnOnce(),
     {
         // Assemble the complete NDJSON line (`frame + "\n"`) and write every byte (including the
-        // trailing `'\n'` terminator) BEFORE invoking `after_write()` and strictly BEFORE calling
-        // `writer.flush()`. That guarantees zero-byte failures and stalls before `'\n'` never arm
-        // permission confirmation, while `after_write()` runs before any flush-time pause or error.
+        // trailing `'\n'` terminator) BEFORE publishing `full_line_written`, BEFORE invoking
+        // `after_write()`, and strictly BEFORE calling `writer.flush()`. That guarantees zero-byte
+        // failures and stalls before `'\n'` never arm permission confirmation, while
+        // `reader_loop` can safely promote the transmitting permission once the full line has been
+        // written even if the server replies before `after_write()` acquires `SessionState`.
         let mut payload = Vec::with_capacity(frame.len().saturating_add(1));
         payload.extend_from_slice(frame.as_bytes());
         payload.push(b'\n');
-        self.write_payload_until_with_after_write(&payload, control, stage, deadline, after_write)
+        self.write_payload_until_with_after_write(
+            &payload,
+            control,
+            stage,
+            deadline,
+            full_line_written,
+            after_write,
+        )
     }
 
     pub(crate) fn write_frames_until(
@@ -367,7 +377,7 @@ impl WriterLease<'_> {
             payload.extend_from_slice(frame.as_bytes());
             payload.push(b'\n');
         }
-        self.write_payload_until_with_after_write(&payload, control, stage, deadline, || {})
+        self.write_payload_until_with_after_write(&payload, control, stage, deadline, None, || {})
     }
 
     fn retire_stream(&mut self) {
@@ -381,6 +391,7 @@ impl WriterLease<'_> {
         bytes: &[u8],
         stage: &'static str,
         started: Instant,
+        full_line_written: Option<&AtomicBool>,
     ) -> Result<bool, WriteFrameError> {
         let mut written = 0usize;
         while written < bytes.len() {
@@ -393,7 +404,14 @@ impl WriterLease<'_> {
                         partial_bytes_written: written > 0,
                     });
                 }
-                Ok(n) => written += n,
+                Ok(n) => {
+                    written += n;
+                    if written >= bytes.len()
+                        && let Some(flag) = full_line_written
+                    {
+                        flag.store(true, Ordering::Release);
+                    }
+                }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) if err.kind() == io::ErrorKind::TimedOut => {
                     let timeout_ms =
@@ -425,6 +443,7 @@ impl WriterLease<'_> {
         control: &dyn AcpProcessControl,
         stage: &'static str,
         deadline: Option<Instant>,
+        full_line_written: Option<&AtomicBool>,
         after_write: F,
     ) -> Result<(), WriteFrameError>
     where
@@ -461,6 +480,7 @@ impl WriterLease<'_> {
             payload,
             stage,
             started,
+            full_line_written,
         ) {
             Ok(any_written) => any_written,
             Err(err) => {
@@ -470,6 +490,11 @@ impl WriterLease<'_> {
                 return Err(err);
             }
         };
+
+        #[cfg(test)]
+        if full_line_written.is_some() {
+            control.on_permission_full_line_published();
+        }
 
         after_write();
 
@@ -554,11 +579,23 @@ pub(crate) struct TrackedPermission {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct TransmittingPermission {
+    pub(crate) rpc_id: RpcId,
+    pub(crate) tool_call_id: String,
+    pub(crate) prompt_rpc_id: Option<RpcId>,
+    pub(crate) decision: PermissionDecision,
+    pub(crate) cancelled_seq_before: u64,
+    pub(crate) full_line_written: Arc<AtomicBool>,
+    pub(crate) settled_before_write: bool,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct InFlightPermissionResponse {
     pub(crate) tool_call_id: String,
     pub(crate) prompt_rpc_id: Option<RpcId>,
     pub(crate) decision: PermissionDecision,
     pub(crate) confirmed: bool,
+    pub(crate) settled_before_write: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -660,6 +697,7 @@ pub(crate) struct SessionState {
     server_settled_prompt_order: VecDeque<RpcId>,
     pub(crate) timed_out_prompt_rpcs: HashSet<RpcId>,
     pub(crate) tracked_permissions: Vec<TrackedPermission>,
+    pub(crate) transmitting_permission: Option<TransmittingPermission>,
     pub(crate) in_flight_permissions: HashMap<RpcId, InFlightPermissionResponse>,
     pub(crate) turn_cancelled_seq: u64,
     pub(crate) cancel_in_progress: usize,
@@ -706,6 +744,7 @@ impl SessionState {
             server_settled_prompt_order: VecDeque::new(),
             timed_out_prompt_rpcs: HashSet::new(),
             tracked_permissions: Vec::new(),
+            transmitting_permission: None,
             in_flight_permissions: HashMap::new(),
             turn_cancelled_seq: 0,
             cancel_in_progress: 0,
@@ -802,6 +841,12 @@ impl SessionState {
     }
 
     fn record_server_settled_prompt(&mut self, rpc_id: RpcId) {
+        if let Some(tx) = self.transmitting_permission.as_mut()
+            && tx.prompt_rpc_id.as_ref() == Some(&rpc_id)
+            && !tx.full_line_written.load(Ordering::Acquire)
+        {
+            tx.settled_before_write = true;
+        }
         if self.server_settled_prompt_rpcs.insert(rpc_id.clone()) {
             while self.server_settled_prompt_order.len() >= MAX_COMPLETED_PROMPTS {
                 if let Some(evicted) = self.server_settled_prompt_order.pop_front() {
@@ -810,6 +855,42 @@ impl SessionState {
             }
             self.server_settled_prompt_order.push_back(rpc_id);
         }
+    }
+
+    pub(crate) fn promote_transmitting_permission_if_written(&mut self) {
+        if !self
+            .transmitting_permission
+            .as_ref()
+            .is_some_and(|tx| tx.full_line_written.load(Ordering::Acquire))
+        {
+            return;
+        }
+        let Some(tx) = self.transmitting_permission.take() else {
+            return;
+        };
+        if let Some(pos) = self
+            .tracked_permissions
+            .iter()
+            .position(|entry| entry.rpc_id == tx.rpc_id)
+        {
+            self.tracked_permissions.remove(pos);
+        }
+        let settled_before_write = tx.settled_before_write
+            || tx
+                .prompt_rpc_id
+                .as_ref()
+                .is_some_and(|pid| self.server_settled_prompt_rpcs.contains(pid))
+            || self.turn_cancelled_seq != tx.cancelled_seq_before;
+        self.in_flight_permissions.insert(
+            tx.rpc_id,
+            InFlightPermissionResponse {
+                tool_call_id: tx.tool_call_id,
+                prompt_rpc_id: tx.prompt_rpc_id,
+                decision: tx.decision,
+                confirmed: false,
+                settled_before_write,
+            },
+        );
     }
 
     /// Retire any unanswered `tracked_permissions` bound to `prompt_rpc_id`, removing them from
@@ -891,6 +972,7 @@ impl SessionState {
             sole_rpc_id.clone()
         };
         if let Some(in_flight) = self.in_flight_permissions.get_mut(&sole_rpc_id)
+            && !in_flight.settled_before_write
             && in_flight.tool_call_id == tool_call_id
             && status_confirms_permission_decision(in_flight.decision, status)
         {
@@ -916,7 +998,8 @@ impl SessionState {
             return;
         }
         for (rpc_id, in_flight) in &mut self.in_flight_permissions {
-            if pending.contains_key(rpc_id)
+            if !in_flight.settled_before_write
+                && pending.contains_key(rpc_id)
                 && (!deny_only || in_flight.decision == PermissionDecision::Deny)
             {
                 in_flight.confirmed = true;
@@ -2005,6 +2088,7 @@ fn is_params_relevant_to_bound_session(state: &SessionState, params: &Value) -> 
 }
 
 fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
+    state.promote_transmitting_permission_if_written();
     match msg {
         IncomingMessage::Response { id, result } => {
             if state.open_rpc_id.as_ref() == Some(&id) {
@@ -2064,6 +2148,9 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                             );
                         }
                         state.retire_unanswered_permissions_for_prompt(&id);
+                        state.in_flight_permissions.retain(|_, inf| {
+                            inf.confirmed || inf.prompt_rpc_id.as_ref() != Some(&id)
+                        });
                         state.record_completed_prompt(
                             id,
                             PromptCompletion::OutcomeUnknown {
@@ -2094,6 +2181,9 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                     }
                     Err(_) => {
                         state.retire_unanswered_permissions_for_prompt(&id);
+                        state.in_flight_permissions.retain(|_, inf| {
+                            inf.confirmed || inf.prompt_rpc_id.as_ref() != Some(&id)
+                        });
                     }
                 }
             }
@@ -3572,5 +3662,105 @@ fn normalize_timeout_err(err: AcpClientError, timeout: Duration) -> AcpClientErr
             timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
         },
         other => other,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    use std::time::Duration;
+
+    use ferrohost_antigravity_acp_protocol::RpcId;
+
+    const MAX_PAUSE_WAIT: Duration = Duration::from_secs(5);
+
+    struct GateState {
+        paused: bool,
+        released: bool,
+    }
+
+    struct GateInner {
+        state: Mutex<GateState>,
+        cvar: Condvar,
+    }
+
+    type GateRegistry = Mutex<HashMap<(u64, RpcId), Arc<GateInner>>>;
+
+    fn registry() -> &'static GateRegistry {
+        static REGISTRY: OnceLock<GateRegistry> = OnceLock::new();
+        REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(crate) struct AfterFullLineBeforeArmGate {
+        key: (u64, RpcId),
+        inner: Arc<GateInner>,
+    }
+
+    impl AfterFullLineBeforeArmGate {
+        pub(crate) fn wait_until_paused(&self, timeout: Duration) -> bool {
+            let guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = self
+                .inner
+                .cvar
+                .wait_timeout_while(guard, timeout, |st| !st.paused && !st.released)
+                .unwrap_or_else(|e| e.into_inner());
+            guard.paused
+        }
+
+        pub(crate) fn release(&self) {
+            {
+                let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+                if reg
+                    .get(&self.key)
+                    .is_some_and(|existing| Arc::ptr_eq(existing, &self.inner))
+                {
+                    reg.remove(&self.key);
+                }
+            }
+            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.released = true;
+            self.inner.cvar.notify_all();
+        }
+    }
+
+    impl Drop for AfterFullLineBeforeArmGate {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    pub(crate) fn arm_after_full_line_before_arm_gate(
+        conn_id: u64,
+        rpc_id: RpcId,
+    ) -> AfterFullLineBeforeArmGate {
+        let inner = Arc::new(GateInner {
+            state: Mutex::new(GateState {
+                paused: false,
+                released: false,
+            }),
+            cvar: Condvar::new(),
+        });
+        let key = (conn_id, rpc_id);
+        registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), Arc::clone(&inner));
+        AfterFullLineBeforeArmGate { key, inner }
+    }
+
+    pub(crate) fn maybe_pause_after_full_line_before_arm(conn_id: u64, rpc_id: &RpcId) {
+        let gate = {
+            let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+            reg.remove(&(conn_id, rpc_id.clone()))
+        };
+        if let Some(gate) = gate {
+            let mut guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.paused = true;
+            gate.cvar.notify_all();
+            let _ = gate
+                .cvar
+                .wait_timeout_while(guard, MAX_PAUSE_WAIT, |st| !st.released);
+        }
     }
 }

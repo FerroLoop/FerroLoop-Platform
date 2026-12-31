@@ -434,6 +434,11 @@ pub trait AcpProcessControl: fmt::Debug + Send + Sync {
     /// Signal any in-progress non-blocking write on this transport to abort promptly.
     fn abort_writes(&self) {}
 
+    /// Test-only one-way notification fired after `WriterLease` publishes `full_line_written`
+    /// for a complete permission response line (strictly before `after_write`).
+    #[cfg(test)]
+    fn on_permission_full_line_published(&self) {}
+
     /// Gracefully shut down and reap the underlying process (idempotent).
     fn shutdown(&self, grace: Duration);
 }
