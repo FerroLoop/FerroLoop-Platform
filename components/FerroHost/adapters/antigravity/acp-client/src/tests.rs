@@ -27,15 +27,19 @@ use crate::fake_server::{
     spawn_fake_server, spawn_fake_server_with_flush_gate, standard_initialize_result,
     standard_permission_options,
 };
-use crate::process::AcpLaunchConfig;
+use crate::process::{AcpLaunchConfig, test_abs_path};
 use crate::session::{AcpResumeMode, AcpSession};
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 
 fn assert_send_sync<T: Send + Sync>() {}
 
+fn test_repo_cwd() -> String {
+    test_abs_path("work/repo")
+}
+
 fn launch_cfg() -> AcpLaunchConfig {
-    AcpLaunchConfig::new("/work/repo")
+    AcpLaunchConfig::new(test_repo_cwd())
 }
 
 fn binding_seed() -> AdapterIdentityBinding {
@@ -434,13 +438,14 @@ fn model_specific_settings_live_switching_and_non_escalation() {
         );
 
         // 5. list_sessions & close_session
+        let expected_cwd = test_repo_cwd();
         let req5 = s.expect_method("session/list");
-        assert_eq!(req5["params"]["cwd"], "/work/repo");
+        assert_eq!(req5["params"]["cwd"], expected_cwd);
         s.send_result(
             &req5["id"],
             json!({
                 "sessions": [
-                    { "sessionId": TEST_SESSION_ID, "cwd": "/work/repo", "title": "Main" }
+                    { "sessionId": TEST_SESSION_ID, "cwd": expected_cwd, "title": "Main" }
                 ]
             }),
         );
@@ -511,7 +516,8 @@ fn model_specific_settings_live_switching_and_non_escalation() {
     );
 
     // list_sessions and close_session work cleanly.
-    let listed = session.list_sessions(Some("/work/repo"), TIMEOUT).unwrap();
+    let expected_cwd = test_repo_cwd();
+    let listed = session.list_sessions(Some(&expected_cwd), TIMEOUT).unwrap();
     assert_eq!(listed.sessions.len(), 1);
     assert_eq!(listed.sessions[0].session_id.as_str(), TEST_SESSION_ID);
 
@@ -1902,7 +1908,8 @@ fn interrupt_with_pending_permission_non_cancelled_end_turn_does_not_wedge_readi
     drop(session);
     server.join();
 
-    // Also verify RPC error during cancel with a pending permission does not wedge readiness.
+    // Also verify RPC error during cancel with a pending permission clears pending permissions
+    // (no permission wedge) while preserving the execution-evidence fence until reconciled.
     {
         let (transport, server) = spawn_fake_server(|s| {
             s.handle_standard_initialize();
@@ -1941,11 +1948,16 @@ fn interrupt_with_pending_permission_non_cancelled_end_turn_does_not_wedge_readi
             None,
             TIMEOUT,
         )
-        .unwrap();
+        .unwrap()
+        .with_reconcile_loader(StaticReplayLoader::ok(vec![user_chunk_update(
+            TEST_SESSION_ID,
+            "work",
+            Some("turn-int-err"),
+            Some("req-int-err"),
+        )]));
         let binding = session.binding().clone();
-        let turn1 = session
-            .start_turn(TurnRequest::new(&binding, "req-int-err").unwrap(), "work")
-            .unwrap();
+        let req1 = TurnRequest::new(&binding, "req-int-err").unwrap();
+        let turn1 = session.start_turn(req1, "work").unwrap();
         let _perm = session
             .wait_for_pending_permission(TIMEOUT)
             .expect("pending permission");
@@ -1954,7 +1966,17 @@ fn interrupt_with_pending_permission_non_cancelled_end_turn_does_not_wedge_readi
                 .interrupt(&binding, "turn-int-err", TIMEOUT)
                 .is_outcome_unknown()
         );
-        assert!(session.wait_for_turn(&turn1, TIMEOUT).is_rejected());
+        // Because live execution evidence arrived before `-32602`, the turn is OutcomeUnknown
+        // (fenced Busy), yet cancelled pending permissions are cleared cleanly so reconciling the
+        // fence restores ReadyIdle immediately!
+        assert!(session.wait_for_turn(&turn1, TIMEOUT).is_outcome_unknown());
+        assert!(session.pending_permissions().is_empty());
+        assert!(session.pending_acp_permissions().is_empty());
+        assert_eq!(
+            session.observe(&binding, TIMEOUT),
+            Ok(AdapterReadiness::Busy)
+        );
+        assert!(session.reconcile(req1, TIMEOUT).is_accepted());
         assert_eq!(
             session.observe(&binding, TIMEOUT),
             Ok(AdapterReadiness::ReadyIdle)
@@ -2374,7 +2396,7 @@ fn reconcile_wire_probe_uses_sanitized_read_only_config() {
 
     let mut cfg = launch_cfg();
     cfg.posture = ferrohost_antigravity_acp_protocol::AcpLaunchPosture::Bypass;
-    cfg.log_file = Some(std::path::PathBuf::from("/tmp/live-acp.log"));
+    cfg.log_file = Some(std::path::PathBuf::from(test_abs_path("tmp/live-acp.log")));
     cfg.mcp_servers = vec![json!({ "name": "live-mcp", "command": "mcp-tool" })];
     cfg.system_prompt_append = Some("Live system prompt".to_owned());
 
@@ -3424,4 +3446,736 @@ fn permission_deny_burst_agent_chunk_and_cancelled_turn_returns_outcome_unknown(
         drop(session);
         server.join();
     }
+}
+
+// ===========================================================================
+// 13. Jarvis PR #772 review regressions (all 14 reproduced cases) +
+//     receive-order config updates, mcp_http gating, and local InvalidArgument
+// ===========================================================================
+
+#[test]
+fn jarvis_772_handle_belongs_to_issuing_connection() {
+    let open = |sid: &'static str| {
+        let (transport, server) = spawn_fake_server(move |s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(sid);
+            let p = s.expect_method("session/prompt");
+            s.send_update(
+                sid,
+                json!({"sessionUpdate":"user_message_chunk","messageId":sid,"content":{"type":"text","text":"x"}}),
+                None,
+            );
+            s.send_result(&p["id"], json!({"stopReason":"end_turn"}));
+            while s.read_frame().is_some() {}
+        });
+        (
+            AcpSession::launch_with_transport(
+                launch_cfg(),
+                binding_seed(),
+                transport,
+                None,
+                TIMEOUT,
+            )
+            .unwrap(),
+            server,
+        )
+    };
+    let (a, sa) = open(TEST_SESSION_ID);
+    let (b, sb) = open(OTHER_SESSION_ID);
+    let h = a
+        .start_turn(TurnRequest::new(a.binding(), "req").unwrap(), "x")
+        .unwrap();
+    let k = b
+        .start_turn(TurnRequest::new(b.binding(), "req").unwrap(), "x")
+        .unwrap();
+    assert!(a.wait_for_turn(&h, TIMEOUT).is_accepted());
+    assert!(b.wait_for_turn(&k, TIMEOUT).is_accepted());
+    let wrong = b.wait_for_turn(&h, Duration::ZERO);
+    drop((a, b));
+    sa.join();
+    sb.join();
+    assert!(!wrong.is_accepted(), "foreign handle claimed {wrong:?}");
+}
+
+#[test]
+fn jarvis_772_repeat_wait_cannot_refence_after_reconciliation() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let p = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({"sessionUpdate":"user_message_chunk","messageId":"M","content":{"type":"text","text":"x"}}),
+            None,
+        );
+        if rx.recv_timeout(TIMEOUT).is_ok() {
+            s.send_result(&p["id"], json!({"stopReason":"end_turn"}));
+        }
+        if let Some(r) = s.read_frame() {
+            s.send_result(&r["id"], json!({"sessions":[]}));
+        }
+        while s.read_frame().is_some() {}
+    });
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap()
+            .with_reconcile_loader(StaticReplayLoader::ok(vec![user_chunk_update(
+                TEST_SESSION_ID,
+                "x",
+                Some("M"),
+                Some("R"),
+            )]));
+    let req = TurnRequest::new(session.binding(), "R").unwrap();
+    let h = session.start_turn(req, "x").unwrap();
+    assert_eq!(
+        session.wait_for_active_turn_id(TIMEOUT).as_deref(),
+        Some("M")
+    );
+    assert!(
+        session
+            .wait_for_turn(&h, Duration::from_millis(5))
+            .is_outcome_unknown()
+    );
+    assert!(session.reconcile(req, TIMEOUT).is_accepted());
+    tx.send(()).unwrap();
+    session.list_sessions(None, TIMEOUT).unwrap(); // reader has seen late reply
+    assert_eq!(
+        session.observe(session.binding(), TIMEOUT),
+        Ok(AdapterReadiness::ReadyIdle)
+    );
+    let _ = session.wait_for_turn(&h, Duration::ZERO);
+    let after = session.observe(session.binding(), TIMEOUT);
+    drop(session);
+    server.join();
+    assert_eq!(
+        after,
+        Ok(AdapterReadiness::ReadyIdle),
+        "repeat wait on settled handle re-installed the fence"
+    );
+}
+
+#[test]
+fn jarvis_772_plan_requires_matching_snapshot() {
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let r = s.expect_method("session/set_mode");
+        assert_eq!(r["params"]["modeId"], "plan");
+        let mut cfg = carbon_config_options();
+        cfg[2]["currentValue"] = json!("accept-edits");
+        s.send_result(&r["id"], json!({"configOptions":cfg}));
+        while s.read_frame().is_some() {}
+    });
+    let mut cfg = launch_cfg();
+    cfg.posture = crate::AcpLaunchPosture::Plan;
+    let result = AcpSession::launch_with_transport(cfg, binding_seed(), transport, None, TIMEOUT);
+    let actual = result
+        .as_ref()
+        .ok()
+        .map(|s| s.config().mode.map(|m| m.current_value));
+    let was_shutdown = server.control.was_shutdown();
+    drop(result);
+    server.join();
+    assert!(
+        actual.is_none(),
+        "Plan launch returned success with {actual:?}"
+    );
+    assert!(was_shutdown, "failed Plan launch must tear down child");
+}
+
+#[test]
+fn jarvis_772_lost_mode_reply_must_not_authorize_upgrade() {
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let m = s.expect_method("session/set_mode");
+        assert_eq!(m["params"]["modeId"], "plan"); // applied, reply lost
+        while let Some(next) = s.read_frame() {
+            s.send_result(&next["id"], json!({}));
+        }
+    });
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    assert!(
+        session
+            .set_mode("plan", false, Duration::from_millis(30))
+            .is_err()
+    );
+    let _ = session.set_mode("default", false, TIMEOUT);
+    drop(session);
+    let recorder = server.recorder.clone();
+    server.join();
+    let modes: Vec<_> = recorder
+        .snapshot()
+        .frames
+        .iter()
+        .filter_map(|f| f["params"]["modeId"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(modes, vec!["plan"]);
+}
+
+#[test]
+fn jarvis_772_advertised_axis_ids() {
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        let new = s.expect_method("session/new");
+        let mut cfg = carbon_config_options();
+        cfg[0]["id"] = json!("agy_model");
+        cfg[1]["id"] = json!("agy_effort");
+        s.send_result(
+            &new["id"],
+            json!({"sessionId":TEST_SESSION_ID,"configOptions":cfg}),
+        );
+        while let Some(r) = s.read_frame() {
+            s.send_result(&r["id"], json!({"configOptions":cfg}));
+        }
+    });
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let _ = session.set_model("gemini-4-carbon", TIMEOUT);
+    let _ = session.set_thought_level("medium", TIMEOUT);
+    drop(session);
+    let recorder = server.recorder.clone();
+    server.join();
+    let ids: Vec<_> = recorder
+        .snapshot()
+        .frames
+        .iter()
+        .filter_map(|f| f["params"]["configId"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(ids, vec!["agy_model", "agy_effort"]);
+}
+
+#[test]
+fn jarvis_772_user_evidence_beats_late_session_error() {
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let p = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({"sessionUpdate":"user_message_chunk","messageId":"M","content":{"type":"text","text":"x"}}),
+            Some(json!({"clientRequestId":"R"})),
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({"sessionUpdate":"tool_call","toolCallId":"T","status":"completed"}),
+            None,
+        );
+        s.send_error(&p["id"], ERR_SESSION_NOT_FOUND, "worker gone");
+        while s.read_frame().is_some() {}
+    });
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let result = session.deliver(
+        TurnRequest::new(session.binding(), "R").unwrap(),
+        "x",
+        TIMEOUT,
+    );
+    let after = session.observe(session.binding(), TIMEOUT);
+    drop(session);
+    server.join();
+    assert!(
+        result.is_outcome_unknown() && after == Ok(AdapterReadiness::Busy),
+        "got {result:?}, {after:?}"
+    );
+}
+
+#[test]
+fn jarvis_772_bad_tool_update_must_not_admit_next_turn() {
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let p = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({"sessionUpdate":"tool_call","toolCallId":"T","status":"in_progress","messageId":" "}),
+            None,
+        );
+        s.send_result(&p["id"], json!({"stopReason":"end_turn"}));
+        while s.read_frame().is_some() {}
+    });
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let _ = session.deliver(
+        TurnRequest::new(session.binding(), "R").unwrap(),
+        "x",
+        TIMEOUT,
+    );
+    let after = session.observe(session.binding(), TIMEOUT);
+    let next_attempt = session.deliver(
+        TurnRequest::new(session.binding(), "R2").unwrap(),
+        "y",
+        TIMEOUT,
+    );
+    drop(session);
+    server.join();
+    assert_ne!(after, Ok(AdapterReadiness::ReadyIdle));
+    assert!(next_attempt.is_rejected());
+}
+
+fn jarvis_pre_write_race(interrupt: bool) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (transport, server, gate) = spawn_fake_server_with_flush_gate(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let p = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({"sessionUpdate":"user_message_chunk","messageId":"M","content":{"type":"text","text":"x"}}),
+            None,
+        );
+        s.send_permission_request(
+            json!("P"),
+            TEST_SESSION_ID,
+            "TC",
+            standard_permission_options(),
+        );
+        let list = s.expect_method("session/list");
+        s.send_result(&list["id"], json!({"sessions":[]}));
+        if rx.recv_timeout(TIMEOUT).is_ok() {
+            // No cancel or permission response written yet. Server finished on its own.
+            s.send_result(&p["id"], json!({"stopReason":"end_turn"}));
+        }
+        while s.read_frame().is_some() {}
+    });
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let h = session
+        .start_turn(TurnRequest::new(session.binding(), "R").unwrap(), "x")
+        .unwrap();
+    let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+    let response = PendingPermission::new(req.clone())
+        .unwrap()
+        .decide(&req, PermissionDecision::AllowOnce)
+        .unwrap();
+    gate.arm_next_flush();
+    let outcome = thread::scope(|scope| {
+        let _guard = gate.release_on_drop();
+        let list = scope.spawn(|| session.list_sessions(None, TIMEOUT));
+        gate.wait_until_paused();
+        let reply = scope.spawn(|| {
+            if interrupt {
+                session.interrupt(session.binding(), "M", TIMEOUT)
+            } else {
+                session.respond(response, TIMEOUT)
+            }
+        });
+        let cutoff = std::time::Instant::now() + Duration::from_millis(200);
+        while !session.pending_permissions().is_empty() && std::time::Instant::now() < cutoff {
+            thread::sleep(Duration::from_millis(1));
+        }
+        tx.send(()).unwrap();
+        let result = session.wait_for_turn(&h, TIMEOUT);
+        let before = server.recorder.snapshot();
+        gate.release();
+        assert!(result.is_accepted());
+        assert_eq!(before.cancel_count, 0);
+        assert!(before.permission_responses.is_empty());
+        let _ = list.join().unwrap();
+        reply.join().unwrap()
+    });
+    drop(session);
+    let recorder = server.recorder.clone();
+    server.join();
+    if interrupt {
+        assert_eq!(
+            recorder.cancel_count(),
+            0,
+            "sent session/cancel for finished turn"
+        );
+    } else {
+        assert!(
+            !outcome.is_accepted(),
+            "no progress after decision, got {outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn jarvis_772_cancel_stale_at_write() {
+    jarvis_pre_write_race(true);
+}
+
+#[test]
+fn jarvis_772_no_confirmation_before_permission_sent() {
+    jarvis_pre_write_race(false);
+}
+
+#[cfg(unix)]
+fn jarvis_child(tmp: &std::path::Path, script: &str) -> AcpSession {
+    use std::os::unix::fs::PermissionsExt;
+    let path = tmp.join("fake.sh");
+    let sh = format!(
+        r#"#!/bin/sh
+IFS= read -r line || exit 1
+printf '%s\n' '{}'
+IFS= read -r line || exit 1
+printf '%s\n' '{}'
+{}
+"#,
+        json!({"jsonrpc":"2.0","id":1,"result":standard_initialize_result()}),
+        json!({"jsonrpc":"2.0","id":2,"result":{"sessionId":TEST_SESSION_ID,"configOptions":[]}}),
+        script
+    );
+    std::fs::write(&path, sh).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cfg = AcpLaunchConfig::new(tmp);
+    cfg.binary = path;
+    AcpSession::launch(cfg, binding_seed(), TIMEOUT).unwrap()
+}
+
+#[test]
+#[cfg(unix)]
+fn jarvis_772_blocked_pipe_deadline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = jarvis_child(tmp.path(), "exec sleep 0.85");
+    let text = "x".repeat(1024 * 1024);
+    let now = std::time::Instant::now();
+    let result = session.deliver(
+        TurnRequest::new(session.binding(), "R").unwrap(),
+        &text,
+        Duration::from_millis(100),
+    );
+    let elapsed = now.elapsed();
+    drop(session);
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "100 ms delivery took {elapsed:?}, got {result:?}"
+    );
+}
+
+#[test]
+fn jarvis_772_close_timeout_retires_child() {
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let _ = s.expect_method("session/close");
+        while s.read_frame().is_some() {}
+    });
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    assert!(session.close_session(Duration::from_millis(30)).is_err());
+    let status = session.observe(session.binding(), TIMEOUT);
+    let shutdown = server.control.was_shutdown();
+    drop(session);
+    server.join();
+    assert!(
+        shutdown && status == Ok(AdapterReadiness::Exited),
+        "after failed close shutdown={shutdown} status={status:?}"
+    );
+}
+
+#[derive(Debug)]
+struct JarvisPartialLoader(std::sync::atomic::AtomicBool);
+impl crate::ReconcileReplayLoader for JarvisPartialLoader {
+    fn load_replay(
+        &self,
+        _: &AcpLaunchConfig,
+        sid: &AcpSessionId,
+        _: Duration,
+    ) -> Result<Vec<AcpSessionUpdate>, AcpClientError> {
+        if self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Ok(vec![user_chunk_update(
+                TEST_SESSION_ID,
+                "x",
+                Some("M"),
+                Some("R"),
+            )]);
+        }
+        Ok(vec![AcpSessionUpdate {
+            session_id: sid.clone(),
+            message_id: None,
+            client_request_id: None,
+            kind: AcpSessionUpdateKind::ToolCall(crate::AcpToolCall {
+                tool_call_id: "T".to_owned(),
+                kind: None,
+                title: None,
+                status: crate::AcpToolCallStatus::InProgress,
+                raw_input: None,
+                raw_output: None,
+            }),
+        }])
+    }
+}
+
+#[test]
+fn jarvis_772_partial_replay_tool_survives_second_reconcile() {
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let p = s.expect_method("session/prompt");
+        s.send_error(&p["id"], -32603, "interrupted");
+        while s.read_frame().is_some() {}
+    });
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap()
+            .with_reconcile_loader(Arc::new(JarvisPartialLoader(false.into())));
+    let req = TurnRequest::new(session.binding(), "R").unwrap();
+    assert!(session.deliver(req, "x", TIMEOUT).is_outcome_unknown());
+    assert!(session.reconcile(req, TIMEOUT).is_outcome_unknown());
+    assert!(session.reconcile(req, TIMEOUT).is_accepted());
+    let status = session.observe(session.binding(), TIMEOUT);
+    drop(session);
+    server.join();
+    assert_eq!(
+        status,
+        Ok(AdapterReadiness::Busy),
+        "tool evidence lost without terminal update"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn jarvis_772_observe_during_shutdown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = jarvis_child(
+        tmp.path(),
+        "trap '' TERM\ncat >/dev/null\ntouch closing\nsleep 0.9",
+    );
+    let elapsed = thread::scope(|scope| {
+        let close = scope.spawn(|| session.shutdown());
+        let cutoff = std::time::Instant::now() + TIMEOUT;
+        while !tmp.path().join("closing").is_file() && std::time::Instant::now() < cutoff {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(tmp.path().join("closing").is_file());
+        let now = std::time::Instant::now();
+        let _ = session.observe(session.binding(), Duration::from_millis(5));
+        let elapsed = now.elapsed();
+        close.join().unwrap();
+        elapsed
+    });
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "5 ms observe blocked {elapsed:?}"
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn jarvis_772_inherited_pipe_shutdown() {
+    if !std::path::Path::new("/usr/bin/setsid").exists() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let session = jarvis_child(
+        tmp.path(),
+        "/usr/bin/setsid sh -c 'touch started; exec sleep 0.9' &\ncat >/dev/null",
+    );
+    let cutoff = std::time::Instant::now() + TIMEOUT;
+    while !tmp.path().join("started").is_file() && std::time::Instant::now() < cutoff {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(tmp.path().join("started").is_file());
+    let now = std::time::Instant::now();
+    session.shutdown();
+    let elapsed = now.elapsed();
+    drop(session);
+    assert!(
+        elapsed < Duration::from_millis(600),
+        "supervised child exited, shutdown waited {elapsed:?} for inherited pipes"
+    );
+}
+
+#[test]
+fn config_response_burst_never_overwrites_newer_server_notification() {
+    let (transport, server, gate) = spawn_fake_server_with_flush_gate(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        let req = s.expect_method("session/set_config_option");
+        let mut updated = carbon_config_options();
+        updated[1]["currentValue"] = json!("high");
+        // Send response (mode = default) IMMEDIATELY followed by current_mode_update (mode = plan)
+        // in one atomic burst while caller is paused in flush!
+        s.send_burst(&[
+            json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": { "configOptions": updated }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": TEST_SESSION_ID,
+                    "update": {
+                        "sessionUpdate": "current_mode_update",
+                        "currentModeId": "plan"
+                    }
+                }
+            }),
+        ]);
+        while s.read_frame().is_some() {}
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+
+    gate.arm_next_flush();
+    let result = thread::scope(|scope| {
+        let _guard = gate.release_on_drop();
+        let handle = scope.spawn(|| session.set_thought_level("high", TIMEOUT));
+        gate.wait_until_paused();
+
+        // Wait until reader_loop has processed BOTH frames in receive order!
+        let cutoff = std::time::Instant::now() + TIMEOUT;
+        while session
+            .config()
+            .mode
+            .as_ref()
+            .map(|m| m.current_value.as_str())
+            != Some("plan")
+        {
+            assert!(std::time::Instant::now() < cutoff);
+            thread::sleep(Duration::from_millis(1));
+        }
+        gate.release();
+        handle.join().unwrap()
+    })
+    .unwrap();
+
+    // Waking thread MUST preserve newer `plan` notification (not overwrite with response's `default`).
+    assert_eq!(result.thought_level.as_ref().unwrap().current_value, "high");
+    assert_eq!(result.mode.as_ref().unwrap().current_value, "plan");
+    assert_eq!(
+        session.config().mode.as_ref().unwrap().current_value,
+        "plan"
+    );
+    drop(session);
+    server.join();
+}
+
+#[test]
+fn mcp_http_capability_gates_http_mcp_servers_and_distinguishes_local_invalid_argument() {
+    // When `mcpCapabilities.http == false`, HTTP mcpServers entries are refused BEFORE sending
+    // session/new, session/resume, or session/load!
+    for entry in [
+        json!({ "name": "remote", "type": "http", "url": "https://example.invalid/mcp" }),
+        json!({ "name": "remote-url", "url": "http://127.0.0.1:8080/mcp" }),
+    ] {
+        let (transport, server) = spawn_fake_server(|s| {
+            let init = s.expect_method("initialize");
+            let mut init_res = standard_initialize_result();
+            init_res["agentCapabilities"]["mcpCapabilities"]["http"] = json!(false);
+            s.send_result(&init["id"], init_res);
+            assert!(
+                s.read_frame().is_none(),
+                "must NOT send session/new when mcpCapabilities.http is false"
+            );
+        });
+        let mut cfg = launch_cfg();
+        cfg.mcp_servers = vec![entry.clone()];
+        let err = AcpSession::launch_with_transport(cfg, binding_seed(), transport, None, TIMEOUT)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            AcpClientError::Unsupported { ref operation, .. } if operation == "mcpCapabilities.http"
+        ));
+        server.join();
+
+        // Also refused on resume/load!
+        let (transport, server) = spawn_fake_server(|s| {
+            let init = s.expect_method("initialize");
+            let mut init_res = standard_initialize_result();
+            init_res["agentCapabilities"]["mcpCapabilities"]["http"] = json!(false);
+            s.send_result(&init["id"], init_res);
+            assert!(
+                s.read_frame().is_none(),
+                "must NOT send session/resume when mcpCapabilities.http is false"
+            );
+        });
+        let mut cfg = launch_cfg();
+        cfg.mcp_servers = vec![entry];
+        let resume_req =
+            AttachOrResumeRequest::new(bound_binding(TEST_SESSION_ID), TEST_SESSION_ID);
+        let err = AcpSession::resume_with_transport(
+            cfg,
+            &resume_req,
+            AcpResumeMode::Resume,
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            AcpClientError::Unsupported { ref operation, .. } if operation == "mcpCapabilities.http"
+        ));
+        server.join();
+    }
+
+    // Stdio mcpServers still succeed when `mcpCapabilities.http == false`, and local invalid
+    // arguments (e.g. blank `cwd` on `list_sessions`) return `InvalidArgument` with
+    // `rpc_error_code() == None` (NOT server -32602).
+    let (transport, server) = spawn_fake_server(|s| {
+        let init = s.expect_method("initialize");
+        let mut init_res = standard_initialize_result();
+        init_res["agentCapabilities"]["mcpCapabilities"]["http"] = json!(false);
+        s.send_result(&init["id"], init_res);
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        while s.read_frame().is_some() {}
+    });
+    let mut cfg = launch_cfg();
+    cfg.mcp_servers = vec![json!({ "name": "stdio-fs", "command": "mcp-fs" })];
+    let session =
+        AcpSession::launch_with_transport(cfg, binding_seed(), transport, None, TIMEOUT).unwrap();
+    let local_err = session.list_sessions(Some("   "), TIMEOUT).unwrap_err();
+    assert!(matches!(local_err, AcpClientError::InvalidArgument(_)));
+    assert_eq!(local_err.rpc_error_code(), None);
+    drop(session);
+    server.join();
+}
+
+#[test]
+fn concurrent_config_mutations_serialize_and_reject_stale_thought_level() {
+    let (model_sent_tx, model_sent_rx) = std::sync::mpsc::channel();
+    let (release_model_tx, release_model_rx) = std::sync::mpsc::channel();
+    let (transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        let req = s.expect_method("session/set_config_option");
+        assert_eq!(req["params"]["configId"], "model");
+        assert_eq!(req["params"]["value"], "gemini-pro-orchestrator-neon");
+        let _ = model_sent_tx.send(());
+        let _ = release_model_rx.recv_timeout(TIMEOUT);
+        s.send_result(
+            &req["id"],
+            json!({ "configOptions": orchestrator_config_options() }),
+        );
+        // Must NOT receive any stale `set_thought_level` frame after switching to orchestrator!
+        assert!(
+            s.read_frame().is_none(),
+            "stale thought_level mutation must be serialized and rejected before writing"
+        );
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+
+    let (model_res, effort_res) = thread::scope(|scope| {
+        let t_model = scope.spawn(|| session.set_model("gemini-pro-orchestrator-neon", TIMEOUT));
+        model_sent_rx.recv_timeout(TIMEOUT).unwrap();
+        let t_effort = scope.spawn(|| session.set_thought_level("high", TIMEOUT));
+        thread::sleep(Duration::from_millis(20));
+        let _ = release_model_tx.send(());
+        (t_model.join().unwrap(), t_effort.join().unwrap())
+    });
+
+    assert!(model_res.is_ok());
+    assert!(matches!(effort_res, Err(AcpClientError::InvalidConfig(_))));
+    drop(session);
+    server.join();
 }

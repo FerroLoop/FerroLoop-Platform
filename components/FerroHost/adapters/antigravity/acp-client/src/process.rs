@@ -8,7 +8,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -27,9 +27,63 @@ pub const STDERR_RING_CAPACITY: usize = 64 * 1024;
 /// Default grace period given to a child process after closing stdin before signaling.
 pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_millis(150);
 
+/// Bounded grace period waited for stdout/stderr helper threads after the supervised child exits,
+/// preventing detached grandchildren that inherited pipe FDs from stalling shutdown indefinitely.
+pub(crate) const PIPE_DRAIN_JOIN_GRACE: Duration = Duration::from_millis(50);
+
 /// Default grace period after `SIGTERM` before escalating to `SIGKILL` on Unix.
 #[cfg(unix)]
 const SIGTERM_ESCALATION_GRACE: Duration = Duration::from_millis(250);
+
+/// RAII guard signaling a `(Mutex<bool>, Condvar)` completion pair when a background thread exits.
+pub(crate) struct ThreadDoneGuard(Arc<(Mutex<bool>, Condvar)>);
+
+impl ThreadDoneGuard {
+    pub(crate) fn new(done: Arc<(Mutex<bool>, Condvar)>) -> Self {
+        Self(done)
+    }
+}
+
+impl Drop for ThreadDoneGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = true;
+        cvar.notify_all();
+    }
+}
+
+/// Wait at most `grace` for `done` to be signaled, joining `handle` if the thread exited in time
+/// and detaching it otherwise so inherited pipe FDs cannot wedge shutdown.
+pub(crate) fn join_thread_bounded(
+    handle: JoinHandle<()>,
+    done: &(Mutex<bool>, Condvar),
+    grace: Duration,
+) {
+    let deadline = Instant::now().checked_add(grace);
+    let (lock, cvar) = done;
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let finished = loop {
+        if *guard {
+            break true;
+        }
+        let Some(end) = deadline else {
+            break false;
+        };
+        let now = Instant::now();
+        if now >= end {
+            break false;
+        }
+        let (new_guard, _) = cvar
+            .wait_timeout(guard, end - now)
+            .unwrap_or_else(|e| e.into_inner());
+        guard = new_guard;
+    };
+    drop(guard);
+    if finished {
+        let _ = handle.join();
+    }
+}
 
 /// Configuration for launching a supervised 1:1 `agy acp` stdio process.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -334,7 +388,7 @@ pub fn read_bounded_line<R: BufRead + ?Sized>(
         }
 
         let projected = buf.len().saturating_add(chunk.len());
-        if projected > soft_limit {
+        if projected > soft_limit || (projected == soft_limit && chunk.last() != Some(&b'\r')) {
             let chunk_len = chunk.len();
             reader.consume(chunk_len);
             return Err(AcpClientError::Protocol(AcpProtocolError::FrameTooLarge {
@@ -354,6 +408,14 @@ pub trait AcpProcessControl: fmt::Debug + Send + Sync {
     /// Returns `true` while the underlying ACP server process/endpoint is still alive.
     fn is_alive(&self) -> bool;
 
+    /// Non-blocking check returning `true` once the supervised process is known to have exited.
+    ///
+    /// Must NEVER block on teardown locks so `SessionObserver::observe` stays non-blocking during
+    /// shutdown.
+    fn is_exited_nonblocking(&self) -> bool {
+        !self.is_alive()
+    }
+
     /// OS PID of the supervised child process, when backed by a real subprocess.
     fn pid(&self) -> Option<u32> {
         None
@@ -363,6 +425,12 @@ pub trait AcpProcessControl: fmt::Debug + Send + Sync {
     fn stderr_tail(&self) -> String {
         String::new()
     }
+
+    /// Optional write-deadline hint honored by non-blocking stdio transports.
+    fn set_write_deadline(&self, _deadline: Option<Instant>) {}
+
+    /// Signal any in-progress non-blocking write on this transport to abort promptly.
+    fn abort_writes(&self) {}
 
     /// Gracefully shut down and reap the underlying process (idempotent).
     fn shutdown(&self, grace: Duration);
@@ -386,15 +454,137 @@ impl fmt::Debug for AcpTransport {
     }
 }
 
+#[cfg(unix)]
+struct NonBlockingChildStdin {
+    inner: std::process::ChildStdin,
+    deadline: Arc<Mutex<Option<Instant>>>,
+    aborted: Arc<AtomicBool>,
+}
+
+#[cfg(unix)]
+impl NonBlockingChildStdin {
+    fn new(
+        inner: std::process::ChildStdin,
+        deadline: Arc<Mutex<Option<Instant>>>,
+        aborted: Arc<AtomicBool>,
+    ) -> Result<Self, AcpClientError> {
+        use std::os::unix::io::AsRawFd;
+        let fd = inner.as_raw_fd();
+        // SAFETY: `fcntl(F_GETFL/F_SETFL)` on our own valid owned pipe FD enables non-blocking
+        // writes so `poll(POLLOUT)` can enforce strict operation deadlines on wedged pipes.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(AcpClientError::Transport(format!(
+                "failed reading ACP stdin flags: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(AcpClientError::Transport(format!(
+                "failed setting O_NONBLOCK on ACP stdin: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        Ok(Self {
+            inner,
+            deadline,
+            aborted,
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Write for NonBlockingChildStdin {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        use std::os::unix::io::AsRawFd;
+
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.aborted.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "ACP stdin closed for shutdown",
+                ));
+            }
+            match self.inner.write(buf) {
+                Ok(n) => return Ok(n),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    if self.aborted.load(Ordering::Acquire) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "ACP stdin closed for shutdown",
+                        ));
+                    }
+                    let deadline = *self.deadline.lock().unwrap_or_else(|e| e.into_inner());
+                    let timeout_ms: libc::c_int = match deadline {
+                        Some(dl) => {
+                            let now = Instant::now();
+                            if now >= dl {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "timed out waiting for ACP stdin pipe writability",
+                                ));
+                            }
+                            let slice = (dl - now).min(Duration::from_millis(25));
+                            slice.as_millis().clamp(1, 25) as libc::c_int
+                        }
+                        None => 25,
+                    };
+                    let mut pfd = libc::pollfd {
+                        fd: self.inner.as_raw_fd(),
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    // SAFETY: `pfd` points to a valid single `pollfd` for our owned stdin FD.
+                    let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                    if rc < 0 {
+                        let poll_err = io::Error::last_os_error();
+                        if poll_err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(poll_err);
+                    }
+                    if rc > 0
+                        && (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "ACP stdin pipe closed or errored",
+                        ));
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.aborted.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "ACP stdin closed for shutdown",
+            ));
+        }
+        self.inner.flush()
+    }
+}
+
 /// Supervised 1:1 stdio child process with Unix process-group isolation, bounded 64 KiB stderr
-/// draining, and kill-on-drop reaping.
+/// draining, non-blocking write deadlines, and kill-on-drop reaping.
 pub struct SupervisedStdioChild {
     pid: u32,
     child: Mutex<Option<Child>>,
+    shutdown_lock: Mutex<()>,
     exited: AtomicBool,
     exit_status: Mutex<Option<ExitStatus>>,
+    write_deadline: Arc<Mutex<Option<Instant>>>,
+    write_aborted: Arc<AtomicBool>,
     stderr_ring: Arc<Mutex<VecDeque<u8>>>,
     stderr_thread: Mutex<Option<JoinHandle<()>>>,
+    stderr_done: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl fmt::Debug for SupervisedStdioChild {
@@ -456,13 +646,36 @@ impl SupervisedStdioChild {
             AcpClientError::Transport("spawned ACP process did not expose stderr pipe".to_owned())
         })?;
 
+        let write_deadline = Arc::new(Mutex::new(None));
+        let write_aborted = Arc::new(AtomicBool::new(false));
+        #[cfg(unix)]
+        let writer: Box<dyn Write + Send> = match NonBlockingChildStdin::new(
+            stdin,
+            Arc::clone(&write_deadline),
+            Arc::clone(&write_aborted),
+        ) {
+            Ok(w) => Box::new(w),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        };
+        #[cfg(not(unix))]
+        let writer: Box<dyn Write + Send> = Box::new(stdin);
+
         let stderr_ring = Arc::new(Mutex::new(VecDeque::with_capacity(
             STDERR_RING_CAPACITY.min(4096),
         )));
         let ring_clone = Arc::clone(&stderr_ring);
+        let stderr_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let stderr_done_clone = Arc::clone(&stderr_done);
         let stderr_thread = thread::Builder::new()
             .name(format!("acp-stderr-{pid}"))
-            .spawn(move || drain_stderr_bounded(stderr, ring_clone, STDERR_RING_CAPACITY))
+            .spawn(move || {
+                let _done_guard = ThreadDoneGuard::new(stderr_done_clone);
+                drain_stderr_bounded(stderr, ring_clone, STDERR_RING_CAPACITY);
+            })
             .map_err(|err| {
                 // Best-effort reap if spawning the helper thread fails.
                 let _ = child.kill();
@@ -473,15 +686,19 @@ impl SupervisedStdioChild {
         let supervisor = Arc::new(Self {
             pid,
             child: Mutex::new(Some(child)),
+            shutdown_lock: Mutex::new(()),
             exited: AtomicBool::new(false),
             exit_status: Mutex::new(None),
+            write_deadline,
+            write_aborted,
             stderr_ring,
             stderr_thread: Mutex::new(Some(stderr_thread)),
+            stderr_done,
         });
 
         Ok(AcpTransport {
             reader: Box::new(BufReader::with_capacity(16 * 1024, stdout)),
-            writer: Box::new(stdin),
+            writer,
             control: supervisor,
         })
     }
@@ -519,11 +736,14 @@ impl SupervisedStdioChild {
         }
     }
 
-    fn wait_until_exit_locked(&self, child_slot: &mut Option<Child>, grace: Duration) -> bool {
+    fn wait_until_exit(&self, grace: Duration) -> bool {
         let deadline = Instant::now().checked_add(grace);
         loop {
-            if self.poll_exit_locked(child_slot).is_some() || child_slot.is_none() {
-                return true;
+            {
+                let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+                if self.poll_exit_locked(&mut guard).is_some() || guard.is_none() {
+                    return true;
+                }
             }
             let Some(end) = deadline else {
                 return false;
@@ -538,13 +758,21 @@ impl SupervisedStdioChild {
     }
 
     fn terminate_and_reap(&self, grace: Duration) {
-        {
-            let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.is_some() && !self.wait_until_exit_locked(&mut guard, grace) {
-                #[cfg(unix)]
+        self.write_aborted.store(true, Ordering::Release);
+        let _sd_guard = self.shutdown_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        if !self.wait_until_exit(grace) {
+            #[cfg(unix)]
+            {
                 {
-                    signal_process_group(self.pid, libc::SIGTERM);
-                    if !self.wait_until_exit_locked(&mut guard, SIGTERM_ESCALATION_GRACE) {
+                    let guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.is_some() {
+                        signal_process_group(self.pid, libc::SIGTERM);
+                    }
+                }
+                if !self.wait_until_exit(SIGTERM_ESCALATION_GRACE) {
+                    let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.is_some() {
                         signal_process_group(self.pid, libc::SIGKILL);
                         if let Some(mut child) = guard.take() {
                             let _ = child.kill();
@@ -554,30 +782,28 @@ impl SupervisedStdioChild {
                         self.exited.store(true, Ordering::Release);
                     }
                 }
-                #[cfg(not(unix))]
-                {
-                    if let Some(mut child) = guard.take() {
-                        let _ = child.kill();
-                        let status = child.wait().ok();
-                        *self.exit_status.lock().unwrap_or_else(|e| e.into_inner()) = status;
-                    }
-                    self.exited.store(true, Ordering::Release);
+            }
+            #[cfg(not(unix))]
+            {
+                let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(mut child) = guard.take() {
+                    let _ = child.kill();
+                    let status = child.wait().ok();
+                    *self.exit_status.lock().unwrap_or_else(|e| e.into_inner()) = status;
                 }
+                self.exited.store(true, Ordering::Release);
             }
         }
 
-        // Also send a final SIGKILL to any straggling process-group members on Unix only if
-        // needed? No: never signal a PGID after reaping the leader! Wait: what if the leader
-        // exited early on stdin EOF while a grandchild in the same PGID stayed alive?
-        // Actually, before calling `wait()` when `grace` elapsed we already signaled `-pgid`.
-        // Join the stderr drainer once the child is gone.
+        // Wait boundedly for the stderr drainer once the supervised child is reaped; detach if an
+        // out-of-pgid descendant (e.g. `setsid`) kept the inherited pipe open.
         if let Some(handle) = self
             .stderr_thread
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
         {
-            let _ = handle.join();
+            join_thread_bounded(handle, &self.stderr_done, PIPE_DRAIN_JOIN_GRACE);
         }
     }
 }
@@ -587,8 +813,14 @@ impl AcpProcessControl for SupervisedStdioChild {
         if self.exited.load(Ordering::Acquire) {
             return false;
         }
-        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
-        self.poll_exit_locked(&mut guard).is_none() && guard.is_some()
+        match self.child.try_lock() {
+            Ok(mut guard) => self.poll_exit_locked(&mut guard).is_none() && guard.is_some(),
+            Err(_) => !self.exited.load(Ordering::Acquire),
+        }
+    }
+
+    fn is_exited_nonblocking(&self) -> bool {
+        self.exited.load(Ordering::Acquire)
     }
 
     fn pid(&self) -> Option<u32> {
@@ -599,6 +831,17 @@ impl AcpProcessControl for SupervisedStdioChild {
         let ring = self.stderr_ring.lock().unwrap_or_else(|e| e.into_inner());
         let bytes: Vec<u8> = ring.iter().copied().collect();
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn set_write_deadline(&self, deadline: Option<Instant>) {
+        *self
+            .write_deadline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = deadline;
+    }
+
+    fn abort_writes(&self) {
+        self.write_aborted.store(true, Ordering::Release);
     }
 
     fn shutdown(&self, grace: Duration) {
@@ -689,13 +932,36 @@ fn check_exited_unreaped(pid: u32) -> Option<bool> {
         }
         return None;
     }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    // SAFETY: on Linux, `waitid` sets `si_pid` to 0 when WNOHANG finds no state change and to
-    // the child's PID when the child has exited.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    // SAFETY: `waitid` sets `si_pid` to 0 when WNOHANG finds no state change and to the child's
+    // PID when the child has exited.
     let si_pid = unsafe { info.si_pid() };
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )))]
     let si_pid = info.si_pid;
     Some(si_pid != 0)
+}
+
+#[cfg(test)]
+pub(crate) fn test_abs_path(subpath: &str) -> String {
+    let trimmed = subpath.trim_start_matches('/');
+    #[cfg(windows)]
+    {
+        format!("C:\\{}", trimmed.replace('/', "\\"))
+    }
+    #[cfg(not(windows))]
+    {
+        format!("/{trimmed}")
+    }
 }
 
 #[cfg(test)]
@@ -722,9 +988,31 @@ mod tests {
         }
     }
 
+    struct SingleShotThenPanicReader {
+        payload: Option<Vec<u8>>,
+    }
+
+    impl Read for SingleShotThenPanicReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let chunk = self
+                .payload
+                .take()
+                .expect("read_bounded_line must reject non-CR max_bytes+1 immediately without a second read");
+            let n = chunk.len().min(buf.len());
+            buf[..n].copy_from_slice(&chunk[..n]);
+            Ok(n)
+        }
+    }
+
     #[test]
     fn launch_config_validates_paths_renders_safe_args_and_strips_ferro_env() {
-        let mut cfg = AcpLaunchConfig::new("/work/repo");
+        let repo = test_abs_path("work/repo");
+        let extra = test_abs_path("work/extra");
+        let gemini = test_abs_path("tmp/gemini");
+        let appdata = test_abs_path("tmp/appdata");
+        let log_file = test_abs_path("tmp/acp.log");
+
+        let mut cfg = AcpLaunchConfig::new(&repo);
         assert_eq!(cfg.binary, PathBuf::from("agy"));
         assert_eq!(cfg.posture, AcpLaunchPosture::Default);
         assert!(!cfg.sandbox);
@@ -759,32 +1047,32 @@ mod tests {
         // Bypass + sandbox + optional flags render cleanly.
         cfg.posture = AcpLaunchPosture::Bypass;
         cfg.sandbox = true;
-        cfg.gemini_dir = Some(PathBuf::from("/tmp/gemini"));
-        cfg.app_data_dir = Some(PathBuf::from("/tmp/appdata"));
-        cfg.log_file = Some(PathBuf::from("/tmp/acp.log"));
-        cfg.add_dirs = vec![PathBuf::from("/work/extra")];
+        cfg.gemini_dir = Some(PathBuf::from(&gemini));
+        cfg.app_data_dir = Some(PathBuf::from(&appdata));
+        cfg.log_file = Some(PathBuf::from(&log_file));
+        cfg.add_dirs = vec![PathBuf::from(&extra)];
         let full_args = cfg.render_cli_args().unwrap();
         assert!(full_args.contains(&"--sandbox".to_owned()));
         assert!(full_args.contains(&"--dangerously-skip-permissions".to_owned()));
         assert!(
             full_args
                 .windows(2)
-                .any(|w| w == ["--gemini-dir", "/tmp/gemini"])
+                .any(|w| w == ["--gemini-dir", gemini.as_str()])
         );
         assert!(
             full_args
                 .windows(2)
-                .any(|w| w == ["--app-data-dir", "/tmp/appdata"])
+                .any(|w| w == ["--app-data-dir", appdata.as_str()])
         );
         assert!(
             full_args
                 .windows(2)
-                .any(|w| w == ["--log-file", "/tmp/acp.log"])
+                .any(|w| w == ["--log-file", log_file.as_str()])
         );
         assert!(
             full_args
                 .windows(2)
-                .any(|w| w == ["--add-dir", "/work/extra"])
+                .any(|w| w == ["--add-dir", extra.as_str()])
         );
 
         // Relative cwd and non-object mcp_servers are rejected.
@@ -793,7 +1081,7 @@ mod tests {
             rel.validate(),
             Err(AcpClientError::InvalidConfig(_))
         ));
-        let mut bad_mcp = AcpLaunchConfig::new("/work/repo");
+        let mut bad_mcp = AcpLaunchConfig::new(&repo);
         bad_mcp.mcp_servers = vec![json!("not-an-object")];
         assert!(matches!(
             bad_mcp.validate(),
@@ -802,7 +1090,7 @@ mod tests {
 
         // Env stripping strips AGENT_*, FL_*, FERRO*, preserves PATH/HOME, and injects
         // AGY_CLI_DISABLE_AUTO_UPDATE=true even if extra_env tries to override it.
-        let mut env_cfg = AcpLaunchConfig::new("/work/repo");
+        let mut env_cfg = AcpLaunchConfig::new(&repo);
         env_cfg.extra_env = vec![
             ("CUSTOM_FLAG".into(), "1".into()),
             ("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "false".into()),
@@ -897,6 +1185,22 @@ mod tests {
             r4.get_ref().pos
         );
 
+        // Unterminated `max_bytes + 1` buffer whose last byte is NOT `\r` fails immediately
+        // without waiting for another read!
+        let mut r_immediate = BufReader::with_capacity(
+            32,
+            SingleShotThenPanicReader {
+                payload: Some(vec![b'z'; 17]),
+            },
+        );
+        assert!(matches!(
+            read_bounded_line(&mut r_immediate, 16),
+            Err(AcpClientError::Protocol(AcpProtocolError::FrameTooLarge {
+                bytes: 17,
+                max_bytes: 16,
+            }))
+        ));
+
         // Invalid UTF-8 is rejected cleanly.
         let mut bad_utf8 = Cursor::new(vec![0xff, 0xfe, b'\n']);
         assert!(matches!(
@@ -921,14 +1225,21 @@ mod tests {
 
     #[test]
     fn sanitized_for_read_only_replay_strips_privileged_and_mutating_fields() {
-        let mut cfg = AcpLaunchConfig::new("/work/repo");
-        cfg.binary = PathBuf::from("/usr/local/bin/agy");
+        let repo = test_abs_path("work/repo");
+        let binary = test_abs_path("usr/local/bin/agy");
+        let gemini = test_abs_path("tmp/gemini");
+        let appdata = test_abs_path("tmp/appdata");
+        let log_file = test_abs_path("tmp/live-session.log");
+        let extra = test_abs_path("work/extra");
+
+        let mut cfg = AcpLaunchConfig::new(&repo);
+        cfg.binary = PathBuf::from(&binary);
         cfg.posture = AcpLaunchPosture::Bypass;
         cfg.sandbox = true;
-        cfg.gemini_dir = Some(PathBuf::from("/tmp/gemini"));
-        cfg.app_data_dir = Some(PathBuf::from("/tmp/appdata"));
-        cfg.log_file = Some(PathBuf::from("/tmp/live-session.log"));
-        cfg.add_dirs = vec![PathBuf::from("/work/extra")];
+        cfg.gemini_dir = Some(PathBuf::from(&gemini));
+        cfg.app_data_dir = Some(PathBuf::from(&appdata));
+        cfg.log_file = Some(PathBuf::from(&log_file));
+        cfg.add_dirs = vec![PathBuf::from(&extra)];
         cfg.mcp_servers = vec![json!({ "name": "fs", "command": "mcp-fs" })];
         cfg.system_prompt_append = Some("Custom instructions".to_owned());
         cfg.extra_env = vec![("PROFILE".to_owned(), "work".to_owned())];
@@ -954,11 +1265,11 @@ mod tests {
         assert!(args.iter().any(|a| a == "--sandbox"));
         assert!(
             args.windows(2)
-                .any(|w| w == ["--gemini-dir", "/tmp/gemini"])
+                .any(|w| w == ["--gemini-dir", gemini.as_str()])
         );
         assert!(
             args.windows(2)
-                .any(|w| w == ["--app-data-dir", "/tmp/appdata"])
+                .any(|w| w == ["--app-data-dir", appdata.as_str()])
         );
     }
 }

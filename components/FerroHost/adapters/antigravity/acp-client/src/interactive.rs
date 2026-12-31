@@ -2,6 +2,8 @@
 //! [`AcpSession`]: `SessionObserver`, `TurnDelivery`, `TurnReconciliation`, `TurnInterrupt`,
 //! and `PermissionResponder`.
 
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use ferrohost_antigravity_acp_protocol::{
@@ -15,7 +17,22 @@ use ferrohost_contracts::{
     Adapter, AdapterIdentityBinding, AdapterReadiness, TurnDeliveryOutcome, VendorAdapterError,
 };
 
-use crate::session::{AcpSession, InFlightPermissionResponse, PromptCompletion, VENDOR_ID};
+use crate::session::{
+    AcpSession, InFlightPermissionResponse, PromptCompletion, SessionState, VENDOR_ID,
+};
+
+struct CancelInProgressGuard {
+    state: Arc<(Mutex<SessionState>, Condvar)>,
+}
+
+impl Drop for CancelInProgressGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.cancel_in_progress = guard.cancel_in_progress.saturating_sub(1);
+        cvar.notify_all();
+    }
+}
 
 impl Adapter for AcpSession {
     fn vendor_id(&self) -> &'static str {
@@ -32,17 +49,30 @@ impl SessionObserver for AcpSession {
         if binding != &self.binding {
             return Ok(AdapterReadiness::Unknown);
         }
+        // Non-blocking atomic fast path during teardown so `observe()` NEVER blocks on shutdown.
+        if self.conn.shutdown_complete.load(Ordering::Acquire) {
+            return Ok(AdapterReadiness::Exited);
+        }
+        if self.conn.shutting_down.load(Ordering::Acquire) {
+            return Ok(if self.conn.control.is_exited_nonblocking() {
+                AdapterReadiness::Exited
+            } else {
+                AdapterReadiness::Exiting
+            });
+        }
         let (lock, _) = &*self.conn.state;
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let alive = self.conn.is_alive(&guard);
+        if !alive {
+            return Ok(AdapterReadiness::Exited);
+        }
+        if guard.protocol_integrity_fence {
+            return Ok(AdapterReadiness::Unknown);
+        }
         let Some(tracker) = guard.tracker.as_ref() else {
-            return Ok(if alive {
-                AdapterReadiness::Starting
-            } else {
-                AdapterReadiness::Exited
-            });
+            return Ok(AdapterReadiness::Starting);
         };
-        if alive && !guard.timed_out_prompt_rpcs.is_empty() {
+        if !guard.timed_out_prompt_rpcs.is_empty() || guard.cancel_in_progress > 0 {
             return Ok(AdapterReadiness::Busy);
         }
         Ok(tracker.readiness(alive))
@@ -61,11 +91,16 @@ impl TurnDelivery for AcpSession {
                 reason: "prompt delivery timeout must be non-zero".to_owned(),
             };
         }
-        let handle = match self.start_turn(request, text) {
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            return TurnDeliveryOutcome::Rejected {
+                reason: "invalid prompt delivery timeout".to_owned(),
+            };
+        };
+        let handle = match self.start_turn_with_deadline(request, text, Some(deadline)) {
             Ok(handle) => handle,
             Err(outcome) => return outcome,
         };
-        self.wait_for_turn(&handle, timeout)
+        self.wait_for_turn_until(&handle, deadline, timeout)
     }
 }
 
@@ -128,8 +163,13 @@ impl TurnReconciliation for AcpSession {
             };
         };
 
+        let fence_matches = tracker
+            .unconfirmed_fence()
+            .is_some_and(|f| f.request_id == request.request_id());
         let outcome = tracker.reconcile_fenced_replay(request.request_id(), &replayed);
-        if outcome.is_accepted() {
+        if fence_matches {
+            // Always seed tool/message evidence from every matching replay (even when the fence
+            // remains unresolved), so partial replay tool calls survive into subsequent reconciles.
             tracker.seed_from_replay(&replayed);
             cvar.notify_all();
         }
@@ -167,7 +207,19 @@ impl TurnInterrupt for AcpSession {
             };
         };
 
-        let (target_rpc_id, frames_to_send) = {
+        // Acquire the writer serialization lease FIRST (respecting the single operation
+        // deadline), THEN re-lock SessionState to revalidate that `active_prompt` STILL matches
+        // `(binding, turn_id)` right before writing.
+        let mut lease = match self.conn.writer.acquire("session/cancel", Some(deadline)) {
+            Ok(lease) => lease,
+            Err(err) => {
+                return TurnDeliveryOutcome::Rejected {
+                    reason: err.to_string(),
+                };
+            }
+        };
+
+        let (target_rpc_id, frames_to_send, _cancel_guard) = {
             let (lock, _) = &*self.conn.state;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             if !self.conn.is_alive(&guard) {
@@ -230,13 +282,30 @@ impl TurnInterrupt for AcpSession {
                     let _ = tracker.on_permission_resolved(rpc_id);
                 }
             }
-            (target_rpc_id, frames)
+            // Latch `cancel_in_progress` while the accepted cancel write + confirmation wait is
+            // active so no successor prompt can be admitted across an in-flight `session/cancel`.
+            guard.cancel_in_progress = guard.cancel_in_progress.saturating_add(1);
+            let cancel_guard = CancelInProgressGuard {
+                state: Arc::clone(&self.conn.state),
+            };
+            (target_rpc_id, frames, cancel_guard)
         };
 
-        if let Err(err) = self.conn.write_frames(&frames_to_send) {
+        let write_result = lease.write_frames_until(
+            &frames_to_send,
+            &*self.conn.control,
+            "session/cancel",
+            Some(deadline),
+        );
+        drop(lease);
+
+        if let Err(err) = write_result {
+            if err.partial_bytes_written {
+                self.conn.shutdown_with_grace(Duration::ZERO);
+            }
             return TurnDeliveryOutcome::OutcomeUnknown {
                 stage: "session/cancel".to_owned(),
-                message: err.to_string(),
+                message: err.error.to_string(),
             };
         }
 
@@ -319,6 +388,22 @@ impl PermissionResponder for AcpSession {
             };
         };
 
+        // Acquire the writer serialization lease FIRST (respecting the single operation
+        // deadline), THEN re-lock SessionState to revalidate that the permission is still pending
+        // AND its originating turn has not already finished/cancelled right before writing!
+        let mut lease = match self
+            .conn
+            .writer
+            .acquire("session/request_permission", Some(deadline))
+        {
+            Ok(lease) => lease,
+            Err(err) => {
+                return TurnDeliveryOutcome::Rejected {
+                    reason: err.to_string(),
+                };
+            }
+        };
+
         let decision = response.decision();
         let (frame, rpc_id, turn_id, cancelled_seq_before) = {
             let (lock, _) = &*self.conn.state;
@@ -337,6 +422,23 @@ impl PermissionResponder for AcpSession {
                     reason: "permission request is stale or not pending on this session".to_owned(),
                 };
             };
+
+            let turn_still_active = guard.tracked_permissions[pos].turn_cancelled_seq
+                == guard.turn_cancelled_seq
+                && match &guard.tracked_permissions[pos].prompt_rpc_id {
+                    Some(expected_prompt_rpc) => guard
+                        .tracker
+                        .as_ref()
+                        .and_then(|t| t.active_prompt())
+                        .is_some_and(|a| &a.rpc_id == expected_prompt_rpc),
+                    None => true,
+                };
+            if !turn_still_active {
+                return TurnDeliveryOutcome::Rejected {
+                    reason: "active turn finished or was cancelled before permission decision could be sent"
+                        .to_owned(),
+                };
+            }
 
             let option_id = match decision {
                 PermissionDecision::AllowOnce => {
@@ -379,10 +481,9 @@ impl PermissionResponder for AcpSession {
                 }
             };
 
-            // Remove from `tracked_permissions` BEFORE writing so no second reply can ever be
-            // sent, record the in-flight response so `reader_loop` can latch confirmation at
-            // event time without TOCTOU, and keep `rpc_id` in `tracker.pending_permissions`
-            // until confirmation resolves it so `OutcomeUnknown` leaves the session fenced.
+            // Armed ONLY while holding `lease` right before the actual write so an `end_turn`
+            // preceding our decision can NEVER falsely confirm it, while genuine fast replies
+            // arriving during `flush()` are still latched cleanly by `reader_loop`.
             let removed = guard.tracked_permissions.remove(pos);
             guard.in_flight_permissions.insert(
                 removed.rpc_id.clone(),
@@ -401,13 +502,26 @@ impl PermissionResponder for AcpSession {
             )
         };
 
-        if let Err(err) = self.conn.write_frame(&frame) {
-            let (lock, _) = &*self.conn.state;
-            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            guard.in_flight_permissions.remove(&rpc_id);
+        let write_result = lease.write_frame_until(
+            &frame,
+            &*self.conn.control,
+            "session/request_permission",
+            Some(deadline),
+        );
+        drop(lease);
+
+        if let Err(err) = write_result {
+            {
+                let (lock, _) = &*self.conn.state;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                guard.in_flight_permissions.remove(&rpc_id);
+            }
+            if err.partial_bytes_written {
+                self.conn.shutdown_with_grace(Duration::ZERO);
+            }
             return TurnDeliveryOutcome::OutcomeUnknown {
                 stage: "session/request_permission".to_owned(),
-                message: err.to_string(),
+                message: err.error.to_string(),
             };
         }
 
