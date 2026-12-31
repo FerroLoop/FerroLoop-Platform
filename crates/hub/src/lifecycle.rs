@@ -9764,7 +9764,19 @@ impl SessionTarget {
         if split_vendor_id(raw).is_none() {
             keys.push(persona_guess.as_str());
         }
-        let hosted = find_hosted_session(store, &keys)?;
+        let mut hosted = find_hosted_session(store, &keys)?;
+        if let Some(retired) = hosted.as_ref().filter(|record| is_retired_acp(record))
+            && disc_id != retired.session_id
+            && validate_slug(&hosted_session_slug(&disc_id)).is_ok()
+            && let Some(successor) = get_hosted_session_record(store, &disc_id)?.filter(|record| {
+                record.session_protocol == SessionProtocolKind::Native
+                    && is_live_hosted(record)
+                    && record.vendor == retired.vendor
+                    && record.persona == retired.persona
+            })
+        {
+            hosted = Some(successor);
+        }
         Ok(match hosted {
             Some(rec) => Self::from_hosted(store, raw, disc_id, rec)?,
             None => {
@@ -9932,16 +9944,51 @@ fn has_live_route(env: &LifecycleEnv<'_>, target: &SessionTarget) -> bool {
     .is_some()
 }
 
+/// A terminal managed record remains history while this exact saved native registration is current.
+fn retired_acp_native_successor<S: AgentRegistry>(
+    store: &S,
+    env: &LifecycleEnv<'_>,
+    target: &SessionTarget,
+) -> Result<bool, LifecycleError> {
+    let Some(record) = target
+        .hosted
+        .as_ref()
+        .filter(|record| is_retired_acp(record))
+    else {
+        return Ok(false);
+    };
+    let id = &target.discovered_id;
+    if id == &record.session_id
+        || record.tombstone_ids.contains(id)
+        || record.acp_session_id.as_ref() == Some(id)
+        || !store
+            .agent_by_name(&record.persona)?
+            .is_some_and(|agent| agent.status == AgentStatus::Active)
+    {
+        return Ok(false);
+    }
+    let routes = env.route_files().load();
+    Ok(routes.get(&record.persona).is_some_and(|entry| {
+        crate::discovery::native_successor_entry(entry, &record.vendor, &record.persona, id)
+    }))
+}
+
 /// A caller with local runtime management can treat a decommissioned record as absent
 /// when the persona has a live route (issue #485).
-fn may_adopt_over_decommissioned(
+fn may_adopt_over_decommissioned<S: AgentRegistry>(
+    store: &S,
     env: &LifecycleEnv<'_>,
     target: &SessionTarget,
     caller: Caller,
-) -> bool {
-    caller.can_manage_local_runtime()
-        && target.hosted.as_ref().is_some_and(is_decommissioned)
-        && has_live_route(env, target)
+) -> Result<bool, LifecycleError> {
+    if !caller.can_manage_local_runtime() || !target.hosted.as_ref().is_some_and(is_decommissioned)
+    {
+        return Ok(false);
+    }
+    if target.hosted.as_ref().is_some_and(is_retired_acp) {
+        return retired_acp_native_successor(store, env, target);
+    }
+    Ok(has_live_route(env, target))
 }
 
 /// `target` with its decommissioned record dropped, so adoption creates a new hosted record
@@ -9991,11 +10038,9 @@ fn prepare_decommission_fenced<S: AgentRegistry + StateStore>(
     by: &str,
     caller: Caller,
 ) -> Result<DecommissionResponse, LifecycleError> {
-    if target
-        .hosted
-        .as_ref()
-        .is_some_and(|record| record.session_protocol != SessionProtocolKind::Native)
-    {
+    if target.hosted.as_ref().is_some_and(|record| {
+        record.session_protocol != SessionProtocolKind::Native && is_live_hosted(record)
+    }) {
         return Err(acp_native_lifecycle_refusal());
     }
     // Prepare adopts an unmanaged session into a hosted record, which teardown then accepts from
@@ -10009,7 +10054,7 @@ fn prepare_decommission_fenced<S: AgentRegistry + StateStore>(
     // (issue #485). The 409 stays when there is no live route.
     let adopted;
     let target = if target.hosted.as_ref().is_some_and(is_decommissioned) {
-        if !may_adopt_over_decommissioned(env, target, caller) {
+        if !may_adopt_over_decommissioned(store, env, target, caller)? {
             return Err(decommissioned_conflict(&target.session_id));
         }
         adopted = adopted_target(target);
@@ -10160,6 +10205,10 @@ fn is_decommissioned(record: &HostedSessionRecord) -> bool {
 /// `stopped` is not decommissioned, so the persona does not become unmanaged.
 pub(crate) fn is_live_hosted(record: &HostedSessionRecord) -> bool {
     !is_decommissioned(record)
+}
+
+pub(crate) fn is_retired_acp(record: &HostedSessionRecord) -> bool {
+    record.session_protocol == SessionProtocolKind::AcpV1Stdio && is_decommissioned(record)
 }
 
 /// The action a Peer asks for, which decides what a missing or stale hosted record means.
@@ -11191,13 +11240,21 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
 ) -> Result<DecommissionResponse, LifecycleError> {
     authorize_unmanaged_teardown(store, target, caller)?;
     external_rebind::reject_pending_handback(store, &target.persona)?;
-    if target
+    let adopted;
+    let target = if target
         .hosted
         .as_ref()
         .is_some_and(|record| record.session_protocol != SessionProtocolKind::Native)
     {
-        return Err(acp_native_lifecycle_refusal());
-    }
+        if !caller.can_manage_local_runtime() || !retired_acp_native_successor(store, env, target)?
+        {
+            return Err(acp_native_lifecycle_refusal());
+        }
+        adopted = adopted_target(target);
+        &adopted
+    } else {
+        target
+    };
     if let Some(record) = target.hosted.as_ref().filter(|r| r.supervisor_transfer) {
         return supervisor_transfer::teardown(
             store,
@@ -13943,11 +14000,9 @@ fn plan_remodel<S: AgentRegistry + StateStore + Catalog>(
     caller: Caller,
 ) -> Result<RemodelPlan, LifecycleError> {
     let mode = RemodelMode::parse(req.mode.as_deref())?;
-    if target
-        .hosted
-        .as_ref()
-        .is_some_and(|record| record.session_protocol != SessionProtocolKind::Native)
-    {
+    if target.hosted.as_ref().is_some_and(|record| {
+        record.session_protocol != SessionProtocolKind::Native && is_live_hosted(record)
+    }) {
         return Err(acp_native_lifecycle_refusal());
     }
     authorize_teardown(store, env, target, caller)?;
@@ -13955,7 +14010,7 @@ fn plan_remodel<S: AgentRegistry + StateStore + Catalog>(
     // treated as no record for the Owner; without a live route the 409 stays.
     let adopted;
     let target = if target.hosted.as_ref().is_some_and(is_decommissioned) {
-        if !may_adopt_over_decommissioned(env, target, caller) {
+        if !may_adopt_over_decommissioned(store, env, target, caller)? {
             return Err(decommissioned_conflict(&target.session_id));
         }
         adopted = adopted_target(target);

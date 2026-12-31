@@ -287,6 +287,7 @@ pub struct DiscoveryStoreSnapshot {
     /// `decommissioned`. Discovery skips a route that still names one of them.
     decommissioned_session_ids: BTreeSet<String>,
     pub(crate) acp_records: Vec<crate::lifecycle::HostedSessionRecord>,
+    pub(crate) retired_acp_ids: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -810,8 +811,16 @@ pub(crate) fn snapshot_discovery_names_with_records(
             .collect(),
         acp_records: hosted
             .iter()
-            .filter(|record| record.session_protocol == fl_core::SessionProtocolKind::AcpV1Stdio)
+            .filter(|record| {
+                record.session_protocol == fl_core::SessionProtocolKind::AcpV1Stdio
+                    && crate::lifecycle::is_live_hosted(record)
+            })
             .cloned()
+            .collect(),
+        retired_acp_ids: hosted
+            .iter()
+            .filter(|record| crate::lifecycle::is_retired_acp(record))
+            .map(|record| record.session_id.clone())
             .collect(),
     }
 }
@@ -1192,6 +1201,42 @@ pub(crate) fn lookup_one_saved_persona_route(
             .into_iter()
             .find(|session| session.source == "route")?;
     Some((session, routes))
+}
+
+/// Follow a retired managed slot only to an explicitly registered native successor.
+pub(crate) fn lookup_retired_acp_successor(
+    snap: &DiscoveryStoreSnapshot,
+    files: RouteFiles<'_>,
+    hosted_id: &str,
+) -> Option<(DiscoveredSessionSummary, RouteTable)> {
+    if !snap.retired_acp_ids.contains(hosted_id) {
+        return None;
+    }
+    let (vendor, persona) = fl_wire::identity::parse_hosted_identity(hosted_id).ok()?;
+    if !snap.registered_names.contains(&persona) || snap.retired_names.contains(&persona) {
+        return None;
+    }
+    let (session, routes) = lookup_one_saved_persona_route(snap, files, &persona)?;
+    let entry = routes.get(&persona)?;
+    (session.id != hosted_id && native_successor_entry(entry, &vendor, &persona, &session.id))
+        .then_some((session, routes))
+}
+
+pub(crate) fn native_successor_entry(
+    entry: &fl_wire::identity::RouteEntry,
+    vendor: &str,
+    persona: &str,
+    native_id: &str,
+) -> bool {
+    entry.explicit
+        && entry.persona == persona
+        && entry.hosted_id.is_none()
+        && entry.hydration_generation.is_none()
+        && entry.external_rebind_from.is_none()
+        && entry.registered_hosted_native_id.is_none()
+        && !entry.route.is_hub_managed()
+        && entry.route.canonical_vendor() == vendor
+        && entry.route.matches_session_id(native_id)
 }
 
 fn discover_sessions_from_routes(
@@ -10397,6 +10442,7 @@ not json
         routes.save(Some(&path)).unwrap();
         let snap = DiscoveryStoreSnapshot {
             acp_records: Vec::new(),
+            retired_acp_ids: BTreeSet::new(),
             registered_names: BTreeSet::new(),
             retired_names: BTreeSet::new(),
             attempts: Vec::new(),
@@ -10469,6 +10515,7 @@ not json
         .unwrap();
         let snap = DiscoveryStoreSnapshot {
             acp_records: Vec::new(),
+            retired_acp_ids: BTreeSet::new(),
             registered_names: BTreeSet::from(["registered".into()]),
             retired_names: BTreeSet::from(["retired-passive".into(), "retired-explicit".into()]),
             decommissioned_session_ids: BTreeSet::from(["snapshot-thread".into()]),
@@ -10515,6 +10562,7 @@ not json
         routes.save(Some(&path)).unwrap();
         let snap = DiscoveryStoreSnapshot {
             acp_records: Vec::new(),
+            retired_acp_ids: BTreeSet::new(),
             registered_names: BTreeSet::from(["fiona".to_string(), "mira".to_string()]),
             retired_names: BTreeSet::from(["fiona".to_string(), "mira".to_string()]),
             attempts: Vec::new(),
@@ -10554,6 +10602,7 @@ not json
         routes.save(Some(&path)).unwrap();
         let snap = DiscoveryStoreSnapshot {
             acp_records: Vec::new(),
+            retired_acp_ids: BTreeSet::new(),
             registered_names: BTreeSet::new(),
             retired_names: BTreeSet::new(),
             attempts: Vec::new(),
@@ -10599,6 +10648,7 @@ not json
         routes.save(Some(&path)).unwrap();
         let snap = DiscoveryStoreSnapshot {
             acp_records: Vec::new(),
+            retired_acp_ids: BTreeSet::new(),
             registered_names: BTreeSet::new(),
             retired_names: BTreeSet::new(),
             attempts: Vec::new(),
@@ -10796,6 +10846,7 @@ not json
         let tmp = TempDir::new().unwrap();
         let snap = DiscoveryStoreSnapshot {
             acp_records: Vec::new(),
+            retired_acp_ids: BTreeSet::new(),
             registered_names: BTreeSet::new(),
             retired_names: BTreeSet::new(),
             decommissioned_session_ids: BTreeSet::new(),

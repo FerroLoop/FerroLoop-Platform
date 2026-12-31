@@ -29,17 +29,17 @@ pub(super) fn target<'a>(
     raw: &str,
 ) -> Option<&'a HostedSessionRecord> {
     let requested = raw.trim();
-    if let Some(record) = records.iter().find(|record| record.session_id == requested) {
+    let live = records
+        .iter()
+        .filter(|record| lifecycle::is_live_hosted(record));
+    if let Some(record) = live.clone().find(|record| record.session_id == requested) {
         return Some(record);
     }
     let qualified = parse_hosted_identity(requested).ok();
-    let mut candidates = records.iter().filter(|record| {
+    let mut candidates = live.filter(|record| {
         record.acp_session_id.as_deref() == Some(requested)
             || qualified.as_ref().map_or_else(
-                || {
-                    record.persona.eq_ignore_ascii_case(requested)
-                        && record.status != lifecycle::STATUS_DECOMMISSIONED
-                },
+                || record.persona.eq_ignore_ascii_case(requested),
                 |(vendor, persona)| &record.vendor == vendor && &record.persona == persona,
             )
     });
@@ -382,7 +382,12 @@ impl WireIngress {
         state.set_acp_wire_socket(Some(path));
         let worker_state = state.clone();
         let task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
+            let listener = &listener;
+            loop {
+                let stream = accept_wire_connection(|| async move {
+                    listener.accept().await.map(|(stream, _)| stream)
+                })
+                .await;
                 let connection_state = worker_state.clone();
                 let Ok(stream) = stream.into_std() else {
                     continue;
@@ -397,13 +402,27 @@ impl WireIngress {
                 })
                 .await;
             }
-            worker_state.set_acp_wire_socket(None);
         });
         Ok(Self {
             state: state.clone(),
             task,
             _directory: directory,
         })
+    }
+}
+
+async fn accept_wire_connection<F>(mut accept: impl FnMut() -> F) -> tokio::net::UnixStream
+where
+    F: std::future::Future<Output = io::Result<tokio::net::UnixStream>>,
+{
+    loop {
+        match accept().await {
+            Ok(stream) => return stream,
+            Err(error) => {
+                eprintln!("hub: ACP Wire ingress accept failed: {error}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
     }
 }
 
@@ -617,6 +636,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wire_accept_retries_a_transient_error() {
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let mut server = Some(server);
+        let mut attempts = 0;
+        let accepted = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            super::accept_wire_connection(|| {
+                attempts += 1;
+                std::future::ready(if attempts == 1 {
+                    Err(std::io::Error::from(std::io::ErrorKind::ConnectionAborted))
+                } else {
+                    Ok(server.take().unwrap())
+                })
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(attempts, 2);
+        client.try_write(b"x").unwrap();
+        accepted.readable().await.unwrap();
+        let mut byte = [0];
+        assert_eq!(accepted.try_read(&mut byte).unwrap(), 1);
+        assert_eq!(&byte, b"x");
+    }
+
+    #[tokio::test]
     async fn interrupt_holds_assignment_authority_through_driver_call() {
         let (home, state, factory) = fixture();
         let _ingress = WireIngress::start(&state).unwrap();
@@ -824,6 +869,202 @@ mod tests {
         assert_eq!(cancelled["queue"][0]["id"], uncertain.id);
         assert_eq!(cancelled["queue"][0]["delivery_state"], "unconfirmed");
         assert_eq!(cancelled["queue"][0]["retired_acp"], true);
+    }
+
+    #[tokio::test]
+    async fn retired_acp_history_has_no_active_session_or_busy_state() {
+        let (home, state, factory) = fixture();
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        let response = spin_up(&state, &home, factory.vendor_id());
+        assert!(matches!(response.status, 200 | 201));
+        let hosted_id = format!("{}:acp-test", factory.vendor_id());
+        let session = format!("{SESSIONS}/{hosted_id}");
+        let binding = state.acp_driver(&hosted_id).unwrap().binding();
+        let record = lifecycle::find_hosted_session(&*state.open_store().unwrap(), &[&hosted_id])
+            .unwrap()
+            .unwrap();
+        let (prompt, _) = state
+            .enqueue_acp_prompt(
+                &hosted_id,
+                &binding,
+                super::prompt_input(
+                    &record,
+                    "Keep this in the retired journal".into(),
+                    "Keep this in the retired journal".into(),
+                    "owner".into(),
+                    Vec::new(),
+                ),
+                None,
+            )
+            .ok()
+            .flatten()
+            .unwrap();
+        for _ in 0..2 {
+            check(
+                request(
+                    &state,
+                    "POST",
+                    &format!("{session}/decommission"),
+                    Some(json!({"mode": "teardown"})),
+                ),
+                200,
+            );
+        }
+
+        let sessions = check(request(&state, "GET", SESSIONS, None), 200);
+        assert!(
+            sessions["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["id"] != hosted_id),
+            "{sessions}",
+        );
+        let history = check(
+            request(&state, "GET", &format!("{session}/queue"), None),
+            200,
+        );
+        assert_eq!(history["session_id"], hosted_id);
+        assert_eq!(history["queue"][0]["id"], prompt.id);
+        assert_eq!(history["queue"][0]["retired_acp"], true);
+        assert!(history.get("is_busy").is_none(), "{history}");
+        assert!(history.get("in_flight_unconfirmed").is_none(), "{history}");
+    }
+
+    #[tokio::test]
+    async fn retired_acp_does_not_shadow_a_registered_native_successor() {
+        use fl_core::agent::{AgentRole, RegisterAgentArgs};
+        use fl_core::store::AgentRegistry;
+
+        let (home, state, factory) =
+            fixture_with_factory(FakeFactory::with_vendor(ANTIGRAVITY_VENDOR));
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        let response = spin_up(&state, &home, factory.vendor_id());
+        assert!(matches!(response.status, 200 | 201));
+        let hosted_id = format!("{}:acp-test", factory.vendor_id());
+        let lifecycle_path = format!("{SESSIONS}/{hosted_id}/decommission");
+        check(
+            request(
+                &state,
+                "POST",
+                &lifecycle_path,
+                Some(json!({"mode": "teardown"})),
+            ),
+            200,
+        );
+
+        state
+            .open_store()
+            .unwrap()
+            .register_agent(RegisterAgentArgs {
+                display_name: "acp-test".into(),
+                email: None,
+                project: "test-project".into(),
+                role: AgentRole::Assistant,
+                extra_areas: vec![],
+                create_area: false,
+                replace: true,
+                at: crate::stamp::now(),
+                by: "owner".into(),
+            })
+            .unwrap();
+        let native = "native-successor";
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit(
+            "acp-test",
+            VendorRoute::Agy {
+                conversation_id: native.into(),
+                ls_pid: None,
+                ls_address: None,
+                csrf_token: None,
+                agentapi_exe: None,
+            },
+            crate::stamp::now(),
+        );
+        routes.save(Some(&state.route_files().primary())).unwrap();
+
+        let sessions = check(request(&state, "GET", SESSIONS, None), 200);
+        let rows = sessions["sessions"].as_array().unwrap();
+        assert!(!rows.iter().any(|row| row["id"] == hosted_id), "{sessions}");
+        let row = rows
+            .iter()
+            .find(|row| row["id"] == native)
+            .expect("Native route");
+        assert_eq!(row["session_protocol"], "native");
+        assert_eq!(row["source"], "route");
+
+        let model = check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{native}/model"),
+                Some(json!({"model": "gemini-3.1-pro-high"})),
+            ),
+            200,
+        );
+        assert_eq!(model["persisted"], false);
+        let retired = lifecycle::find_hosted_session(&*state.open_store().unwrap(), &[&hosted_id])
+            .unwrap()
+            .unwrap();
+        assert!(lifecycle::is_retired_acp(&retired));
+        assert!(retired.model.is_none());
+
+        state.mark_session_in_flight_released(native);
+        let prompt = check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/prompt"),
+                Some(json!({"prompt": "Native successor prompt"})),
+            ),
+            200,
+        );
+        assert_eq!(prompt["session_id"], native);
+        assert_eq!(prompt["queued"], true);
+
+        let queue = check(
+            request(
+                &state,
+                "GET",
+                &format!("{SESSIONS}/{hosted_id}/queue"),
+                None,
+            ),
+            200,
+        );
+        assert_eq!(queue["session_id"], native);
+        assert_eq!(queue["queue"][0]["id"], prompt["prompt_id"]);
+        assert_eq!(queue["is_busy"], true);
+
+        let prepare = check(
+            request(
+                &state,
+                "POST",
+                &lifecycle_path,
+                Some(json!({"mode": "prepare"})),
+            ),
+            200,
+        );
+        assert_eq!(prepare["session_id"], native);
+        assert!(state.acp_driver(&hosted_id).is_none());
+        let teardown = check(
+            request(
+                &state,
+                "POST",
+                &lifecycle_path,
+                Some(json!({"mode": "teardown"})),
+            ),
+            200,
+        );
+        assert_eq!(teardown["session_id"], native);
+        assert_eq!(teardown["unregistered"], true);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

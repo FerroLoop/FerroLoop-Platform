@@ -6048,7 +6048,22 @@ fn handle_dynamic_api_routes(
                 }
                 let home = state.config.home_override.as_deref();
                 let sessions = lookup_sessions(&snap, state.route_files());
-                let (resolved_id, persona) = resolve_session_target_in(&sessions, &session_id);
+                let successor = crate::discovery::lookup_retired_acp_successor(
+                    &snap,
+                    state.route_files(),
+                    &session_id,
+                );
+                if successor.is_none()
+                    && discovered_session_target(&sessions, &session_id).is_none()
+                    && state.session_queue(&session_id).is_empty()
+                    && let Some(history) = acp::retired_queue_view(state, &session_id)
+                {
+                    return history;
+                }
+                let (resolved_id, persona) = match successor {
+                    Some((session, _)) => (session.id, session.persona),
+                    None => resolve_session_target_in(&sessions, &session_id),
+                };
                 let draft_persona = queue_view_persona(&session_id, persona.as_deref());
                 if let Some(legacy) = exact_codex_legacy_queue_key(state, &sessions, &resolved_id)
                     && (is_exact_codex_queue_request(&resolved_id, &legacy, &session_id)
@@ -9516,6 +9531,9 @@ fn handle_post_session_prompt(
     } else if let Some(persona) = qualified_antigravity_persona {
         let Some((session, routes)) =
             lookup_qualified_antigravity_session(&names, files, persona, !authority.is_owner())
+                .or_else(|| {
+                    crate::discovery::lookup_retired_acp_successor(&names, files, session_id.trim())
+                })
         else {
             cleanup_undelivered_attachments();
             return antigravity_hosted_missing_or_unverified_refusal(
@@ -10665,6 +10683,7 @@ fn antigravity_hosted_queue(
         })
     };
     let Some((session, routes)) = lookup_qualified_antigravity_session(snap, files, persona, false)
+        .or_else(|| crate::discovery::lookup_retired_acp_successor(snap, files, session_id))
     else {
         return unresolved();
     };
@@ -11409,7 +11428,10 @@ fn hosted_record_for(
         all.push(persona);
     }
     let store = state.open_store().ok()?;
-    lifecycle::find_hosted_session(&*store, &all).ok().flatten()
+    lifecycle::find_hosted_session(&*store, &all)
+        .ok()
+        .flatten()
+        .filter(|record| !lifecycle::is_retired_acp(record))
 }
 
 /// `POST /api/v1/sessions/:id/model`: persist before any live delivery or override.
@@ -11711,7 +11733,8 @@ pub(crate) fn handle_post_session_model_with(
     // A native session id without a discoverable persona must also never claim a record
     // belonging to a different adapter.
     let hosted = hosted.filter(|record| {
-        route_vendor_hint.is_none_or(|vendor| record.vendor.eq_ignore_ascii_case(vendor))
+        !lifecycle::is_retired_acp(record)
+            && route_vendor_hint.is_none_or(|vendor| record.vendor.eq_ignore_ascii_case(vendor))
     });
     if matched.is_none() && route.is_none() && hosted.is_none() {
         if let Some(refused) = effort_refused_before_vendor() {
@@ -12367,15 +12390,16 @@ thread_local! {
         std::cell::RefCell::new(None);
 }
 
-// A saved record locates its persona without probing a runtime before ownership. Discovery
-// remains necessary only for an unmanaged/native target with no matching hosted record.
+// A nonterminal saved record locates its persona without probing a runtime before ownership.
+// A retired ACP slot can also have an explicitly registered Native successor.
 fn lifecycle_candidate(
     state: &HubState,
     session_id: &str,
 ) -> Result<SessionTarget, LifecycleError> {
     let snap = {
         let store = state.try_open_lifecycle_store()?;
-        if let Some(record) = lifecycle::find_hosted_session(&*store, &[session_id])? {
+        let saved = lifecycle::find_hosted_session(&*store, &[session_id])?;
+        if let Some(record) = saved.filter(|record| !lifecycle::is_retired_acp(record)) {
             // Capture the stream while the selected record is still under the same guard.
             return SessionTarget::from_hosted(
                 &*store,
@@ -12403,7 +12427,7 @@ fn lifecycle_candidate(
             f();
         }
     });
-    let discovered = resolve_session_target_from_snapshot(state, &snap, session_id);
+    let discovered = resolve_lifecycle_session(state, &snap, session_id);
     let store = state.try_open_lifecycle_store()?;
     SessionTarget::resolve(&*store, session_id, Some(discovered))
 }
@@ -12416,16 +12440,54 @@ pub(crate) fn owned_lifecycle_target<'a>(
     persona: &str,
 ) -> Result<(crate::HubStoreGuard<'a>, SessionTarget), LifecycleError> {
     let saved = lifecycle::find_hosted_session(&*store, &[session_id])?;
-    let discovered = if let Some(record) = saved {
+    let discovered = if let Some(record) = saved.filter(|record| !lifecycle::is_retired_acp(record))
+    {
         (record.session_id, Some(record.persona))
     } else {
         let snap = snapshot_discovery_store(&store);
         drop(store);
-        let discovered = resolve_session_target_from_snapshot(state, &snap, session_id);
+        let discovered = resolve_lifecycle_session(state, &snap, session_id);
         let store = state.reopen_registry_store(assignments)?;
         return checked_owned_target(store, session_id, persona, discovered);
     };
     checked_owned_target(store, session_id, persona, discovered)
+}
+
+fn resolve_lifecycle_session(
+    state: &HubState,
+    snap: &DiscoveryStoreSnapshot,
+    session_id: &str,
+) -> (String, Option<String>) {
+    let session_id = session_id.trim();
+    if snap.retired_acp_ids.contains(session_id) {
+        return crate::discovery::lookup_retired_acp_successor(
+            snap,
+            state.route_files(),
+            session_id,
+        )
+        .map_or_else(
+            || (session_id.to_owned(), None),
+            |(session, _)| (session.id, session.persona),
+        );
+    }
+    resolve_session_target_from_snapshot(state, snap, session_id)
+}
+
+fn ensure_retired_acp_selection(
+    selected: &SessionTarget,
+    current: &SessionTarget,
+) -> Result<(), LifecycleError> {
+    if selected
+        .hosted
+        .as_ref()
+        .is_some_and(lifecycle::is_retired_acp)
+        && selected.discovered_id != current.discovered_id
+    {
+        return Err(LifecycleError::Conflict(
+            "lifecycle discovery changed during selection".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn checked_owned_target<'a>(
@@ -12488,11 +12550,10 @@ fn handle_post_session_decommission(
     let selected = target;
     let by = authority.actor_name();
     let env = lifecycle_env(state);
-    if let Some(record) = selected
-        .hosted
-        .as_ref()
-        .filter(|record| record.session_protocol == fl_core::SessionProtocolKind::AcpV1Stdio)
-    {
+    if let Some(record) = selected.hosted.as_ref().filter(|record| {
+        record.session_protocol == fl_core::SessionProtocolKind::AcpV1Stdio
+            && (lifecycle::is_live_hosted(record) || selected.discovered_id == record.session_id)
+    }) {
         return match lifecycle::decommission_acp_http(
             state,
             &env,
@@ -12521,6 +12582,7 @@ fn handle_post_session_decommission(
         let assignments = lifecycle::protect_hosted_launch(&store)?;
         let (store, target) =
             owned_lifecycle_target(state, store, &assignments, session_id, &persona)?;
+        ensure_retired_acp_selection(&selected, &target)?;
         let discovered_id = target.discovered_id.clone();
         let (store, target, artifact_candidates) = if mode == DecommissionMode::Teardown {
             let snap = snapshot_discovery_store(&store);
@@ -12676,15 +12738,15 @@ pub(crate) fn handle_post_session_remodel_with_env(
         Ok(target) => target,
         Err(e) => return lifecycle_error_response(&e),
     };
-    if target
-        .hosted
-        .as_ref()
-        .is_some_and(|record| record.session_protocol == fl_core::SessionProtocolKind::AcpV1Stdio)
-    {
+    if target.hosted.as_ref().is_some_and(|record| {
+        record.session_protocol == fl_core::SessionProtocolKind::AcpV1Stdio
+            && lifecycle::is_live_hosted(record)
+    }) {
         return acp::legacy_control_refused("remodel");
     }
     let by = authority.actor_name();
     let persona = target.persona.clone();
+    let selected = target;
     match lifecycle::with_lifecycle_fence(env, &persona, "remodel", |env| {
         #[cfg(test)]
         BEFORE_REMODEL_STORE_READ.with_borrow_mut(|hook| {
@@ -12697,6 +12759,7 @@ pub(crate) fn handle_post_session_remodel_with_env(
         let assignments = lifecycle::protect_hosted_launch(&store)?;
         let (store, target) =
             owned_lifecycle_target(state, store, &assignments, session_id, &persona)?;
+        ensure_retired_acp_selection(&selected, &target)?;
         let mut observations = lifecycle::LaunchAuthObservations::new();
         let (store, target) = if let Some(auth_target) =
             lifecycle::remodel_auth_target(&*store, env, &target, &payload, caller)?
@@ -12709,6 +12772,7 @@ pub(crate) fn handle_post_session_remodel_with_env(
         } else {
             (store, target)
         };
+        ensure_retired_acp_selection(&selected, &target)?;
         Ok(
             match run_remodel(
                 state,
