@@ -2,7 +2,7 @@
 use super::*;
 use ferrohost_antigravity_route_evidence::control::TeardownPresence;
 use fl_host_proto::StreamId;
-use fl_wire::identity::RouteEntry;
+use fl_wire::identity::{RouteEntry, proc_alive_matching_start};
 
 /// Capture the exact launch, including a canonical slot selected through a
 /// matching adopted record. Prepared launches are never eligible for hydration.
@@ -171,6 +171,193 @@ impl NativeTeardown {
         key.eq_ignore_ascii_case(&record.persona)
             && entry.persona.eq_ignore_ascii_case(&record.persona)
             && entry.route.matches_hosted_vendor(&record.vendor)
+    }
+
+    fn unconfirmed_antigravity_launch<S: StateStore>(
+        store: &S,
+        record: &HostedSessionRecord,
+    ) -> Result<bool, LifecycleError> {
+        Ok(record.vendor == ANTIGRAVITY_VENDOR_ID
+            && record.hosted
+            && record.session_id == format!("{}:{}", record.vendor, record.persona)
+            && record.hydration_status != HydrationStatus::Confirmed
+            && record.vendor_session_id.is_none()
+            && record.tombstone_ids.is_empty()
+            && load_hydration_receipt(store, record)?
+                .is_none_or(|receipt| !receipt_matches_record(&receipt, record)))
+    }
+
+    fn agy_process_is_live(record: &HostedSessionRecord) -> bool {
+        record
+            .pid
+            .is_some_and(|pid| proc_alive_matching_start(pid, record.pid_start_time))
+            || record
+                .runtime_leader_pid
+                .filter(|pid| Some(*pid) != record.pid)
+                .is_some_and(|pid| proc_alive_matching_start(pid, None))
+    }
+
+    fn provisional_agy_route(record: &HostedSessionRecord, slot: &str, entry: &RouteEntry) -> bool {
+        let VendorRoute::Agy {
+            conversation_id,
+            ls_pid,
+            ls_address: None,
+            csrf_token: None,
+            ..
+        } = &entry.route
+        else {
+            return false;
+        };
+        let id = conversation_id.trim();
+        let same_registration = entry.hosted_id.as_deref() == Some(record.session_id.as_str())
+            && record.hydration_generation.is_some()
+            && entry.hydration_generation == record.hydration_generation;
+        // Wire's passive Host discovery uses the terminal slot as a placeholder.
+        // Older snapshots can carry the hosted key or an empty ID.
+        (id.is_empty() || id == slot || id == record.session_id)
+            && (same_registration
+                || (!entry.explicit
+                    && entry.hosted_id.is_none()
+                    && entry.hydration_generation.is_none()))
+            && entry.registered_hosted_native_id.is_none()
+            && entry.external_rebind_from.is_none()
+            && ls_pid.is_none_or(|pid| {
+                !proc_alive_matching_start(pid, entry.pid_start_time)
+                    && (record.pid.is_none() && record.runtime_leader_pid.is_none()
+                        || Some(pid) == record.pid
+                        || Some(pid) == record.runtime_leader_pid)
+                    && (Some(pid) != record.pid
+                        || entry.pid_start_time.is_none()
+                        || record.pid_start_time.is_none()
+                        || entry.pid_start_time == record.pid_start_time)
+            })
+    }
+
+    fn route_names_persona(record: &HostedSessionRecord, key: &str, entry: &RouteEntry) -> bool {
+        key.eq_ignore_ascii_case(&record.persona)
+            || entry.persona.eq_ignore_ascii_case(&record.persona)
+    }
+
+    fn unambiguous_provisional_agy_routes(
+        record: &HostedSessionRecord,
+        slot: &str,
+        files: &[LockedRouteFile],
+    ) -> bool {
+        files
+            .iter()
+            .flat_map(|file| &file.table.entries)
+            .filter(|(key, entry)| {
+                Self::route_names_persona(record, key, entry)
+                    && matches!(entry.route, VendorRoute::Agy { .. })
+            })
+            .all(|(key, entry)| {
+                Self::route_for_persona(record, key, entry)
+                    && Self::provisional_agy_route(record, slot, entry)
+            })
+    }
+
+    pub(super) fn stopped_agy_history<S: StateStore>(
+        &self,
+        store: &S,
+        record: &HostedSessionRecord,
+    ) -> Result<bool, LifecycleError> {
+        Ok(record.status.eq_ignore_ascii_case(STATUS_STOPPED)
+            && self.pinned.is_none()
+            && Self::unconfirmed_antigravity_launch(store, record)?)
+    }
+
+    pub(super) fn verify_agy_history_routes(
+        &self,
+        record: &HostedSessionRecord,
+        files: &[LockedRouteFile],
+        persona_still_running: bool,
+    ) -> Result<(), LifecycleError> {
+        let target = hosted_tmux_target(&record.vendor, &record.persona);
+        let slot = exact_host_unit(&target, &self.hosted_id);
+        let competing_vendor = !persona_still_running
+            && files
+                .iter()
+                .flat_map(|file| &file.table.entries)
+                .any(|(key, entry)| {
+                    Self::route_names_persona(record, key, entry)
+                        && !entry.route.matches_hosted_vendor(&record.vendor)
+                });
+        if competing_vendor
+            || !slot.is_some_and(|slot| {
+                Self::unambiguous_provisional_agy_routes(record, slot.as_str(), files)
+            })
+        {
+            return Err(LifecycleError::Conflict(
+                "cannot confirm the selected native conversation; keep its route and retry teardown".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_agy_history_vacant(
+        &self,
+        runtime: &dyn SessionRuntime,
+        record: &HostedSessionRecord,
+    ) -> Result<(), LifecycleError> {
+        if Self::agy_process_is_live(record) {
+            return Err(LifecycleError::Conflict(
+                "the selected native launch still has a live process; retry teardown".into(),
+            ));
+        }
+        runtime.stop_transfer_stream(Some(&self.host), None, &self.hosted_id)
+    }
+
+    /// Remove a discovery placeholder only after the bound launch vacates
+    /// the whole Host slot. The route files could already name a successor.
+    pub(super) fn release_dead_agy_route<S: StateStore>(
+        store: &S,
+        env: &LifecycleEnv<'_>,
+        record: &HostedSessionRecord,
+        evidence: &HostedExitIncident,
+    ) -> Result<(), LifecycleError> {
+        if !env.runtime.separate_vendor_units()
+            || !Self::unconfirmed_antigravity_launch(store, record)?
+            || Self::agy_process_is_live(record)
+            || evidence.pending_teardown(record).is_some()
+        {
+            return Ok(());
+        }
+        let target = hosted_tmux_target(&record.vendor, &record.persona);
+        let Some(stream) = evidence.bound_stream(record).filter(|stream| {
+            exact_host_unit(&target, &record.session_id).as_ref() == Some(&stream.session)
+                && record
+                    .host_session_id
+                    .as_deref()
+                    .is_none_or(|id| id == stream.session.as_str())
+        }) else {
+            return Ok(());
+        };
+        if !runtime_sharers(store, env.runtime, record)?.is_empty() {
+            return Ok(());
+        }
+        edit_saved_routes(env.route_files(), |files| {
+            if !files.iter().any(|file| {
+                file.table.entries.iter().any(|(key, entry)| {
+                    !entry.explicit && Self::route_for_persona(record, key, entry)
+                })
+            }) || !Self::unambiguous_provisional_agy_routes(
+                record,
+                stream.session.as_str(),
+                files,
+            ) {
+                return Ok(());
+            }
+            env.runtime
+                .stop_transfer_stream(Some(&stream.host), None, &record.session_id)?;
+            for file in files {
+                let before = file.table.entries.len();
+                file.table.entries.retain(|key, entry| {
+                    entry.explicit || !Self::route_for_persona(record, key, entry)
+                });
+                file.changed = before != file.table.entries.len();
+            }
+            Ok(())
+        })
     }
 
     // While another conversation keeps the persona, only this exact registration

@@ -11,6 +11,8 @@ struct NativeRuntime {
     current: RefCell<Option<StreamId>>,
     writable: Cell<bool>,
     fail_before_stop: Cell<bool>,
+    vacancy_probe_fails_once: Cell<bool>,
+    occupy_after_vacancy: RefCell<Option<StreamId>>,
     leader_checks_left: Cell<Option<usize>>,
     interrupt_after_stop: Cell<bool>,
     replace_after_stop: bool,
@@ -47,12 +49,13 @@ impl SessionRuntime for NativeRuntime {
         assert_eq!(host, Some(&self.host));
         let pending = || LifecycleError::Conflict("slot busy".into());
         let Some(stream) = stream else {
-            return self
-                .current
-                .borrow()
-                .is_none()
-                .then_some(())
-                .ok_or_else(pending);
+            if self.current.borrow().is_some() || self.vacancy_probe_fails_once.replace(false) {
+                return Err(pending());
+            }
+            if let Some(stream) = self.occupy_after_vacancy.take() {
+                self.current.replace(Some(stream));
+            }
+            return Ok(());
         };
         assert!(self.owns_writable_host_stream(stream, id));
         if self.fail_before_stop.replace(false) {
@@ -74,6 +77,13 @@ impl SessionRuntime for NativeRuntime {
     }
     fn exists(&self, _: &str) -> bool {
         self.current.borrow().is_some()
+    }
+    fn presence(&self, unit: &str) -> RuntimePresence {
+        if self.exists(unit) {
+            RuntimePresence::Alive
+        } else {
+            RuntimePresence::Gone
+        }
     }
     fn owns(&self, _: &str, _: &str) -> bool {
         true
@@ -144,6 +154,8 @@ fn run_teardown(scenario: Scenario) {
         writable: Cell::new(!matches!(scenario, Scenario::Unwritable)),
         replace_after_stop: matches!(scenario, Scenario::ReplacedDuringStop),
         fail_before_stop: Cell::new(false),
+        vacancy_probe_fails_once: Cell::new(false),
+        occupy_after_vacancy: RefCell::new(None),
         leader_checks_left: Cell::new(None),
         interrupt_after_stop: Cell::new(matches!(scenario, Scenario::Interrupted)),
         stopped: RefCell::new(Vec::new()),
@@ -285,6 +297,8 @@ fn native_fixture(
         writable: Cell::new(true),
         replace_after_stop: false,
         fail_before_stop: Cell::new(false),
+        vacancy_probe_fails_once: Cell::new(false),
+        occupy_after_vacancy: RefCell::new(None),
         leader_checks_left: Cell::new(None),
         interrupt_after_stop: Cell::new(false),
         stopped: RefCell::new(Vec::new()),
@@ -363,6 +377,287 @@ fn native_teardown_refuses_recast_assignments_even_after_the_slot_is_vacant() {
                 assert_eq!(RouteTable::load(Some(&path)).get("ada"), routes.get("ada"));
             }
         }
+    }
+}
+
+fn save_agy_route(home: &Path, id: &str, pid: Option<u32>) -> PathBuf {
+    let path = home.join(".cache/agent-bus/routes.json");
+    let mut routes = RouteTable::default();
+    routes.upsert(
+        "ada",
+        VendorRoute::Agy {
+            conversation_id: id.into(),
+            ls_pid: pid,
+            ls_address: None,
+            csrf_token: None,
+            agentapi_exe: None,
+        },
+        At::from_unix_millis(0),
+    );
+    routes.save(Some(&path)).unwrap();
+    path
+}
+
+#[test]
+fn antigravity_trust_exit_watch_releases_a_vacant_provisional_route() {
+    let store = MemStore::default();
+    let home = TempDir::new().unwrap();
+    let (mut record, runtime) = native_fixture(&store, ANTIGRAVITY_VENDOR_ID, false);
+    record.cwd = Some(home.path().display().to_string());
+    persist_hosted_session(&store, &record, "owner").unwrap();
+    let stream = runtime.current.take().unwrap();
+    let path = save_agy_route(home.path(), stream.session.as_str(), None);
+    let fake = FakeRuntime::default();
+    let env = LifecycleEnv {
+        runtime: &runtime,
+        ..fake.env(home.path())
+    };
+
+    let (_, still_owned) =
+        watch_antigravity_workspace_trust(&store, || Ok(&store), &env, &mut record, Some(&stream))
+            .unwrap();
+    assert!(!still_owned);
+    assert!(RouteTable::load(Some(&path)).get("ada").is_none());
+    assert!(runtime.stopped.borrow().is_empty());
+}
+
+#[test]
+fn antigravity_trust_exit_reconcile_releases_the_provisional_route() {
+    let store = MemStore::default();
+    let home = TempDir::new().unwrap();
+    let (record, runtime) = native_fixture(&store, ANTIGRAVITY_VENDOR_ID, false);
+    register(&store, "ada", "ferroloop", AgentRole::Assistant);
+    let path = save_agy_route(home.path(), "Ada.antigravity", None);
+    let fake = FakeRuntime::default();
+    let env = LifecycleEnv {
+        runtime: &runtime,
+        ..fake.env(home.path())
+    };
+
+    reconcile_dead_hosted_sessions(&store, &env, "owner").unwrap();
+    assert!(RouteTable::load(Some(&path)).get("ada").is_some());
+    runtime.current.replace(None);
+    reconcile_dead_hosted_sessions(&store, &env, "owner").unwrap();
+    assert_eq!(hosted_status(&store, &record.session_id), STATUS_RUNNING);
+    assert!(RouteTable::load(Some(&path)).get("ada").is_some());
+    let original = std::fs::read(&path).unwrap();
+    runtime.vacancy_probe_fails_once.set(true);
+    reconcile_dead_hosted_sessions(&store, &env, "owner").unwrap();
+    assert_eq!(hosted_status(&store, &record.session_id), STATUS_RUNNING);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    TEST_FAIL_CHECKED_ROUTE_SAVE.with(|failure| failure.replace(Some(path.clone())));
+    reconcile_dead_hosted_sessions(&store, &env, "owner").unwrap();
+    assert_eq!(hosted_status(&store, &record.session_id), STATUS_RUNNING);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    reconcile_dead_hosted_sessions(&store, &env, "owner").unwrap();
+    assert_eq!(hosted_status(&store, &record.session_id), STATUS_STOPPED);
+    assert!(RouteTable::load(Some(&path)).get("ada").is_none());
+    assert!(runtime.stopped.borrow().is_empty());
+    assert_eq!(
+        store.agent_by_name("ada").unwrap().unwrap().status,
+        AgentStatus::Active
+    );
+    assert!(fl_wire::identity::load_decommissioned_session_ids(Some(home.path())).is_empty());
+}
+
+#[test]
+fn antigravity_trust_exit_reconcile_preserves_a_native_route() {
+    let store = MemStore::default();
+    let home = TempDir::new().unwrap();
+    let (record, runtime) = native_fixture(&store, ANTIGRAVITY_VENDOR_ID, false);
+    runtime.current.replace(None);
+    let path = save_agy_route(home.path(), NATIVE_ID, None);
+    let original = std::fs::read(&path).unwrap();
+    let fake = FakeRuntime::default();
+    let env = LifecycleEnv {
+        runtime: &runtime,
+        ..fake.env(home.path())
+    };
+
+    reconcile_dead_hosted_sessions(&store, &env, "owner").unwrap();
+    reconcile_dead_hosted_sessions(&store, &env, "owner").unwrap();
+    assert_eq!(hosted_status(&store, &record.session_id), STATUS_STOPPED);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert!(runtime.stopped.borrow().is_empty());
+}
+
+#[test]
+fn antigravity_trust_exit_history_can_be_torn_down_without_a_conversation() {
+    for (provisional, retired) in [
+        (None, false),
+        (None, true),
+        (Some("Ada.antigravity"), false),
+        (Some("antigravity:ada"), false),
+        (Some(""), false),
+    ] {
+        let store = MemStore::default();
+        let home = TempDir::new().unwrap();
+        let (mut record, runtime) = native_fixture(&store, ANTIGRAVITY_VENDOR_ID, false);
+        record.status = STATUS_STOPPED.into();
+        if provisional == Some("") {
+            record.hydration_status = HydrationStatus::Failed;
+        }
+        persist_hosted_session(&store, &record, "owner").unwrap();
+        register(&store, "ada", "ferroloop", AgentRole::Assistant);
+        if retired {
+            let agent = store.agent_by_name("ada").unwrap().unwrap();
+            store
+                .retire_agent_with_policy(
+                    &agent.id,
+                    stamp::now(),
+                    "owner",
+                    AgentRegistrationPolicy::Trusted,
+                )
+                .unwrap();
+        }
+        runtime.current.replace(None);
+        let path = provisional.map(|id| save_agy_route(home.path(), id, None));
+        let fake = FakeRuntime::default();
+        let env = LifecycleEnv {
+            runtime: &runtime,
+            ..fake.env(home.path())
+        };
+        let target = SessionTarget::resolve(&store, &record.session_id, None).unwrap();
+        let result = teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {});
+        let result = result.unwrap_or_else(|err| panic!("{provisional:?}: {err}"));
+        assert_eq!(result.status, STATUS_DECOMMISSIONED);
+        assert!(!result.runtime_stopped);
+        assert!(runtime.stopped.borrow().is_empty());
+        assert!(path.is_none_or(|path| RouteTable::load(Some(&path)).get("ada").is_none()));
+        let saved = get_hosted_session_by_id(&store, &record.session_id)
+            .unwrap()
+            .unwrap();
+        assert!(saved.vendor_session_id.is_none());
+        assert!(saved.tombstone_ids.is_empty());
+        assert_eq!(
+            store.agent_by_name("ada").unwrap().unwrap().status,
+            AgentStatus::Retired
+        );
+    }
+}
+
+#[test]
+fn antigravity_trust_exit_history_preserves_teardown_refusals() {
+    for case in [
+        "confirmed",
+        "confirmed by receipt",
+        "occupied",
+        "replacement",
+        "reoccupied during teardown",
+        "native conversation without proof",
+        "foreign route metadata",
+        "foreign vendor",
+        "live route process",
+        "live recorded process",
+        "recast assignment",
+    ] {
+        let store = MemStore::default();
+        let home = TempDir::new().unwrap();
+        let (mut record, runtime) = native_fixture(&store, ANTIGRAVITY_VENDOR_ID, false);
+        record.status = STATUS_STOPPED.into();
+        if case == "confirmed" {
+            record.hydration_status = HydrationStatus::Confirmed;
+        }
+        if case == "live recorded process" {
+            record.pid = Some(std::process::id());
+            record.pid_start_time = fl_wire::identity::proc_start_time_ticks(std::process::id());
+        }
+        if case == "confirmed by receipt" {
+            let generation = next_hydration_generation();
+            record.hydration_status = HydrationStatus::Failed;
+            record.hydration_generation = Some(generation.clone());
+            save_stream(&store, &record, runtime.current.borrow().as_ref().unwrap());
+            let receipt = HydrationReceipt {
+                session_id: record.session_id.clone(),
+                persona: record.persona.clone(),
+                generation: generation.clone(),
+                accepted_at_ms: now_ms(),
+            };
+            store
+                .upsert_state(UpsertStateArgs {
+                    scope: StateScope::Workspace,
+                    slug: hydration_ack_slug(&generation),
+                    sensitivity: SensitivityPatch::Inherit,
+                    payload: StatePayload::Runtime(RuntimeEntry {
+                        value: serde_json::to_value(receipt).unwrap(),
+                        merge_mode: MergeMode::LastWriter,
+                    }),
+                    at: stamp::now(),
+                    by: "ada".into(),
+                })
+                .unwrap();
+        }
+        persist_hosted_session(&store, &record, "owner").unwrap();
+        register(
+            &store,
+            "ada",
+            if case == "recast assignment" {
+                "elsewhere"
+            } else {
+                "ferroloop"
+            },
+            AgentRole::Assistant,
+        );
+        let route = if case == "native conversation without proof" {
+            NATIVE_ID
+        } else {
+            "Ada.antigravity"
+        };
+        let path = save_agy_route(
+            home.path(),
+            route,
+            (case == "live route process").then(std::process::id),
+        );
+        if case == "foreign route metadata" {
+            let mut table = RouteTable::load(Some(&path));
+            table.entries.get_mut("ada").unwrap().hydration_generation = Some("successor".into());
+            table.save(Some(&path)).unwrap();
+        }
+        let path = if case == "foreign vendor" {
+            save_claude_route(home.path(), "ada", NATIVE_ID)
+        } else {
+            path
+        };
+        match case {
+            "occupied" => (),
+            "reoccupied during teardown" => {
+                // An apparently vacant preflight slot can acquire a child
+                // before the locked route change is published.
+                runtime.occupy_after_vacancy.replace(runtime.current.take());
+            }
+            "replacement" => {
+                runtime.current.borrow_mut().as_mut().unwrap().epoch = SessionEpoch(8);
+            }
+            _ => {
+                runtime.current.replace(None);
+            }
+        }
+        let before = std::fs::read(&path).unwrap();
+        let agent = store.agent_by_name("ada").unwrap().unwrap();
+        let fake = FakeRuntime::default();
+        let env = LifecycleEnv {
+            runtime: &runtime,
+            ..fake.env(home.path())
+        };
+        let target = SessionTarget::resolve(&store, &record.session_id, None).unwrap();
+        let result = teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {
+            panic!("cleared the queue for {case}")
+        });
+        assert!(
+            matches!(result, Err(LifecycleError::Conflict(_))),
+            "{case}: {result:?}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(
+            get_hosted_session_by_id(&store, &record.session_id)
+                .unwrap()
+                .unwrap(),
+            record
+        );
+        assert_eq!(store.agent_by_name("ada").unwrap().unwrap(), agent);
+        assert!(runtime.stopped.borrow().is_empty());
     }
 }
 
