@@ -188,7 +188,11 @@ pub(super) fn queue_view(state: &HubState, record: &HostedSessionRecord) -> Http
 }
 
 pub(super) fn cancel_pending_prompt(state: &HubState, id: &str, prompt_id: &str) -> HttpResponse {
-    let Some((item, queue)) = state.remove_queued_prompt(id, prompt_id) else {
+    let removed = state
+        .remove_queued_prompt(id, prompt_id)
+        .map(|(item, _)| (item, state.acp_queue_with_history(id)))
+        .or_else(|| state.remove_retired_acp_pending_prompt(id, prompt_id));
+    let Some((item, queue)) = removed else {
         if !state.queue_available() {
             return queue_unavailable(id);
         }
@@ -201,8 +205,11 @@ pub(super) fn cancel_pending_prompt(state: &HubState, id: &str, prompt_id: &str)
     };
     let in_flight_unconfirmed = queue
         .iter()
-        .any(|item| item.delivery_state == QueuedDeliveryState::Unconfirmed);
+        .any(|item| !item.retired_acp && item.delivery_state == QueuedDeliveryState::Unconfirmed);
     let is_busy = in_flight_unconfirmed
+        || queue
+            .iter()
+            .any(|item| item.delivery_state == QueuedDeliveryState::Sending)
         || state.acp_driver(id).is_none_or(|driver| {
             !matches!(
                 driver.observe(&driver.binding(), Duration::from_millis(250)),
@@ -708,6 +715,66 @@ mod tests {
             state.enqueue_acp_prompt(&hosted_id, &binding, input(), Some(&wire_id)),
             Ok(None)
         ));
+
+        let (uncertain, _) = state
+            .enqueue_acp_prompt(&hosted_id, &binding, input(), None)
+            .ok()
+            .flatten()
+            .expect("uncertain prompt admission");
+        let (pending, _) = state
+            .enqueue_acp_prompt(&hosted_id, &binding, input(), None)
+            .ok()
+            .flatten()
+            .expect("pending prompt admission");
+        state
+            .prompt_queues
+            .lock()
+            .unwrap()
+            .queues
+            .get_mut(&hosted_id)
+            .unwrap()[0]
+            .mark_unconfirmed();
+        check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/decommission"),
+                Some(json!({"mode": "teardown"})),
+            ),
+            200,
+        );
+        let history = state.retired_acp_queue(&hosted_id);
+        assert_eq!(history.len(), 2);
+        assert!(history.iter().all(|item| item.retired_acp));
+
+        let retired_path = format!("{SESSIONS}/{hosted_id}/queue");
+        let history = check(request(&state, "GET", &retired_path, None), 200);
+        assert_eq!(history["queue"][0]["id"], uncertain.id);
+        assert_eq!(history["queue"][0]["delivery_state"], "unconfirmed");
+        assert_eq!(history["queue"][1]["id"], pending.id);
+        let refused = check(
+            request(
+                &state,
+                "DELETE",
+                &format!("{retired_path}/{}", uncertain.id),
+                None,
+            ),
+            409,
+        );
+        assert_eq!(refused["refusal_reason"], "acp_prompt_not_cancellable");
+        let cancelled = check(
+            request(
+                &state,
+                "DELETE",
+                &format!("{retired_path}/{}", pending.id),
+                None,
+            ),
+            200,
+        );
+        assert_eq!(cancelled["queue"].as_array().unwrap().len(), 1);
+        assert_eq!(cancelled["queue"][0]["id"], uncertain.id);
+        assert_eq!(cancelled["queue"][0]["delivery_state"], "unconfirmed");
+        assert_eq!(cancelled["queue"][0]["retired_acp"], true);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

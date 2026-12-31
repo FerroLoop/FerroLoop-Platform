@@ -8974,6 +8974,10 @@ fn handle_delete_queued_prompt(
     if state
         .find_queued_prompt(raw_session_id, raw_session_id, None, prompt_id)
         .is_some_and(|item| item.session_id == raw_session_id && item.acp_binding.is_some())
+        || state
+            .retired_acp_queue(raw_session_id)
+            .iter()
+            .any(|item| item.id == prompt_id)
     {
         if !authority.is_owner() {
             return HttpResponse::json(
