@@ -1002,11 +1002,12 @@ mod tests {
                 }),
                 permissions: Mutex::new(vec![perm]),
                 usage: Mutex::new(Some(InteractiveUsageSnapshot {
-                    used_tokens: 42_000,
-                    context_window_tokens: 200_000,
+                    used_tokens: Some(42_000),
+                    context_window_tokens: Some(200_000),
                     input_tokens: Some(30_000),
                     output_tokens: Some(12_000),
                     cached_read_tokens: Some(5_000),
+                    cached_write_tokens: Some(1_500),
                     thought_tokens: Some(1_000),
                     total_tokens: Some(42_000),
                 })),
@@ -1753,5 +1754,62 @@ mod tests {
             "rejected respond when permission is gone must not broadcast acp.permission_resolved"
         );
         assert!(driver.pending_permissions().is_empty());
+    }
+
+    #[test]
+    fn acp_config_preserves_unmeasured_context_distinct_from_zero_and_forwards_cached_write_tokens()
+    {
+        let tmp = TempDir::new().unwrap();
+        let state = hub(&tmp);
+        let driver = FakeAcpDriver::new("acp-sess-usage");
+        *driver.usage.lock().unwrap() = Some(InteractiveUsageSnapshot {
+            used_tokens: None,
+            context_window_tokens: None,
+            input_tokens: Some(2_000),
+            output_tokens: Some(500),
+            cached_read_tokens: Some(300),
+            cached_write_tokens: Some(900),
+            thought_tokens: None,
+            total_tokens: Some(2_500),
+        });
+        let _guard = TestAcpDrivers::install([(
+            "acp-sess-usage".into(),
+            driver.clone() as Arc<dyn InteractiveSessionDriver>,
+        )]);
+
+        let (status, body) = send(
+            &state,
+            "GET",
+            "/api/v1/sessions/acp-sess-usage/acp/config",
+            PEER_TOKEN,
+            None,
+        );
+        assert_eq!(status, 200);
+        assert!(body["usage"].get("used_tokens").is_none());
+        assert!(body["usage"].get("context_window_tokens").is_none());
+        assert_eq!(body["usage"]["cached_write_tokens"], 900);
+        assert_eq!(body["usage"]["total_tokens"], 2_500);
+
+        *driver.usage.lock().unwrap() = Some(InteractiveUsageSnapshot {
+            used_tokens: Some(0),
+            context_window_tokens: Some(200_000),
+            input_tokens: Some(0),
+            output_tokens: Some(0),
+            cached_read_tokens: None,
+            cached_write_tokens: Some(0),
+            thought_tokens: None,
+            total_tokens: Some(0),
+        });
+        let (status, body) = send(
+            &state,
+            "GET",
+            "/api/v1/sessions/acp-sess-usage/acp/config",
+            PEER_TOKEN,
+            None,
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body["usage"]["used_tokens"], 0);
+        assert_eq!(body["usage"]["context_window_tokens"], 200_000);
+        assert_eq!(body["usage"]["cached_write_tokens"], 0);
     }
 }

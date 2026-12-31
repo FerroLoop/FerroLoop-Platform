@@ -1392,11 +1392,12 @@ mod acp_ws_event_tests {
         assert_eq!(decoded_cfg.config, config);
 
         let usage = InteractiveUsageSnapshot {
-            used_tokens: 12_500,
-            context_window_tokens: 200_000,
+            used_tokens: Some(12_500),
+            context_window_tokens: Some(200_000),
             input_tokens: Some(10_000),
             output_tokens: Some(2_500),
             cached_read_tokens: Some(4_000),
+            cached_write_tokens: Some(1_200),
             thought_tokens: Some(500),
             total_tokens: Some(12_500),
         };
@@ -1406,5 +1407,27 @@ mod acp_ws_event_tests {
         let decoded_usage: AcpUsageUpdatedEvent = serde_json::from_value(usage_frame.data).unwrap();
         assert_eq!(decoded_usage.session_id, "sess-1");
         assert_eq!(decoded_usage.usage, usage);
+
+        let unmeasured = InteractiveUsageSnapshot {
+            used_tokens: None,
+            context_window_tokens: None,
+            input_tokens: Some(1_000),
+            output_tokens: Some(500),
+            cached_read_tokens: None,
+            cached_write_tokens: Some(250),
+            thought_tokens: None,
+            total_tokens: Some(1_500),
+        };
+        let unmeasured_frame = acp_usage_updated_frame("sess-1", unmeasured.clone());
+        assert!(unmeasured_frame.data["usage"].get("used_tokens").is_none());
+        assert!(
+            unmeasured_frame.data["usage"]
+                .get("context_window_tokens")
+                .is_none()
+        );
+        assert_eq!(unmeasured_frame.data["usage"]["cached_write_tokens"], 250);
+        let decoded_unmeasured: AcpUsageUpdatedEvent =
+            serde_json::from_value(unmeasured_frame.data).unwrap();
+        assert_eq!(decoded_unmeasured.usage, unmeasured);
     }
 }
