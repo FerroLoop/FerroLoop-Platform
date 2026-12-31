@@ -291,6 +291,36 @@ impl ServerConn {
         }
     }
 
+    pub fn send_burst(&mut self, values: &[Value]) {
+        for value in values {
+            if value.get("method").and_then(Value::as_str) == Some("session/request_permission")
+                && let Some(arr) = value.pointer("/params/options").and_then(Value::as_array)
+            {
+                for opt in arr {
+                    if let (Some(opt_id), Some(kind)) = (
+                        opt.get("optionId").and_then(Value::as_str),
+                        opt.get("kind").and_then(Value::as_str),
+                    ) {
+                        if kind == "allow_once" {
+                            self.allow_option_ids.push(opt_id.to_owned());
+                        } else if kind == "reject_once" {
+                            self.deny_option_ids.push(opt_id.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        let mut payload = String::new();
+        for value in values {
+            payload.push_str(&serde_json::to_string(value).unwrap());
+            payload.push('\n');
+        }
+        if let Some(writer) = self.writer.as_mut() {
+            let _ = writer.write_all(payload.as_bytes());
+            let _ = writer.flush();
+        }
+    }
+
     pub fn send_result(&mut self, id: &Value, result: Value) {
         self.send_json(&json!({
             "jsonrpc": "2.0",
@@ -419,14 +449,120 @@ impl Drop for FakeServerHandle {
     }
 }
 
+struct FlushGateState {
+    arm_next_flush: bool,
+    paused: bool,
+    released: bool,
+}
+
+/// Test-only client-writer gate that pauses immediately AFTER flushing one armed outbound frame
+/// into the server pipe so deterministic burst tests can guarantee `reader_loop` processes an
+/// entire multi-frame server burst before the caller enters its post-write wait loop.
+#[derive(Clone)]
+pub struct FlushGate {
+    inner: Arc<(Mutex<FlushGateState>, Condvar)>,
+}
+
+pub struct FlushGateReleaseGuard<'a>(&'a FlushGate);
+
+impl Drop for FlushGateReleaseGuard<'_> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+impl FlushGate {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(FlushGateState {
+                    arm_next_flush: false,
+                    paused: false,
+                    released: false,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    pub fn arm_next_flush(&self) {
+        let (lock, _) = &*self.inner;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.arm_next_flush = true;
+        guard.paused = false;
+        guard.released = false;
+    }
+
+    pub fn wait_until_paused(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !guard.paused && !guard.released {
+            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    pub fn release(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.arm_next_flush = false;
+        guard.released = true;
+        cvar.notify_all();
+    }
+
+    pub fn release_on_drop(&self) -> FlushGateReleaseGuard<'_> {
+        FlushGateReleaseGuard(self)
+    }
+
+    fn wait_if_armed(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.arm_next_flush {
+            return;
+        }
+        guard.arm_next_flush = false;
+        guard.paused = true;
+        cvar.notify_all();
+        while !guard.released {
+            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct GatedPipeWriter {
+    inner: PipeWriter,
+    gate: FlushGate,
+}
+
+impl Write for GatedPipeWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.inner.write(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()?;
+        self.gate.wait_if_armed();
+        Ok(())
+    }
+}
+
 /// Spawn a deterministic scripted fake ACP server connected via in-process pipes.
 pub fn spawn_fake_server(
     script: impl FnOnce(&mut ServerConn) + Send + 'static,
 ) -> (AcpTransport, FakeServerHandle) {
+    let (transport, handle, _gate) = spawn_fake_server_with_flush_gate(script);
+    (transport, handle)
+}
+
+/// Spawn a deterministic scripted fake ACP server with an exposed [`FlushGate`] on the client
+/// writer for deterministic burst-interleaving tests.
+pub fn spawn_fake_server_with_flush_gate(
+    script: impl FnOnce(&mut ServerConn) + Send + 'static,
+) -> (AcpTransport, FakeServerHandle, FlushGate) {
     let (c2s_reader, c2s_writer) = pipe_pair();
     let (s2c_reader, s2c_writer) = pipe_pair();
     let control = Arc::new(FakeProcessControl::new());
     let recorder = TrafficRecorder::new();
+    let gate = FlushGate::new();
 
     let mut conn = ServerConn {
         reader: BufReader::new(c2s_reader),
@@ -447,7 +583,10 @@ pub fn spawn_fake_server(
 
     let transport = AcpTransport {
         reader: Box::new(BufReader::new(s2c_reader)),
-        writer: Box::new(c2s_writer),
+        writer: Box::new(GatedPipeWriter {
+            inner: c2s_writer,
+            gate: gate.clone(),
+        }),
         control: Arc::clone(&control) as Arc<dyn AcpProcessControl>,
     };
 
@@ -457,7 +596,7 @@ pub fn spawn_fake_server(
         join: Some(join),
     };
 
-    (transport, handle)
+    (transport, handle, gate)
 }
 
 // ---------------------------------------------------------------------------

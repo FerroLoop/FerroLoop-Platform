@@ -22,8 +22,8 @@ use ferrohost_antigravity_acp_protocol::{
     encode_set_mode, prompt_meta_with_request_id, verify_required_capabilities,
 };
 use ferrohost_contracts::interactive::{
-    InteractiveOperation, PermissionRequest, Qualification, TurnRequest, exact_resume_id,
-    require_operation,
+    InteractiveOperation, PermissionDecision, PermissionRequest, Qualification, TurnRequest,
+    exact_resume_id, require_operation,
 };
 use ferrohost_contracts::{AdapterIdentityBinding, AttachOrResumeRequest, TurnDeliveryOutcome};
 use serde_json::Value;
@@ -44,7 +44,6 @@ pub const ACP_CLIENT_NAME: &str = "ferrohost-antigravity-acp-client";
 pub const ACP_CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const MAX_COMPLETED_PROMPTS: usize = 64;
-const MAX_TRACKED_TOOL_PROGRESS: usize = 4096;
 
 /// Mode used when reattaching to an existing persisted Antigravity ACP session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -177,10 +176,11 @@ pub(crate) struct TrackedPermission {
     pub(crate) acp_request: AcpPermissionRequest,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct ToolProgressEntry {
-    status: AcpToolCallStatus,
-    progress_seq: u64,
+#[derive(Debug, Clone)]
+pub(crate) struct InFlightPermissionResponse {
+    pub(crate) tool_call_id: String,
+    pub(crate) decision: PermissionDecision,
+    pub(crate) confirmed: bool,
 }
 
 pub(crate) struct SessionState {
@@ -193,11 +193,8 @@ pub(crate) struct SessionState {
     completed_prompt_order: VecDeque<RpcId>,
     pub(crate) timed_out_prompt_rpcs: HashSet<RpcId>,
     pub(crate) tracked_permissions: Vec<TrackedPermission>,
-    tool_progress: HashMap<String, ToolProgressEntry>,
-    tool_progress_order: VecDeque<String>,
-    pub(crate) turn_completion_seq: u64,
+    pub(crate) in_flight_permissions: HashMap<RpcId, InFlightPermissionResponse>,
     pub(crate) turn_cancelled_seq: u64,
-    pub(crate) assistant_response_seq: u64,
     replay_buffer: Option<Vec<AcpSessionUpdate>>,
     replay_error: Option<AcpClientError>,
     pub(crate) reader_closed: bool,
@@ -216,11 +213,8 @@ impl SessionState {
             completed_prompt_order: VecDeque::new(),
             timed_out_prompt_rpcs: HashSet::new(),
             tracked_permissions: Vec::new(),
-            tool_progress: HashMap::new(),
-            tool_progress_order: VecDeque::new(),
-            turn_completion_seq: 0,
+            in_flight_permissions: HashMap::new(),
             turn_cancelled_seq: 0,
-            assistant_response_seq: 0,
             replay_buffer: None,
             replay_error: None,
             reader_closed: false,
@@ -246,67 +240,61 @@ impl SessionState {
         self.completed_prompts.insert(rpc_id, completion);
     }
 
-    pub(crate) fn tool_progress_seq(&self, tool_call_id: &str) -> u64 {
-        self.tool_progress
-            .get(tool_call_id)
-            .map_or(0, |entry| entry.progress_seq)
-    }
-
-    /// Record that `tool_call_id` is now pending permission without counting as progress.
-    fn note_permission_tool_pending(&mut self, tool_call_id: &str) {
-        if let Some(entry) = self.tool_progress.get_mut(tool_call_id) {
-            entry.status = AcpToolCallStatus::Pending;
+    /// Latch confirmation at event time for an in-flight permission whose `tool_call_id`
+    /// uniquely matches `tool_call_id` among unresolved permissions and whose decision accepts
+    /// `status` as progress (`AllowOnce` rejects `Pending` and `Cancelled`; `Deny` accepts only
+    /// terminal statuses).
+    fn latch_tool_permission_confirmation(
+        &mut self,
+        tool_call_id: &str,
+        status: AcpToolCallStatus,
+    ) {
+        let Some(tracker) = self.tracker.as_ref() else {
+            return;
+        };
+        let mut matching_rpc_ids = tracker
+            .pending_permissions()
+            .iter()
+            .filter(|(_, perm)| perm.tool_call_id == tool_call_id)
+            .map(|(rpc_id, _)| rpc_id);
+        let Some(sole_rpc_id) = matching_rpc_ids.next() else {
+            return;
+        };
+        if matching_rpc_ids.next().is_some() {
             return;
         }
-        while self.tool_progress_order.len() >= MAX_TRACKED_TOOL_PROGRESS {
-            if let Some(evicted) = self.tool_progress_order.pop_front() {
-                self.tool_progress.remove(&evicted);
-            }
+        if let Some(in_flight) = self.in_flight_permissions.get_mut(sole_rpc_id)
+            && in_flight.tool_call_id == tool_call_id
+            && status_confirms_permission_decision(in_flight.decision, status)
+        {
+            in_flight.confirmed = true;
         }
-        self.tool_progress_order.push_back(tool_call_id.to_owned());
-        self.tool_progress.insert(
-            tool_call_id.to_owned(),
-            ToolProgressEntry {
-                status: AcpToolCallStatus::Pending,
-                progress_seq: 0,
-            },
-        );
     }
 
-    /// Record an observed tool status transition for `tool_call_id`. Only a status change to a
-    /// non-`Pending` status advances that tool's progress sequence.
-    fn record_tool_status(&mut self, tool_call_id: &str, status: AcpToolCallStatus) {
-        let is_progress_status = status != AcpToolCallStatus::Pending;
-        if let Some(entry) = self.tool_progress.get_mut(tool_call_id) {
-            if entry.status != status {
-                entry.status = status;
-                if is_progress_status {
-                    entry.progress_seq = entry.progress_seq.wrapping_add(1);
-                }
-            }
+    /// Latch confirmation at event time for the sole unresolved permission on a session-level
+    /// progress event (non-cancelled `PromptResult`, or post-deny assistant response chunk).
+    ///
+    /// Strictly requires `tracked_permissions.is_empty()` and
+    /// `tracker.pending_permissions().len() == 1` matching that exact in-flight `rpc_id`
+    /// (never `<= 1` or vacuously true `.all()`).
+    fn latch_sole_in_flight_permission_confirmation(&mut self, deny_only: bool) {
+        if !self.tracked_permissions.is_empty() {
             return;
         }
-        while self.tool_progress_order.len() >= MAX_TRACKED_TOOL_PROGRESS {
-            if let Some(evicted) = self.tool_progress_order.pop_front() {
-                self.tool_progress.remove(&evicted);
+        let Some(tracker) = self.tracker.as_ref() else {
+            return;
+        };
+        let pending = tracker.pending_permissions();
+        if pending.len() != 1 {
+            return;
+        }
+        for (rpc_id, in_flight) in &mut self.in_flight_permissions {
+            if pending.contains_key(rpc_id)
+                && (!deny_only || in_flight.decision == PermissionDecision::Deny)
+            {
+                in_flight.confirmed = true;
             }
         }
-        self.tool_progress_order.push_back(tool_call_id.to_owned());
-        self.tool_progress.insert(
-            tool_call_id.to_owned(),
-            ToolProgressEntry {
-                status,
-                progress_seq: u64::from(is_progress_status),
-            },
-        );
-    }
-
-    fn has_at_most_one_unresolved_permission(&self) -> bool {
-        self.tracked_permissions.is_empty()
-            && self
-                .tracker
-                .as_ref()
-                .is_none_or(|t| t.pending_permissions().len() <= 1)
     }
 
     fn apply_config_preserving_tier(&mut self, updated: AcpSessionConfig) {
@@ -653,9 +641,10 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                         }
                         if cancelled {
                             state.tracked_permissions.clear();
+                            state.in_flight_permissions.clear();
                             state.turn_cancelled_seq = state.turn_cancelled_seq.wrapping_add(1);
-                        } else if state.has_at_most_one_unresolved_permission() {
-                            state.turn_completion_seq = state.turn_completion_seq.wrapping_add(1);
+                        } else {
+                            state.latch_sole_in_flight_permission_confirmation(false);
                         }
                         state.record_completed_prompt(
                             id,
@@ -767,19 +756,16 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                             let _ = state.config.apply_current_mode(mode_id);
                         }
                         AcpSessionUpdateKind::ToolCall(tc) => {
-                            state.record_tool_status(&tc.tool_call_id, tc.status);
+                            state.latch_tool_permission_confirmation(&tc.tool_call_id, tc.status);
                         }
                         AcpSessionUpdateKind::ToolCallUpdate(tcu) => {
                             if let Some(status) = tcu.status {
-                                state.record_tool_status(&tcu.tool_call_id, status);
+                                state.latch_tool_permission_confirmation(&tcu.tool_call_id, status);
                             }
                         }
                         AcpSessionUpdateKind::AgentMessageChunk { .. }
-                        | AcpSessionUpdateKind::AgentThoughtChunk { .. }
-                            if state.has_at_most_one_unresolved_permission() =>
-                        {
-                            state.assistant_response_seq =
-                                state.assistant_response_seq.wrapping_add(1);
+                        | AcpSessionUpdateKind::AgentThoughtChunk { .. } => {
+                            state.latch_sole_in_flight_permission_confirmation(true);
                         }
                         _ => {}
                     }
@@ -829,7 +815,6 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                 .is_ok()
             {
                 let tool_call_id = perm_req.tool_call.tool_call_id.clone();
-                state.note_permission_tool_pending(&tool_call_id);
                 state.tracked_permissions.push(TrackedPermission {
                     rpc_id: id,
                     tool_call_id,
@@ -842,6 +827,24 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                 });
             }
         }
+    }
+}
+
+fn status_confirms_permission_decision(
+    decision: PermissionDecision,
+    status: AcpToolCallStatus,
+) -> bool {
+    match decision {
+        PermissionDecision::AllowOnce => matches!(
+            status,
+            AcpToolCallStatus::InProgress
+                | AcpToolCallStatus::Completed
+                | AcpToolCallStatus::Failed
+        ),
+        PermissionDecision::Deny => matches!(
+            status,
+            AcpToolCallStatus::Completed | AcpToolCallStatus::Failed | AcpToolCallStatus::Cancelled
+        ),
     }
 }
 

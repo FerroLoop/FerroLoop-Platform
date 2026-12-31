@@ -15,7 +15,7 @@ use ferrohost_contracts::{
     Adapter, AdapterIdentityBinding, AdapterReadiness, TurnDeliveryOutcome, VendorAdapterError,
 };
 
-use crate::session::{AcpSession, PromptCompletion, VENDOR_ID};
+use crate::session::{AcpSession, InFlightPermissionResponse, PromptCompletion, VENDOR_ID};
 
 impl Adapter for AcpSession {
     fn vendor_id(&self) -> &'static str {
@@ -320,16 +320,7 @@ impl PermissionResponder for AcpSession {
         };
 
         let decision = response.decision();
-        let (
-            frame,
-            rpc_id,
-            tool_call_id,
-            turn_id,
-            tool_seq_before,
-            turn_seq_before,
-            cancelled_seq_before,
-            assistant_seq_before,
-        ) = {
+        let (frame, rpc_id, turn_id, cancelled_seq_before) = {
             let (lock, _) = &*self.conn.state;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             if !self.conn.is_alive(&guard) {
@@ -389,26 +380,31 @@ impl PermissionResponder for AcpSession {
             };
 
             // Remove from `tracked_permissions` BEFORE writing so no second reply can ever be
-            // sent, while keeping `rpc_id` in `tracker.pending_permissions` until correlated
-            // progress confirms acceptance so `OutcomeUnknown` leaves the session fenced.
+            // sent, record the in-flight response so `reader_loop` can latch confirmation at
+            // event time without TOCTOU, and keep `rpc_id` in `tracker.pending_permissions`
+            // until confirmation resolves it so `OutcomeUnknown` leaves the session fenced.
             let removed = guard.tracked_permissions.remove(pos);
-            let tool_seq_before = guard.tool_progress_seq(&removed.tool_call_id);
-            let turn_seq_before = guard.turn_completion_seq;
+            guard.in_flight_permissions.insert(
+                removed.rpc_id.clone(),
+                InFlightPermissionResponse {
+                    tool_call_id: removed.tool_call_id,
+                    decision,
+                    confirmed: false,
+                },
+            );
             let cancelled_seq_before = guard.turn_cancelled_seq;
-            let assistant_seq_before = guard.assistant_response_seq;
             (
                 frame,
                 removed.rpc_id,
-                removed.tool_call_id,
                 removed.contract_request.turn_id,
-                tool_seq_before,
-                turn_seq_before,
                 cancelled_seq_before,
-                assistant_seq_before,
             )
         };
 
         if let Err(err) = self.conn.write_frame(&frame) {
+            let (lock, _) = &*self.conn.state;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.in_flight_permissions.remove(&rpc_id);
             return TurnDeliveryOutcome::OutcomeUnknown {
                 stage: "session/request_permission".to_owned(),
                 message: err.to_string(),
@@ -418,18 +414,21 @@ impl PermissionResponder for AcpSession {
         let (lock, cvar) = &*self.conn.state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            let no_other_pending = guard.tracked_permissions.is_empty()
-                && guard
-                    .tracker
-                    .as_ref()
-                    .is_none_or(|t| t.pending_permissions().keys().all(|k| k == &rpc_id));
-            let tool_progressed = guard.tool_progress_seq(&tool_call_id) != tool_seq_before;
-            let turn_completed = no_other_pending && guard.turn_completion_seq != turn_seq_before;
-            let post_deny_assistant = decision == PermissionDecision::Deny
-                && no_other_pending
-                && guard.assistant_response_seq != assistant_seq_before;
-
-            if tool_progressed || turn_completed || post_deny_assistant {
+            if guard.turn_cancelled_seq != cancelled_seq_before {
+                guard.in_flight_permissions.remove(&rpc_id);
+                return TurnDeliveryOutcome::OutcomeUnknown {
+                    stage: "session/request_permission".to_owned(),
+                    message:
+                        "active turn was cancelled before permission decision progress was confirmed"
+                            .to_owned(),
+                };
+            }
+            if guard
+                .in_flight_permissions
+                .get(&rpc_id)
+                .is_some_and(|in_flight| in_flight.confirmed)
+            {
+                guard.in_flight_permissions.remove(&rpc_id);
                 if let Some(tracker) = guard.tracker.as_mut() {
                     let _ = tracker.on_permission_resolved(&rpc_id);
                 }
@@ -438,15 +437,8 @@ impl PermissionResponder for AcpSession {
                     turn_id: Some(turn_id),
                 };
             }
-            if guard.turn_cancelled_seq != cancelled_seq_before {
-                return TurnDeliveryOutcome::OutcomeUnknown {
-                    stage: "session/request_permission".to_owned(),
-                    message:
-                        "active turn was cancelled before permission decision progress was confirmed"
-                            .to_owned(),
-                };
-            }
             if guard.reader_closed {
+                guard.in_flight_permissions.remove(&rpc_id);
                 return TurnDeliveryOutcome::OutcomeUnknown {
                     stage: "session/request_permission".to_owned(),
                     message: "ACP server closed stdout before acknowledging permission decision"
@@ -455,6 +447,7 @@ impl PermissionResponder for AcpSession {
             }
             let now = Instant::now();
             if now >= deadline {
+                guard.in_flight_permissions.remove(&rpc_id);
                 return TurnDeliveryOutcome::OutcomeUnknown {
                     stage: "session/request_permission".to_owned(),
                     message: format!(

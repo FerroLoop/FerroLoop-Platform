@@ -24,7 +24,8 @@ use crate::error::AcpClientError;
 use crate::fake_server::{
     OTHER_SESSION_ID, StaticReplayLoader, TEST_SESSION_ID, WireReplayLoader,
     always_only_permission_options, carbon_config_options, orchestrator_config_options,
-    spawn_fake_server, standard_initialize_result, standard_permission_options,
+    spawn_fake_server, spawn_fake_server_with_flush_gate, standard_initialize_result,
+    standard_permission_options,
 };
 use crate::process::AcpLaunchConfig;
 use crate::session::{AcpResumeMode, AcpSession};
@@ -2869,4 +2870,558 @@ fn resolved_allow_once_tool_in_progress_premature_end_turn_keeps_busy_until_comp
 
     drop(session);
     server.join();
+}
+
+// ===========================================================================
+// 12. Regression tests for Round 2 scoped re-review findings (event-time
+//     permission confirmation latching without TOCTOU wedge, and cancelled
+//     turn / cancelled tool never falsely confirming PermissionResponder)
+// ===========================================================================
+
+#[test]
+fn permission_deny_burst_agent_chunk_then_second_permission_accepts_first_and_keeps_second_pending()
+{
+    let (transport, server, flush_gate) = spawn_fake_server_with_flush_gate(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        let p = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "user_message_chunk",
+                "messageId": "turn-deny-burst",
+                "content": { "type": "text", "text": "try tools" }
+            }),
+            None,
+        );
+        s.send_permission_request(
+            json!("perm-1"),
+            TEST_SESSION_ID,
+            "tc-burst-1",
+            standard_permission_options(),
+        );
+
+        let reply1 = s.read_frame().expect("deny reply for perm-1");
+        assert_eq!(reply1["id"], json!("perm-1"));
+        assert_eq!(reply1["result"]["outcome"]["optionId"], "opt-deny-once");
+
+        // Emit `AgentMessageChunk` (NO ToolCallUpdate for `tc-burst-1`) immediately followed by
+        // `session/request_permission(perm-2)` in the same read burst BEFORE `respond(perm-1)`
+        // wakes up!
+        s.send_burst(&[
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": TEST_SESSION_ID,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "Denied first tool; requesting fallback." }
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": "perm-2",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": TEST_SESSION_ID,
+                    "toolCall": {
+                        "toolCallId": "tc-burst-2",
+                        "title": "Fallback tool",
+                        "kind": "execute",
+                        "status": "pending"
+                    },
+                    "options": standard_permission_options()
+                }
+            }),
+        ]);
+
+        // After `perm-1` returns Accepted and leaves ONLY `perm-2` pending, answer `perm-2` and
+        // finish the turn cleanly so we also verify zero permanent Busy wedge.
+        let reply2 = s.read_frame().expect("allow reply for perm-2");
+        assert_eq!(reply2["id"], json!("perm-2"));
+        assert_eq!(reply2["result"]["outcome"]["optionId"], "opt-allow-once");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-burst-2",
+                "status": "completed"
+            }),
+            None,
+        );
+        s.send_result(&p["id"], json!({ "stopReason": "end_turn" }));
+        assert!(s.read_frame().is_none());
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let binding = session.binding().clone();
+    let turn = session
+        .start_turn(
+            TurnRequest::new(&binding, "req-deny-burst").unwrap(),
+            "try tools",
+        )
+        .unwrap();
+
+    let pr1 = session
+        .wait_for_pending_permission(TIMEOUT)
+        .expect("perm-1");
+    assert_eq!(pr1.request_id, "perm-1");
+    let mut pend1 = PendingPermission::new(pr1.clone()).unwrap();
+    let resp1 = pend1.decide(&pr1, PermissionDecision::Deny).unwrap();
+
+    // Pause `respond(perm-1, Deny)` immediately after flushing `reject_once` until `reader_loop`
+    // has processed BOTH `AgentMessageChunk` AND `session/request_permission(perm-2)`!
+    flush_gate.arm_next_flush();
+    let (outcome1, pr2) = thread::scope(|scope| {
+        let _release_guard = flush_gate.release_on_drop();
+        let respond_handle = scope.spawn(|| session.respond(resp1, TIMEOUT));
+        flush_gate.wait_until_paused();
+
+        // Observing `perm-2` in `tracked_permissions` proves `reader_loop` already processed
+        // `AgentMessageChunk` AND inserted `perm-2` before `respond(perm-1)` enters its wait loop.
+        let pr2 = session
+            .wait_for_pending_permission(TIMEOUT)
+            .expect("perm-2 must arrive in the burst");
+        assert_eq!(pr2.request_id, "perm-2");
+
+        flush_gate.release();
+        (respond_handle.join().unwrap(), pr2)
+    });
+
+    assert_eq!(
+        outcome1,
+        TurnDeliveryOutcome::Accepted {
+            turn_id: Some("turn-deny-burst".to_owned()),
+        }
+    );
+
+    // `perm-1` MUST be removed from `tracker.pending_permissions`, while `perm-2` remains pending!
+    let pending_contract = session.pending_permissions();
+    assert_eq!(pending_contract.len(), 1);
+    assert_eq!(pending_contract[0].request_id, "perm-2");
+
+    let pending_acp = session.pending_acp_permissions();
+    assert_eq!(pending_acp.len(), 1);
+    assert_eq!(pending_acp[0].rpc_id.to_string(), "perm-2");
+    assert_eq!(pending_acp[0].tool_call_id, "tc-burst-2");
+
+    // Answering `perm-2` and completing the turn restores `ReadyIdle` (no Busy wedge).
+    let mut pend2 = PendingPermission::new(pr2.clone()).unwrap();
+    let resp2 = pend2.decide(&pr2, PermissionDecision::AllowOnce).unwrap();
+    assert_eq!(
+        session.respond(resp2, TIMEOUT),
+        TurnDeliveryOutcome::Accepted {
+            turn_id: Some("turn-deny-burst".to_owned()),
+        }
+    );
+    assert_eq!(
+        session.wait_for_turn(&turn, TIMEOUT),
+        TurnDeliveryOutcome::Accepted {
+            turn_id: Some("turn-deny-burst".to_owned()),
+        }
+    );
+    assert!(session.pending_permissions().is_empty());
+    assert!(session.pending_acp_permissions().is_empty());
+    assert_eq!(
+        session.observe(&binding, TIMEOUT),
+        Ok(AdapterReadiness::ReadyIdle)
+    );
+
+    drop(session);
+    server.join();
+}
+
+#[test]
+fn permission_allow_once_cancelled_tool_and_cancelled_turn_burst_returns_outcome_unknown() {
+    // Subcase A: Same-burst `ToolCallUpdate(tc, Cancelled)` + `PromptResult(Cancelled)` after
+    // `respond(P1, AllowOnce)` MUST return `OutcomeUnknown` (NOT `Accepted`!).
+    {
+        let (transport, server, flush_gate) = spawn_fake_server_with_flush_gate(|s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+
+            let p = s.expect_method("session/prompt");
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "user_message_chunk",
+                    "messageId": "turn-allow-cancel-burst",
+                    "content": { "type": "text", "text": "run tool" }
+                }),
+                None,
+            );
+            s.send_permission_request(
+                json!("perm-allow-cancel"),
+                TEST_SESSION_ID,
+                "tc-allow-cancel",
+                standard_permission_options(),
+            );
+
+            let reply = s.read_frame().expect("allow_once reply");
+            assert_eq!(reply["id"], json!("perm-allow-cancel"));
+            assert_eq!(reply["result"]["outcome"]["optionId"], "opt-allow-once");
+
+            s.send_burst(&[
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": TEST_SESSION_ID,
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": "tc-allow-cancel",
+                            "status": "cancelled"
+                        }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": p["id"],
+                    "result": { "stopReason": "cancelled" }
+                }),
+            ]);
+            assert!(s.read_frame().is_none());
+        });
+
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+        let binding = session.binding().clone();
+        let turn = session
+            .start_turn(
+                TurnRequest::new(&binding, "req-allow-cancel-burst").unwrap(),
+                "run tool",
+            )
+            .unwrap();
+
+        let pr = session
+            .wait_for_pending_permission(TIMEOUT)
+            .expect("perm-allow-cancel");
+        let mut pend = PendingPermission::new(pr.clone()).unwrap();
+        let resp = pend.decide(&pr, PermissionDecision::AllowOnce).unwrap();
+
+        flush_gate.arm_next_flush();
+        let outcome = thread::scope(|scope| {
+            let _release_guard = flush_gate.release_on_drop();
+            let respond_handle = scope.spawn(|| session.respond(resp, TIMEOUT));
+            flush_gate.wait_until_paused();
+
+            // Waiting for `turn` completion proves BOTH `ToolCallUpdate(tc, Cancelled)` AND
+            // `PromptResult(Cancelled)` have been processed by `reader_loop` before wakeup.
+            assert!(session.wait_for_turn(&turn, TIMEOUT).is_accepted());
+            assert_eq!(session.last_stop_reason(), Some(AcpStopReason::Cancelled));
+
+            flush_gate.release();
+            respond_handle.join().unwrap()
+        });
+
+        assert!(
+            outcome.is_outcome_unknown(),
+            "AllowOnce + ToolCallUpdate(Cancelled) + PromptResult(Cancelled) must return OutcomeUnknown, got {outcome:?}"
+        );
+        assert!(session.pending_permissions().is_empty());
+        assert!(session.pending_acp_permissions().is_empty());
+
+        drop(session);
+        server.join();
+    }
+
+    // Subcase B: Standalone `ToolCallUpdate(tc, Cancelled)` (even BEFORE `PromptResult(Cancelled)`)
+    // MUST NOT confirm `AllowOnce`!
+    {
+        let (transport, server) = spawn_fake_server(|s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+
+            let _p = s.expect_method("session/prompt");
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "user_message_chunk",
+                    "messageId": "turn-allow-cancel-only",
+                    "content": { "type": "text", "text": "run tool" }
+                }),
+                None,
+            );
+            s.send_permission_request(
+                json!("perm-allow-cancel-only"),
+                TEST_SESSION_ID,
+                "tc-allow-cancel-only",
+                standard_permission_options(),
+            );
+
+            let reply = s.read_frame().expect("allow_once reply");
+            assert_eq!(reply["id"], json!("perm-allow-cancel-only"));
+            assert_eq!(reply["result"]["outcome"]["optionId"], "opt-allow-once");
+
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-allow-cancel-only",
+                    "status": "cancelled"
+                }),
+                None,
+            );
+            let _ = s.read_frame();
+        });
+
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+        let binding = session.binding().clone();
+        let _turn = session
+            .start_turn(
+                TurnRequest::new(&binding, "req-allow-cancel-only").unwrap(),
+                "run tool",
+            )
+            .unwrap();
+
+        let pr = session
+            .wait_for_pending_permission(TIMEOUT)
+            .expect("perm-allow-cancel-only");
+        let mut pend = PendingPermission::new(pr.clone()).unwrap();
+        let resp = pend.decide(&pr, PermissionDecision::AllowOnce).unwrap();
+        let outcome = session.respond(resp, Duration::from_millis(60));
+        assert!(
+            outcome.is_outcome_unknown(),
+            "ToolCallUpdate(Cancelled) alone must never confirm AllowOnce, got {outcome:?}"
+        );
+
+        drop(session);
+        server.join();
+    }
+}
+
+#[test]
+fn permission_deny_burst_agent_chunk_and_cancelled_turn_returns_outcome_unknown() {
+    // Subcase A: `AgentMessageChunk` followed immediately by `PromptResult(Cancelled)` in the same
+    // burst after `respond(P1, Deny)` MUST return `OutcomeUnknown` (NOT `Accepted`!).
+    {
+        let (transport, server, flush_gate) = spawn_fake_server_with_flush_gate(|s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+
+            let p = s.expect_method("session/prompt");
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "user_message_chunk",
+                    "messageId": "turn-deny-cancel-a",
+                    "content": { "type": "text", "text": "deny then cancel" }
+                }),
+                None,
+            );
+            s.send_permission_request(
+                json!("perm-deny-cancel-a"),
+                TEST_SESSION_ID,
+                "tc-deny-cancel-a",
+                standard_permission_options(),
+            );
+
+            let reply = s.read_frame().expect("deny reply");
+            assert_eq!(reply["id"], json!("perm-deny-cancel-a"));
+            assert_eq!(reply["result"]["outcome"]["optionId"], "opt-deny-once");
+
+            s.send_burst(&[
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": TEST_SESSION_ID,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": "trailing chunk before cancel" }
+                        }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": p["id"],
+                    "result": { "stopReason": "cancelled" }
+                }),
+            ]);
+            assert!(s.read_frame().is_none());
+        });
+
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+        let binding = session.binding().clone();
+        let turn = session
+            .start_turn(
+                TurnRequest::new(&binding, "req-deny-cancel-a").unwrap(),
+                "deny then cancel",
+            )
+            .unwrap();
+
+        let pr = session
+            .wait_for_pending_permission(TIMEOUT)
+            .expect("perm-deny-cancel-a");
+        let mut pend = PendingPermission::new(pr.clone()).unwrap();
+        let resp = pend.decide(&pr, PermissionDecision::Deny).unwrap();
+
+        flush_gate.arm_next_flush();
+        let outcome = thread::scope(|scope| {
+            let _release_guard = flush_gate.release_on_drop();
+            let respond_handle = scope.spawn(|| session.respond(resp, TIMEOUT));
+            flush_gate.wait_until_paused();
+
+            assert!(session.wait_for_turn(&turn, TIMEOUT).is_accepted());
+            assert_eq!(session.last_stop_reason(), Some(AcpStopReason::Cancelled));
+
+            flush_gate.release();
+            respond_handle.join().unwrap()
+        });
+
+        assert!(
+            outcome.is_outcome_unknown(),
+            "Deny + AgentMessageChunk + PromptResult(Cancelled) burst must return OutcomeUnknown, got {outcome:?}"
+        );
+        assert!(session.pending_permissions().is_empty());
+        assert!(session.pending_acp_permissions().is_empty());
+
+        drop(session);
+        server.join();
+    }
+
+    // Subcase B: `PromptResult(Cancelled)` (clearing `pending_permissions` to 0) followed
+    // immediately by a trailing `AgentMessageChunk` in the same burst MUST also return
+    // `OutcomeUnknown` (verifying `pending_permissions().len() == 0` never vacuously confirms!).
+    {
+        let (transport, server, flush_gate) = spawn_fake_server_with_flush_gate(|s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+
+            let p = s.expect_method("session/prompt");
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "user_message_chunk",
+                    "messageId": "turn-deny-cancel-b",
+                    "content": { "type": "text", "text": "cancel then trailing chunk" }
+                }),
+                None,
+            );
+            s.send_permission_request(
+                json!("perm-deny-cancel-b"),
+                TEST_SESSION_ID,
+                "tc-deny-cancel-b",
+                standard_permission_options(),
+            );
+
+            let reply = s.read_frame().expect("deny reply");
+            assert_eq!(reply["id"], json!("perm-deny-cancel-b"));
+            assert_eq!(reply["result"]["outcome"]["optionId"], "opt-deny-once");
+
+            s.send_burst(&[
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": p["id"],
+                    "result": { "stopReason": "cancelled" }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": TEST_SESSION_ID,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": "trailing chunk after cancel" }
+                        }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": TEST_SESSION_ID,
+                        "update": {
+                            "sessionUpdate": "current_mode_update",
+                            "currentModeId": "plan"
+                        }
+                    }
+                }),
+            ]);
+            assert!(s.read_frame().is_none());
+        });
+
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+        let binding = session.binding().clone();
+        let turn = session
+            .start_turn(
+                TurnRequest::new(&binding, "req-deny-cancel-b").unwrap(),
+                "cancel then trailing chunk",
+            )
+            .unwrap();
+
+        let pr = session
+            .wait_for_pending_permission(TIMEOUT)
+            .expect("perm-deny-cancel-b");
+        let mut pend = PendingPermission::new(pr.clone()).unwrap();
+        let resp = pend.decide(&pr, PermissionDecision::Deny).unwrap();
+
+        flush_gate.arm_next_flush();
+        let outcome = thread::scope(|scope| {
+            let _release_guard = flush_gate.release_on_drop();
+            let respond_handle = scope.spawn(|| session.respond(resp, TIMEOUT));
+            flush_gate.wait_until_paused();
+
+            assert!(session.wait_for_turn(&turn, TIMEOUT).is_accepted());
+            let deadline = std::time::Instant::now() + TIMEOUT;
+            while session
+                .config()
+                .mode
+                .as_ref()
+                .map(|m| m.current_value.as_str())
+                != Some("plan")
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out awaiting post-cancel burst sentinel"
+                );
+                thread::sleep(Duration::from_millis(2));
+            }
+
+            flush_gate.release();
+            respond_handle.join().unwrap()
+        });
+
+        assert!(
+            outcome.is_outcome_unknown(),
+            "PromptResult(Cancelled) + trailing AgentMessageChunk burst must return OutcomeUnknown, got {outcome:?}"
+        );
+        assert!(session.pending_permissions().is_empty());
+        assert!(session.pending_acp_permissions().is_empty());
+
+        drop(session);
+        server.join();
+    }
 }
