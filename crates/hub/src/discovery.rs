@@ -4490,7 +4490,9 @@ fn scan_workspace_for_arch_inner(
             || fl_core::install::HTTP_COMPLETION_PACKAGES.contains(&pkg_name.trim())
             || matches!(
                 pkg_name,
-                fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE
+                fl_core::install::ANTIGRAVITY_ACP_CLIENT_PACKAGE
+                    | fl_core::install::ANTIGRAVITY_ACP_PROTOCOL_PACKAGE
+                    | fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE
                     | fl_core::install::ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE
                     | fl_core::install::ANTIGRAVITY_TERMINAL_PACKAGE
                     | fl_core::install::ANTIGRAVITY_TRANSCRIPT_EVIDENCE_PACKAGE
@@ -4547,7 +4549,9 @@ fn scan_workspace_for_arch_inner(
                     || fl_core::install::HTTP_COMPLETION_PACKAGES.contains(&target_pkg)
                     || matches!(
                         target_pkg,
-                        fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE
+                        fl_core::install::ANTIGRAVITY_ACP_CLIENT_PACKAGE
+                            | fl_core::install::ANTIGRAVITY_ACP_PROTOCOL_PACKAGE
+                            | fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE
                             | fl_core::install::ANTIGRAVITY_TERMINAL_PACKAGE
                             | fl_core::install::ANTIGRAVITY_TRANSCRIPT_EVIDENCE_PACKAGE
                             | fl_core::install::CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE
@@ -6129,6 +6133,31 @@ mod tests {
             ],
         );
         assert_native_leaf_ingress(CLIENT, &["fl-wire", "ferrohost-adapter-codex"], "fl-hub");
+    }
+
+    #[test]
+    fn antigravity_acp_protocol_and_client_enforce_strict_compat_only_ingress() {
+        const PROTOCOL: &str = fl_core::install::ANTIGRAVITY_ACP_PROTOCOL_PACKAGE;
+        const CLIENT: &str = fl_core::install::ANTIGRAVITY_ACP_CLIENT_PACKAGE;
+        assert_isolated_evidence_leaf(
+            PROTOCOL,
+            &["ferrohost-contracts", "serde", "serde_json", "thiserror"],
+        );
+        assert_native_leaf_ingress(PROTOCOL, &["fl-vendor-adapter-compat", CLIENT], "fl-hub");
+        assert_isolated_evidence_leaf(
+            CLIENT,
+            &[
+                PROTOCOL,
+                "ferrohost-contracts",
+                "libc",
+                "serde",
+                "serde_json",
+                "tempfile",
+                "thiserror",
+            ],
+        );
+        assert_native_leaf_ingress(CLIENT, &["fl-vendor-adapter-compat"], "fl-hub");
+        assert_native_leaf_ingress(CLIENT, &["fl-vendor-adapter-compat"], "fl-wire");
     }
 
     fn assert_native_leaf_ingress(package: &str, permitted: &[&str], forbidden_consumer: &str) {

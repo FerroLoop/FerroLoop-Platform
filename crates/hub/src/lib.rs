@@ -121,6 +121,26 @@ pub use vendors_api::set_global_catalog_adapters;
 pub use workspace_journal::{CodexJournalAction, CodexJournalStatus, codex_journal};
 pub use ws::{ConnectionLimits, HubServer, HubWsClient, compute_accept_key, try_parse_ws_frame};
 
+/// Process-wide [`fl_core::vendor_adapter::InteractiveSessionRegistry`] slot injected at startup
+/// by `fl-cli`.
+static INTERACTIVE_SESSION_REGISTRY: std::sync::OnceLock<
+    fl_core::vendor_adapter::InteractiveSessionRegistry,
+> = std::sync::OnceLock::new();
+
+/// Install the [`fl_core::vendor_adapter::InteractiveSessionRegistry`] composed at `fl-cli` into
+/// `fl-hub`. The first call wins.
+pub fn set_global_interactive_session_adapters(
+    registry: fl_core::vendor_adapter::InteractiveSessionRegistry,
+) -> &'static fl_core::vendor_adapter::InteractiveSessionRegistry {
+    INTERACTIVE_SESSION_REGISTRY.get_or_init(|| registry)
+}
+
+#[allow(dead_code)] // Consumed by Phase 2B Hub interactive driver routing.
+pub(crate) fn global_interactive_session_adapters()
+-> Option<&'static fl_core::vendor_adapter::InteractiveSessionRegistry> {
+    INTERACTIVE_SESSION_REGISTRY.get()
+}
+
 /// Default listen address for `fl hub serve` (`127.0.0.1:8420`, spec §2.1).
 pub const DEFAULT_HUB_LISTEN: &str = "127.0.0.1:8420";
 

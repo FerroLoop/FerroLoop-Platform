@@ -7309,3 +7309,569 @@ mod mode_control {
         }
     }
 }
+
+#[test]
+fn resume_load_seeds_usage_snapshot_from_matching_session_replayed_updates() {
+    use ferrohost_contracts::interactive::InteractiveUsageSnapshot;
+
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        let load = s.expect_method("session/load");
+        assert_eq!(load["params"]["sessionId"], TEST_SESSION_ID);
+
+        // Matching-session usage_update with full context window and turn token breakdown.
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 1200,
+                "size": 200000,
+                "usage": {
+                    "inputTokens": 800,
+                    "outputTokens": 400,
+                    "cachedReadTokens": 100,
+                    "thoughtTokens": 50,
+                    "totalTokens": 1200
+                }
+            }),
+            None,
+        );
+        // Foreign-session usage_update MUST be ignored during bind_session replay seeding.
+        s.send_update(
+            OTHER_SESSION_ID,
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 999999,
+                "size": 999999,
+                "usage": {
+                    "inputTokens": 999999,
+                    "outputTokens": 999999,
+                    "totalTokens": 999999
+                }
+            }),
+            None,
+        );
+        // Later matching-session partial usage_update updates `used` while preserving `size`
+        // and prior turn usage breakdown.
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 1500
+            }),
+            None,
+        );
+        s.send_result(
+            &load["id"],
+            json!({
+                "sessionId": TEST_SESSION_ID,
+                "configOptions": carbon_config_options()
+            }),
+        );
+        assert!(s.read_frame().is_none());
+    });
+
+    let resume_req = AttachOrResumeRequest::new(bound_binding(TEST_SESSION_ID), TEST_SESSION_ID);
+    let session = AcpSession::resume_with_transport(
+        launch_cfg(),
+        &resume_req,
+        AcpResumeMode::Load,
+        transport,
+        None,
+        TIMEOUT,
+    )
+    .unwrap();
+
+    assert_eq!(
+        session.usage_snapshot(),
+        Some(InteractiveUsageSnapshot {
+            used_tokens: Some(1500),
+            context_window_tokens: Some(200_000),
+            input_tokens: Some(800),
+            output_tokens: Some(400),
+            cached_read_tokens: Some(100),
+            cached_write_tokens: None,
+            thought_tokens: Some(50),
+            total_tokens: Some(1200),
+        })
+    );
+    let last_update = session
+        .last_usage_update()
+        .expect("replayed usage_update should be recorded");
+    assert_eq!(last_update.used, Some(1500));
+    assert_eq!(last_update.size, Some(200_000));
+
+    drop(session);
+    server.join();
+}
+
+// ===========================================================================
+// 15. Jarvis PR #773 review regressions (review 6570640077)
+// ===========================================================================
+
+#[test]
+fn review773_usage_is_scoped_to_turn() {
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let first = s.expect_method("session/prompt");
+        s.send_result(
+            &first["id"],
+            json!({"stopReason":"end_turn","usage":{"inputTokens":12,"outputTokens":8,"totalTokens":20}}),
+        );
+        let second = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({"sessionUpdate":"usage_update","used":811,"size":1000}),
+            None,
+        );
+        s.send_result(&second["id"], json!({"stopReason":"end_turn"}));
+        while s.read_frame().is_some() {}
+    });
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    assert!(
+        session
+            .deliver(
+                TurnRequest::new(session.binding(), "r1").unwrap(),
+                "first",
+                TIMEOUT
+            )
+            .is_accepted()
+    );
+    assert_eq!(session.usage_snapshot().unwrap().total_tokens, Some(20));
+    assert!(
+        session
+            .deliver(
+                TurnRequest::new(session.binding(), "r2").unwrap(),
+                "second",
+                TIMEOUT
+            )
+            .is_accepted()
+    );
+    let after = session.usage_snapshot().unwrap();
+    let tracker = session.last_usage();
+    drop(session);
+    server.join();
+    assert!(tracker.is_none());
+    assert_eq!(after.used_tokens, Some(811));
+    assert_eq!(after.context_window_tokens, Some(1000));
+    assert_eq!(after.input_tokens, None);
+    assert_eq!(after.output_tokens, None);
+    assert_eq!(
+        after.total_tokens, None,
+        "second snapshot includes first turn: {after:?}"
+    );
+}
+
+#[test]
+fn review773_no_context_from_turn_usage() {
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let p = s.expect_method("session/prompt");
+        s.send_result(
+            &p["id"],
+            json!({"stopReason":"end_turn","usage":{"totalTokens":44,"cachedWriteTokens":12}}),
+        );
+        while s.read_frame().is_some() {}
+    });
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    assert!(
+        session
+            .deliver(
+                TurnRequest::new(session.binding(), "r1").unwrap(),
+                "first",
+                TIMEOUT
+            )
+            .is_accepted()
+    );
+    let snap = session.usage_snapshot().unwrap();
+    assert_eq!(session.last_usage().unwrap().cached_write_tokens, Some(12));
+    drop(session);
+    server.join();
+    assert_eq!(
+        snap.used_tokens, None,
+        "only turn totals reported, no context occupancy: {snap:?}"
+    );
+    assert_eq!(
+        snap.context_window_tokens, None,
+        "only turn totals reported, no context window: {snap:?}"
+    );
+    assert_eq!(snap.total_tokens, Some(44));
+    assert_eq!(snap.cached_write_tokens, Some(12));
+}
+
+#[test]
+fn review773_permission_snapshot_after_turn_end() {
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let p = s.expect_method("session/prompt");
+        s.send_permission_request(
+            json!("P"),
+            TEST_SESSION_ID,
+            "T",
+            standard_permission_options(),
+        );
+        s.send_result(&p["id"], json!({"stopReason":"end_turn"}));
+        while s.read_frame().is_some() {}
+    });
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    assert!(
+        session
+            .deliver(
+                TurnRequest::new(session.binding(), "r1").unwrap(),
+                "first",
+                TIMEOUT
+            )
+            .is_accepted()
+    );
+    let pending = session.pending_interactive_permissions();
+    drop(session);
+    server.join();
+    assert!(
+        !pending
+            .iter()
+            .any(|p| p.allow_once_available || p.deny_available),
+        "finished turn still advertises {} action(s)",
+        pending.len()
+    );
+    assert!(pending.is_empty());
+}
+
+#[test]
+fn cancelled_turn_without_usage_clears_prior_turn_totals_and_preserves_context() {
+    use ferrohost_contracts::interactive::InteractiveUsageSnapshot;
+
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        let first = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 640,
+                "size": 2000,
+                "usage": {
+                    "inputTokens": 30,
+                    "outputTokens": 10,
+                    "cachedWriteTokens": 4,
+                    "totalTokens": 40
+                }
+            }),
+            None,
+        );
+        s.send_result(
+            &first["id"],
+            json!({
+                "stopReason": "end_turn",
+                "usage": {
+                    "inputTokens": 30,
+                    "outputTokens": 10,
+                    "cachedWriteTokens": 4,
+                    "totalTokens": 40
+                }
+            }),
+        );
+
+        let second = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "msg-cancel-2",
+                "content": { "type": "text", "text": "working" }
+            }),
+            None,
+        );
+        let cancel = s.expect_method("session/cancel");
+        assert_eq!(cancel["params"]["sessionId"], TEST_SESSION_ID);
+        s.send_result(&second["id"], json!({ "stopReason": "cancelled" }));
+        while s.read_frame().is_some() {}
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    assert!(
+        session
+            .deliver(
+                TurnRequest::new(session.binding(), "r1").unwrap(),
+                "first",
+                TIMEOUT,
+            )
+            .is_accepted()
+    );
+    assert_eq!(
+        session.usage_snapshot(),
+        Some(InteractiveUsageSnapshot {
+            used_tokens: Some(640),
+            context_window_tokens: Some(2000),
+            input_tokens: Some(30),
+            output_tokens: Some(10),
+            cached_read_tokens: None,
+            cached_write_tokens: Some(4),
+            thought_tokens: None,
+            total_tokens: Some(40),
+        })
+    );
+
+    let handle = session
+        .start_turn(TurnRequest::new(session.binding(), "r2").unwrap(), "second")
+        .unwrap();
+    let turn_id = session
+        .wait_for_active_turn_id(TIMEOUT)
+        .expect("active turn id");
+    assert_eq!(turn_id, "msg-cancel-2");
+    assert!(
+        session
+            .interrupt(session.binding(), &turn_id, TIMEOUT)
+            .is_accepted()
+    );
+    assert!(session.wait_for_turn(&handle, TIMEOUT).is_accepted());
+
+    // Prior turn token counters MUST be cleared while latest observed context occupancy persists.
+    assert_eq!(
+        session.usage_snapshot(),
+        Some(InteractiveUsageSnapshot {
+            used_tokens: Some(640),
+            context_window_tokens: Some(2000),
+            input_tokens: None,
+            output_tokens: None,
+            cached_read_tokens: None,
+            cached_write_tokens: None,
+            thought_tokens: None,
+            total_tokens: None,
+        })
+    );
+    let last_update = session
+        .last_usage_update()
+        .expect("session context occupancy should persist in last_usage_update");
+    assert_eq!(last_update.used, Some(640));
+    assert_eq!(last_update.size, Some(2000));
+    assert_eq!(last_update.turn_usage, None);
+
+    drop(session);
+    server.join();
+}
+
+#[test]
+fn same_turn_streaming_usage_and_measured_zero_context_preserved_when_prompt_result_omits_usage() {
+    use ferrohost_contracts::interactive::InteractiveUsageSnapshot;
+
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        let first = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 0,
+                "size": 1000,
+                "usage": {
+                    "inputTokens": 15,
+                    "cachedWriteTokens": 7
+                }
+            }),
+            None,
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "usage_update",
+                "usage": {
+                    "outputTokens": 9,
+                    "totalTokens": 24
+                }
+            }),
+            None,
+        );
+        // PromptResult omits `usage`; same-turn partial streaming counters MUST survive.
+        s.send_result(&first["id"], json!({ "stopReason": "end_turn" }));
+        while s.read_frame().is_some() {}
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    assert!(
+        session
+            .deliver(
+                TurnRequest::new(session.binding(), "r1").unwrap(),
+                "first",
+                TIMEOUT,
+            )
+            .is_accepted()
+    );
+
+    // Measured `used: 0, size: 1000` reports `Some(0)` / `Some(1000)` (distinct from `None`),
+    // and merged same-turn streaming counters survive when PromptResult omits `usage`.
+    assert_eq!(
+        session.usage_snapshot(),
+        Some(InteractiveUsageSnapshot {
+            used_tokens: Some(0),
+            context_window_tokens: Some(1000),
+            input_tokens: Some(15),
+            output_tokens: Some(9),
+            cached_read_tokens: None,
+            cached_write_tokens: Some(7),
+            thought_tokens: None,
+            total_tokens: Some(24),
+        })
+    );
+
+    drop(session);
+    server.join();
+}
+
+#[test]
+fn zero_byte_prompt_failure_unwind_restores_prior_turn_usage() {
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let first = s.expect_method("session/prompt");
+        s.send_result(
+            &first["id"],
+            json!({
+                "stopReason": "end_turn",
+                "usage": {
+                    "inputTokens": 12,
+                    "outputTokens": 8,
+                    "cachedWriteTokens": 3,
+                    "totalTokens": 20
+                }
+            }),
+        );
+        while s.read_frame().is_some() {}
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    assert!(
+        session
+            .deliver(
+                TurnRequest::new(session.binding(), "r1").unwrap(),
+                "first",
+                TIMEOUT,
+            )
+            .is_accepted()
+    );
+    let before = session.usage_snapshot().unwrap();
+    assert_eq!(before.total_tokens, Some(20));
+    assert_eq!(before.cached_write_tokens, Some(3));
+
+    // Zero-byte deadline expiration before writing any bytes unwinds without clobbering Turn 1.
+    let rejected = session.deliver(
+        TurnRequest::new(session.binding(), "r2").unwrap(),
+        &"x".repeat(1024 * 1024),
+        Duration::from_nanos(1),
+    );
+    assert!(
+        rejected.is_rejected(),
+        "expected zero-byte pre-write rejection, got {rejected:?}"
+    );
+    assert_eq!(session.usage_snapshot(), Some(before));
+
+    drop(session);
+    server.join();
+}
+
+#[test]
+fn resume_load_resets_per_turn_usage_across_replayed_user_turn_boundary() {
+    use ferrohost_contracts::interactive::InteractiveUsageSnapshot;
+
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        let load = s.expect_method("session/load");
+        assert_eq!(load["params"]["sessionId"], TEST_SESSION_ID);
+
+        // Replayed Turn 1: reports context occupancy + turn tokens.
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "user_message_chunk",
+                "content": { "type": "text", "text": "turn 1" }
+            }),
+            None,
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 500,
+                "size": 1000,
+                "usage": {
+                    "inputTokens": 12,
+                    "outputTokens": 8,
+                    "totalTokens": 20
+                }
+            }),
+            None,
+        );
+        // Replayed Turn 2: new user turn boundary, updates context occupancy only (no turn tokens).
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "user_message_chunk",
+                "content": { "type": "text", "text": "turn 2" }
+            }),
+            None,
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 811,
+                "size": 1000
+            }),
+            None,
+        );
+        s.send_result(
+            &load["id"],
+            json!({
+                "sessionId": TEST_SESSION_ID,
+                "configOptions": carbon_config_options()
+            }),
+        );
+        assert!(s.read_frame().is_none());
+    });
+
+    let resume_req = AttachOrResumeRequest::new(bound_binding(TEST_SESSION_ID), TEST_SESSION_ID);
+    let session = AcpSession::resume_with_transport(
+        launch_cfg(),
+        &resume_req,
+        AcpResumeMode::Load,
+        transport,
+        None,
+        TIMEOUT,
+    )
+    .unwrap();
+
+    assert_eq!(
+        session.usage_snapshot(),
+        Some(InteractiveUsageSnapshot {
+            used_tokens: Some(811),
+            context_window_tokens: Some(1000),
+            input_tokens: None,
+            output_tokens: None,
+            cached_read_tokens: None,
+            cached_write_tokens: None,
+            thought_tokens: None,
+            total_tokens: None,
+        })
+    );
+
+    drop(session);
+    server.join();
+}

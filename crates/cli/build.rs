@@ -21,6 +21,8 @@ fn main() {
         "../../components/FerroHost/adapters/gemini/generate-content",
         "../../components/FerroHost/adapters/openai/chat-completions",
         "../../components/FerroHost/adapters/antigravity",
+        "../../components/FerroHost/adapters/antigravity/acp-client",
+        "../../components/FerroHost/adapters/antigravity/acp-protocol",
         "../../components/FerroHost/adapters/claude",
         "../../components/FerroHost/adapters/claude/terminal",
         "../../components/FerroHost/adapters/claude/session-maintenance",

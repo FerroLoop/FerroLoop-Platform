@@ -30,12 +30,15 @@ pub fn now_at() -> At {
 }
 
 /// Compose and install the concrete [`fl_core::VendorHostAdapterRegistry`] from `fl-vendor-adapters`,
-/// with the version and catalog registries.
+/// with the version, catalog, and interactive session registries.
 pub fn composed_vendor_host_adapters() -> &'static fl_core::VendorHostAdapterRegistry {
     fl_hub::lifecycle::set_global_vendor_version_adapters(
         fl_vendor_adapters::default_vendor_version_registry(),
     );
     fl_hub::set_global_catalog_adapters(fl_vendor_adapters::default_catalog_registry());
+    fl_hub::set_global_interactive_session_adapters(
+        fl_vendor_adapters::default_interactive_session_registry(),
+    );
     fl_hub::lifecycle::set_global_vendor_host_adapters(
         fl_vendor_adapters::default_vendor_host_adapter_registry(),
     )
@@ -2124,6 +2127,26 @@ mod tests {
             .map(|m| m.id.as_str())
             .collect();
         assert_eq!(defaults, [fl_wire::vendor_adapter::MUSE_DEFAULT_MODEL]);
+    }
+
+    #[test]
+    fn composed_vendor_host_adapters_installs_the_interactive_session_registry() {
+        let _ = composed_vendor_host_adapters();
+        let installed = fl_hub::set_global_interactive_session_adapters(
+            fl_core::vendor_adapter::InteractiveSessionRegistry::new(),
+        );
+        let agy = installed
+            .lookup("antigravity")
+            .expect("composition installed antigravity interactive session factory");
+        assert_eq!(agy.vendor_id(), "antigravity");
+        assert_eq!(
+            agy.operation_support().reset,
+            fl_core::vendor_adapter::InteractiveOperationCapability::Unsupported
+        );
+        assert_eq!(
+            agy.operation_support().compact,
+            fl_core::vendor_adapter::InteractiveOperationCapability::Unsupported
+        );
     }
 
     /// `fl-vendor-adapters` keeps its own copies of the Muse effort lists (it does not depend on

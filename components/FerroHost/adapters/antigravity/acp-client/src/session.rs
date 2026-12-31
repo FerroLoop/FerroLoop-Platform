@@ -12,10 +12,10 @@ use std::time::{Duration, Instant};
 use ferrohost_antigravity_acp_protocol::{
     AcpAgentCapabilities, AcpLaunchPosture, AcpOperationSupport, AcpPermissionRequest,
     AcpProtocolError, AcpSessionConfig, AcpSessionId, AcpSessionUpdate, AcpSessionUpdateKind,
-    AcpStopReason, AcpToolCallStatus, AcpTurnTracker, AcpTurnUsage, ERR_AUTH_REQUIRED,
-    ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_SESSION_NOT_FOUND, IncomingMessage,
-    InitializeResult, PendingAcpPermission, PromptResult, RpcErrorObject, RpcId, SessionListResult,
-    decode_incoming_line, decode_permission_request, decode_prompt_result,
+    AcpStopReason, AcpToolCallStatus, AcpTurnTracker, AcpTurnUsage, AcpUsageUpdate,
+    ERR_AUTH_REQUIRED, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_SESSION_NOT_FOUND,
+    IncomingMessage, InitializeResult, PendingAcpPermission, PromptResult, RpcErrorObject, RpcId,
+    SessionListResult, decode_incoming_line, decode_permission_request, decode_prompt_result,
     decode_session_list_result, decode_session_load_result, decode_session_new_result,
     decode_session_resume_result, decode_session_update, decode_set_config_option_result,
     encode_initialize, encode_session_close, encode_session_list, encode_session_load,
@@ -23,8 +23,9 @@ use ferrohost_antigravity_acp_protocol::{
     encode_set_mode, prompt_meta_with_request_id, verify_required_capabilities,
 };
 use ferrohost_contracts::interactive::{
-    InteractiveOperation, PermissionDecision, PermissionRequest, Qualification, TurnRequest,
-    exact_resume_id, require_operation,
+    InteractiveOperation, InteractivePendingPermission, InteractiveUsageSnapshot,
+    PermissionDecision, PermissionRequest, Qualification, TurnRequest, exact_resume_id,
+    require_operation,
 };
 use ferrohost_contracts::{AdapterIdentityBinding, AttachOrResumeRequest, TurnDeliveryOutcome};
 use serde_json::Value;
@@ -593,6 +594,48 @@ pub(crate) enum ConfigRpcApplied {
     },
 }
 
+/// Latest observed session-level context occupancy and cost from `usage_update` notifications.
+/// Persists across turns since context occupancy is a session-wide measurement.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SessionContextUsage {
+    used: Option<u64>,
+    size: Option<u64>,
+    cost_amount: Option<String>,
+    cost_currency: Option<String>,
+}
+
+fn turn_usage_has_any_field(usage: &AcpTurnUsage) -> bool {
+    usage.input_tokens.is_some()
+        || usage.output_tokens.is_some()
+        || usage.thought_tokens.is_some()
+        || usage.cached_read_tokens.is_some()
+        || usage.cached_write_tokens.is_some()
+        || usage.total_tokens.is_some()
+}
+
+fn merge_turn_usage(existing: Option<AcpTurnUsage>, incoming: &AcpTurnUsage) -> AcpTurnUsage {
+    let mut merged = existing.unwrap_or_default();
+    if incoming.input_tokens.is_some() {
+        merged.input_tokens = incoming.input_tokens;
+    }
+    if incoming.output_tokens.is_some() {
+        merged.output_tokens = incoming.output_tokens;
+    }
+    if incoming.thought_tokens.is_some() {
+        merged.thought_tokens = incoming.thought_tokens;
+    }
+    if incoming.cached_read_tokens.is_some() {
+        merged.cached_read_tokens = incoming.cached_read_tokens;
+    }
+    if incoming.cached_write_tokens.is_some() {
+        merged.cached_write_tokens = incoming.cached_write_tokens;
+    }
+    if incoming.total_tokens.is_some() {
+        merged.total_tokens = incoming.total_tokens;
+    }
+    merged
+}
+
 pub(crate) struct SessionState {
     next_rpc_id: i64,
     pub(crate) binding: Option<AdapterIdentityBinding>,
@@ -628,6 +671,9 @@ pub(crate) struct SessionState {
     pre_bind_corrupt_updates: Vec<(Option<String>, String)>,
     open_rpc_id: Option<RpcId>,
     open_sealed: bool,
+    last_context_usage: Option<SessionContextUsage>,
+    last_turn_usage: Option<AcpTurnUsage>,
+    last_streaming_turn_usage: Option<AcpTurnUsage>,
     replay_buffer: Option<Vec<AcpSessionUpdate>>,
     replay_error: Option<AcpClientError>,
     pub(crate) reader_closed: bool,
@@ -671,6 +717,9 @@ impl SessionState {
             pre_bind_corrupt_updates: Vec::new(),
             open_rpc_id: None,
             open_sealed: false,
+            last_context_usage: None,
+            last_turn_usage: None,
+            last_streaming_turn_usage: None,
             replay_buffer: None,
             replay_error: None,
             reader_closed: false,
@@ -938,6 +987,80 @@ impl SessionState {
             _ => {}
         }
     }
+
+    fn begin_turn_usage(&mut self) -> (Option<AcpTurnUsage>, Option<AcpTurnUsage>) {
+        (
+            self.last_turn_usage.take(),
+            self.last_streaming_turn_usage.take(),
+        )
+    }
+
+    fn clear_turn_usage(&mut self) {
+        self.last_turn_usage = None;
+        self.last_streaming_turn_usage = None;
+    }
+
+    fn restore_turn_usage(
+        &mut self,
+        prior_turn_usage: Option<AcpTurnUsage>,
+        prior_streaming_turn_usage: Option<AcpTurnUsage>,
+    ) {
+        if self.last_turn_usage.is_none() {
+            self.last_turn_usage = prior_turn_usage;
+        }
+        if self.last_streaming_turn_usage.is_none() {
+            self.last_streaming_turn_usage = prior_streaming_turn_usage;
+        }
+    }
+
+    fn record_usage_update(&mut self, update: &AcpUsageUpdate) {
+        let has_context_or_cost = update.used.is_some()
+            || update.size.is_some()
+            || update.cost_amount.is_some()
+            || update.cost_currency.is_some();
+        if has_context_or_cost {
+            let ctx = self.last_context_usage.get_or_insert_with(Default::default);
+            if update.used.is_some() {
+                ctx.used = update.used;
+            }
+            if update.size.is_some() {
+                ctx.size = update.size;
+            }
+            if update.cost_amount.is_some() {
+                ctx.cost_amount = update.cost_amount.clone();
+            }
+            if update.cost_currency.is_some() {
+                ctx.cost_currency = update.cost_currency.clone();
+            }
+        }
+        if let Some(turn_usage) = &update.turn_usage
+            && turn_usage_has_any_field(turn_usage)
+        {
+            self.last_turn_usage = Some(merge_turn_usage(self.last_turn_usage.take(), turn_usage));
+            self.last_streaming_turn_usage = Some(merge_turn_usage(
+                self.last_streaming_turn_usage.take(),
+                turn_usage,
+            ));
+        }
+    }
+
+    fn record_prompt_result_usage(&mut self, usage: &AcpTurnUsage) {
+        if turn_usage_has_any_field(usage) {
+            self.last_turn_usage = Some(merge_turn_usage(self.last_turn_usage.take(), usage));
+        }
+    }
+
+    fn record_replayed_usage_update(&mut self, kind: &AcpSessionUpdateKind) {
+        match kind {
+            AcpSessionUpdateKind::UserMessageChunk { .. } => {
+                self.clear_turn_usage();
+            }
+            AcpSessionUpdateKind::UsageUpdate(usage_update) => {
+                self.record_usage_update(usage_update);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Owned transport + reader thread + process supervisor with RAII cleanup on drop.
@@ -1010,6 +1133,31 @@ impl RawConnection {
         !self.shutting_down.load(Ordering::Acquire)
             && !state.reader_closed
             && self.control.is_alive()
+    }
+
+    /// Shared liveness predicate determining whether a tracked permission entry is still
+    /// actionable (i.e. `PermissionResponder::respond()` would accept transmitting a decision
+    /// for it). Used identically by `PermissionResponder::respond()`,
+    /// `AcpSession::pending_permissions()`, `AcpSession::pending_interactive_permissions()`, and
+    /// `AcpSession::wait_for_pending_permission()`.
+    pub(crate) fn is_permission_entry_actionable(
+        &self,
+        state: &SessionState,
+        entry: &TrackedPermission,
+    ) -> bool {
+        self.is_alive(state)
+            && entry.turn_cancelled_seq == state.turn_cancelled_seq
+            && match &entry.prompt_rpc_id {
+                Some(expected_prompt_rpc) => {
+                    state
+                        .tracker
+                        .as_ref()
+                        .and_then(|t| t.active_prompt())
+                        .is_some_and(|a| &a.rpc_id == expected_prompt_rpc)
+                        || state.timed_out_prompt_rpcs.contains(expected_prompt_rpc)
+                }
+                None => true,
+            }
     }
 
     pub(crate) fn call_rpc_with_id(
@@ -1270,8 +1418,15 @@ impl RawConnection {
             )));
         }
         let mut tracker = AcpTurnTracker::new(session_id.clone());
+        guard.last_context_usage = None;
+        guard.clear_turn_usage();
         if let Some(updates) = replayed {
             tracker.seed_from_replay(updates);
+            for update in updates {
+                if update.session_id == *tracker.session_id() {
+                    guard.record_replayed_usage_update(&update.kind);
+                }
+            }
         }
         guard.binding = Some(binding);
         guard.tracker = Some(tracker);
@@ -1315,6 +1470,7 @@ impl RawConnection {
                     let _ = tracker.on_session_update(update);
                 }
                 guard.apply_config_update_notification(&update.kind);
+                guard.record_replayed_usage_update(&update.kind);
             }
         }
         let pre_bind_corrupt = std::mem::take(&mut guard.pre_bind_corrupt_updates);
@@ -1878,6 +2034,9 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                 match decode_prompt_result(&result) {
                     Ok(prompt_result) => {
                         let cancelled = prompt_result.stop_reason == AcpStopReason::Cancelled;
+                        if let Some(usage) = prompt_result.usage.as_ref() {
+                            state.record_prompt_result_usage(usage);
+                        }
                         if let Some(tracker) = state.tracker.as_mut() {
                             let _ = tracker.on_prompt_result(&id, prompt_result.clone());
                         }
@@ -1923,6 +2082,9 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                 state.record_server_settled_prompt(id.clone());
                 match decode_prompt_result(&result) {
                     Ok(prompt_result) => {
+                        if let Some(usage) = prompt_result.usage.as_ref() {
+                            state.record_prompt_result_usage(usage);
+                        }
                         if prompt_result.stop_reason == AcpStopReason::Cancelled {
                             state.cancel_permissions_for_prompt(&id);
                         } else {
@@ -2072,6 +2234,9 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                         AcpSessionUpdateKind::AgentMessageChunk { .. }
                         | AcpSessionUpdateKind::AgentThoughtChunk { .. } => {
                             state.latch_sole_in_flight_permission_confirmation(true);
+                        }
+                        AcpSessionUpdateKind::UsageUpdate(usage_update) => {
+                            state.record_usage_update(usage_update);
                         }
                         _ => {}
                     }
@@ -2928,7 +3093,7 @@ impl AcpSession {
             }
         };
 
-        let (rpc_id, frame) = {
+        let (rpc_id, frame, prior_turn_usage, prior_streaming_turn_usage) = {
             let (lock, _) = &*self.conn.state;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             let alive = self.conn.is_alive(&guard);
@@ -2990,8 +3155,9 @@ impl AcpSession {
                     reason: err.to_string(),
                 });
             }
+            let (prior_turn_usage, prior_streaming_turn_usage) = guard.begin_turn_usage();
             guard.active_prompt_saw_evidence = false;
-            (rpc_id, frame)
+            (rpc_id, frame, prior_turn_usage, prior_streaming_turn_usage)
         };
 
         let write_result =
@@ -3006,6 +3172,7 @@ impl AcpSession {
                 if let Some(tracker) = guard.tracker.as_mut() {
                     let _ = tracker.on_prompt_error(&rpc_id);
                 }
+                guard.restore_turn_usage(prior_turn_usage, prior_streaming_turn_usage);
                 cvar.notify_all();
                 return Err(TurnDeliveryOutcome::Rejected {
                     reason: err.error.to_string(),
@@ -3203,17 +3370,21 @@ impl AcpSession {
         }
     }
 
-    /// Wait up to `timeout` for at least one pending permission request to arrive from the
-    /// server.
+    /// Wait up to `timeout` for at least one actionable pending permission request to arrive from
+    /// the server.
     pub fn wait_for_pending_permission(&self, timeout: Duration) -> Option<PermissionRequest> {
         let deadline = Instant::now().checked_add(timeout)?;
         let (lock, cvar) = &*self.conn.state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(first) = guard.tracked_permissions.first() {
+            if let Some(first) = guard
+                .tracked_permissions
+                .iter()
+                .find(|entry| self.conn.is_permission_entry_actionable(&guard, entry))
+            {
                 return Some(first.contract_request.clone());
             }
-            if guard.reader_closed {
+            if !self.conn.is_alive(&guard) {
                 return None;
             }
             let now = Instant::now();
@@ -3268,14 +3439,15 @@ impl AcpSession {
         self.conn.control.stderr_tail()
     }
 
-    /// Currently pending server-initiated permission requests mapped to contract
+    /// Currently pending actionable server-initiated permission requests mapped to contract
     /// [`PermissionRequest`] values.
     pub fn pending_permissions(&self) -> Vec<PermissionRequest> {
         let (lock, _) = &*self.conn.state;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard
             .tracked_permissions
             .iter()
+            .filter(|entry| self.conn.is_permission_entry_actionable(&guard, entry))
             .map(|p| p.contract_request.clone())
             .collect()
     }
@@ -3309,6 +3481,87 @@ impl AcpSession {
             .tracker
             .as_ref()
             .and_then(|t| t.last_usage().cloned())
+    }
+
+    /// Non-blocking snapshot of the active turn's observed server-assigned turn ID, if any.
+    pub fn active_turn_id(&self) -> Option<String> {
+        let (lock, _) = &*self.conn.state;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tracker
+            .as_ref()
+            .and_then(|t| t.active_prompt())
+            .and_then(|a| a.observed_turn_id.clone())
+    }
+
+    /// Most recent streaming `usage_update` payload (session context occupancy/cost plus any
+    /// streaming per-turn counters from the active or most recent turn), if reported.
+    pub fn last_usage_update(&self) -> Option<AcpUsageUpdate> {
+        let (lock, _) = &*self.conn.state;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.last_context_usage.is_none() && guard.last_streaming_turn_usage.is_none() {
+            return None;
+        }
+        let ctx = guard.last_context_usage.as_ref();
+        Some(AcpUsageUpdate {
+            used: ctx.and_then(|c| c.used),
+            size: ctx.and_then(|c| c.size),
+            cost_amount: ctx.and_then(|c| c.cost_amount.clone()),
+            cost_currency: ctx.and_then(|c| c.cost_currency.clone()),
+            turn_usage: guard.last_streaming_turn_usage.clone(),
+        })
+    }
+
+    /// Vendor-neutral usage snapshot synthesized strictly from observed context occupancy
+    /// (`usage_update`) and current/most-recent turn token usage, returning `None` when all fields
+    /// are absent.
+    pub fn usage_snapshot(&self) -> Option<InteractiveUsageSnapshot> {
+        let (lock, _) = &*self.conn.state;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let context = guard.last_context_usage.as_ref();
+        let turn_usage = guard.last_turn_usage.as_ref();
+        let snapshot = InteractiveUsageSnapshot {
+            used_tokens: context.and_then(|u| u.used),
+            context_window_tokens: context.and_then(|u| u.size),
+            input_tokens: turn_usage.and_then(|u| u.input_tokens),
+            output_tokens: turn_usage.and_then(|u| u.output_tokens),
+            cached_read_tokens: turn_usage.and_then(|u| u.cached_read_tokens),
+            cached_write_tokens: turn_usage.and_then(|u| u.cached_write_tokens),
+            thought_tokens: turn_usage.and_then(|u| u.thought_tokens),
+            total_tokens: turn_usage.and_then(|u| u.total_tokens),
+        };
+        if snapshot.used_tokens.is_none()
+            && snapshot.context_window_tokens.is_none()
+            && snapshot.input_tokens.is_none()
+            && snapshot.output_tokens.is_none()
+            && snapshot.cached_read_tokens.is_none()
+            && snapshot.cached_write_tokens.is_none()
+            && snapshot.thought_tokens.is_none()
+            && snapshot.total_tokens.is_none()
+        {
+            return None;
+        }
+        Some(snapshot)
+    }
+
+    /// Currently pending actionable server-initiated permission requests with neutral tool and
+    /// option availability metadata.
+    pub fn pending_interactive_permissions(&self) -> Vec<InteractivePendingPermission> {
+        let (lock, _) = &*self.conn.state;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .tracked_permissions
+            .iter()
+            .filter(|entry| self.conn.is_permission_entry_actionable(&guard, entry))
+            .map(|p| InteractivePendingPermission {
+                request: p.contract_request.clone(),
+                tool_call_id: p.acp_request.tool_call.tool_call_id.clone(),
+                tool_name: p.acp_request.tool_call.kind.clone(),
+                title: p.acp_request.tool_call.title.clone(),
+                allow_once_available: p.acp_request.select_allow_once_option_id().is_some(),
+                deny_available: p.acp_request.select_deny_option_id().is_some(),
+            })
+            .collect()
     }
 }
 

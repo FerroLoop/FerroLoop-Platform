@@ -196,8 +196,8 @@ pub use routine_authority::{
 };
 pub use routing::{AreaRoute, ForeignRecord, GithubTier, Routes, RoutingFault, RoutingMap, Tier};
 pub use session_protocol::{
-    AcpOperation, AcpProfileFingerprint, AcpProfileProofRecord, ConformanceState,
-    OperationEvidence, SessionProtocolKind,
+    AcpOperation, AcpOptInDecision, AcpProfileFingerprint, AcpProfileProofRecord, ConformanceState,
+    OperationEvidence, SessionProtocolKind, evaluate_acp_opt_in,
 };
 pub use slice_proof::{
     AccountingUnit, AdmittedSliceBound, EpsilonStepBound, SliceAdmissionRefusal, SliceBoundKind,
@@ -228,11 +228,12 @@ pub use vendor::{
 };
 pub use vendor_adapter::{
     Adapter, AdapterIdentityBinding, AdapterReadiness, AttachOrResumeRequest, ConfigEffectiveScope,
-    Launch, LaunchPrerequisiteRefusal, LaunchSignInIssue, PostCompactionContext, RuntimePort,
-    Session, TeardownOutcome, TeardownTarget, TurnDeliveryOutcome, VendorAdapterError,
-    VendorConfigSpec, VendorDoctorContext, VendorDoctorFacts, VendorHostAdapter,
-    VendorHostAdapterRegistry, VendorInstalledVersion, VendorLaunchPlan, VendorLaunchRequest,
-    VendorRuntimeFacts, VendorUpdateStatus, VendorVersionAdapter, VendorVersionRegistry,
+    InteractiveSessionRegistry, Launch, LaunchPrerequisiteRefusal, LaunchSignInIssue,
+    PostCompactionContext, RuntimePort, Session, TeardownOutcome, TeardownTarget,
+    TurnDeliveryOutcome, VendorAdapterError, VendorConfigSpec, VendorDoctorContext,
+    VendorDoctorFacts, VendorHostAdapter, VendorHostAdapterRegistry, VendorInstalledVersion,
+    VendorLaunchPlan, VendorLaunchRequest, VendorRuntimeFacts, VendorUpdateStatus,
+    VendorVersionAdapter, VendorVersionRegistry,
 };
 pub use verdict::{FailReason, Population, Verdict};
 pub use workflow::{

@@ -1,6 +1,7 @@
 //! FerroLoop catalog, hosted launch, and Doctor composition that depends on Core policy.
 
 mod antigravity;
+mod antigravity_acp;
 mod catalog_common;
 pub mod claude;
 pub mod codex;
@@ -11,6 +12,7 @@ mod grok;
 mod local;
 mod muse_catalog;
 
+pub use antigravity_acp::{AntigravityAcpSessionDriver, AntigravityInteractiveSessionFactory};
 pub use claude::{ClaudeHostAdapter, ClaudePostCompactionContext};
 pub use codex::CodexHostAdapter;
 pub use ferrohost_adapter_muse::prune_muse_restore_roster;
@@ -46,7 +48,7 @@ use ferrohost_adapter_claude::HostedClaudeAdapter;
 use ferrohost_adapter_codex::HostedCodexAdapter;
 use ferrohost_contracts::HostedPermissionFallback;
 use fl_core::permissions::{Transport, Vendor, VendorFacts, compile_posture};
-use fl_core::vendor_adapter::CatalogRegistry;
+use fl_core::vendor_adapter::{CatalogRegistry, InteractiveSessionRegistry};
 use fl_core::{VendorAdapterError, VendorHostAdapterRegistry, VendorVersionRegistry};
 
 const CLAUDE_PERMISSION_FALLBACK: HostedPermissionFallback =
@@ -106,6 +108,14 @@ pub fn default_catalog_registry() -> CatalogRegistry {
     registry.register(Arc::new(grok::GrokCatalogAdapter::default()));
     registry.register(Arc::new(local::LocalCatalogAdapter::default()));
     registry.register(Arc::new(muse_catalog::MuseCatalogAdapter::default()));
+    registry
+}
+
+/// Compose the interactive session factories (starting with opt-in Antigravity ACP) for
+/// dependency-inverted installation into `fl-hub` at `fl-cli`.
+pub fn default_interactive_session_registry() -> InteractiveSessionRegistry {
+    let registry = InteractiveSessionRegistry::new();
+    registry.register(Arc::new(AntigravityInteractiveSessionFactory::new()));
     registry
 }
 

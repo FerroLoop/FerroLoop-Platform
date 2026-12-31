@@ -27,8 +27,8 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     "ferrohost_adapter_claude",
     CLAUDE_SESSION_MAINTENANCE_COMPONENT,
     CLAUDE_TERMINAL_COMPONENT,
-    "ferrohost_antigravity_acp_client",
-    "ferrohost_antigravity_acp_protocol",
+    ANTIGRAVITY_ACP_CLIENT_COMPONENT,
+    ANTIGRAVITY_ACP_PROTOCOL_COMPONENT,
     ANTIGRAVITY_CONNECT_RPC_COMPONENT,
     ANTIGRAVITY_MODEL_EVIDENCE_COMPONENT,
     "ferrohost_antigravity_permission_syntax",
@@ -109,6 +109,14 @@ pub const CONTRACTS_COMPONENT: &str = "ferrohost_contracts";
 
 /// Workspace Cargo package name of the FerroHost vendor adapter contracts crate.
 pub const CONTRACTS_PACKAGE: &str = "ferrohost-contracts";
+
+const ANTIGRAVITY_ACP_CLIENT_COMPONENT: &str = "ferrohost_antigravity_acp_client";
+const ANTIGRAVITY_ACP_PROTOCOL_COMPONENT: &str = "ferrohost_antigravity_acp_protocol";
+
+/// Workspace Cargo package name of the supervised Antigravity ACP client.
+pub const ANTIGRAVITY_ACP_CLIENT_PACKAGE: &str = "ferrohost-antigravity-acp-client";
+/// Workspace Cargo package name of the pure Antigravity ACP protocol codec.
+pub const ANTIGRAVITY_ACP_PROTOCOL_PACKAGE: &str = "ferrohost-antigravity-acp-protocol";
 
 const ANTIGRAVITY_CONNECT_RPC_COMPONENT: &str = "ferrohost_antigravity_connect_rpc";
 const ANTIGRAVITY_MODEL_EVIDENCE_COMPONENT: &str = "ferrohost_antigravity_model_evidence";
@@ -437,6 +445,20 @@ pub(crate) fn check_config_and_evidence_isolation(
                     | "socket2"
                     | "tempfile"
             ),
+            ANTIGRAVITY_ACP_PROTOCOL_PACKAGE => matches!(
+                to,
+                "" | CONTRACTS_PACKAGE | "serde" | "serde_json" | "thiserror"
+            ),
+            ANTIGRAVITY_ACP_CLIENT_PACKAGE => matches!(
+                to,
+                "" | CONTRACTS_PACKAGE
+                    | ANTIGRAVITY_ACP_PROTOCOL_PACKAGE
+                    | "libc"
+                    | "serde"
+                    | "serde_json"
+                    | "tempfile"
+                    | "thiserror"
+            ),
             _ if HUB_ONLY_EVIDENCE_PACKAGES.contains(&to) => from == "fl-hub",
             _ if matches!(
                 to,
@@ -456,6 +478,13 @@ pub(crate) fn check_config_and_evidence_isolation(
                 matches!(
                     from,
                     "ferrohost-adapter-codex" | CODEX_APP_SERVER_CLIENT_PACKAGE
+                )
+            }
+            _ if to == ANTIGRAVITY_ACP_CLIENT_PACKAGE => from == VENDOR_ADAPTER_COMPAT_PACKAGE,
+            _ if to == ANTIGRAVITY_ACP_PROTOCOL_PACKAGE => {
+                matches!(
+                    from,
+                    VENDOR_ADAPTER_COMPAT_PACKAGE | ANTIGRAVITY_ACP_CLIENT_PACKAGE
                 )
             }
             _ if to == CODEX_MODEL_EVIDENCE_PACKAGE => {
@@ -523,6 +552,17 @@ pub(crate) fn check_config_and_evidence_isolation(
             || package == Some(CODEX_APP_SERVER_PROTOCOL_PACKAGE)
         {
             Some(&["ferrohost_adapter_codex", CODEX_APP_SERVER_CLIENT_COMPONENT])
+        } else if component.id == ANTIGRAVITY_ACP_CLIENT_COMPONENT
+            || package == Some(ANTIGRAVITY_ACP_CLIENT_PACKAGE)
+        {
+            Some(&[VENDOR_ADAPTER_COMPAT_COMPONENT])
+        } else if component.id == ANTIGRAVITY_ACP_PROTOCOL_COMPONENT
+            || package == Some(ANTIGRAVITY_ACP_PROTOCOL_PACKAGE)
+        {
+            Some(&[
+                VENDOR_ADAPTER_COMPAT_COMPONENT,
+                ANTIGRAVITY_ACP_CLIENT_COMPONENT,
+            ])
         } else if component.id == CODEX_MODEL_EVIDENCE_COMPONENT
             || package == Some(CODEX_MODEL_EVIDENCE_PACKAGE)
         {
@@ -560,9 +600,15 @@ pub(crate) fn check_config_and_evidence_isolation(
                     || LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&package)
             })
         {
-            let permits_protocol = component.id == CODEX_APP_SERVER_CLIENT_COMPONENT
+            let permits_codex_protocol = component.id == CODEX_APP_SERVER_CLIENT_COMPONENT
                 || package == Some(CODEX_APP_SERVER_CLIENT_PACKAGE);
-            let permits_contracts = permits_protocol
+            let permits_antigravity_acp_protocol = component.id == ANTIGRAVITY_ACP_CLIENT_COMPONENT
+                || package == Some(ANTIGRAVITY_ACP_CLIENT_PACKAGE);
+            let is_antigravity_acp_protocol = component.id == ANTIGRAVITY_ACP_PROTOCOL_COMPONENT
+                || package == Some(ANTIGRAVITY_ACP_PROTOCOL_PACKAGE);
+            let permits_contracts = permits_codex_protocol
+                || permits_antigravity_acp_protocol
+                || is_antigravity_acp_protocol
                 || is_http_completion
                 || is_antigravity_terminal
                 || matches!(
@@ -581,7 +627,9 @@ pub(crate) fn check_config_and_evidence_isolation(
                 );
             for edge in model.edges.iter().filter(|edge| {
                 edge.from == component.id
-                    && !(permits_protocol && edge.to == CODEX_APP_SERVER_PROTOCOL_COMPONENT)
+                    && !(permits_codex_protocol && edge.to == CODEX_APP_SERVER_PROTOCOL_COMPONENT)
+                    && !(permits_antigravity_acp_protocol
+                        && edge.to == ANTIGRAVITY_ACP_PROTOCOL_COMPONENT)
                     && !(permits_contracts && edge.to == CONTRACTS_COMPONENT)
                     && !(is_antigravity_terminal
                         && matches!(
@@ -763,6 +811,14 @@ const VENDOR_COMPOSITION_TARGETS: &[(&str, &str)] = &[
     (
         "ferrohost_adapter_antigravity",
         "ferrohost-adapter-antigravity",
+    ),
+    (
+        ANTIGRAVITY_ACP_CLIENT_COMPONENT,
+        ANTIGRAVITY_ACP_CLIENT_PACKAGE,
+    ),
+    (
+        ANTIGRAVITY_ACP_PROTOCOL_COMPONENT,
+        ANTIGRAVITY_ACP_PROTOCOL_PACKAGE,
     ),
     ("ferrohost_adapter_claude", "ferrohost-adapter-claude"),
     ("ferrohost_adapter_codex", "ferrohost-adapter-codex"),
@@ -1473,6 +1529,118 @@ mod tests {
             .edges
             .extend([edge("fl_hub", component), edge(component, "fl_wire")]);
         assert_eq!(check_config_and_evidence_isolation(&deps, &model).len(), 4);
+    }
+
+    #[test]
+    fn antigravity_acp_client_and_protocol_are_isolated_from_hub_wire_host_and_exec() {
+        let dep = |from: &str, to: &str| PackageDep {
+            from_package: from.into(),
+            to_package: to.into(),
+            manifest_path: "Cargo.toml".into(),
+        };
+        let manifest = default_manifest();
+        let client_pkg = ANTIGRAVITY_ACP_CLIENT_PACKAGE;
+        let client_comp = ANTIGRAVITY_ACP_CLIENT_COMPONENT;
+        let proto_pkg = ANTIGRAVITY_ACP_PROTOCOL_PACKAGE;
+        let proto_comp = ANTIGRAVITY_ACP_PROTOCOL_COMPONENT;
+
+        // Valid composition: only `fl-vendor-adapter-compat` depends on ACP client & protocol,
+        // and ACP client depends on ACP protocol + contracts.
+        let mut model = good_model();
+        model.edges.extend([
+            edge(VENDOR_ADAPTER_COMPAT_COMPONENT, client_comp),
+            edge(VENDOR_ADAPTER_COMPAT_COMPONENT, proto_comp),
+            edge(client_comp, proto_comp),
+            edge(client_comp, CONTRACTS_COMPONENT),
+            edge(proto_comp, CONTRACTS_COMPONENT),
+        ]);
+        let deps = vec![
+            dep(VENDOR_ADAPTER_COMPAT_PACKAGE, client_pkg),
+            dep(VENDOR_ADAPTER_COMPAT_PACKAGE, proto_pkg),
+            dep(client_pkg, proto_pkg),
+            dep(client_pkg, CONTRACTS_PACKAGE),
+            dep(client_pkg, "serde"),
+            dep(client_pkg, "serde_json"),
+            dep(client_pkg, "thiserror"),
+            dep(client_pkg, "libc"),
+            dep(proto_pkg, CONTRACTS_PACKAGE),
+            dep(proto_pkg, "serde"),
+            dep(proto_pkg, "serde_json"),
+            dep(proto_pkg, "thiserror"),
+        ];
+        assert!(check_config_and_evidence_isolation(&deps, &model).is_empty());
+        assert!(check_package_dependency_isolation(&deps).is_empty());
+        assert!(
+            ArchitectureCheck::new(&manifest, &model)
+                .problems()
+                .is_empty()
+        );
+
+        // Hub, Wire, Host, and Exec MUST NEVER depend on `ferrohost-antigravity-acp-client`
+        // or `ferrohost-antigravity-acp-protocol`.
+        for (forbidden_comp, forbidden_pkg) in [
+            ("fl_hub", "fl-hub"),
+            ("fl_wire", "fl-wire"),
+            ("fl_host", "fl-host"),
+            ("fl_exec", "fl-exec"),
+        ] {
+            let mut bad_model = model.clone();
+            bad_model.edges.push(edge(forbidden_comp, client_comp));
+            let mut bad_deps = deps.clone();
+            bad_deps.push(dep(forbidden_pkg, client_pkg));
+
+            let iso = check_config_and_evidence_isolation(&bad_deps, &bad_model);
+            assert!(
+                iso.contains(&format!(
+                    "component `{forbidden_comp}` must not depend on `{client_comp}`"
+                )),
+                "expected component ingress violation for {forbidden_comp}: {iso:?}"
+            );
+            assert!(
+                iso.contains(&format!(
+                    "package `{forbidden_pkg}` must not depend on `{client_pkg}` (in `Cargo.toml`)"
+                )),
+                "expected package ingress violation for {forbidden_pkg}: {iso:?}"
+            );
+            assert!(
+                !check_package_dependency_isolation(&bad_deps).is_empty(),
+                "expected package isolation failure for {forbidden_pkg} -> {client_pkg}"
+            );
+            assert!(
+                !ArchitectureCheck::new(&manifest, &bad_model)
+                    .problems()
+                    .is_empty(),
+                "expected model isolation failure for {forbidden_comp} -> {client_comp}"
+            );
+
+            let mut bad_proto_model = model.clone();
+            bad_proto_model.edges.push(edge(forbidden_comp, proto_comp));
+            let mut bad_proto_deps = deps.clone();
+            bad_proto_deps.push(dep(forbidden_pkg, proto_pkg));
+            let proto_iso = check_config_and_evidence_isolation(&bad_proto_deps, &bad_proto_model);
+            assert!(
+                proto_iso.contains(&format!(
+                    "component `{forbidden_comp}` must not depend on `{proto_comp}`"
+                )),
+                "expected component ingress violation for {forbidden_comp} -> {proto_comp}: {proto_iso:?}"
+            );
+            assert!(
+                proto_iso.contains(&format!(
+                    "package `{forbidden_pkg}` must not depend on `{proto_pkg}` (in `Cargo.toml`)"
+                )),
+                "expected package ingress violation for {forbidden_pkg} -> {proto_pkg}: {proto_iso:?}"
+            );
+        }
+
+        // Neither ACP crate may depend back on `fl-core` or `fl-hub`.
+        let mut bad_out_model = model.clone();
+        bad_out_model.edges.push(edge(client_comp, "fl_core"));
+        bad_out_model.edges.push(edge(proto_comp, "fl_hub"));
+        let mut bad_out_deps = deps.clone();
+        bad_out_deps.push(dep(client_pkg, "fl-core"));
+        bad_out_deps.push(dep(proto_pkg, "fl-hub"));
+        let out_iso = check_config_and_evidence_isolation(&bad_out_deps, &bad_out_model);
+        assert_eq!(out_iso.len(), 4, "{out_iso:?}");
     }
 
     #[test]

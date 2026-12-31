@@ -6,6 +6,8 @@
 
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
     Adapter, AdapterIdentityBinding, AdapterReadiness, AttachOrResumeRequest, TurnDeliveryOutcome,
     VendorAdapterError, valid_release_version,
@@ -13,6 +15,14 @@ use crate::{
 
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
+pub mod driver;
+
+pub use driver::{
+    InteractiveConfigAxis, InteractiveConfigOption, InteractiveLaunchRequest,
+    InteractiveOperationCapability, InteractiveOperationSupport, InteractivePendingPermission,
+    InteractiveResumeMode, InteractiveResumeRequest, InteractiveSessionConfig,
+    InteractiveSessionDriver, InteractiveSessionFactory, InteractiveUsageSnapshot,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InteractiveOperation {
@@ -181,7 +191,7 @@ pub trait TurnInterrupt: Adapter {
 
 /// A request observed on the bound session. Its vendor request ID is scoped to
 /// the turn and the full host generation, including process birth evidence.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionRequest {
     pub binding: AdapterIdentityBinding,
     pub turn_id: String,

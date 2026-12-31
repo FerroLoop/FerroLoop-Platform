@@ -232,6 +232,72 @@ impl PermissionResponder for Synthetic {
     }
 }
 
+impl InteractiveSessionDriver for Synthetic {
+    fn binding(&self) -> AdapterIdentityBinding {
+        binding()
+    }
+
+    fn vendor_session_id(&self) -> String {
+        "native-session".into()
+    }
+
+    fn active_turn_id(&self) -> Option<String> {
+        Some("turn".into())
+    }
+
+    fn config(&self) -> InteractiveSessionConfig {
+        InteractiveSessionConfig::default()
+    }
+
+    fn set_model(
+        &self,
+        _model: &str,
+        _timeout: Duration,
+    ) -> Result<InteractiveSessionConfig, VendorAdapterError> {
+        Ok(InteractiveSessionConfig::default())
+    }
+
+    fn set_thought_level(
+        &self,
+        _level: &str,
+        _timeout: Duration,
+    ) -> Result<InteractiveSessionConfig, VendorAdapterError> {
+        Ok(InteractiveSessionConfig::default())
+    }
+
+    fn set_mode(
+        &self,
+        _mode: &str,
+        _allow_escalation: bool,
+        _timeout: Duration,
+    ) -> Result<InteractiveSessionConfig, VendorAdapterError> {
+        Ok(InteractiveSessionConfig::default())
+    }
+
+    fn pending_permissions(&self) -> Vec<InteractivePendingPermission> {
+        Vec::new()
+    }
+
+    fn usage_snapshot(&self) -> Option<InteractiveUsageSnapshot> {
+        None
+    }
+
+    fn operation_support(&self) -> InteractiveOperationSupport {
+        InteractiveOperationSupport {
+            approvals: InteractiveOperationCapability::Supported,
+            interrupt: InteractiveOperationCapability::Supported,
+            reset: InteractiveOperationCapability::Unsupported,
+            compact: InteractiveOperationCapability::Unsupported,
+            thread_identity: InteractiveOperationCapability::Supported,
+            usage: InteractiveOperationCapability::Unproven,
+        }
+    }
+
+    fn close_session(&self, _timeout: Duration) -> Result<(), VendorAdapterError> {
+        Ok(())
+    }
+}
+
 #[test]
 fn synthetic_vendor_passes_the_offline_scenarios() {
     let adapter = Synthetic::default();
@@ -247,4 +313,291 @@ fn synthetic_vendor_passes_the_offline_scenarios() {
     conformance::lost_permission_reply(&adapter, permission_request(), || {
         adapter.decisions.lock().unwrap().clone()
     });
+}
+
+#[test]
+fn interactive_driver_dtos_round_trip_through_json() {
+    use std::path::PathBuf;
+
+    use crate::Posture;
+
+    let config = InteractiveSessionConfig {
+        model: Some(InteractiveConfigAxis {
+            id: "model".into(),
+            name: "Model".into(),
+            current_value: "gemini-3-pro".into(),
+            options: vec![
+                InteractiveConfigOption {
+                    value: "gemini-3-pro".into(),
+                    name: "Gemini 3 Pro".into(),
+                    description: Some("Flagship reasoning model".into()),
+                },
+                InteractiveConfigOption {
+                    value: "gemini-3-flash".into(),
+                    name: "Gemini 3 Flash".into(),
+                    description: None,
+                },
+            ],
+        }),
+        thought_level: Some(InteractiveConfigAxis {
+            id: "thought_level".into(),
+            name: "Thought Level".into(),
+            current_value: "high".into(),
+            options: vec![InteractiveConfigOption {
+                value: "high".into(),
+                name: "High".into(),
+                description: None,
+            }],
+        }),
+        mode: Some(InteractiveConfigAxis {
+            id: "mode".into(),
+            name: "Mode".into(),
+            current_value: "default".into(),
+            options: vec![
+                InteractiveConfigOption {
+                    value: "plan".into(),
+                    name: "Plan".into(),
+                    description: None,
+                },
+                InteractiveConfigOption {
+                    value: "default".into(),
+                    name: "Default".into(),
+                    description: None,
+                },
+            ],
+        }),
+        tier_name: Some("Ultra".into()),
+    };
+    let config_json = serde_json::to_string(&config).unwrap();
+    assert_eq!(
+        serde_json::from_str::<InteractiveSessionConfig>(&config_json).unwrap(),
+        config
+    );
+
+    let usage = InteractiveUsageSnapshot {
+        used_tokens: Some(12_345),
+        context_window_tokens: Some(1_000_000),
+        input_tokens: Some(8_000),
+        output_tokens: Some(1_200),
+        cached_read_tokens: Some(3_000),
+        cached_write_tokens: Some(250),
+        thought_tokens: Some(145),
+        total_tokens: Some(12_345),
+    };
+    let usage_json = serde_json::to_string(&usage).unwrap();
+    assert_eq!(
+        serde_json::from_str::<InteractiveUsageSnapshot>(&usage_json).unwrap(),
+        usage
+    );
+
+    let support = InteractiveOperationSupport {
+        approvals: InteractiveOperationCapability::Supported,
+        interrupt: InteractiveOperationCapability::Supported,
+        reset: InteractiveOperationCapability::Unsupported,
+        compact: InteractiveOperationCapability::Unsupported,
+        thread_identity: InteractiveOperationCapability::Supported,
+        usage: InteractiveOperationCapability::Unproven,
+    };
+    let support_val = serde_json::to_value(support).unwrap();
+    assert_eq!(support_val["approvals"], "supported");
+    assert_eq!(support_val["reset"], "unsupported");
+    assert_eq!(support_val["usage"], "unproven");
+    assert_eq!(
+        serde_json::from_value::<InteractiveOperationSupport>(support_val).unwrap(),
+        support
+    );
+    assert!(support.approvals.is_supported());
+    assert!(!support.reset.is_supported());
+    assert!(!support.usage.is_supported());
+
+    let pending = InteractivePendingPermission {
+        request: permission_request(),
+        tool_call_id: "tool-1".into(),
+        tool_name: Some("execute".into()),
+        title: Some("Run cargo test".into()),
+        allow_once_available: true,
+        deny_available: true,
+    };
+    let pending_json = serde_json::to_string(&pending).unwrap();
+    assert_eq!(
+        serde_json::from_str::<InteractivePendingPermission>(&pending_json).unwrap(),
+        pending
+    );
+
+    let launch = InteractiveLaunchRequest {
+        binding: AdapterIdentityBinding::new("agent", 4, "host", Some((12, 345))),
+        cwd: PathBuf::from("/workspace/project"),
+        posture: Posture::Auto,
+        sandbox: true,
+        binary_override: Some(PathBuf::from("/usr/local/bin/agy")),
+        system_prompt_append: Some("Follow repository guidelines.".into()),
+        extra_env: vec![("CUSTOM_FLAG".into(), "1".into())],
+    };
+    let launch_json = serde_json::to_string(&launch).unwrap();
+    assert_eq!(
+        serde_json::from_str::<InteractiveLaunchRequest>(&launch_json).unwrap(),
+        launch
+    );
+
+    for mode in [InteractiveResumeMode::Resume, InteractiveResumeMode::Load] {
+        let resume = InteractiveResumeRequest {
+            request: AttachOrResumeRequest::new(binding(), "native-session"),
+            cwd: PathBuf::from("/workspace/project"),
+            posture: Posture::Plan,
+            sandbox: false,
+            binary_override: None,
+            extra_env: vec![
+                ("HOME".into(), "/isolated/home".into()),
+                ("XDG_CONFIG_HOME".into(), "/isolated/xdg".into()),
+                ("HTTPS_PROXY".into(), "http://127.0.0.1:8080".into()),
+            ],
+            mode,
+        };
+        let resume_json = serde_json::to_string(&resume).unwrap();
+        assert_eq!(
+            serde_json::from_str::<InteractiveResumeRequest>(&resume_json).unwrap(),
+            resume
+        );
+    }
+
+    let resume_empty_env = InteractiveResumeRequest {
+        request: AttachOrResumeRequest::new(binding(), "native-session"),
+        cwd: PathBuf::from("/workspace/project"),
+        posture: Posture::Plan,
+        sandbox: false,
+        binary_override: None,
+        extra_env: Vec::new(),
+        mode: InteractiveResumeMode::Resume,
+    };
+    let resume_empty_val = serde_json::to_value(&resume_empty_env).unwrap();
+    assert!(
+        resume_empty_val.get("extra_env").is_none(),
+        "empty extra_env should be skipped during serialization"
+    );
+    assert_eq!(
+        serde_json::from_value::<InteractiveResumeRequest>(resume_empty_val).unwrap(),
+        resume_empty_env
+    );
+}
+
+#[test]
+fn interactive_driver_and_factory_traits_are_object_safe_and_send_sync() {
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct SyntheticFactory;
+
+    impl Adapter for SyntheticFactory {
+        fn vendor_id(&self) -> &'static str {
+            "synthetic"
+        }
+    }
+
+    impl InteractiveSessionFactory for SyntheticFactory {
+        fn launch(
+            &self,
+            _request: &InteractiveLaunchRequest,
+            _timeout: Duration,
+        ) -> Result<Arc<dyn InteractiveSessionDriver>, VendorAdapterError> {
+            Ok(Arc::new(Synthetic::default()))
+        }
+
+        fn resume(
+            &self,
+            _request: &InteractiveResumeRequest,
+            _timeout: Duration,
+        ) -> Result<Arc<dyn InteractiveSessionDriver>, VendorAdapterError> {
+            Ok(Arc::new(Synthetic::default()))
+        }
+
+        fn operation_support(&self) -> InteractiveOperationSupport {
+            InteractiveOperationSupport {
+                approvals: InteractiveOperationCapability::Supported,
+                interrupt: InteractiveOperationCapability::Supported,
+                reset: InteractiveOperationCapability::Unsupported,
+                compact: InteractiveOperationCapability::Unsupported,
+                thread_identity: InteractiveOperationCapability::Supported,
+                usage: InteractiveOperationCapability::Unproven,
+            }
+        }
+    }
+
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Arc<dyn InteractiveSessionDriver>>();
+    assert_send_sync::<Arc<dyn InteractiveSessionFactory>>();
+
+    let factory: Arc<dyn InteractiveSessionFactory> = Arc::new(SyntheticFactory);
+    assert_eq!(factory.vendor_id(), "synthetic");
+    assert_eq!(
+        factory.operation_support().reset,
+        InteractiveOperationCapability::Unsupported
+    );
+
+    let launch_req = InteractiveLaunchRequest {
+        binding: AdapterIdentityBinding::new("agent", 4, "host", None),
+        cwd: std::path::PathBuf::from("/tmp"),
+        posture: crate::Posture::Auto,
+        sandbox: false,
+        binary_override: None,
+        system_prompt_append: None,
+        extra_env: Vec::new(),
+    };
+    let driver: Arc<dyn InteractiveSessionDriver> =
+        factory.launch(&launch_req, Duration::from_secs(1)).unwrap();
+    assert_eq!(driver.vendor_id(), "synthetic");
+    assert_eq!(driver.vendor_session_id(), "native-session");
+    assert_eq!(driver.active_turn_id().as_deref(), Some("turn"));
+    assert_eq!(
+        driver.observe(&binding(), Duration::from_secs(1)).unwrap(),
+        AdapterReadiness::Busy
+    );
+    assert!(driver.close_session(Duration::from_secs(1)).is_ok());
+}
+
+#[test]
+fn interactive_usage_snapshot_round_trips_none_vs_zero_context_and_cached_write_tokens() {
+    let turn_only = InteractiveUsageSnapshot {
+        used_tokens: None,
+        context_window_tokens: None,
+        input_tokens: None,
+        output_tokens: None,
+        cached_read_tokens: None,
+        cached_write_tokens: Some(12),
+        thought_tokens: None,
+        total_tokens: Some(44),
+    };
+    let turn_only_val = serde_json::to_value(&turn_only).unwrap();
+    assert!(
+        turn_only_val.get("used_tokens").is_none(),
+        "absent used_tokens must be omitted rather than serialized as 0: {turn_only_val}"
+    );
+    assert!(
+        turn_only_val.get("context_window_tokens").is_none(),
+        "absent context_window_tokens must be omitted rather than serialized as 0: {turn_only_val}"
+    );
+    assert_eq!(turn_only_val["cached_write_tokens"], 12);
+    assert_eq!(turn_only_val["total_tokens"], 44);
+    assert_eq!(
+        serde_json::from_value::<InteractiveUsageSnapshot>(turn_only_val).unwrap(),
+        turn_only
+    );
+
+    let measured_zero_context = InteractiveUsageSnapshot {
+        used_tokens: Some(0),
+        context_window_tokens: Some(1_000),
+        input_tokens: None,
+        output_tokens: None,
+        cached_read_tokens: None,
+        cached_write_tokens: Some(0),
+        thought_tokens: None,
+        total_tokens: None,
+    };
+    let zero_val = serde_json::to_value(&measured_zero_context).unwrap();
+    assert_eq!(zero_val["used_tokens"], 0);
+    assert_eq!(zero_val["context_window_tokens"], 1_000);
+    assert_eq!(zero_val["cached_write_tokens"], 0);
+    assert_eq!(
+        serde_json::from_value::<InteractiveUsageSnapshot>(zero_val).unwrap(),
+        measured_zero_context
+    );
 }
