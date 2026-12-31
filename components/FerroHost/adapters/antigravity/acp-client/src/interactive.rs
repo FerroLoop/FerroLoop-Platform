@@ -614,11 +614,18 @@ impl PermissionResponder for AcpSession {
                     self.conn.conn_id,
                     &rpc_id,
                 );
-                let (lock, cvar) = &*self.conn.state;
-                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                guard.promote_transmitting_permission_if_written(None);
-                tx_guard.disarm();
-                cvar.notify_all();
+                {
+                    let (lock, cvar) = &*self.conn.state;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.promote_transmitting_permission_if_written(None);
+                    tx_guard.disarm();
+                    cvar.notify_all();
+                }
+                #[cfg(test)]
+                crate::session::test_hooks::maybe_pause_after_promote_before_wait(
+                    self.conn.conn_id,
+                    &rpc_id,
+                );
             },
         );
         if let Err(err) = write_result {

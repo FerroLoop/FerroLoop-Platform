@@ -2234,7 +2234,7 @@ enum EpochPopOutcome {
 }
 
 struct EpochReaderState {
-    reader: Box<dyn NonBlockingAcpReader>,
+    reader: Option<Box<dyn NonBlockingAcpReader>>,
     publish_seq: u64,
     queue: DatedLineQueue,
     eof: bool,
@@ -2279,9 +2279,11 @@ impl EpochReaderState {
             };
         }
 
-        // 3. If EOF was already observed (including during `publish_after_full_line`), drain any
-        //    trailing unterminated bytes at their original epoch BEFORE returning `Eof`.
-        if self.eof {
+        // 3. If EOF was already observed (including during `publish_after_full_line`) or the
+        //    reader has been retired, drain any trailing unterminated bytes at their original
+        //    epoch BEFORE returning `Eof`.
+        if self.eof || self.reader.is_none() {
+            self.eof = true;
             return self.finish_eof_locked();
         }
 
@@ -2308,7 +2310,14 @@ impl EpochReaderState {
             }
 
             let to_read = chunk.len().min(avail);
-            match self.reader.try_read(&mut chunk[..to_read]) {
+            let read_res = match self.reader.as_mut() {
+                Some(reader) => reader.try_read(&mut chunk[..to_read]),
+                None => {
+                    self.eof = true;
+                    return self.finish_eof_locked();
+                }
+            };
+            match read_res {
                 Ok(TryReadStatus::Bytes(n)) if n == 0 || n > to_read => {
                     let client_err = AcpClientError::Transport(format!(
                         "invalid non-blocking read byte count {n} (buffer capacity {to_read})"
@@ -2406,7 +2415,7 @@ impl EpochReadEngine {
             #[cfg(test)]
             conn_id,
             io_epoch: Mutex::new(EpochReaderState {
-                reader,
+                reader: Some(reader),
                 publish_seq: 0,
                 queue: DatedLineQueue::new(),
                 eof: false,
@@ -2428,6 +2437,21 @@ impl EpochReadEngine {
 
     fn wait_readable(&self) -> io::Result<()> {
         self.waiter.wait_readable()
+    }
+
+    /// Idempotently release the owned stdout reader and waiter descriptors when the reader loop
+    /// exits permanently, so peers immediately observe `BrokenPipe` even while `AcpSession` /
+    /// `RawConnection` remains alive. Never holds `io_epoch` while dropping the reader or retiring
+    /// the waiter.
+    pub(crate) fn retire_on_reader_exit(&self) {
+        let dropped_reader = {
+            let mut guard = self.io_epoch.lock().unwrap_or_else(|e| e.into_inner());
+            guard.eof = true;
+            guard.queue.clear();
+            guard.reader.take()
+        };
+        drop(dropped_reader);
+        self.waiter.retire();
     }
 
     /// Execute publication cut `P` under `io_epoch` strictly AFTER `W` wrote the complete
@@ -2454,6 +2478,11 @@ impl EpochReadEngine {
                     saw_eof_or_error = true;
                     break;
                 }
+                if guard.reader.is_none() {
+                    unprovable = true;
+                    saw_eof_or_error = true;
+                    break;
+                }
                 if guard.eof {
                     break;
                 }
@@ -2474,7 +2503,12 @@ impl EpochReadEngine {
                         saw_eof_or_error = true;
                         break;
                     }
-                    match guard.reader.is_readable_nonblocking() {
+                    let Some(reader) = guard.reader.as_ref() else {
+                        unprovable = true;
+                        saw_eof_or_error = true;
+                        break;
+                    };
+                    match reader.is_readable_nonblocking() {
                         Ok(true) => {
                             unprovable = true;
                         }
@@ -2491,7 +2525,15 @@ impl EpochReadEngine {
                 }
 
                 let to_read = chunk.len().min(room);
-                match guard.reader.try_read(&mut chunk[..to_read]) {
+                let read_res = match guard.reader.as_mut() {
+                    Some(reader) => reader.try_read(&mut chunk[..to_read]),
+                    None => {
+                        unprovable = true;
+                        saw_eof_or_error = true;
+                        break;
+                    }
+                };
+                match read_res {
                     Ok(TryReadStatus::Bytes(n)) if n == 0 || n > to_read => {
                         guard.terminal_error = Some(AcpClientError::Transport(format!(
                             "invalid non-blocking read byte count {n} (buffer capacity {to_read})"
@@ -2679,6 +2721,14 @@ fn fire_handled_frame_observers(
     }
 }
 
+struct EpochRetireGuard(Arc<EpochReadEngine>);
+
+impl Drop for EpochRetireGuard {
+    fn drop(&mut self) {
+        self.0.retire_on_reader_exit();
+    }
+}
+
 fn reader_loop_nonblocking(
     conn_id: u64,
     engine: Arc<EpochReadEngine>,
@@ -2688,12 +2738,14 @@ fn reader_loop_nonblocking(
 ) {
     #[cfg(not(test))]
     let _ = conn_id;
+    let _retire_guard = EpochRetireGuard(Arc::clone(&engine));
     let (lock, cvar) = state_pair;
     #[cfg(test)]
     let mut handled_frames = 0usize;
 
     loop {
         if shutting_down.load(Ordering::Acquire) {
+            engine.retire_on_reader_exit();
             mark_reader_closed(lock, cvar, None);
             return;
         }
@@ -2706,10 +2758,12 @@ fn reader_loop_nonblocking(
                 #[cfg(test)]
                 test_hooks::maybe_pause_reader_before_wait_readable(conn_id, handled_frames);
                 if shutting_down.load(Ordering::Acquire) {
+                    engine.retire_on_reader_exit();
                     mark_reader_closed(lock, cvar, None);
                     return;
                 }
                 if let Err(err) = engine.wait_readable() {
+                    engine.retire_on_reader_exit();
                     if shutting_down.load(Ordering::Acquire) {
                         mark_reader_closed(lock, cvar, None);
                         return;
@@ -2726,16 +2780,19 @@ fn reader_loop_nonblocking(
                 continue;
             }
             EpochPopOutcome::Eof => {
+                engine.retire_on_reader_exit();
                 mark_reader_closed(lock, cvar, None);
                 return;
             }
             EpochPopOutcome::Error(err) => {
+                engine.retire_on_reader_exit();
                 mark_reader_closed(lock, cvar, Some(err));
                 return;
             }
         };
 
         if shutting_down.load(Ordering::Acquire) {
+            engine.retire_on_reader_exit();
             mark_reader_closed(lock, cvar, None);
             return;
         }
@@ -2743,6 +2800,7 @@ fn reader_loop_nonblocking(
         let msg = match decode_incoming_line(&line) {
             Ok(msg) => msg,
             Err(proto_err) => {
+                engine.retire_on_reader_exit();
                 mark_reader_closed(lock, cvar, Some(AcpClientError::from(proto_err)));
                 return;
             }
@@ -2751,15 +2809,20 @@ fn reader_loop_nonblocking(
         #[cfg(test)]
         test_hooks::maybe_pause_reader_before_state_lock(conn_id);
 
-        {
+        let should_exit = {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             if guard.reader_closed || shutting_down.load(Ordering::Acquire) {
-                guard.reader_closed = true;
+                true
+            } else {
+                handle_incoming_message(&mut guard, msg, received_at_publish_seq);
                 cvar.notify_all();
-                return;
+                false
             }
-            handle_incoming_message(&mut guard, msg, received_at_publish_seq);
-            cvar.notify_all();
+        };
+        if should_exit {
+            engine.retire_on_reader_exit();
+            mark_reader_closed(lock, cvar, None);
+            return;
         }
 
         #[cfg(test)]
@@ -4978,6 +5041,87 @@ pub(crate) mod test_hooks {
         }
     }
 
+    fn after_promote_registry() -> &'static GateRegistry {
+        static REGISTRY: OnceLock<GateRegistry> = OnceLock::new();
+        REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(crate) struct AfterPromoteBeforeWaitGate {
+        key: (u64, RpcId),
+        inner: Arc<GateInner>,
+    }
+
+    impl AfterPromoteBeforeWaitGate {
+        pub(crate) fn wait_until_paused(&self, timeout: Duration) -> bool {
+            let guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = self
+                .inner
+                .cvar
+                .wait_timeout_while(guard, timeout, |st| !st.paused && !st.released)
+                .unwrap_or_else(|e| e.into_inner());
+            guard.paused
+        }
+
+        pub(crate) fn release(&self) {
+            {
+                let mut reg = after_promote_registry()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if reg
+                    .get(&self.key)
+                    .is_some_and(|existing| Arc::ptr_eq(existing, &self.inner))
+                {
+                    reg.remove(&self.key);
+                }
+            }
+            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.released = true;
+            self.inner.cvar.notify_all();
+        }
+    }
+
+    impl Drop for AfterPromoteBeforeWaitGate {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    pub(crate) fn arm_after_promote_before_wait_gate(
+        conn_id: u64,
+        rpc_id: RpcId,
+    ) -> AfterPromoteBeforeWaitGate {
+        let inner = Arc::new(GateInner {
+            state: Mutex::new(GateState {
+                paused: false,
+                released: false,
+            }),
+            cvar: Condvar::new(),
+        });
+        let key = (conn_id, rpc_id);
+        after_promote_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), Arc::clone(&inner));
+        AfterPromoteBeforeWaitGate { key, inner }
+    }
+
+    pub(crate) fn maybe_pause_after_promote_before_wait(conn_id: u64, rpc_id: &RpcId) {
+        let gate = {
+            let mut reg = after_promote_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            reg.remove(&(conn_id, rpc_id.clone()))
+        };
+        if let Some(gate) = gate {
+            let mut guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.paused = true;
+            gate.cvar.notify_all();
+            let _ = gate
+                .cvar
+                .wait_timeout_while(guard, MAX_PAUSE_WAIT, |st| !st.released);
+        }
+    }
+
     type ReaderGateRegistry = Mutex<HashMap<u64, Arc<GateInner>>>;
 
     fn reader_registry() -> &'static ReaderGateRegistry {
@@ -6103,4 +6247,71 @@ mod tests {
             assert_eq!(calls_p.load(Ordering::Acquire), 2);
         }
     }
+
+    #[test]
+    fn epoch_read_engine_retire_on_reader_exit_is_idempotent_and_marks_publish_unprovable() {
+        let (reader, waiter, mut writer) = crate::fake_server::pipe_pair_with_waiter();
+        let engine = EpochReadEngine::new(
+            0,
+            Box::new(reader),
+            Arc::clone(&waiter) as Arc<dyn AcpReadWaiter>,
+        );
+        writer.write_all(b"{\"queued\":1}\n").unwrap();
+        writer.flush().unwrap();
+
+        engine.retire_on_reader_exit();
+        engine.retire_on_reader_exit();
+
+        let err = writer.write(b"x").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+
+        // Publication racing against or arriving after reader retirement must mark
+        // `unprovable_receive_order = true`, advance `entry_seq`/`global_seq`, and never panic.
+        let global_seq = AtomicU64::new(0);
+        let entry_seq = AtomicU64::new(0);
+        let unprovable = AtomicBool::new(false);
+        engine.publish_after_full_line(&global_seq, &entry_seq, &unprovable);
+        assert!(unprovable.load(Ordering::Acquire));
+        assert_eq!(entry_seq.load(Ordering::Acquire), 1);
+        assert_eq!(global_seq.load(Ordering::Acquire), 1);
+        assert!(matches!(engine.pop_or_try_read(), EpochPopOutcome::Eof));
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn jarvis_779_retired_reader_releases_unix_pipes() {
+    let _no_fork = crate::process::test_unix_pipe_no_fork_guard();
+    use crate::fake_server::FakeProcessControl;
+    use crate::process::{test_unix_cloexec_pipe, unix_nonblocking_fd_reader};
+    use std::fs::File;
+    let mut failures = 0;
+    for fail_reader in [false, true] {
+        let (r, w) = test_unix_cloexec_pipe();
+        let mut peer = File::from(w);
+        let (reader, waiter) = unix_nonblocking_fd_reader(r).unwrap();
+        let control = Arc::new(FakeProcessControl::new());
+        let t =
+            AcpTransport::new_nonblocking(Box::new(reader), waiter, Box::new(io::sink()), control);
+        let c = RawConnection::start(t).unwrap();
+        if fail_reader {
+            peer.write_all(b"bad-frame\n").unwrap();
+            let (lock, cv) = &*c.reader_done;
+            let (done, _) = cv
+                .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(2), |done| !*done)
+                .unwrap();
+            assert!(*done);
+        } else {
+            c.shutdown();
+        }
+        let before = peer.write(b"x");
+        drop(c);
+        let after = peer.write(b"x");
+        eprintln!("fail_reader={fail_reader}: before Drop {before:?} after Drop {after:?}");
+        assert!(matches!(after, Err(ref e) if e.kind() == io::ErrorKind::BrokenPipe));
+        if !matches!(before, Err(ref e) if e.kind() == io::ErrorKind::BrokenPipe) {
+            failures += 1;
+        }
+    }
+    assert_eq!(failures, 0);
 }

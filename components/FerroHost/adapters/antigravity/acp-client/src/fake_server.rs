@@ -123,7 +123,11 @@ impl AcpReadWaiter for PipeReadWaiter {
     fn wait_readable(&self) -> io::Result<()> {
         let (lock, cvar) = &*self.pipe.0;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while guard.buf.is_empty() && !guard.writer_closed && !guard.wake_pending {
+        while guard.buf.is_empty()
+            && !guard.writer_closed
+            && !guard.wake_pending
+            && !guard.reader_closed
+        {
             guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
         guard.wake_pending = false;
@@ -133,6 +137,14 @@ impl AcpReadWaiter for PipeReadWaiter {
     fn wake(&self) {
         let (lock, cvar) = &*self.pipe.0;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.wake_pending = true;
+        cvar.notify_all();
+    }
+
+    fn retire(&self) {
+        let (lock, cvar) = &*self.pipe.0;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.reader_closed = true;
         guard.wake_pending = true;
         cvar.notify_all();
     }
@@ -1098,6 +1110,11 @@ mod tests {
         assert!(reader.is_readable_nonblocking().unwrap());
         assert_eq!(reader.try_read(&mut buf).unwrap(), TryReadStatus::Bytes(3));
         assert_eq!(&buf[..3], b"ok\n");
+        // Retiring the waiter marks the pipe reader closed immediately even while `PipeReader`
+        // hasn't been dropped yet, causing peer writes to return `BrokenPipe`.
+        waiter.retire();
+        let err = writer.write(b"x").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
         drop(writer);
         assert!(reader.is_readable_nonblocking().unwrap());
         assert_eq!(reader.try_read(&mut buf).unwrap(), TryReadStatus::Eof);

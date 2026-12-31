@@ -483,6 +483,10 @@ pub trait AcpReadWaiter: Send + Sync {
     /// [`Self::wait_readable`]. Safe to call from `shutdown()` and after publication drains;
     /// must never acquire `io_epoch` or `SessionState`.
     fn wake(&self);
+
+    /// Idempotently release any underlying OS descriptors or wake handles once the paired reader
+    /// loop has exited permanently. Must never acquire `io_epoch` or `SessionState`.
+    fn retire(&self) {}
 }
 
 /// Single-owner typed reader backing an [`AcpTransport`].
@@ -648,6 +652,23 @@ fn set_fd_nonblocking(fd: std::os::unix::io::RawFd, label: &str) -> Result<(), A
     Ok(())
 }
 
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))
+))]
+fn unix_cloexec_spawn_lock() -> &'static std::sync::RwLock<()> {
+    static UNIX_CLOEXEC_SPAWN_LOCK: std::sync::OnceLock<std::sync::RwLock<()>> =
+        std::sync::OnceLock::new();
+    UNIX_CLOEXEC_SPAWN_LOCK.get_or_init(|| std::sync::RwLock::new(()))
+}
+
 #[cfg(unix)]
 fn create_cloexec_pipe(
     nonblocking: bool,
@@ -697,19 +718,28 @@ fn create_cloexec_pipe(
     {
         use std::os::unix::io::AsRawFd;
 
-        // SAFETY: `fds` points to a 2-element `c_int` array for `libc::pipe`.
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return Err(AcpClientError::Transport(format!(
-                "failed creating {label}: {}",
-                io::Error::last_os_error()
-            )));
-        }
-        // Wrap immediately in `OwnedFd` for RAII drop so any `fcntl` error closes both FDs cleanly.
-        // SAFETY: `libc::pipe` succeeded and returned two newly opened, unique FDs.
-        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        set_fd_cloexec(read_fd.as_raw_fd(), label)?;
-        set_fd_cloexec(write_fd.as_raw_fd(), label)?;
+        let (read_fd, write_fd) = {
+            // Serialize `pipe()` + `fcntl(FD_CLOEXEC)` against concurrent ACP `cmd.spawn()`
+            // calls on Unix targets without atomic `pipe2(O_CLOEXEC)`.
+            let _cloexec_guard = unix_cloexec_spawn_lock()
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            // SAFETY: `fds` points to a 2-element `c_int` array for `libc::pipe`.
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+                return Err(AcpClientError::Transport(format!(
+                    "failed creating {label}: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+            // Wrap immediately in `OwnedFd` for RAII drop so any `fcntl` error closes both FDs
+            // cleanly while still holding `_cloexec_guard`.
+            // SAFETY: `libc::pipe` succeeded and returned two newly opened, unique FDs.
+            let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+            let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+            set_fd_cloexec(read_fd.as_raw_fd(), label)?;
+            set_fd_cloexec(write_fd.as_raw_fd(), label)?;
+            (read_fd, write_fd)
+        };
         if nonblocking {
             set_fd_nonblocking(read_fd.as_raw_fd(), label)?;
             set_fd_nonblocking(write_fd.as_raw_fd(), label)?;
@@ -832,66 +862,29 @@ impl NonBlockingAcpReader for UnixNonBlockingStdout {
 }
 
 #[cfg(unix)]
-pub(crate) struct UnixPipeReadWaiter {
+struct UnixWaiterFds {
     stdout: Arc<std::os::unix::io::OwnedFd>,
     wake_read: std::os::unix::io::OwnedFd,
     wake_write: std::os::unix::io::OwnedFd,
 }
 
 #[cfg(unix)]
-impl AcpReadWaiter for UnixPipeReadWaiter {
-    fn wait_readable(&self) -> io::Result<()> {
-        use std::os::unix::io::AsRawFd;
+pub(crate) struct UnixPipeReadWaiter {
+    fds: Mutex<Option<Arc<UnixWaiterFds>>>,
+}
 
-        loop {
-            let mut pfds = [
-                libc::pollfd {
-                    fd: self.stdout.as_raw_fd(),
-                    events: libc::POLLIN | libc::POLLHUP,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: self.wake_read.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ];
-            // SAFETY: `pfds` points to 2 valid `pollfd` entries whose FDs remain owned and open
-            // for the entire lifetime of `self`. Never locks `io_epoch` or `SessionState`.
-            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
-            if rc < 0 {
-                let err = io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::EINTR) {
-                    continue;
-                }
-                return Err(err);
-            }
-            if (pfds[1].revents & libc::POLLIN) != 0 {
-                drain_nonblocking_fd(self.wake_read.as_raw_fd());
-            }
-            if (pfds[0].revents & libc::POLLNVAL) != 0
-                || (pfds[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
-            {
-                return Err(io::Error::from_raw_os_error(libc::EBADF));
-            }
-            return Ok(());
-        }
-    }
-
-    fn wake(&self) {
+#[cfg(unix)]
+impl UnixPipeReadWaiter {
+    fn write_wake_byte(fds: &UnixWaiterFds) {
         use std::os::unix::io::AsRawFd;
 
         let byte = [1u8; 1];
         loop {
-            // SAFETY: `wake_write` is a valid owned non-blocking pipe FD. The kernel pipe buffer
-            // inherently latches notify-before-wait; `EAGAIN`/`EWOULDBLOCK` means unread wake
-            // bytes are already queued.
+            // SAFETY: `fds.wake_write` is a valid owned non-blocking pipe FD for the lifetime of
+            // `fds`. The kernel pipe buffer inherently latches notify-before-wait;
+            // `EAGAIN`/`EWOULDBLOCK` means unread wake bytes are already queued.
             let rc = unsafe {
-                libc::write(
-                    self.wake_write.as_raw_fd(),
-                    byte.as_ptr().cast(),
-                    byte.len(),
-                )
+                libc::write(fds.wake_write.as_raw_fd(), byte.as_ptr().cast(), byte.len())
             };
             if rc >= 0 {
                 return;
@@ -905,31 +898,122 @@ impl AcpReadWaiter for UnixPipeReadWaiter {
     }
 }
 
-/// Wrap an owned Unix pipe/stdout FD in a non-blocking reader + self-wake `poll()` waiter.
 #[cfg(unix)]
-pub(crate) fn unix_nonblocking_fd_reader(
+impl AcpReadWaiter for UnixPipeReadWaiter {
+    fn wait_readable(&self) -> io::Result<()> {
+        use std::os::unix::io::AsRawFd;
+
+        let Some(fds) = self.fds.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
+        };
+
+        loop {
+            let mut pfds = [
+                libc::pollfd {
+                    fd: fds.stdout.as_raw_fd(),
+                    events: libc::POLLIN | libc::POLLHUP,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: fds.wake_read.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: `pfds` points to 2 valid `pollfd` entries whose FDs remain owned and open
+            // for the entire lifetime of `fds`. Never locks `self.fds`, `io_epoch`, or
+            // `SessionState` across `poll()`.
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(err);
+            }
+            if (pfds[1].revents & libc::POLLIN) != 0 {
+                drain_nonblocking_fd(fds.wake_read.as_raw_fd());
+            }
+            if (pfds[0].revents & libc::POLLNVAL) != 0
+                || (pfds[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+            {
+                return Err(io::Error::from_raw_os_error(libc::EBADF));
+            }
+            return Ok(());
+        }
+    }
+
+    fn wake(&self) {
+        let Some(fds) = self.fds.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return;
+        };
+        Self::write_wake_byte(&fds);
+    }
+
+    fn retire(&self) {
+        let taken = self.fds.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(fds) = taken {
+            Self::write_wake_byte(&fds);
+            drop(fds);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn unix_nonblocking_fd_reader_with_wake_pipe(
     fd: std::os::unix::io::OwnedFd,
+    wake_read: std::os::unix::io::OwnedFd,
+    wake_write: std::os::unix::io::OwnedFd,
 ) -> Result<(UnixNonBlockingStdout, Arc<UnixPipeReadWaiter>), AcpClientError> {
     use std::os::unix::io::AsRawFd;
 
     set_fd_nonblocking(fd.as_raw_fd(), "ACP stdout")?;
-    let (wake_read, wake_write) = create_cloexec_pipe(true, "ACP stdout wake pipe")?;
 
     let stdout = Arc::new(fd);
     let reader = UnixNonBlockingStdout {
         stdout: Arc::clone(&stdout),
     };
     let waiter = Arc::new(UnixPipeReadWaiter {
-        stdout,
-        wake_read,
-        wake_write,
+        fds: Mutex::new(Some(Arc::new(UnixWaiterFds {
+            stdout,
+            wake_read,
+            wake_write,
+        }))),
     });
     Ok((reader, waiter))
+}
+
+/// Wrap an owned Unix pipe/stdout FD in a non-blocking reader + self-wake `poll()` waiter.
+#[cfg(all(unix, test))]
+pub(crate) fn unix_nonblocking_fd_reader(
+    fd: std::os::unix::io::OwnedFd,
+) -> Result<(UnixNonBlockingStdout, Arc<UnixPipeReadWaiter>), AcpClientError> {
+    let (wake_read, wake_write) = create_cloexec_pipe(true, "ACP stdout wake pipe")?;
+    unix_nonblocking_fd_reader_with_wake_pipe(fd, wake_read, wake_write)
 }
 
 #[cfg(all(unix, test))]
 pub(crate) fn test_unix_cloexec_pipe() -> (std::os::unix::io::OwnedFd, std::os::unix::io::OwnedFd) {
     create_cloexec_pipe(false, "test pipe").expect("create test cloexec pipe")
+}
+
+/// Test-only lock preventing concurrent subprocess `fork()..exec()` windows in sibling unit tests
+/// from transiently duplicating `O_CLOEXEC` pipe FDs across tests that assert immediate
+/// `BrokenPipe` / `POLLHUP` upon local FD close.
+#[cfg(all(unix, test))]
+fn unix_test_fork_lock() -> &'static std::sync::RwLock<()> {
+    static UNIX_TEST_FORK_LOCK: std::sync::OnceLock<std::sync::RwLock<()>> =
+        std::sync::OnceLock::new();
+    UNIX_TEST_FORK_LOCK.get_or_init(|| std::sync::RwLock::new(()))
+}
+
+/// Hold a shared read guard across Unix pipe-close tests so sibling tests' `Command::spawn()`
+/// (`fork()..exec()`) cannot transiently retain an `O_CLOEXEC` FD reference past local `close()`.
+#[cfg(all(unix, test))]
+pub(crate) fn test_unix_pipe_no_fork_guard() -> std::sync::RwLockReadGuard<'static, ()> {
+    unix_test_fork_lock()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(unix)]
@@ -1109,6 +1193,9 @@ impl SupervisedStdioChild {
 
         let args = config.render_cli_args()?;
         let env = config.build_child_env(std::env::vars_os())?;
+        // Create the fallible self-wake pipe strictly BEFORE spawning the subprocess so FD
+        // exhaustion never spawns an orphan child.
+        let (wake_read, wake_write) = create_cloexec_pipe(true, "ACP stdout wake pipe")?;
 
         let mut cmd = Command::new(&config.binary);
         cmd.args(&args)
@@ -1131,23 +1218,49 @@ impl SupervisedStdioChild {
             });
         }
 
-        let mut child = cmd.spawn().map_err(|err| {
-            AcpClientError::Transport(format!(
-                "failed to spawn ACP binary `{}`: {err}",
-                config.binary.display()
-            ))
-        })?;
+        let mut child = {
+            #[cfg(test)]
+            let _test_fork_guard = unix_test_fork_lock()
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd",
+                target_os = "dragonfly",
+                target_os = "netbsd",
+                target_os = "openbsd"
+            )))]
+            let _spawn_guard = unix_cloexec_spawn_lock()
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            cmd.spawn().map_err(|err| {
+                AcpClientError::Transport(format!(
+                    "failed to spawn ACP binary `{}`: {err}",
+                    config.binary.display()
+                ))
+            })?
+        };
 
         let pid = child.id();
-        let stdin = child.stdin.take().ok_or_else(|| {
-            AcpClientError::Transport("spawned ACP process did not expose stdin pipe".to_owned())
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            AcpClientError::Transport("spawned ACP process did not expose stdout pipe".to_owned())
-        })?;
-        let stderr = child.stderr.take().ok_or_else(|| {
-            AcpClientError::Transport("spawned ACP process did not expose stderr pipe".to_owned())
-        })?;
+        let Some(stdin) = child.stdin.take() else {
+            kill_unreaped_process_group_and_reap(&mut child);
+            return Err(AcpClientError::Transport(
+                "spawned ACP process did not expose stdin pipe".to_owned(),
+            ));
+        };
+        let Some(stdout) = child.stdout.take() else {
+            kill_unreaped_process_group_and_reap(&mut child);
+            return Err(AcpClientError::Transport(
+                "spawned ACP process did not expose stdout pipe".to_owned(),
+            ));
+        };
+        let Some(stderr) = child.stderr.take() else {
+            kill_unreaped_process_group_and_reap(&mut child);
+            return Err(AcpClientError::Transport(
+                "spawned ACP process did not expose stderr pipe".to_owned(),
+            ));
+        };
 
         let write_deadline = Arc::new(Mutex::new(None));
         let write_aborted = Arc::new(AtomicBool::new(false));
@@ -1158,18 +1271,19 @@ impl SupervisedStdioChild {
         ) {
             Ok(w) => Box::new(w),
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_unreaped_process_group_and_reap(&mut child);
                 return Err(err);
             }
         };
 
-        let (stdout_reader, stdout_waiter) = match unix_nonblocking_fd_reader(OwnedFd::from(stdout))
-        {
+        let (stdout_reader, stdout_waiter) = match unix_nonblocking_fd_reader_with_wake_pipe(
+            OwnedFd::from(stdout),
+            wake_read,
+            wake_write,
+        ) {
             Ok(pair) => pair,
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_unreaped_process_group_and_reap(&mut child);
                 return Err(err);
             }
         };
@@ -1187,9 +1301,7 @@ impl SupervisedStdioChild {
                 drain_stderr_bounded(stderr, ring_clone, STDERR_RING_CAPACITY);
             })
             .map_err(|err| {
-                // Best-effort reap if spawning the helper thread fails.
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_unreaped_process_group_and_reap(&mut child);
                 AcpClientError::Transport(format!("failed to spawn stderr drainer thread: {err}"))
             })?;
 
@@ -1414,11 +1526,19 @@ fn signal_process_group(pid: u32, sig: libc::c_int) {
         && pgid > 0
     {
         // SAFETY: callers only invoke this while the process-group leader (`Child`) is held
-        // unreaped under `self.child`, so `pgid` cannot have been recycled by the OS.
+        // unreaped under `self.child` or owned exclusively, so `pgid` cannot have been recycled
+        // by the OS.
         unsafe {
             let _ = libc::kill(-pgid, sig);
         }
     }
+}
+
+#[cfg(unix)]
+fn kill_unreaped_process_group_and_reap(child: &mut Child) {
+    signal_process_group(child.id(), libc::SIGKILL);
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[cfg(unix)]
@@ -1819,6 +1939,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unix_nonblocking_stdout_and_waiter_latch_notify_before_wait_and_read_nonblockingly() {
+        let _no_fork = test_unix_pipe_no_fork_guard();
         let (read_fd, write_fd) = test_unix_cloexec_pipe();
         let mut writer = std::fs::File::from(write_fd);
 
@@ -1872,6 +1993,111 @@ mod tests {
         waiter.wait_readable().unwrap();
         assert!(reader.is_readable_nonblocking().unwrap());
         assert_eq!(reader.try_read(&mut buf).unwrap(), TryReadStatus::Eof);
+
+        // Retiring the waiter drops its stdout and self-wake FDs idempotently, makes subsequent
+        // `wait_readable()` fail with `EBADF`, and keeps `wake()` a clean no-op.
+        waiter.retire();
+        waiter.retire();
+        waiter.wake();
+        let err = waiter.wait_readable().unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_unreaped_process_group_and_reap_kills_same_group_descendants() {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 30 & echo $!; exec sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates the spawned shell and its
+        // background worker in a fresh process group whose PGID equals `child.id()`.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let mut child = {
+            let _test_fork_guard = unix_test_fork_lock()
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            cmd.spawn().expect("spawn isolated process group")
+        };
+        let leader_pid = libc::pid_t::try_from(child.id()).expect("leader pid fits pid_t");
+        let stdout = child.stdout.take().expect("stdout pipe");
+        let mut reader = BufReader::new(stdout);
+
+        struct DescendantGuard {
+            leader_pid: libc::pid_t,
+            worker_pid: Option<libc::pid_t>,
+            disarmed: bool,
+        }
+        impl Drop for DescendantGuard {
+            fn drop(&mut self) {
+                if !self.disarmed {
+                    unsafe {
+                        let _ = libc::kill(-self.leader_pid, libc::SIGKILL);
+                        if let Some(worker) = self.worker_pid {
+                            let _ = libc::kill(worker, libc::SIGKILL);
+                        }
+                    }
+                }
+            }
+        }
+        let mut guard = DescendantGuard {
+            leader_pid,
+            worker_pid: None,
+            disarmed: false,
+        };
+
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read worker pid");
+        let worker_pid: libc::pid_t = line
+            .trim()
+            .parse()
+            .expect("background worker pid must parse as pid_t");
+        assert!(worker_pid > 0 && worker_pid != leader_pid);
+        guard.worker_pid = Some(worker_pid);
+
+        // Confirm both leader and same-group worker are alive before teardown.
+        assert_eq!(unsafe { libc::kill(leader_pid, 0) }, 0);
+        assert_eq!(unsafe { libc::kill(worker_pid, 0) }, 0);
+
+        kill_unreaped_process_group_and_reap(&mut child);
+
+        // Both processes inherited stdout; reading to EOF event-waits until both have exited
+        // without using any sleeps.
+        let mut sink = [0u8; 16];
+        while reader.read(&mut sink).expect("drain stdout to EOF") > 0 {}
+
+        // Leader is already reaped by `child.wait()`.
+        assert_eq!(unsafe { libc::kill(leader_pid, 0) }, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+
+        // Reparented killed worker may briefly remain a zombie until init/subreaper reaps it;
+        // bounded yield poll with zero sleeps verifies `ESRCH`.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if unsafe { libc::kill(worker_pid, 0) } == -1
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                guard.disarmed = true;
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "same-group descendant pid {worker_pid} survived kill_unreaped_process_group_and_reap"
+            );
+            thread::yield_now();
+        }
     }
 
     #[cfg(unix)]
