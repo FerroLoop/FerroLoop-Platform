@@ -320,7 +320,9 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use ferrohost_antigravity_acp_client::{AcpProcessControl, AcpTransport};
+    use ferrohost_antigravity_acp_client::{
+        AcpProcessControl, AcpReadWaiter, AcpTransport, NonBlockingAcpReader, TryReadStatus,
+    };
     use fl_core::vendor_adapter::{
         AttachOrResumeRequest, PendingPermission, PermissionDecision, TurnRequest,
     };
@@ -346,6 +348,7 @@ mod tests {
     struct PipeState {
         buf: VecDeque<u8>,
         closed: bool,
+        wake_pending: bool,
     }
 
     #[derive(Clone, Default)]
@@ -359,6 +362,62 @@ mod tests {
     fn mem_pipe() -> (MemReader, MemWriter) {
         let pipe = MemPipe::default();
         (MemReader(pipe.clone()), MemWriter(pipe))
+    }
+
+    fn mem_pipe_with_waiter() -> (MemReader, Arc<MemPipe>, MemWriter) {
+        let pipe = MemPipe::default();
+        (
+            MemReader(pipe.clone()),
+            Arc::new(pipe.clone()),
+            MemWriter(pipe),
+        )
+    }
+
+    impl NonBlockingAcpReader for MemReader {
+        fn try_read(&mut self, out: &mut [u8]) -> io::Result<TryReadStatus> {
+            if out.is_empty() {
+                return Ok(TryReadStatus::Bytes(0));
+            }
+            let (lock, _) = &*self.0.inner;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.buf.is_empty() {
+                let n = out.len().min(guard.buf.len());
+                for slot in &mut out[..n] {
+                    *slot = guard.buf.pop_front().unwrap();
+                }
+                return Ok(TryReadStatus::Bytes(n));
+            }
+            if guard.closed {
+                Ok(TryReadStatus::Eof)
+            } else {
+                Ok(TryReadStatus::WouldBlock)
+            }
+        }
+
+        fn is_readable_nonblocking(&self) -> io::Result<bool> {
+            let (lock, _) = &*self.0.inner;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(!guard.buf.is_empty() || guard.closed)
+        }
+    }
+
+    impl AcpReadWaiter for MemPipe {
+        fn wait_readable(&self) -> io::Result<()> {
+            let (lock, cvar) = &*self.inner;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while guard.buf.is_empty() && !guard.closed && !guard.wake_pending {
+                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            guard.wake_pending = false;
+            Ok(())
+        }
+
+        fn wake(&self) {
+            let (lock, cvar) = &*self.inner;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.wake_pending = true;
+            cvar.notify_all();
+        }
     }
 
     impl Read for MemReader {
@@ -641,7 +700,7 @@ mod tests {
     #[test]
     fn driver_delegates_config_usage_permissions_delivery_interrupt_reconcile_and_close() {
         let (c2s_reader, c2s_writer) = mem_pipe();
-        let (s2c_reader, mut s2c_writer) = mem_pipe();
+        let (s2c_reader, s2c_waiter, mut s2c_writer) = mem_pipe_with_waiter();
         let control = Arc::new(MockControl::new());
 
         let server_thread = thread::spawn(move || {
@@ -861,11 +920,13 @@ mod tests {
             );
         });
 
-        let transport = AcpTransport {
-            reader: Box::new(BufReader::new(s2c_reader)),
-            writer: Box::new(c2s_writer),
+        let transport = AcpTransport::new_nonblocking(
+            Box::new(s2c_reader),
+            s2c_waiter,
+            Box::new(c2s_writer),
             control,
-        };
+        );
+        assert!(transport.is_nonblocking());
         let seed = AdapterIdentityBinding::new("test:ferris", 7, "Ferris.test", Some((42, 99)));
         let session = AcpSession::launch_with_transport(
             AcpLaunchConfig::new(test_abs_path("workspace")),
@@ -1042,7 +1103,7 @@ mod tests {
         // (a) Ordinary `end_turn` removes/hides pending permissions from `driver.pending_permissions()`.
         {
             let (c2s_reader, c2s_writer) = mem_pipe();
-            let (s2c_reader, mut s2c_writer) = mem_pipe();
+            let (s2c_reader, s2c_waiter, mut s2c_writer) = mem_pipe_with_waiter();
             let control = Arc::new(MockControl::new());
 
             let server_thread = thread::spawn(move || {
@@ -1104,11 +1165,13 @@ mod tests {
                 while read_json(&mut reader).is_some() {}
             });
 
-            let transport = AcpTransport {
-                reader: Box::new(BufReader::new(s2c_reader)),
-                writer: Box::new(c2s_writer),
+            let transport = AcpTransport::new_nonblocking(
+                Box::new(s2c_reader),
+                s2c_waiter,
+                Box::new(c2s_writer),
                 control,
-            };
+            );
+            assert!(transport.is_nonblocking());
             let seed =
                 AdapterIdentityBinding::new("test:ferris", 8, "Ferris.test", Some((43, 100)));
             let session = AcpSession::launch_with_transport(
@@ -1142,7 +1205,7 @@ mod tests {
         // `driver.pending_permissions()`, and `driver.respond(...)` succeeds (`Accepted`).
         {
             let (c2s_reader, c2s_writer) = mem_pipe();
-            let (s2c_reader, mut s2c_writer) = mem_pipe();
+            let (s2c_reader, s2c_waiter, mut s2c_writer) = mem_pipe_with_waiter();
             let control = Arc::new(MockControl::new());
 
             let server_thread = thread::spawn(move || {
@@ -1224,11 +1287,13 @@ mod tests {
                 while read_json(&mut reader).is_some() {}
             });
 
-            let transport = AcpTransport {
-                reader: Box::new(BufReader::new(s2c_reader)),
-                writer: Box::new(c2s_writer),
+            let transport = AcpTransport::new_nonblocking(
+                Box::new(s2c_reader),
+                s2c_waiter,
+                Box::new(c2s_writer),
                 control,
-            };
+            );
+            assert!(transport.is_nonblocking());
             let seed =
                 AdapterIdentityBinding::new("test:ferris", 9, "Ferris.test", Some((44, 101)));
             let session = Arc::new(

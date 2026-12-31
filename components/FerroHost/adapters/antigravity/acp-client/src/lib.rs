@@ -26,8 +26,9 @@ pub use ferrohost_antigravity_acp_protocol::{
     PendingAcpPermission, PromptResult, RpcId, SessionListResult,
 };
 pub use process::{
-    ACP_AUTO_UPDATE_DISABLE_ENV, AcpLaunchConfig, AcpProcessControl, AcpTransport,
-    STDERR_RING_CAPACITY, SupervisedStdioChild, is_ferro_env_key, read_bounded_line,
+    ACP_AUTO_UPDATE_DISABLE_ENV, AcpLaunchConfig, AcpProcessControl, AcpReadWaiter, AcpTransport,
+    AcpTransportReader, NonBlockingAcpReader, STDERR_RING_CAPACITY, SupervisedStdioChild,
+    TryReadStatus, is_ferro_env_key, read_bounded_line,
 };
 pub use session::{
     ACP_CLIENT_NAME, ACP_CLIENT_VERSION, AcpResumeMode, AcpSession, ActiveTurnHandle,

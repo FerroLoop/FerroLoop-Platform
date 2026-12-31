@@ -2,7 +2,7 @@
 //! [`AcpSession`]: `SessionObserver`, `TurnDelivery`, `TurnReconciliation`, `TurnInterrupt`,
 //! and `PermissionResponder`.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,8 +18,8 @@ use ferrohost_contracts::{
 };
 
 use crate::session::{
-    AcpSession, ActivePermissionResponder, PromptCompletion, SessionState, TransmittingPermission,
-    VENDOR_ID,
+    AcpSession, ActivePermissionResponder, PermissionPublishTarget, PromptCompletion, SessionState,
+    TransmittingPermission, VENDOR_ID,
 };
 
 struct CancelInProgressGuard {
@@ -458,6 +458,7 @@ impl PermissionResponder for AcpSession {
             turn_id,
             cancelled_seq_before,
             published_seq,
+            unprovable_receive_order,
             mut tx_guard,
             _active_responder_guard,
         ) = {
@@ -548,6 +549,7 @@ impl PermissionResponder for AcpSession {
             };
             let cancelled_seq_before = guard.turn_cancelled_seq;
             let published_seq = Arc::new(AtomicU64::new(0));
+            let unprovable_receive_order = Arc::new(AtomicBool::new(false));
             // Reserve `(rpc_id, request_id)` for the entire lifetime of `respond()` so a late
             // `PromptResult(cancelled)` + reused server ID cannot admit a replacement permission
             // while this responder is still active.
@@ -574,6 +576,7 @@ impl PermissionResponder for AcpSession {
                 decision,
                 cancelled_seq_before,
                 published_seq: Arc::clone(&published_seq),
+                unprovable_receive_order: Arc::clone(&unprovable_receive_order),
                 settled_before_write: false,
                 ambiguous_collision,
             });
@@ -588,6 +591,7 @@ impl PermissionResponder for AcpSession {
                 turn_id,
                 cancelled_seq_before,
                 published_seq,
+                unprovable_receive_order,
                 tx_guard,
                 active_responder_guard,
             )
@@ -598,7 +602,12 @@ impl PermissionResponder for AcpSession {
             &*self.conn.control,
             "session/request_permission",
             Some(deadline),
-            Some((&*self.conn.permission_publish_seq, &*published_seq)),
+            Some(PermissionPublishTarget {
+                epoch_engine: self.conn.epoch_engine.as_deref(),
+                global_seq: &self.conn.permission_publish_seq,
+                entry_seq: &published_seq,
+                unprovable_receive_order: &unprovable_receive_order,
+            }),
             || {
                 #[cfg(test)]
                 crate::session::test_hooks::maybe_pause_after_full_line_before_arm(
@@ -666,6 +675,14 @@ impl PermissionResponder for AcpSession {
                     return TurnDeliveryOutcome::OutcomeUnknown {
                         stage: "session/request_permission".to_owned(),
                         message: "colliding permission request made decision progress ambiguous"
+                            .to_owned(),
+                    };
+                }
+                Some(in_flight) if in_flight.unprovable_receive_order => {
+                    guard.in_flight_permissions.remove(&rpc_id);
+                    return TurnDeliveryOutcome::OutcomeUnknown {
+                        stage: "session/request_permission".to_owned(),
+                        message: "receive ordering was unprovable due to unread stdout backlog or read error during publication"
                             .to_owned(),
                     };
                 }
