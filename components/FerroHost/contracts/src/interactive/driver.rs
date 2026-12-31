@@ -143,6 +143,8 @@ pub struct InteractiveResumeRequest {
     pub sandbox: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary_override: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_env: Vec<(String, String)>,
     pub mode: InteractiveResumeMode,
 }
 

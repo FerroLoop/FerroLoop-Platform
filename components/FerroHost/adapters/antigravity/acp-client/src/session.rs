@@ -1305,6 +1305,13 @@ impl RawConnection {
         let mut tracker = AcpTurnTracker::new(session_id.clone());
         if let Some(updates) = replayed {
             tracker.seed_from_replay(updates);
+            for update in updates {
+                if update.session_id == *tracker.session_id()
+                    && let AcpSessionUpdateKind::UsageUpdate(usage_update) = &update.kind
+                {
+                    guard.record_usage_update(usage_update);
+                }
+            }
         }
         guard.binding = Some(binding);
         guard.tracker = Some(tracker);

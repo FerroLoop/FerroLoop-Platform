@@ -112,6 +112,7 @@ pub(crate) fn launch_config_from_resume_request(
     }
     cfg.posture = map_posture_to_acp(request.posture);
     cfg.sandbox = request.sandbox;
+    cfg.extra_env = request.extra_env.clone();
     cfg
 }
 
@@ -317,7 +318,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use ferrohost_antigravity_acp_client::{AcpProcessControl, AcpTransport};
     use fl_core::vendor_adapter::{
@@ -329,6 +330,17 @@ mod tests {
     use crate::default_interactive_session_registry;
 
     const TEST_SESSION_ID: &str = "550e8400-e29b-41d4-a716-446655440000";
+
+    fn test_abs_path(leaf: &str) -> PathBuf {
+        #[cfg(windows)]
+        {
+            PathBuf::from(r"C:\work").join(leaf)
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::from("/").join(leaf)
+        }
+    }
 
     #[derive(Default)]
     struct PipeState {
@@ -515,7 +527,7 @@ mod tests {
 
         let launch_auto = InteractiveLaunchRequest {
             binding: AdapterIdentityBinding::new("test:ferris", 1, "Ferris.test", None),
-            cwd: PathBuf::from("/workspace"),
+            cwd: test_abs_path("workspace"),
             posture: Posture::Auto,
             sandbox: false,
             binary_override: None,
@@ -545,26 +557,63 @@ mod tests {
                 .any(|a| a == "--dangerously-skip-permissions")
         );
 
+        let custom_binary = test_abs_path("opt/bin/agy");
         let resume_plan = InteractiveResumeRequest {
             request: AttachOrResumeRequest::new(
                 AdapterIdentityBinding::new("test:ferris", 1, "Ferris.test", None)
                     .with_vendor_session_id(TEST_SESSION_ID),
                 TEST_SESSION_ID,
             ),
-            cwd: PathBuf::from("/workspace"),
+            cwd: test_abs_path("workspace"),
             posture: Posture::Plan,
             sandbox: false,
-            binary_override: Some(PathBuf::from("/opt/bin/agy")),
+            binary_override: Some(custom_binary.clone()),
+            extra_env: Vec::new(),
             mode: InteractiveResumeMode::Load,
         };
         let resume_cfg = launch_config_from_resume_request(&resume_plan);
         assert_eq!(resume_cfg.posture, AcpLaunchPosture::Plan);
-        assert_eq!(resume_cfg.binary, PathBuf::from("/opt/bin/agy"));
+        assert_eq!(resume_cfg.binary, custom_binary);
         assert_eq!(map_resume_mode(resume_plan.mode), AcpResumeMode::Load);
         assert_eq!(
             map_resume_mode(InteractiveResumeMode::Resume),
             AcpResumeMode::Resume
         );
+    }
+
+    #[test]
+    fn resume_request_propagates_extra_env_to_launch_config() {
+        let extra_env = vec![
+            (
+                "HOME".into(),
+                test_abs_path("isolated/home").display().to_string(),
+            ),
+            (
+                "XDG_CONFIG_HOME".into(),
+                test_abs_path("isolated/xdg").display().to_string(),
+            ),
+            ("HTTPS_PROXY".into(), "http://127.0.0.1:8080".into()),
+        ];
+        let resume = InteractiveResumeRequest {
+            request: AttachOrResumeRequest::new(
+                AdapterIdentityBinding::new("test:ferris", 1, "Ferris.test", None)
+                    .with_vendor_session_id(TEST_SESSION_ID),
+                TEST_SESSION_ID,
+            ),
+            cwd: test_abs_path("workspace"),
+            posture: Posture::Auto,
+            sandbox: true,
+            binary_override: None,
+            extra_env: extra_env.clone(),
+            mode: InteractiveResumeMode::Resume,
+        };
+
+        let cfg = launch_config_from_resume_request(&resume);
+        assert_eq!(cfg.extra_env, extra_env);
+        assert!(cfg.sandbox);
+        assert_eq!(cfg.posture, AcpLaunchPosture::Default);
+        let args = cfg.render_cli_args().unwrap();
+        assert!(args.iter().any(|a| a == "--sandbox"));
     }
 
     #[test]
@@ -818,7 +867,7 @@ mod tests {
         };
         let seed = AdapterIdentityBinding::new("test:ferris", 7, "Ferris.test", Some((42, 99)));
         let session = AcpSession::launch_with_transport(
-            AcpLaunchConfig::new("/workspace"),
+            AcpLaunchConfig::new(test_abs_path("workspace")),
             seed.clone(),
             transport,
             None,
@@ -898,11 +947,16 @@ mod tests {
         });
 
         // Wait until the permission appears in `driver.pending_permissions()`.
+        let perm_deadline = Instant::now() + Duration::from_secs(5);
         let pending = loop {
             let list = driver.pending_permissions();
             if let Some(first) = list.into_iter().next() {
                 break first;
             }
+            assert!(
+                Instant::now() < perm_deadline,
+                "timed out after 5s waiting for pending permission in driver.pending_permissions()"
+            );
             thread::sleep(Duration::from_millis(5));
         };
         assert_eq!(pending.tool_call_id, "tc-1");
@@ -949,10 +1003,15 @@ mod tests {
             driver_t2.deliver(req, "long task", Duration::from_secs(5))
         });
 
+        let turn2_deadline = Instant::now() + Duration::from_secs(5);
         let turn2_id = loop {
             if let Some(id) = driver.active_turn_id() {
                 break id;
             }
+            assert!(
+                Instant::now() < turn2_deadline,
+                "timed out after 5s waiting for active turn ID in driver.active_turn_id()"
+            );
             thread::sleep(Duration::from_millis(5));
         };
         assert_eq!(turn2_id, "msg-turn-2");

@@ -7309,3 +7309,97 @@ mod mode_control {
         }
     }
 }
+
+#[test]
+fn resume_load_seeds_usage_snapshot_from_matching_session_replayed_updates() {
+    use ferrohost_contracts::interactive::InteractiveUsageSnapshot;
+
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        let load = s.expect_method("session/load");
+        assert_eq!(load["params"]["sessionId"], TEST_SESSION_ID);
+
+        // Matching-session usage_update with full context window and turn token breakdown.
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 1200,
+                "size": 200000,
+                "usage": {
+                    "inputTokens": 800,
+                    "outputTokens": 400,
+                    "cachedReadTokens": 100,
+                    "thoughtTokens": 50,
+                    "totalTokens": 1200
+                }
+            }),
+            None,
+        );
+        // Foreign-session usage_update MUST be ignored during bind_session replay seeding.
+        s.send_update(
+            OTHER_SESSION_ID,
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 999999,
+                "size": 999999,
+                "usage": {
+                    "inputTokens": 999999,
+                    "outputTokens": 999999,
+                    "totalTokens": 999999
+                }
+            }),
+            None,
+        );
+        // Later matching-session partial usage_update updates `used` while preserving `size`
+        // and prior turn usage breakdown.
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 1500
+            }),
+            None,
+        );
+        s.send_result(
+            &load["id"],
+            json!({
+                "sessionId": TEST_SESSION_ID,
+                "configOptions": carbon_config_options()
+            }),
+        );
+        assert!(s.read_frame().is_none());
+    });
+
+    let resume_req = AttachOrResumeRequest::new(bound_binding(TEST_SESSION_ID), TEST_SESSION_ID);
+    let session = AcpSession::resume_with_transport(
+        launch_cfg(),
+        &resume_req,
+        AcpResumeMode::Load,
+        transport,
+        None,
+        TIMEOUT,
+    )
+    .unwrap();
+
+    assert_eq!(
+        session.usage_snapshot(),
+        Some(InteractiveUsageSnapshot {
+            used_tokens: 1500,
+            context_window_tokens: 200_000,
+            input_tokens: Some(800),
+            output_tokens: Some(400),
+            cached_read_tokens: Some(100),
+            thought_tokens: Some(50),
+            total_tokens: Some(1200),
+        })
+    );
+    let last_update = session
+        .last_usage_update()
+        .expect("replayed usage_update should be recorded");
+    assert_eq!(last_update.used, Some(1500));
+    assert_eq!(last_update.size, Some(200_000));
+
+    drop(session);
+    server.join();
+}

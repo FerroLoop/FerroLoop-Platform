@@ -445,6 +445,11 @@ fn interactive_driver_dtos_round_trip_through_json() {
             posture: Posture::Plan,
             sandbox: false,
             binary_override: None,
+            extra_env: vec![
+                ("HOME".into(), "/isolated/home".into()),
+                ("XDG_CONFIG_HOME".into(), "/isolated/xdg".into()),
+                ("HTTPS_PROXY".into(), "http://127.0.0.1:8080".into()),
+            ],
             mode,
         };
         let resume_json = serde_json::to_string(&resume).unwrap();
@@ -453,6 +458,25 @@ fn interactive_driver_dtos_round_trip_through_json() {
             resume
         );
     }
+
+    let resume_empty_env = InteractiveResumeRequest {
+        request: AttachOrResumeRequest::new(binding(), "native-session"),
+        cwd: PathBuf::from("/workspace/project"),
+        posture: Posture::Plan,
+        sandbox: false,
+        binary_override: None,
+        extra_env: Vec::new(),
+        mode: InteractiveResumeMode::Resume,
+    };
+    let resume_empty_val = serde_json::to_value(&resume_empty_env).unwrap();
+    assert!(
+        resume_empty_val.get("extra_env").is_none(),
+        "empty extra_env should be skipped during serialization"
+    );
+    assert_eq!(
+        serde_json::from_value::<InteractiveResumeRequest>(resume_empty_val).unwrap(),
+        resume_empty_env
+    );
 }
 
 #[test]
