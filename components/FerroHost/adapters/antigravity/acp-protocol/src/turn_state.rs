@@ -434,42 +434,24 @@ impl AcpTurnTracker {
                     .as_deref()
                     .filter(|id| is_valid_correlation_id(id))
                 {
-                    let externally_conflicted = self
-                        .recorded_message_claims
-                        .record_claim(msg_id.to_owned(), req_id);
-                    if let Some(fence) = self.unconfirmed_fence.as_mut() {
-                        if fence.request_id != req_id {
-                            fence
-                                .attribution
-                                .record_foreign_claim(msg_id, &mut fence.observed_turn_id);
-                        } else {
-                            let conflicted = fence
-                                .attribution
-                                .record_explicit_claim(msg_id, externally_conflicted);
-                            if conflicted {
-                                fence.observed_turn_id = None;
-                            }
-                        }
-                    }
+                    self.record_message_claim_for_fence(msg_id, req_id);
                 }
             }
             match &update.kind {
                 AcpSessionUpdateKind::ToolCall(tc) => {
-                    if replay_terminal_ids.contains(tc.tool_call_id.as_str())
-                        || !tc.status.is_active()
-                    {
+                    if !tc.status.is_active() {
                         self.mark_tool_terminal(tc.tool_call_id.clone());
-                    } else if !self.terminal_tools.contains(&tc.tool_call_id) {
+                    } else if !replay_terminal_ids.contains(tc.tool_call_id.as_str())
+                        && !self.terminal_tools.contains(&tc.tool_call_id)
+                    {
                         self.active_tools.insert(tc.tool_call_id.clone(), tc.status);
                     }
                 }
                 AcpSessionUpdateKind::ToolCallUpdate(tcu) => {
                     if let Some(status) = tcu.status {
-                        if replay_terminal_ids.contains(tcu.tool_call_id.as_str())
-                            || !status.is_active()
-                        {
+                        if !status.is_active() {
                             self.mark_tool_terminal(tcu.tool_call_id.clone());
-                        } else {
+                        } else if !replay_terminal_ids.contains(tcu.tool_call_id.as_str()) {
                             let is_known_active = self.active_tools.contains_key(&tcu.tool_call_id)
                                 || self
                                     .pending_permissions
@@ -940,6 +922,7 @@ impl AcpTurnTracker {
             };
         }
         if fence.attribution.conflicted {
+            self.record_replay_attribution_for_fence(replayed_updates);
             return TurnDeliveryOutcome::OutcomeUnknown {
                 stage: "reconcile_fenced_replay".to_owned(),
                 message: "fenced request has contradictory live message attribution".to_owned(),
@@ -971,6 +954,7 @@ impl AcpTurnTracker {
                             .recorded_message_claims
                             .conflicts_with_request(msg_id, request_id)
                     {
+                        self.record_replay_attribution_for_fence(replayed_updates);
                         return TurnDeliveryOutcome::OutcomeUnknown {
                             stage: "reconcile_fenced_replay".to_owned(),
                             message:
@@ -985,6 +969,7 @@ impl AcpTurnTracker {
                         .explicit_claimed_message_ids
                         .contains(msg_id)
                 {
+                    self.record_replay_attribution_for_fence(replayed_updates);
                     return TurnDeliveryOutcome::OutcomeUnknown {
                         stage: "reconcile_fenced_replay".to_owned(),
                         message: "replayed foreign claim conflicts with live message attribution"
@@ -1001,6 +986,7 @@ impl AcpTurnTracker {
             replayed_updates,
         );
         let TurnDeliveryOutcome::Accepted { ref turn_id } = outcome else {
+            self.record_replay_attribution_for_fence(replayed_updates);
             return outcome;
         };
         if !fence
@@ -1011,6 +997,7 @@ impl AcpTurnTracker {
                     .conflicts_with_request(id, request_id)
             })
         {
+            self.record_replay_attribution_for_fence(replayed_updates);
             return TurnDeliveryOutcome::OutcomeUnknown {
                 stage: "reconcile_fenced_replay".to_owned(),
                 message: "replayed acceptance conflicts with live message attribution".to_owned(),
@@ -1019,10 +1006,51 @@ impl AcpTurnTracker {
         if self.clear_unconfirmed_fence_on_reconciled(request_id, &outcome) {
             outcome
         } else {
+            self.record_replay_attribution_for_fence(replayed_updates);
             TurnDeliveryOutcome::OutcomeUnknown {
                 stage: "reconcile_fenced_replay".to_owned(),
                 message: "failed to clear unconfirmed delivery fence for reconciled outcome"
                     .to_owned(),
+            }
+        }
+    }
+
+    fn record_message_claim_for_fence(&mut self, msg_id: &str, req_id: &str) {
+        let externally_conflicted = self
+            .recorded_message_claims
+            .record_claim(msg_id.to_owned(), req_id);
+        if let Some(fence) = self.unconfirmed_fence.as_mut() {
+            if fence.request_id != req_id {
+                fence
+                    .attribution
+                    .record_foreign_claim(msg_id, &mut fence.observed_turn_id);
+            } else {
+                let conflicted = fence
+                    .attribution
+                    .record_explicit_claim(msg_id, externally_conflicted);
+                if conflicted {
+                    fence.observed_turn_id = None;
+                }
+            }
+        }
+    }
+
+    fn record_replay_attribution_for_fence(&mut self, replayed_updates: &[AcpSessionUpdate]) {
+        for update in replayed_updates {
+            if update.session_id != self.session_id {
+                continue;
+            }
+            if let (Some(msg_id), Some(req_id)) = (
+                update
+                    .message_id
+                    .as_deref()
+                    .filter(|id| is_valid_correlation_id(id)),
+                update
+                    .client_request_id
+                    .as_deref()
+                    .filter(|id| is_valid_correlation_id(id)),
+            ) {
+                self.record_message_claim_for_fence(msg_id, req_id);
             }
         }
     }
@@ -2728,15 +2756,38 @@ mod tests {
                 .is_outcome_unknown()
         );
         assert!(replay_conflict.unconfirmed_fence().is_some());
+        assert!(
+            replay_conflict
+                .reconcile_fenced_replay("req-a", std::slice::from_ref(&m0_a))
+                .is_outcome_unknown()
+        );
+        assert!(!replay_conflict.can_accept_prompt(true));
 
         // 3. Clean control: claimed overflow with NO foreign claims still accepts and clears.
+        let mut clean_overflow = AcpTurnTracker::new(sid_a());
+        clean_overflow
+            .begin_prompt(RpcId::Number(3), "req-a".into(), true)
+            .unwrap();
+        for i in 0..=(MAX_PRIOR_MESSAGE_IDS + 1) {
+            clean_overflow
+                .on_session_update(&agent_chunk(
+                    sid_a(),
+                    "chunk",
+                    Some(&format!("m{i}")),
+                    Some("req-a"),
+                ))
+                .unwrap();
+        }
+        clean_overflow
+            .on_transport_uncertainty("req-a".into(), "disconnect".into())
+            .unwrap();
         assert_eq!(
-            replay_conflict.reconcile_fenced_replay("req-a", &[m0_a]),
+            clean_overflow.reconcile_fenced_replay("req-a", &[m0_a]),
             TurnDeliveryOutcome::Accepted {
                 turn_id: Some("m0".to_owned()),
             }
         );
-        assert!(replay_conflict.can_accept_prompt(true));
+        assert!(clean_overflow.can_accept_prompt(true));
     }
 
     #[test]

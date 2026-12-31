@@ -620,3 +620,88 @@ fn seed_from_replay_same_request_conflict_blocks_partial_replay_clearance() {
     assert!(t.unconfirmed_fence().is_some());
     assert!(!t.can_accept_prompt(true));
 }
+
+#[test]
+fn partial_after_conflicting_replay() {
+    let mut t = AcpTurnTracker::new(sid());
+    t.begin_prompt(1.into(), "A".into(), true).unwrap();
+    let a = chunk("M", Some("A"));
+    let b = chunk("M", Some("B"));
+    t.on_session_update(&a).unwrap();
+    t.on_transport_uncertainty("A".into(), "disconnect".into())
+        .unwrap();
+    assert!(t.reconcile_fenced_replay("A", &[b]).is_outcome_unknown());
+    assert!(
+        t.reconcile_fenced_replay("A", &[a]).is_outcome_unknown(),
+        "contradiction lost on second reconciliation"
+    );
+    assert!(!t.can_accept_prompt(true));
+}
+
+#[test]
+fn last_completion_counts_as_recent() {
+    let mut t = AcpTurnTracker::new(sid());
+    let mut history = vec![tool("in_progress")];
+    for i in 0..4095 {
+        let mut completion = tool("completed");
+        if let AcpSessionUpdateKind::ToolCall(tc) = &mut completion.kind {
+            tc.tool_call_id = format!("other-{i}");
+        }
+        history.push(completion);
+    }
+    history.push(tool("completed"));
+    let mut last = tool("completed");
+    if let AcpSessionUpdateKind::ToolCall(tc) = &mut last.kind {
+        tc.tool_call_id = "U".into();
+    }
+    history.push(last);
+    t.seed_from_replay(&history);
+    assert!(t.can_accept_prompt(true));
+    t.on_session_update(&tool("in_progress")).unwrap();
+    assert!(
+        t.can_accept_prompt(true),
+        "T's recent completion was forgotten"
+    );
+}
+
+#[test]
+fn last_completion_counts_as_recent_tool_call_update() {
+    let tool_update = |tool_call_id: &str, status: &str| {
+        decode_session_update(&json!({
+            "sessionId": sid(),
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": tool_call_id,
+                "status": status
+            }
+        }))
+        .unwrap()
+    };
+
+    let mut t = AcpTurnTracker::new(sid());
+    let perm = decode_permission_request(&json!({
+        "sessionId": sid(),
+        "toolCall": { "toolCallId": "T", "status": "pending" },
+        "options": [{ "optionId": "allow", "kind": "allow_once", "name": "Allow once" }]
+    }))
+    .unwrap();
+    t.on_permission_request("p".into(), perm).unwrap();
+    t.on_permission_resolved(&"p".into()).unwrap();
+
+    let mut history = vec![tool_update("T", "in_progress")];
+    for i in 0..4095 {
+        history.push(tool_update(&format!("other-{i}"), "completed"));
+    }
+    history.push(tool_update("T", "completed"));
+    history.push(tool_update("U", "completed"));
+
+    t.seed_from_replay(&history);
+    assert!(t.can_accept_prompt(true));
+    t.on_session_update(&tool_update("T", "in_progress"))
+        .unwrap();
+    t.on_session_update(&tool("in_progress")).unwrap();
+    assert!(
+        t.can_accept_prompt(true),
+        "T's recent ToolCallUpdate completion was forgotten"
+    );
+}
