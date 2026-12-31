@@ -129,11 +129,19 @@ impl Drop for PipeWriter {
 // Fake process control + recorded traffic
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PublishWaitOutcome {
+    Published,
+    ShutDown,
+    TimedOut,
+}
+
 #[derive(Debug)]
 pub struct FakeProcessControl {
     alive: AtomicBool,
     shutdown_called: AtomicBool,
     stderr_tail: Mutex<String>,
+    published_permission_lines: Arc<(Mutex<(u64, bool)>, Condvar)>,
 }
 
 impl FakeProcessControl {
@@ -142,15 +150,40 @@ impl FakeProcessControl {
             alive: AtomicBool::new(true),
             shutdown_called: AtomicBool::new(false),
             stderr_tail: Mutex::new(String::new()),
+            published_permission_lines: Arc::new((Mutex::new((0, false)), Condvar::new())),
         }
     }
 
     pub fn mark_exited(&self) {
         self.alive.store(false, Ordering::Release);
+        let (lock, cvar) = &*self.published_permission_lines;
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        cvar.notify_all();
     }
 
     pub fn was_shutdown(&self) -> bool {
         self.shutdown_called.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn wait_for_permission_line_published(
+        &self,
+        target: u64,
+        timeout: Duration,
+    ) -> PublishWaitOutcome {
+        let (lock, cvar) = &*self.published_permission_lines;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = cvar
+            .wait_timeout_while(guard, timeout, |state| {
+                state.0 < target && !state.1 && self.is_alive()
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.0 >= target {
+            PublishWaitOutcome::Published
+        } else if guard.1 || !self.is_alive() {
+            PublishWaitOutcome::ShutDown
+        } else {
+            PublishWaitOutcome::TimedOut
+        }
     }
 }
 
@@ -166,9 +199,20 @@ impl AcpProcessControl for FakeProcessControl {
             .clone()
     }
 
+    fn on_permission_full_line_published(&self) {
+        let (lock, cvar) = &*self.published_permission_lines;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 = guard.0.saturating_add(1);
+        cvar.notify_all();
+    }
+
     fn shutdown(&self, _grace: Duration) {
         self.shutdown_called.store(true, Ordering::Release);
         self.alive.store(false, Ordering::Release);
+        let (lock, cvar) = &*self.published_permission_lines;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.1 = true;
+        cvar.notify_all();
     }
 }
 
@@ -227,9 +271,15 @@ pub struct ServerConn {
     recorder: TrafficRecorder,
     allow_option_ids: Vec<String>,
     deny_option_ids: Vec<String>,
+    sync_permission_publish: bool,
+    seen_selected_permission_responses: u64,
 }
 
 impl ServerConn {
+    pub fn disable_permission_publish_sync(&mut self) {
+        self.sync_permission_publish = false;
+    }
+
     pub fn read_frame(&mut self) -> Option<Value> {
         let line = match read_bounded_line(&mut self.reader, MAX_FRAME_BYTES) {
             Ok(Some(line)) => line,
@@ -260,6 +310,29 @@ impl ServerConn {
                     } else if self.deny_option_ids.iter().any(|id| id == opt_id) {
                         rec.permission_decisions.push(PermissionDecision::Deny);
                     }
+                }
+            }
+        }
+        if self.sync_permission_publish
+            && value
+                .pointer("/result/outcome/outcome")
+                .and_then(Value::as_str)
+                == Some("selected")
+        {
+            self.seen_selected_permission_responses =
+                self.seen_selected_permission_responses.saturating_add(1);
+            match self.control.wait_for_permission_line_published(
+                self.seen_selected_permission_responses,
+                Duration::from_secs(2),
+            ) {
+                PublishWaitOutcome::Published | PublishWaitOutcome::ShutDown => {}
+                PublishWaitOutcome::TimedOut => {
+                    panic!(
+                        "fake ACP server timed out waiting for permission response #{} to be \
+                         published by WriterLease (call `disable_permission_publish_sync()` when \
+                         testing ungated transports or held outer Write::write returns)",
+                        self.seen_selected_permission_responses
+                    );
                 }
             }
         }
@@ -571,6 +644,8 @@ pub fn spawn_fake_server_with_flush_gate(
         recorder: recorder.clone(),
         allow_option_ids: Vec::new(),
         deny_option_ids: Vec::new(),
+        sync_permission_publish: true,
+        seen_selected_permission_responses: 0,
     };
 
     let join = thread::Builder::new()
@@ -825,4 +900,38 @@ pub fn always_only_permission_options() -> Value {
         { "optionId": "opt-allow-always", "name": "Allow always", "kind": "allow_always" },
         { "optionId": "opt-deny-always", "name": "Reject always", "kind": "reject_always" }
     ])
+}
+
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_for_permission_line_published_reports_published_shutdown_and_timeout() {
+        let published = FakeProcessControl::new();
+        published.on_permission_full_line_published();
+        assert_eq!(
+            published.wait_for_permission_line_published(1, Duration::from_millis(50)),
+            PublishWaitOutcome::Published
+        );
+
+        let timed_out = FakeProcessControl::new();
+        assert_eq!(
+            timed_out.wait_for_permission_line_published(1, Duration::ZERO),
+            PublishWaitOutcome::TimedOut
+        );
+
+        let shut_down = FakeProcessControl::new();
+        shut_down.shutdown(Duration::ZERO);
+        assert_eq!(
+            shut_down.wait_for_permission_line_published(1, Duration::from_millis(50)),
+            PublishWaitOutcome::ShutDown
+        );
+
+        let exited = FakeProcessControl::new();
+        exited.mark_exited();
+        assert_eq!(
+            exited.wait_for_permission_line_published(1, Duration::from_millis(50)),
+            PublishWaitOutcome::ShutDown
+        );
+    }
 }
