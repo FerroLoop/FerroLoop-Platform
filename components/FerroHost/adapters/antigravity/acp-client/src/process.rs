@@ -134,6 +134,20 @@ impl AcpLaunchConfig {
         validate_absolute_utf8_path("cwd", &self.cwd)
     }
 
+    /// Return a sanitized read-only clone suitable for isolated `session/load` replay probes.
+    ///
+    /// Resets `posture` to [`AcpLaunchPosture::Default`] (never propagating
+    /// `--dangerously-skip-permissions`) and clears `mcp_servers`, `log_file`, and
+    /// `system_prompt_append`.
+    pub fn sanitized_for_read_only_replay(&self) -> Self {
+        let mut sanitized = self.clone();
+        sanitized.posture = AcpLaunchPosture::Default;
+        sanitized.mcp_servers.clear();
+        sanitized.log_file = None;
+        sanitized.system_prompt_append = None;
+        sanitized
+    }
+
     /// Render the complete CLI argument vector passed to `self.binary`.
     ///
     /// Always starts with `posture.acp_cli_args(sandbox)` (`["acp", "--stdio", ...]`) and NEVER
@@ -496,6 +510,7 @@ impl SupervisedStdioChild {
                 Some(status)
             }
             Ok(None) => None,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => None,
             Err(_) => {
                 *child_slot = None;
                 self.exited.store(true, Ordering::Release);
@@ -653,18 +668,25 @@ fn signal_process_group(pid: u32, sig: libc::c_int) {
 #[cfg(unix)]
 fn check_exited_unreaped(pid: u32) -> Option<bool> {
     let id = libc::id_t::try_from(pid).ok()?;
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    // SAFETY: `info` is valid zero-initialized memory and `WNOWAIT | WNOHANG` queries our
-    // unreaped child without reaping it.
-    let rc = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            id,
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    };
-    if rc != 0 {
+    let mut info: libc::siginfo_t;
+    loop {
+        info = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is valid zero-initialized memory and `WNOWAIT | WNOHANG` queries our
+        // unreaped child without reaping it.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                id,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            break;
+        }
+        if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
         return None;
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -895,5 +917,48 @@ mod tests {
         assert_eq!(retained.len(), 64);
         assert_eq!(&retained[..34], &vec![b'A'; 34][..]);
         assert_eq!(&retained[34..], &vec![b'B'; 30][..]);
+    }
+
+    #[test]
+    fn sanitized_for_read_only_replay_strips_privileged_and_mutating_fields() {
+        let mut cfg = AcpLaunchConfig::new("/work/repo");
+        cfg.binary = PathBuf::from("/usr/local/bin/agy");
+        cfg.posture = AcpLaunchPosture::Bypass;
+        cfg.sandbox = true;
+        cfg.gemini_dir = Some(PathBuf::from("/tmp/gemini"));
+        cfg.app_data_dir = Some(PathBuf::from("/tmp/appdata"));
+        cfg.log_file = Some(PathBuf::from("/tmp/live-session.log"));
+        cfg.add_dirs = vec![PathBuf::from("/work/extra")];
+        cfg.mcp_servers = vec![json!({ "name": "fs", "command": "mcp-fs" })];
+        cfg.system_prompt_append = Some("Custom instructions".to_owned());
+        cfg.extra_env = vec![("PROFILE".to_owned(), "work".to_owned())];
+
+        let sanitized = cfg.sanitized_for_read_only_replay();
+        assert_eq!(sanitized.posture, AcpLaunchPosture::Default);
+        assert!(sanitized.mcp_servers.is_empty());
+        assert_eq!(sanitized.log_file, None);
+        assert_eq!(sanitized.system_prompt_append, None);
+
+        // Storage/workspace discovery fields are preserved so `session/load` finds the session.
+        assert_eq!(sanitized.binary, cfg.binary);
+        assert_eq!(sanitized.cwd, cfg.cwd);
+        assert_eq!(sanitized.sandbox, cfg.sandbox);
+        assert_eq!(sanitized.gemini_dir, cfg.gemini_dir);
+        assert_eq!(sanitized.app_data_dir, cfg.app_data_dir);
+        assert_eq!(sanitized.add_dirs, cfg.add_dirs);
+        assert_eq!(sanitized.extra_env, cfg.extra_env);
+
+        let args = sanitized.render_cli_args().unwrap();
+        assert!(!args.iter().any(|a| a == "--dangerously-skip-permissions"));
+        assert!(!args.iter().any(|a| a == "--log-file"));
+        assert!(args.iter().any(|a| a == "--sandbox"));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--gemini-dir", "/tmp/gemini"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--app-data-dir", "/tmp/appdata"])
+        );
     }
 }

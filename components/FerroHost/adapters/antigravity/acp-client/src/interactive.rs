@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 
 use ferrohost_antigravity_acp_protocol::{
     AcpStopReason, encode_permission_cancelled, encode_permission_selected, encode_session_cancel,
-    reconcile_replay,
 };
 use ferrohost_contracts::interactive::{
     PermissionDecision, PermissionResponder, PermissionResponse, SessionObserver, TurnDelivery,
@@ -43,6 +42,9 @@ impl SessionObserver for AcpSession {
                 AdapterReadiness::Exited
             });
         };
+        if alive && !guard.timed_out_prompt_rpcs.is_empty() {
+            return Ok(AdapterReadiness::Busy);
+        }
         Ok(tracker.readiness(alive))
     }
 }
@@ -82,35 +84,31 @@ impl TurnReconciliation for AcpSession {
             };
         }
 
-        let observed_turn_id = {
+        {
             let (lock, _) = &*self.conn.state;
             let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let fenced = guard
+            let matches_fence = guard
                 .tracker
                 .as_ref()
                 .and_then(|t| t.unconfirmed_fence())
-                .filter(|f| f.request_id == request.request_id())
-                .map(|f| f.observed_turn_id.clone());
+                .is_some_and(|f| f.request_id == request.request_id());
 
-            if let Some(obs) = fenced {
-                obs
-            } else if let Some(obs) = guard.known_requests.get(request.request_id()) {
-                obs.clone()
-            } else {
+            if !matches_fence {
                 return TurnDeliveryOutcome::OutcomeUnknown {
                     stage: "reconcile".to_owned(),
                     message: format!(
-                        "request `{}` is not known on this bound ACP session",
+                        "request `{}` does not match an active unconfirmed delivery fence on this bound ACP session",
                         request.request_id()
                     ),
                 };
             }
-        };
+        }
 
+        let sanitized_config = self.launch_config.sanitized_for_read_only_replay();
         let replayed =
             match self
                 .reconcile_loader
-                .load_replay(&self.launch_config, &self.session_id, timeout)
+                .load_replay(&sanitized_config, &self.session_id, timeout)
             {
                 Ok(updates) => updates,
                 Err(err) => {
@@ -121,20 +119,18 @@ impl TurnReconciliation for AcpSession {
                 }
             };
 
-        let outcome = reconcile_replay(
-            &self.session_id,
-            request.request_id(),
-            observed_turn_id.as_deref(),
-            &replayed,
-        );
+        let (lock, cvar) = &*self.conn.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(tracker) = guard.tracker.as_mut() else {
+            return TurnDeliveryOutcome::OutcomeUnknown {
+                stage: "reconcile".to_owned(),
+                message: "ACP session tracker is not initialized".to_owned(),
+            };
+        };
 
+        let outcome = tracker.reconcile_fenced_replay(request.request_id(), &replayed);
         if outcome.is_accepted() {
-            let (lock, cvar) = &*self.conn.state;
-            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(tracker) = guard.tracker.as_mut() {
-                tracker.clear_unconfirmed_fence_on_reconciled(request.request_id(), &outcome);
-                tracker.seed_from_replay(&replayed);
-            }
+            tracker.seed_from_replay(&replayed);
             cvar.notify_all();
         }
 
@@ -219,11 +215,20 @@ impl TurnInterrupt for AcpSession {
                     }
                 }
             }
-            // Remove cancelled permissions from `tracked_permissions` so `PermissionResponder`
-            // can never send a duplicate reply for the same `rpc_id`. `tracker.pending_permissions`
-            // remains populated until the server confirms `AcpStopReason::Cancelled`.
+            // Remove cancelled permissions from `tracked_permissions` and `tracker.pending_permissions`
+            // so `PermissionResponder` can never send a duplicate reply for the same `rpc_id`, and
+            // readiness is not permanently wedged if the turn ends with a non-`Cancelled` stop
+            // reason, RPC error, or write failure (`active_prompt` / active tools still keep
+            // readiness `Busy` until turn completion).
+            let mut cancelled_rpc_ids = Vec::with_capacity(cancel_indices.len());
             for idx in cancel_indices.into_iter().rev() {
-                guard.tracked_permissions.remove(idx);
+                let removed = guard.tracked_permissions.remove(idx);
+                cancelled_rpc_ids.push(removed.rpc_id);
+            }
+            if let Some(tracker) = guard.tracker.as_mut() {
+                for rpc_id in &cancelled_rpc_ids {
+                    let _ = tracker.on_permission_resolved(rpc_id);
+                }
             }
             (target_rpc_id, frames)
         };
@@ -314,7 +319,17 @@ impl PermissionResponder for AcpSession {
             };
         };
 
-        let (frame, seq_before, turn_id) = {
+        let decision = response.decision();
+        let (
+            frame,
+            rpc_id,
+            tool_call_id,
+            turn_id,
+            tool_seq_before,
+            turn_seq_before,
+            cancelled_seq_before,
+            assistant_seq_before,
+        ) = {
             let (lock, _) = &*self.conn.state;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             if !self.conn.is_alive(&guard) {
@@ -332,7 +347,7 @@ impl PermissionResponder for AcpSession {
                 };
             };
 
-            let option_id = match response.decision() {
+            let option_id = match decision {
                 PermissionDecision::AllowOnce => {
                     match guard.tracked_permissions[pos]
                         .acp_request
@@ -373,14 +388,24 @@ impl PermissionResponder for AcpSession {
                 }
             };
 
-            // Remove from the pending set BEFORE writing so no second reply can ever be sent.
+            // Remove from `tracked_permissions` BEFORE writing so no second reply can ever be
+            // sent, while keeping `rpc_id` in `tracker.pending_permissions` until correlated
+            // progress confirms acceptance so `OutcomeUnknown` leaves the session fenced.
             let removed = guard.tracked_permissions.remove(pos);
-            let _ = removed.tool_call_id;
-            if let Some(tracker) = guard.tracker.as_mut() {
-                let _ = tracker.on_permission_resolved(&removed.rpc_id);
-            }
-            let seq_before = guard.permission_progress_seq;
-            (frame, seq_before, removed.contract_request.turn_id)
+            let tool_seq_before = guard.tool_progress_seq(&removed.tool_call_id);
+            let turn_seq_before = guard.turn_completion_seq;
+            let cancelled_seq_before = guard.turn_cancelled_seq;
+            let assistant_seq_before = guard.assistant_response_seq;
+            (
+                frame,
+                removed.rpc_id,
+                removed.tool_call_id,
+                removed.contract_request.turn_id,
+                tool_seq_before,
+                turn_seq_before,
+                cancelled_seq_before,
+                assistant_seq_before,
+            )
         };
 
         if let Err(err) = self.conn.write_frame(&frame) {
@@ -393,9 +418,32 @@ impl PermissionResponder for AcpSession {
         let (lock, cvar) = &*self.conn.state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if guard.permission_progress_seq != seq_before {
+            let no_other_pending = guard.tracked_permissions.is_empty()
+                && guard
+                    .tracker
+                    .as_ref()
+                    .is_none_or(|t| t.pending_permissions().keys().all(|k| k == &rpc_id));
+            let tool_progressed = guard.tool_progress_seq(&tool_call_id) != tool_seq_before;
+            let turn_completed = no_other_pending && guard.turn_completion_seq != turn_seq_before;
+            let post_deny_assistant = decision == PermissionDecision::Deny
+                && no_other_pending
+                && guard.assistant_response_seq != assistant_seq_before;
+
+            if tool_progressed || turn_completed || post_deny_assistant {
+                if let Some(tracker) = guard.tracker.as_mut() {
+                    let _ = tracker.on_permission_resolved(&rpc_id);
+                }
+                cvar.notify_all();
                 return TurnDeliveryOutcome::Accepted {
                     turn_id: Some(turn_id),
+                };
+            }
+            if guard.turn_cancelled_seq != cancelled_seq_before {
+                return TurnDeliveryOutcome::OutcomeUnknown {
+                    stage: "session/request_permission".to_owned(),
+                    message:
+                        "active turn was cancelled before permission decision progress was confirmed"
+                            .to_owned(),
                 };
             }
             if guard.reader_closed {

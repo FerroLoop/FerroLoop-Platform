@@ -1685,7 +1685,9 @@ fn live_timeout_leg2_reconcile_clears_fence_and_recovers_next_turn() {
         Ok(AdapterReadiness::Busy)
     );
 
-    // Reconcile clears the fence AND clears `tc-leg2` via `seed_from_replay`!
+    // Reconcile clears the fence AND clears `tc-leg2` via `seed_from_replay`,
+    // yet the timed-out `session/prompt` RPC has NOT received its late server reply yet,
+    // so `observe()` MUST remain `Busy` and concurrent `deliver()` MUST be `Rejected`!
     assert_eq!(
         session.reconcile(req1, TIMEOUT),
         TurnDeliveryOutcome::Accepted {
@@ -1694,11 +1696,31 @@ fn live_timeout_leg2_reconcile_clears_fence_and_recovers_next_turn() {
     );
     assert_eq!(
         session.observe(&binding, TIMEOUT),
-        Ok(AdapterReadiness::ReadyIdle)
+        Ok(AdapterReadiness::Busy)
     );
+    let concurrent_req = TurnRequest::new(&binding, "req-leg2-concurrent").unwrap();
+    assert!(
+        session
+            .deliver(
+                concurrent_req,
+                "too early while timed-out prompt still running",
+                TIMEOUT
+            )
+            .is_rejected()
+    );
+    assert_eq!(server.recorder.prompt_count(), 1);
 
-    // Release late stale reply from Turn 1, then send Turn 2!
+    // Release late stale reply from Turn 1 -> observe transitions to ReadyIdle, then Turn 2 succeeds!
     release_late_reply.wait();
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while session.observe(&binding, TIMEOUT) != Ok(AdapterReadiness::ReadyIdle) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for ReadyIdle after late timed-out prompt reply"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+
     let req2 = TurnRequest::new(&binding, "req-leg2-2").unwrap();
     assert_eq!(
         session.deliver(req2, "after recovery", TIMEOUT),
@@ -1706,6 +1728,7 @@ fn live_timeout_leg2_reconcile_clears_fence_and_recovers_next_turn() {
             turn_id: Some("msg-turn-2".to_owned()),
         }
     );
+    assert_eq!(server.recorder.prompt_count(), 2);
 
     drop(session);
     server.join();
@@ -1784,6 +1807,1065 @@ fn interrupt_returns_outcome_unknown_when_turn_ends_without_cancelled_and_postur
         session.config().mode.as_ref().unwrap().current_value,
         "default"
     );
+
+    drop(session);
+    server.join();
+}
+
+// ===========================================================================
+// 11. Regression tests for review findings (interrupt pending-permission
+//     cleanup, correlated permission progress & fencing, resume posture
+//     enforcement, sanitized replay probe, checked fenced replay, and
+//     resolved AllowOnce premature-end_turn tool guard)
+// ===========================================================================
+
+#[test]
+fn interrupt_with_pending_permission_non_cancelled_end_turn_does_not_wedge_readiness() {
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        let p1 = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "user_message_chunk",
+                "messageId": "turn-int-perm",
+                "content": { "type": "text", "text": "work" }
+            }),
+            None,
+        );
+        s.send_permission_request(
+            json!("perm-int-1"),
+            TEST_SESSION_ID,
+            "tc-int-1",
+            standard_permission_options(),
+        );
+
+        let cancel = s.expect_method("session/cancel");
+        assert_eq!(cancel["params"]["sessionId"], TEST_SESSION_ID);
+        let perm_cancel = s.read_frame().expect("expected permission cancelled frame");
+        assert_eq!(perm_cancel["id"], json!("perm-int-1"));
+        assert_eq!(perm_cancel["result"]["outcome"]["outcome"], "cancelled");
+
+        // Server ignores cancel and ends turn with non-Cancelled `end_turn`!
+        s.send_result(&p1["id"], json!({ "stopReason": "end_turn" }));
+
+        // Subsequent turn MUST be accepted (session MUST NOT be permanently wedged at Busy).
+        let p2 = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "user_message_chunk",
+                "messageId": "turn-after-int",
+                "content": { "type": "text", "text": "next" }
+            }),
+            None,
+        );
+        s.send_result(&p2["id"], json!({ "stopReason": "end_turn" }));
+        assert!(s.read_frame().is_none());
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let binding = session.binding().clone();
+    let turn1 = session
+        .start_turn(TurnRequest::new(&binding, "req-int-perm").unwrap(), "work")
+        .unwrap();
+
+    let _perm = session
+        .wait_for_pending_permission(TIMEOUT)
+        .expect("pending permission");
+    assert!(
+        session
+            .interrupt(&binding, "turn-int-perm", TIMEOUT)
+            .is_outcome_unknown()
+    );
+    assert!(session.wait_for_turn(&turn1, TIMEOUT).is_accepted());
+    assert!(session.pending_permissions().is_empty());
+    assert!(session.pending_acp_permissions().is_empty());
+    assert_eq!(
+        session.observe(&binding, TIMEOUT),
+        Ok(AdapterReadiness::ReadyIdle)
+    );
+
+    let req2 = TurnRequest::new(&binding, "req-after-int").unwrap();
+    assert_eq!(
+        session.deliver(req2, "next", TIMEOUT),
+        TurnDeliveryOutcome::Accepted {
+            turn_id: Some("turn-after-int".to_owned()),
+        }
+    );
+
+    drop(session);
+    server.join();
+
+    // Also verify RPC error during cancel with a pending permission does not wedge readiness.
+    {
+        let (transport, server) = spawn_fake_server(|s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+
+            let p1 = s.expect_method("session/prompt");
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "user_message_chunk",
+                    "messageId": "turn-int-err",
+                    "content": { "type": "text", "text": "work" }
+                }),
+                None,
+            );
+            s.send_permission_request(
+                json!("perm-int-err"),
+                TEST_SESSION_ID,
+                "tc-int-err",
+                standard_permission_options(),
+            );
+
+            let _cancel = s.expect_method("session/cancel");
+            let perm_cancel = s.read_frame().expect("permission cancelled frame");
+            assert_eq!(perm_cancel["id"], json!("perm-int-err"));
+            assert_eq!(perm_cancel["result"]["outcome"]["outcome"], "cancelled");
+
+            s.send_error(&p1["id"], ERR_INVALID_PARAMS, "prompt failed during cancel");
+            assert!(s.read_frame().is_none());
+        });
+
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+        let binding = session.binding().clone();
+        let turn1 = session
+            .start_turn(TurnRequest::new(&binding, "req-int-err").unwrap(), "work")
+            .unwrap();
+        let _perm = session
+            .wait_for_pending_permission(TIMEOUT)
+            .expect("pending permission");
+        assert!(
+            session
+                .interrupt(&binding, "turn-int-err", TIMEOUT)
+                .is_outcome_unknown()
+        );
+        assert!(session.wait_for_turn(&turn1, TIMEOUT).is_rejected());
+        assert_eq!(
+            session.observe(&binding, TIMEOUT),
+            Ok(AdapterReadiness::ReadyIdle)
+        );
+        drop(session);
+        server.join();
+    }
+}
+
+#[test]
+fn permission_respond_ignores_unrelated_tool_statusless_update_and_second_permission_and_fences_unknown()
+ {
+    // Subcase A: AllowOnce whose reply is dropped while unrelated tool completes, same tool emits
+    // status-less and Pending updates, a second permission request arrives, and an assistant chunk
+    // streams. Must return OutcomeUnknown, refuse re-decision, and stay fenced at Busy even after
+    // `end_turn`!
+    {
+        let finish_turn = Arc::new(Barrier::new(2));
+        let finish_turn_srv = Arc::clone(&finish_turn);
+
+        let (transport, server) = spawn_fake_server(move |s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+
+            let p = s.expect_method("session/prompt");
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "user_message_chunk",
+                    "messageId": "turn-perm-noise",
+                    "content": { "type": "text", "text": "run tools" }
+                }),
+                None,
+            );
+            s.send_permission_request(
+                json!("perm-target"),
+                TEST_SESSION_ID,
+                "tc-target",
+                standard_permission_options(),
+            );
+
+            let reply = s.read_frame().expect("permission reply");
+            assert_eq!(reply["id"], json!("perm-target"));
+            assert_eq!(reply["result"]["outcome"]["optionId"], "opt-allow-once");
+
+            // Emit ONLY non-confirming noise (NEVER a non-Pending status change for `tc-target`):
+            // 1. Status-less ToolCallUpdate for `tc-target`
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-target",
+                    "title": "still waiting"
+                }),
+                None,
+            );
+            // 2. Pending ToolCallUpdate for `tc-target`
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-target",
+                    "status": "pending"
+                }),
+                None,
+            );
+            // 3. Completed ToolCallUpdate for an UNRELATED tool
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-unrelated",
+                    "status": "completed"
+                }),
+                None,
+            );
+            // 4. Incoming second `session/request_permission`
+            s.send_permission_request(
+                json!("perm-second"),
+                TEST_SESSION_ID,
+                "tc-second",
+                standard_permission_options(),
+            );
+            // 5. Assistant chunk (must NOT confirm AllowOnce, nor confirm while perm-second is pending)
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "unrelated commentary" }
+                }),
+                None,
+            );
+
+            finish_turn_srv.wait();
+            // Even if the server later emits `end_turn`, the unresolved OutcomeUnknown permission
+            // keeps the session fenced!
+            s.send_result(&p["id"], json!({ "stopReason": "end_turn" }));
+            assert!(s.read_frame().is_none());
+        });
+
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+        let binding = session.binding().clone();
+        let turn = session
+            .start_turn(
+                TurnRequest::new(&binding, "req-perm-noise").unwrap(),
+                "run tools",
+            )
+            .unwrap();
+
+        let pr1 = session
+            .wait_for_pending_permission(TIMEOUT)
+            .expect("perm-target");
+        assert_eq!(pr1.request_id, "perm-target");
+        let mut pending = PendingPermission::new(pr1.clone()).unwrap();
+        let resp = pending.decide(&pr1, PermissionDecision::AllowOnce).unwrap();
+
+        assert!(
+            session
+                .respond(resp, Duration::from_millis(80))
+                .is_outcome_unknown()
+        );
+        // Re-deciding `perm-target` is strictly rejected with zero extra writes.
+        let mut retry_pending = PendingPermission::new(pr1.clone()).unwrap();
+        let retry_resp = retry_pending
+            .decide(&pr1, PermissionDecision::Deny)
+            .unwrap();
+        assert!(session.respond(retry_resp, TIMEOUT).is_rejected());
+        assert_eq!(server.recorder.permission_responses().len(), 1);
+
+        // Even after `end_turn`, `tracker.pending_permissions` still holds `perm-target`, keeping
+        // the session fenced at Busy and rejecting subsequent `deliver()`!
+        finish_turn.wait();
+        assert!(session.wait_for_turn(&turn, TIMEOUT).is_accepted());
+        assert_eq!(
+            session.observe(&binding, TIMEOUT),
+            Ok(AdapterReadiness::Busy)
+        );
+        assert!(
+            session
+                .deliver(
+                    TurnRequest::new(&binding, "req-after-fenced-perm").unwrap(),
+                    "blocked",
+                    TIMEOUT,
+                )
+                .is_rejected()
+        );
+        assert_eq!(server.recorder.prompt_count(), 1);
+
+        drop(session);
+        server.join();
+    }
+
+    // Subcase B: Deny whose reply is dropped while an unrelated tool updates and a second
+    // permission arrives before an assistant chunk -> must NOT falsely mark Deny as Accepted!
+    {
+        let (transport, server) = spawn_fake_server(|s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+
+            let _p = s.expect_method("session/prompt");
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "user_message_chunk",
+                    "messageId": "turn-deny-noise",
+                    "content": { "type": "text", "text": "deny test" }
+                }),
+                None,
+            );
+            s.send_permission_request(
+                json!("perm-deny-1"),
+                TEST_SESSION_ID,
+                "tc-deny-1",
+                standard_permission_options(),
+            );
+            let reply = s.read_frame().expect("deny reply");
+            assert_eq!(reply["id"], json!("perm-deny-1"));
+            assert_eq!(reply["result"]["outcome"]["optionId"], "opt-deny-once");
+
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-other",
+                    "status": "completed"
+                }),
+                None,
+            );
+            s.send_permission_request(
+                json!("perm-deny-2"),
+                TEST_SESSION_ID,
+                "tc-deny-2",
+                standard_permission_options(),
+            );
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "chunk while another permission pending" }
+                }),
+                None,
+            );
+            let _ = s.read_frame();
+        });
+
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+        let binding = session.binding().clone();
+        let _turn = session
+            .start_turn(
+                TurnRequest::new(&binding, "req-deny-noise").unwrap(),
+                "deny test",
+            )
+            .unwrap();
+
+        let pr1 = session
+            .wait_for_pending_permission(TIMEOUT)
+            .expect("perm-deny-1");
+        let mut pending = PendingPermission::new(pr1.clone()).unwrap();
+        let resp = pending.decide(&pr1, PermissionDecision::Deny).unwrap();
+        assert!(
+            session
+                .respond(resp, Duration::from_millis(80))
+                .is_outcome_unknown()
+        );
+        assert_eq!(
+            session.observe(&binding, TIMEOUT),
+            Ok(AdapterReadiness::Busy)
+        );
+
+        drop(session);
+        server.join();
+    }
+}
+
+#[test]
+fn resume_and_load_enforce_launch_posture_downgrade_and_refuse_escalation() {
+    let saved_accept_edits_config = || {
+        let mut opts = carbon_config_options();
+        opts[2]["currentValue"] = json!("accept-edits");
+        opts
+    };
+
+    // 5a. Both `Resume` and `Load` saved in `accept-edits` downgrade to `plan` under `Plan`.
+    for mode in [AcpResumeMode::Resume, AcpResumeMode::Load] {
+        let expected_method = match mode {
+            AcpResumeMode::Resume => "session/resume",
+            AcpResumeMode::Load => "session/load",
+        };
+        let cfg_opts = saved_accept_edits_config();
+        let (transport, server) = spawn_fake_server(move |s| {
+            s.handle_standard_initialize();
+            let req = s.expect_method(expected_method);
+            assert_eq!(req["params"]["sessionId"], TEST_SESSION_ID);
+            s.send_result(
+                &req["id"],
+                json!({
+                    "sessionId": TEST_SESSION_ID,
+                    "configOptions": cfg_opts,
+                }),
+            );
+            let set_mode = s.expect_method("session/set_mode");
+            assert_eq!(set_mode["params"]["sessionId"], TEST_SESSION_ID);
+            assert_eq!(set_mode["params"]["modeId"], "plan");
+            s.send_result(&set_mode["id"], json!({}));
+            assert!(s.read_frame().is_none());
+        });
+
+        let mut cfg = launch_cfg();
+        cfg.posture = ferrohost_antigravity_acp_protocol::AcpLaunchPosture::Plan;
+        let resume_req =
+            AttachOrResumeRequest::new(bound_binding(TEST_SESSION_ID), TEST_SESSION_ID);
+        let session =
+            AcpSession::resume_with_transport(cfg, &resume_req, mode, transport, None, TIMEOUT)
+                .unwrap();
+        assert_eq!(
+            session.config().mode.as_ref().unwrap().current_value,
+            "plan"
+        );
+        assert_eq!(server.recorder.session_new_count(), 0);
+        drop(session);
+        server.join();
+    }
+
+    // 5b. If server fails the downgrade `session/set_mode("plan")`, resume MUST fail (never
+    // silently stay in `accept-edits`!).
+    {
+        let cfg_opts = saved_accept_edits_config();
+        let (transport, server) = spawn_fake_server(move |s| {
+            s.handle_standard_initialize();
+            let req = s.expect_method("session/resume");
+            s.send_result(
+                &req["id"],
+                json!({
+                    "sessionId": TEST_SESSION_ID,
+                    "configOptions": cfg_opts,
+                }),
+            );
+            let set_mode = s.expect_method("session/set_mode");
+            assert_eq!(set_mode["params"]["modeId"], "plan");
+            s.send_error(&set_mode["id"], ERR_INVALID_PARAMS, "cannot change mode");
+        });
+
+        let mut cfg = launch_cfg();
+        cfg.posture = ferrohost_antigravity_acp_protocol::AcpLaunchPosture::Plan;
+        let resume_req =
+            AttachOrResumeRequest::new(bound_binding(TEST_SESSION_ID), TEST_SESSION_ID);
+        let err = AcpSession::resume_with_transport(
+            cfg,
+            &resume_req,
+            AcpResumeMode::Resume,
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap_err();
+        assert_eq!(err.rpc_error_code(), Some(ERR_INVALID_PARAMS));
+        assert!(server.control.was_shutdown());
+        server.join();
+    }
+
+    // 5c. Session saved in `plan` resumed under `Default` refuses silent escalation BEFORE writing!
+    {
+        let mut plan_opts = carbon_config_options();
+        plan_opts[2]["currentValue"] = json!("plan");
+        let (transport, server) = spawn_fake_server(move |s| {
+            s.handle_standard_initialize();
+            let req = s.expect_method("session/resume");
+            s.send_result(
+                &req["id"],
+                json!({
+                    "sessionId": TEST_SESSION_ID,
+                    "configOptions": plan_opts,
+                }),
+            );
+            assert!(
+                s.read_frame().is_none(),
+                "must refuse silent escalation from plan -> default without sending set_mode"
+            );
+        });
+
+        let resume_req =
+            AttachOrResumeRequest::new(bound_binding(TEST_SESSION_ID), TEST_SESSION_ID);
+        let err = AcpSession::resume_with_transport(
+            launch_cfg(),
+            &resume_req,
+            AcpResumeMode::Resume,
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                AcpClientError::PrivilegeEscalationRefused { ref from, ref to }
+                    if from == "plan" && to == "default"
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert!(server.control.was_shutdown());
+        server.join();
+    }
+}
+
+#[test]
+fn reconcile_wire_probe_uses_sanitized_read_only_config() {
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        let new_req = s.expect_method("session/new");
+        assert_eq!(new_req["params"]["mcpServers"].as_array().unwrap().len(), 1);
+        s.send_result(
+            &new_req["id"],
+            json!({
+                "sessionId": TEST_SESSION_ID,
+                "configOptions": carbon_config_options(),
+            }),
+        );
+        let _p = s.expect_method("session/prompt");
+        s.close_stdout();
+    });
+
+    let replay_loader = WireReplayLoader::new(|s| {
+        s.handle_standard_initialize();
+        let load = s.expect_method("session/load");
+        assert_eq!(load["params"]["sessionId"], TEST_SESSION_ID);
+        assert_eq!(
+            load["params"]["mcpServers"],
+            json!([]),
+            "read-only replay probe must strip mcpServers"
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "user_message_chunk",
+                "messageId": "msg-sanitized",
+                "content": { "type": "text", "text": "hi" }
+            }),
+            Some(json!({ "clientRequestId": "req-sanitized" })),
+        );
+        s.send_result(&load["id"], json!({ "configOptions": [] }));
+        assert!(s.read_frame().is_none());
+    });
+
+    let mut cfg = launch_cfg();
+    cfg.posture = ferrohost_antigravity_acp_protocol::AcpLaunchPosture::Bypass;
+    cfg.log_file = Some(std::path::PathBuf::from("/tmp/live-acp.log"));
+    cfg.mcp_servers = vec![json!({ "name": "live-mcp", "command": "mcp-tool" })];
+    cfg.system_prompt_append = Some("Live system prompt".to_owned());
+
+    let session = AcpSession::launch_with_transport(cfg, binding_seed(), transport, None, TIMEOUT)
+        .unwrap()
+        .with_reconcile_loader(Arc::clone(&replay_loader) as _);
+    let binding = session.binding().clone();
+    let req = TurnRequest::new(&binding, "req-sanitized").unwrap();
+
+    assert!(session.deliver(req, "hi", TIMEOUT).is_outcome_unknown());
+    assert_eq!(
+        session.reconcile(req, TIMEOUT),
+        TurnDeliveryOutcome::Accepted {
+            turn_id: Some("msg-sanitized".to_owned()),
+        }
+    );
+
+    drop(session);
+    server.join();
+}
+
+#[test]
+fn reconcile_uses_checked_tracker_fenced_replay_across_live_conflicts_and_active_tools() {
+    // 7a. Before-disconnect contradiction `(M, req-a)` + `(M, req-b)`, then EOF, followed by
+    // partial replay `[(M, req-a)]` -> MUST return OutcomeUnknown and NEVER clear the fence!
+    {
+        let (transport, server) = spawn_fake_server(|s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+
+            let _p = s.expect_method("session/prompt");
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": "msg-conflict-before",
+                    "content": { "type": "text", "text": "part 1" }
+                }),
+                Some(json!({ "clientRequestId": "req-a" })),
+            );
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": "msg-conflict-before",
+                    "content": { "type": "text", "text": "conflicting claim" }
+                }),
+                Some(json!({ "clientRequestId": "req-b" })),
+            );
+            s.close_stdout();
+        });
+
+        let partial_replay = StaticReplayLoader::ok(vec![user_chunk_update(
+            TEST_SESSION_ID,
+            "hello",
+            Some("msg-conflict-before"),
+            Some("req-a"),
+        )]);
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap()
+        .with_reconcile_loader(Arc::clone(&partial_replay) as _);
+        let binding = session.binding().clone();
+        let req_a = TurnRequest::new(&binding, "req-a").unwrap();
+
+        assert!(
+            session
+                .deliver(req_a, "hello", TIMEOUT)
+                .is_outcome_unknown()
+        );
+        assert!(session.reconcile(req_a, TIMEOUT).is_outcome_unknown());
+        assert_eq!(partial_replay.call_count(), 1);
+        // Fence was NOT cleared, so a second reconcile call still hits the active fence and fails closed.
+        assert!(session.reconcile(req_a, TIMEOUT).is_outcome_unknown());
+        assert_eq!(partial_replay.call_count(), 2);
+
+        drop(session);
+        server.join();
+    }
+
+    // 7b. After-fence contradiction: `(M, req-a)` arrives, live ack times out (latching fence),
+    // THEN `(M, req-b)` arrives after transport uncertainty -> partial replay `[(M, req-a)]`
+    // MUST return OutcomeUnknown and NEVER clear the fence!
+    {
+        let send_after_fence = Arc::new(Barrier::new(2));
+        let send_after_fence_srv = Arc::clone(&send_after_fence);
+
+        let (transport, server) = spawn_fake_server(move |s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+
+            let p = s.expect_method("session/prompt");
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": "msg-conflict-after",
+                    "content": { "type": "text", "text": "initial claim" }
+                }),
+                Some(json!({ "clientRequestId": "req-a" })),
+            );
+
+            // Wait until client times out and latches unconfirmed fence.
+            send_after_fence_srv.wait();
+
+            // Send conflicting `(M, req-b)` AFTER fence latched, plus late prompt reply (clearing
+            // timed_out_prompt_rpcs) and mode sentinel so the client knows both were processed.
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": "msg-conflict-after",
+                    "content": { "type": "text", "text": "foreign claim after uncertainty" }
+                }),
+                Some(json!({ "clientRequestId": "req-b" })),
+            );
+            s.send_result(&p["id"], json!({ "stopReason": "end_turn" }));
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "current_mode_update",
+                    "currentModeId": "plan"
+                }),
+                None,
+            );
+            assert!(s.read_frame().is_none());
+        });
+
+        let partial_replay = StaticReplayLoader::ok(vec![user_chunk_update(
+            TEST_SESSION_ID,
+            "hello",
+            Some("msg-conflict-after"),
+            Some("req-a"),
+        )]);
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap()
+        .with_reconcile_loader(Arc::clone(&partial_replay) as _);
+        let binding = session.binding().clone();
+        let req_a = TurnRequest::new(&binding, "req-a").unwrap();
+
+        assert!(
+            session
+                .deliver(req_a, "hello", Duration::from_millis(50))
+                .is_outcome_unknown()
+        );
+        send_after_fence.wait();
+
+        // Wait deterministically until reader processed `(M, req-b)`, late reply, and sentinel.
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        while session
+            .config()
+            .mode
+            .as_ref()
+            .map(|m| m.current_value.as_str())
+            != Some("plan")
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out awaiting after-fence contradiction sentinel"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        // Partial replay `[(M, req-a)]` MUST fail closed and leave the fence latched (`Busy`,
+        // `deliver()` Rejected with zero extra writes)!
+        assert!(session.reconcile(req_a, TIMEOUT).is_outcome_unknown());
+        assert_eq!(
+            session.observe(&binding, TIMEOUT),
+            Ok(AdapterReadiness::Busy)
+        );
+        assert!(
+            session
+                .deliver(
+                    TurnRequest::new(&binding, "req-blocked-by-conflict-fence").unwrap(),
+                    "blocked",
+                    TIMEOUT,
+                )
+                .is_rejected()
+        );
+        assert_eq!(server.recorder.prompt_count(), 1);
+
+        drop(session);
+        server.join();
+    }
+
+    // 7c. Replay containing a still-active tool clears the fence (`Accepted`) yet keeps
+    // `observe() == Busy` and rejects new prompts until that tool reaches a terminal status!
+    {
+        let release_late_reply = Arc::new(Barrier::new(2));
+        let release_late_reply_srv = Arc::clone(&release_late_reply);
+        let finish_tool = Arc::new(Barrier::new(2));
+        let finish_tool_srv = Arc::clone(&finish_tool);
+
+        let (transport, server) = spawn_fake_server(move |s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+
+            let p1 = s.expect_method("session/prompt");
+            // Wait for client timeout, then deliver late reply + mode sentinel so
+            // `timed_out_prompt_rpcs` is empty BEFORE reconcile runs (isolating the still-active
+            // tool guard seeded from replay!).
+            release_late_reply_srv.wait();
+            s.send_result(&p1["id"], json!({ "stopReason": "end_turn" }));
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "current_mode_update",
+                    "currentModeId": "plan"
+                }),
+                None,
+            );
+
+            finish_tool_srv.wait();
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-replay-active",
+                    "status": "completed"
+                }),
+                None,
+            );
+
+            let p2 = s.expect_method("session/prompt");
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "user_message_chunk",
+                    "messageId": "msg-after-replay-tool",
+                    "content": { "type": "text", "text": "next" }
+                }),
+                None,
+            );
+            s.send_result(&p2["id"], json!({ "stopReason": "end_turn" }));
+            assert!(s.read_frame().is_none());
+        });
+
+        let replay_with_active_tool = StaticReplayLoader::ok(vec![
+            user_chunk_update(
+                TEST_SESSION_ID,
+                "run background job",
+                Some("msg-replay-active"),
+                Some("req-replay-active"),
+            ),
+            AcpSessionUpdate {
+                session_id: AcpSessionId::parse(TEST_SESSION_ID).unwrap(),
+                kind: AcpSessionUpdateKind::ToolCall(
+                    ferrohost_antigravity_acp_protocol::AcpToolCall {
+                        tool_call_id: "tc-replay-active".to_owned(),
+                        title: Some("Background job".to_owned()),
+                        kind: Some("execute".to_owned()),
+                        status: ferrohost_antigravity_acp_protocol::AcpToolCallStatus::InProgress,
+                        raw_input: None,
+                        raw_output: None,
+                    },
+                ),
+                message_id: None,
+                client_request_id: None,
+            },
+        ]);
+
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap()
+        .with_reconcile_loader(replay_with_active_tool);
+        let binding = session.binding().clone();
+        let req1 = TurnRequest::new(&binding, "req-replay-active").unwrap();
+
+        assert!(
+            session
+                .deliver(req1, "run background job", Duration::from_millis(50))
+                .is_outcome_unknown()
+        );
+        release_late_reply.wait();
+
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        while session
+            .config()
+            .mode
+            .as_ref()
+            .map(|m| m.current_value.as_str())
+            != Some("plan")
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out awaiting late reply sentinel"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        // Reconcile clears the fence, yet `seed_from_replay` preserves `tc-replay-active` as
+        // InProgress so `observe()` MUST remain Busy and `deliver()` MUST be Rejected!
+        assert_eq!(
+            session.reconcile(req1, TIMEOUT),
+            TurnDeliveryOutcome::Accepted {
+                turn_id: Some("msg-replay-active".to_owned()),
+            }
+        );
+        assert_eq!(
+            session.observe(&binding, TIMEOUT),
+            Ok(AdapterReadiness::Busy)
+        );
+        assert!(
+            session
+                .deliver(
+                    TurnRequest::new(&binding, "req-too-early-after-reconcile").unwrap(),
+                    "too early",
+                    TIMEOUT,
+                )
+                .is_rejected()
+        );
+        assert_eq!(server.recorder.prompt_count(), 1);
+
+        // Once the replay-seeded active tool completes on the live stream, ReadyIdle returns!
+        finish_tool.wait();
+        let idle_deadline = std::time::Instant::now() + TIMEOUT;
+        while session.observe(&binding, TIMEOUT) != Ok(AdapterReadiness::ReadyIdle) {
+            assert!(
+                std::time::Instant::now() < idle_deadline,
+                "timed out waiting for ReadyIdle after replay-seeded active tool completed"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        let req2 = TurnRequest::new(&binding, "req-after-replay-tool").unwrap();
+        assert_eq!(
+            session.deliver(req2, "next", TIMEOUT),
+            TurnDeliveryOutcome::Accepted {
+                turn_id: Some("msg-after-replay-tool".to_owned()),
+            }
+        );
+        assert_eq!(server.recorder.prompt_count(), 2);
+
+        drop(session);
+        server.join();
+    }
+}
+
+#[test]
+fn resolved_allow_once_tool_in_progress_premature_end_turn_keeps_busy_until_completed() {
+    let release_tool_complete = Arc::new(Barrier::new(2));
+    let release_tool_complete_srv = Arc::clone(&release_tool_complete);
+
+    let (transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        let p1 = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "user_message_chunk",
+                "messageId": "turn-allow-premature",
+                "content": { "type": "text", "text": "run approved tool" }
+            }),
+            None,
+        );
+        // Send ONLY `session/request_permission` (no prior `tool_call` update).
+        s.send_permission_request(
+            json!("perm-bg-1"),
+            TEST_SESSION_ID,
+            "tc-perm-bg",
+            standard_permission_options(),
+        );
+
+        let reply = s.read_frame().expect("permission reply");
+        assert_eq!(reply["id"], json!("perm-bg-1"));
+        assert_eq!(reply["result"]["outcome"]["optionId"], "opt-allow-once");
+
+        // Approved tool begins executing via `ToolCallUpdate(in_progress)`, then server emits
+        // a premature `end_turn` while `tc-perm-bg` is still running!
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-perm-bg",
+                "status": "in_progress"
+            }),
+            None,
+        );
+        s.send_result(&p1["id"], json!({ "stopReason": "end_turn" }));
+
+        release_tool_complete_srv.wait();
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-perm-bg",
+                "status": "completed"
+            }),
+            None,
+        );
+
+        let p2 = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "user_message_chunk",
+                "messageId": "turn-after-perm-tool",
+                "content": { "type": "text", "text": "done" }
+            }),
+            None,
+        );
+        s.send_result(&p2["id"], json!({ "stopReason": "end_turn" }));
+        assert!(s.read_frame().is_none());
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let binding = session.binding().clone();
+    let turn1 = session
+        .start_turn(
+            TurnRequest::new(&binding, "req-allow-premature").unwrap(),
+            "run approved tool",
+        )
+        .unwrap();
+
+    let perm_req = session
+        .wait_for_pending_permission(TIMEOUT)
+        .expect("pending permission");
+    assert_eq!(perm_req.request_id, "perm-bg-1");
+    let mut pending = PendingPermission::new(perm_req.clone()).unwrap();
+    let resp = pending
+        .decide(&perm_req, PermissionDecision::AllowOnce)
+        .unwrap();
+    assert_eq!(
+        session.respond(resp, TIMEOUT),
+        TurnDeliveryOutcome::Accepted {
+            turn_id: Some("turn-allow-premature".to_owned()),
+        }
+    );
+
+    // Premature `end_turn` resolves the prompt RPC, yet `tc-perm-bg` is still `in_progress`.
+    assert_eq!(
+        session.wait_for_turn(&turn1, TIMEOUT),
+        TurnDeliveryOutcome::Accepted {
+            turn_id: Some("turn-allow-premature".to_owned()),
+        }
+    );
+    assert!(session.pending_permissions().is_empty());
+    assert!(session.pending_acp_permissions().is_empty());
+    assert_eq!(
+        session.observe(&binding, TIMEOUT),
+        Ok(AdapterReadiness::Busy)
+    );
+    assert!(
+        session
+            .deliver(
+                TurnRequest::new(&binding, "req-blocked-by-perm-tool").unwrap(),
+                "too early",
+                TIMEOUT,
+            )
+            .is_rejected()
+    );
+    assert_eq!(server.recorder.prompt_count(), 1);
+
+    // Completing `tc-perm-bg` restores `ReadyIdle` and admits the next turn!
+    release_tool_complete.wait();
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while session.observe(&binding, TIMEOUT) != Ok(AdapterReadiness::ReadyIdle) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for ReadyIdle after approved tool completed"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    let req2 = TurnRequest::new(&binding, "req-after-perm-tool").unwrap();
+    assert_eq!(
+        session.deliver(req2, "done", TIMEOUT),
+        TurnDeliveryOutcome::Accepted {
+            turn_id: Some("turn-after-perm-tool".to_owned()),
+        }
+    );
+    assert_eq!(server.recorder.prompt_count(), 2);
 
     drop(session);
     server.join();

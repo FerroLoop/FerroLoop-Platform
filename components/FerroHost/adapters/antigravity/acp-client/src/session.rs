@@ -11,15 +11,15 @@ use std::time::{Duration, Instant};
 use ferrohost_antigravity_acp_protocol::{
     AcpLaunchPosture, AcpOperationSupport, AcpPermissionRequest, AcpProtocolError,
     AcpSessionConfig, AcpSessionId, AcpSessionUpdate, AcpSessionUpdateKind, AcpStopReason,
-    AcpTurnTracker, AcpTurnUsage, ERR_AUTH_REQUIRED, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND,
-    ERR_SESSION_NOT_FOUND, IncomingMessage, InitializeResult, PendingAcpPermission, PromptResult,
-    RpcErrorObject, RpcId, SessionListResult, decode_incoming_line, decode_permission_request,
-    decode_prompt_result, decode_session_list_result, decode_session_load_result,
-    decode_session_new_result, decode_session_resume_result, decode_session_update,
-    decode_set_config_option_result, encode_initialize, encode_session_close, encode_session_list,
-    encode_session_load, encode_session_new, encode_session_prompt, encode_session_resume,
-    encode_set_config_option, encode_set_mode, prompt_meta_with_request_id,
-    verify_required_capabilities,
+    AcpToolCallStatus, AcpTurnTracker, AcpTurnUsage, ERR_AUTH_REQUIRED, ERR_INVALID_PARAMS,
+    ERR_METHOD_NOT_FOUND, ERR_SESSION_NOT_FOUND, IncomingMessage, InitializeResult,
+    PendingAcpPermission, PromptResult, RpcErrorObject, RpcId, SessionListResult,
+    decode_incoming_line, decode_permission_request, decode_prompt_result,
+    decode_session_list_result, decode_session_load_result, decode_session_new_result,
+    decode_session_resume_result, decode_session_update, decode_set_config_option_result,
+    encode_initialize, encode_session_close, encode_session_list, encode_session_load,
+    encode_session_new, encode_session_prompt, encode_session_resume, encode_set_config_option,
+    encode_set_mode, prompt_meta_with_request_id, verify_required_capabilities,
 };
 use ferrohost_contracts::interactive::{
     InteractiveOperation, PermissionRequest, Qualification, TurnRequest, exact_resume_id,
@@ -44,7 +44,7 @@ pub const ACP_CLIENT_NAME: &str = "ferrohost-antigravity-acp-client";
 pub const ACP_CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const MAX_COMPLETED_PROMPTS: usize = 64;
-const MAX_KNOWN_REQUESTS: usize = 1024;
+const MAX_TRACKED_TOOL_PROGRESS: usize = 4096;
 
 /// Mode used when reattaching to an existing persisted Antigravity ACP session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -88,9 +88,10 @@ impl ReconcileReplayLoader for StdioReconcileReplayLoader {
         session_id: &AcpSessionId,
         timeout: Duration,
     ) -> Result<Vec<AcpSessionUpdate>, AcpClientError> {
-        config.validate()?;
-        let transport = SupervisedStdioChild::spawn(config)?;
-        load_replay_over_transport(transport, config, session_id, timeout)
+        let sanitized = config.sanitized_for_read_only_replay();
+        sanitized.validate()?;
+        let transport = SupervisedStdioChild::spawn(&sanitized)?;
+        load_replay_over_transport(transport, &sanitized, session_id, timeout)
     }
 }
 
@@ -103,7 +104,8 @@ pub fn load_replay_over_transport(
     session_id: &AcpSessionId,
     timeout: Duration,
 ) -> Result<Vec<AcpSessionUpdate>, AcpClientError> {
-    config.validate()?;
+    let sanitized = config.sanitized_for_read_only_replay();
+    sanitized.validate()?;
     let deadline = make_deadline("reconcile_load", timeout)?;
     let conn = RawConnection::start(transport)?;
 
@@ -111,9 +113,9 @@ pub fn load_replay_over_transport(
     verify_required_capabilities(&init)?;
 
     conn.enable_replay_buffering();
-    let cwd = config.cwd_str()?;
+    let cwd = sanitized.cwd_str()?;
     let rpc_id = conn.allocate_rpc_id();
-    let frame = encode_session_load(rpc_id.clone(), session_id, cwd, &config.mcp_servers)?;
+    let frame = encode_session_load(rpc_id.clone(), session_id, cwd, &sanitized.mcp_servers)?;
     let result = conn.call_rpc_with_id(rpc_id, frame, "session/load", deadline)?;
     let load_res = decode_session_load_result(&result)?;
     if let Some(returned_id) = &load_res.session_id
@@ -175,6 +177,12 @@ pub(crate) struct TrackedPermission {
     pub(crate) acp_request: AcpPermissionRequest,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ToolProgressEntry {
+    status: AcpToolCallStatus,
+    progress_seq: u64,
+}
+
 pub(crate) struct SessionState {
     next_rpc_id: i64,
     pub(crate) binding: Option<AdapterIdentityBinding>,
@@ -184,10 +192,12 @@ pub(crate) struct SessionState {
     pub(crate) completed_prompts: HashMap<RpcId, PromptCompletion>,
     completed_prompt_order: VecDeque<RpcId>,
     pub(crate) timed_out_prompt_rpcs: HashSet<RpcId>,
-    pub(crate) known_requests: HashMap<String, Option<String>>,
-    known_request_order: VecDeque<String>,
     pub(crate) tracked_permissions: Vec<TrackedPermission>,
-    pub(crate) permission_progress_seq: u64,
+    tool_progress: HashMap<String, ToolProgressEntry>,
+    tool_progress_order: VecDeque<String>,
+    pub(crate) turn_completion_seq: u64,
+    pub(crate) turn_cancelled_seq: u64,
+    pub(crate) assistant_response_seq: u64,
     replay_buffer: Option<Vec<AcpSessionUpdate>>,
     replay_error: Option<AcpClientError>,
     pub(crate) reader_closed: bool,
@@ -205,10 +215,12 @@ impl SessionState {
             completed_prompts: HashMap::new(),
             completed_prompt_order: VecDeque::new(),
             timed_out_prompt_rpcs: HashSet::new(),
-            known_requests: HashMap::new(),
-            known_request_order: VecDeque::new(),
             tracked_permissions: Vec::new(),
-            permission_progress_seq: 0,
+            tool_progress: HashMap::new(),
+            tool_progress_order: VecDeque::new(),
+            turn_completion_seq: 0,
+            turn_cancelled_seq: 0,
+            assistant_response_seq: 0,
             replay_buffer: None,
             replay_error: None,
             reader_closed: false,
@@ -234,35 +246,67 @@ impl SessionState {
         self.completed_prompts.insert(rpc_id, completion);
     }
 
-    pub(crate) fn record_known_request(
-        &mut self,
-        request_id: &str,
-        observed_turn_id: Option<&str>,
-    ) {
-        if !self.known_requests.contains_key(request_id) {
-            while self.known_request_order.len() >= MAX_KNOWN_REQUESTS {
-                if let Some(evicted) = self.known_request_order.pop_front() {
-                    self.known_requests.remove(&evicted);
+    pub(crate) fn tool_progress_seq(&self, tool_call_id: &str) -> u64 {
+        self.tool_progress
+            .get(tool_call_id)
+            .map_or(0, |entry| entry.progress_seq)
+    }
+
+    /// Record that `tool_call_id` is now pending permission without counting as progress.
+    fn note_permission_tool_pending(&mut self, tool_call_id: &str) {
+        if let Some(entry) = self.tool_progress.get_mut(tool_call_id) {
+            entry.status = AcpToolCallStatus::Pending;
+            return;
+        }
+        while self.tool_progress_order.len() >= MAX_TRACKED_TOOL_PROGRESS {
+            if let Some(evicted) = self.tool_progress_order.pop_front() {
+                self.tool_progress.remove(&evicted);
+            }
+        }
+        self.tool_progress_order.push_back(tool_call_id.to_owned());
+        self.tool_progress.insert(
+            tool_call_id.to_owned(),
+            ToolProgressEntry {
+                status: AcpToolCallStatus::Pending,
+                progress_seq: 0,
+            },
+        );
+    }
+
+    /// Record an observed tool status transition for `tool_call_id`. Only a status change to a
+    /// non-`Pending` status advances that tool's progress sequence.
+    fn record_tool_status(&mut self, tool_call_id: &str, status: AcpToolCallStatus) {
+        let is_progress_status = status != AcpToolCallStatus::Pending;
+        if let Some(entry) = self.tool_progress.get_mut(tool_call_id) {
+            if entry.status != status {
+                entry.status = status;
+                if is_progress_status {
+                    entry.progress_seq = entry.progress_seq.wrapping_add(1);
                 }
             }
-            self.known_request_order.push_back(request_id.to_owned());
+            return;
         }
-        let slot = self
-            .known_requests
-            .entry(request_id.to_owned())
-            .or_insert(None);
-        if let Some(tid) = observed_turn_id {
-            *slot = Some(tid.to_owned());
+        while self.tool_progress_order.len() >= MAX_TRACKED_TOOL_PROGRESS {
+            if let Some(evicted) = self.tool_progress_order.pop_front() {
+                self.tool_progress.remove(&evicted);
+            }
         }
+        self.tool_progress_order.push_back(tool_call_id.to_owned());
+        self.tool_progress.insert(
+            tool_call_id.to_owned(),
+            ToolProgressEntry {
+                status,
+                progress_seq: u64::from(is_progress_status),
+            },
+        );
     }
 
-    pub(crate) fn remove_known_request(&mut self, request_id: &str) {
-        self.known_requests.remove(request_id);
-        self.known_request_order.retain(|id| id != request_id);
-    }
-
-    pub(crate) fn bump_permission_progress(&mut self) {
-        self.permission_progress_seq = self.permission_progress_seq.wrapping_add(1);
+    fn has_at_most_one_unresolved_permission(&self) -> bool {
+        self.tracked_permissions.is_empty()
+            && self
+                .tracker
+                .as_ref()
+                .is_none_or(|t| t.pending_permissions().len() <= 1)
     }
 
     fn apply_config_preserving_tier(&mut self, updated: AcpSessionConfig) {
@@ -609,9 +653,10 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                         }
                         if cancelled {
                             state.tracked_permissions.clear();
+                            state.turn_cancelled_seq = state.turn_cancelled_seq.wrapping_add(1);
+                        } else if state.has_at_most_one_unresolved_permission() {
+                            state.turn_completion_seq = state.turn_completion_seq.wrapping_add(1);
                         }
-                        state.bump_permission_progress();
-                        state.record_known_request(&request_id, observed_turn_id.as_deref());
                         state.record_completed_prompt(
                             id,
                             PromptCompletion::Accepted {
@@ -660,7 +705,6 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                     if let Some(tracker) = state.tracker.as_mut() {
                         let _ = tracker.on_prompt_error(&id);
                     }
-                    state.remove_known_request(&request_id);
                     state.record_completed_prompt(
                         id,
                         PromptCompletion::Rejected {
@@ -713,13 +757,6 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
 
                     if let Some(tracker) = state.tracker.as_mut() {
                         let _ = tracker.on_session_update(&update);
-                        if let Some(active) = tracker.active_prompt() {
-                            let req_id = active.request_id.clone();
-                            let obs_id = active.observed_turn_id.clone();
-                            if obs_id.is_some() {
-                                state.record_known_request(&req_id, obs_id.as_deref());
-                            }
-                        }
                     }
 
                     match &update.kind {
@@ -729,18 +766,20 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                         AcpSessionUpdateKind::CurrentModeUpdate { mode_id } => {
                             let _ = state.config.apply_current_mode(mode_id);
                         }
-                        AcpSessionUpdateKind::ToolCallUpdate(tcu)
-                            if tcu.status
-                                != Some(
-                                    ferrohost_antigravity_acp_protocol::AcpToolCallStatus::Pending,
-                                ) =>
-                        {
-                            state.bump_permission_progress();
+                        AcpSessionUpdateKind::ToolCall(tc) => {
+                            state.record_tool_status(&tc.tool_call_id, tc.status);
                         }
-                        AcpSessionUpdateKind::ToolCall(_)
-                        | AcpSessionUpdateKind::AgentMessageChunk { .. }
-                        | AcpSessionUpdateKind::AgentThoughtChunk { .. } => {
-                            state.bump_permission_progress();
+                        AcpSessionUpdateKind::ToolCallUpdate(tcu) => {
+                            if let Some(status) = tcu.status {
+                                state.record_tool_status(&tcu.tool_call_id, status);
+                            }
+                        }
+                        AcpSessionUpdateKind::AgentMessageChunk { .. }
+                        | AcpSessionUpdateKind::AgentThoughtChunk { .. }
+                            if state.has_at_most_one_unresolved_permission() =>
+                        {
+                            state.assistant_response_seq =
+                                state.assistant_response_seq.wrapping_add(1);
                         }
                         _ => {}
                     }
@@ -790,6 +829,7 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                 .is_ok()
             {
                 let tool_call_id = perm_req.tool_call.tool_call_id.clone();
+                state.note_permission_tool_pending(&tool_call_id);
                 state.tracked_permissions.push(TrackedPermission {
                     rpc_id: id,
                     tool_call_id,
@@ -800,7 +840,6 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                     },
                     acp_request: perm_req,
                 });
-                state.bump_permission_progress();
             }
         }
     }
@@ -961,19 +1000,21 @@ impl AcpSession {
             reconcile_loader: Arc::new(StdioReconcileReplayLoader::new()),
         };
 
-        // Apply launch posture mode when the server opened in a different mode:
-        // - `Plan`: de-escalate to `plan` (never escalates).
-        // - `Default`: if the server advertised a mode axis and opened elsewhere, de-escalate
-        //   to `default` (refuses silent escalation from `plan` to `default`).
-        // - `AcceptEdits`: switch to explicitly requested `accept-edits` if advertised.
-        // - `Bypass`: `--dangerously-skip-permissions` was passed on CLI; no post-open RPC.
-        if let Some(target_mode) = session.launch_config.posture.target_session_mode() {
-            let current = session
-                .config()
-                .mode
-                .as_ref()
-                .map(|m| m.current_value.clone());
-            let needs_change = match (session.launch_config.posture, current.as_deref()) {
+        session.apply_launch_posture(deadline)?;
+
+        Ok(session)
+    }
+
+    /// Enforce `launch_config.posture` after opening or resuming a session:
+    /// - `Plan`: de-escalate to `plan` (never escalates).
+    /// - `Default`: if the server advertised a mode axis and opened elsewhere, de-escalate
+    ///   to `default` (refuses silent escalation from `plan` to `default`).
+    /// - `AcceptEdits`: switch to explicitly requested `accept-edits` if advertised.
+    /// - `Bypass`: `--dangerously-skip-permissions` was passed on CLI; no post-open RPC.
+    fn apply_launch_posture(&self, deadline: Instant) -> Result<(), AcpClientError> {
+        if let Some(target_mode) = self.launch_config.posture.target_session_mode() {
+            let current = self.config().mode.as_ref().map(|m| m.current_value.clone());
+            let needs_change = match (self.launch_config.posture, current.as_deref()) {
                 (AcpLaunchPosture::Default, None) => false,
                 (_, cur) => cur != Some(target_mode),
             };
@@ -981,13 +1022,11 @@ impl AcpSession {
                 let remaining = deadline
                     .checked_duration_since(Instant::now())
                     .unwrap_or(Duration::ZERO);
-                let allow_escalation =
-                    session.launch_config.posture == AcpLaunchPosture::AcceptEdits;
-                session.set_mode(target_mode, allow_escalation, remaining)?;
+                let allow_escalation = self.launch_config.posture == AcpLaunchPosture::AcceptEdits;
+                self.set_mode(target_mode, allow_escalation, remaining)?;
             }
         }
-
-        Ok(session)
+        Ok(())
     }
 
     /// Spawn a supervised 1:1 ACP process and strictly reattach to the exact persisted session
@@ -1092,7 +1131,7 @@ impl AcpSession {
             replayed.as_deref(),
         );
 
-        Ok(Self {
+        let session = Self {
             conn,
             launch_config: config,
             binding,
@@ -1100,7 +1139,11 @@ impl AcpSession {
             initialize_result: init,
             operation_support,
             reconcile_loader: Arc::new(StdioReconcileReplayLoader::new()),
-        })
+        };
+
+        session.apply_launch_posture(deadline)?;
+
+        Ok(session)
     }
 
     /// Replace the read-only [`ReconcileReplayLoader`] used by
@@ -1282,11 +1325,13 @@ impl AcpSession {
                     reason: "ACP session is not initialized".to_owned(),
                 });
             };
-            if !tracker.can_accept_prompt(alive) {
+            if !tracker.can_accept_prompt(alive) || !guard.timed_out_prompt_rpcs.is_empty() {
                 let reason = if !alive {
                     "ACP session process has exited"
                 } else if tracker.unconfirmed_fence().is_some() {
                     "ACP session has an unresolved unconfirmed delivery fence"
+                } else if !guard.timed_out_prompt_rpcs.is_empty() {
+                    "ACP session still has a timed-out prompt awaiting server reply"
                 } else if !tracker.pending_permissions().is_empty() {
                     "ACP session has a pending permission request"
                 } else if !tracker.active_tools().is_empty() {
@@ -1319,7 +1364,6 @@ impl AcpSession {
                     reason: err.to_string(),
                 });
             }
-            guard.record_known_request(request.request_id(), None);
             (rpc_id, frame)
         };
 
@@ -1404,7 +1448,14 @@ impl AcpSession {
 
             let now = Instant::now();
             if now >= deadline {
-                guard.timed_out_prompt_rpcs.insert(handle.rpc_id.clone());
+                let was_active = guard
+                    .tracker
+                    .as_ref()
+                    .and_then(|t| t.active_prompt())
+                    .is_some_and(|a| a.rpc_id == handle.rpc_id);
+                if was_active {
+                    guard.timed_out_prompt_rpcs.insert(handle.rpc_id.clone());
+                }
                 if let Some(tracker) = guard.tracker.as_mut() {
                     let _ = tracker.on_transport_uncertainty(
                         handle.request_id.clone(),
