@@ -4179,3 +4179,322 @@ fn concurrent_config_mutations_serialize_and_reject_stale_thought_level() {
     drop(session);
     server.join();
 }
+
+#[test]
+fn set_mode_in_flight_mode_update_before_empty_reply_latches_mode_uncertain_and_blocks_escalation()
+{
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        let req = s.expect_method("session/set_mode");
+        assert_eq!(req["params"]["modeId"], "plan");
+        // An in-flight `current_mode_update("accept-edits")` arrives right before `{}` for
+        // `set_mode("plan")`. Ordering is ambiguous: the server may now be in `"plan"`, so the
+        // client MUST latch `mode_uncertain = true` and refuse a subsequent non-escalating
+        // `set_mode("default", false)` without sending a wire frame.
+        s.send_burst(&[
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": TEST_SESSION_ID,
+                    "update": {
+                        "sessionUpdate": "current_mode_update",
+                        "currentModeId": "accept-edits"
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": {}
+            }),
+        ]);
+        while s.read_frame().is_some() {}
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+
+    let first_err = session.set_mode("plan", false, TIMEOUT).unwrap_err();
+    assert!(
+        matches!(first_err, AcpClientError::Protocol(_)),
+        "mismatched effective mode after in-flight current_mode_update must error, got {first_err:?}"
+    );
+
+    let escalation_err = session.set_mode("default", false, TIMEOUT).unwrap_err();
+    assert!(
+        matches!(
+            escalation_err,
+            AcpClientError::PrivilegeEscalationRefused { ref from, ref to }
+                if from == "unknown" && to == "default"
+        ),
+        "mode_uncertain must block non-escalating set_mode(\"default\", false), got {escalation_err:?}"
+    );
+
+    drop(session);
+    let recorder = server.recorder.clone();
+    server.join();
+    let sent_modes: Vec<_> = recorder
+        .snapshot()
+        .frames
+        .iter()
+        .filter_map(|f| f["params"]["modeId"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(sent_modes, vec!["plan"]);
+}
+
+#[test]
+fn late_timed_out_set_mode_empty_reply_does_not_suppress_subsequent_in_order_set_mode() {
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        // First `set_mode("plan")` times out on the client; server holds its `{}` reply until
+        // the client sends the subsequent `set_mode("accept-edits")`.
+        let first = s.expect_method("session/set_mode");
+        assert_eq!(first["params"]["modeId"], "plan");
+
+        let second = s.expect_method("session/set_mode");
+        assert_eq!(second["params"]["modeId"], "accept-edits");
+
+        // Server sends BOTH bare `{}` replies in FIFO order.
+        s.send_burst(&[
+            json!({
+                "jsonrpc": "2.0",
+                "id": first["id"],
+                "result": {}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": second["id"],
+                "result": {}
+            }),
+        ]);
+
+        // Follow-up non-escalating downgrade confirms `mode_uncertain` was cleared by the
+        // in-order confirmation.
+        let third = s.expect_method("session/set_mode");
+        assert_eq!(third["params"]["modeId"], "default");
+        s.send_result(&third["id"], json!({}));
+
+        while s.read_frame().is_some() {}
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+
+    let first_err = session
+        .set_mode("plan", false, Duration::from_millis(30))
+        .unwrap_err();
+    assert!(
+        matches!(first_err, AcpClientError::Timeout { .. }),
+        "expected first set_mode to time out, got {first_err:?}"
+    );
+
+    let cfg = session
+        .set_mode("accept-edits", true, TIMEOUT)
+        .expect("late timed-out set_mode {{}} reply must not suppress subsequent in-order set_mode {{}} reply");
+    assert_eq!(
+        cfg.mode.as_ref().map(|m| m.current_value.as_str()),
+        Some("accept-edits")
+    );
+    assert_eq!(
+        session
+            .config()
+            .mode
+            .as_ref()
+            .map(|m| m.current_value.as_str()),
+        Some("accept-edits")
+    );
+
+    let downgraded = session.set_mode("default", false, TIMEOUT).unwrap();
+    assert_eq!(
+        downgraded.mode.as_ref().map(|m| m.current_value.as_str()),
+        Some("default")
+    );
+
+    drop(session);
+    server.join();
+}
+
+#[test]
+fn plan_posture_fails_when_server_sends_same_mode_config_option_update_before_empty_reply() {
+    // 1. `ConfigOptionUpdate` with unchanged mode (`default` == `default`) followed by `{}` for
+    //    `session/set_mode("plan")` MUST NOT let `set_mode` overwrite local mode to `plan`.
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        let req = s.expect_method("session/set_mode");
+        assert_eq!(req["params"]["modeId"], "plan");
+
+        // `carbon_config_options()` carries mode = "default" (same as initial session mode).
+        s.send_burst(&[
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": TEST_SESSION_ID,
+                    "update": {
+                        "sessionUpdate": "config_option_update",
+                        "configOptions": carbon_config_options()
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": {}
+            }),
+        ]);
+        while s.read_frame().is_some() {}
+    });
+
+    let mut cfg = launch_cfg();
+    cfg.posture = crate::AcpLaunchPosture::Plan;
+    let result = AcpSession::launch_with_transport(cfg, binding_seed(), transport, None, TIMEOUT);
+    let was_shutdown = server.control.was_shutdown();
+    assert!(
+        result.is_err(),
+        "Plan posture launch must fail when server pushes config_option_update(mode=default) + {{}}"
+    );
+    drop(result);
+    server.join();
+    assert!(was_shutdown, "failed Plan launch must tear down child");
+
+    // 2. Late `SetConfigOption` response carrying unchanged mode (`default`) followed by `{}`
+    //    for `session/set_mode("plan")` MUST ALSO fail `set_mode` and latch `mode_uncertain`.
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        let set_effort = s.expect_method("session/set_config_option");
+        let set_mode = s.expect_method("session/set_mode");
+        assert_eq!(set_mode["params"]["modeId"], "plan");
+
+        let mut updated = carbon_config_options();
+        updated[1]["currentValue"] = json!("high");
+        // Mode remains `"default"` in the `SetConfigOption` snapshot.
+        s.send_burst(&[
+            json!({
+                "jsonrpc": "2.0",
+                "id": set_effort["id"],
+                "result": { "configOptions": updated }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": set_mode["id"],
+                "result": {}
+            }),
+        ]);
+        while s.read_frame().is_some() {}
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let effort_err = session
+        .set_thought_level("high", Duration::from_millis(30))
+        .unwrap_err();
+    assert!(matches!(effort_err, AcpClientError::Timeout { .. }));
+
+    let mode_err = session.set_mode("plan", false, TIMEOUT).unwrap_err();
+    assert!(
+        matches!(mode_err, AcpClientError::Protocol(_)),
+        "late SetConfigOption(mode=default) + set_mode(plan) {{}} must fail, got {mode_err:?}"
+    );
+    let follow_up_err = session.set_mode("default", false, TIMEOUT).unwrap_err();
+    assert!(matches!(
+        follow_up_err,
+        AcpClientError::PrivilegeEscalationRefused { ref from, ref to }
+            if from == "unknown" && to == "default"
+    ));
+
+    drop(session);
+    server.join();
+}
+
+#[test]
+fn corrupt_bound_update_followed_by_session_not_found_returns_outcome_unknown_not_rejected() {
+    // 1. Corrupt bound `session/update` followed by `-32002` (`ERR_SESSION_NOT_FOUND`).
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        let p = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({"sessionUpdate":"tool_call","toolCallId":"T","status":"in_progress","messageId":" "}),
+            None,
+        );
+        s.send_error(&p["id"], ERR_SESSION_NOT_FOUND, "session not found");
+        while s.read_frame().is_some() {}
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let outcome = session.deliver(
+        TurnRequest::new(session.binding(), "req-corrupt-update-32002").unwrap(),
+        "hello",
+        TIMEOUT,
+    );
+    let observed = session.observe(session.binding(), TIMEOUT);
+    let next_attempt = session.deliver(
+        TurnRequest::new(session.binding(), "req-after-corrupt-update").unwrap(),
+        "follow-up",
+        TIMEOUT,
+    );
+    drop(session);
+    server.join();
+
+    assert!(
+        outcome.is_outcome_unknown() && !outcome.is_rejected(),
+        "corrupt bound session/update + -32002 must return OutcomeUnknown (NOT Rejected), got {outcome:?}"
+    );
+    assert_ne!(observed, Ok(AdapterReadiness::ReadyIdle));
+    assert_eq!(observed, Ok(AdapterReadiness::Unknown));
+    assert!(next_attempt.is_rejected());
+
+    // 2. Corrupt bound `session/request_permission` followed by `-32002`.
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        let p = s.expect_method("session/prompt");
+        s.send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": "perm-corrupt",
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": TEST_SESSION_ID,
+                "options": []
+            }
+        }));
+        s.send_error(&p["id"], ERR_SESSION_NOT_FOUND, "session not found");
+        while s.read_frame().is_some() {}
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let outcome = session.deliver(
+        TurnRequest::new(session.binding(), "req-corrupt-perm-32002").unwrap(),
+        "hello",
+        TIMEOUT,
+    );
+    let observed = session.observe(session.binding(), TIMEOUT);
+    drop(session);
+    server.join();
+
+    assert!(
+        outcome.is_outcome_unknown() && !outcome.is_rejected(),
+        "corrupt bound session/request_permission + -32002 must return OutcomeUnknown, got {outcome:?}"
+    );
+    assert_ne!(observed, Ok(AdapterReadiness::ReadyIdle));
+    assert_eq!(observed, Ok(AdapterReadiness::Unknown));
+}

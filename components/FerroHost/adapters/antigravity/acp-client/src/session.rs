@@ -488,7 +488,8 @@ pub(crate) enum PendingConfigRpc {
     SetConfigOption,
     SetMode {
         requested_mode: String,
-        mode_version_at_send: u64,
+        notification_mode_version_at_send: u64,
+        set_mode_seq: u64,
     },
 }
 
@@ -508,6 +509,9 @@ pub(crate) struct SessionState {
     pub(crate) config: AcpSessionConfig,
     pub(crate) config_version: u64,
     pub(crate) mode_version: u64,
+    pub(crate) notification_mode_version: u64,
+    next_set_mode_seq: u64,
+    last_completed_set_mode_seq: u64,
     pub(crate) mode_uncertain: bool,
     pending_rpcs: HashMap<RpcId, Option<RpcReply>>,
     pending_config_rpcs: HashMap<RpcId, PendingConfigRpc>,
@@ -538,6 +542,9 @@ impl SessionState {
             config: AcpSessionConfig::default(),
             config_version: 0,
             mode_version: 0,
+            notification_mode_version: 0,
+            next_set_mode_seq: 0,
+            last_completed_set_mode_seq: 0,
             mode_uncertain: false,
             pending_rpcs: HashMap::new(),
             pending_config_rpcs: HashMap::new(),
@@ -584,10 +591,24 @@ impl SessionState {
         self.pending_config_rpcs.remove(rpc_id)
     }
 
+    fn has_pending_set_mode(&self) -> bool {
+        self.pending_config_rpcs
+            .values()
+            .any(|kind| matches!(kind, PendingConfigRpc::SetMode { .. }))
+    }
+
     fn latch_protocol_integrity_fence(&mut self, reason: String) {
         self.protocol_integrity_fence = true;
         if self.protocol_integrity_reason.is_none() {
             self.protocol_integrity_reason = Some(reason);
+        }
+        if self
+            .tracker
+            .as_ref()
+            .and_then(|t| t.active_prompt())
+            .is_some()
+        {
+            self.active_prompt_saw_evidence = true;
         }
     }
 
@@ -964,6 +985,7 @@ impl RawConnection {
         guard.config = config;
         guard.config_version = guard.config_version.wrapping_add(1);
         guard.mode_version = guard.mode_version.wrapping_add(1);
+        guard.notification_mode_version = guard.notification_mode_version.wrapping_add(1);
         guard.mode_uncertain = false;
         cvar.notify_all();
     }
@@ -1122,10 +1144,12 @@ fn apply_config_rpc_response_in_receive_order(
                     .map(|m| m.current_value.clone());
                 state.apply_config_preserving_tier(decoded.config);
                 if next_mode.is_some() {
-                    if prev_mode != next_mode {
-                        state.mode_version = state.mode_version.wrapping_add(1);
-                    }
+                    state.mode_version = state.mode_version.wrapping_add(1);
+                    state.notification_mode_version =
+                        state.notification_mode_version.wrapping_add(1);
                     state.mode_uncertain = false;
+                } else if prev_mode != next_mode {
+                    state.mode_version = state.mode_version.wrapping_add(1);
                 }
                 if record_outcome {
                     state
@@ -1144,7 +1168,8 @@ fn apply_config_rpc_response_in_receive_order(
         },
         PendingConfigRpc::SetMode {
             requested_mode,
-            mode_version_at_send,
+            notification_mode_version_at_send,
+            set_mode_seq,
         } => {
             let Some(obj) = result.as_object() else {
                 state.mode_uncertain = true;
@@ -1174,6 +1199,12 @@ fn apply_config_rpc_response_in_receive_order(
                             .map(|m| m.current_value.clone());
                         state.apply_config_preserving_tier(decoded.config);
                         state.mode_version = state.mode_version.wrapping_add(1);
+                        if effective_mode.is_some() {
+                            state.notification_mode_version =
+                                state.notification_mode_version.wrapping_add(1);
+                        }
+                        state.last_completed_set_mode_seq =
+                            state.last_completed_set_mode_seq.max(set_mode_seq);
                         state.mode_uncertain = effective_mode.is_none();
                         if record_outcome {
                             state.config_rpc_outcomes.insert(
@@ -1198,14 +1229,21 @@ fn apply_config_rpc_response_in_receive_order(
                         }
                     }
                 }
-            } else if state.mode_version == mode_version_at_send {
-                // Server confirmed `requested_mode` via `{}` and no intervening server-pushed
-                // mode notification superseded it.
+            } else if state.notification_mode_version == notification_mode_version_at_send
+                && set_mode_seq > state.last_completed_set_mode_seq
+            {
+                // Server confirmed `requested_mode` via `{}` in order and no intervening
+                // server notification or explicit config snapshot superseded it. Do NOT bump
+                // `notification_mode_version` here so a late timed-out `{}` reply cannot
+                // suppress a subsequent in-order `set_mode` `{}` reply.
                 match state.config.apply_current_mode(&requested_mode) {
                     Ok(()) => {
                         state.config_version = state.config_version.wrapping_add(1);
                         state.mode_version = state.mode_version.wrapping_add(1);
-                        state.mode_uncertain = false;
+                        state.last_completed_set_mode_seq = set_mode_seq;
+                        if record_outcome || !state.has_pending_set_mode() {
+                            state.mode_uncertain = false;
+                        }
                         if record_outcome {
                             state.config_rpc_outcomes.insert(
                                 id.clone(),
@@ -1230,9 +1268,20 @@ fn apply_config_rpc_response_in_receive_order(
                     }
                 }
             } else {
-                // A server-authoritative `config_option_update` or `current_mode_update` arrived
-                // after we sent `session/set_mode`; keep that authoritative value intact.
-                let effective_mode = state.config.mode.as_ref().map(|m| m.current_value.clone());
+                // An intervening server notification (`current_mode_update` /
+                // `config_option_update`), explicit config snapshot, or newer `set_mode`
+                // arrived before this bare `{}` reply. If the current authoritative effective
+                // mode does not match `requested_mode`, ordering is ambiguous (the server may
+                // have applied `requested_mode` after emitting that update), so fail closed
+                // by latching `mode_uncertain = true`.
+                let effective_mode = if state.mode_uncertain {
+                    None
+                } else {
+                    state.config.mode.as_ref().map(|m| m.current_value.clone())
+                };
+                if effective_mode.as_deref() != Some(requested_mode.as_str()) {
+                    state.mode_uncertain = true;
+                }
                 if record_outcome {
                     state.config_rpc_outcomes.insert(
                         id.clone(),
@@ -1349,7 +1398,10 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
             if let Some(request_id) = active_req_id {
                 let saw_evidence = state.active_prompt_saw_evidence;
                 state.active_prompt_saw_evidence = false;
-                if is_pre_execution_prompt_error(error.code) && !saw_evidence {
+                if is_pre_execution_prompt_error(error.code)
+                    && !saw_evidence
+                    && !state.protocol_integrity_fence
+                {
                     if let Some(tracker) = state.tracker.as_mut() {
                         let _ = tracker.on_prompt_error(&id);
                     }
@@ -1430,15 +1482,19 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                                 state.config.mode.as_ref().map(|m| m.current_value.clone());
                             let next_mode = config.mode.as_ref().map(|m| m.current_value.clone());
                             state.apply_config_preserving_tier(config.clone());
-                            if prev_mode != next_mode {
+                            if next_mode.is_some() {
                                 state.mode_version = state.mode_version.wrapping_add(1);
-                            }
-                            if state.config.mode.is_some() {
+                                state.notification_mode_version =
+                                    state.notification_mode_version.wrapping_add(1);
                                 state.mode_uncertain = false;
+                            } else if prev_mode != next_mode {
+                                state.mode_version = state.mode_version.wrapping_add(1);
                             }
                         }
                         AcpSessionUpdateKind::CurrentModeUpdate { mode_id } => {
                             state.mode_version = state.mode_version.wrapping_add(1);
+                            state.notification_mode_version =
+                                state.notification_mode_version.wrapping_add(1);
                             if state.config.apply_current_mode(mode_id).is_ok() {
                                 state.config_version = state.config_version.wrapping_add(1);
                                 state.mode_uncertain = false;
@@ -2129,7 +2185,9 @@ impl AcpSession {
                 guard
                     .config
                     .validate_mode_transition(mode, allow_escalation)?;
-                let mode_version_at_send = guard.mode_version;
+                let notification_mode_version_at_send = guard.notification_mode_version;
+                guard.next_set_mode_seq = guard.next_set_mode_seq.wrapping_add(1);
+                let set_mode_seq = guard.next_set_mode_seq;
                 let rpc_id = guard.allocate_rpc_id();
                 let frame = encode_set_mode(rpc_id.clone(), &self.session_id, mode)?;
                 Ok((
@@ -2137,7 +2195,8 @@ impl AcpSession {
                     frame,
                     PendingConfigRpc::SetMode {
                         requested_mode: mode.to_owned(),
-                        mode_version_at_send,
+                        notification_mode_version_at_send,
+                        set_mode_seq,
                     },
                 ))
             })
