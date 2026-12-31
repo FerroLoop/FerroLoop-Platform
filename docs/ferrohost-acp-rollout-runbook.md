@@ -187,8 +187,10 @@ Why the allowlisted `env -i` environment and private `fl-host` are mandatory:
   vault metadata/key lookups, config/cache paths, temporary files, and the workspace store strictly
   inside `"$QUAL_DIR"`.
 - **`OLLAMA_HOST="disabled://off"`, `FL_LEMONADE_HOST="disabled"`, `FL_LEMONADE_PORT="disabled"`:**
-  Disables local inference engine discovery so Hub boot never contacts inherited `OLLAMA_HOST` /
-  `LEMONADE_*` endpoints or default loopback ports (`11434`, `8000`, `8097`, `13305`).
+  Disables Hub boot / local catalog probes against inherited `OLLAMA_HOST` / `FL_LEMONADE_*`
+  endpoints and default loopback ports `11434` / `13305`; calling `POST /api/v1/runtimes/probe`
+  with `{"target": "vendors"}` (rather than `GET /api/v1/runtimes/matrix`) is what avoids the
+  runtime matrix's default loopback engine probes (`11434`, `8000`, `8097`, `13305`).
 - **`FL_WIRE_TOKEN="$QUAL_PEER_TOKEN"`:** Supplies a distinct random Peer bearer identity so the
   disposable Hub immediately enforces `403 owner_required` checks without touching any ambient Wire
   token.

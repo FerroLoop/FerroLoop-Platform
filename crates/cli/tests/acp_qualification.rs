@@ -383,7 +383,12 @@ def main():
                         sys.stdout.flush()
                     os._exit(0)
                 if read_control().get("hold_permission_reply"):
-                    while not read_control().get("release_permission_reply"):
+                    hold_deadline = time.monotonic() + 30.0
+                    while (
+                        time.monotonic() < hold_deadline
+                        and os.path.exists(CONTROL_PATH)
+                        and not read_control().get("release_permission_reply")
+                    ):
                         time.sleep(0.015)
                 sid = pending_perm["session_id"]
                 tc_id = pending_perm["tool_call_id"]
@@ -3170,40 +3175,48 @@ fn acp_qualification_assignment_change_blocked_during_live_control() {
         },
     );
 
-    // Ensure the mock permission reply is always released even if an assertion unwinds.
+    // Ensure the mock permission reply is always released and the respond thread is joined
+    // before `fx` drops its TempDir, even if an assertion unwinds.
     struct ReleasePermissionOnDrop {
         control_file: PathBuf,
         session_uuid: &'static str,
+        respond_thread: Option<std::thread::JoinHandle<HttpResponse>>,
     }
     impl Drop for ReleasePermissionOnDrop {
         fn drop(&mut self) {
-            write_json_atomic(
-                &self.control_file,
-                &json!({
-                    "session_id": self.session_uuid,
-                    "prompt_mode": "normal",
-                    "hold_permission_reply": true,
-                    "release_permission_reply": true,
-                }),
-            );
+            let payload = json!({
+                "session_id": self.session_uuid,
+                "prompt_mode": "normal",
+                "hold_permission_reply": true,
+                "release_permission_reply": true,
+            });
+            if let Ok(bytes) = serde_json::to_vec(&payload) {
+                let tmp = self.control_file.with_extension("json.tmp");
+                if fs::write(&tmp, bytes).is_ok() {
+                    let _ = fs::rename(&tmp, &self.control_file);
+                }
+            }
+            if let Some(handle) = self.respond_thread.take() {
+                let _ = handle.join();
+            }
         }
     }
-    let _release_guard = ReleasePermissionOnDrop {
-        control_file: fx.control_file.clone(),
-        session_uuid,
-    };
 
     // 2. Spawn a thread responding to perm-1 (allow_once), acquiring with_owned_live_driver's
     //    shared RegistryAuthorityGuard and blocking inside AcpSession::respond awaiting mock
-    //    confirmation.
+    //    confirmation. Declared AFTER `fx` so `release_guard` drops BEFORE `fx` deletes TempDir.
     let respond_state = fx.state().clone();
     let respond_path = format!("{SESSIONS}/{hosted_id}/permissions/perm-1/respond");
-    let respond_thread = std::thread::spawn(move || {
-        let req = HttpRequest::new("POST", &respond_path)
-            .with_header("Authorization", format!("Bearer {OWNER_TOKEN}"))
-            .with_json_body(&json!({"decision": "allow_once"}));
-        handle_http_request(&respond_state, &req)
-    });
+    let mut release_guard = ReleasePermissionOnDrop {
+        control_file: fx.control_file.clone(),
+        session_uuid,
+        respond_thread: Some(std::thread::spawn(move || {
+            let req = HttpRequest::new("POST", &respond_path)
+                .with_header("Authorization", format!("Bearer {OWNER_TOKEN}"))
+                .with_json_body(&json!({"decision": "allow_once"}));
+            handle_http_request(&respond_state, &req)
+        })),
+    };
 
     // 3. Wait until the mock records receipt of the permission reply (proving the live control
     //    is actively holding the shared RegistryAuthorityGuard).
@@ -3306,7 +3319,10 @@ fn acp_qualification_assignment_change_blocked_during_live_control() {
         "hold_permission_reply": true,
         "release_permission_reply": true,
     }));
-    let respond_body = check(respond_thread.join().unwrap(), 200);
+    let respond_body = check(
+        release_guard.respond_thread.take().unwrap().join().unwrap(),
+        200,
+    );
     assert_eq!(respond_body["session_id"], hosted_id);
     assert_eq!(respond_body["permission_id"], "perm-1");
     assert_eq!(respond_body["outcome"], "confirmed");
