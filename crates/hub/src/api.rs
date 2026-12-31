@@ -12663,13 +12663,8 @@ fn handle_post_session_decommission(
             if let (DecommissionMode::Prepare, false, Some(prompt)) =
                 (mode, out.handshake_dispatched, out.prompt.as_ref())
             {
-                // A retired slot can address a new native conversation. Queue its handoff on
-                // that exact conversation so it stays bound to the current registration.
-                let queue_id = if retired_slot {
-                    &out.session_id
-                } else {
-                    &target.session_id
-                };
+                // Prepare can adopt a Native successor. Queue on the actual conversation.
+                let queue_id = &out.session_id;
                 if let Some((_, queue)) = state.try_enqueue_session_prompt(
                     queue_id,
                     Some(target.persona.clone()),

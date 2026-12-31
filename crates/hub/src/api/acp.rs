@@ -935,12 +935,14 @@ mod tests {
         assert!(history.get("in_flight_unconfirmed").is_none(), "{history}");
     }
 
-    fn retired_acp_with_native_route(native: &str) -> (tempfile::TempDir, HubState, String) {
+    fn retired_acp_with_native_route(
+        retired_vendor: &'static str,
+        native: &str,
+    ) -> (tempfile::TempDir, HubState, String) {
         use fl_core::agent::{AgentRole, RegisterAgentArgs};
         use fl_core::store::AgentRegistry;
 
-        let (home, state, factory) =
-            fixture_with_factory(FakeFactory::with_vendor(ANTIGRAVITY_VENDOR));
+        let (home, state, factory) = fixture_with_factory(FakeFactory::with_vendor(retired_vendor));
         let _ingress = WireIngress::start(&state).unwrap();
         check(
             request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
@@ -998,7 +1000,7 @@ mod tests {
     #[tokio::test]
     async fn retired_acp_does_not_shadow_a_registered_native_successor() {
         let native = "native-successor";
-        let (_home, state, hosted_id) = retired_acp_with_native_route(native);
+        let (_home, state, hosted_id) = retired_acp_with_native_route(ANTIGRAVITY_VENDOR, native);
         let lifecycle_path = format!("{SESSIONS}/{hosted_id}/decommission");
 
         let sessions = check(request(&state, "GET", SESSIONS, None), 200);
@@ -1105,13 +1107,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retired_acp_prepare_queues_on_unqualified_native_successor() {
+        let native = "native-successor";
+        for address in [native, "acp-test"] {
+            let (_home, state, hosted_id) =
+                retired_acp_with_native_route(ANTIGRAVITY_VENDOR, native);
+            let prepare = check(
+                request(
+                    &state,
+                    "POST",
+                    &format!("{SESSIONS}/{address}/decommission"),
+                    Some(json!({"mode": "prepare"})),
+                ),
+                200,
+            );
+
+            assert_eq!(prepare["session_id"], native);
+            assert_eq!(prepare["handshake_dispatched"], false);
+            assert!(state.session_queue(&hosted_id).is_empty(), "{address}");
+            let queue = state.session_queue(native);
+            let [handshake] = queue.as_slice() else {
+                panic!("expected one Native handshake for {address}");
+            };
+            assert_eq!(handshake.prompt, prepare["prompt"]);
+            let target = handshake.antigravity_target.as_ref().unwrap();
+            assert_eq!(target.session_id, native);
+            assert_eq!(target.persona.as_deref(), Some("acp-test"));
+            assert_eq!(
+                target
+                    .registration
+                    .as_ref()
+                    .unwrap()
+                    .route
+                    .session_identity()
+                    .map(|(_, id)| id),
+                Some(native),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn retired_acp_allows_cross_vendor_native_lifecycle() {
+        let native = "native-successor";
+        for (path, body, status) in [
+            (
+                "decommission",
+                json!({"mode": "prepare"}),
+                "decommissioning",
+            ),
+            (
+                "decommission",
+                json!({"mode": "teardown"}),
+                "decommissioned",
+            ),
+            (
+                "remodel",
+                json!({"mode": "prepare", "vendor": "grok", "hosted": false}),
+                "decommissioning",
+            ),
+        ] {
+            let (_home, state, hosted_id) = retired_acp_with_native_route("claude", native);
+            let retired =
+                lifecycle::get_hosted_session_record(&*state.open_store().unwrap(), &hosted_id)
+                    .unwrap()
+                    .unwrap();
+
+            check(
+                request(
+                    &state,
+                    "POST",
+                    &format!("{SESSIONS}/{hosted_id}/decommission"),
+                    Some(json!({"mode": "prepare"})),
+                ),
+                409,
+            );
+            let response = check(
+                request(
+                    &state,
+                    "POST",
+                    &format!("{SESSIONS}/{native}/{path}"),
+                    Some(body),
+                ),
+                200,
+            );
+            assert_eq!(response["session_id"], native);
+            assert_eq!(response["status"], status);
+
+            let store = state.open_store().unwrap();
+            assert_eq!(
+                lifecycle::get_hosted_session_record(&*store, &hosted_id).unwrap(),
+                Some(retired),
+            );
+            let successor = lifecycle::get_hosted_session_record(&*store, native)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                successor.session_protocol,
+                fl_core::SessionProtocolKind::Native
+            );
+            assert_eq!(successor.vendor, ANTIGRAVITY_VENDOR);
+            assert_eq!(successor.status, status);
+        }
+    }
+
+    #[tokio::test]
     async fn retired_acp_refuses_a_native_successor_in_another_personas_hosted_slot() {
         for (native, occupied) in [
             ("aaa-successor", "aaa-successor"),
             ("zzz-successor", "zzz-successor"),
             ("codex-other-test", "codex:other-test"),
         ] {
-            let (_home, state, hosted_id) = retired_acp_with_native_route(native);
+            let (_home, state, hosted_id) =
+                retired_acp_with_native_route(ANTIGRAVITY_VENDOR, native);
             let (retired, foreign) = {
                 let store = state.open_store().unwrap();
                 let retired = lifecycle::get_hosted_session_record(&*store, &hosted_id)
@@ -1199,7 +1306,8 @@ mod tests {
     #[tokio::test]
     async fn retired_acp_refuses_a_provisional_native_successor_alias() {
         let provisional = "agy:acp-test";
-        let (_home, state, hosted_id) = retired_acp_with_native_route(provisional);
+        let (_home, state, hosted_id) =
+            retired_acp_with_native_route(ANTIGRAVITY_VENDOR, provisional);
         let lifecycle_path = format!("{SESSIONS}/{hosted_id}/decommission");
         let retired =
             lifecycle::get_hosted_session_record(&*state.open_store().unwrap(), &hosted_id)
@@ -1245,7 +1353,7 @@ mod tests {
     #[tokio::test]
     async fn retired_acp_lifecycle_detects_a_successor_change_after_adoption() {
         let native = "native-successor";
-        let (_home, state, hosted_id) = retired_acp_with_native_route(native);
+        let (_home, state, hosted_id) = retired_acp_with_native_route(ANTIGRAVITY_VENDOR, native);
         let lifecycle_path = format!("{SESSIONS}/{hosted_id}/decommission");
         let prepare = json!({"mode": "prepare"});
         let first = check(

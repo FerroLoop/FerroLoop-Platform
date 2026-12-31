@@ -9983,7 +9983,12 @@ fn retired_acp_native_successor<S: AgentRegistry>(
     }
     let routes = env.route_files().load();
     Ok(routes.get(&record.persona).is_some_and(|entry| {
-        crate::discovery::native_successor_entry(entry, &record.vendor, &record.persona, id)
+        let vendor = if target.raw_id == record.session_id {
+            &record.vendor
+        } else {
+            entry.route.canonical_vendor()
+        };
+        crate::discovery::native_successor_entry(entry, vendor, &record.persona, id)
     }))
 }
 
