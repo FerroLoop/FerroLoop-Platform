@@ -9531,9 +9531,6 @@ fn handle_post_session_prompt(
     } else if let Some(persona) = qualified_antigravity_persona {
         let Some((session, routes)) =
             lookup_qualified_antigravity_session(&names, files, persona, !authority.is_owner())
-                .or_else(|| {
-                    crate::discovery::lookup_retired_acp_successor(&names, files, session_id.trim())
-                })
         else {
             cleanup_undelivered_attachments();
             return antigravity_hosted_missing_or_unverified_refusal(
@@ -10616,11 +10613,15 @@ fn lookup_qualified_antigravity_session(
     persona: &str,
     allow_external: bool,
 ) -> Option<(DiscoveredSessionSummary, RouteTable)> {
+    let hosted_id = format!("{ANTIGRAVITY_VENDOR}:{persona}");
+    if snap.retired_acp_ids.contains(&hosted_id) {
+        return crate::discovery::lookup_retired_acp_successor(snap, files, &hosted_id);
+    }
     let (session, routes) = lookup_one_saved_persona_route(snap, files, persona)?;
     let entry = routes.get(persona)?;
     let hosted = entry
         .registered_hosted_launch(persona)
-        .is_some_and(|(id, _)| id == format!("{ANTIGRAVITY_VENDOR}:{persona}"));
+        .is_some_and(|(id, _)| id == hosted_id);
     let external = allow_external
         && entry.explicit
         && entry.hosted_id.is_none()
@@ -10683,7 +10684,6 @@ fn antigravity_hosted_queue(
         })
     };
     let Some((session, routes)) = lookup_qualified_antigravity_session(snap, files, persona, false)
-        .or_else(|| crate::discovery::lookup_retired_acp_successor(snap, files, session_id))
     else {
         return unresolved();
     };
@@ -12395,7 +12395,7 @@ thread_local! {
 fn lifecycle_candidate(
     state: &HubState,
     session_id: &str,
-) -> Result<SessionTarget, LifecycleError> {
+) -> Result<(SessionTarget, bool), LifecycleError> {
     let snap = {
         let store = state.try_open_lifecycle_store()?;
         let saved = lifecycle::find_hosted_session(&*store, &[session_id])?;
@@ -12406,7 +12406,8 @@ fn lifecycle_candidate(
                 session_id,
                 record.session_id.clone(),
                 record,
-            );
+            )
+            .map(|target| (target, false));
         }
         // Unmanaged discovery must reuse this nonblocking read, never reopen through
         // the generic blocking discovery helper after another operation can take the store.
@@ -12417,7 +12418,8 @@ fn lifecycle_candidate(
                 session_id,
                 record.session_id.clone(),
                 record.clone(),
-            );
+            )
+            .map(|target| (target, false));
         }
         snapshot
     };
@@ -12427,9 +12429,11 @@ fn lifecycle_candidate(
             f();
         }
     });
+    let retired_slot = snap.retired_acp_ids.contains(session_id.trim());
     let discovered = resolve_lifecycle_session(state, &snap, session_id);
     let store = state.try_open_lifecycle_store()?;
-    SessionTarget::resolve(&*store, session_id, Some(discovered))
+    let target = SessionTarget::resolve(&*store, session_id, Some(discovered))?;
+    Ok((target, retired_slot))
 }
 
 pub(crate) fn owned_lifecycle_target<'a>(
@@ -12474,14 +12478,15 @@ fn resolve_lifecycle_session(
 }
 
 fn ensure_retired_acp_selection(
+    retired_slot: bool,
     selected: &SessionTarget,
     current: &SessionTarget,
 ) -> Result<(), LifecycleError> {
-    if selected
+    let selected_retired_record = selected
         .hosted
         .as_ref()
-        .is_some_and(lifecycle::is_retired_acp)
-        && selected.discovered_id != current.discovered_id
+        .is_some_and(lifecycle::is_retired_acp);
+    if (retired_slot || selected_retired_record) && selected.discovered_id != current.discovered_id
     {
         return Err(LifecycleError::Conflict(
             "lifecycle discovery changed during selection".into(),
@@ -12542,7 +12547,7 @@ fn handle_post_session_decommission(
         Err(e) => return lifecycle_error_response(&e),
     };
 
-    let target = match lifecycle_candidate(state, session_id) {
+    let (target, retired_slot) = match lifecycle_candidate(state, session_id) {
         Ok(target) => target,
         Err(e) => return lifecycle_error_response(&e),
     };
@@ -12582,7 +12587,7 @@ fn handle_post_session_decommission(
         let assignments = lifecycle::protect_hosted_launch(&store)?;
         let (store, target) =
             owned_lifecycle_target(state, store, &assignments, session_id, &persona)?;
-        ensure_retired_acp_selection(&selected, &target)?;
+        ensure_retired_acp_selection(retired_slot, &selected, &target)?;
         let discovered_id = target.discovered_id.clone();
         let (store, target, artifact_candidates) = if mode == DecommissionMode::Teardown {
             let snap = snapshot_discovery_store(&store);
@@ -12658,9 +12663,15 @@ fn handle_post_session_decommission(
             if let (DecommissionMode::Prepare, false, Some(prompt)) =
                 (mode, out.handshake_dispatched, out.prompt.as_ref())
             {
-                // No live route took the handshake: leave it on the session queue for the next idle turn.
+                // A retired slot can address a new native conversation. Queue its handoff on
+                // that exact conversation so it stays bound to the current registration.
+                let queue_id = if retired_slot {
+                    &out.session_id
+                } else {
+                    &target.session_id
+                };
                 if let Some((_, queue)) = state.try_enqueue_session_prompt(
-                    &target.session_id,
+                    queue_id,
                     Some(target.persona.clone()),
                     prompt.clone(),
                     prompt.clone(),
@@ -12671,12 +12682,12 @@ fn handle_post_session_decommission(
                         "session",
                         "queue_updated",
                         json!({
-                            "session_id": target.session_id, "persona": target.persona,
+                            "session_id": queue_id, "persona": target.persona,
                             "is_busy": true, "queue": queue,
                         }),
                     );
                 } else {
-                    note_handshake_queue_refusal(&mut data, &target.session_id);
+                    note_handshake_queue_refusal(&mut data, queue_id);
                 }
             }
             state.broadcast("sessions", "session.decommission", data.clone());
@@ -12734,7 +12745,7 @@ pub(crate) fn handle_post_session_remodel_with_env(
         Ok(payload) => payload,
         Err(e) => return HttpResponse::json(400, json!({ "error": e })),
     };
-    let target = match lifecycle_candidate(state, session_id) {
+    let (target, retired_slot) = match lifecycle_candidate(state, session_id) {
         Ok(target) => target,
         Err(e) => return lifecycle_error_response(&e),
     };
@@ -12759,7 +12770,7 @@ pub(crate) fn handle_post_session_remodel_with_env(
         let assignments = lifecycle::protect_hosted_launch(&store)?;
         let (store, target) =
             owned_lifecycle_target(state, store, &assignments, session_id, &persona)?;
-        ensure_retired_acp_selection(&selected, &target)?;
+        ensure_retired_acp_selection(retired_slot, &selected, &target)?;
         let mut observations = lifecycle::LaunchAuthObservations::new();
         let (store, target) = if let Some(auth_target) =
             lifecycle::remodel_auth_target(&*store, env, &target, &payload, caller)?
@@ -12772,7 +12783,7 @@ pub(crate) fn handle_post_session_remodel_with_env(
         } else {
             (store, target)
         };
-        ensure_retired_acp_selection(&selected, &target)?;
+        ensure_retired_acp_selection(retired_slot, &selected, &target)?;
         Ok(
             match run_remodel(
                 state,

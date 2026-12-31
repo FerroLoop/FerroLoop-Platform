@@ -9758,26 +9758,40 @@ impl SessionTarget {
         let persona_guess = disc_persona
             .map(|p| p.rsplit(':').next().unwrap_or(&p).to_ascii_lowercase())
             .unwrap_or(derived);
+        if validate_slug(&hosted_session_slug(raw)).is_ok()
+            && let Some(retired) = get_hosted_session_record(store, raw)?.filter(is_retired_acp)
+        {
+            // Resolve the requested slot before considering its successor. The discovered ID
+            // must never select a foreign owner, even when both IDs have the same state slug.
+            let slug = hosted_session_slug(&disc_id);
+            if disc_id != raw
+                && validate_slug(&slug).is_ok()
+                && store
+                    .get_state_by_key(&StateScope::Workspace, StateConcern::Runtime, &slug)?
+                    .is_some()
+            {
+                let successor = get_hosted_session_record(store, &disc_id)?.filter(|record| {
+                    record.session_protocol == SessionProtocolKind::Native
+                        && is_live_hosted(record)
+                        && record.vendor == retired.vendor
+                        && record.persona == retired.persona
+                });
+                return match successor {
+                    Some(record) => Self::from_hosted(store, raw, disc_id, record),
+                    None => Err(LifecycleError::Conflict(
+                        "native successor hosted slot is occupied".into(),
+                    )),
+                };
+            }
+            return Self::from_hosted(store, raw, disc_id, retired);
+        }
         // A `vendor:persona` id is exact: it never falls back to another vendor's record of the
         // same persona, so the bare persona is not offered as a lookup key for it.
         let mut keys = vec![raw, disc_id.as_str()];
         if split_vendor_id(raw).is_none() {
             keys.push(persona_guess.as_str());
         }
-        let mut hosted = find_hosted_session(store, &keys)?;
-        if let Some(retired) = hosted.as_ref().filter(|record| is_retired_acp(record))
-            && disc_id != retired.session_id
-            && validate_slug(&hosted_session_slug(&disc_id)).is_ok()
-            && let Some(successor) = get_hosted_session_record(store, &disc_id)?.filter(|record| {
-                record.session_protocol == SessionProtocolKind::Native
-                    && is_live_hosted(record)
-                    && record.vendor == retired.vendor
-                    && record.persona == retired.persona
-            })
-        {
-            hosted = Some(successor);
-        }
-        Ok(match hosted {
+        Ok(match find_hosted_session(store, &keys)? {
             Some(rec) => Self::from_hosted(store, raw, disc_id, rec)?,
             None => {
                 // Reject a guess no agent can have, before anything looks it up or acts on it.

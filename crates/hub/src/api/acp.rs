@@ -935,8 +935,7 @@ mod tests {
         assert!(history.get("in_flight_unconfirmed").is_none(), "{history}");
     }
 
-    #[tokio::test]
-    async fn retired_acp_does_not_shadow_a_registered_native_successor() {
+    fn retired_acp_with_native_route(native: &str) -> (tempfile::TempDir, HubState, String) {
         use fl_core::agent::{AgentRole, RegisterAgentArgs};
         use fl_core::store::AgentRegistry;
 
@@ -976,7 +975,11 @@ mod tests {
                 by: "owner".into(),
             })
             .unwrap();
-        let native = "native-successor";
+        save_native_successor_route(&state.route_files().primary(), native);
+        (home, state, hosted_id)
+    }
+
+    fn save_native_successor_route(path: &std::path::Path, native: &str) {
         let mut routes = RouteTable::default();
         routes.upsert_explicit(
             "acp-test",
@@ -989,7 +992,14 @@ mod tests {
             },
             crate::stamp::now(),
         );
-        routes.save(Some(&state.route_files().primary())).unwrap();
+        routes.save(Some(path)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn retired_acp_does_not_shadow_a_registered_native_successor() {
+        let native = "native-successor";
+        let (_home, state, hosted_id) = retired_acp_with_native_route(native);
+        let lifecycle_path = format!("{SESSIONS}/{hosted_id}/decommission");
 
         let sessions = check(request(&state, "GET", SESSIONS, None), 200);
         let rows = sessions["sessions"].as_array().unwrap();
@@ -1053,6 +1063,33 @@ mod tests {
             200,
         );
         assert_eq!(prepare["session_id"], native);
+        assert_eq!(prepare["handshake_dispatched"], false);
+        assert!(state.session_queue(&hosted_id).is_empty());
+        let native_queue = state.session_queue(native);
+        assert_eq!(native_queue.len(), 2);
+        assert_eq!(native_queue[0].id, prompt["prompt_id"]);
+        let handshake = &native_queue[1];
+        assert_eq!(handshake.session_id, native);
+        assert_eq!(handshake.prompt, prepare["prompt"]);
+        let binding = handshake.antigravity_target.as_ref().unwrap();
+        assert_eq!(binding.session_id, native);
+        assert_eq!(binding.persona.as_deref(), Some("acp-test"));
+        let registration = binding.registration.as_ref().unwrap();
+        assert_eq!(
+            registration.route.session_identity().map(|(_, id)| id),
+            Some(native),
+        );
+        let queue_after_prepare = check(
+            request(
+                &state,
+                "GET",
+                &format!("{SESSIONS}/{hosted_id}/queue"),
+                None,
+            ),
+            200,
+        );
+        assert_eq!(queue_after_prepare["session_id"], native);
+        assert_eq!(queue_after_prepare["queue"][1]["id"], handshake.id);
         assert!(state.acp_driver(&hosted_id).is_none());
         let teardown = check(
             request(
@@ -1065,6 +1102,131 @@ mod tests {
         );
         assert_eq!(teardown["session_id"], native);
         assert_eq!(teardown["unregistered"], true);
+    }
+
+    #[tokio::test]
+    async fn retired_acp_refuses_a_native_successor_in_another_personas_hosted_slot() {
+        for (native, occupied) in [
+            ("aaa-successor", "aaa-successor"),
+            ("zzz-successor", "zzz-successor"),
+            ("codex-other-test", "codex:other-test"),
+        ] {
+            let (_home, state, hosted_id) = retired_acp_with_native_route(native);
+            let (retired, foreign) = {
+                let store = state.open_store().unwrap();
+                let retired = lifecycle::get_hosted_session_record(&*store, &hosted_id)
+                    .unwrap()
+                    .unwrap();
+                let foreign = lifecycle::HostedSessionRecord {
+                    session_id: occupied.into(),
+                    persona: "other-test".into(),
+                    vendor: "codex".into(),
+                    session_protocol: fl_core::SessionProtocolKind::Native,
+                    status: lifecycle::STATUS_RUNNING.into(),
+                    acp_session_id: None,
+                    acp_generation: None,
+                    acp_profile_fingerprint: None,
+                    acp_assignment: None,
+                    tombstone_ids: Vec::new(),
+                    ..retired.clone()
+                };
+                lifecycle::persist_hosted_session(&*store, &foreign, "owner").unwrap();
+                let direct = lifecycle::SessionTarget::resolve(
+                    &*store,
+                    &hosted_id,
+                    Some((native.into(), Some("acp-test".into()))),
+                );
+                assert!(matches!(
+                    direct,
+                    Err(lifecycle::LifecycleError::Conflict(_))
+                ));
+                (retired, foreign)
+            };
+
+            state.mark_session_in_flight_released(native);
+            check(
+                request(
+                    &state,
+                    "POST",
+                    &format!("{SESSIONS}/{hosted_id}/prompt"),
+                    Some(json!({"prompt": "Do not enqueue on an occupied hosted slot"})),
+                ),
+                409,
+            );
+            assert!(state.session_queue(native).is_empty());
+
+            let lifecycle_path = format!("{SESSIONS}/{hosted_id}/decommission");
+            check(
+                request(
+                    &state,
+                    "POST",
+                    &lifecycle_path,
+                    Some(json!({"mode": "prepare"})),
+                ),
+                409,
+            );
+            let response = check(
+                request(
+                    &state,
+                    "POST",
+                    &lifecycle_path,
+                    Some(json!({"mode": "teardown"})),
+                ),
+                200,
+            );
+            assert_eq!(response["session_id"], hosted_id);
+            assert_eq!(response["unregistered"], false);
+
+            let store = state.open_store().unwrap();
+            assert_eq!(
+                lifecycle::get_hosted_session_record(&*store, &hosted_id).unwrap(),
+                Some(retired),
+            );
+            assert_eq!(
+                lifecycle::get_hosted_session_record(&*store, occupied).unwrap(),
+                Some(foreign),
+            );
+            if occupied != native {
+                assert!(
+                    lifecycle::get_hosted_session_record(&*store, native)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn retired_acp_lifecycle_detects_a_successor_change_after_adoption() {
+        let native = "native-successor";
+        let (_home, state, hosted_id) = retired_acp_with_native_route(native);
+        let lifecycle_path = format!("{SESSIONS}/{hosted_id}/decommission");
+        let prepare = json!({"mode": "prepare"});
+        let first = check(
+            request(&state, "POST", &lifecycle_path, Some(prepare.clone())),
+            200,
+        );
+        assert_eq!(first["session_id"], native);
+
+        let path = state.route_files().primary();
+        super::super::BEFORE_LIFECYCLE_ARTIFACT_READ.with_borrow_mut(|slot| {
+            *slot = Some(Box::new(move || {
+                save_native_successor_route(&path, "second-native-successor");
+            }));
+        });
+        let refused = check(request(&state, "POST", &lifecycle_path, Some(prepare)), 409);
+        assert_eq!(
+            refused["error"],
+            "lifecycle discovery changed during selection"
+        );
+        assert!(
+            lifecycle::get_hosted_session_record(
+                &*state.open_store().unwrap(),
+                "second-native-successor",
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
