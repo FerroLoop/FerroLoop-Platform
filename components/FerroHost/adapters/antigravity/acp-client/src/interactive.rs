@@ -2,7 +2,7 @@
 //! [`AcpSession`]: `SessionObserver`, `TurnDelivery`, `TurnReconciliation`, `TurnInterrupt`,
 //! and `PermissionResponder`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,8 @@ use ferrohost_contracts::{
 };
 
 use crate::session::{
-    AcpSession, PromptCompletion, SessionState, TransmittingPermission, VENDOR_ID,
+    AcpSession, ActivePermissionResponder, PromptCompletion, SessionState, TransmittingPermission,
+    VENDOR_ID,
 };
 
 struct CancelInProgressGuard {
@@ -36,7 +37,7 @@ impl Drop for CancelInProgressGuard {
 
 struct TransmittingPermissionGuard {
     state: Arc<(Mutex<SessionState>, Condvar)>,
-    full_line_written: Arc<AtomicBool>,
+    published_seq: Arc<AtomicU64>,
     active: bool,
 }
 
@@ -56,11 +57,27 @@ impl Drop for TransmittingPermissionGuard {
         if guard
             .transmitting_permission
             .as_ref()
-            .is_some_and(|tx| Arc::ptr_eq(&tx.full_line_written, &self.full_line_written))
+            .is_some_and(|tx| Arc::ptr_eq(&tx.published_seq, &self.published_seq))
         {
             guard.transmitting_permission = None;
             cvar.notify_all();
         }
+    }
+}
+
+struct ActivePermissionResponderGuard {
+    state: Arc<(Mutex<SessionState>, Condvar)>,
+    token: Arc<AtomicU64>,
+}
+
+impl Drop for ActivePermissionResponderGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .active_permission_responders
+            .retain(|entry| !Arc::ptr_eq(&entry.token, &self.token));
+        cvar.notify_all();
     }
 }
 
@@ -435,7 +452,15 @@ impl PermissionResponder for AcpSession {
         };
 
         let decision = response.decision();
-        let (frame, rpc_id, turn_id, cancelled_seq_before, full_line_written, mut tx_guard) = {
+        let (
+            frame,
+            rpc_id,
+            turn_id,
+            cancelled_seq_before,
+            published_seq,
+            mut tx_guard,
+            _active_responder_guard,
+        ) = {
             let (lock, _) = &*self.conn.state;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             if !self.conn.is_alive(&guard) {
@@ -496,6 +521,7 @@ impl PermissionResponder for AcpSession {
 
             let entry = &guard.tracked_permissions[pos];
             let rpc_id = entry.rpc_id.clone();
+            let request_id = entry.contract_request.request_id.clone();
             let tool_call_id = entry.tool_call_id.clone();
             let prompt_rpc_id = entry.prompt_rpc_id.clone();
             let turn_id = entry.contract_request.turn_id.clone();
@@ -508,23 +534,39 @@ impl PermissionResponder for AcpSession {
                 }
             };
             let cancelled_seq_before = guard.turn_cancelled_seq;
-            let full_line_written = Arc::new(AtomicBool::new(false));
+            let published_seq = Arc::new(AtomicU64::new(0));
+            // Reserve `(rpc_id, request_id)` for the entire lifetime of `respond()` so a late
+            // `PromptResult(cancelled)` + reused server ID cannot admit a replacement permission
+            // while this responder is still active.
+            guard
+                .active_permission_responders
+                .push(ActivePermissionResponder {
+                    token: Arc::clone(&published_seq),
+                    rpc_id: rpc_id.clone(),
+                    request_id,
+                });
+            let active_responder_guard = ActivePermissionResponderGuard {
+                state: Arc::clone(&self.conn.state),
+                token: Arc::clone(&published_seq),
+            };
             // Keep `tracked_permissions` untouched until the complete NDJSON line including `'\n'`
             // has been written so zero-byte write failures leave the live permission unconsumed,
             // while installing `transmitting_permission` so `reader_loop` can promote it
-            // immediately upon observing `full_line_written` even before `after_write()` runs.
+            // immediately upon observing `published_seq > 0` for frames received at or after that
+            // publication sequence even before `after_write()` runs.
             guard.transmitting_permission = Some(TransmittingPermission {
                 rpc_id: rpc_id.clone(),
                 tool_call_id,
                 prompt_rpc_id,
                 decision,
                 cancelled_seq_before,
-                full_line_written: Arc::clone(&full_line_written),
+                published_seq: Arc::clone(&published_seq),
                 settled_before_write: false,
+                ambiguous_collision: false,
             });
             let tx_guard = TransmittingPermissionGuard {
                 state: Arc::clone(&self.conn.state),
-                full_line_written: Arc::clone(&full_line_written),
+                published_seq: Arc::clone(&published_seq),
                 active: true,
             };
             (
@@ -532,8 +574,9 @@ impl PermissionResponder for AcpSession {
                 rpc_id,
                 turn_id,
                 cancelled_seq_before,
-                full_line_written,
+                published_seq,
                 tx_guard,
+                active_responder_guard,
             )
         };
 
@@ -542,17 +585,18 @@ impl PermissionResponder for AcpSession {
             &*self.conn.control,
             "session/request_permission",
             Some(deadline),
-            Some(&*full_line_written),
+            Some((&*self.conn.permission_publish_seq, &*published_seq)),
             || {
                 #[cfg(test)]
                 crate::session::test_hooks::maybe_pause_after_full_line_before_arm(
                     self.conn.conn_id,
                     &rpc_id,
                 );
-                let (lock, _) = &*self.conn.state;
+                let (lock, cvar) = &*self.conn.state;
                 let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                guard.promote_transmitting_permission_if_written();
+                guard.promote_transmitting_permission_if_written(None);
                 tx_guard.disarm();
+                cvar.notify_all();
             },
         );
         if let Err(err) = write_result {
@@ -562,7 +606,7 @@ impl PermissionResponder for AcpSession {
                 if guard
                     .transmitting_permission
                     .as_ref()
-                    .is_some_and(|tx| Arc::ptr_eq(&tx.full_line_written, &full_line_written))
+                    .is_some_and(|tx| Arc::ptr_eq(&tx.published_seq, &published_seq))
                 {
                     guard.transmitting_permission = None;
                     cvar.notify_all();
@@ -601,6 +645,14 @@ impl PermissionResponder for AcpSession {
                     return TurnDeliveryOutcome::OutcomeUnknown {
                         stage: "session/request_permission".to_owned(),
                         message: "active turn completed before permission decision was transmitted"
+                            .to_owned(),
+                    };
+                }
+                Some(in_flight) if in_flight.ambiguous_collision => {
+                    guard.in_flight_permissions.remove(&rpc_id);
+                    return TurnDeliveryOutcome::OutcomeUnknown {
+                        stage: "session/request_permission".to_owned(),
+                        message: "colliding permission request made decision progress ambiguous"
                             .to_owned(),
                     };
                 }

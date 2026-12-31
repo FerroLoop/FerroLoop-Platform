@@ -129,6 +129,13 @@ impl Drop for PipeWriter {
 // Fake process control + recorded traffic
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PublishWaitOutcome {
+    Published,
+    ShutDown,
+    TimedOut,
+}
+
 #[derive(Debug)]
 pub struct FakeProcessControl {
     alive: AtomicBool,
@@ -162,7 +169,7 @@ impl FakeProcessControl {
         &self,
         target: u64,
         timeout: Duration,
-    ) -> bool {
+    ) -> PublishWaitOutcome {
         let (lock, cvar) = &*self.published_permission_lines;
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let (guard, _) = cvar
@@ -170,7 +177,13 @@ impl FakeProcessControl {
                 state.0 < target && !state.1 && self.is_alive()
             })
             .unwrap_or_else(|e| e.into_inner());
-        guard.0 >= target
+        if guard.0 >= target {
+            PublishWaitOutcome::Published
+        } else if guard.1 || !self.is_alive() {
+            PublishWaitOutcome::ShutDown
+        } else {
+            PublishWaitOutcome::TimedOut
+        }
     }
 }
 
@@ -308,10 +321,20 @@ impl ServerConn {
         {
             self.seen_selected_permission_responses =
                 self.seen_selected_permission_responses.saturating_add(1);
-            let _ = self.control.wait_for_permission_line_published(
+            match self.control.wait_for_permission_line_published(
                 self.seen_selected_permission_responses,
                 Duration::from_secs(2),
-            );
+            ) {
+                PublishWaitOutcome::Published | PublishWaitOutcome::ShutDown => {}
+                PublishWaitOutcome::TimedOut => {
+                    panic!(
+                        "fake ACP server timed out waiting for permission response #{} to be \
+                         published by WriterLease (call `disable_permission_publish_sync()` when \
+                         testing ungated transports or held outer Write::write returns)",
+                        self.seen_selected_permission_responses
+                    );
+                }
+            }
         }
         Some(value)
     }
@@ -877,4 +900,38 @@ pub fn always_only_permission_options() -> Value {
         { "optionId": "opt-allow-always", "name": "Allow always", "kind": "allow_always" },
         { "optionId": "opt-deny-always", "name": "Reject always", "kind": "reject_always" }
     ])
+}
+
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_for_permission_line_published_reports_published_shutdown_and_timeout() {
+        let published = FakeProcessControl::new();
+        published.on_permission_full_line_published();
+        assert_eq!(
+            published.wait_for_permission_line_published(1, Duration::from_millis(50)),
+            PublishWaitOutcome::Published
+        );
+
+        let timed_out = FakeProcessControl::new();
+        assert_eq!(
+            timed_out.wait_for_permission_line_published(1, Duration::ZERO),
+            PublishWaitOutcome::TimedOut
+        );
+
+        let shut_down = FakeProcessControl::new();
+        shut_down.shutdown(Duration::ZERO);
+        assert_eq!(
+            shut_down.wait_for_permission_line_published(1, Duration::from_millis(50)),
+            PublishWaitOutcome::ShutDown
+        );
+
+        let exited = FakeProcessControl::new();
+        exited.mark_exited();
+        assert_eq!(
+            exited.wait_for_permission_line_published(1, Duration::from_millis(50)),
+            PublishWaitOutcome::ShutDown
+        );
+    }
 }
