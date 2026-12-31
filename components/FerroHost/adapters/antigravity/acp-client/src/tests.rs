@@ -7875,3 +7875,241 @@ fn resume_load_resets_per_turn_usage_across_replayed_user_turn_boundary() {
     drop(session);
     server.join();
 }
+
+#[test]
+fn same_turn_permission_request_id_reuse_latches_protocol_integrity_fence() {
+    let (end_turn_tx, end_turn_rx) = std::sync::mpsc::channel();
+    let (transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        let p1 = s.expect_method("session/prompt");
+        s.send_permission_request(
+            json!("perm-1"),
+            TEST_SESSION_ID,
+            "tool-A",
+            standard_permission_options(),
+        );
+        let reply = s.read_frame().expect("permission reply for tool-A");
+        assert_eq!(reply["id"], json!("perm-1"));
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-A",
+                "status": "completed"
+            }),
+            None,
+        );
+
+        // Reuse the exact same `request_id` on the SAME turn for a different tool call.
+        s.send_permission_request(
+            json!("perm-1"),
+            TEST_SESSION_ID,
+            "tool-B",
+            standard_permission_options(),
+        );
+        // Emit a deterministic marker frame after the duplicate permission so the test can
+        // synchronize on reader-thread processing while turn 1 is still active.
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 123,
+                "size": 1000
+            }),
+            None,
+        );
+        let _ = end_turn_rx.recv_timeout(TIMEOUT);
+        s.send_result(&p1["id"], json!({ "stopReason": "end_turn" }));
+        while s.read_frame().is_some() {}
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let h1 = session
+        .start_turn(
+            TurnRequest::new(session.binding(), "req-same-turn-1").unwrap(),
+            "turn 1",
+        )
+        .unwrap();
+
+    let req_a = session
+        .wait_for_pending_permission(TIMEOUT)
+        .expect("initial perm-1 for tool-A");
+    assert_eq!(req_a.request_id, "perm-1");
+    assert_eq!(
+        session.pending_interactive_permissions()[0].tool_call_id,
+        "tool-A"
+    );
+
+    let resp_a = PendingPermission::new(req_a.clone())
+        .unwrap()
+        .decide(&req_a, PermissionDecision::AllowOnce)
+        .unwrap();
+    assert!(
+        session.respond(resp_a, TIMEOUT).is_accepted(),
+        "tool-A permission must confirm cleanly"
+    );
+
+    // Wait until the reader has processed both the duplicate `perm-1` (`tool-B`) and the
+    // subsequent `usage_update` marker on the same FIFO stdout stream.
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while session.usage_snapshot().and_then(|u| u.used_tokens) != Some(123) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for post-duplicate marker frame"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    assert!(
+        session.pending_permissions().is_empty(),
+        "same-turn duplicate perm-1 (tool-B) must NOT be exposed as pending"
+    );
+    assert!(
+        session.pending_interactive_permissions().is_empty(),
+        "same-turn duplicate perm-1 (tool-B) must NOT be exposed as actionable"
+    );
+    assert_eq!(
+        session.observe(session.binding(), TIMEOUT),
+        Ok(AdapterReadiness::Unknown),
+        "protocol integrity fence must downgrade readiness to Unknown"
+    );
+
+    end_turn_tx.send(()).unwrap();
+    let _ = session.wait_for_turn(&h1, TIMEOUT);
+    assert_eq!(
+        session.observe(session.binding(), TIMEOUT),
+        Ok(AdapterReadiness::Unknown),
+        "protocol integrity fence must persist after turn completion"
+    );
+    let next = session.deliver(
+        TurnRequest::new(session.binding(), "req-after-dup-perm").unwrap(),
+        "follow-up",
+        TIMEOUT,
+    );
+    assert!(
+        matches!(
+            &next,
+            TurnDeliveryOutcome::Rejected { reason }
+                if reason.contains("protocol integrity")
+                    && reason.contains("duplicate session/request_permission key")
+        ),
+        "subsequent turn must be rejected due to protocol integrity fence, got {next:?}"
+    );
+
+    drop(session);
+    server.join();
+}
+
+#[test]
+fn later_turn_permission_request_id_reuse_is_actionable_and_completes_cleanly() {
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        // Turn 1: perm-1 for tool-A.
+        let p1 = s.expect_method("session/prompt");
+        s.send_permission_request(
+            json!("perm-1"),
+            TEST_SESSION_ID,
+            "tool-A",
+            standard_permission_options(),
+        );
+        let reply1 = s.read_frame().expect("permission reply for tool-A");
+        assert_eq!(reply1["id"], json!("perm-1"));
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-A",
+                "status": "completed"
+            }),
+            None,
+        );
+        s.send_result(&p1["id"], json!({ "stopReason": "end_turn" }));
+
+        // Turn 2: same request_id "perm-1", distinct turn_id, for tool-B.
+        let p2 = s.expect_method("session/prompt");
+        s.send_permission_request(
+            json!("perm-1"),
+            TEST_SESSION_ID,
+            "tool-B",
+            standard_permission_options(),
+        );
+        let reply2 = s.read_frame().expect("permission reply for tool-B");
+        assert_eq!(reply2["id"], json!("perm-1"));
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-B",
+                "status": "completed"
+            }),
+            None,
+        );
+        s.send_result(&p2["id"], json!({ "stopReason": "end_turn" }));
+        while s.read_frame().is_some() {}
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+
+    // Turn 1.
+    let h1 = session
+        .start_turn(
+            TurnRequest::new(session.binding(), "req-turn-1").unwrap(),
+            "turn 1",
+        )
+        .unwrap();
+    let req_a = session
+        .wait_for_pending_permission(TIMEOUT)
+        .expect("turn 1 perm-1");
+    assert_eq!(req_a.request_id, "perm-1");
+    assert_eq!(
+        session.pending_interactive_permissions()[0].tool_call_id,
+        "tool-A"
+    );
+    let resp_a = PendingPermission::new(req_a.clone())
+        .unwrap()
+        .decide(&req_a, PermissionDecision::AllowOnce)
+        .unwrap();
+    assert!(session.respond(resp_a, TIMEOUT).is_accepted());
+    assert!(session.wait_for_turn(&h1, TIMEOUT).is_accepted());
+
+    // Turn 2 with distinct turn_id reusing request_id = "perm-1".
+    let h2 = session
+        .start_turn(
+            TurnRequest::new(session.binding(), "req-turn-2").unwrap(),
+            "turn 2",
+        )
+        .unwrap();
+    let req_b = session
+        .wait_for_pending_permission(TIMEOUT)
+        .expect("turn 2 perm-1");
+    assert_eq!(req_b.request_id, "perm-1");
+    assert_ne!(req_b.turn_id, req_a.turn_id);
+    assert_eq!(
+        session.pending_interactive_permissions()[0].tool_call_id,
+        "tool-B"
+    );
+    let resp_b = PendingPermission::new(req_b.clone())
+        .unwrap()
+        .decide(&req_b, PermissionDecision::AllowOnce)
+        .unwrap();
+    assert!(
+        session.respond(resp_b, TIMEOUT).is_accepted(),
+        "tool-B permission on turn 2 must confirm cleanly"
+    );
+    assert!(session.wait_for_turn(&h2, TIMEOUT).is_accepted());
+    assert_eq!(
+        session.observe(session.binding(), TIMEOUT),
+        Ok(AdapterReadiness::ReadyIdle)
+    );
+
+    drop(session);
+    server.join();
+}

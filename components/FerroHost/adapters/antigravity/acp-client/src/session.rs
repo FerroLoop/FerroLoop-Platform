@@ -1,7 +1,7 @@
 //! Zero-deadlock reader/writer ACP session controller (`AcpSession`), strict `launch` /
 //! `resume` / `load` handshakes, live config updates, and pluggable read-only replay loader.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -49,6 +49,8 @@ pub const ACP_CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_COMPLETED_PROMPTS: usize = 64;
 const MAX_PENDING_CONFIG_RPCS: usize = 64;
 const MAX_PRE_BIND_UPDATES: usize = 1024;
+const MAX_RETAINED_COMPLETED_PERMISSION_TURNS: usize = 64;
+const MAX_PERMISSIONS_PER_TURN: usize = 4096;
 
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -661,6 +663,8 @@ pub(crate) struct SessionState {
     pub(crate) timed_out_prompt_rpcs: HashSet<RpcId>,
     pub(crate) tracked_permissions: Vec<TrackedPermission>,
     pub(crate) in_flight_permissions: HashMap<RpcId, InFlightPermissionResponse>,
+    seen_turn_permission_ids: BTreeMap<String, BTreeSet<String>>,
+    seen_turn_permission_order: VecDeque<String>,
     pub(crate) turn_cancelled_seq: u64,
     pub(crate) cancel_in_progress: usize,
     pub(crate) active_prompt_saw_evidence: bool,
@@ -707,6 +711,8 @@ impl SessionState {
             timed_out_prompt_rpcs: HashSet::new(),
             tracked_permissions: Vec::new(),
             in_flight_permissions: HashMap::new(),
+            seen_turn_permission_ids: BTreeMap::new(),
+            seen_turn_permission_order: VecDeque::new(),
             turn_cancelled_seq: 0,
             cancel_in_progress: 0,
             active_prompt_saw_evidence: false,
@@ -766,6 +772,42 @@ impl SessionState {
         self.pending_config_rpcs
             .values()
             .any(|kind| matches!(kind, PendingConfigRpc::SetMode { .. }))
+    }
+
+    fn record_seen_turn_permission(&mut self, turn_id: &str, request_id: &str) {
+        if !self.seen_turn_permission_ids.contains_key(turn_id) {
+            if self.seen_turn_permission_ids.len() >= MAX_RETAINED_COMPLETED_PERMISSION_TURNS
+                && let Some(tracker) = self.tracker.as_ref()
+            {
+                let mut excess = self
+                    .seen_turn_permission_ids
+                    .len()
+                    .saturating_sub(MAX_RETAINED_COMPLETED_PERMISSION_TURNS - 1);
+                let mut evict = Vec::new();
+                for candidate in &self.seen_turn_permission_order {
+                    if excess == 0 {
+                        break;
+                    }
+                    if !is_live_permission_turn(self, tracker, candidate) {
+                        evict.push(candidate.clone());
+                        excess -= 1;
+                    }
+                }
+                if !evict.is_empty() {
+                    for key in &evict {
+                        self.seen_turn_permission_ids.remove(key);
+                    }
+                    self.seen_turn_permission_order
+                        .retain(|candidate| !evict.contains(candidate));
+                }
+            }
+            self.seen_turn_permission_order
+                .push_back(turn_id.to_owned());
+        }
+        self.seen_turn_permission_ids
+            .entry(turn_id.to_owned())
+            .or_default()
+            .insert(request_id.to_owned());
     }
 
     fn latch_protocol_integrity_fence(&mut self, reason: String) {
@@ -2291,17 +2333,32 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
             let timed_out_sole_rpc = (state.timed_out_prompt_rpcs.len() == 1)
                 .then(|| state.timed_out_prompt_rpcs.iter().next().cloned())
                 .flatten();
-            let Some(tracker) = state.tracker.as_mut() else {
-                return;
+            let (prompt_rpc_id, has_active_prompt, turn_id) = {
+                let Some(tracker) = state.tracker.as_ref() else {
+                    return;
+                };
+                if perm_req.session_id != *tracker.session_id() {
+                    return;
+                }
+                let prompt_rpc_id = tracker
+                    .active_prompt()
+                    .map(|a| a.rpc_id.clone())
+                    .or(timed_out_sole_rpc);
+                let has_active_prompt = tracker.active_prompt().is_some();
+                let turn_id = tracker
+                    .active_prompt()
+                    .and_then(|a| a.observed_turn_id.clone())
+                    .or_else(|| tracker.active_prompt().map(|a| a.request_id.clone()))
+                    .or_else(|| {
+                        tracker.unconfirmed_fence().map(|f| {
+                            f.observed_turn_id
+                                .clone()
+                                .unwrap_or_else(|| f.request_id.clone())
+                        })
+                    })
+                    .unwrap_or_else(|| perm_req.tool_call.tool_call_id.clone());
+                (prompt_rpc_id, has_active_prompt, turn_id)
             };
-            if perm_req.session_id != *tracker.session_id() {
-                return;
-            }
-            let prompt_rpc_id = tracker
-                .active_prompt()
-                .map(|a| a.rpc_id.clone())
-                .or(timed_out_sole_rpc);
-            let has_active_prompt = tracker.active_prompt().is_some();
             let request_id_str = id.to_string();
             if !is_valid_contract_id(&request_id_str)
                 || state
@@ -2314,28 +2371,39 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                 ));
                 return;
             }
-            let turn_id = tracker
-                .active_prompt()
-                .and_then(|a| a.observed_turn_id.clone())
-                .or_else(|| tracker.active_prompt().map(|a| a.request_id.clone()))
-                .or_else(|| {
-                    tracker.unconfirmed_fence().map(|f| {
-                        f.observed_turn_id
-                            .clone()
-                            .unwrap_or_else(|| f.request_id.clone())
-                    })
-                })
-                .unwrap_or_else(|| perm_req.tool_call.tool_call_id.clone());
             if !is_valid_contract_id(&turn_id) {
                 state.latch_protocol_integrity_fence(
                     "invalid turn_id derived for session/request_permission".to_owned(),
                 );
                 return;
             }
-            if tracker
-                .on_permission_request(id.clone(), perm_req.clone())
-                .is_ok()
+            if state
+                .seen_turn_permission_ids
+                .get(&turn_id)
+                .is_some_and(|set| set.contains(&request_id_str))
             {
+                state.latch_protocol_integrity_fence(format!(
+                    "duplicate session/request_permission key ({turn_id}, {request_id_str}) within the same turn"
+                ));
+                return;
+            }
+            if state
+                .seen_turn_permission_ids
+                .get(&turn_id)
+                .is_some_and(|set| set.len() >= MAX_PERMISSIONS_PER_TURN)
+            {
+                state.latch_protocol_integrity_fence(format!(
+                    "session/request_permission limit ({MAX_PERMISSIONS_PER_TURN}) exceeded for turn `{turn_id}`"
+                ));
+                return;
+            }
+            let recorded_in_tracker = state.tracker.as_mut().is_some_and(|tracker| {
+                tracker
+                    .on_permission_request(id.clone(), perm_req.clone())
+                    .is_ok()
+            });
+            if recorded_in_tracker {
+                state.record_seen_turn_permission(&turn_id, &request_id_str);
                 if has_active_prompt {
                     state.active_prompt_saw_evidence = true;
                 }
@@ -2360,6 +2428,23 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
             }
         }
     }
+}
+
+fn is_live_permission_turn(state: &SessionState, tracker: &AcpTurnTracker, turn_id: &str) -> bool {
+    if let Some(active) = tracker.active_prompt()
+        && (active.observed_turn_id.as_deref() == Some(turn_id) || active.request_id == turn_id)
+    {
+        return true;
+    }
+    if let Some(fence) = tracker.unconfirmed_fence()
+        && (fence.observed_turn_id.as_deref() == Some(turn_id) || fence.request_id == turn_id)
+    {
+        return true;
+    }
+    state
+        .tracked_permissions
+        .iter()
+        .any(|entry| entry.contract_request.turn_id == turn_id)
 }
 
 fn status_confirms_permission_decision(

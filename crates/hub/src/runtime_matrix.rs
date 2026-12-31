@@ -1269,6 +1269,22 @@ impl ProbeGate {
     }
 }
 
+/// Vault path used by Hub probes.
+///
+/// When `home_override` is supplied, the path is strictly confined under that home directory
+/// and ignores ambient `FL_VAULT_PATH` so sandboxed hubs and qualification fixtures cannot leak
+/// secrets from the host environment.
+pub(crate) fn vault_path_for_home(home_override: Option<&Path>) -> PathBuf {
+    match home_override {
+        Some(home) => home
+            .join(".local")
+            .join("share")
+            .join("fl")
+            .join("vault.enc"),
+        None => resolve_vault_path(None),
+    }
+}
+
 /// Metadata of the vault's secrets, read without the master key: nothing is decrypted, so the
 /// key file is neither read nor created, and a missing vault file reads as empty. (`Vault::open`
 /// only needs a key to seal and open secret values.)
@@ -1279,14 +1295,7 @@ impl ProbeGate {
 pub(crate) fn vault_metadata(
     home_override: Option<&Path>,
 ) -> Result<Vec<VaultSecretMetadata>, String> {
-    let path = match home_override {
-        Some(home) => home
-            .join(".local")
-            .join("share")
-            .join("fl")
-            .join("vault.enc"),
-        None => resolve_vault_path(None),
-    };
+    let path = vault_path_for_home(home_override);
     Vault::open(path, [0u8; MASTER_KEY_LEN])
         .map(|v| v.list())
         .map_err(|e| e.to_string())

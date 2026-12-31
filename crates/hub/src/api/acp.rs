@@ -4574,4 +4574,196 @@ mod tests {
             "rejected pre-OutcomeUnknown Responder 3 must emit zero WS events"
         );
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unannounced_interrupted_permission_emits_no_request_or_resolution_events() {
+        use crate::ws::{
+            ACP_EVENT_PERMISSION_REQUESTED as REQ, ACP_EVENT_PERMISSION_RESOLVED as RES,
+        };
+
+        let (home, state, factory) = interactive_fixture(true, false);
+        *factory.allow_resume.lock().unwrap() = true;
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let id = format!("{}:acp-test", factory.vendor_id());
+        let driver = factory.latest_driver();
+        *driver.active_turn.lock().unwrap() = Some("turn-init-1".into());
+        driver
+            .interrupt_clears_permissions
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let path = format!("{SESSIONS}/{id}/permissions");
+        let resp = format!("{path}/perm-init-1/respond");
+        let interrupt = format!("{SESSIONS}/{id}/interrupt");
+
+        // Do NOT call GET /permissions first: perm-init-1 is still unannounced when POST reads it.
+        let mut ws = state.subscribe();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel();
+        let s = state.clone();
+        let p = resp.clone();
+        *driver.pending_read_gate.lock().unwrap() = Some((tx, wait));
+        let other =
+            std::thread::spawn(move || request(&s, "POST", &p, Some(json!({"decision":"deny"}))));
+        rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+
+        check(request(&state, "POST", &interrupt, None), 200);
+        assert!(driver.pending_permissions().is_empty());
+
+        go.send(()).unwrap();
+        let result = check(other.join().unwrap(), 200);
+        assert_eq!(result["outcome"], "cancelled_or_expired");
+        assert_eq!(
+            driver
+                .respond_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "interrupted unannounced permission must not dispatch driver.respond()"
+        );
+
+        let events: Vec<_> = std::iter::from_fn(|| ws.try_recv().ok())
+            .map(|frame| frame.event)
+            .collect();
+        assert!(
+            events.iter().any(|e| e == "session.interrupted"),
+            "expected session.interrupted event: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| e == REQ),
+            "unexpected permission_requested after interrupt: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| e == RES),
+            "unexpected permission_resolved after interrupt: {events:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolved_history_blocks_pre_resolution_responder_at_255_withdrawals() {
+        assert_pre_resolution_responder_blocked_after_withdrawals(255);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolved_history_eviction_watermark_blocks_pre_resolution_responder_at_256_withdrawals()
+     {
+        assert_pre_resolution_responder_blocked_after_withdrawals(256);
+    }
+
+    fn assert_pre_resolution_responder_blocked_after_withdrawals(count: usize) {
+        use crate::ws::{
+            ACP_EVENT_PERMISSION_REQUESTED as REQ, ACP_EVENT_PERMISSION_RESOLVED as RES,
+        };
+
+        let (home, state, factory) = interactive_fixture(true, false);
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let id = format!("{}:acp-test", factory.vendor_id());
+        let driver = factory.latest_driver();
+        let path = format!("{SESSIONS}/{id}/permissions");
+        let respond_path = format!("{path}/perm-init-1/respond");
+        let initial = driver.pending_permissions()[0].clone();
+        let mut perm_b = initial.clone();
+        perm_b.tool_call_id = "tool-B".into();
+        perm_b.request.turn_id = "later-turn".into();
+        perm_b.title = Some("Second tool".into());
+        let mut ws = state.subscribe();
+        check(request(&state, "GET", &path, None), 200);
+        assert_eq!(ws.try_recv().unwrap().event, REQ);
+
+        // Responder 2 captures start_epoch before A resolves, then waits while A resolves and
+        // `count` unrelated permissions are announced and withdrawn.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let r2_state = state.clone();
+        let r2_path = respond_path.clone();
+        let responder_2 = std::thread::spawn(move || {
+            let _guard = crate::acp_sessions::test_hooks::arm_pre_permission_lookup_gate(
+                entered_tx, release_rx,
+            );
+            request(
+                &r2_state,
+                "POST",
+                &r2_path,
+                Some(json!({"decision": "deny"})),
+            )
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("Responder 2 should capture start_epoch before A resolves");
+
+        let r1 = check(
+            request(
+                &state,
+                "POST",
+                &respond_path,
+                Some(json!({"decision": "allow_once"})),
+            ),
+            200,
+        );
+        assert_eq!(r1["outcome"], "confirmed");
+        let res_a = ws.try_recv().expect("RES(A)");
+        assert_eq!(res_a.event, RES);
+        assert_eq!(res_a.data["outcome"], "confirmed");
+
+        // Withdraw `count` unrelated permissions while the original HTTP request is waiting.
+        *driver.permissions.lock().unwrap() = (0..count)
+            .map(|n| {
+                let mut item = initial.clone();
+                item.request.request_id = format!("unrelated-{n}");
+                item.tool_call_id = format!("tool-{n}");
+                item
+            })
+            .collect();
+        check(request(&state, "GET", &path, None), 200);
+        driver.permissions.lock().unwrap().clear();
+        check(request(&state, "GET", &path, None), 200);
+
+        let mut ws = state.subscribe();
+        *driver.permissions.lock().unwrap() = vec![perm_b.clone()];
+        check(request(&state, "GET", &path, None), 200);
+        let req_b = ws.try_recv().expect("REQ(B)");
+        assert_eq!(req_b.event, REQ);
+        assert_eq!(req_b.data["permission"]["tool_call_id"], "tool-B");
+
+        driver
+            .respond_calls
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        release_tx.send(()).unwrap();
+        let r2 = check(responder_2.join().unwrap(), 200);
+        assert_eq!(
+            r2["outcome"],
+            "cancelled_or_expired",
+            "count={count} calls={} pending={}",
+            driver
+                .respond_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            driver.pending_permissions().len()
+        );
+        assert_eq!(
+            driver
+                .respond_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "pre-resolution Responder 2 must not call driver.respond() on B"
+        );
+        assert_eq!(driver.pending_permissions().len(), 1);
+        assert_eq!(driver.pending_permissions(), vec![perm_b]);
+        assert!(
+            ws.try_recv().is_err(),
+            "rejected pre-resolution Responder 2 must emit zero WS events"
+        );
+    }
 }

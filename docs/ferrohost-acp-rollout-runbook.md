@@ -61,6 +61,25 @@ allowlisted `env -i` environment (keep `PATH` minimal with `fl`, `agy`, and stan
 ```bash
 QUAL_HUB="http://127.0.0.1:18429"
 QUAL_DIR=$(mktemp -d /tmp/ferrohost-acp-qual.XXXXXX)
+QUAL_HOST_PID=""
+QUAL_HUB_PID=""
+
+cleanup_qual_launch() {
+  for pid in "$QUAL_HUB_PID" "$QUAL_HOST_PID"; do
+    if [ -n "$pid" ]; then
+      kill "$pid" 2>/dev/null || true
+    fi
+  done
+  for pid in "$QUAL_HUB_PID" "$QUAL_HOST_PID"; do
+    if [ -n "$pid" ]; then
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
+  if [ -n "$QUAL_DIR" ] && [ -d "$QUAL_DIR" ]; then
+    rm -rf "$QUAL_DIR"
+  fi
+}
+
 mkdir -p \
   "$QUAL_DIR/run" \
   "$QUAL_DIR/tmp" \
@@ -105,9 +124,12 @@ env -i \
   >"$QUAL_DIR/host.log" 2>&1 &
 QUAL_HOST_PID=$!
 
-# Wait for private fl-host readiness.
+# Wait for private fl-host readiness; abort and clean up ONLY this launch on failure.
 HOST_READY=0
 for _ in $(seq 1 50); do
+  if ! kill -0 "$QUAL_HOST_PID" 2>/dev/null; then
+    break
+  fi
   if env -i \
     PATH="$PATH" \
     HOME="$QUAL_DIR" \
@@ -119,7 +141,11 @@ for _ in $(seq 1 50); do
   fi
   sleep 0.1
 done
-test "$HOST_READY" -eq 1
+if [ "$HOST_READY" -ne 1 ] || ! kill -0 "$QUAL_HOST_PID" 2>/dev/null; then
+  cat "$QUAL_DIR/host.log" >&2 || true
+  cleanup_qual_launch
+  exit 1
+fi
 
 # 2. Start the disposable Hub with the same allowlisted `env -i` environment plus
 #    FL_WIRE_TOKEN="$QUAL_PEER_TOKEN" (distinct from Owner for 403 owner_required checks).
@@ -155,20 +181,55 @@ env -i \
   >"$QUAL_DIR/hub.log" 2>&1 &
 QUAL_HUB_PID=$!
 
-# Wait for disposable Hub readiness.
-HUB_READY=0
+# Confirm THIS launched Hub actually bound "$QUAL_HUB" BEFORE sending any HTTP or bearer
+# request (so a port collision exits immediately without touching a pre-existing Hub or
+# sending "$QUAL_OWNER_TOKEN" to another listener).
+HUB_BOUND=0
 for _ in $(seq 1 50); do
-  if curl -fsS "$QUAL_HUB/api/v1/health" >/dev/null 2>&1; then
-    HUB_READY=1
+  if ! kill -0 "$QUAL_HUB_PID" 2>/dev/null || ! kill -0 "$QUAL_HOST_PID" 2>/dev/null; then
+    break
+  fi
+  if grep -Fxq "ferroloop-hub listening on $QUAL_HUB" "$QUAL_DIR/hub.log" 2>/dev/null; then
+    HUB_BOUND=1
     break
   fi
   sleep 0.1
 done
-test "$HUB_READY" -eq 1
+if [ "$HUB_BOUND" -ne 1 ] \
+  || ! kill -0 "$QUAL_HUB_PID" 2>/dev/null \
+  || ! kill -0 "$QUAL_HOST_PID" 2>/dev/null; then
+  cat "$QUAL_DIR/hub.log" >&2 || true
+  cleanup_qual_launch
+  exit 1
+fi
+
+# Reconfirm the private fl-host is still healthy, then run the first authenticated check.
+if ! env -i \
+  PATH="$PATH" \
+  HOME="$QUAL_DIR" \
+  XDG_RUNTIME_DIR="$QUAL_DIR/run" \
+  FL_HOST_SOCK="$QUAL_DIR/run/host.sock" \
+  fl host status >/dev/null 2>&1; then
+  cat "$QUAL_DIR/host.log" >&2 || true
+  cleanup_qual_launch
+  exit 1
+fi
+
+if ! curl -fsS "$QUAL_HUB/api/v1/settings" \
+  -H "Authorization: Bearer $QUAL_OWNER_TOKEN" >/dev/null; then
+  cat "$QUAL_DIR/hub.log" >&2 || true
+  cleanup_qual_launch
+  exit 1
+fi
 ```
 
 Why the allowlisted `env -i` environment and private `fl-host` are mandatory:
 
+- **Bind-line readiness before any HTTP / bearer request:** Waiting for
+  `ferroloop-hub listening on $QUAL_HUB` in `"$QUAL_DIR/hub.log"` while verifying both
+  `$QUAL_HUB_PID` and `$QUAL_HOST_PID` remain alive guarantees that an occupied port fails fast
+  (printing `"$QUAL_DIR/hub.log"` and calling `cleanup_qual_launch`) without ever sending
+  `QUAL_OWNER_TOKEN` or any HTTP request to a pre-existing listener.
 - **Allowlisted `env -i` (no ambient inheritance):** Clears `FL_HUB_OWNER_TOKEN` (which otherwise
   overrides `--owner-token-file` in `crates/hub/src/auth.rs`), `FL_CONFIG`, `FL_STORE_BACKEND`,
   `TMUX`/`TMUX_TMPDIR`/`FL_WIRE_TMUX_BIN` (preventing boot pane reconciliation and lifecycle fences
@@ -251,9 +312,7 @@ and `"$QUAL_PEER_TOKEN"` for Peer `403` checks) before sign-off:
 When disposable qualification finishes, stop both background daemons and remove `"$QUAL_DIR"`:
 
 ```bash
-kill "$QUAL_HUB_PID" "$QUAL_HOST_PID" 2>/dev/null || true
-wait "$QUAL_HUB_PID" "$QUAL_HOST_PID" 2>/dev/null || true
-rm -rf "$QUAL_DIR"
+cleanup_qual_launch
 ```
 
 ---

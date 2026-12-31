@@ -586,6 +586,10 @@ fn handle_post_permission_respond<L: AcpDriverLookup + ?Sized>(
             ));
         }
 
+        if !in_flight_guard.ensure_announced() {
+            return None;
+        }
+
         let (outcome, detail) = match driver.respond(response, ACP_CONTROL_TIMEOUT) {
             TurnDeliveryOutcome::Accepted { .. } => {
                 in_flight_guard.finish(AcpPermissionResponseOutcome::Confirmed);

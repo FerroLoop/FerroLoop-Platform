@@ -44,6 +44,7 @@ struct LiveDriver {
     /// Exclusive per-`request_id` ownership for an active `driver.respond(...)` call.
     in_flight_permissions: BTreeMap<String, InteractivePendingPermission>,
     resolved_permissions: VecDeque<(u64, InteractivePendingPermission)>,
+    evicted_resolved_through_epoch: u64,
     permission_state_epoch: u64,
     needs_permission_resync: bool,
     last_broadcast_usage: Option<InteractiveUsageSnapshot>,
@@ -59,6 +60,7 @@ impl LiveDriver {
             announced_permissions: BTreeMap::new(),
             in_flight_permissions: BTreeMap::new(),
             resolved_permissions: VecDeque::new(),
+            evicted_resolved_through_epoch: 0,
             permission_state_epoch: 0,
             needs_permission_resync: false,
             last_broadcast_usage: None,
@@ -74,8 +76,11 @@ impl LiveDriver {
 
     fn record_resolved_permission(&mut self, permission: InteractivePendingPermission) -> u64 {
         let epoch = self.bump_permission_epoch();
-        if self.resolved_permissions.len() >= MAX_RESOLVED_PERMISSIONS_HISTORY {
-            self.resolved_permissions.pop_front();
+        if self.resolved_permissions.len() >= MAX_RESOLVED_PERMISSIONS_HISTORY
+            && let Some((evicted_epoch, _)) = self.resolved_permissions.pop_front()
+        {
+            self.evicted_resolved_through_epoch =
+                self.evicted_resolved_through_epoch.max(evicted_epoch);
         }
         self.resolved_permissions.push_back((epoch, permission));
         epoch
@@ -92,6 +97,9 @@ impl LiveDriver {
     }
 
     fn was_any_id_resolved_since(&self, request_id: &str, start_epoch: u64) -> bool {
+        if self.evicted_resolved_through_epoch > start_epoch {
+            return true;
+        }
         self.resolved_permissions.iter().any(|(epoch, resolved)| {
             *epoch > start_epoch && resolved.request.request_id == request_id
         })
@@ -127,6 +135,42 @@ pub(crate) struct AcpInFlightPermissionGuard {
 }
 
 impl AcpInFlightPermissionGuard {
+    /// Ensure this claimed permission incarnation has been announced to WS subscribers before
+    /// dispatching `driver.respond(...)`, atomically verifying under `acp_sessions.drivers` that
+    /// the driver is still live and non-closing.
+    pub(crate) fn ensure_announced(&self) -> bool {
+        let perm_id = self.permission.request.request_id.clone();
+        let mut drivers = self
+            .state
+            .acp_sessions
+            .drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = drivers.get_mut(&self.session_id) else {
+            return false;
+        };
+        if entry.closing || !Arc::ptr_eq(&entry.driver, &self.driver) {
+            return false;
+        }
+        if !entry.announced_permissions.contains_key(&perm_id) {
+            let epoch = entry.bump_permission_epoch();
+            entry.announced_permissions.insert(
+                perm_id,
+                AnnouncedPermission {
+                    permission: self.permission.clone(),
+                    explicitly_resolved_unknown: false,
+                    epoch,
+                },
+            );
+            crate::ws::broadcast_acp_permission_requested(
+                &self.state,
+                &self.session_id,
+                self.permission.clone(),
+            );
+        }
+        true
+    }
+
     pub(crate) fn finish(mut self, outcome: AcpPermissionResponseOutcome) {
         self.finished = true;
         #[cfg(test)]
@@ -550,23 +594,10 @@ impl HubState {
         if entry.was_any_id_resolved_since(&perm_id, start_epoch) {
             return BeginPermissionResponse::AlreadyResolvedOrSuperseded;
         }
-        match entry.announced_permissions.get(&perm_id) {
-            Some(announced) if announced.permission != permission => {
-                return BeginPermissionResponse::AlreadyResolvedOrSuperseded;
-            }
-            Some(_) => {}
-            None => {
-                let epoch = entry.bump_permission_epoch();
-                entry.announced_permissions.insert(
-                    perm_id.clone(),
-                    AnnouncedPermission {
-                        permission: permission.clone(),
-                        explicitly_resolved_unknown: false,
-                        epoch,
-                    },
-                );
-                crate::ws::broadcast_acp_permission_requested(self, session_id, permission.clone());
-            }
+        if let Some(announced) = entry.announced_permissions.get(&perm_id)
+            && announced.permission != permission
+        {
+            return BeginPermissionResponse::AlreadyResolvedOrSuperseded;
         }
         entry
             .in_flight_permissions

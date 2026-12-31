@@ -606,19 +606,16 @@ fn a_remodel_onto_an_api_vendor_without_its_key_changes_nothing() {
 
 #[test]
 fn the_host_probe_reads_vault_metadata_and_a_missing_vault_is_not_a_key() {
-    use fl_gate::{MASTER_KEY_LEN, SetSecretArgs, Vault, resolve_vault_path};
+    use fl_gate::{MASTER_KEY_LEN, SetSecretArgs, Vault};
     let home = TempDir::new().unwrap();
     let probe = HostKeyProbe;
     // An environment variable that is not set, and no vault file.
     let unset = "FL_HUBREG_NEVER_SET_API_KEY_9F3A";
     assert!(!probe.key_provisioned(Some(home.path()), Some(unset), Some("HUBREG_VAULT_KEY")));
-    assert!(
-        !resolve_vault_path(Some(home.path())).exists(),
-        "probing creates no vault"
-    );
+    let vault_path = crate::runtime_matrix::vault_path_for_home(Some(home.path()));
+    assert!(!vault_path.exists(), "probing creates no vault");
 
-    let mut vault =
-        Vault::open(resolve_vault_path(Some(home.path())), [7u8; MASTER_KEY_LEN]).unwrap();
+    let mut vault = Vault::open(vault_path, [7u8; MASTER_KEY_LEN]).unwrap();
     vault
         .set(SetSecretArgs {
             name: "HUBREG_VAULT_KEY".into(),
@@ -649,10 +646,10 @@ fn env_values_count_as_a_key_only_when_not_blank() {
 
 #[test]
 fn the_host_probe_does_not_count_an_expired_vault_secret() {
-    use fl_gate::{MASTER_KEY_LEN, SetSecretArgs, Vault, resolve_vault_path};
+    use fl_gate::{MASTER_KEY_LEN, SetSecretArgs, Vault};
     let home = TempDir::new().unwrap();
-    let mut vault =
-        Vault::open(resolve_vault_path(Some(home.path())), [7u8; MASTER_KEY_LEN]).unwrap();
+    let vault_path = crate::runtime_matrix::vault_path_for_home(Some(home.path()));
+    let mut vault = Vault::open(vault_path, [7u8; MASTER_KEY_LEN]).unwrap();
     for (name, ttl) in [
         ("HUBREG_EXPIRED_KEY", Some(0)),
         ("HUBREG_LEASED_KEY", Some(3_600)),
