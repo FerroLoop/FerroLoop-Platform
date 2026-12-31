@@ -1,5 +1,6 @@
 //! Versioned `/api/v1/*` JSON REST API and static `FerroDeck` asset / SPA serving (spec §2.3, §3).
 
+pub(crate) mod acp;
 pub(crate) mod native_menu;
 pub(crate) mod prompt_delivery;
 
@@ -1391,7 +1392,10 @@ fn handle_get_sessions(state: &HubState) -> HttpResponse {
     };
     let sessions =
         state.with_model_overrides(discover_sessions_impl(&snap, state.route_files(), true));
-    HttpResponse::json(200, json!({ "sessions": sessions }))
+    HttpResponse::json(
+        200,
+        json!({ "sessions": acp::sessions_view(state, sessions, &snap.acp_records) }),
+    )
 }
 
 fn handle_auth_pair(state: &HubState, req: &HttpRequest) -> HttpResponse {
@@ -6028,10 +6032,20 @@ fn handle_dynamic_api_routes(
                 if let Ok((vendor, persona)) = fl_wire::identity::parse_hosted_identity(&session_id)
                     && vendor == ANTIGRAVITY_VENDOR
                 {
-                    return antigravity_hosted_queue(state, &session_id, &persona);
+                    let names = state
+                        .open_store()
+                        .map(|store| snapshot_discovery_names(&store))
+                        .unwrap_or_default();
+                    if let Some(record) = acp::target(&names.acp_records, &session_id) {
+                        return acp::queue_view(state, record);
+                    }
+                    return antigravity_hosted_queue(state, &names, &session_id, &persona);
                 }
                 drain_ready_session_queues(state);
                 let snap = load_discovery_snapshot(state);
+                if let Some(record) = acp::target(&snap.acp_records, &session_id) {
+                    return acp::queue_view(state, record);
+                }
                 let home = state.config.home_override.as_deref();
                 let sessions = lookup_sessions(&snap, state.route_files());
                 let (resolved_id, persona) = resolve_session_target_in(&sessions, &session_id);
@@ -6158,6 +6172,16 @@ fn handle_dynamic_api_routes(
         let edit = segments.len() == 6 && matches!(method, "PATCH" | "PUT");
         let delete = segments.len() == 6 && method == "DELETE";
         let session_id = percent_decode(segments[3]);
+        if (send_now || edit || delete) && acp::is_managed_route(state, &session_id) {
+            // These verbs offer Native queue semantics. A managed item retains its
+            // original binding and Wire deduplication receipt until reconciliation.
+            let operation = if send_now {
+                "send_now"
+            } else {
+                "queue_mutation"
+            };
+            return acp::legacy_control_refused(operation);
+        }
         // A hosted alias can resolve to a successor between reads. Editing and
         // dispatch use the native ID. Deletion can also cancel an exact raw item.
         if (send_now || edit)
@@ -6525,6 +6549,13 @@ fn resolve_queued_prompt_target(
     requested: &str,
 ) -> (String, Option<String>, Option<String>) {
     let snap = load_discovery_snapshot(state);
+    if let Some(record) = acp::target(&snap.acp_records, requested) {
+        return (
+            record.session_id.clone(),
+            Some(record.persona.clone()),
+            None,
+        );
+    }
     let sessions = lookup_sessions(&snap, state.route_files());
     let (canonical, persona) = resolve_session_target_in(&sessions, requested);
     let legacy = exact_codex_legacy_queue_key(state, &sessions, &canonical);
@@ -8074,6 +8105,12 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
     };
     let home = state.config.home_override.as_deref();
     for session_id in keys {
+        if state.schedule_acp_queue_drain(&session_id)
+            || acp::target(&snap.acp_records, &session_id)
+                .is_some_and(|record| record.status != lifecycle::STATUS_DECOMMISSIONED)
+        {
+            continue;
+        }
         // Keep the discovered path across the dispatch: if the file disappears before
         // the post-send observation, it is unknown rather than a new empty transcript.
         let head = state.session_queue(&session_id).into_iter().next();
@@ -8591,6 +8628,12 @@ fn handle_post_queued_prompt_send_now(
     });
     let queued_item =
         state.find_queued_prompt(&canonical_id, raw_session_id, address_legacy, prompt_id);
+    if queued_item
+        .as_ref()
+        .is_some_and(|item| item.acp_binding.is_some())
+    {
+        return acp::legacy_control_refused("send_now");
+    }
     if let Some(refusal) = queued_prompt_refusal(authority, queued_item.as_ref()) {
         return refusal;
     }
@@ -8856,6 +8899,12 @@ fn handle_patch_queued_prompt(
     });
     let queued_item =
         state.find_queued_prompt(&canonical_id, raw_session_id, address_legacy, prompt_id);
+    if queued_item
+        .as_ref()
+        .is_some_and(|item| item.acp_binding.is_some())
+    {
+        return acp::legacy_control_refused("queue_mutation");
+    }
     if let Some(refusal) = queued_prompt_refusal(authority, queued_item.as_ref()) {
         return refusal;
     }
@@ -8936,6 +8985,12 @@ fn handle_delete_queued_prompt(
         state.find_queued_prompt(&canonical_id, raw_session_id, address_legacy, prompt_id);
     if raw_antigravity && queued_item.is_none() {
         return antigravity_queue_address_refusal(raw_session_id);
+    }
+    if queued_item
+        .as_ref()
+        .is_some_and(|item| item.acp_binding.is_some())
+    {
+        return acp::legacy_control_refused("queue_mutation");
     }
     if let Some(refusal) = queued_prompt_refusal(authority, queued_item.as_ref()) {
         return refusal;
@@ -9209,6 +9264,7 @@ fn handle_post_session_prompt(
     let intended_vendor = hosted_identity.as_ref().map(|(vendor, _)| vendor.clone());
     let files = state.route_files();
     let source = files.primary();
+    let managed_route = acp::is_managed_route(state, session_id);
     use fl_wire::vendor_adapter::{ClaudeRegistrationBinding, ClaudeRegistrationError};
     let refuse = |error: &dyn std::fmt::Display| {
         operator_prompt_refusal(
@@ -9219,7 +9275,9 @@ fn handle_post_session_prompt(
         )
     };
     let mut legacy_codex_persona = None;
-    let claude_binding = if authority.is_owner() {
+    let claude_binding = if managed_route {
+        None
+    } else if authority.is_owner() {
         let binding = match ClaudeRegistrationBinding::from_intent(source.clone(), session_id) {
             Ok(binding) => binding,
             Err(ClaudeRegistrationError::Source(_))
@@ -9257,6 +9315,24 @@ fn handle_post_session_prompt(
         .map(|_| codex_route::VENDOR_ID.to_owned())
         .or(intended_vendor);
 
+    let names = state
+        .open_store()
+        .map(|store| snapshot_discovery_names(&store))
+        .unwrap_or_default();
+    let acp_record = acp::target(&names.acp_records, session_id);
+    let acp_binding = if let Some(record) = acp_record {
+        if payload.send_now {
+            return acp::legacy_control_refused("send_now");
+        }
+        let Some(driver) = acp::active_driver(state, record) else {
+            return acp::unavailable(session_id);
+        };
+        Some(driver.binding())
+    } else if managed_route {
+        return acp::unavailable(session_id);
+    } else {
+        None
+    };
     let request_target = claude_binding
         .as_ref()
         .map(ClaudeRegistrationBinding::native_session)
@@ -9377,12 +9453,30 @@ fn handle_post_session_prompt(
 
     let sender_name = resolve_prompt_sender(authority, payload.by.as_deref());
 
+    if let (Some(record), Some(binding)) = (acp_record, acp_binding) {
+        let input = acp::prompt_input(
+            record,
+            prompt_text,
+            effective_body,
+            sender_name,
+            saved_attachments.clone(),
+        );
+        return match acp::enqueue_operator(state, record, &binding, input) {
+            Ok(Some((item, queue))) => {
+                let response = operator_prompt_queued(state, &item, &queue, None);
+                state.schedule_acp_queue_drain(&record.session_id);
+                response
+            }
+            Ok(None) => queue_unavailable(&record.session_id),
+            Err(error) => {
+                cleanup_undelivered_attachments();
+                direct_prompt_queue_refusal(&record.session_id, error)
+            }
+        };
+    }
+
     // Most prompts target a live route. Its identity needs agent ordering but not the
     // project's entire attempt history. Preserve the full lookup for unknown targets.
-    let names = state
-        .open_store()
-        .map(|store| snapshot_discovery_names(&store))
-        .unwrap_or_default();
     // Discovery indexes persona names, so retain the requested vendor through dispatch.
     // Codex hosted identities resolve directly with strict vendor isolation.
     let codex_hosted_identity = hosted_identity
@@ -10105,6 +10199,9 @@ fn handle_post_session_clear(
     // Reset target resolution reads saved metadata only. General discovery can probe
     // terminals, including an unsupported route that is about to refuse the request.
     let snap = load_discovery_snapshot(state);
+    if let Some(record) = acp::target(&snap.acp_records, session_id) {
+        return acp::reset_or_compact_refused(state, Some(record), false);
+    }
     let targets = crate::discovery::saved_reset_targets(&snap, state.route_files());
     let requested = session_id.trim();
     let Some((canonical_id, persona, route)) = targets.iter().find(|(id, persona, route)| {
@@ -10120,6 +10217,9 @@ fn handle_post_session_clear(
             }),
         );
     };
+    if route.is_hub_managed() {
+        return acp::reset_or_compact_refused(state, None, false);
+    }
     if let Err(refusal) = preflight_session_reset(route) {
         log_session_clear(
             authority.actor_name(),
@@ -10513,7 +10613,12 @@ fn antigravity_queue_address_refusal(session_id: &str) -> HttpResponse {
     )
 }
 
-fn antigravity_hosted_queue(state: &HubState, session_id: &str, persona: &str) -> HttpResponse {
+fn antigravity_hosted_queue(
+    state: &HubState,
+    snap: &DiscoveryStoreSnapshot,
+    session_id: &str,
+    persona: &str,
+) -> HttpResponse {
     // Prepare can leave a pending handshake under the raw alias with no running
     // registration. Show that exact queue for cancellation without draining it.
     let raw_queue = state.session_queue(session_id);
@@ -10532,10 +10637,8 @@ fn antigravity_hosted_queue(state: &HubState, session_id: &str, persona: &str) -
         );
     }
 
-    let snap = load_discovery_snapshot(state);
     let files = state.route_files();
-    let Some((session, routes)) =
-        lookup_qualified_antigravity_session(&snap, files, persona, false)
+    let Some((session, routes)) = lookup_qualified_antigravity_session(snap, files, persona, false)
     else {
         return antigravity_hosted_missing_or_unverified_refusal(state, files, session_id, persona);
     };
@@ -10549,7 +10652,7 @@ fn antigravity_hosted_queue(state: &HubState, session_id: &str, persona: &str) -
     let observation = transcript_observation_from_sessions(
         native,
         std::slice::from_ref(&session),
-        &snap,
+        snap,
         files.home_override,
         &mut TranscriptReads::default(),
     );
@@ -11193,6 +11296,9 @@ fn handle_post_session_interrupt(
     // Resolve the native ID and the registration from one snapshot. A second
     // persona lookup may already name a successor in the same Host slot.
     let snapshot = load_discovery_snapshot(state);
+    if let Some(record) = acp::target(&snapshot.acp_records, session_id) {
+        return acp::interrupt(state, record, reason, authority.actor_name());
+    }
     let (sessions, routes) = lookup_sessions_with_routes(&snapshot, state.route_files());
     let selected = discovered_session_target(&sessions, session_id.trim());
     let (canonical_id, persona) = resolve_session_target_in(&sessions, session_id);
@@ -11520,6 +11626,11 @@ pub(crate) fn handle_post_session_model_with(
     };
 
     let snap = load_discovery_snapshot(state);
+    if acp::target(&snap.acp_records, session_id).is_some()
+        || acp::is_managed_route(state, session_id)
+    {
+        return acp::legacy_control_refused("model");
+    }
     // Only `id`, `persona` and `adapter` are read, so skip model discovery.
     let sessions = lookup_sessions(&snap, state.route_files());
     let trimmed = session_id.trim();
@@ -11778,6 +11889,11 @@ fn handle_post_session_context_window(
     };
 
     let snap = load_discovery_snapshot(state);
+    if acp::target(&snap.acp_records, session_id).is_some()
+        || acp::is_managed_route(state, session_id)
+    {
+        return acp::legacy_control_refused("context_window");
+    }
     // Only `id`, `persona` and `adapter` are read, so skip model discovery.
     let sessions = lookup_sessions(&snap, state.route_files());
     let trimmed = session_id.trim();
@@ -11934,11 +12050,22 @@ fn handle_post_session_bulk_action(
 
     let snap = load_discovery_snapshot(state);
     let targets = if action == "compact" {
+        if let Some(record) = snap
+            .acp_records
+            .iter()
+            .find(|record| acp::active_driver(state, record).is_some())
+        {
+            return acp::reset_or_compact_refused(state, Some(record), true);
+        }
         crate::discovery::bulk_compact_targets(&snap, state.route_files())
     } else {
         // Clear/Reforge enumerate saved routes only; do not probe unsupported sessions
         // merely to discover that their reset cannot be confirmed.
-        crate::discovery::saved_reset_targets(&snap, state.route_files())
+        let saved = crate::discovery::saved_reset_targets(&snap, state.route_files());
+        if let Some((id, _, _)) = saved.iter().find(|(_, _, route)| route.is_hub_managed()) {
+            return acp::reset_or_compact_refused(state, acp::target(&snap.acp_records, id), false);
+        }
+        saved
             .into_iter()
             .map(|(id, persona, _)| (id, Some(persona), None))
             .collect()
@@ -12064,13 +12191,17 @@ fn handle_get_commands(state: &HubState) -> HttpResponse {
 }
 
 fn lifecycle_error_response(err: &LifecycleError) -> HttpResponse {
-    if let LifecycleError::PrerequisiteUnavailable { code, detail } = err {
-        return HttpResponse::json(
-            err.status(),
-            json!({ "error": err.to_string(), "code": code, "detail": detail }),
-        );
+    let fields = match err {
+        LifecycleError::PrerequisiteUnavailable { code, detail } => Some((code.as_str(), detail)),
+        LifecycleError::ProtocolConflict { code, detail } => Some((*code, detail)),
+        _ => None,
+    };
+    let mut body = json!({ "error": err.to_string() });
+    if let Some((code, detail)) = fields {
+        body["code"] = json!(code);
+        body["detail"] = json!(detail);
     }
-    HttpResponse::json(err.status(), json!({ "error": err.to_string() }))
+    HttpResponse::json(err.status(), body)
 }
 
 pub(crate) fn lifecycle_env(state: &HubState) -> LifecycleEnv<'_> {
@@ -12120,29 +12251,43 @@ fn handle_post_session_spin_up(
             json!({ "error": format!("only Owner authority may choose {what}") }),
         );
     }
-    if let Err(error) = payload.validate_request() {
-        return lifecycle_error_response(&error);
-    }
     let persona = payload.persona.clone();
-    match lifecycle::with_lifecycle_fence(&env, &persona, "spin-up", |env| {
-        let store = state.open_store().map_err(LifecycleError::from)?;
-        let caller = caller_of(authority);
-        let assignments = lifecycle::protect_hosted_launch(&store)?;
+    let result = if payload.session_protocol == fl_core::SessionProtocolKind::AcpV1Stdio {
         let scope_root = resolve_workspace_root(&state.config.repo_root);
-        let mut env = *env;
+        let mut env = env;
         env.spin_up_scope_root = Some(&scope_root);
-        if payload.context_window.is_none() {
-            payload.context_window = default_context_window_for(state, &payload);
-        }
-        lifecycle::spin_up_http_fenced(
-            store,
-            || state.reopen_registry_store(&assignments),
+        lifecycle::spin_up_acp_http(
+            state,
             &env,
             &payload,
             authority.actor_name(),
-            caller,
+            caller_of(authority),
         )
-    }) {
+    } else {
+        if let Err(error) = payload.validate_request() {
+            return lifecycle_error_response(&error);
+        }
+        lifecycle::with_lifecycle_fence(&env, &persona, "spin-up", |env| {
+            let store = state.open_store().map_err(LifecycleError::from)?;
+            let caller = caller_of(authority);
+            let assignments = lifecycle::protect_hosted_launch(&store)?;
+            let scope_root = resolve_workspace_root(&state.config.repo_root);
+            let mut env = *env;
+            env.spin_up_scope_root = Some(&scope_root);
+            if payload.context_window.is_none() {
+                payload.context_window = default_context_window_for(state, &payload);
+            }
+            lifecycle::spin_up_http_fenced(
+                store,
+                || state.reopen_registry_store(&assignments),
+                &env,
+                &payload,
+                authority.actor_name(),
+                caller,
+            )
+        })
+    };
+    match result {
         Ok(out) => {
             // A new run has its own model: drop what the operator chose for an earlier one.
             state.clear_session_model_override(&out.session_id);
@@ -12211,7 +12356,16 @@ fn lifecycle_candidate(
         }
         // Unmanaged discovery must reuse this nonblocking read, never reopen through
         // the generic blocking discovery helper after another operation can take the store.
-        snapshot_discovery_store(&store)
+        let snapshot = snapshot_discovery_store(&store);
+        if let Some(record) = acp::target(&snapshot.acp_records, session_id) {
+            return SessionTarget::from_hosted(
+                &*store,
+                session_id,
+                record.session_id.clone(),
+                record.clone(),
+            );
+        }
+        snapshot
     };
     #[cfg(test)]
     AFTER_LIFECYCLE_CANDIDATE_READ.with_borrow_mut(|hook| {
@@ -12304,6 +12458,27 @@ fn handle_post_session_decommission(
     let selected = target;
     let by = authority.actor_name();
     let env = lifecycle_env(state);
+    if let Some(record) = selected
+        .hosted
+        .as_ref()
+        .filter(|record| record.session_protocol == fl_core::SessionProtocolKind::AcpV1Stdio)
+    {
+        return match lifecycle::decommission_acp_http(
+            state,
+            &env,
+            record,
+            mode,
+            by,
+            caller_of(authority),
+        ) {
+            Ok(out) => {
+                let data = serde_json::to_value(&out).unwrap_or_default();
+                state.broadcast("sessions", "session.decommission", data.clone());
+                HttpResponse::json(200, data)
+            }
+            Err(error) => lifecycle_error_response(&error),
+        };
+    }
     match lifecycle::with_lifecycle_fence(&env, &persona, "decommission", |env| {
         #[cfg(test)]
         BEFORE_LIFECYCLE_ARTIFACT_READ.with_borrow_mut(|hook| {
@@ -12471,6 +12646,13 @@ pub(crate) fn handle_post_session_remodel_with_env(
         Ok(target) => target,
         Err(e) => return lifecycle_error_response(&e),
     };
+    if target
+        .hosted
+        .as_ref()
+        .is_some_and(|record| record.session_protocol == fl_core::SessionProtocolKind::AcpV1Stdio)
+    {
+        return acp::legacy_control_refused("remodel");
+    }
     let by = authority.actor_name();
     let persona = target.persona.clone();
     match lifecycle::with_lifecycle_fence(env, &persona, "remodel", |env| {
@@ -12771,32 +12953,36 @@ fn handle_post_hosted_session_restart(
         Err(e) => return lifecycle_error_response(&e),
     };
     let env = lifecycle_env(state);
-    let result = lifecycle::with_lifecycle_fence(&env, &selected.persona, "restart", |env| {
-        let store = state.open_store().map_err(LifecycleError::from)?;
-        let assignments = lifecycle::protect_hosted_launch(&store)?;
-        let current = lifecycle::find_hosted_session(&*store, &[id])?
-            .ok_or_else(|| LifecycleError::NotFound(format!("no hosted session `{id}`")))?;
-        if current.session_id != selected.session_id
-            || !current.persona.eq_ignore_ascii_case(&selected.persona)
-        {
-            return Err(LifecycleError::Conflict(
-                "restart target changed during selection".into(),
-            ));
-        }
-        let queue_watermark =
-            (current.vendor == "claude").then(|| state.queued_prompt_admission_watermark());
-        let out = lifecycle::restart_hosted_session_with_store(
-            store,
-            || state.reopen_registry_store(&assignments),
-            env,
-            &current.session_id,
-            authority.actor_name(),
-        )?;
-        if let Some(watermark) = queue_watermark {
-            state.invalidate_restarted_claude_prompts(&current.persona, watermark);
-        }
-        Ok(out)
-    });
+    let result = if selected.session_protocol == fl_core::SessionProtocolKind::AcpV1Stdio {
+        lifecycle::restart_acp_http(state, &env, &selected, authority.actor_name())
+    } else {
+        lifecycle::with_lifecycle_fence(&env, &selected.persona, "restart", |env| {
+            let store = state.open_store().map_err(LifecycleError::from)?;
+            let assignments = lifecycle::protect_hosted_launch(&store)?;
+            let current = lifecycle::find_hosted_session(&*store, &[id])?
+                .ok_or_else(|| LifecycleError::NotFound(format!("no hosted session `{id}`")))?;
+            if current.session_id != selected.session_id
+                || !current.persona.eq_ignore_ascii_case(&selected.persona)
+            {
+                return Err(LifecycleError::Conflict(
+                    "restart target changed during selection".into(),
+                ));
+            }
+            let queue_watermark =
+                (current.vendor == "claude").then(|| state.queued_prompt_admission_watermark());
+            let out = lifecycle::restart_hosted_session_with_store(
+                store,
+                || state.reopen_registry_store(&assignments),
+                env,
+                &current.session_id,
+                authority.actor_name(),
+            )?;
+            if let Some(watermark) = queue_watermark {
+                state.invalidate_restarted_claude_prompts(&current.persona, watermark);
+            }
+            Ok(out)
+        })
+    };
     match result {
         Ok(out) => {
             let data = serde_json::to_value(&out).unwrap_or_default();

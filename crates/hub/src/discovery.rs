@@ -286,6 +286,7 @@ pub struct DiscoveryStoreSnapshot {
     /// Hosted `vendor:persona` ids and native vendor ids of records whose status is
     /// `decommissioned`. Discovery skips a route that still names one of them.
     decommissioned_session_ids: BTreeSet<String>,
+    pub(crate) acp_records: Vec<crate::lifecycle::HostedSessionRecord>,
 }
 
 #[derive(Debug, Clone)]
@@ -757,7 +758,7 @@ fn snapshot_agent_name_sets(store: &AnyStore) -> (BTreeSet<String>, BTreeSet<Str
 pub fn snapshot_discovery_store(store: &AnyStore) -> DiscoveryStoreSnapshot {
     #[cfg(test)]
     cost_counters::bump(&cost_counters::STORE_SNAPSHOTS);
-    let (registered_names, retired_names) = snapshot_agent_name_sets(store);
+    let mut snapshot = snapshot_discovery_names(store);
     let mut attempts = Vec::new();
     if let Ok(projects) = store.list_projects() {
         for project in projects {
@@ -784,36 +785,14 @@ pub fn snapshot_discovery_store(store: &AnyStore) -> DiscoveryStoreSnapshot {
             }
         }
     }
-    DiscoveryStoreSnapshot {
-        registered_names,
-        retired_names,
-        attempts,
-        decommissioned_session_ids: decommissioned_session_ids(store),
-    }
+    snapshot.attempts = attempts;
+    snapshot
 }
 
-/// Native ids of hosted records that are still decommissioned.
-/// Persona-derived ids stored on an old record are left out, so a stale
-/// `vendor:persona` tombstone does not keep banning the name.
-fn decommissioned_session_ids(store: &AnyStore) -> BTreeSet<String> {
-    let Ok(records) = crate::lifecycle::list_hosted_sessions(store) else {
-        return BTreeSet::new();
-    };
-    records
-        .iter()
-        .flat_map(crate::lifecycle::record_native_ids)
-        .collect()
-}
-
-/// The route ordering needs agent names, but not attempt history.
+/// The route ordering needs agent names and hosted ownership, but not attempt history.
 pub(crate) fn snapshot_discovery_names(store: &AnyStore) -> DiscoveryStoreSnapshot {
-    let (registered_names, retired_names) = snapshot_agent_name_sets(store);
-    DiscoveryStoreSnapshot {
-        registered_names,
-        retired_names,
-        attempts: Vec::new(),
-        decommissioned_session_ids: decommissioned_session_ids(store),
-    }
+    let hosted = crate::lifecycle::list_hosted_sessions(store).unwrap_or_default();
+    snapshot_discovery_names_with_records(store, &hosted)
 }
 
 pub(crate) fn snapshot_discovery_names_with_records(
@@ -828,6 +807,11 @@ pub(crate) fn snapshot_discovery_names_with_records(
         decommissioned_session_ids: hosted
             .iter()
             .flat_map(crate::lifecycle::record_native_ids)
+            .collect(),
+        acp_records: hosted
+            .iter()
+            .filter(|record| record.session_protocol == fl_core::SessionProtocolKind::AcpV1Stdio)
+            .cloned()
             .collect(),
     }
 }
@@ -1129,6 +1113,7 @@ fn route_session_id(persona: &str, route: &VendorRoute) -> String {
             vendor, session_id, ..
         } if session_id.is_empty() => format!("{vendor}-{persona}"),
         VendorRoute::HostCli { session_id, .. } => session_id.clone(),
+        VendorRoute::HubManaged { hosted_id, .. } => hosted_id.clone(),
         VendorRoute::Webhook { .. } => format!("webhook-{persona}"),
     }
 }
@@ -1330,6 +1315,7 @@ fn discover_sessions_from_routes(
                     tpath,
                 )
             }
+            VendorRoute::HubManaged { vendor, .. } => (vendor.as_str(), None, None),
             VendorRoute::Webhook { socket_path } => {
                 ("webhook", Some(socket_path.display().to_string()), None)
             }
@@ -1338,7 +1324,12 @@ fn discover_sessions_from_routes(
         if seen_ids.insert(raw_id.clone()) {
             out.push(DiscoveredSessionSummary {
                 id: raw_id,
-                source: "route".to_string(),
+                source: if entry.route.is_hub_managed() {
+                    "hub_managed"
+                } else {
+                    "route"
+                }
+                .into(),
                 adapter: adapter.to_string(),
                 persona: Some(persona.clone()),
                 hosted_launch: entry.registered_hosted_launch(persona).map(
@@ -10405,6 +10396,7 @@ not json
         let path = home.join(".cache").join("agent-bus").join("routes.json");
         routes.save(Some(&path)).unwrap();
         let snap = DiscoveryStoreSnapshot {
+            acp_records: Vec::new(),
             registered_names: BTreeSet::new(),
             retired_names: BTreeSet::new(),
             attempts: Vec::new(),
@@ -10476,6 +10468,7 @@ not json
         )
         .unwrap();
         let snap = DiscoveryStoreSnapshot {
+            acp_records: Vec::new(),
             registered_names: BTreeSet::from(["registered".into()]),
             retired_names: BTreeSet::from(["retired-passive".into(), "retired-explicit".into()]),
             decommissioned_session_ids: BTreeSet::from(["snapshot-thread".into()]),
@@ -10521,6 +10514,7 @@ not json
         let path = home.join(".cache").join("agent-bus").join("routes.json");
         routes.save(Some(&path)).unwrap();
         let snap = DiscoveryStoreSnapshot {
+            acp_records: Vec::new(),
             registered_names: BTreeSet::from(["fiona".to_string(), "mira".to_string()]),
             retired_names: BTreeSet::from(["fiona".to_string(), "mira".to_string()]),
             attempts: Vec::new(),
@@ -10559,6 +10553,7 @@ not json
         let path = home.join(".cache").join("agent-bus").join("routes.json");
         routes.save(Some(&path)).unwrap();
         let snap = DiscoveryStoreSnapshot {
+            acp_records: Vec::new(),
             registered_names: BTreeSet::new(),
             retired_names: BTreeSet::new(),
             attempts: Vec::new(),
@@ -10603,6 +10598,7 @@ not json
         let path = home.join(".cache").join("agent-bus").join("routes.json");
         routes.save(Some(&path)).unwrap();
         let snap = DiscoveryStoreSnapshot {
+            acp_records: Vec::new(),
             registered_names: BTreeSet::new(),
             retired_names: BTreeSet::new(),
             attempts: Vec::new(),
@@ -10799,6 +10795,7 @@ not json
     fn attempt_rows_carry_no_model_fields() {
         let tmp = TempDir::new().unwrap();
         let snap = DiscoveryStoreSnapshot {
+            acp_records: Vec::new(),
             registered_names: BTreeSet::new(),
             retired_names: BTreeSet::new(),
             decommissioned_session_ids: BTreeSet::new(),
