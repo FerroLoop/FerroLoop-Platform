@@ -1063,3 +1063,263 @@ describe("spin-up after the vendor list fails with an earlier list on hand (#635
     await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
   });
 });
+
+describe("cold startup stale built-in catalog handling (antigravity-stale-picker-argon)", () => {
+  const makeStaleBuiltIn = () =>
+    parseVendorCatalogResponse(
+      goldenCatalogJson(FIRST_LAUNCH_VENDOR, {
+        models: [
+          {
+            id: "gemini-4-argon",
+            label: "Gemini 4 Argon",
+            is_default: false,
+            efforts: [{ id: "medium", label: "Medium" }],
+            default_effort: "medium",
+            effort_required: false,
+            context_window: null,
+            selectable_windows: [],
+          },
+        ],
+        models_source: { source: "built_in", observed_at_ms: null, max_age_ms: null },
+        stale: true,
+        error: null,
+      }),
+    );
+
+  const makeLiveCatalog = () =>
+    parseVendorCatalogResponse(
+      goldenCatalogJson(FIRST_LAUNCH_VENDOR, {
+        models: [
+          {
+            id: "gemini-4-carbon",
+            label: "Gemini Carbon",
+            is_default: false,
+            efforts: [
+              { id: "low", label: "Low" },
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High" },
+            ],
+            default_effort: "medium",
+            effort_required: true,
+            context_window: null,
+            selectable_windows: [],
+          },
+        ],
+        models_source: { source: "live", observed_at_ms: Date.now(), max_age_ms: 900_000 },
+        stale: false,
+        error: null,
+      }),
+    );
+
+  it("withholds stale built-in models while live refresh is in flight and automatically loads live models", async () => {
+    const staleBuiltIn = makeStaleBuiltIn();
+    const liveCatalog = makeLiveCatalog();
+
+    const { catalog } = stubGoldenVendors();
+    catalog
+      .mockResolvedValueOnce(staleBuiltIn)
+      .mockResolvedValueOnce(liveCatalog);
+
+    renderDialog();
+    await catalogLoaded();
+
+    // Cold stale built-in fallback must NEVER offer obsolete models as selectable choices.
+    expect(options(modelSelect())).toEqual([["", "Vendor default"]]);
+
+    // Once the Hub's background live refresh finishes, the open dialog automatically reloads it.
+    await waitFor(
+      () =>
+        expect(options(modelSelect())).toEqual([
+          ["", "Vendor default"],
+          ["gemini-4-carbon", "Gemini Carbon"],
+        ]),
+      { timeout: 4_000 },
+    );
+    expect(screen.getByTestId("spin-up-catalog-source")).toHaveTextContent(
+      /^Models: read from the vendor$/,
+    );
+  });
+
+  it("stops auto-reloading when a cold reload hits an HTTP error instead of fighting Retry", async () => {
+    vi.useFakeTimers();
+    try {
+      const staleBuiltIn = makeStaleBuiltIn();
+      const liveCatalog = makeLiveCatalog();
+      const { catalog } = stubGoldenVendors();
+      catalog
+        .mockResolvedValueOnce(staleBuiltIn)
+        .mockRejectedValueOnce(new HubApiError(500, "catalog temporarily unavailable"))
+        .mockResolvedValueOnce(liveCatalog);
+
+      renderDialog();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(catalog).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("spin-up-catalog-source")).toHaveTextContent(
+        "Models: refreshing live list from the vendor…",
+      );
+
+      // First cold auto-reload fails with an HTTP error.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_500);
+      });
+      expect(catalog).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId("spin-up-vendor-status")).toHaveTextContent(
+        "Models unavailable: catalog temporarily unavailable",
+      );
+      expect(screen.getByTestId("spin-up-catalog-retry-btn")).toBeInTheDocument();
+
+      // Auto-reload must stay stopped instead of firing additional timers against the Retry UI.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(catalog).toHaveBeenCalledTimes(2);
+
+      // Clicking Retry manually loads the live catalog.
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("spin-up-catalog-retry-btn"));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(catalog).toHaveBeenCalledTimes(3);
+      expect(options(modelSelect())).toEqual([
+        ["", "Vendor default"],
+        ["gemini-4-carbon", "Gemini Carbon"],
+      ]);
+      expect(screen.getByTestId("spin-up-catalog-source")).toHaveTextContent(
+        /^Models: read from the vendor$/,
+      );
+      expect(screen.queryByTestId("spin-up-catalog-retry-btn")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows a non-spinning status and Retry button once the 4-attempt cap is exhausted, and Retry reloads the live catalog", async () => {
+    vi.useFakeTimers();
+    try {
+      const staleBuiltIn = makeStaleBuiltIn();
+      const liveCatalog = makeLiveCatalog();
+      const { catalog } = stubGoldenVendors();
+      catalog
+        .mockResolvedValueOnce(staleBuiltIn)
+        .mockResolvedValueOnce(staleBuiltIn)
+        .mockResolvedValueOnce(staleBuiltIn)
+        .mockResolvedValueOnce(staleBuiltIn)
+        .mockResolvedValueOnce(staleBuiltIn)
+        .mockResolvedValueOnce(liveCatalog);
+
+      renderDialog();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(catalog).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("spin-up-catalog-source")).toHaveTextContent(
+        "Models: refreshing live list from the vendor…",
+      );
+      expect(screen.queryByTestId("spin-up-catalog-retry-btn")).toBeNull();
+
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(1_500);
+        });
+        expect(catalog).toHaveBeenCalledTimes(attempt + 1);
+        expect(screen.queryByTestId("spin-up-catalog-retry-btn")).toBeNull();
+      }
+
+      // 4th auto-reload still returns pending built-in catalog -> cap exhausted.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_500);
+      });
+      expect(catalog).toHaveBeenCalledTimes(5);
+      expect(options(modelSelect())).toEqual([["", "Vendor default"]]);
+      expect(screen.getByTestId("spin-up-catalog-source")).toHaveTextContent(
+        "Models: live list still loading on the Hub · click Retry to check again",
+      );
+      expect(screen.getByTestId("spin-up-catalog-retry-btn")).toBeInTheDocument();
+
+      // No 5th auto-reload runs once the cap is exhausted.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(catalog).toHaveBeenCalledTimes(5);
+
+      // Clicking Retry resets the cap and reloads the live catalog.
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("spin-up-catalog-retry-btn"));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(catalog).toHaveBeenCalledTimes(6);
+      expect(options(modelSelect())).toEqual([
+        ["", "Vendor default"],
+        ["gemini-4-carbon", "Gemini Carbon"],
+      ]);
+      expect(screen.getByTestId("spin-up-catalog-source")).toHaveTextContent(
+        /^Models: read from the vendor$/,
+      );
+      expect(screen.queryByTestId("spin-up-catalog-retry-btn")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps permission presets, vendor-default spin-up, and catalog status steady while a background cold reload is in flight", async () => {
+    vi.useFakeTimers();
+    try {
+      const staleBuiltIn = makeStaleBuiltIn();
+      const liveCatalog = makeLiveCatalog();
+      let resolveReload!: (catalog: ReturnType<typeof makeLiveCatalog>) => void;
+      const deferredReload = new Promise<ReturnType<typeof makeLiveCatalog>>((resolve) => {
+        resolveReload = resolve;
+      });
+      const { catalog } = stubGoldenVendors();
+      catalog
+        .mockResolvedValueOnce(staleBuiltIn)
+        .mockImplementationOnce(() => deferredReload);
+
+      renderDialog();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(catalog).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("spin-up-preset-group")).toBeInTheDocument();
+      expect(screen.getByTestId("spin-up-preset-option-ask")).toBeChecked();
+      expect(screen.queryByText(/Loading permission presets/)).toBeNull();
+      expect(submit()).toBeEnabled();
+      expect(screen.getByTestId("spin-up-catalog-source")).toHaveTextContent(
+        "Models: refreshing live list from the vendor…",
+      );
+
+      // Advance to the 1.5s background cold reload while leaving the second request unresolved.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_500);
+      });
+      expect(catalog).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId("spin-up-preset-group")).toBeInTheDocument();
+      expect(screen.getByTestId("spin-up-preset-option-ask")).toBeChecked();
+      expect(screen.queryByTestId("spin-up-presets-status")).toBeNull();
+      expect(screen.queryByText(/Loading permission presets/)).toBeNull();
+      expect(submit()).toBeEnabled();
+      expect(screen.getByTestId("spin-up-catalog-source")).toHaveTextContent(
+        "Models: refreshing live list from the vendor…",
+      );
+      expect(screen.queryByText("Loading models…")).toBeNull();
+
+      // Resolving the deferred promise populates the live models cleanly.
+      await act(async () => {
+        resolveReload(liveCatalog);
+        await deferredReload;
+      });
+      expect(options(modelSelect())).toEqual([
+        ["", "Vendor default"],
+        ["gemini-4-carbon", "Gemini Carbon"],
+      ]);
+      expect(screen.getByTestId("spin-up-catalog-source")).toHaveTextContent(
+        /^Models: read from the vendor$/,
+      );
+      expect(submit()).toBeEnabled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

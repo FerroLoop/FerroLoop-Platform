@@ -1,21 +1,16 @@
-use ferrohost_antigravity_model_evidence::{DEFAULT_EFFORT, EFFORTS, MEDIUM_ONLY_MODEL};
 use ferrohost_contracts::{
     Adapter, AdapterDescriptor, Catalog, CatalogContext, CatalogPermissionMetadata, ColourToken,
-    EffortOption, ModelOption, PermissionAxis, Posture, Provenance, SandboxChoice,
-    TailoredPermissionPreset, TailoredPresetNote, VendorAdapterError, VendorCatalog,
+    PermissionAxis, Posture, Provenance, SandboxChoice, TailoredPermissionPreset,
+    TailoredPresetNote, VendorAdapterError, VendorCatalog,
 };
 
 use crate::cli_models::{query_cli_models, resolve_binary_from_context};
 
-const BUILT_IN_MODELS: [&str; 5] = [
-    "gemini-4-argon",
-    "gemini-3.8-flash",
-    "claude-opus-5-5",
-    "claude-sonnet-5-5",
-    MEDIUM_ONLY_MODEL,
-];
-
-/// The Antigravity model catalog compiled into the adapter. The application supplies permissions.
+/// The Antigravity model catalog adapter.
+///
+/// Antigravity's model catalog is account- and server-driven (`agy --no-server models`). Like
+/// `LocalCatalogAdapter`, the built-in fallback lists no models so cold startup or offline states
+/// never fabricate obsolete models such as `gemini-4-argon`. The application supplies permissions.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AntigravityCatalogAdapter;
 
@@ -73,7 +68,7 @@ impl Catalog for AntigravityCatalogAdapter {
 
     fn built_in(&self) -> VendorCatalog {
         VendorCatalog {
-            models: BUILT_IN_MODELS.into_iter().map(built_in_model).collect(),
+            models: Vec::new(),
             models_source: Provenance::built_in(),
             permission_modes: Vec::new(),
             permission_presets: Vec::new(),
@@ -98,27 +93,6 @@ impl Catalog for AntigravityCatalogAdapter {
     }
 }
 
-fn built_in_model(id: &str) -> ModelOption {
-    let efforts: Vec<_> = EFFORTS
-        .into_iter()
-        .filter(|&(effort, _)| id != MEDIUM_ONLY_MODEL || effort == DEFAULT_EFFORT)
-        .map(|(id, label)| EffortOption {
-            id: id.to_owned(),
-            label: Some(label.to_owned()),
-        })
-        .collect();
-    ModelOption {
-        id: id.to_owned(),
-        label: None,
-        is_default: false,
-        effort_required: efforts.len() > 1,
-        efforts,
-        default_effort: Some(DEFAULT_EFFORT.to_owned()),
-        context_window: None,
-        selectable_windows: Vec::new(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,7 +102,7 @@ mod tests {
     use std::time::Instant;
 
     #[test]
-    fn built_in_catalog_preserves_model_order_and_effort_choices() {
+    fn built_in_catalog_has_no_hardcoded_models_and_validates() {
         let adapter = AntigravityCatalogAdapter;
         assert_eq!(adapter.vendor_id(), "antigravity");
         assert_eq!(
@@ -144,47 +118,13 @@ mod tests {
         assert_eq!(catalog.permission_source, Provenance::built_in());
         assert!(catalog.permission_modes.is_empty());
         assert!(catalog.permission_presets.is_empty());
-        assert_eq!(
-            catalog
-                .models
-                .iter()
-                .map(|model| model.id.as_str())
-                .collect::<Vec<_>>(),
-            [
-                "gemini-4-argon",
-                "gemini-3.8-flash",
-                "claude-opus-5-5",
-                "claude-sonnet-5-5",
-                "gpt-oss-120b",
-            ]
+        // Antigravity's models are account- and server-driven via `agy --no-server models`;
+        // built_in() must never fabricate obsolete models such as `gemini-4-argon`.
+        assert!(
+            catalog.models.is_empty(),
+            "built-in Antigravity catalog must not hardcode stale models: {:?}",
+            catalog.models
         );
-        for model in &catalog.models {
-            let medium_only = model.id == "gpt-oss-120b";
-            let expected: &[(&str, Option<&str>)] = if medium_only {
-                &[("medium", Some("Medium"))]
-            } else {
-                &[
-                    ("low", Some("Low")),
-                    ("medium", Some("Medium")),
-                    ("high", Some("High")),
-                    ("xhigh", Some("Extra high")),
-                ]
-            };
-            assert_eq!(
-                model
-                    .efforts
-                    .iter()
-                    .map(|effort| (effort.id.as_str(), effort.label.as_deref()))
-                    .collect::<Vec<_>>(),
-                expected,
-            );
-            assert_eq!(model.default_effort.as_deref(), Some("medium"));
-            assert_eq!(model.effort_required, !medium_only);
-            assert!(!model.is_default);
-            assert!(model.label.is_none());
-            assert!(model.context_window.is_none());
-            assert!(model.selectable_windows.is_empty());
-        }
         assert_eq!(catalog.validate(), Ok(()));
     }
 

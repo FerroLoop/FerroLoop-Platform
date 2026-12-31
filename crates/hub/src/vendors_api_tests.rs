@@ -1673,3 +1673,66 @@ fn background_call_deadline_exceeds_request_wait_for_live_cli_discovery() {
     assert!(!second.stale);
     assert_eq!(second.failure, None);
 }
+
+#[test]
+fn cold_request_wait_covers_live_cli_discovery_and_warm_registered_shares_single_flight() {
+    // Live `agy --no-server models` takes ~1.7 s; default cold wait must allow it to finish
+    // within the initial request instead of falling back to a stale built-in catalog.
+    assert!(
+        REQUEST_WAIT >= Duration::from_secs(3),
+        "REQUEST_WAIT ({REQUEST_WAIT:?}) must exceed ~1.7 s live CLI discovery latency"
+    );
+
+    let clock = Clock::new();
+    let observed = clock.wall;
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let vendor = fake("antigravity", move |_, _| {
+        let _ = release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5));
+        Ok(catalog(
+            "gemini-4-carbon",
+            live(observed, Duration::from_secs(900)),
+        ))
+    });
+    let mut registry = CatalogRegistry::default();
+    registry.register(vendor.clone() as Arc<dyn Catalog>);
+    let _installed = TestCatalogRegistry::install(registry);
+
+    let cache = Arc::new(CatalogCache::with_wait(Duration::from_secs(5)));
+    // Non-blocking startup warm begins the live discovery flight immediately.
+    cache.warm_registered(inputs(), clock.at(0));
+    assert!(
+        cache.cached_model_ids("antigravity").is_empty(),
+        "no models are cached before live discovery finishes"
+    );
+
+    // A cold request arriving while warm_registered is in flight joins the single flight.
+    let release_thread = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(40));
+        let _ = release_tx.send(());
+    });
+    let served = cache
+        .serve(vendor.clone(), inputs(), clock.at(0), false)
+        .unwrap();
+    release_thread.join().unwrap();
+
+    assert_eq!(calls(&vendor), 1, "cold request should join in-flight warm");
+    assert_eq!(model_of(&served), "gemini-4-carbon");
+    assert!(!served.stale);
+    assert_eq!(
+        cache.cached_model_ids("antigravity"),
+        vec!["gemini-4-carbon".to_string()]
+    );
+
+    // Built-in answers cached in CatalogCache are never exposed as live cached_model_ids.
+    let built_in_only = CatalogCache::default();
+    built_in_only.seed(
+        "antigravity",
+        catalog("obsolete-argon", Provenance::built_in()),
+        clock.at(0),
+    );
+    assert!(built_in_only.cached_model_ids("antigravity").is_empty());
+}

@@ -93,20 +93,8 @@ describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () 
         "claude-sonnet-5-5",
         "claude-haiku-4-5",
       ]);
-      expect(getVendorModelOptions("antigravity")).toEqual([
-        "gemini-4-argon",
-        "gemini-3.8-flash",
-        "claude-opus-5-5",
-        "claude-sonnet-5-5",
-        "gpt-oss-120b",
-      ]);
-      expect(getVendorModelOptions("agy")).toEqual([
-        "gemini-4-argon",
-        "gemini-3.8-flash",
-        "claude-opus-5-5",
-        "claude-sonnet-5-5",
-        "gpt-oss-120b",
-      ]);
+      expect(getVendorModelOptions("antigravity")).toEqual([]);
+      expect(getVendorModelOptions("agy")).toEqual([]);
       expect(getVendorModelOptions("codex")).toEqual([
         "gpt-6.1-terra",
         "gpt-6.1-sol",
@@ -292,7 +280,8 @@ describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () 
           agentName="felix"
           agentDisplayName="Felix"
           adapter="antigravity"
-          model="gemini-4-argon"
+          model="gemini-4-carbon"
+          availableModels={["gemini-4-carbon", "gemini-helium", "claude-sonnet-5-5"]}
           thinkingLevel="high"
           sessionId="sess-felix-01"
           turns={[]}
@@ -310,7 +299,8 @@ describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () 
           agentName="felix"
           agentDisplayName="Felix"
           adapter="antigravity"
-          model="gemini-4-argon"
+          model="gemini-4-carbon"
+          availableModels={["gemini-4-carbon", "gemini-helium", "claude-sonnet-5-5"]}
           thinkingLevel="high"
           sessionId="sess-felix-01"
           turns={[]}
@@ -320,7 +310,7 @@ describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () 
       );
       expect(screen.getByTestId("agent-settings-modal")).toBeInTheDocument();
       expect(screen.getByTestId("chat-active-model-badge")).toHaveTextContent(
-        "antigravity · gemini-4-argon (high)",
+        "antigravity · gemini-4-carbon (high)",
       );
       expect(screen.getByTestId("turn-count-badge")).toHaveTextContent("0 turns");
 
@@ -328,24 +318,24 @@ describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () 
       const thinkingSelect = screen.getByTestId(
         "session-thinking-select",
       ) as HTMLSelectElement;
-      expect(select.value).toBe("gemini-4-argon");
+      expect(select.value).toBe("gemini-4-carbon");
       expect(thinkingSelect.value).toBe("high");
 
-      fireEvent.change(select, { target: { value: "gemini-3.8-flash" } });
+      fireEvent.change(select, { target: { value: "gemini-helium" } });
 
       await waitFor(() => {
-        expect(onSetSessionModel).toHaveBeenCalledWith("gemini-3.8-flash", "high");
+        expect(onSetSessionModel).toHaveBeenCalledWith("gemini-helium", "high");
         expect(screen.getByTestId("compact-feedback")).toHaveTextContent(
-          "Model: gemini-3.8-flash (high)",
+          "Model: gemini-helium (high)",
         );
       });
 
       fireEvent.change(thinkingSelect, { target: { value: "low" } });
 
       await waitFor(() => {
-        expect(onSetSessionModel).toHaveBeenCalledWith("gemini-3.8-flash", "low");
+        expect(onSetSessionModel).toHaveBeenCalledWith("gemini-helium", "low");
         expect(screen.getByTestId("compact-feedback")).toHaveTextContent(
-          "Model: gemini-3.8-flash (low)",
+          "Model: gemini-helium (low)",
         );
       });
     });
@@ -460,13 +450,22 @@ describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () 
     it("replaces stale model feedback with the Antigravity thinking validation in the dialog", async () => {
       const onSetSessionModel = vi.fn().mockResolvedValue({ persisted: true, record_id: "hosted-felix", restart_applies: true,
         live: { status: "deferred", mechanism: "override", model_applied: false, queued: false } });
-      const props = { agentName: "felix", adapter: "antigravity", model: "gemini-4-argon", sessionId: "sess-felix", turns: [], agentSettingsOpen: true, onSetSessionModel };
+      const props = {
+        agentName: "felix",
+        adapter: "antigravity",
+        model: "gemini-4-carbon",
+        availableModels: ["gemini-4-carbon", "gemini-helium"],
+        sessionId: "sess-felix",
+        turns: [],
+        agentSettingsOpen: true,
+        onSetSessionModel,
+      };
       const { rerender } = render(<ChatPane {...props} thinkingLevel="high" />);
-      fireEvent.change(screen.getByTestId("session-model-select"), { target: { value: "gemini-3.8-flash" } });
+      fireEvent.change(screen.getByTestId("session-model-select"), { target: { value: "gemini-helium" } });
       await waitFor(() => expect(screen.getByTestId("model-switch-feedback")).toHaveTextContent(/applies on next restart/i));
       rerender(<ChatPane {...props} thinkingLevel={null} />);
       await waitFor(() => expect((screen.getByTestId("session-thinking-select") as HTMLSelectElement).value).toBe(""));
-      fireEvent.change(screen.getByTestId("session-model-select"), { target: { value: "gemini-4-argon" } });
+      fireEvent.change(screen.getByTestId("session-model-select"), { target: { value: "gemini-4-carbon" } });
       expect(screen.getByTestId("model-switch-feedback")).toHaveTextContent(/choose a thinking level/i);
       expect(screen.getByTestId("model-switch-feedback")).not.toHaveTextContent(/restart/i);
       expect(onSetSessionModel).toHaveBeenCalledTimes(1);
@@ -584,7 +583,8 @@ describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () 
           agentName="felix"
           agentDisplayName="Felix"
           adapter="antigravity"
-          model="gemini-4-argon"
+          model="gemini-4-carbon"
+          availableModels={["gemini-4-carbon", "gemini-helium", "claude-sonnet-5-5"]}
           thinkingLevel={null}
           sessionId="sess-felix-01"
           turns={[]}
@@ -594,7 +594,7 @@ describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () 
       );
 
       expect(screen.getByTestId("chat-active-model-badge")).toHaveTextContent(
-        "antigravity · gemini-4-argon (unknown)",
+        "antigravity · gemini-4-carbon (unknown)",
       );
       expect(thinkingSelect.value).toBe("");
       expect(modelSelect).not.toBeDisabled();
@@ -608,8 +608,8 @@ describe("Track 1 FerroDeck+ Operator Controls UI (Records 47, 48, 44, 30)", () 
 
       // Operator picks a model, then changes their mind to another model before picking a level:
       // the select stays enabled and updates, and no API call is made yet.
-      fireEvent.change(modelSelect, { target: { value: "gemini-3.8-flash" } });
-      expect(modelSelect.value).toBe("gemini-3.8-flash");
+      fireEvent.change(modelSelect, { target: { value: "gemini-helium" } });
+      expect(modelSelect.value).toBe("gemini-helium");
       expect(modelSelect).not.toBeDisabled();
       expect(onSetSessionModel).not.toHaveBeenCalled();
 
