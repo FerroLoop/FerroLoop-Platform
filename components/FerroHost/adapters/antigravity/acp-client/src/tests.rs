@@ -250,6 +250,7 @@ fn capability_and_version_checks_reject_and_teardown_cleanly() {
             let mut init = standard_initialize_result();
             init["protocolVersion"] = json!(2);
             s.send_result(&req["id"], init);
+            while s.read_frame().is_some() {}
         });
         let err = AcpSession::launch_with_transport(
             launch_cfg(),
@@ -291,6 +292,7 @@ fn capability_and_version_checks_reject_and_teardown_cleanly() {
             let mut init = standard_initialize_result();
             mutate(&mut init);
             s.send_result(&req["id"], init);
+            while s.read_frame().is_some() {}
         });
         let err = AcpSession::launch_with_transport(
             launch_cfg(),
@@ -315,6 +317,7 @@ fn capability_and_version_checks_reject_and_teardown_cleanly() {
             s.handle_standard_initialize();
             let req = s.expect_method("session/new");
             s.send_error(&req["id"], ERR_AUTH_REQUIRED, "Google login required");
+            while s.read_frame().is_some() {}
         });
         let err = AcpSession::launch_with_transport(
             launch_cfg(),
@@ -341,6 +344,7 @@ fn capability_and_version_checks_reject_and_teardown_cleanly() {
             let mut init = standard_initialize_result();
             init["agentInfo"]["version"] = json!("dev-build");
             s.send_result(&req["id"], init);
+            while s.read_frame().is_some() {}
         });
         let err = AcpSession::launch_with_transport(
             launch_cfg(),
@@ -363,6 +367,7 @@ fn capability_and_version_checks_reject_and_teardown_cleanly() {
         }];
         let (transport, server) = spawn_fake_server(|s| {
             s.handle_standard_initialize(); // advertises 1.6.5
+            while s.read_frame().is_some() {}
         });
         let err = AcpSession::launch_with_transport(
             launch_cfg(),
@@ -4497,4 +4502,1072 @@ fn corrupt_bound_update_followed_by_session_not_found_returns_outcome_unknown_no
     );
     assert_ne!(observed, Ok(AdapterReadiness::ReadyIdle));
     assert_eq!(observed, Ok(AdapterReadiness::Unknown));
+}
+
+// ===========================================================================
+// 14. Jarvis PR #772 Round 2 review regressions (review 6570613617)
+// ===========================================================================
+
+#[test]
+fn r2_772_expired_before_first_byte_keeps_idle() {
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        while let Some(p) = s.read_frame() {
+            s.send_result(&p["id"], json!({"stopReason":"end_turn"}));
+        }
+    });
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let req = TurnRequest::new(session.binding(), "R").unwrap();
+    let first = session.deliver(req, &"x".repeat(1024 * 1024), Duration::from_nanos(1));
+    let after = session.observe(session.binding(), TIMEOUT);
+    let next = session.deliver(
+        TurnRequest::new(session.binding(), "Next").unwrap(),
+        "new",
+        TIMEOUT,
+    );
+    drop(session);
+    let rec = server.recorder.clone();
+    server.join();
+    let sent = rec.snapshot().prompt_frames;
+    assert!(
+        first.is_rejected()
+            && after == Ok(AdapterReadiness::ReadyIdle)
+            && next.is_accepted()
+            && sent.len() == 1
+            && sent[0]["params"]["_meta"]["clientRequestId"] == "Next",
+        "first={first:?}, after={after:?}, next={next:?}, count={}",
+        sent.len()
+    );
+}
+
+#[test]
+fn r2_772_decision_after_local_wait_timeout() {
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let p = s.expect_method("session/prompt");
+        s.send_permission_request(
+            json!("P"),
+            TEST_SESSION_ID,
+            "T",
+            standard_permission_options(),
+        );
+        if let Some(answer) = s.read_frame() {
+            assert_eq!(answer["id"], json!("P"));
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({"sessionUpdate":"tool_call_update","toolCallId":"T","status":"failed"}),
+                None,
+            );
+            s.send_result(&p["id"], json!({"stopReason":"end_turn"}));
+        }
+        while s.read_frame().is_some() {}
+    });
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let h = session
+        .start_turn(TurnRequest::new(session.binding(), "R").unwrap(), "x")
+        .unwrap();
+    let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+    assert!(
+        session
+            .wait_for_turn(&h, Duration::from_millis(5))
+            .is_outcome_unknown()
+    );
+    let response = PendingPermission::new(req.clone())
+        .unwrap()
+        .decide(&req, PermissionDecision::Deny)
+        .unwrap();
+    let answer = session.respond(response, TIMEOUT);
+    let visible = session.pending_permissions().len();
+    let after = session.observe(session.binding(), TIMEOUT);
+    drop(session);
+    let rec = server.recorder.clone();
+    server.join();
+    assert!(
+        answer.is_accepted() && rec.permission_responses().len() == 1,
+        "still-live permission, reply={answer:?}, count={}, visible={visible}, state={after:?}",
+        rec.permission_responses().len()
+    );
+    assert_eq!(visible, 0);
+    assert_eq!(after, Ok(AdapterReadiness::Busy));
+}
+
+struct R2StalledWrite {
+    inner: Box<dyn std::io::Write + Send>,
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+impl std::io::Write for R2StalledWrite {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if String::from_utf8_lossy(buf).contains("opt-allow-once") {
+            self.entered.send(()).unwrap();
+            self.release.recv_timeout(TIMEOUT).unwrap();
+        }
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+#[test]
+fn r2_772_end_before_actual_permission_bytes() {
+    let (entered, rx) = std::sync::mpsc::channel();
+    let (tx, release) = std::sync::mpsc::channel();
+    let (mut transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let p = s.expect_method("session/prompt");
+        s.send_permission_request(
+            json!("P"),
+            TEST_SESSION_ID,
+            "T",
+            standard_permission_options(),
+        );
+        rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_result(&p["id"], json!({"stopReason":"end_turn"}));
+        while s.read_frame().is_some() {}
+    });
+    transport.writer = Box::new(R2StalledWrite {
+        inner: transport.writer,
+        entered,
+        release,
+    });
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let h = session
+        .start_turn(TurnRequest::new(session.binding(), "R").unwrap(), "x")
+        .unwrap();
+    let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+    let response = PendingPermission::new(req.clone())
+        .unwrap()
+        .decide(&req, PermissionDecision::AllowOnce)
+        .unwrap();
+    let result = thread::scope(|scope| {
+        let replied = scope.spawn(|| session.respond(response, TIMEOUT));
+        let before = session.wait_for_turn(&h, TIMEOUT);
+        assert_eq!(server.recorder.permission_responses().len(), 0);
+        tx.send(()).unwrap();
+        assert!(before.is_accepted());
+        replied.join().unwrap()
+    });
+    drop(session);
+    server.join();
+    assert!(
+        !result.is_accepted(),
+        "no progress after bytes, got {result:?}"
+    );
+}
+
+#[test]
+fn r2_772_late_config_reply_cannot_supersede_plan() {
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let level = s.expect_method("session/set_config_option");
+        let mode = s.expect_method("session/set_mode");
+        assert_eq!(mode["params"]["modeId"], "plan");
+        s.send_result(&mode["id"], json!({}));
+        let list = s.expect_method("session/list");
+        let mut stale = carbon_config_options();
+        stale[1]["currentValue"] = json!("high");
+        s.send_result(&level["id"], json!({"configOptions":stale}));
+        s.send_result(&list["id"], json!({"sessions":[]}));
+        while let Some(r) = s.read_frame() {
+            s.send_result(&r["id"], json!({}));
+        }
+    });
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    assert!(
+        session
+            .set_thought_level("high", Duration::from_millis(40))
+            .is_err()
+    );
+    assert_eq!(
+        session
+            .set_mode("plan", false, TIMEOUT)
+            .unwrap()
+            .mode
+            .unwrap()
+            .current_value,
+        "plan"
+    );
+    session.list_sessions(None, TIMEOUT).unwrap();
+    let mode = session.config().mode.unwrap().current_value;
+    let result = session.set_mode("default", false, TIMEOUT);
+    drop(session);
+    let rec = server.recorder.clone();
+    server.join();
+    let modes: Vec<_> = rec
+        .snapshot()
+        .frames
+        .iter()
+        .filter_map(|f| f["params"]["modeId"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        result.is_err() && modes == ["plan"],
+        "older effort reply changed cached mode to {mode}, sent {modes:?}"
+    );
+}
+
+struct LineCountObserverBufRead {
+    inner: Box<dyn std::io::BufRead + Send>,
+    target_newlines: usize,
+    seen_newlines: usize,
+    notified: bool,
+    on_next_fill_after_target: Option<std::sync::mpsc::Sender<()>>,
+}
+
+impl std::io::Read for LineCountObserverBufRead {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl std::io::BufRead for LineCountObserverBufRead {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if self.seen_newlines >= self.target_newlines && !self.notified {
+            self.notified = true;
+            if let Some(tx) = self.on_next_fill_after_target.take() {
+                let _ = tx.send(());
+            }
+        }
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, amt: usize) {
+        if !self.notified
+            && let Ok(buf) = self.inner.fill_buf()
+        {
+            let slice = &buf[..amt.min(buf.len())];
+            self.seen_newlines += slice.iter().filter(|&&b| b == b'\n').count();
+        }
+        self.inner.consume(amt);
+    }
+}
+
+struct FlushPauseOnMatchWriter {
+    inner: Box<dyn std::io::Write + Send>,
+    needle: &'static str,
+    matched: bool,
+    paused_tx: Option<std::sync::mpsc::Sender<()>>,
+    release_rx: Option<std::sync::mpsc::Receiver<()>>,
+}
+
+impl std::io::Write for FlushPauseOnMatchWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if String::from_utf8_lossy(buf).contains(self.needle) {
+            self.matched = true;
+        }
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()?;
+        if self.matched {
+            self.matched = false;
+            if let Some(tx) = self.paused_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_rx.take() {
+                let _ = rx.recv_timeout(TIMEOUT);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn open_time_pre_bind_updates_are_retained_and_observed_by_launch_posture() {
+    // Subcase A: `session/new` opens in `plan`, followed immediately by `current_mode_update(default)`
+    // before `bind_session`. `Plan` posture MUST observe `"default"` and enforce `session/set_mode("plan")`.
+    {
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (processed_tx, processed_rx) = std::sync::mpsc::channel();
+        let (mut transport, server) = spawn_fake_server(|s| {
+            s.handle_standard_initialize();
+            let new_req = s.expect_method("session/new");
+            let mut plan_opts = carbon_config_options();
+            plan_opts[2]["currentValue"] = json!("plan");
+            s.send_burst(&[
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": new_req["id"],
+                    "result": {
+                        "sessionId": TEST_SESSION_ID,
+                        "configOptions": plan_opts
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": TEST_SESSION_ID,
+                        "update": {
+                            "sessionUpdate": "current_mode_update",
+                            "currentModeId": "default"
+                        }
+                    }
+                }),
+            ]);
+
+            let set_mode = s.expect_method("session/set_mode");
+            assert_eq!(set_mode["params"]["modeId"], "plan");
+            s.send_result(&set_mode["id"], json!({}));
+            while s.read_frame().is_some() {}
+        });
+
+        transport.writer = Box::new(FlushPauseOnMatchWriter {
+            inner: transport.writer,
+            needle: "\"session/new\"",
+            matched: false,
+            paused_tx: Some(paused_tx),
+            release_rx: Some(release_rx),
+        });
+        // 3 lines: initialize result (1) + session/new result (2) + current_mode_update (3).
+        transport.reader = Box::new(LineCountObserverBufRead {
+            inner: transport.reader,
+            target_newlines: 3,
+            seen_newlines: 0,
+            notified: false,
+            on_next_fill_after_target: Some(processed_tx),
+        });
+
+        let mut cfg = launch_cfg();
+        cfg.posture = crate::AcpLaunchPosture::Plan;
+        let session = thread::scope(|scope| {
+            let launch_handle = scope.spawn(|| {
+                AcpSession::launch_with_transport(cfg, binding_seed(), transport, None, TIMEOUT)
+            });
+            paused_rx.recv_timeout(TIMEOUT).unwrap();
+            processed_rx.recv_timeout(TIMEOUT).unwrap();
+            release_tx.send(()).unwrap();
+            launch_handle.join().unwrap()
+        })
+        .unwrap();
+
+        assert_eq!(
+            session.config().mode.as_ref().unwrap().current_value,
+            "plan"
+        );
+        drop(session);
+        let rec = server.recorder.clone();
+        server.join();
+        let sent_modes: Vec<_> = rec
+            .snapshot()
+            .frames
+            .iter()
+            .filter_map(|f| f["params"]["modeId"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(sent_modes, vec!["plan"]);
+    }
+
+    // Subcase B: `session/new` opens in `default`, followed immediately by
+    // `config_option_update(mode=plan)` before `bind_session`. `Default` posture MUST refuse
+    // silent escalation from `plan` -> `default` without sending `session/set_mode`.
+    {
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (processed_tx, processed_rx) = std::sync::mpsc::channel();
+        let (mut transport, server) = spawn_fake_server(|s| {
+            s.handle_standard_initialize();
+            let new_req = s.expect_method("session/new");
+            let mut plan_opts = carbon_config_options();
+            plan_opts[2]["currentValue"] = json!("plan");
+            s.send_burst(&[
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": new_req["id"],
+                    "result": {
+                        "sessionId": TEST_SESSION_ID,
+                        "configOptions": carbon_config_options()
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": TEST_SESSION_ID,
+                        "update": {
+                            "sessionUpdate": "config_option_update",
+                            "configOptions": plan_opts
+                        }
+                    }
+                }),
+            ]);
+            while s.read_frame().is_some() {}
+        });
+
+        transport.writer = Box::new(FlushPauseOnMatchWriter {
+            inner: transport.writer,
+            needle: "\"session/new\"",
+            matched: false,
+            paused_tx: Some(paused_tx),
+            release_rx: Some(release_rx),
+        });
+        transport.reader = Box::new(LineCountObserverBufRead {
+            inner: transport.reader,
+            target_newlines: 3,
+            seen_newlines: 0,
+            notified: false,
+            on_next_fill_after_target: Some(processed_tx),
+        });
+
+        let err = thread::scope(|scope| {
+            let launch_handle = scope.spawn(|| {
+                AcpSession::launch_with_transport(
+                    launch_cfg(),
+                    binding_seed(),
+                    transport,
+                    None,
+                    TIMEOUT,
+                )
+            });
+            paused_rx.recv_timeout(TIMEOUT).unwrap();
+            processed_rx.recv_timeout(TIMEOUT).unwrap();
+            release_tx.send(()).unwrap();
+            launch_handle.join().unwrap()
+        })
+        .unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                AcpClientError::PrivilegeEscalationRefused { ref from, ref to }
+                    if from == "plan" && to == "default"
+            ),
+            "expected PrivilegeEscalationRefused(plan -> default), got {err:?}"
+        );
+        assert!(server.control.was_shutdown());
+        let rec = server.recorder.clone();
+        server.join();
+        assert!(
+            !rec.snapshot()
+                .methods
+                .iter()
+                .any(|m| m == "session/set_mode"),
+            "must refuse escalation without sending session/set_mode"
+        );
+    }
+
+    // Subcase C: `session/load` replays history, returns `mode = "plan"`, and immediately emits
+    // `current_mode_update("default")` in the same burst before `bind_session`. `Plan` posture
+    // MUST observe `"default"` and send `session/set_mode("plan")`.
+    {
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (processed_tx, processed_rx) = std::sync::mpsc::channel();
+        let (mut transport, server) = spawn_fake_server(|s| {
+            s.handle_standard_initialize();
+            let load_req = s.expect_method("session/load");
+            let mut plan_opts = carbon_config_options();
+            plan_opts[2]["currentValue"] = json!("plan");
+            s.send_burst(&[
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": TEST_SESSION_ID,
+                        "update": {
+                            "sessionUpdate": "user_message_chunk",
+                            "messageId": "prior-msg-1",
+                            "content": { "type": "text", "text": "old" }
+                        }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": load_req["id"],
+                    "result": {
+                        "sessionId": TEST_SESSION_ID,
+                        "configOptions": plan_opts
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": TEST_SESSION_ID,
+                        "update": {
+                            "sessionUpdate": "current_mode_update",
+                            "currentModeId": "default"
+                        }
+                    }
+                }),
+            ]);
+
+            let set_mode = s.expect_method("session/set_mode");
+            assert_eq!(set_mode["params"]["modeId"], "plan");
+            s.send_result(&set_mode["id"], json!({}));
+            while s.read_frame().is_some() {}
+        });
+
+        transport.writer = Box::new(FlushPauseOnMatchWriter {
+            inner: transport.writer,
+            needle: "\"session/load\"",
+            matched: false,
+            paused_tx: Some(paused_tx),
+            release_rx: Some(release_rx),
+        });
+        // 4 lines: initialize (1) + replayed chunk (2) + session/load result (3) + post-load mode update (4).
+        transport.reader = Box::new(LineCountObserverBufRead {
+            inner: transport.reader,
+            target_newlines: 4,
+            seen_newlines: 0,
+            notified: false,
+            on_next_fill_after_target: Some(processed_tx),
+        });
+
+        let mut cfg = launch_cfg();
+        cfg.posture = crate::AcpLaunchPosture::Plan;
+        let resume_req =
+            AttachOrResumeRequest::new(bound_binding(TEST_SESSION_ID), TEST_SESSION_ID);
+        let session = thread::scope(|scope| {
+            let load_handle = scope.spawn(|| {
+                AcpSession::resume_with_transport(
+                    cfg,
+                    &resume_req,
+                    AcpResumeMode::Load,
+                    transport,
+                    None,
+                    TIMEOUT,
+                )
+            });
+            paused_rx.recv_timeout(TIMEOUT).unwrap();
+            processed_rx.recv_timeout(TIMEOUT).unwrap();
+            release_tx.send(()).unwrap();
+            load_handle.join().unwrap()
+        })
+        .unwrap();
+
+        assert_eq!(
+            session.config().mode.as_ref().unwrap().current_value,
+            "plan"
+        );
+        drop(session);
+        let rec = server.recorder.clone();
+        server.join();
+        let sent_modes: Vec<_> = rec
+            .snapshot()
+            .frames
+            .iter()
+            .filter_map(|f| f["params"]["modeId"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(sent_modes, vec!["plan"]);
+    }
+
+    // Subcase D: Overflowing `pre_bind_updates` (>1,024 updates before `bind_session`) latches
+    // `mode_uncertain = true`, causing `Plan` posture to fail closed without trusting cached `plan`.
+    {
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (processed_tx, processed_rx) = std::sync::mpsc::channel();
+        let (mut transport, server) = spawn_fake_server(|s| {
+            s.handle_standard_initialize();
+            let new_req = s.expect_method("session/new");
+            let mut plan_opts = carbon_config_options();
+            plan_opts[2]["currentValue"] = json!("plan");
+            let mut burst = Vec::with_capacity(1026);
+            burst.push(json!({
+                "jsonrpc": "2.0",
+                "id": new_req["id"],
+                "result": {
+                    "sessionId": TEST_SESSION_ID,
+                    "configOptions": plan_opts
+                }
+            }));
+            for i in 0..1025 {
+                burst.push(json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": TEST_SESSION_ID,
+                        "update": {
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": { "type": "text", "text": format!("pre-bind-{i}") }
+                        }
+                    }
+                }));
+            }
+            s.send_burst(&burst);
+            while s.read_frame().is_some() {}
+        });
+
+        transport.writer = Box::new(FlushPauseOnMatchWriter {
+            inner: transport.writer,
+            needle: "\"session/new\"",
+            matched: false,
+            paused_tx: Some(paused_tx),
+            release_rx: Some(release_rx),
+        });
+        // 1 + 1 + 1025 = 1027 lines.
+        transport.reader = Box::new(LineCountObserverBufRead {
+            inner: transport.reader,
+            target_newlines: 1027,
+            seen_newlines: 0,
+            notified: false,
+            on_next_fill_after_target: Some(processed_tx),
+        });
+
+        let mut cfg = launch_cfg();
+        cfg.posture = crate::AcpLaunchPosture::Plan;
+        let err = thread::scope(|scope| {
+            let launch_handle = scope.spawn(|| {
+                AcpSession::launch_with_transport(cfg, binding_seed(), transport, None, TIMEOUT)
+            });
+            paused_rx.recv_timeout(TIMEOUT).unwrap();
+            processed_rx.recv_timeout(TIMEOUT).unwrap();
+            release_tx.send(()).unwrap();
+            launch_handle.join().unwrap()
+        })
+        .unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                AcpClientError::PrivilegeEscalationRefused { ref from, ref to }
+                    if from == "unknown" && to == "plan"
+            ),
+            "pre-bind overflow must latch mode_uncertain and fail Plan launch closed, got {err:?}"
+        );
+        assert!(server.control.was_shutdown());
+        server.join();
+    }
+}
+
+struct ZeroByteFailOnceWrite {
+    inner: Box<dyn std::io::Write + Send>,
+    needle: &'static str,
+    failed_once: bool,
+}
+
+impl std::io::Write for ZeroByteFailOnceWrite {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if !self.failed_once && String::from_utf8_lossy(buf).contains(self.needle) {
+            self.failed_once = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "simulated zero-byte write timeout",
+            ));
+        }
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[test]
+fn zero_byte_permission_write_timeout_does_not_consume_pending_permission() {
+    let (mut transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let p = s.expect_method("session/prompt");
+        s.send_permission_request(
+            json!("perm-zero-byte"),
+            TEST_SESSION_ID,
+            "tc-zero-byte",
+            standard_permission_options(),
+        );
+        let reply = s.read_frame().expect("retry permission reply");
+        assert_eq!(reply["id"], json!("perm-zero-byte"));
+        assert_eq!(reply["result"]["outcome"]["optionId"], "opt-allow-once");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-zero-byte",
+                "status": "completed"
+            }),
+            None,
+        );
+        s.send_result(&p["id"], json!({ "stopReason": "end_turn" }));
+        while s.read_frame().is_some() {}
+    });
+    transport.writer = Box::new(ZeroByteFailOnceWrite {
+        inner: transport.writer,
+        needle: "opt-allow-once",
+        failed_once: false,
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let h = session
+        .start_turn(
+            TurnRequest::new(session.binding(), "req-zero-byte-perm").unwrap(),
+            "run",
+        )
+        .unwrap();
+    let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+    let first_resp = PendingPermission::new(req.clone())
+        .unwrap()
+        .decide(&req, PermissionDecision::AllowOnce)
+        .unwrap();
+
+    // First attempt fails at 0 bytes: MUST NOT consume the live permission!
+    let first_outcome = session.respond(first_resp, TIMEOUT);
+    assert!(
+        first_outcome.is_outcome_unknown(),
+        "expected OutcomeUnknown on zero-byte write timeout, got {first_outcome:?}"
+    );
+    assert_eq!(server.recorder.permission_responses().len(), 0);
+    let still_pending = session.pending_permissions();
+    assert_eq!(still_pending.len(), 1);
+    assert_eq!(still_pending[0], req);
+
+    // Permission is still live and can be answered cleanly on retry!
+    let retry_resp = PendingPermission::new(still_pending[0].clone())
+        .unwrap()
+        .decide(&still_pending[0], PermissionDecision::AllowOnce)
+        .unwrap();
+    let retry_outcome = session.respond(retry_resp, TIMEOUT);
+    assert!(
+        retry_outcome.is_accepted(),
+        "retry after zero-byte permission write failure must succeed, got {retry_outcome:?}"
+    );
+    assert!(session.pending_permissions().is_empty());
+    assert!(session.wait_for_turn(&h, TIMEOUT).is_accepted());
+
+    drop(session);
+    let rec = server.recorder.clone();
+    server.join();
+    assert_eq!(rec.permission_responses().len(), 1);
+}
+
+struct PartialThenCountWrites {
+    inner: Box<dyn std::io::Write + Send>,
+    needle: &'static str,
+    partial_in_progress: bool,
+    partial_failed: bool,
+    entered_partial: Option<std::sync::mpsc::Sender<()>>,
+    release_partial: Option<std::sync::mpsc::Receiver<()>>,
+    writes_after_partial: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl std::io::Write for PartialThenCountWrites {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.partial_failed {
+            self.writes_after_partial
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return self.inner.write(buf);
+        }
+        if self.partial_in_progress {
+            if let Some(tx) = self.entered_partial.take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_partial.take() {
+                let _ = rx.recv_timeout(TIMEOUT);
+            }
+            self.partial_failed = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "simulated partial write stall",
+            ));
+        }
+        if String::from_utf8_lossy(buf).contains(self.needle) && buf.len() > 8 {
+            self.partial_in_progress = true;
+            return self.inner.write(&buf[..8]);
+        }
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[test]
+fn partial_write_retires_writer_before_releasing_lease_blocking_waiting_callers() {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let writes_after_partial = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let writes_after_partial_writer = Arc::clone(&writes_after_partial);
+
+    // Use a raw pipe server that handles init + session/new and then simply drains EOF without
+    // panicking on the intentionally truncated partial JSON frame.
+    let (c2s_reader, c2s_writer) = crate::fake_server::pipe_pair();
+    let (s2c_reader, mut s2c_writer) = crate::fake_server::pipe_pair();
+    let control = Arc::new(crate::fake_server::FakeProcessControl::new());
+    let server_control = Arc::clone(&control);
+    let server_thread = thread::spawn(move || {
+        use std::io::{BufReader, Read, Write};
+        let mut reader = BufReader::new(c2s_reader);
+        // 1. initialize
+        let init_line = crate::process::read_acp_frame_line(&mut reader)
+            .unwrap()
+            .unwrap();
+        let init_val: serde_json::Value = serde_json::from_str(&init_line).unwrap();
+        let init_reply = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": init_val["id"],
+            "result": standard_initialize_result(),
+        }))
+        .unwrap();
+        writeln!(s2c_writer, "{init_reply}").unwrap();
+        s2c_writer.flush().unwrap();
+
+        // 2. session/new
+        let new_line = crate::process::read_acp_frame_line(&mut reader)
+            .unwrap()
+            .unwrap();
+        let new_val: serde_json::Value = serde_json::from_str(&new_line).unwrap();
+        let new_reply = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": new_val["id"],
+            "result": {
+                "sessionId": TEST_SESSION_ID,
+                "configOptions": carbon_config_options(),
+            },
+        }))
+        .unwrap();
+        writeln!(s2c_writer, "{new_reply}").unwrap();
+        s2c_writer.flush().unwrap();
+
+        // 3. Drain remaining raw bytes until client retires & drops stdin.
+        let mut sink = [0u8; 256];
+        while let Ok(n) = reader.read(&mut sink) {
+            if n == 0 {
+                break;
+            }
+        }
+        let _ = server_control;
+    });
+
+    let transport = crate::process::AcpTransport {
+        reader: Box::new(std::io::BufReader::new(s2c_reader)),
+        writer: Box::new(PartialThenCountWrites {
+            inner: Box::new(c2s_writer),
+            needle: "TRUNCATE_ME",
+            partial_in_progress: false,
+            partial_failed: false,
+            entered_partial: Some(entered_tx),
+            release_partial: Some(release_rx),
+            writes_after_partial: writes_after_partial_writer,
+        }),
+        control: Arc::clone(&control) as Arc<dyn crate::process::AcpProcessControl>,
+    };
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+
+    let (prompt_outcome, waiting_list_err) = thread::scope(|scope| {
+        let failing_prompt = scope.spawn(|| {
+            session.deliver(
+                TurnRequest::new(session.binding(), "req-partial-retire").unwrap(),
+                "TRUNCATE_ME",
+                TIMEOUT,
+            )
+        });
+        entered_rx.recv_timeout(TIMEOUT).unwrap();
+        // Spawn a waiting concurrent caller that blocks on `BoundedWriter::acquire()`.
+        let waiter = scope.spawn(|| session.list_sessions(None, TIMEOUT));
+        thread::sleep(Duration::from_millis(25));
+        release_tx.send(()).unwrap();
+        (failing_prompt.join().unwrap(), waiter.join().unwrap())
+    });
+
+    assert!(
+        prompt_outcome.is_outcome_unknown(),
+        "partial prompt write must return OutcomeUnknown, got {prompt_outcome:?}"
+    );
+    assert!(
+        matches!(waiting_list_err, Err(AcpClientError::Exited(_))),
+        "waiting caller must immediately fail closed with Exited once partial writer retires, got {waiting_list_err:?}"
+    );
+    assert_eq!(
+        writes_after_partial.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no waiting caller may ever write bytes onto a truncated stream"
+    );
+
+    drop(session);
+    server_thread.join().unwrap();
+}
+
+#[test]
+fn late_prompt_result_or_error_for_timed_out_prompt_retires_permissions_and_preserves_fence() {
+    // Subcase A: Late `PromptResult(end_turn)` for a locally timed-out prompt retires unanswered
+    // `tracked_permissions` while keeping the unconfirmed delivery fence intact until reconciled.
+    {
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (transport, server) = spawn_fake_server(move |s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+            let p = s.expect_method("session/prompt");
+            s.send_permission_request(
+                json!("perm-timed-out-end"),
+                TEST_SESSION_ID,
+                "tc-timed-out-end",
+                standard_permission_options(),
+            );
+            release_rx.recv_timeout(TIMEOUT).unwrap();
+            s.send_result(&p["id"], json!({ "stopReason": "end_turn" }));
+            while s.read_frame().is_some() {}
+        });
+
+        let replay = StaticReplayLoader::ok(vec![user_chunk_update(
+            TEST_SESSION_ID,
+            "run",
+            Some("msg-timed-out-end"),
+            Some("req-timed-out-end"),
+        )]);
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap()
+        .with_reconcile_loader(replay);
+
+        let binding = session.binding().clone();
+        let req = TurnRequest::new(&binding, "req-timed-out-end").unwrap();
+        let h = session.start_turn(req, "run").unwrap();
+        let _perm = session.wait_for_pending_permission(TIMEOUT).unwrap();
+        assert!(
+            session
+                .wait_for_turn(&h, Duration::from_millis(5))
+                .is_outcome_unknown()
+        );
+        assert_eq!(session.pending_permissions().len(), 1);
+
+        // Now deliver the late `PromptResult(end_turn)` from the server.
+        release_tx.send(()).unwrap();
+        let cutoff = std::time::Instant::now() + TIMEOUT;
+        while !session.pending_permissions().is_empty() {
+            assert!(
+                std::time::Instant::now() < cutoff,
+                "timed out waiting for late PromptResult to retire unanswered permission"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(session.pending_acp_permissions().is_empty());
+
+        // Delivery fence MUST remain intact separately!
+        assert_eq!(
+            session.observe(&binding, TIMEOUT),
+            Ok(AdapterReadiness::Busy)
+        );
+        assert!(
+            session
+                .deliver(
+                    TurnRequest::new(&binding, "req-blocked-by-fence").unwrap(),
+                    "blocked",
+                    TIMEOUT,
+                )
+                .is_rejected()
+        );
+        // Causal reconciliation resolves the fence cleanly and restores ReadyIdle.
+        assert_eq!(
+            session.reconcile(req, TIMEOUT),
+            TurnDeliveryOutcome::Accepted {
+                turn_id: Some("msg-timed-out-end".to_owned()),
+            }
+        );
+        assert_eq!(
+            session.observe(&binding, TIMEOUT),
+            Ok(AdapterReadiness::ReadyIdle)
+        );
+
+        drop(session);
+        server.join();
+    }
+
+    // Subcase B: Late `ErrorResponse` for a locally timed-out prompt also retires unanswered
+    // `tracked_permissions` while keeping the unconfirmed delivery fence intact.
+    {
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (transport, server) = spawn_fake_server(move |s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+            let p = s.expect_method("session/prompt");
+            s.send_permission_request(
+                json!("perm-timed-out-err"),
+                TEST_SESSION_ID,
+                "tc-timed-out-err",
+                standard_permission_options(),
+            );
+            release_rx.recv_timeout(TIMEOUT).unwrap();
+            s.send_error(&p["id"], -32603, "internal abort");
+            while s.read_frame().is_some() {}
+        });
+
+        let replay = StaticReplayLoader::ok(vec![user_chunk_update(
+            TEST_SESSION_ID,
+            "run",
+            Some("msg-timed-out-err"),
+            Some("req-timed-out-err"),
+        )]);
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap()
+        .with_reconcile_loader(replay);
+
+        let binding = session.binding().clone();
+        let req = TurnRequest::new(&binding, "req-timed-out-err").unwrap();
+        let h = session.start_turn(req, "run").unwrap();
+        let _perm = session.wait_for_pending_permission(TIMEOUT).unwrap();
+        assert!(
+            session
+                .wait_for_turn(&h, Duration::from_millis(5))
+                .is_outcome_unknown()
+        );
+        assert_eq!(session.pending_permissions().len(), 1);
+
+        release_tx.send(()).unwrap();
+        let cutoff = std::time::Instant::now() + TIMEOUT;
+        while !session.pending_permissions().is_empty() {
+            assert!(
+                std::time::Instant::now() < cutoff,
+                "timed out waiting for late ErrorResponse to retire unanswered permission"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(session.pending_acp_permissions().is_empty());
+
+        // Delivery fence MUST remain intact separately!
+        assert_eq!(
+            session.observe(&binding, TIMEOUT),
+            Ok(AdapterReadiness::Busy)
+        );
+        assert!(
+            session
+                .deliver(
+                    TurnRequest::new(&binding, "req-blocked-by-err-fence").unwrap(),
+                    "blocked",
+                    TIMEOUT,
+                )
+                .is_rejected()
+        );
+        assert_eq!(
+            session.reconcile(req, TIMEOUT),
+            TurnDeliveryOutcome::Accepted {
+                turn_id: Some("msg-timed-out-err".to_owned()),
+            }
+        );
+        assert_eq!(
+            session.observe(&binding, TIMEOUT),
+            Ok(AdapterReadiness::ReadyIdle)
+        );
+
+        drop(session);
+        server.join();
+    }
 }

@@ -405,9 +405,17 @@ impl PermissionResponder for AcpSession {
         };
 
         let decision = response.decision();
-        let (frame, rpc_id, turn_id, cancelled_seq_before) = {
+        let (
+            frame,
+            rpc_id,
+            tool_call_id,
+            prompt_rpc_id,
+            turn_id,
+            cancelled_seq_before,
+            event_seq_before,
+        ) = {
             let (lock, _) = &*self.conn.state;
-            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             if !self.conn.is_alive(&guard) {
                 return TurnDeliveryOutcome::Rejected {
                     reason: "ACP session process has exited".to_owned(),
@@ -426,11 +434,14 @@ impl PermissionResponder for AcpSession {
             let turn_still_active = guard.tracked_permissions[pos].turn_cancelled_seq
                 == guard.turn_cancelled_seq
                 && match &guard.tracked_permissions[pos].prompt_rpc_id {
-                    Some(expected_prompt_rpc) => guard
-                        .tracker
-                        .as_ref()
-                        .and_then(|t| t.active_prompt())
-                        .is_some_and(|a| &a.rpc_id == expected_prompt_rpc),
+                    Some(expected_prompt_rpc) => {
+                        guard
+                            .tracker
+                            .as_ref()
+                            .and_then(|t| t.active_prompt())
+                            .is_some_and(|a| &a.rpc_id == expected_prompt_rpc)
+                            || guard.timed_out_prompt_rpcs.contains(expected_prompt_rpc)
+                    }
                     None => true,
                 };
             if !turn_still_active {
@@ -471,7 +482,11 @@ impl PermissionResponder for AcpSession {
                 }
             };
 
-            let rpc_id = guard.tracked_permissions[pos].rpc_id.clone();
+            let entry = &guard.tracked_permissions[pos];
+            let rpc_id = entry.rpc_id.clone();
+            let tool_call_id = entry.tool_call_id.clone();
+            let prompt_rpc_id = entry.prompt_rpc_id.clone();
+            let turn_id = entry.contract_request.turn_id.clone();
             let frame = match encode_permission_selected(rpc_id.clone(), &option_id) {
                 Ok(frame) => frame,
                 Err(err) => {
@@ -480,43 +495,73 @@ impl PermissionResponder for AcpSession {
                     };
                 }
             };
-
-            // Armed ONLY while holding `lease` right before the actual write so an `end_turn`
-            // preceding our decision can NEVER falsely confirm it, while genuine fast replies
-            // arriving during `flush()` are still latched cleanly by `reader_loop`.
-            let removed = guard.tracked_permissions.remove(pos);
-            guard.in_flight_permissions.insert(
-                removed.rpc_id.clone(),
-                InFlightPermissionResponse {
-                    tool_call_id: removed.tool_call_id,
-                    decision,
-                    confirmed: false,
-                },
-            );
-            let cancelled_seq_before = guard.turn_cancelled_seq;
             (
                 frame,
-                removed.rpc_id,
-                removed.contract_request.turn_id,
-                cancelled_seq_before,
+                rpc_id,
+                tool_call_id,
+                prompt_rpc_id,
+                turn_id,
+                guard.turn_cancelled_seq,
+                guard.event_seq,
             )
         };
 
-        let write_result = lease.write_frame_until(
+        // Do NOT remove `tracked_permissions` or arm `in_flight_permissions` before payload bytes
+        // are actually written by `writer.write(...)`: a zero-byte write failure leaves the live
+        // permission unconsumed, and an `end_turn` arriving before transmission cannot falsely
+        // confirm an unsent decision.
+        let mut turn_completed_before_arm = false;
+        let write_result = lease.write_frame_until_with_after_write(
             &frame,
             &*self.conn.control,
             "session/request_permission",
             Some(deadline),
+            || {
+                let (lock, _) = &*self.conn.state;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pos) = guard
+                    .tracked_permissions
+                    .iter()
+                    .position(|entry| entry.rpc_id == rpc_id)
+                {
+                    guard.tracked_permissions.remove(pos);
+                }
+                let allow_seq = guard.last_allow_tool_confirm_seq.remove(&rpc_id);
+                let deny_seq = guard.last_deny_tool_confirm_seq.remove(&rpc_id);
+                let confirmed_by_tool = match decision {
+                    PermissionDecision::AllowOnce => allow_seq,
+                    PermissionDecision::Deny => deny_seq,
+                }
+                .is_some_and(|seq| seq > event_seq_before);
+                let confirmed_by_agent_chunk = decision == PermissionDecision::Deny
+                    && guard
+                        .last_sole_perm_agent_chunk
+                        .as_ref()
+                        .is_some_and(|(id, seq)| id == &rpc_id && *seq > event_seq_before);
+                let initial_confirmed = confirmed_by_tool || confirmed_by_agent_chunk;
+                turn_completed_before_arm = prompt_rpc_id
+                    .as_ref()
+                    .is_some_and(|pid| guard.server_settled_prompt_rpcs.contains(pid));
+                guard.in_flight_permissions.insert(
+                    rpc_id.clone(),
+                    InFlightPermissionResponse {
+                        tool_call_id: tool_call_id.clone(),
+                        prompt_rpc_id: prompt_rpc_id.clone(),
+                        decision,
+                        confirmed: initial_confirmed,
+                    },
+                );
+            },
         );
         drop(lease);
 
         if let Err(err) = write_result {
-            {
-                let (lock, _) = &*self.conn.state;
-                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                guard.in_flight_permissions.remove(&rpc_id);
-            }
             if err.partial_bytes_written {
+                {
+                    let (lock, _) = &*self.conn.state;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.in_flight_permissions.remove(&rpc_id);
+                }
                 self.conn.shutdown_with_grace(Duration::ZERO);
             }
             return TurnDeliveryOutcome::OutcomeUnknown {
@@ -549,6 +594,19 @@ impl PermissionResponder for AcpSession {
                 cvar.notify_all();
                 return TurnDeliveryOutcome::Accepted {
                     turn_id: Some(turn_id),
+                };
+            }
+            if turn_completed_before_arm
+                && !guard
+                    .tracker
+                    .as_ref()
+                    .is_some_and(|t| t.active_tools().contains_key(&tool_call_id))
+            {
+                guard.in_flight_permissions.remove(&rpc_id);
+                return TurnDeliveryOutcome::OutcomeUnknown {
+                    stage: "session/request_permission".to_owned(),
+                    message: "active turn completed before permission decision was transmitted"
+                        .to_owned(),
                 };
             }
             if guard.reader_closed {

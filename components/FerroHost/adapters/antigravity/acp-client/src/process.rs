@@ -4,9 +4,11 @@
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::io::{self, BufRead, BufReader, Read, Write};
+#[cfg(any(unix, test))]
+use std::io::Read;
+use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -596,9 +598,39 @@ impl fmt::Debug for SupervisedStdioChild {
     }
 }
 
+#[cfg(any(not(unix), test))]
+const LIVE_STDIO_TRANSPORT_OP: &str = "live_stdio_transport";
+#[cfg(any(not(unix), test))]
+const UNQUALIFIED_WINDOWS_STDIO_REASON: &str = "bounded live ACP stdio writes require Unix non-blocking pipes; live Windows stdio is not yet qualified";
+
+#[cfg(any(not(unix), test))]
+pub(crate) fn unsupported_live_stdio_error() -> AcpClientError {
+    AcpClientError::Unsupported {
+        operation: LIVE_STDIO_TRANSPORT_OP.to_owned(),
+        reason: UNQUALIFIED_WINDOWS_STDIO_REASON.to_owned(),
+    }
+}
+
 impl SupervisedStdioChild {
     /// Spawn a supervised 1:1 ACP stdio subprocess according to `config`.
     pub fn spawn(config: &AcpLaunchConfig) -> Result<AcpTransport, AcpClientError> {
+        config.validate()?;
+        #[cfg(not(unix))]
+        {
+            Err(unsupported_live_stdio_error())
+        }
+        #[cfg(unix)]
+        {
+            Self::spawn_unix(config)
+        }
+    }
+
+    #[cfg(unix)]
+    fn spawn_unix(config: &AcpLaunchConfig) -> Result<AcpTransport, AcpClientError> {
+        use std::io::BufReader;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
         let args = config.render_cli_args()?;
         let env = config.build_child_env(std::env::vars_os())?;
 
@@ -611,21 +643,16 @@ impl SupervisedStdioChild {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-
-            // SAFETY: `setpgid(0, 0)` is async-signal-safe and places the spawned child into its
-            // own process group so graceful shutdown and Drop can signal and reap the entire
-            // subtree cleanly without affecting the parent's process group.
-            unsafe {
-                cmd.pre_exec(|| {
-                    if libc::setpgid(0, 0) != 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
+        // SAFETY: `setpgid(0, 0)` is async-signal-safe and places the spawned child into its
+        // own process group so graceful shutdown and Drop can signal and reap the entire
+        // subtree cleanly without affecting the parent's process group.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
         }
 
         let mut child = cmd.spawn().map_err(|err| {
@@ -648,7 +675,6 @@ impl SupervisedStdioChild {
 
         let write_deadline = Arc::new(Mutex::new(None));
         let write_aborted = Arc::new(AtomicBool::new(false));
-        #[cfg(unix)]
         let writer: Box<dyn Write + Send> = match NonBlockingChildStdin::new(
             stdin,
             Arc::clone(&write_deadline),
@@ -661,8 +687,6 @@ impl SupervisedStdioChild {
                 return Err(err);
             }
         };
-        #[cfg(not(unix))]
-        let writer: Box<dyn Write + Send> = Box::new(stdin);
 
         let stderr_ring = Arc::new(Mutex::new(VecDeque::with_capacity(
             STDERR_RING_CAPACITY.min(4096),
@@ -855,6 +879,7 @@ impl Drop for SupervisedStdioChild {
     }
 }
 
+#[cfg(any(unix, test))]
 fn drain_stderr_bounded<R: Read>(mut reader: R, ring: Arc<Mutex<VecDeque<u8>>>, capacity: usize) {
     let mut chunk = [0u8; 4096];
     loop {
@@ -867,6 +892,7 @@ fn drain_stderr_bounded<R: Read>(mut reader: R, ring: Arc<Mutex<VecDeque<u8>>>, 
     }
 }
 
+#[cfg(any(unix, test))]
 fn push_bounded_bytes(ring: &Mutex<VecDeque<u8>>, data: &[u8], capacity: usize) {
     if capacity == 0 || data.is_empty() {
         return;
@@ -966,8 +992,9 @@ pub(crate) fn test_abs_path(subpath: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
+    use std::io::{BufReader, Cursor};
 
+    use ferrohost_contracts::VendorAdapterError;
     use serde_json::json;
 
     use super::*;
@@ -1271,5 +1298,34 @@ mod tests {
             args.windows(2)
                 .any(|w| w == ["--app-data-dir", appdata.as_str()])
         );
+    }
+
+    #[test]
+    fn non_unix_live_stdio_refusal_contract_is_explicit_and_typed() {
+        let err = unsupported_live_stdio_error();
+        assert_eq!(
+            err,
+            AcpClientError::Unsupported {
+                operation: "live_stdio_transport".to_owned(),
+                reason: "bounded live ACP stdio writes require Unix non-blocking pipes; live Windows stdio is not yet qualified".to_owned(),
+            }
+        );
+        assert!(matches!(
+            VendorAdapterError::from(err),
+            VendorAdapterError::Unsupported {
+                ref vendor,
+                ref operation,
+                ref reason,
+            } if vendor == "antigravity"
+                && operation == "live_stdio_transport"
+                && reason.contains("Unix non-blocking pipes")
+        ));
+
+        #[cfg(not(unix))]
+        {
+            let cfg = AcpLaunchConfig::new(test_abs_path("work/repo"));
+            let spawn_err = SupervisedStdioChild::spawn(&cfg).unwrap_err();
+            assert_eq!(spawn_err, unsupported_live_stdio_error());
+        }
     }
 }

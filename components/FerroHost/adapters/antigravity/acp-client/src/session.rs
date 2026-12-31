@@ -47,6 +47,8 @@ pub const ACP_CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const MAX_COMPLETED_PROMPTS: usize = 64;
 const MAX_PENDING_CONFIG_RPCS: usize = 64;
+const MAX_PRE_BIND_UPDATES: usize = 1024;
+const MAX_PRE_ARM_TOOL_CONFIRMS: usize = 64;
 
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -116,9 +118,9 @@ pub fn load_replay_over_transport(
     let init = conn.run_initialize(deadline)?;
     verify_required_capabilities(&init)?;
 
-    conn.enable_replay_buffering();
-    let cwd = sanitized.cwd_str()?;
     let rpc_id = conn.allocate_rpc_id();
+    conn.enable_replay_buffering(rpc_id.clone());
+    let cwd = sanitized.cwd_str()?;
     let frame = encode_session_load(rpc_id.clone(), session_id, cwd, &sanitized.mcp_servers)?;
     let result = conn.call_rpc_with_id(rpc_id, frame, "session/load", deadline)?;
     let load_res = decode_session_load_result(&result)?;
@@ -244,6 +246,7 @@ pub(crate) struct BoundedWriter {
 pub(crate) struct WriterLease<'a> {
     parent: &'a BoundedWriter,
     writer: Option<Box<dyn Write + Send>>,
+    retired: bool,
 }
 
 impl BoundedWriter {
@@ -277,6 +280,7 @@ impl BoundedWriter {
                 return Ok(WriterLease {
                     parent: self,
                     writer: Some(writer),
+                    retired: false,
                 });
             }
             match deadline {
@@ -325,10 +329,24 @@ impl WriterLease<'_> {
         stage: &'static str,
         deadline: Option<Instant>,
     ) -> Result<(), WriteFrameError> {
+        self.write_frame_until_with_after_write(frame, control, stage, deadline, || {})
+    }
+
+    pub(crate) fn write_frame_until_with_after_write<F>(
+        &mut self,
+        frame: &str,
+        control: &dyn AcpProcessControl,
+        stage: &'static str,
+        deadline: Option<Instant>,
+        after_write: F,
+    ) -> Result<(), WriteFrameError>
+    where
+        F: FnOnce(),
+    {
         let mut payload = Vec::with_capacity(frame.len().saturating_add(1));
         payload.extend_from_slice(frame.as_bytes());
         payload.push(b'\n');
-        self.write_payload_until(&payload, control, stage, deadline)
+        self.write_payload_until_with_after_write(&payload, control, stage, deadline, after_write)
     }
 
     pub(crate) fn write_frames_until(
@@ -344,16 +362,26 @@ impl WriterLease<'_> {
             payload.extend_from_slice(frame.as_bytes());
             payload.push(b'\n');
         }
-        self.write_payload_until(&payload, control, stage, deadline)
+        self.write_payload_until_with_after_write(&payload, control, stage, deadline, || {})
     }
 
-    fn write_payload_until(
+    fn retire_stream(&mut self) {
+        self.retired = true;
+        let discarded = self.writer.take();
+        drop(discarded);
+    }
+
+    fn write_payload_until_with_after_write<F>(
         &mut self,
         payload: &[u8],
         control: &dyn AcpProcessControl,
         stage: &'static str,
         deadline: Option<Instant>,
-    ) -> Result<(), WriteFrameError> {
+        after_write: F,
+    ) -> Result<(), WriteFrameError>
+    where
+        F: FnOnce(),
+    {
         let started = Instant::now();
         if let Some(dl) = deadline
             && started >= dl
@@ -367,62 +395,93 @@ impl WriterLease<'_> {
             });
         }
 
-        let Some(writer) = self.writer.as_mut() else {
+        if self.writer.is_none() {
             return Err(WriteFrameError {
                 error: AcpClientError::Exited("ACP stdin is closed".to_owned()),
                 partial_bytes_written: false,
             });
-        };
+        }
 
         control.set_write_deadline(deadline);
         let _dl_guard = WriteDeadlineGuard(control);
 
-        let mut written = 0usize;
-        while written < payload.len() {
-            match writer.write(&payload[written..]) {
-                Ok(0) => {
-                    return Err(WriteFrameError {
-                        error: AcpClientError::Transport(
-                            "ACP stdin closed unexpectedly (wrote 0 bytes)".to_owned(),
-                        ),
-                        partial_bytes_written: written > 0,
-                    });
+        let write_loop_result: Result<(), WriteFrameError> = {
+            let writer = self.writer.as_mut().expect("checked writer presence");
+            let mut written = 0usize;
+            loop {
+                if written >= payload.len() {
+                    break Ok(());
                 }
-                Ok(n) => written += n,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) if err.kind() == io::ErrorKind::TimedOut => {
-                    let timeout_ms =
-                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    return Err(WriteFrameError {
-                        error: AcpClientError::Timeout {
-                            stage: stage.to_owned(),
-                            timeout_ms,
-                        },
-                        partial_bytes_written: written > 0,
-                    });
-                }
-                Err(err) => {
-                    return Err(WriteFrameError {
-                        error: AcpClientError::Transport(format!(
-                            "failed writing ACP frame: {err}"
-                        )),
-                        partial_bytes_written: written > 0,
-                    });
+                match writer.write(&payload[written..]) {
+                    Ok(0) => {
+                        break Err(WriteFrameError {
+                            error: AcpClientError::Transport(
+                                "ACP stdin closed unexpectedly (wrote 0 bytes)".to_owned(),
+                            ),
+                            partial_bytes_written: written > 0,
+                        });
+                    }
+                    Ok(n) => written += n,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) if err.kind() == io::ErrorKind::TimedOut => {
+                        let timeout_ms =
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        break Err(WriteFrameError {
+                            error: AcpClientError::Timeout {
+                                stage: stage.to_owned(),
+                                timeout_ms,
+                            },
+                            partial_bytes_written: written > 0,
+                        });
+                    }
+                    Err(err) => {
+                        break Err(WriteFrameError {
+                            error: AcpClientError::Transport(format!(
+                                "failed writing ACP frame: {err}"
+                            )),
+                            partial_bytes_written: written > 0,
+                        });
+                    }
                 }
             }
+        };
+
+        if let Err(err) = write_loop_result {
+            if err.partial_bytes_written {
+                self.retire_stream();
+            }
+            return Err(err);
         }
 
-        writer.flush().map_err(|err| WriteFrameError {
-            error: if err.kind() == io::ErrorKind::TimedOut {
-                AcpClientError::Timeout {
-                    stage: stage.to_owned(),
-                    timeout_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                }
-            } else {
-                AcpClientError::Transport(format!("failed flushing ACP frame: {err}"))
-            },
-            partial_bytes_written: !payload.is_empty(),
-        })
+        // All payload bytes have been handed to `writer.write(...)`: run caller hook immediately
+        // before `writer.flush()`.
+        after_write();
+
+        let flush_result = self
+            .writer
+            .as_mut()
+            .expect("writer still present before flush")
+            .flush();
+        if let Err(err) = flush_result {
+            let partial_bytes_written = !payload.is_empty();
+            if partial_bytes_written {
+                self.retire_stream();
+            }
+            return Err(WriteFrameError {
+                error: if err.kind() == io::ErrorKind::TimedOut {
+                    AcpClientError::Timeout {
+                        stage: stage.to_owned(),
+                        timeout_ms: u64::try_from(started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                    }
+                } else {
+                    AcpClientError::Transport(format!("failed flushing ACP frame: {err}"))
+                },
+                partial_bytes_written,
+            });
+        }
+
+        Ok(())
     }
 }
 
@@ -431,6 +490,9 @@ impl Drop for WriterLease<'_> {
         let discard = {
             let mut guard = self.parent.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.in_use = false;
+            if self.retired {
+                guard.closed = true;
+            }
             let writer = self.writer.take();
             let discard = if guard.closed {
                 writer
@@ -479,18 +541,33 @@ pub(crate) struct TrackedPermission {
 #[derive(Debug, Clone)]
 pub(crate) struct InFlightPermissionResponse {
     pub(crate) tool_call_id: String,
+    pub(crate) prompt_rpc_id: Option<RpcId>,
     pub(crate) decision: PermissionDecision,
     pub(crate) confirmed: bool,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) enum PendingConfigRpc {
-    SetConfigOption,
+    SetConfigOption {
+        config_rpc_seq: u64,
+        notification_mode_version_at_send: u64,
+    },
     SetMode {
         requested_mode: String,
+        config_rpc_seq: u64,
         notification_mode_version_at_send: u64,
-        set_mode_seq: u64,
+        async_mode_notification_version_at_send: u64,
     },
+}
+
+impl PendingConfigRpc {
+    fn config_rpc_seq(&self) -> u64 {
+        match self {
+            Self::SetConfigOption { config_rpc_seq, .. } | Self::SetMode { config_rpc_seq, .. } => {
+                *config_rpc_seq
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -510,8 +587,10 @@ pub(crate) struct SessionState {
     pub(crate) config_version: u64,
     pub(crate) mode_version: u64,
     pub(crate) notification_mode_version: u64,
-    next_set_mode_seq: u64,
-    last_completed_set_mode_seq: u64,
+    pub(crate) async_mode_notification_version: u64,
+    next_config_rpc_seq: u64,
+    last_applied_config_rpc_seq: u64,
+    last_mode_uncertain_seq: u64,
     pub(crate) mode_uncertain: bool,
     pending_rpcs: HashMap<RpcId, Option<RpcReply>>,
     pending_config_rpcs: HashMap<RpcId, PendingConfigRpc>,
@@ -519,14 +598,26 @@ pub(crate) struct SessionState {
     config_rpc_outcomes: HashMap<RpcId, ConfigRpcApplied>,
     pub(crate) completed_prompts: HashMap<RpcId, PromptCompletion>,
     completed_prompt_order: VecDeque<RpcId>,
+    pub(crate) server_settled_prompt_rpcs: HashSet<RpcId>,
+    server_settled_prompt_order: VecDeque<RpcId>,
     pub(crate) timed_out_prompt_rpcs: HashSet<RpcId>,
     pub(crate) tracked_permissions: Vec<TrackedPermission>,
     pub(crate) in_flight_permissions: HashMap<RpcId, InFlightPermissionResponse>,
+    pub(crate) event_seq: u64,
+    pub(crate) last_allow_tool_confirm_seq: HashMap<RpcId, u64>,
+    pub(crate) last_deny_tool_confirm_seq: HashMap<RpcId, u64>,
+    last_tool_confirm_order: VecDeque<RpcId>,
+    pub(crate) last_sole_perm_agent_chunk: Option<(RpcId, u64)>,
     pub(crate) turn_cancelled_seq: u64,
     pub(crate) cancel_in_progress: usize,
     pub(crate) active_prompt_saw_evidence: bool,
     pub(crate) protocol_integrity_fence: bool,
     pub(crate) protocol_integrity_reason: Option<String>,
+    pre_bind_updates: Vec<AcpSessionUpdate>,
+    pre_bind_updates_overflowed: bool,
+    pre_bind_corrupt_updates: Vec<(Option<String>, String)>,
+    replay_rpc_id: Option<RpcId>,
+    replay_sealed: bool,
     replay_buffer: Option<Vec<AcpSessionUpdate>>,
     replay_error: Option<AcpClientError>,
     pub(crate) reader_closed: bool,
@@ -543,8 +634,10 @@ impl SessionState {
             config_version: 0,
             mode_version: 0,
             notification_mode_version: 0,
-            next_set_mode_seq: 0,
-            last_completed_set_mode_seq: 0,
+            async_mode_notification_version: 0,
+            next_config_rpc_seq: 0,
+            last_applied_config_rpc_seq: 0,
+            last_mode_uncertain_seq: 0,
             mode_uncertain: false,
             pending_rpcs: HashMap::new(),
             pending_config_rpcs: HashMap::new(),
@@ -552,19 +645,41 @@ impl SessionState {
             config_rpc_outcomes: HashMap::new(),
             completed_prompts: HashMap::new(),
             completed_prompt_order: VecDeque::new(),
+            server_settled_prompt_rpcs: HashSet::new(),
+            server_settled_prompt_order: VecDeque::new(),
             timed_out_prompt_rpcs: HashSet::new(),
             tracked_permissions: Vec::new(),
             in_flight_permissions: HashMap::new(),
+            event_seq: 0,
+            last_allow_tool_confirm_seq: HashMap::new(),
+            last_deny_tool_confirm_seq: HashMap::new(),
+            last_tool_confirm_order: VecDeque::new(),
+            last_sole_perm_agent_chunk: None,
             turn_cancelled_seq: 0,
             cancel_in_progress: 0,
             active_prompt_saw_evidence: false,
             protocol_integrity_fence: false,
             protocol_integrity_reason: None,
+            pre_bind_updates: Vec::new(),
+            pre_bind_updates_overflowed: false,
+            pre_bind_corrupt_updates: Vec::new(),
+            replay_rpc_id: None,
+            replay_sealed: false,
             replay_buffer: None,
             replay_error: None,
             reader_closed: false,
             reader_error: None,
         }
+    }
+
+    fn allocate_config_rpc_seq(&mut self) -> u64 {
+        self.next_config_rpc_seq = self.next_config_rpc_seq.saturating_add(1);
+        self.next_config_rpc_seq
+    }
+
+    fn latch_mode_uncertain(&mut self, seq: u64) {
+        self.mode_uncertain = true;
+        self.last_mode_uncertain_seq = self.last_mode_uncertain_seq.max(seq);
     }
 
     fn register_pending_config_rpc(&mut self, rpc_id: RpcId, kind: PendingConfigRpc) {
@@ -630,34 +745,140 @@ impl SessionState {
         self.completed_prompts.insert(rpc_id, completion);
     }
 
+    fn record_server_settled_prompt(&mut self, rpc_id: RpcId) {
+        if self.server_settled_prompt_rpcs.insert(rpc_id.clone()) {
+            while self.server_settled_prompt_order.len() >= MAX_COMPLETED_PROMPTS {
+                if let Some(evicted) = self.server_settled_prompt_order.pop_front() {
+                    self.server_settled_prompt_rpcs.remove(&evicted);
+                }
+            }
+            self.server_settled_prompt_order.push_back(rpc_id);
+        }
+    }
+
+    fn record_tool_confirm_seq(&mut self, rpc_id: RpcId, allow_confirm: bool, deny_confirm: bool) {
+        if !allow_confirm && !deny_confirm {
+            return;
+        }
+        let tracked = self.last_allow_tool_confirm_seq.contains_key(&rpc_id)
+            || self.last_deny_tool_confirm_seq.contains_key(&rpc_id);
+        if !tracked {
+            while self.last_tool_confirm_order.len() >= MAX_PRE_ARM_TOOL_CONFIRMS {
+                if let Some(evicted) = self.last_tool_confirm_order.pop_front() {
+                    self.last_allow_tool_confirm_seq.remove(&evicted);
+                    self.last_deny_tool_confirm_seq.remove(&evicted);
+                }
+            }
+            self.last_tool_confirm_order.push_back(rpc_id.clone());
+        }
+        self.event_seq = self.event_seq.wrapping_add(1);
+        let seq = self.event_seq;
+        if allow_confirm {
+            self.last_allow_tool_confirm_seq.insert(rpc_id.clone(), seq);
+        }
+        if deny_confirm {
+            self.last_deny_tool_confirm_seq.insert(rpc_id, seq);
+        }
+    }
+
+    /// Retire any unanswered `tracked_permissions` bound to `prompt_rpc_id`, removing them from
+    /// both `tracked_permissions` and `tracker.pending_permissions` so `pending_permissions()`
+    /// never exposes unanswerable entries after the prompt's actual terminal response.
+    ///
+    /// Already-answered permissions (already popped from `tracked_permissions` on transmission)
+    /// are intentionally left untouched in `tracker.pending_permissions` so `OutcomeUnknown`
+    /// permission fences stay intact.
+    fn retire_unanswered_permissions_for_prompt(&mut self, prompt_rpc_id: &RpcId) {
+        let mut retired_rpc_ids = Vec::new();
+        self.tracked_permissions.retain(|entry| {
+            if entry.prompt_rpc_id.as_ref() == Some(prompt_rpc_id) {
+                retired_rpc_ids.push(entry.rpc_id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(tracker) = self.tracker.as_mut() {
+            for rpc_id in &retired_rpc_ids {
+                let _ = tracker.on_permission_resolved(rpc_id);
+            }
+        }
+    }
+
+    /// Cancel and retire all tracked and in-flight permissions bound to `prompt_rpc_id` (plus
+    /// removing them from `tracker.pending_permissions`) and bump `turn_cancelled_seq`.
+    fn cancel_permissions_for_prompt(&mut self, prompt_rpc_id: &RpcId) {
+        let mut cancelled_rpc_ids = Vec::new();
+        self.tracked_permissions.retain(|entry| {
+            if entry.prompt_rpc_id.as_ref() == Some(prompt_rpc_id) {
+                cancelled_rpc_ids.push(entry.rpc_id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        self.in_flight_permissions.retain(|rpc_id, in_flight| {
+            if in_flight.prompt_rpc_id.as_ref() == Some(prompt_rpc_id) {
+                cancelled_rpc_ids.push(rpc_id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(tracker) = self.tracker.as_mut() {
+            for rpc_id in &cancelled_rpc_ids {
+                let _ = tracker.on_permission_resolved(rpc_id);
+            }
+        }
+        self.turn_cancelled_seq = self.turn_cancelled_seq.wrapping_add(1);
+    }
+
     /// Latch confirmation at event time for an in-flight permission whose `tool_call_id`
     /// uniquely matches `tool_call_id` among unresolved permissions and whose decision accepts
     /// `status` as progress (`AllowOnce` rejects `Pending` and `Cancelled`; `Deny` accepts only
     /// terminal statuses).
+    ///
+    /// Also records confirming event sequence for a still-unarmed tracked permission so a fast
+    /// server that reads bytes and replies during `writer.write()` (before `after_write()` arms
+    /// `in_flight_permissions`) is preserved cleanly.
     fn latch_tool_permission_confirmation(
         &mut self,
         tool_call_id: &str,
         status: AcpToolCallStatus,
     ) {
-        let Some(tracker) = self.tracker.as_ref() else {
-            return;
+        let sole_rpc_id = {
+            let Some(tracker) = self.tracker.as_ref() else {
+                return;
+            };
+            let mut matching_rpc_ids = tracker
+                .pending_permissions()
+                .iter()
+                .filter(|(_, perm)| perm.tool_call_id == tool_call_id)
+                .map(|(rpc_id, _)| rpc_id);
+            let Some(sole_rpc_id) = matching_rpc_ids.next() else {
+                return;
+            };
+            if matching_rpc_ids.next().is_some() {
+                return;
+            }
+            sole_rpc_id.clone()
         };
-        let mut matching_rpc_ids = tracker
-            .pending_permissions()
+        if let Some(in_flight) = self.in_flight_permissions.get_mut(&sole_rpc_id) {
+            if in_flight.tool_call_id == tool_call_id
+                && status_confirms_permission_decision(in_flight.decision, status)
+            {
+                in_flight.confirmed = true;
+            }
+        } else if self
+            .tracked_permissions
             .iter()
-            .filter(|(_, perm)| perm.tool_call_id == tool_call_id)
-            .map(|(rpc_id, _)| rpc_id);
-        let Some(sole_rpc_id) = matching_rpc_ids.next() else {
-            return;
-        };
-        if matching_rpc_ids.next().is_some() {
-            return;
-        }
-        if let Some(in_flight) = self.in_flight_permissions.get_mut(sole_rpc_id)
-            && in_flight.tool_call_id == tool_call_id
-            && status_confirms_permission_decision(in_flight.decision, status)
+            .any(|p| p.rpc_id == sole_rpc_id && p.tool_call_id == tool_call_id)
         {
-            in_flight.confirmed = true;
+            let allow_confirm =
+                status_confirms_permission_decision(PermissionDecision::AllowOnce, status);
+            let deny_confirm =
+                status_confirms_permission_decision(PermissionDecision::Deny, status);
+            self.record_tool_confirm_seq(sole_rpc_id, allow_confirm, deny_confirm);
         }
     }
 
@@ -687,6 +908,24 @@ impl SessionState {
         }
     }
 
+    /// Record a post-deny assistant response chunk arriving while a single tracked permission is
+    /// the sole unresolved permission (covers fast servers replying during `writer.write()` before
+    /// `after_write()` pops `tracked_permissions` and arms `in_flight_permissions`).
+    fn record_sole_tracked_perm_agent_chunk(&mut self) {
+        if self.tracked_permissions.len() != 1 {
+            return;
+        }
+        let sole_rpc_id = self.tracked_permissions[0].rpc_id.clone();
+        let Some(tracker) = self.tracker.as_ref() else {
+            return;
+        };
+        let pending = tracker.pending_permissions();
+        if pending.len() == 1 && pending.contains_key(&sole_rpc_id) {
+            self.event_seq = self.event_seq.wrapping_add(1);
+            self.last_sole_perm_agent_chunk = Some((sole_rpc_id, self.event_seq));
+        }
+    }
+
     fn apply_config_preserving_tier(&mut self, updated: AcpSessionConfig) {
         let preserved_tier = updated.tier.or_else(|| self.config.tier.clone());
         self.config = AcpSessionConfig {
@@ -696,6 +935,51 @@ impl SessionState {
             tier: preserved_tier,
         };
         self.config_version = self.config_version.wrapping_add(1);
+    }
+
+    fn apply_non_mode_config_preserving_tier(&mut self, updated: AcpSessionConfig) {
+        let preserved_mode = self.config.mode.clone();
+        let preserved_tier = updated.tier.or_else(|| self.config.tier.clone());
+        self.config = AcpSessionConfig {
+            model: updated.model,
+            thought_level: updated.thought_level,
+            mode: preserved_mode,
+            tier: preserved_tier,
+        };
+        self.config_version = self.config_version.wrapping_add(1);
+    }
+
+    fn apply_config_update_notification(&mut self, kind: &AcpSessionUpdateKind) {
+        match kind {
+            AcpSessionUpdateKind::ConfigOptionUpdate { config } => {
+                let prev_mode = self.config.mode.as_ref().map(|m| m.current_value.clone());
+                let next_mode = config.mode.as_ref().map(|m| m.current_value.clone());
+                self.apply_config_preserving_tier(config.clone());
+                if next_mode.is_some() {
+                    self.mode_version = self.mode_version.wrapping_add(1);
+                    self.notification_mode_version = self.notification_mode_version.wrapping_add(1);
+                    self.async_mode_notification_version =
+                        self.async_mode_notification_version.wrapping_add(1);
+                    self.mode_uncertain = false;
+                } else if prev_mode != next_mode {
+                    self.mode_version = self.mode_version.wrapping_add(1);
+                }
+            }
+            AcpSessionUpdateKind::CurrentModeUpdate { mode_id } => {
+                self.mode_version = self.mode_version.wrapping_add(1);
+                self.notification_mode_version = self.notification_mode_version.wrapping_add(1);
+                self.async_mode_notification_version =
+                    self.async_mode_notification_version.wrapping_add(1);
+                if self.config.apply_current_mode(mode_id).is_ok() {
+                    self.config_version = self.config_version.wrapping_add(1);
+                    self.mode_uncertain = false;
+                } else {
+                    let seq = self.next_config_rpc_seq;
+                    self.latch_mode_uncertain(seq);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -811,7 +1095,7 @@ impl RawConnection {
             return Err(err.error);
         }
 
-        self.wait_for_rpc_reply(rpc_id, false, stage, started, deadline)
+        self.wait_for_rpc_reply(rpc_id, false, None, stage, started, deadline)
             .map(|(val, _)| val)
     }
 
@@ -837,16 +1121,17 @@ impl RawConnection {
         // against the latest live config and register the pending config RPC atomically right
         // before writing.
         let mut lease = self.writer.acquire(stage, Some(deadline))?;
-        let (rpc_id, frame) = {
+        let (rpc_id, frame, config_rpc_seq) = {
             let (lock, _) = &*self.state;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             if !self.is_alive(&guard) {
                 return Err(self.exited_error(&guard));
             }
             let (rpc_id, frame, cfg_kind) = prepare(&mut guard)?;
+            let config_rpc_seq = cfg_kind.config_rpc_seq();
             guard.pending_rpcs.insert(rpc_id.clone(), None);
             guard.register_pending_config_rpc(rpc_id.clone(), cfg_kind);
-            (rpc_id, frame)
+            (rpc_id, frame, config_rpc_seq)
         };
 
         let write_result = lease.write_frame_until(&frame, &*self.control, stage, Some(deadline));
@@ -860,7 +1145,7 @@ impl RawConnection {
                 guard.config_rpc_outcomes.remove(&rpc_id);
                 if err.partial_bytes_written {
                     if is_set_mode {
-                        guard.mode_uncertain = true;
+                        guard.latch_mode_uncertain(config_rpc_seq);
                     }
                 } else {
                     guard.remove_pending_config_rpc(&rpc_id);
@@ -872,13 +1157,21 @@ impl RawConnection {
             return Err(err.error);
         }
 
-        self.wait_for_rpc_reply(rpc_id, is_set_mode, stage, started, deadline)
+        self.wait_for_rpc_reply(
+            rpc_id,
+            is_set_mode,
+            Some(config_rpc_seq),
+            stage,
+            started,
+            deadline,
+        )
     }
 
     fn wait_for_rpc_reply(
         &self,
         rpc_id: RpcId,
         is_set_mode: bool,
+        config_rpc_seq: Option<u64>,
         stage: &'static str,
         started: Instant,
         deadline: Instant,
@@ -899,7 +1192,8 @@ impl RawConnection {
                 guard.pending_rpcs.remove(&rpc_id);
                 guard.config_rpc_outcomes.remove(&rpc_id);
                 if is_set_mode {
-                    guard.mode_uncertain = true;
+                    let seq = config_rpc_seq.unwrap_or(guard.next_config_rpc_seq);
+                    guard.latch_mode_uncertain(seq);
                 }
                 return Err(self.exited_error(&guard));
             }
@@ -908,7 +1202,8 @@ impl RawConnection {
                 guard.pending_rpcs.remove(&rpc_id);
                 guard.config_rpc_outcomes.remove(&rpc_id);
                 if is_set_mode {
-                    guard.mode_uncertain = true;
+                    let seq = config_rpc_seq.unwrap_or(guard.next_config_rpc_seq);
+                    guard.latch_mode_uncertain(seq);
                 }
                 let timeout_ms = u64::try_from(now.saturating_duration_since(started).as_millis())
                     .unwrap_or(u64::MAX);
@@ -950,9 +1245,11 @@ impl RawConnection {
         Ok(InitializeResult::from_value(&result)?)
     }
 
-    fn enable_replay_buffering(&self) {
+    fn enable_replay_buffering(&self, rpc_id: RpcId) {
         let (lock, _) = &*self.state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.replay_rpc_id = Some(rpc_id);
+        guard.replay_sealed = false;
         guard.replay_buffer = Some(Vec::new());
         guard.replay_error = None;
     }
@@ -960,6 +1257,8 @@ impl RawConnection {
     fn take_replayed_updates(&self) -> Result<Vec<AcpSessionUpdate>, AcpClientError> {
         let (lock, _) = &*self.state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.replay_rpc_id = None;
+        guard.replay_sealed = false;
         let buf = guard.replay_buffer.take().unwrap_or_default();
         if let Some(err) = guard.replay_error.take() {
             return Err(err);
@@ -976,17 +1275,70 @@ impl RawConnection {
     ) {
         let (lock, cvar) = &*self.state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut tracker = AcpTurnTracker::new(session_id);
+        let mut tracker = AcpTurnTracker::new(session_id.clone());
         if let Some(updates) = replayed {
             tracker.seed_from_replay(updates);
         }
         guard.binding = Some(binding);
         guard.tracker = Some(tracker);
-        guard.config = config;
+
+        // Apply any config updates present in `session/load` replay first (chronologically
+        // prior to the `session/load` response), then overlay the `session/new`/`resume`/`load`
+        // response snapshot when it supplies dynamic axes.
+        guard.config = AcpSessionConfig::default();
+        guard.mode_uncertain = false;
+        if let Some(updates) = replayed {
+            for update in updates {
+                if update.session_id == session_id {
+                    guard.apply_config_update_notification(&update.kind);
+                }
+            }
+        }
+        let response_has_axes =
+            config.model.is_some() || config.thought_level.is_some() || config.mode.is_some();
+        if response_has_axes {
+            guard.apply_config_preserving_tier(config);
+            guard.mode_uncertain = false;
+        } else if config.tier.is_some() {
+            guard.config.tier = config.tier;
+        }
+
         guard.config_version = guard.config_version.wrapping_add(1);
         guard.mode_version = guard.mode_version.wrapping_add(1);
         guard.notification_mode_version = guard.notification_mode_version.wrapping_add(1);
-        guard.mode_uncertain = false;
+        guard.async_mode_notification_version =
+            guard.async_mode_notification_version.wrapping_add(1);
+
+        // Drain any `session/update` notifications that arrived after the open/resume/load
+        // response and before `bind_session`, applying them in receive order so
+        // `apply_launch_posture` observes the latest server mode.
+        let pre_bind = std::mem::take(&mut guard.pre_bind_updates);
+        let overflowed = std::mem::take(&mut guard.pre_bind_updates_overflowed);
+        for update in &pre_bind {
+            if update.session_id == session_id {
+                if let Some(tracker) = guard.tracker.as_mut() {
+                    let _ = tracker.on_session_update(update);
+                }
+                guard.apply_config_update_notification(&update.kind);
+            }
+        }
+        if overflowed {
+            let seq = guard.next_config_rpc_seq;
+            guard.latch_mode_uncertain(seq);
+        }
+        let pre_bind_corrupt = std::mem::take(&mut guard.pre_bind_corrupt_updates);
+        for (raw_sid, reason) in pre_bind_corrupt {
+            let relevant = match raw_sid {
+                Some(raw) => AcpSessionId::parse(&raw).map_or(true, |parsed| parsed == session_id),
+                None => true,
+            };
+            if relevant {
+                let seq = guard.next_config_rpc_seq;
+                guard.latch_mode_uncertain(seq);
+                guard.latch_protocol_integrity_fence(reason);
+            }
+        }
+
         cvar.notify_all();
     }
 
@@ -1133,23 +1485,53 @@ fn apply_config_rpc_response_in_receive_order(
 ) {
     let record_outcome = state.pending_rpcs.contains_key(id);
     match pending {
-        PendingConfigRpc::SetConfigOption => match decode_set_config_option_result(result) {
+        PendingConfigRpc::SetConfigOption {
+            config_rpc_seq,
+            notification_mode_version_at_send,
+        } => match decode_set_config_option_result(result) {
             Ok(decoded) => {
                 let applied_cfg = decoded.config.clone();
-                let prev_mode = state.config.mode.as_ref().map(|m| m.current_value.clone());
-                let next_mode = decoded
-                    .config
-                    .mode
-                    .as_ref()
-                    .map(|m| m.current_value.clone());
-                state.apply_config_preserving_tier(decoded.config);
-                if next_mode.is_some() {
-                    state.mode_version = state.mode_version.wrapping_add(1);
-                    state.notification_mode_version =
-                        state.notification_mode_version.wrapping_add(1);
-                    state.mode_uncertain = false;
-                } else if prev_mode != next_mode {
-                    state.mode_version = state.mode_version.wrapping_add(1);
+                if config_rpc_seq < state.last_applied_config_rpc_seq {
+                    // Strictly older than a newer applied config RPC: NEVER overwrite
+                    // `state.config`, NEVER overwrite confirmed mode, NEVER bump
+                    // `notification_mode_version`, and NEVER clear `state.mode_uncertain`.
+                } else {
+                    state.last_applied_config_rpc_seq = config_rpc_seq;
+                    let prev_mode = state.config.mode.as_ref().map(|m| m.current_value.clone());
+                    let next_mode = decoded
+                        .config
+                        .mode
+                        .as_ref()
+                        .map(|m| m.current_value.clone());
+                    let preserve_mode = state.notification_mode_version
+                        != notification_mode_version_at_send
+                        || state.has_pending_set_mode()
+                        || config_rpc_seq < state.last_mode_uncertain_seq;
+                    if preserve_mode {
+                        state.apply_non_mode_config_preserving_tier(decoded.config);
+                        if state.has_pending_set_mode()
+                            && next_mode.is_some()
+                            && state.notification_mode_version == notification_mode_version_at_send
+                        {
+                            // A concurrent `configOptions` snapshot carrying a mode arrived while
+                            // a `set_mode` is in flight: bump `notification_mode_version` (not
+                            // `async_mode_notification_version`) so a bare `{}` reply for that
+                            // in-flight `set_mode` fails closed instead of blindly assuming
+                            // ordering over this snapshot.
+                            state.notification_mode_version =
+                                state.notification_mode_version.wrapping_add(1);
+                        }
+                    } else {
+                        state.apply_config_preserving_tier(decoded.config);
+                        if next_mode.is_some() {
+                            state.mode_version = state.mode_version.wrapping_add(1);
+                            state.notification_mode_version =
+                                state.notification_mode_version.wrapping_add(1);
+                            state.mode_uncertain = false;
+                        } else if prev_mode != next_mode {
+                            state.mode_version = state.mode_version.wrapping_add(1);
+                        }
+                    }
                 }
                 if record_outcome {
                     state
@@ -1168,11 +1550,12 @@ fn apply_config_rpc_response_in_receive_order(
         },
         PendingConfigRpc::SetMode {
             requested_mode,
+            config_rpc_seq,
             notification_mode_version_at_send,
-            set_mode_seq,
+            async_mode_notification_version_at_send,
         } => {
             let Some(obj) = result.as_object() else {
-                state.mode_uncertain = true;
+                state.latch_mode_uncertain(config_rpc_seq);
                 if record_outcome {
                     state.config_rpc_outcomes.insert(
                         id.clone(),
@@ -1189,7 +1572,11 @@ fn apply_config_rpc_response_in_receive_order(
                 return;
             };
 
-            if obj.contains_key("configOptions") || obj.contains_key("config_options") {
+            let has_config_options =
+                obj.contains_key("configOptions") || obj.contains_key("config_options");
+            let is_stale = config_rpc_seq < state.last_applied_config_rpc_seq;
+
+            if has_config_options {
                 match decode_set_config_option_result(result) {
                     Ok(decoded) => {
                         let effective_mode = decoded
@@ -1197,27 +1584,80 @@ fn apply_config_rpc_response_in_receive_order(
                             .mode
                             .as_ref()
                             .map(|m| m.current_value.clone());
-                        state.apply_config_preserving_tier(decoded.config);
-                        state.mode_version = state.mode_version.wrapping_add(1);
-                        if effective_mode.is_some() {
-                            state.notification_mode_version =
-                                state.notification_mode_version.wrapping_add(1);
-                        }
-                        state.last_completed_set_mode_seq =
-                            state.last_completed_set_mode_seq.max(set_mode_seq);
-                        state.mode_uncertain = effective_mode.is_none();
-                        if record_outcome {
-                            state.config_rpc_outcomes.insert(
-                                id.clone(),
-                                ConfigRpcApplied::Mode {
-                                    effective_mode,
-                                    decode_error: None,
-                                },
-                            );
+                        let current_mode = if state.mode_uncertain {
+                            None
+                        } else {
+                            state.config.mode.as_ref().map(|m| m.current_value.clone())
+                        };
+                        if is_stale {
+                            // Strictly older than a newer applied config RPC: NEVER overwrite a
+                            // newer confirmed mode or clear a newer `mode_uncertain`.
+                            if effective_mode.is_none() || effective_mode != current_mode {
+                                state.latch_mode_uncertain(config_rpc_seq);
+                            }
+                            if record_outcome {
+                                let reported = if state.mode_uncertain {
+                                    None
+                                } else {
+                                    current_mode
+                                };
+                                state.config_rpc_outcomes.insert(
+                                    id.clone(),
+                                    ConfigRpcApplied::Mode {
+                                        effective_mode: reported,
+                                        decode_error: None,
+                                    },
+                                );
+                            }
+                        } else if state.async_mode_notification_version
+                            != async_mode_notification_version_at_send
+                        {
+                            // A server notification arrived AFTER this `SetMode` was sent: do NOT
+                            // overwrite the newer notification's mode with a potentially stale reply.
+                            state.last_applied_config_rpc_seq = config_rpc_seq;
+                            if effective_mode.is_none() || effective_mode != current_mode {
+                                state.latch_mode_uncertain(config_rpc_seq);
+                            }
+                            if record_outcome {
+                                let reported = if state.mode_uncertain {
+                                    None
+                                } else {
+                                    current_mode
+                                };
+                                state.config_rpc_outcomes.insert(
+                                    id.clone(),
+                                    ConfigRpcApplied::Mode {
+                                        effective_mode: reported,
+                                        decode_error: None,
+                                    },
+                                );
+                            }
+                        } else {
+                            state.apply_config_preserving_tier(decoded.config);
+                            state.last_applied_config_rpc_seq = config_rpc_seq;
+                            state.mode_version = state.mode_version.wrapping_add(1);
+                            if effective_mode.is_some() {
+                                state.notification_mode_version =
+                                    state.notification_mode_version.wrapping_add(1);
+                            }
+                            if effective_mode.is_none() || state.has_pending_set_mode() {
+                                state.latch_mode_uncertain(config_rpc_seq);
+                            } else {
+                                state.mode_uncertain = false;
+                            }
+                            if record_outcome {
+                                state.config_rpc_outcomes.insert(
+                                    id.clone(),
+                                    ConfigRpcApplied::Mode {
+                                        effective_mode,
+                                        decode_error: None,
+                                    },
+                                );
+                            }
                         }
                     }
                     Err(err) => {
-                        state.mode_uncertain = true;
+                        state.latch_mode_uncertain(config_rpc_seq);
                         if record_outcome {
                             state.config_rpc_outcomes.insert(
                                 id.clone(),
@@ -1229,8 +1669,8 @@ fn apply_config_rpc_response_in_receive_order(
                         }
                     }
                 }
-            } else if state.notification_mode_version == notification_mode_version_at_send
-                && set_mode_seq > state.last_completed_set_mode_seq
+            } else if !is_stale
+                && state.notification_mode_version == notification_mode_version_at_send
             {
                 // Server confirmed `requested_mode` via `{}` in order and no intervening
                 // server notification or explicit config snapshot superseded it. Do NOT bump
@@ -1240,8 +1680,10 @@ fn apply_config_rpc_response_in_receive_order(
                     Ok(()) => {
                         state.config_version = state.config_version.wrapping_add(1);
                         state.mode_version = state.mode_version.wrapping_add(1);
-                        state.last_completed_set_mode_seq = set_mode_seq;
-                        if record_outcome || !state.has_pending_set_mode() {
+                        state.last_applied_config_rpc_seq = config_rpc_seq;
+                        if state.has_pending_set_mode() {
+                            state.latch_mode_uncertain(config_rpc_seq);
+                        } else {
                             state.mode_uncertain = false;
                         }
                         if record_outcome {
@@ -1255,7 +1697,7 @@ fn apply_config_rpc_response_in_receive_order(
                         }
                     }
                     Err(err) => {
-                        state.mode_uncertain = true;
+                        state.latch_mode_uncertain(config_rpc_seq);
                         if record_outcome {
                             state.config_rpc_outcomes.insert(
                                 id.clone(),
@@ -1268,19 +1710,18 @@ fn apply_config_rpc_response_in_receive_order(
                     }
                 }
             } else {
-                // An intervening server notification (`current_mode_update` /
-                // `config_option_update`), explicit config snapshot, or newer `set_mode`
-                // arrived before this bare `{}` reply. If the current authoritative effective
-                // mode does not match `requested_mode`, ordering is ambiguous (the server may
-                // have applied `requested_mode` after emitting that update), so fail closed
-                // by latching `mode_uncertain = true`.
+                // Stale (`config_rpc_seq < last_applied_config_rpc_seq`) OR an intervening server
+                // notification (`current_mode_update` / `config_option_update`) or explicit config
+                // snapshot arrived before this bare `{}` reply. Never overwrite a newer confirmed
+                // mode or clear a newer `mode_uncertain`; if the current authoritative effective
+                // mode does not match `requested_mode`, fail closed with `mode_uncertain = true`.
                 let effective_mode = if state.mode_uncertain {
                     None
                 } else {
                     state.config.mode.as_ref().map(|m| m.current_value.clone())
                 };
                 if effective_mode.as_deref() != Some(requested_mode.as_str()) {
-                    state.mode_uncertain = true;
+                    state.latch_mode_uncertain(config_rpc_seq);
                 }
                 if record_outcome {
                     state.config_rpc_outcomes.insert(
@@ -1319,6 +1760,10 @@ fn is_params_relevant_to_bound_session(state: &SessionState, params: &Value) -> 
 fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
     match msg {
         IncomingMessage::Response { id, result } => {
+            if state.replay_rpc_id.as_ref() == Some(&id) {
+                state.replay_rpc_id = None;
+                state.replay_sealed = true;
+            }
             // Apply config RPC responses strictly in receive order inside `reader_loop` BEFORE
             // waking callers, including late replies to previously timed-out config RPCs!
             if let Some(pending_cfg) = state.remove_pending_config_rpc(&id) {
@@ -1338,6 +1783,7 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
 
             if let Some((request_id, observed_turn_id)) = active_match {
                 state.active_prompt_saw_evidence = false;
+                state.record_server_settled_prompt(id.clone());
                 match decode_prompt_result(&result) {
                     Ok(prompt_result) => {
                         let cancelled = prompt_result.stop_reason == AcpStopReason::Cancelled;
@@ -1350,6 +1796,7 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                             state.turn_cancelled_seq = state.turn_cancelled_seq.wrapping_add(1);
                         } else {
                             state.latch_sole_in_flight_permission_confirmation(false);
+                            state.retire_unanswered_permissions_for_prompt(&id);
                         }
                         state.record_completed_prompt(
                             id,
@@ -1366,6 +1813,7 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                                 "malformed_prompt_result".to_owned(),
                             );
                         }
+                        state.retire_unanswered_permissions_for_prompt(&id);
                         state.record_completed_prompt(
                             id,
                             PromptCompletion::OutcomeUnknown {
@@ -1378,10 +1826,30 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                 return;
             }
 
-            // Absorb late replies to already-timed-out prompts without clearing the fence.
-            state.timed_out_prompt_rpcs.remove(&id);
+            // Process terminal permission lifecycle on late replies to locally timed-out prompts
+            // while strictly preserving the unconfirmed delivery fence separately.
+            if state.timed_out_prompt_rpcs.remove(&id) {
+                state.record_server_settled_prompt(id.clone());
+                match decode_prompt_result(&result) {
+                    Ok(prompt_result) => {
+                        if prompt_result.stop_reason == AcpStopReason::Cancelled {
+                            state.cancel_permissions_for_prompt(&id);
+                        } else {
+                            state.latch_sole_in_flight_permission_confirmation(false);
+                            state.retire_unanswered_permissions_for_prompt(&id);
+                        }
+                    }
+                    Err(_) => {
+                        state.retire_unanswered_permissions_for_prompt(&id);
+                    }
+                }
+            }
         }
         IncomingMessage::ErrorResponse { id, error } => {
+            if state.replay_rpc_id.as_ref() == Some(&id) {
+                state.replay_rpc_id = None;
+                state.replay_sealed = true;
+            }
             let _ = state.remove_pending_config_rpc(&id);
             if let Some(slot) = state.pending_rpcs.get_mut(&id) {
                 *slot = Some(RpcReply::Error(error));
@@ -1398,6 +1866,11 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
             if let Some(request_id) = active_req_id {
                 let saw_evidence = state.active_prompt_saw_evidence;
                 state.active_prompt_saw_evidence = false;
+                state.record_server_settled_prompt(id.clone());
+                state.retire_unanswered_permissions_for_prompt(&id);
+                state
+                    .in_flight_permissions
+                    .retain(|_, inf| inf.prompt_rpc_id.as_ref() != Some(&id));
                 if is_pre_execution_prompt_error(error.code)
                     && !saw_evidence
                     && !state.protocol_integrity_fence
@@ -1435,7 +1908,15 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                 return;
             }
 
-            state.timed_out_prompt_rpcs.remove(&id);
+            // Preserve the unconfirmed delivery fence separately while retiring unanswered
+            // permissions and clearing unconfirmed in-flight permissions for the failed prompt.
+            if state.timed_out_prompt_rpcs.remove(&id) {
+                state.record_server_settled_prompt(id.clone());
+                state.retire_unanswered_permissions_for_prompt(&id);
+                state
+                    .in_flight_permissions
+                    .retain(|_, inf| inf.prompt_rpc_id.as_ref() != Some(&id));
+            }
         }
         IncomingMessage::Notification { method, params } => {
             if method != "session/update" {
@@ -1443,8 +1924,18 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
             }
             match decode_session_update(&params) {
                 Ok(update) => {
-                    if let Some(buf) = state.replay_buffer.as_mut() {
+                    if !state.replay_sealed
+                        && let Some(buf) = state.replay_buffer.as_mut()
+                    {
                         buf.push(update);
+                        return;
+                    }
+                    if state.tracker.is_none() {
+                        if state.pre_bind_updates.len() < MAX_PRE_BIND_UPDATES {
+                            state.pre_bind_updates.push(update);
+                        } else {
+                            state.pre_bind_updates_overflowed = true;
+                        }
                         return;
                     }
                     let bound_matches = state
@@ -1477,30 +1968,9 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                     }
 
                     match &update.kind {
-                        AcpSessionUpdateKind::ConfigOptionUpdate { config } => {
-                            let prev_mode =
-                                state.config.mode.as_ref().map(|m| m.current_value.clone());
-                            let next_mode = config.mode.as_ref().map(|m| m.current_value.clone());
-                            state.apply_config_preserving_tier(config.clone());
-                            if next_mode.is_some() {
-                                state.mode_version = state.mode_version.wrapping_add(1);
-                                state.notification_mode_version =
-                                    state.notification_mode_version.wrapping_add(1);
-                                state.mode_uncertain = false;
-                            } else if prev_mode != next_mode {
-                                state.mode_version = state.mode_version.wrapping_add(1);
-                            }
-                        }
-                        AcpSessionUpdateKind::CurrentModeUpdate { mode_id } => {
-                            state.mode_version = state.mode_version.wrapping_add(1);
-                            state.notification_mode_version =
-                                state.notification_mode_version.wrapping_add(1);
-                            if state.config.apply_current_mode(mode_id).is_ok() {
-                                state.config_version = state.config_version.wrapping_add(1);
-                                state.mode_uncertain = false;
-                            } else {
-                                state.mode_uncertain = true;
-                            }
+                        AcpSessionUpdateKind::ConfigOptionUpdate { .. }
+                        | AcpSessionUpdateKind::CurrentModeUpdate { .. } => {
+                            state.apply_config_update_notification(&update.kind);
                         }
                         AcpSessionUpdateKind::ToolCall(tc) => {
                             state.latch_tool_permission_confirmation(&tc.tool_call_id, tc.status);
@@ -1513,14 +1983,25 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                         AcpSessionUpdateKind::AgentMessageChunk { .. }
                         | AcpSessionUpdateKind::AgentThoughtChunk { .. } => {
                             state.latch_sole_in_flight_permission_confirmation(true);
+                            state.record_sole_tracked_perm_agent_chunk();
                         }
                         _ => {}
                     }
                 }
                 Err(proto_err) => {
-                    if state.replay_buffer.is_some() {
+                    if !state.replay_sealed && state.replay_buffer.is_some() {
                         if state.replay_error.is_none() {
                             state.replay_error = Some(AcpClientError::from(proto_err));
+                        }
+                    } else if state.tracker.is_none() {
+                        if state.pre_bind_corrupt_updates.len() < MAX_PRE_BIND_UPDATES {
+                            let raw_sid = extract_raw_session_id(&params).map(str::to_owned);
+                            state.pre_bind_corrupt_updates.push((
+                                raw_sid,
+                                format!("corrupt session/update before session bind: {proto_err}"),
+                            ));
+                        } else {
+                            state.pre_bind_updates_overflowed = true;
                         }
                     } else if is_params_relevant_to_bound_session(state, &params) {
                         state.latch_protocol_integrity_fence(format!(
@@ -1537,7 +2018,7 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
             let perm_req = match decode_permission_request(&params) {
                 Ok(req) => req,
                 Err(proto_err) => {
-                    if state.replay_buffer.is_none()
+                    if (state.replay_sealed || state.replay_buffer.is_none())
                         && is_params_relevant_to_bound_session(state, &params)
                     {
                         state.latch_protocol_integrity_fence(format!(
@@ -1550,14 +2031,20 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
             let Some(binding) = state.binding.clone() else {
                 return;
             };
+            let timed_out_sole_rpc = (state.timed_out_prompt_rpcs.len() == 1)
+                .then(|| state.timed_out_prompt_rpcs.iter().next().cloned())
+                .flatten();
             let Some(tracker) = state.tracker.as_mut() else {
                 return;
             };
             if perm_req.session_id != *tracker.session_id() {
                 return;
             }
-            let prompt_rpc_id = tracker.active_prompt().map(|a| a.rpc_id.clone());
-            let has_active_prompt = prompt_rpc_id.is_some();
+            let prompt_rpc_id = tracker
+                .active_prompt()
+                .map(|a| a.rpc_id.clone())
+                .or(timed_out_sole_rpc);
+            let has_active_prompt = tracker.active_prompt().is_some();
             let request_id_str = id.to_string();
             if !is_valid_contract_id(&request_id_str)
                 || state
@@ -1574,6 +2061,13 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                 .active_prompt()
                 .and_then(|a| a.observed_turn_id.clone())
                 .or_else(|| tracker.active_prompt().map(|a| a.request_id.clone()))
+                .or_else(|| {
+                    tracker.unconfirmed_fence().map(|f| {
+                        f.observed_turn_id
+                            .clone()
+                            .unwrap_or_else(|| f.request_id.clone())
+                    })
+                })
                 .unwrap_or_else(|| perm_req.tool_call.tool_call_id.clone());
             if !is_valid_contract_id(&turn_id) {
                 state.latch_protocol_integrity_fence(
@@ -1839,10 +2333,17 @@ impl AcpSession {
     /// - `Bypass`: `--dangerously-skip-permissions` was passed on CLI; no post-open RPC.
     fn apply_launch_posture(&self, deadline: Instant) -> Result<(), AcpClientError> {
         if let Some(target_mode) = self.launch_config.posture.target_session_mode() {
-            let current = self.config().mode.as_ref().map(|m| m.current_value.clone());
+            let (current, mode_uncertain) = {
+                let (lock, _) = &*self.conn.state;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    guard.config.mode.as_ref().map(|m| m.current_value.clone()),
+                    guard.mode_uncertain,
+                )
+            };
             let needs_change = match (self.launch_config.posture, current.as_deref()) {
-                (AcpLaunchPosture::Default, None) => false,
-                (_, cur) => cur != Some(target_mode),
+                (AcpLaunchPosture::Default, None) => mode_uncertain,
+                (_, cur) => mode_uncertain || cur != Some(target_mode),
             };
             if needs_change {
                 let remaining = deadline
@@ -1851,11 +2352,19 @@ impl AcpSession {
                 let allow_escalation = self.launch_config.posture == AcpLaunchPosture::AcceptEdits;
                 self.set_mode(target_mode, allow_escalation, remaining)?;
             }
-            let effective = self.config().mode.as_ref().map(|m| m.current_value.clone());
-            let mode_matches = match (self.launch_config.posture, effective.as_deref()) {
-                (AcpLaunchPosture::Default, None) => true,
-                (_, eff) => eff == Some(target_mode),
+            let (effective, effective_uncertain) = {
+                let (lock, _) = &*self.conn.state;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    guard.config.mode.as_ref().map(|m| m.current_value.clone()),
+                    guard.mode_uncertain,
+                )
             };
+            let mode_matches = !effective_uncertain
+                && match (self.launch_config.posture, effective.as_deref()) {
+                    (AcpLaunchPosture::Default, None) => true,
+                    (_, eff) => eff == Some(target_mode),
+                };
             if !mode_matches {
                 return Err(AcpClientError::Protocol(AcpProtocolError::InvalidJsonRpc(
                     format!(
@@ -1944,8 +2453,8 @@ impl AcpSession {
                 (res.config, None)
             }
             AcpResumeMode::Load => {
-                conn.enable_replay_buffering();
                 let rpc_id = conn.allocate_rpc_id();
+                conn.enable_replay_buffering(rpc_id.clone());
                 let frame =
                     encode_session_load(rpc_id.clone(), &session_id, cwd, &config.mcp_servers)?;
                 let result = conn.call_rpc_with_id(rpc_id, frame, "session/load", deadline)?;
@@ -2037,10 +2546,19 @@ impl AcpSession {
                     .map(|axis| axis.id.clone())
                     .unwrap_or_else(|| "model".to_owned());
                 sent_config_id = config_id.clone();
+                let notification_mode_version_at_send = guard.notification_mode_version;
+                let config_rpc_seq = guard.allocate_config_rpc_seq();
                 let rpc_id = guard.allocate_rpc_id();
                 let frame =
                     encode_set_config_option(rpc_id.clone(), &self.session_id, &config_id, model)?;
-                Ok((rpc_id, frame, PendingConfigRpc::SetConfigOption))
+                Ok((
+                    rpc_id,
+                    frame,
+                    PendingConfigRpc::SetConfigOption {
+                        config_rpc_seq,
+                        notification_mode_version_at_send,
+                    },
+                ))
             })
             .map_err(|err| normalize_timeout_err(err, timeout))?;
 
@@ -2106,10 +2624,19 @@ impl AcpSession {
                     .map(|axis| axis.id.clone())
                     .unwrap_or_else(|| "thought_level".to_owned());
                 sent_config_id = config_id.clone();
+                let notification_mode_version_at_send = guard.notification_mode_version;
+                let config_rpc_seq = guard.allocate_config_rpc_seq();
                 let rpc_id = guard.allocate_rpc_id();
                 let frame =
                     encode_set_config_option(rpc_id.clone(), &self.session_id, &config_id, level)?;
-                Ok((rpc_id, frame, PendingConfigRpc::SetConfigOption))
+                Ok((
+                    rpc_id,
+                    frame,
+                    PendingConfigRpc::SetConfigOption {
+                        config_rpc_seq,
+                        notification_mode_version_at_send,
+                    },
+                ))
             })
             .map_err(|err| normalize_timeout_err(err, timeout))?;
 
@@ -2186,8 +2713,8 @@ impl AcpSession {
                     .config
                     .validate_mode_transition(mode, allow_escalation)?;
                 let notification_mode_version_at_send = guard.notification_mode_version;
-                guard.next_set_mode_seq = guard.next_set_mode_seq.wrapping_add(1);
-                let set_mode_seq = guard.next_set_mode_seq;
+                let async_mode_notification_version_at_send = guard.async_mode_notification_version;
+                let config_rpc_seq = guard.allocate_config_rpc_seq();
                 let rpc_id = guard.allocate_rpc_id();
                 let frame = encode_set_mode(rpc_id.clone(), &self.session_id, mode)?;
                 Ok((
@@ -2195,8 +2722,9 @@ impl AcpSession {
                     frame,
                     PendingConfigRpc::SetMode {
                         requested_mode: mode.to_owned(),
+                        config_rpc_seq,
                         notification_mode_version_at_send,
-                        set_mode_seq,
+                        async_mode_notification_version_at_send,
                     },
                 ))
             })
@@ -2369,6 +2897,18 @@ impl AcpSession {
         drop(lease);
 
         if let Err(err) = write_result {
+            if !err.partial_bytes_written {
+                let (lock, cvar) = &*self.conn.state;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                guard.active_prompt_saw_evidence = false;
+                if let Some(tracker) = guard.tracker.as_mut() {
+                    let _ = tracker.on_prompt_error(&rpc_id);
+                }
+                cvar.notify_all();
+                return Err(TurnDeliveryOutcome::Rejected {
+                    reason: err.error.to_string(),
+                });
+            }
             {
                 let (lock, cvar) = &*self.conn.state;
                 let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2388,9 +2928,7 @@ impl AcpSession {
                 );
                 cvar.notify_all();
             }
-            if err.partial_bytes_written {
-                self.conn.shutdown_with_grace(Duration::ZERO);
-            }
+            self.conn.shutdown_with_grace(Duration::ZERO);
             return Err(TurnDeliveryOutcome::OutcomeUnknown {
                 stage: "session/prompt".to_owned(),
                 message: err.error.to_string(),
