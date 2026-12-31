@@ -3355,6 +3355,7 @@ fn finish_register_output(
 
 #[allow(clippy::too_many_arguments)]
 fn register_assignment_via_daemon(
+    env: &StateEnv<'_>,
     mut client: LocalClient,
     bound_registry: &BoundLocalRegistry,
     request: &LocalRequest,
@@ -3392,30 +3393,37 @@ fn register_assignment_via_daemon(
     // Reacquire shared authority on the exact originally bound registry and verify
     // registry identity, committed assignment, and hydration generation fence before
     // writing a hydration receipt.
-    let post = match RegistryAuthorityGuard::acquire_for_bound_file(
-        bound_registry.path.clone(),
-        bound_registry.kind,
+    let (post, allow_hydration_ack) = match open_registration_registry_with_mode(
+        env,
+        Some(bound_registry),
+        verdict.effective_generation.as_deref(),
         false,
+        |_| Ok(true),
     ) {
-        Ok(guard) if guard.identity() == &bound_registry.identity => {
-            guard.reopen_store().ok().map(|store| (store, guard))
-        }
-        _ => None,
-    };
-    let allow_hydration_ack = replace
-        && post.as_ref().is_some_and(|(store, guard)| {
-            guard.identity() == &bound_registry.identity
+        Ok((store, guard)) => {
+            let verified = guard.identity() == &bound_registry.identity
                 && matches!(
                     store.agent_by_name(&rec.name_key),
                     Ok(Some(ref current)) if current == &rec
                 )
                 && fl_hub::lifecycle::fence_hydration_register(
-                    store,
+                    &store,
                     &rec.name_key,
                     verdict.effective_generation.as_deref(),
                 )
-                .is_ok()
-        });
+                .is_ok();
+            (Some((store, guard)), replace && verified)
+        }
+        Err((_code, reason)) => {
+            let want_hydration_ack = replace && verdict.effective_generation.is_some();
+            if want_hydration_ack {
+                eprintln!(
+                    "fl wire register: warning: failed to reopen registry for hydration receipt: {reason}"
+                );
+            }
+            (None, want_hydration_ack)
+        }
+    };
     Ok(finish_register_output(
         post.as_ref().map(|(s, _)| s),
         &rec,
@@ -3848,6 +3856,7 @@ fn execute_register_with_hydration_env_output(
             match LocalClient::connect(&sock, DEFAULT_LOCAL_RPC_TIMEOUT) {
                 Ok(client) => {
                     return register_assignment_via_daemon(
+                        env,
                         client,
                         &bound_registry,
                         request,
@@ -3917,6 +3926,7 @@ fn execute_register_with_hydration_env_output(
                         )
                     })?;
                 register_assignment_via_daemon(
+                    env,
                     client,
                     &bound_registry,
                     request,
@@ -9639,6 +9649,182 @@ pub(crate) mod tests {
                 .is_none(),
             "stale receipt exists after decommission"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn register_assignment_via_daemon_retries_shared_reacquisition_for_hydration_receipt() {
+        use fl_core::StateStore;
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        let rig = HookRig::new(None);
+        let db_path = rig.dir.path().join("workspace.fls");
+        let env = StateEnv {
+            explicit_db: Some(&db_path),
+            default_store: &db_path,
+            cfg: &rig.cfg,
+            cwd: rig.dir.path(),
+        };
+        let store = fl_store::open_store(&db_path).unwrap();
+        store
+            .register_agent(RegisterAgentArgs {
+                display_name: "Fixture".into(),
+                email: None,
+                project: "old".into(),
+                role: AgentRole::Assistant,
+                extra_areas: vec![],
+                create_area: true,
+                replace: false,
+                at: now_at(),
+                by: "fixture".into(),
+            })
+            .unwrap();
+        let generation = fl_hub::lifecycle::next_hydration_generation();
+        let live_hosted = fl_hub::lifecycle::HostedSessionRecord {
+            session_protocol: fl_core::SessionProtocolKind::Native,
+            acp_session_id: None,
+            acp_generation: None,
+            acp_profile_fingerprint: None,
+            acp_assignment: None,
+            session_id: "codex:fixture".into(),
+            persona: "fixture".into(),
+            project: "new".into(),
+            role: "assistant".into(),
+            vendor: "codex".into(),
+            model: None,
+            thinking_level: None,
+            node_id: "local".into(),
+            hosted: true,
+            status: fl_hub::lifecycle::STATUS_RUNNING.into(),
+            block: None,
+            stop_reason: None,
+            launch_prerequisite_detail: None,
+            restart_policy: "on-failure".into(),
+            restart_count: 0,
+            tmux_target: Some("Fixture:codex".into()),
+            host_session_id: Some("Fixture.codex".into()),
+            cwd: None,
+            context_window: None,
+            posture: fl_core::permissions::Posture::Auto,
+            launch_permission: None,
+            permission_preset: None,
+            permission_preset_confirmed: false,
+            confirmed_permission: None,
+            hydration_dispatched: true,
+            hydration_status: fl_hub::lifecycle::HydrationStatus::Unconfirmed,
+            hydration_generation: Some(generation.clone()),
+            runtime_spawned: true,
+            tombstone_ids: Vec::new(),
+            vendor_session_id: None,
+            pid: None,
+            runtime_leader_pid: None,
+            pid_start_time: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            supervisor_transfer: false,
+            decommission_prepared_at_ms: None,
+        };
+        fl_hub::lifecycle::persist_hosted_session(&store, &live_hosted, "owner").unwrap();
+
+        let sock_path = rig.dir.path().join("none.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let db = db_path.clone();
+        let holder_released = Arc::new(AtomicBool::new(false));
+        let holder_released_bg = Arc::clone(&holder_released);
+        let server = std::thread::spawn(move || {
+            loop {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+                let req: LocalRequest = serde_json::from_str(&line).unwrap();
+                if matches!(req, LocalRequest::Status { .. }) {
+                    // evaluate_registration_guard probes Status before registration;
+                    // reject Status so it reads routes.json and proceeds to the RPC.
+                    stream
+                        .write_all(b"{\"status\":\"error\",\"message\":\"status unavailable\"}\n")
+                        .unwrap();
+                    continue;
+                }
+                let LocalRequest::RegisterWorkspaceAssignment { args, .. } = req else {
+                    panic!("unexpected request");
+                };
+                let registry = fl_store::open_store(&db).unwrap();
+                let agent = {
+                    let _guard = RegistryAuthorityGuard::acquire(&registry, true).unwrap();
+                    registry
+                        .register_agent_with_policy(args, AgentRegistrationPolicy::MemberOnly)
+                        .unwrap()
+                };
+                // Simulate another concurrent Hub launch briefly holding exclusive
+                // workspace authority right as the daemon replies to the CLI.
+                let (held_tx, held_rx) = mpsc::channel();
+                let db_holder = db.clone();
+                let released_flag = Arc::clone(&holder_released_bg);
+                let holder = std::thread::spawn(move || {
+                    let holder_registry = fl_store::open_store(&db_holder).unwrap();
+                    let exclusive =
+                        RegistryAuthorityGuard::acquire(&holder_registry, true).unwrap();
+                    held_tx.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(120));
+                    released_flag.store(true, Ordering::Release);
+                    drop(exclusive);
+                });
+                held_rx.recv().unwrap();
+                let response = LocalResponse::WorkspaceAssignmentRegistered { agent };
+                writeln!(stream, "{}", serde_json::to_string(&response).unwrap()).unwrap();
+                stream.flush().unwrap();
+                drop(stream);
+                holder.join().unwrap();
+                break;
+            }
+        });
+        // SAFETY: HookRig holds the environment lock.
+        unsafe {
+            std::env::set_var("CODEX_THREAD_ID", "t-new");
+        }
+        let result = execute_register_with_hydration_env(
+            &env,
+            "Fixture".into(),
+            "new".into(),
+            "assistant".into(),
+            None,
+            true,
+            Some(&generation),
+            None,
+        );
+        let released_before_return = holder_released.load(Ordering::Acquire);
+        server.join().unwrap();
+        assert_eq!(result.unwrap(), 0);
+        assert!(
+            released_before_return,
+            "register_assignment_via_daemon must retry until the concurrent exclusive guard releases"
+        );
+        assert_eq!(
+            store.agent_by_name("fixture").unwrap().unwrap().project,
+            "new"
+        );
+        let ack_entry = store
+            .get_state_by_key(
+                &StateScope::Workspace,
+                fl_core::state::StateConcern::Runtime,
+                &fl_hub::lifecycle::hydration_ack_slug(&generation),
+            )
+            .unwrap()
+            .expect("hydration receipt must be written after retrying shared reacquisition");
+        let fl_core::state::StatePayload::Runtime(rt) = ack_entry.payload else {
+            panic!("expected runtime state payload for hydration receipt");
+        };
+        let receipt: fl_hub::lifecycle::HydrationReceipt =
+            serde_json::from_value(rt.value).unwrap();
+        assert_eq!(receipt.persona, "fixture");
+        assert_eq!(receipt.generation, generation);
+        assert_eq!(receipt.session_id, "codex:fixture");
     }
 
     #[cfg(unix)]
