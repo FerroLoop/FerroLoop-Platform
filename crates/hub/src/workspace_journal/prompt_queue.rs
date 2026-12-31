@@ -1,5 +1,5 @@
-//! The Hub owns one operator FIFO per workspace, independent of the Codex
-//! direct-attempt ledger. A snapshot is a record of intent, never authority
+//! The Hub owns one durable prompt queue journal per workspace, independent
+//! of the Codex direct-attempt ledger. A snapshot is a record of intent, never authority
 //! to write to a vendor. The queue mutex serializes writes within this Hub.
 //! A private directory lock excludes a second Hub for the lifetime of the writer.
 
@@ -7,9 +7,10 @@ use super::{
     LockMode, PrivateDirectory, Workspace, append_suffix, check_restore_guard,
     verify_private_ancestors,
 };
+use crate::acp_queue::{AcpQueueBinding, AcpWireAdmission, MAX_WIRE_ADMISSIONS};
 use crate::{
     MAX_HUB_QUEUED_PROMPTS, MAX_QUEUED_PROMPT_BYTES, MAX_SESSION_QUEUED_PROMPTS, PromptQueueState,
-    QueuedDeliveryState, QueuedOperatorPrompt, REFUSED_PROMPT_RETENTION, stamp,
+    PromptSource, QueuedDeliveryState, QueuedOperatorPrompt, REFUSED_PROMPT_RETENTION, stamp,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -41,6 +42,8 @@ struct Image<T> {
     slot: Vec<u8>,
     next_seq: u64,
     rows: Vec<Row<T>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    acp_wire_admissions: Vec<AcpWireAdmission>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -49,6 +52,8 @@ struct Row<T> {
     seq: u64,
     item: T,
     archived_until_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    acp_binding: Option<AcpQueueBinding>,
     // These may fence alias reuse. Never turn these names back into a registration.
     aliases: BTreeSet<String>,
 }
@@ -187,12 +192,22 @@ impl PromptQueueState {
     }
 
     fn restore_rows(&mut self, mut image: Image<QueuedOperatorPrompt>) -> io::Result<()> {
-        if image.rows.len() > MAX_HUB_QUEUED_PROMPTS || image.next_seq > u64::MAX / 2 {
+        if image.rows.len() > MAX_HUB_QUEUED_PROMPTS
+            || image.next_seq > u64::MAX / 2
+            || image.acp_wire_admissions.len() > MAX_WIRE_ADMISSIONS
+        {
             return Err(invalid());
+        }
+        for receipt in image.acp_wire_admissions {
+            if !receipt.is_valid() || !self.acp_wire_admissions.insert(receipt) {
+                return Err(invalid());
+            }
         }
         self.next_seq = image.next_seq;
         image.rows.sort_by_key(|row| row.seq);
         let mut ids = BTreeSet::new();
+        let mut acp_request_ids = BTreeSet::new();
+        let mut live_wire_admissions = BTreeSet::new();
         let mut previous = 0;
         let now = now_ms();
         for row in image.rows {
@@ -209,6 +224,37 @@ impl PromptQueueState {
             previous = row.seq;
             item.admission_seq = row.seq;
             item.recovery_aliases = row.aliases;
+            item.acp_binding = row.acp_binding;
+            if let Some(pin) = item.acp_binding.as_ref() {
+                let request_id = item
+                    .acp_request_id
+                    .as_deref()
+                    .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                    .ok_or_else(invalid)?;
+                if !pin.is_valid()
+                    || row.archived_until_ms.is_some()
+                    || item.retained_as_draft
+                    || item.claude_terminal
+                    || item.intended_codex_thread_id.is_some()
+                    || !acp_request_ids.insert(request_id)
+                {
+                    return Err(invalid());
+                }
+            } else if item.acp_request_id.is_some() {
+                return Err(invalid());
+            }
+            match (item.source, item.wire_message_id.as_deref()) {
+                (PromptSource::Operator, None) => {}
+                (PromptSource::Wire, Some(id)) if item.acp_binding.is_some() => {
+                    let receipt = AcpWireAdmission::new(&item.session_id, id);
+                    if !self.acp_wire_admissions.contains(&receipt)
+                        || !live_wire_admissions.insert(receipt)
+                    {
+                        return Err(invalid());
+                    }
+                }
+                _ => return Err(invalid()),
+            }
             if let Some(expiry) = row.archived_until_ms {
                 if !item.retained_as_draft || item.delivery_state != QueuedDeliveryState::Refused {
                     return Err(invalid());
@@ -226,8 +272,13 @@ impl PromptQueueState {
                 QueuedDeliveryState::Sending | QueuedDeliveryState::Unconfirmed => {
                     item.mark_unconfirmed();
                     item.retained_as_draft = false;
-                    item.delivery_error = Some("Delivery is unconfirmed after a Hub restart. Inspect the original conversation before dismissing this prompt.".into());
+                    item.delivery_error = Some(if item.acp_binding.is_some() {
+                        "ACP delivery is unconfirmed after a Hub restart. The Hub can reconcile it after loading the original session.".into()
+                    } else {
+                        "Delivery is unconfirmed after a Hub restart. Inspect the original conversation before dismissing this prompt.".into()
+                    });
                 }
+                QueuedDeliveryState::Pending if item.acp_binding.is_some() => {}
                 QueuedDeliveryState::Pending => {
                     item.refuse("Hub restarted. Review this draft and its destination before submitting again.".into(), Some("hub_restarted"));
                     item.retained_as_draft = true;
@@ -322,6 +373,7 @@ impl PromptQueueState {
                 aliases: item.recovery_aliases.clone(),
                 item,
                 archived_until_ms,
+                acp_binding: item.acp_binding.clone(),
             })
             .collect();
         let bytes = serde_json::to_vec(&Image {
@@ -329,6 +381,7 @@ impl PromptQueueState {
             slot: self.journal.slot.as_os_str().as_bytes().to_vec(),
             next_seq: self.next_seq,
             rows,
+            acp_wire_admissions: self.acp_wire_admissions.iter().cloned().collect(),
         })?;
         if bytes.len() > MAX_BYTES {
             return Err(invalid());

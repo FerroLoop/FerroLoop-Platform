@@ -1,0 +1,429 @@
+//! ACP and native sessions share the Hub queue journal. ACP rows pin a logical driver
+//! identity so an exact-session load can recover them without authorizing native delivery.
+
+use crate::{
+    DirectPromptInput, DirectQueueRefusal, HubState, PromptQueueState, PromptSource,
+    QueuedDeliveryState, QueuedOperatorPrompt, stamp,
+};
+use fl_core::vendor_adapter::{
+    AdapterIdentityBinding, AdapterReadiness, InteractiveSessionDriver, TurnDeliveryOutcome,
+    TurnRequest,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::sync::Arc;
+use std::time::Duration;
+
+const OBSERVE_TIMEOUT: Duration = Duration::from_secs(1);
+// The synchronous driver delivery can wait for a full turn including tools.
+const PROMPT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const RECONCILE_TIMEOUT: Duration = Duration::from_secs(5);
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Wire can retry after losing a durable enqueue response, including after a Hub restart.
+/// Keep the receipts in the same image as the queue and refuse new Wire IDs at the bound.
+/// Expiring a receipt by age would allow a late retry to re-enqueue a delivered turn.
+pub(crate) const MAX_WIRE_ADMISSIONS: usize = 65_536;
+const MAX_QUEUE_ID_BYTES: usize = 128;
+const UNCONFIRMED: &str = "ACP delivery is unconfirmed. The Hub is checking the original request.";
+
+type AcpQueueAdmission = Option<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>)>;
+
+fn valid_queue_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_QUEUE_ID_BYTES
+        && id.trim() == id
+        && !id.chars().any(char::is_control)
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialOrd, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AcpWireAdmission {
+    session_id: String,
+    wire_message_id: String,
+}
+
+impl AcpWireAdmission {
+    pub(crate) fn new(session_id: &str, wire_message_id: &str) -> Self {
+        Self {
+            session_id: session_id.into(),
+            wire_message_id: wire_message_id.into(),
+        }
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        valid_queue_id(&self.session_id) && valid_queue_id(&self.wire_message_id)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AcpQueueBinding {
+    agent_id: String,
+    generation: u64,
+    host_session: String,
+    vendor_session_id: String,
+}
+
+impl AcpQueueBinding {
+    fn capture(binding: &AdapterIdentityBinding) -> Option<Self> {
+        let pin = Self {
+            agent_id: binding.agent_id.clone(),
+            generation: binding.generation,
+            host_session: binding.host_session.clone(),
+            vendor_session_id: binding.vendor_session_id.clone()?,
+        };
+        pin.is_valid().then_some(pin)
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        [&self.agent_id, &self.host_session, &self.vendor_session_id]
+            .into_iter()
+            .all(|id| {
+                !id.is_empty()
+                    && id.len() <= 1_024
+                    && id.trim() == id
+                    && !id.chars().any(char::is_control)
+            })
+    }
+
+    fn matches(&self, binding: &AdapterIdentityBinding) -> bool {
+        self.agent_id == binding.agent_id
+            && self.generation == binding.generation
+            && self.host_session == binding.host_session
+            && Some(self.vendor_session_id.as_str()) == binding.vendor_session_id.as_deref()
+    }
+}
+
+impl HubState {
+    /// Operator and Wire admissions use the same mutex, sequence and checkpoint. A duplicate
+    /// Wire ID is acknowledged only when the journal still owns its durable image.
+    pub(crate) fn enqueue_acp_prompt(
+        &self,
+        session_id: &str,
+        binding: &AdapterIdentityBinding,
+        input: DirectPromptInput,
+        wire_message_id: Option<&str>,
+    ) -> Result<AcpQueueAdmission, DirectQueueRefusal> {
+        if !self
+            .acp_driver(session_id)
+            .is_some_and(|driver| driver.binding() == *binding)
+        {
+            return Err(DirectQueueRefusal::Unavailable);
+        }
+        // An admission remains pinned if the lifecycle closes or swaps the driver during
+        // the checkpoint. Wire's next attempt cannot duplicate the admitted item.
+        self.enqueue_bound_acp_prompt(session_id, binding, input, wire_message_id)
+    }
+
+    fn enqueue_bound_acp_prompt(
+        &self,
+        session_id: &str,
+        binding: &AdapterIdentityBinding,
+        input: DirectPromptInput,
+        wire_message_id: Option<&str>,
+    ) -> Result<AcpQueueAdmission, DirectQueueRefusal> {
+        let pin = AcpQueueBinding::capture(binding).ok_or(DirectQueueRefusal::Unavailable)?;
+        let receipt = wire_message_id.map(|id| AcpWireAdmission::new(session_id, id));
+        let mut queues = self
+            .prompt_queues
+            .lock()
+            .map_err(|_| DirectQueueRefusal::Unavailable)?;
+        if !queues.queue_available() {
+            return Err(DirectQueueRefusal::Unavailable);
+        }
+        if let Some(receipt) = &receipt {
+            if !receipt.is_valid() {
+                return Err(DirectQueueRefusal::Unavailable);
+            }
+            if queues.acp_wire_admissions.contains(receipt) {
+                return Ok(None);
+            }
+            if queues.acp_wire_admissions.len() >= MAX_WIRE_ADMISSIONS {
+                return Err(DirectQueueRefusal::Unavailable);
+            }
+        }
+        if !queues.has_room(session_id) {
+            return Err(DirectQueueRefusal::Full {
+                refused_drafts_hold_room: queues.refused_drafts_hold_room(session_id),
+            });
+        }
+        if !input.fits_queue() {
+            return Err(DirectQueueRefusal::PromptTooLarge);
+        }
+        let seq = queues.next_admission_seq();
+        let mut item = queues.make_item(session_id, input, seq);
+        item.acp_binding = Some(pin);
+        item.acp_request_id = Some(uuid::Uuid::now_v7().to_string());
+        if let Some(receipt) = &receipt {
+            item.source = PromptSource::Wire;
+            item.wire_message_id = Some(receipt.wire_message_id.clone());
+            queues.acp_wire_admissions.insert(receipt.clone());
+        }
+        let queue = queues.queues.entry(session_id.to_owned()).or_default();
+        queue.push(item.clone());
+        let admission = (item, queue.clone());
+        match queues.commit_admission(admission) {
+            Ok(admission) => Ok(Some(admission)),
+            Err(error) => {
+                if let Some(receipt) = &receipt {
+                    queues.acp_wire_admissions.remove(receipt);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Export whether the native worker must leave the queue alone. The ACP worker owns
+    /// one per-session claim during driver calls so separate sessions can progress.
+    pub(crate) fn schedule_acp_queue_drain(&self, session_id: &str) -> bool {
+        let Ok(queues) = self.prompt_queues.lock() else {
+            return true;
+        };
+        let has_acp_item = queues
+            .queues
+            .get(session_id)
+            .is_some_and(|queue| queue.iter().any(|item| item.acp_binding.is_some()));
+        let recently_reconciled = queues
+            .queue_head(session_id)
+            .and_then(|item| item.unconfirmed_since)
+            .is_some_and(|time| time.elapsed() < RECONCILE_INTERVAL);
+        drop(queues);
+        let Some(driver) = self.acp_driver(session_id) else {
+            return has_acp_item;
+        };
+        if !recently_reconciled && let Some(claim) = self.claim_acp_queue_head(session_id) {
+            let _ = std::thread::Builder::new()
+                .name("hub-acp-queue".into())
+                .spawn(move || {
+                    claim.run(driver.as_ref(), || {
+                        claim
+                            .state
+                            .acp_driver(&claim.item.session_id)
+                            .is_some_and(|current| Arc::ptr_eq(&current, &driver))
+                    });
+                });
+        }
+        true
+    }
+
+    fn claim_acp_queue_head(&self, session_id: &str) -> Option<AcpDrainClaim> {
+        let mut queues = self.prompt_queues.lock().ok()?;
+        if !queues.queue_available() || queues.active_queue_sends.contains(session_id) {
+            return None;
+        }
+        let item = queues.queue_head(session_id)?.clone();
+        if item.acp_binding.is_none()
+            || !matches!(
+                item.delivery_state,
+                QueuedDeliveryState::Pending | QueuedDeliveryState::Unconfirmed
+            )
+        {
+            return None;
+        }
+        queues.active_queue_sends.insert(session_id.into());
+        Some(AcpDrainClaim {
+            state: self.clone(),
+            item,
+        })
+    }
+}
+
+struct AcpDrainClaim {
+    state: HubState,
+    item: QueuedOperatorPrompt,
+}
+
+impl AcpDrainClaim {
+    fn run(&self, driver: &dyn InteractiveSessionDriver, is_current: impl Fn() -> bool) {
+        let binding = driver.binding();
+        let Some(pin) = &self.item.acp_binding else {
+            return;
+        };
+        if !pin.matches(&binding) || !is_current() {
+            return;
+        }
+        let Some(request) = self
+            .item
+            .acp_request_id
+            .as_deref()
+            .and_then(|id| TurnRequest::new(&binding, id).ok())
+        else {
+            return;
+        };
+        let outcome = match self.item.delivery_state {
+            QueuedDeliveryState::Pending => {
+                if !matches!(
+                    driver.observe(&binding, OBSERVE_TIMEOUT),
+                    Ok(AdapterReadiness::ReadyIdle)
+                ) || !is_current()
+                    || !self.persist_sending()
+                {
+                    return;
+                }
+                if !is_current() {
+                    self.restore_unsent_head();
+                    return;
+                }
+                driver.deliver(request, &self.item.effective_body, PROMPT_TIMEOUT)
+            }
+            QueuedDeliveryState::Unconfirmed => driver.reconcile(request, RECONCILE_TIMEOUT),
+            _ => return,
+        };
+        self.settle(outcome);
+    }
+
+    fn persist_sending(&self) -> bool {
+        let Ok(mut queues) = self.state.prompt_queues.lock() else {
+            return false;
+        };
+        if !queues.queue_available() {
+            return false;
+        }
+        let Some(head) = self.head_mut(&mut queues) else {
+            return false;
+        };
+        if head.delivery_state != QueuedDeliveryState::Pending {
+            return false;
+        }
+        head.delivery_state = QueuedDeliveryState::Sending;
+        if !queues.checkpoint() {
+            if let Some(head) = self.head_mut(&mut queues) {
+                *head = self.item.clone();
+            }
+            return false;
+        }
+        true
+    }
+
+    fn restore_unsent_head(&self) {
+        let Ok(mut queues) = self.state.prompt_queues.lock() else {
+            return;
+        };
+        if let Some(head) = self.head_mut(&mut queues) {
+            *head = self.item.clone();
+            if !queues.checkpoint()
+                && let Some(head) = self.head_mut(&mut queues)
+            {
+                mark_unknown(head);
+            }
+        }
+    }
+
+    fn head_mut<'a>(
+        &self,
+        queues: &'a mut PromptQueueState,
+    ) -> Option<&'a mut QueuedOperatorPrompt> {
+        queues
+            .queues
+            .get_mut(&self.item.session_id)?
+            .first_mut()
+            .filter(|head| head.id == self.item.id)
+    }
+
+    fn settle(&self, outcome: TurnDeliveryOutcome) {
+        let item = &self.item;
+        let Ok(mut queues) = self.state.prompt_queues.lock() else {
+            return;
+        };
+        let Some(queue) = queues.queues.get_mut(&item.session_id) else {
+            return;
+        };
+        let Some(head) = queue.first_mut().filter(|head| head.id == item.id) else {
+            return;
+        };
+        let original = head.clone();
+        let unknown = outcome.is_outcome_unknown();
+        if unknown {
+            mark_unknown(head);
+            if original.delivery_state == QueuedDeliveryState::Unconfirmed {
+                return;
+            }
+        } else {
+            queue.remove(0);
+        }
+        let remaining = queue.clone();
+        if !queues.checkpoint() {
+            let mut original = original;
+            mark_unknown(&mut original);
+            let queue = queues.queues.entry(item.session_id.clone()).or_default();
+            if unknown {
+                queue[0] = original;
+            } else {
+                queue.insert(0, original);
+            }
+            return;
+        }
+        if remaining.is_empty() {
+            queues.queues.remove(&item.session_id);
+        }
+        drop(queues);
+
+        self.state.broadcast(
+            "session",
+            "queue_updated",
+            json!({
+                "session_id": item.session_id,
+                "persona": item.persona,
+                "is_busy": !outcome.is_rejected(),
+                "in_flight_unconfirmed": unknown,
+                "queue": remaining,
+            }),
+        );
+        match outcome {
+            TurnDeliveryOutcome::Accepted { turn_id } => self.state.broadcast(
+                "session",
+                "prompt_sent",
+                json!({
+                    "session_id": item.session_id,
+                    "persona": item.persona,
+                    "prompt_id": item.id,
+                    "accepted_at": stamp::now().to_string(),
+                    "queued_at": item.created_at,
+                    "prompt": item.prompt,
+                    "effective_body": item.effective_body,
+                    "by": item.by,
+                    "source": item.source,
+                    "turn_id": turn_id,
+                    "is_busy": true,
+                    "attachments": item.attachments,
+                    "queue": remaining,
+                }),
+            ),
+            TurnDeliveryOutcome::Rejected { reason } => self.state.broadcast(
+                "session",
+                "prompt_refused",
+                json!({
+                    "session_id": item.session_id,
+                    "prompt_id": item.id,
+                    "source": item.source,
+                    "reason": reason,
+                }),
+            ),
+            TurnDeliveryOutcome::OutcomeUnknown { .. } => {}
+        }
+    }
+}
+
+impl Drop for AcpDrainClaim {
+    fn drop(&mut self) {
+        let Ok(mut queues) = self.state.prompt_queues.lock() else {
+            return;
+        };
+        if let Some(head) = self.head_mut(&mut queues)
+            && head.delivery_state == QueuedDeliveryState::Sending
+        {
+            mark_unknown(head);
+            queues.checkpoint();
+        }
+        queues.active_queue_sends.remove(&self.item.session_id);
+    }
+}
+
+fn mark_unknown(head: &mut QueuedOperatorPrompt) {
+    head.mark_unconfirmed();
+    head.delivery_error = Some(UNCONFIRMED.into());
+}
+
+#[cfg(test)]
+mod tests;
