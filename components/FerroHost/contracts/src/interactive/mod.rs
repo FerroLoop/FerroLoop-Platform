@@ -191,6 +191,14 @@ pub trait TurnInterrupt: Adapter {
 
 /// A request observed on the bound session. Its vendor request ID is scoped to
 /// the turn and the full host generation, including process birth evidence.
+///
+/// # Uniqueness Invariant
+///
+/// `(binding, turn_id, request_id)` uniquely identifies one permission instance
+/// within a session. Drivers MUST NOT reuse `(binding, turn_id, request_id)` for
+/// a different tool call within the same turn (and must fence or refuse any
+/// same-turn key reuse). Reusing `request_id` on a later turn with a distinct
+/// `turn_id` is valid.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionRequest {
     pub binding: AdapterIdentityBinding,
@@ -249,7 +257,19 @@ impl PermissionResponse {
 
 /// Send one correlated response. Check the request is still pending on this
 /// connection. A lost reply leaves its outcome unknown.
+///
+/// Implementations rely on `(binding, turn_id, request_id)` uniquely identifying
+/// one permission instance within a session: a driver MUST NOT reuse
+/// `(binding, turn_id, request_id)` for a different tool call within the same
+/// turn (and must fence/refuse same-turn reuse), while reusing `request_id` on a
+/// later turn (distinct `turn_id`) is valid.
 pub trait PermissionResponder: Adapter {
+    /// Respond to the exact pending permission instance identified by
+    /// `(binding, turn_id, request_id)`.
+    ///
+    /// Drivers MUST guarantee `(binding, turn_id, request_id)` is never reused
+    /// for a distinct tool call within the same turn and MUST reject stale or
+    /// mismatched responses rather than applying them to a different tool call.
     fn respond(&self, response: PermissionResponse, timeout: Duration) -> TurnDeliveryOutcome;
 }
 

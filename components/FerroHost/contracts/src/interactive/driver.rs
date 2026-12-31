@@ -153,6 +153,15 @@ pub struct InteractiveResumeRequest {
 }
 
 /// Object-safe, thread-safe contract over one live bound interactive vendor session.
+///
+/// # Permission Identity Invariant
+///
+/// Across [`Self::pending_permissions`] and [`PermissionResponder::respond`],
+/// `(binding, turn_id, request_id)` uniquely identifies one permission instance
+/// within a session. A driver MUST NOT reuse `(binding, turn_id, request_id)` for
+/// a different tool call within the same turn (and must fence/refuse any same-turn
+/// key reuse), while reusing `request_id` on a later turn (distinct `turn_id`) is
+/// valid.
 pub trait InteractiveSessionDriver:
     SessionObserver
     + TurnDelivery

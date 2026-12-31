@@ -67,6 +67,12 @@ pub use ferrohost_contracts::{
 };
 
 // Vendor-neutral interactive session driver and factory contracts (Phase 2A).
+//
+// Permission identity invariant for [`PermissionRequest`], [`PermissionResponder::respond`], and
+// [`InteractiveSessionDriver`]: `(binding, turn_id, request_id)` uniquely identifies one
+// permission instance within a session. A driver MUST NOT reuse `(binding, turn_id, request_id)`
+// for a different tool call within the same turn (and must fence/refuse any same-turn key reuse),
+// while reusing `request_id` on a later turn with a distinct `turn_id` is valid.
 pub use ferrohost_contracts::interactive::driver::{
     InteractiveConfigAxis, InteractiveConfigOption, InteractiveLaunchRequest,
     InteractiveOperationCapability, InteractiveOperationSupport, InteractivePendingPermission,

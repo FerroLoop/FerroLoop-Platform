@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use ferrohost_antigravity_acp_protocol::{
     AcpOperation, AcpOperationStatus, AcpSessionId, AcpSessionUpdate, AcpSessionUpdateKind,
-    AcpStopReason, ERR_AUTH_REQUIRED, ERR_INVALID_PARAMS, ERR_SESSION_NOT_FOUND,
+    AcpStopReason, ERR_AUTH_REQUIRED, ERR_INVALID_PARAMS, ERR_SESSION_NOT_FOUND, RpcId,
 };
 use ferrohost_contracts::interactive::{
     InteractiveOperation, PendingPermission, PermissionDecision, PermissionResponder,
@@ -28,7 +28,10 @@ use crate::fake_server::{
     standard_initialize_result, standard_permission_options,
 };
 use crate::process::{AcpLaunchConfig, test_abs_path};
-use crate::session::{AcpResumeMode, AcpSession};
+use crate::session::{
+    AcpResumeMode, AcpSession, MAX_RETAINED_COMPLETED_PERMISSION_TURNS,
+    MAX_SEEN_PUBLIC_PERMISSION_KEYS, PermissionTurnScope,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -2297,6 +2300,7 @@ fn resume_and_load_enforce_launch_posture_downgrade_and_refuse_escalation() {
             let set_mode = s.expect_method("session/set_mode");
             assert_eq!(set_mode["params"]["modeId"], "plan");
             s.send_error(&set_mode["id"], ERR_INVALID_PARAMS, "cannot change mode");
+            assert!(s.read_frame().is_none());
         });
 
         let mut cfg = launch_cfg();
@@ -13597,4 +13601,1774 @@ mod acp_receive_ordering_3b_tests {
             );
         }
     }
+}
+
+#[test]
+fn same_turn_permission_request_id_reuse_latches_protocol_integrity_fence() {
+    let (perm_a_done_tx, perm_a_done_rx) = std::sync::mpsc::channel();
+    let (end_turn_tx, end_turn_rx) = std::sync::mpsc::channel();
+    let (transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        let p1 = s.expect_method("session/prompt");
+        s.send_permission_request(
+            json!("perm-1"),
+            TEST_SESSION_ID,
+            "tool-A",
+            standard_permission_options(),
+        );
+        let reply = s.read_frame().expect("permission reply for tool-A");
+        assert_eq!(reply["id"], json!("perm-1"));
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-A",
+                "status": "completed"
+            }),
+            None,
+        );
+
+        // Wait until `session.respond(resp_a, TIMEOUT)` returns and releases `perm-1` from
+        // `in_flight_permissions` + `active_permission_responders` so the reused `perm-1`
+        // deterministically exercises the same-turn `seen_turn_permission_ids` check.
+        perm_a_done_rx
+            .recv_timeout(TIMEOUT)
+            .expect("test thread must finish respond(tool-A) before duplicate perm-1");
+
+        // Reuse the exact same `request_id` on the SAME turn for a different tool call.
+        s.send_permission_request(
+            json!("perm-1"),
+            TEST_SESSION_ID,
+            "tool-B",
+            standard_permission_options(),
+        );
+        // Emit a deterministic marker frame after the duplicate permission so the test can
+        // synchronize on reader-thread processing while turn 1 is still active.
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 123,
+                "size": 1000
+            }),
+            None,
+        );
+        let _ = end_turn_rx.recv_timeout(TIMEOUT);
+        s.send_result(&p1["id"], json!({ "stopReason": "end_turn" }));
+        while s.read_frame().is_some() {}
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let h1 = session
+        .start_turn(
+            TurnRequest::new(session.binding(), "req-same-turn-1").unwrap(),
+            "turn 1",
+        )
+        .unwrap();
+
+    let req_a = session
+        .wait_for_pending_permission(TIMEOUT)
+        .expect("initial perm-1 for tool-A");
+    assert_eq!(req_a.request_id, "perm-1");
+    assert_eq!(
+        session.pending_interactive_permissions()[0].tool_call_id,
+        "tool-A"
+    );
+
+    let resp_a = PendingPermission::new(req_a.clone())
+        .unwrap()
+        .decide(&req_a, PermissionDecision::AllowOnce)
+        .unwrap();
+    assert!(
+        session.respond(resp_a, TIMEOUT).is_accepted(),
+        "tool-A permission must confirm cleanly"
+    );
+    perm_a_done_tx.send(()).unwrap();
+
+    // Wait until the reader has processed both the duplicate `perm-1` (`tool-B`) and the
+    // subsequent `usage_update` marker on the same FIFO stdout stream.
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while session.usage_snapshot().and_then(|u| u.used_tokens) != Some(123) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for post-duplicate marker frame"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    assert!(
+        session.pending_permissions().is_empty(),
+        "same-turn duplicate perm-1 (tool-B) must NOT be exposed as pending"
+    );
+    assert!(
+        session.pending_interactive_permissions().is_empty(),
+        "same-turn duplicate perm-1 (tool-B) must NOT be exposed as actionable"
+    );
+    assert_eq!(
+        session.observe(session.binding(), TIMEOUT),
+        Ok(AdapterReadiness::Unknown),
+        "protocol integrity fence must downgrade readiness to Unknown"
+    );
+
+    end_turn_tx.send(()).unwrap();
+    let _ = session.wait_for_turn(&h1, TIMEOUT);
+    assert_eq!(
+        session.observe(session.binding(), TIMEOUT),
+        Ok(AdapterReadiness::Unknown),
+        "protocol integrity fence must persist after turn completion"
+    );
+    let next = session.deliver(
+        TurnRequest::new(session.binding(), "req-after-dup-perm").unwrap(),
+        "follow-up",
+        TIMEOUT,
+    );
+    assert!(
+        matches!(
+            &next,
+            TurnDeliveryOutcome::Rejected { reason }
+                if reason.contains("protocol integrity")
+                    && reason.contains("duplicate session/request_permission key")
+        ),
+        "subsequent turn must be rejected due to protocol integrity fence, got {next:?}"
+    );
+
+    drop(session);
+    server.join();
+}
+
+#[test]
+fn later_turn_permission_request_id_reuse_is_actionable_and_completes_cleanly() {
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        // Turn 1: perm-1 for tool-A.
+        let p1 = s.expect_method("session/prompt");
+        s.send_permission_request(
+            json!("perm-1"),
+            TEST_SESSION_ID,
+            "tool-A",
+            standard_permission_options(),
+        );
+        let reply1 = s.read_frame().expect("permission reply for tool-A");
+        assert_eq!(reply1["id"], json!("perm-1"));
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-A",
+                "status": "completed"
+            }),
+            None,
+        );
+        s.send_result(&p1["id"], json!({ "stopReason": "end_turn" }));
+
+        // Turn 2: same request_id "perm-1", distinct turn_id, for tool-B.
+        let p2 = s.expect_method("session/prompt");
+        s.send_permission_request(
+            json!("perm-1"),
+            TEST_SESSION_ID,
+            "tool-B",
+            standard_permission_options(),
+        );
+        let reply2 = s.read_frame().expect("permission reply for tool-B");
+        assert_eq!(reply2["id"], json!("perm-1"));
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-B",
+                "status": "completed"
+            }),
+            None,
+        );
+        s.send_result(&p2["id"], json!({ "stopReason": "end_turn" }));
+        while s.read_frame().is_some() {}
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+
+    // Turn 1.
+    let h1 = session
+        .start_turn(
+            TurnRequest::new(session.binding(), "req-turn-1").unwrap(),
+            "turn 1",
+        )
+        .unwrap();
+    let req_a = session
+        .wait_for_pending_permission(TIMEOUT)
+        .expect("turn 1 perm-1");
+    assert_eq!(req_a.request_id, "perm-1");
+    assert_eq!(
+        session.pending_interactive_permissions()[0].tool_call_id,
+        "tool-A"
+    );
+    let resp_a = PendingPermission::new(req_a.clone())
+        .unwrap()
+        .decide(&req_a, PermissionDecision::AllowOnce)
+        .unwrap();
+    assert!(session.respond(resp_a, TIMEOUT).is_accepted());
+    assert!(session.wait_for_turn(&h1, TIMEOUT).is_accepted());
+
+    // Turn 2 with distinct turn_id reusing request_id = "perm-1".
+    let h2 = session
+        .start_turn(
+            TurnRequest::new(session.binding(), "req-turn-2").unwrap(),
+            "turn 2",
+        )
+        .unwrap();
+    let req_b = session
+        .wait_for_pending_permission(TIMEOUT)
+        .expect("turn 2 perm-1");
+    assert_eq!(req_b.request_id, "perm-1");
+    assert_ne!(req_b.turn_id, req_a.turn_id);
+    assert_eq!(
+        session.pending_interactive_permissions()[0].tool_call_id,
+        "tool-B"
+    );
+    let resp_b = PendingPermission::new(req_b.clone())
+        .unwrap()
+        .decide(&req_b, PermissionDecision::AllowOnce)
+        .unwrap();
+    assert!(
+        session.respond(resp_b, TIMEOUT).is_accepted(),
+        "tool-B permission on turn 2 must confirm cleanly"
+    );
+    assert!(session.wait_for_turn(&h2, TIMEOUT).is_accepted());
+    assert_eq!(
+        session.observe(session.binding(), TIMEOUT),
+        Ok(AdapterReadiness::ReadyIdle)
+    );
+
+    drop(session);
+    server.join();
+}
+
+#[test]
+fn same_turn_permission_request_id_reuse_across_observed_turn_id_latch_latches_fence() {
+    let (end_turn_tx, end_turn_rx) = std::sync::mpsc::channel();
+    let (send_dup_tx, send_dup_rx) = std::sync::mpsc::channel();
+    let (transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        let p1 = s.expect_method("session/prompt");
+        // Permission 1 arrives BEFORE any message chunk latches `observed_turn_id`.
+        s.send_permission_request(
+            json!("perm-1"),
+            TEST_SESSION_ID,
+            "tool-before-latch",
+            standard_permission_options(),
+        );
+        let reply = s
+            .read_frame()
+            .expect("permission reply for tool-before-latch");
+        assert_eq!(reply["id"], json!("perm-1"));
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-before-latch",
+                "status": "completed"
+            }),
+            None,
+        );
+
+        // Now latch `observed_turn_id` on the same active prompt.
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "msg-latched-1",
+                "content": { "type": "text", "text": "hello" }
+            }),
+            None,
+        );
+
+        // Wait until the client observes `observed_turn_id == "msg-latched-1"`, then reuse
+        // `perm-1` on the same turn.
+        let _ = send_dup_rx.recv_timeout(TIMEOUT);
+        s.send_permission_request(
+            json!("perm-1"),
+            TEST_SESSION_ID,
+            "tool-after-latch",
+            standard_permission_options(),
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 124,
+                "size": 1000
+            }),
+            None,
+        );
+
+        let _ = end_turn_rx.recv_timeout(TIMEOUT);
+        s.send_result(&p1["id"], json!({ "stopReason": "end_turn" }));
+        while s.read_frame().is_some() {}
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let h1 = session
+        .start_turn(
+            TurnRequest::new(session.binding(), "req-obs-latch-1").unwrap(),
+            "turn 1",
+        )
+        .unwrap();
+
+    let req_a = session
+        .wait_for_pending_permission(TIMEOUT)
+        .expect("initial perm-1 before observed_turn_id latch");
+    assert_eq!(req_a.request_id, "perm-1");
+    assert_eq!(req_a.turn_id, "req-obs-latch-1");
+
+    let resp_a = PendingPermission::new(req_a.clone())
+        .unwrap()
+        .decide(&req_a, PermissionDecision::AllowOnce)
+        .unwrap();
+    assert!(
+        session.respond(resp_a, TIMEOUT).is_accepted(),
+        "first permission must confirm cleanly"
+    );
+
+    assert_eq!(
+        session.wait_for_active_turn_id(TIMEOUT).as_deref(),
+        Some("msg-latched-1"),
+        "observed_turn_id must latch before duplicate permission arrives"
+    );
+    send_dup_tx.send(()).unwrap();
+
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while session.usage_snapshot().and_then(|u| u.used_tokens) != Some(124) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for post-duplicate marker frame"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    assert!(
+        session.pending_permissions().is_empty(),
+        "duplicate perm-1 after observed_turn_id latch must NOT be admitted"
+    );
+    assert!(
+        session.pending_acp_permissions().is_empty(),
+        "duplicate perm-1 after observed_turn_id latch must NOT be recorded in tracker"
+    );
+    assert_eq!(
+        session.observe(session.binding(), TIMEOUT),
+        Ok(AdapterReadiness::Unknown),
+        "protocol integrity fence must downgrade readiness to Unknown"
+    );
+
+    end_turn_tx.send(()).unwrap();
+    let _ = session.wait_for_turn(&h1, TIMEOUT);
+    let next = session.deliver(
+        TurnRequest::new(session.binding(), "req-after-obs-latch-dup").unwrap(),
+        "follow-up",
+        TIMEOUT,
+    );
+    assert!(
+        matches!(
+            &next,
+            TurnDeliveryOutcome::Rejected { reason }
+                if reason.contains("protocol integrity")
+                    && reason.contains("duplicate session/request_permission key")
+        ),
+        "subsequent turn must be rejected due to protocol integrity fence, got {next:?}"
+    );
+
+    drop(session);
+    server.join();
+}
+
+#[test]
+fn same_turn_permission_request_id_reuse_across_premature_end_turn_latches_fence() {
+    let (send_dup_tx, send_dup_rx) = std::sync::mpsc::channel();
+    let (finish_tool_tx, finish_tool_rx) = std::sync::mpsc::channel();
+    let (transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        let p1 = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tool-bg",
+                "title": "background command",
+                "status": "pending"
+            }),
+            None,
+        );
+        s.send_permission_request(
+            json!("perm-1"),
+            TEST_SESSION_ID,
+            "tool-bg",
+            standard_permission_options(),
+        );
+        let reply = s.read_frame().expect("permission reply for tool-bg");
+        assert_eq!(reply["id"], json!("perm-1"));
+        // Confirm permission via `in_progress` while keeping `tool-bg` active.
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-bg",
+                "status": "in_progress"
+            }),
+            None,
+        );
+        // Send premature `end_turn` while `tool-bg` is still active.
+        s.send_result(&p1["id"], json!({ "stopReason": "end_turn" }));
+
+        let _ = send_dup_rx.recv_timeout(TIMEOUT);
+        // Reuse `perm-1` during post-`end_turn` active-tool window.
+        s.send_permission_request(
+            json!("perm-1"),
+            TEST_SESSION_ID,
+            "tool-bg-2",
+            standard_permission_options(),
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 125,
+                "size": 1000
+            }),
+            None,
+        );
+
+        let _ = finish_tool_rx.recv_timeout(TIMEOUT);
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-bg",
+                "status": "completed"
+            }),
+            None,
+        );
+        while s.read_frame().is_some() {}
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let h1 = session
+        .start_turn(
+            TurnRequest::new(session.binding(), "req-post-end-turn-1").unwrap(),
+            "turn 1",
+        )
+        .unwrap();
+
+    let req_a = session
+        .wait_for_pending_permission(TIMEOUT)
+        .expect("initial perm-1 for tool-bg");
+    assert_eq!(req_a.request_id, "perm-1");
+    let resp_a = PendingPermission::new(req_a.clone())
+        .unwrap()
+        .decide(&req_a, PermissionDecision::AllowOnce)
+        .unwrap();
+    assert!(
+        session.respond(resp_a, TIMEOUT).is_accepted(),
+        "tool-bg permission must confirm cleanly on in_progress"
+    );
+
+    assert!(
+        session.wait_for_turn(&h1, TIMEOUT).is_accepted(),
+        "premature end_turn completes prompt RPC while tool-bg remains active"
+    );
+    {
+        let (lock, _) = &*session.conn.state;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let tracker = guard.tracker.as_ref().expect("tracker");
+        assert!(tracker.active_prompt().is_none());
+        assert!(tracker.is_awaiting_post_end_turn_tools());
+        assert!(tracker.active_tools().contains_key("tool-bg"));
+    }
+    assert_eq!(
+        session.observe(session.binding(), TIMEOUT),
+        Ok(AdapterReadiness::Busy)
+    );
+
+    send_dup_tx.send(()).unwrap();
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while session.usage_snapshot().and_then(|u| u.used_tokens) != Some(125) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for post-duplicate marker frame"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    assert!(
+        session.pending_permissions().is_empty(),
+        "duplicate perm-1 during awaiting_post_end_turn_tools must NOT be admitted"
+    );
+    assert!(
+        session.pending_acp_permissions().is_empty(),
+        "duplicate perm-1 during awaiting_post_end_turn_tools must NOT enter pending_permissions"
+    );
+    assert_eq!(
+        session.observe(session.binding(), TIMEOUT),
+        Ok(AdapterReadiness::Unknown),
+        "protocol integrity fence must downgrade readiness to Unknown"
+    );
+
+    finish_tool_tx.send(()).unwrap();
+    let next = session.deliver(
+        TurnRequest::new(session.binding(), "req-after-post-end-turn-dup").unwrap(),
+        "follow-up",
+        TIMEOUT,
+    );
+    assert!(
+        matches!(
+            &next,
+            TurnDeliveryOutcome::Rejected { reason }
+                if reason.contains("protocol integrity")
+                    && reason.contains("duplicate session/request_permission key")
+        ),
+        "subsequent turn must be rejected due to protocol integrity fence, got {next:?}"
+    );
+
+    drop(session);
+    server.join();
+}
+
+#[test]
+fn duplicate_in_flight_permission_rpc_id_latches_protocol_integrity_fence() {
+    let (session_ready_tx, session_ready_rx) = std::sync::mpsc::channel();
+    let (send_dup_tx, send_dup_rx) = std::sync::mpsc::channel();
+    let (confirm_tx, confirm_rx) = std::sync::mpsc::channel();
+    let (transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let _ = session_ready_rx.recv_timeout(TIMEOUT);
+
+        s.send_permission_request(
+            json!("perm-inflight"),
+            TEST_SESSION_ID,
+            "tool-inflight-1",
+            standard_permission_options(),
+        );
+        let reply = s.read_frame().expect("permission reply for perm-inflight");
+        assert_eq!(reply["id"], json!("perm-inflight"));
+
+        let _ = send_dup_rx.recv_timeout(TIMEOUT);
+        // Send a duplicate with the same rpc_id on a different tool_call_id while `perm-inflight`
+        // is still in `in_flight_permissions`.
+        s.send_permission_request(
+            json!("perm-inflight"),
+            TEST_SESSION_ID,
+            "tool-inflight-2",
+            standard_permission_options(),
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 126,
+                "size": 1000
+            }),
+            None,
+        );
+
+        let _ = confirm_rx.recv_timeout(TIMEOUT);
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-inflight-1",
+                "status": "completed"
+            }),
+            None,
+        );
+        while s.read_frame().is_some() {}
+    });
+
+    let session = Arc::new(
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap(),
+    );
+    session_ready_tx.send(()).unwrap();
+    let req = session
+        .wait_for_pending_permission(TIMEOUT)
+        .expect("initial perm-inflight");
+    let resp = PendingPermission::new(req.clone())
+        .unwrap()
+        .decide(&req, PermissionDecision::AllowOnce)
+        .unwrap();
+
+    let responder_session = Arc::clone(&session);
+    let respond_handle = thread::spawn(move || responder_session.respond(resp, TIMEOUT));
+
+    let in_flight_id = RpcId::String("perm-inflight".to_owned());
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        let is_in_flight = {
+            let (lock, _) = &*session.conn.state;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.in_flight_permissions.contains_key(&in_flight_id)
+                && guard.tracked_permissions.is_empty()
+        };
+        if is_in_flight {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for perm-inflight to move into in_flight_permissions"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    send_dup_tx.send(()).unwrap();
+    let marker_deadline = std::time::Instant::now() + TIMEOUT;
+    while session.usage_snapshot().and_then(|u| u.used_tokens) != Some(126) {
+        assert!(
+            std::time::Instant::now() < marker_deadline,
+            "timed out waiting for post-duplicate marker frame"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    assert!(
+        session.pending_permissions().is_empty(),
+        "duplicate in-flight rpc_id must NOT be admitted into tracked_permissions"
+    );
+    assert_eq!(
+        session.observe(session.binding(), TIMEOUT),
+        Ok(AdapterReadiness::Unknown)
+    );
+    {
+        let (lock, _) = &*session.conn.state;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(guard.protocol_integrity_fence);
+        assert!(
+            guard
+                .protocol_integrity_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("invalid or duplicate session/request_permission id")),
+            "unexpected integrity reason: {:?}",
+            guard.protocol_integrity_reason
+        );
+    }
+
+    confirm_tx.send(()).unwrap();
+    let outcome = respond_handle.join().unwrap();
+    assert!(
+        matches!(
+            outcome,
+            TurnDeliveryOutcome::OutcomeUnknown {
+                ref stage,
+                ref message,
+            } if stage == "session/request_permission" && message.contains("ambiguous")
+        ),
+        "colliding in-flight permission must fail closed with OutcomeUnknown after ambiguity poisoning, got {outcome:?}"
+    );
+
+    drop(session);
+    server.join();
+}
+
+#[test]
+fn live_tool_call_fallback_permission_scope_not_evicted_across_64_completed_scopes() {
+    // Subcase A: Live `ToolCall`-fallback scope stays pinned first while IN-FLIGHT, then while
+    // its tool remains active in `tracker.active_tools()`, across 65+ completed scopes each phase,
+    // and still catches duplicate `request_id` reuse by latching `protocol_integrity_fence`.
+    {
+        let (session_ready_tx, session_ready_rx) = std::sync::mpsc::channel();
+        let (in_flight_ready_tx, in_flight_ready_rx) = std::sync::mpsc::channel();
+        let (confirm_live_tx, confirm_live_rx) = std::sync::mpsc::channel();
+        let (active_phase_tx, active_phase_rx) = std::sync::mpsc::channel();
+        let count_per_phase = MAX_RETAINED_COMPLETED_PERMISSION_TURNS + 1;
+
+        let (transport, server) = spawn_fake_server(move |s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+            let _ = session_ready_rx.recv_timeout(TIMEOUT);
+
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tool-live-active",
+                    "title": "long tool",
+                    "status": "pending"
+                }),
+                None,
+            );
+            s.send_permission_request(
+                json!("perm-live"),
+                TEST_SESSION_ID,
+                "tool-live-active",
+                standard_permission_options(),
+            );
+            let live_reply = s.read_frame().expect("reply for perm-live");
+            assert_eq!(live_reply["id"], json!("perm-live"));
+
+            // Phase 1: `perm-live` is in-flight. Send 65 completed ToolCall-fallback scopes.
+            let _ = in_flight_ready_rx.recv_timeout(TIMEOUT);
+            for i in 0..count_per_phase {
+                let perm_id = format!("perm-p1-{i}");
+                let tool_id = format!("tool-p1-{i}");
+                s.send_permission_request(
+                    json!(perm_id),
+                    TEST_SESSION_ID,
+                    &tool_id,
+                    standard_permission_options(),
+                );
+                let reply = s.read_frame().expect("reply for phase-1 permission");
+                assert_eq!(reply["id"], json!(perm_id));
+                s.send_update(
+                    TEST_SESSION_ID,
+                    json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": tool_id,
+                        "status": "completed"
+                    }),
+                    None,
+                );
+            }
+
+            // Confirm `perm-live` with `in_progress` so permission resolves while `tool-live-active`
+            // remains active in `tracker.active_tools()`.
+            let _ = confirm_live_rx.recv_timeout(TIMEOUT);
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tool-live-active",
+                    "status": "in_progress"
+                }),
+                None,
+            );
+
+            // Phase 2: `perm-live` is resolved, ONLY `tracker.active_tools()` holds
+            // `tool-live-active`. Send 65 more completed ToolCall-fallback scopes.
+            let _ = active_phase_rx.recv_timeout(TIMEOUT);
+            for i in 0..count_per_phase {
+                let perm_id = format!("perm-p2-{i}");
+                let tool_id = format!("tool-p2-{i}");
+                s.send_permission_request(
+                    json!(perm_id),
+                    TEST_SESSION_ID,
+                    &tool_id,
+                    standard_permission_options(),
+                );
+                let reply = s.read_frame().expect("reply for phase-2 permission");
+                assert_eq!(reply["id"], json!(perm_id));
+                s.send_update(
+                    TEST_SESSION_ID,
+                    json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": tool_id,
+                        "status": "completed"
+                    }),
+                    None,
+                );
+            }
+
+            // Now reuse `perm-live` on `tool-live-active` -> MUST still be remembered and latch
+            // `protocol_integrity_fence`.
+            s.send_permission_request(
+                json!("perm-live"),
+                TEST_SESSION_ID,
+                "tool-live-active",
+                standard_permission_options(),
+            );
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "usage_update",
+                    "used": 201,
+                    "size": 1000
+                }),
+                None,
+            );
+            while s.read_frame().is_some() {}
+        });
+
+        let session = Arc::new(
+            AcpSession::launch_with_transport(
+                launch_cfg(),
+                binding_seed(),
+                transport,
+                None,
+                TIMEOUT,
+            )
+            .unwrap(),
+        );
+        session_ready_tx.send(()).unwrap();
+        let live_req = session
+            .wait_for_pending_permission(TIMEOUT)
+            .expect("initial perm-live");
+        let live_resp = PendingPermission::new(live_req.clone())
+            .unwrap()
+            .decide(&live_req, PermissionDecision::AllowOnce)
+            .unwrap();
+
+        let responder_session = Arc::clone(&session);
+        let respond_handle = thread::spawn(move || responder_session.respond(live_resp, TIMEOUT));
+
+        let live_rpc_id = RpcId::String("perm-live".to_owned());
+        let wait_deadline = std::time::Instant::now() + TIMEOUT;
+        loop {
+            let armed = {
+                let (lock, _) = &*session.conn.state;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                guard.in_flight_permissions.contains_key(&live_rpc_id)
+                    && guard.tracked_permissions.is_empty()
+            };
+            if armed {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < wait_deadline,
+                "timed out waiting for perm-live to become in-flight"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        in_flight_ready_tx.send(()).unwrap();
+        for i in 0..count_per_phase {
+            let expected_id = format!("perm-p1-{i}");
+            let req = session
+                .wait_for_pending_permission(TIMEOUT)
+                .expect("phase-1 permission");
+            assert_eq!(req.request_id, expected_id);
+            let resp = PendingPermission::new(req.clone())
+                .unwrap()
+                .decide(&req, PermissionDecision::AllowOnce)
+                .unwrap();
+            assert!(
+                session.respond(resp, TIMEOUT).is_accepted(),
+                "phase-1 permission {expected_id} must confirm"
+            );
+        }
+
+        let live_scope = PermissionTurnScope::ToolCall("tool-live-active".to_owned());
+        {
+            let (lock, _) = &*session.conn.state;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                guard.seen_turn_permission_ids.contains_key(&live_scope),
+                "in-flight ToolCall scope must NOT be evicted across 65 completed scopes"
+            );
+            assert!(
+                guard.seen_turn_permission_ids.len() <= MAX_RETAINED_COMPLETED_PERMISSION_TURNS
+            );
+        }
+
+        confirm_live_tx.send(()).unwrap();
+        assert!(
+            respond_handle.join().unwrap().is_accepted(),
+            "perm-live must confirm on in_progress"
+        );
+        {
+            let (lock, _) = &*session.conn.state;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let tracker = guard.tracker.as_ref().expect("tracker");
+            assert!(guard.tracked_permissions.is_empty());
+            assert!(guard.in_flight_permissions.is_empty());
+            assert!(guard.unresolved_permission_scopes.is_empty());
+            assert!(tracker.pending_permissions().is_empty());
+            assert!(tracker.active_tools().contains_key("tool-live-active"));
+        }
+
+        active_phase_tx.send(()).unwrap();
+        for i in 0..count_per_phase {
+            let expected_id = format!("perm-p2-{i}");
+            let req = session
+                .wait_for_pending_permission(TIMEOUT)
+                .expect("phase-2 permission");
+            assert_eq!(req.request_id, expected_id);
+            let resp = PendingPermission::new(req.clone())
+                .unwrap()
+                .decide(&req, PermissionDecision::AllowOnce)
+                .unwrap();
+            assert!(
+                session.respond(resp, TIMEOUT).is_accepted(),
+                "phase-2 permission {expected_id} must confirm"
+            );
+        }
+
+        let marker_deadline = std::time::Instant::now() + TIMEOUT;
+        while session.usage_snapshot().and_then(|u| u.used_tokens) != Some(201) {
+            assert!(
+                std::time::Instant::now() < marker_deadline,
+                "timed out waiting for phase-2 duplicate marker frame"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(session.pending_permissions().is_empty());
+        assert!(session.pending_acp_permissions().is_empty());
+        assert_eq!(
+            session.observe(session.binding(), TIMEOUT),
+            Ok(AdapterReadiness::Unknown)
+        );
+        {
+            let (lock, _) = &*session.conn.state;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(guard.protocol_integrity_fence);
+            assert!(
+                guard
+                    .protocol_integrity_reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("duplicate session/request_permission key")),
+                "expected duplicate key integrity reason, got {:?}",
+                guard.protocol_integrity_reason
+            );
+            assert!(guard.seen_turn_permission_ids.contains_key(&live_scope));
+        }
+
+        drop(session);
+        server.join();
+    }
+
+    // Subcase B: Live `ToolCall`-fallback scope whose permission hit `OutcomeUnknown` stays pinned
+    // via `tracker.pending_permissions()` / `unresolved_permission_scopes` across 65 completed
+    // scopes and still catches duplicate `request_id` reuse by latching `protocol_integrity_fence`.
+    {
+        let (session_ready_tx, session_ready_rx) = std::sync::mpsc::channel();
+        let (after_unknown_tx, after_unknown_rx) = std::sync::mpsc::channel();
+        let count = MAX_RETAINED_COMPLETED_PERMISSION_TURNS + 1;
+
+        let (transport, server) = spawn_fake_server(move |s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+            let _ = session_ready_rx.recv_timeout(TIMEOUT);
+
+            s.send_permission_request(
+                json!("perm-unknown"),
+                TEST_SESSION_ID,
+                "tool-unknown",
+                standard_permission_options(),
+            );
+            let unknown_reply = s.read_frame().expect("reply for perm-unknown");
+            assert_eq!(unknown_reply["id"], json!("perm-unknown"));
+            // Intentionally withhold confirmation so `respond()` returns `OutcomeUnknown`.
+
+            let _ = after_unknown_rx.recv_timeout(TIMEOUT);
+            for i in 0..count {
+                let perm_id = format!("perm-u-{i}");
+                let tool_id = format!("tool-u-{i}");
+                s.send_permission_request(
+                    json!(perm_id),
+                    TEST_SESSION_ID,
+                    &tool_id,
+                    standard_permission_options(),
+                );
+                let reply = s.read_frame().expect("reply for completed permission");
+                assert_eq!(reply["id"], json!(perm_id));
+                s.send_update(
+                    TEST_SESSION_ID,
+                    json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": tool_id,
+                        "status": "completed"
+                    }),
+                    None,
+                );
+            }
+
+            // Reuse `perm-unknown` on `tool-unknown` after 65 other completed scopes.
+            s.send_permission_request(
+                json!("perm-unknown"),
+                TEST_SESSION_ID,
+                "tool-unknown",
+                standard_permission_options(),
+            );
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "usage_update",
+                    "used": 202,
+                    "size": 1000
+                }),
+                None,
+            );
+            while s.read_frame().is_some() {}
+        });
+
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+        session_ready_tx.send(()).unwrap();
+        let req_u = session
+            .wait_for_pending_permission(TIMEOUT)
+            .expect("initial perm-unknown");
+        let resp_u = PendingPermission::new(req_u.clone())
+            .unwrap()
+            .decide(&req_u, PermissionDecision::AllowOnce)
+            .unwrap();
+        let outcome = session.respond(resp_u, Duration::from_millis(50));
+        assert!(
+            matches!(outcome, TurnDeliveryOutcome::OutcomeUnknown { .. }),
+            "expected OutcomeUnknown on unconfirmed permission, got {outcome:?}"
+        );
+        {
+            let (lock, _) = &*session.conn.state;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let tracker = guard.tracker.as_ref().expect("tracker");
+            assert!(guard.tracked_permissions.is_empty());
+            assert!(guard.in_flight_permissions.is_empty());
+            assert!(tracker.active_tools().is_empty());
+            assert!(
+                tracker
+                    .pending_permissions()
+                    .contains_key(&RpcId::String("perm-unknown".to_owned()))
+            );
+            assert!(
+                guard
+                    .unresolved_permission_scopes
+                    .contains_key(&RpcId::String("perm-unknown".to_owned()))
+            );
+        }
+
+        after_unknown_tx.send(()).unwrap();
+        for i in 0..count {
+            let expected_id = format!("perm-u-{i}");
+            let req = session
+                .wait_for_pending_permission(TIMEOUT)
+                .expect("other completed permission");
+            assert_eq!(req.request_id, expected_id);
+            let resp = PendingPermission::new(req.clone())
+                .unwrap()
+                .decide(&req, PermissionDecision::AllowOnce)
+                .unwrap();
+            assert!(
+                session.respond(resp, TIMEOUT).is_accepted(),
+                "permission {expected_id} must confirm cleanly"
+            );
+        }
+
+        let marker_deadline = std::time::Instant::now() + TIMEOUT;
+        while session.usage_snapshot().and_then(|u| u.used_tokens) != Some(202) {
+            assert!(
+                std::time::Instant::now() < marker_deadline,
+                "timed out waiting for OutcomeUnknown duplicate marker frame"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(session.pending_permissions().is_empty());
+        assert_eq!(
+            session.pending_acp_permissions().len(),
+            1,
+            "duplicate perm-unknown must NOT be added alongside existing OutcomeUnknown entry"
+        );
+        assert_eq!(
+            session.observe(session.binding(), TIMEOUT),
+            Ok(AdapterReadiness::Unknown)
+        );
+        {
+            let (lock, _) = &*session.conn.state;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(guard.protocol_integrity_fence);
+            assert!(
+                guard
+                    .protocol_integrity_reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("duplicate session/request_permission key")),
+                "expected duplicate key integrity reason, got {:?}",
+                guard.protocol_integrity_reason
+            );
+            assert!(
+                guard
+                    .seen_turn_permission_ids
+                    .contains_key(&PermissionTurnScope::ToolCall("tool-unknown".to_owned()))
+            );
+            assert!(
+                guard.seen_turn_permission_ids.len() <= MAX_RETAINED_COMPLETED_PERMISSION_TURNS
+            );
+        }
+
+        drop(session);
+        server.join();
+    }
+}
+
+#[test]
+fn uncapped_live_tool_call_fallback_permissions_latch_fence_at_scope_limit() {
+    let (session_ready_tx, session_ready_rx) = std::sync::mpsc::channel();
+    let total_requests = MAX_RETAINED_COMPLETED_PERMISSION_TURNS + 1;
+    let (transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let _ = session_ready_rx.recv_timeout(TIMEOUT);
+
+        // With `active_prompt == None`, pre-mark 65 distinct `tool_call_id`s terminal (bypassing
+        // `MAX_KNOWN_PERMISSION_TOOLS`) and send 65 live unanswered `session/request_permission`
+        // requests. The 65th must hit the hard live-scope capacity ceiling and latch
+        // `protocol_integrity_fence` BEFORE touching `tracker.on_permission_request`.
+        for i in 0..total_requests {
+            let tool_id = format!("term-tool-{i}");
+            let perm_id = format!("perm-term-{i}");
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": tool_id,
+                    "title": "pre-completed tool",
+                    "status": "completed"
+                }),
+                None,
+            );
+            s.send_permission_request(
+                json!(perm_id),
+                TEST_SESSION_ID,
+                &tool_id,
+                standard_permission_options(),
+            );
+        }
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 303,
+                "size": 1000
+            }),
+            None,
+        );
+        while s.read_frame().is_some() {}
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    session_ready_tx.send(()).unwrap();
+
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while session.usage_snapshot().and_then(|u| u.used_tokens) != Some(303) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for post-65th-permission marker frame"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    assert_eq!(
+        session.observe(session.binding(), TIMEOUT),
+        Ok(AdapterReadiness::Unknown),
+        "65th live ToolCall-fallback permission must latch protocol_integrity_fence"
+    );
+
+    let overflow_perm_id = format!("perm-term-{MAX_RETAINED_COMPLETED_PERMISSION_TURNS}");
+    let overflow_tool_id = format!("term-tool-{MAX_RETAINED_COMPLETED_PERMISSION_TURNS}");
+
+    let pending_contract = session.pending_permissions();
+    assert_eq!(
+        pending_contract.len(),
+        MAX_RETAINED_COMPLETED_PERMISSION_TURNS
+    );
+    assert!(
+        !pending_contract
+            .iter()
+            .any(|p| p.request_id == overflow_perm_id),
+        "65th permission must NOT be added to tracked_permissions"
+    );
+
+    let pending_acp = session.pending_acp_permissions();
+    assert_eq!(pending_acp.len(), MAX_RETAINED_COMPLETED_PERMISSION_TURNS);
+    assert!(
+        !pending_acp
+            .iter()
+            .any(|p| p.tool_call_id == overflow_tool_id),
+        "65th permission must NOT be added to tracker.pending_permissions"
+    );
+
+    {
+        let (lock, _) = &*session.conn.state;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(guard.protocol_integrity_fence);
+        assert!(
+            guard
+                .protocol_integrity_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("live permission turn scope limit")),
+            "unexpected protocol_integrity_reason: {:?}",
+            guard.protocol_integrity_reason
+        );
+        assert_eq!(
+            guard.tracked_permissions.len(),
+            MAX_RETAINED_COMPLETED_PERMISSION_TURNS
+        );
+        assert_eq!(
+            guard.seen_turn_permission_ids.len(),
+            MAX_RETAINED_COMPLETED_PERMISSION_TURNS
+        );
+        assert_eq!(
+            guard.seen_turn_permission_order.len(),
+            MAX_RETAINED_COMPLETED_PERMISSION_TURNS
+        );
+        assert_eq!(
+            guard.unresolved_permission_scopes.len(),
+            MAX_RETAINED_COMPLETED_PERMISSION_TURNS
+        );
+        assert!(
+            !guard
+                .seen_turn_permission_ids
+                .contains_key(&PermissionTurnScope::ToolCall(overflow_tool_id))
+        );
+    }
+
+    let next = session.deliver(
+        TurnRequest::new(session.binding(), "req-after-scope-cap").unwrap(),
+        "follow-up",
+        TIMEOUT,
+    );
+    assert!(
+        matches!(
+            &next,
+            TurnDeliveryOutcome::Rejected { reason }
+                if reason.contains("protocol integrity")
+                    && reason.contains("live permission turn scope limit")
+        ),
+        "subsequent turn must be rejected due to protocol integrity fence, got {next:?}"
+    );
+
+    drop(session);
+    server.join();
+}
+
+#[test]
+fn duplicate_public_permission_tuple_across_distinct_scopes_latches_fence_and_blocks_stale() {
+    exercise_public_permission_tuple_across_distinct_scopes("turn-T");
+}
+
+#[test]
+fn distinct_turn_permission_tuple_across_distinct_scopes_is_admitted_and_blocks_stale() {
+    exercise_public_permission_tuple_across_distinct_scopes("turn-U");
+}
+
+fn exercise_public_permission_tuple_across_distinct_scopes(next: &str) {
+    let (sent, received) = std::sync::mpsc::channel();
+    let (transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let a = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "user_message_chunk",
+                "messageId": "turn-T",
+                "content": {"type": "text", "text": "work"}
+            }),
+            None,
+        );
+        s.send_permission_request(
+            json!("perm-1"),
+            TEST_SESSION_ID,
+            "tool-A",
+            standard_permission_options(),
+        );
+        s.expect_method("session/cancel");
+        let cancel = s.read_frame().unwrap();
+        assert_eq!(cancel["id"], "perm-1");
+        assert_eq!(cancel["result"]["outcome"]["outcome"], "cancelled");
+        s.send_result(&a["id"], json!({"stopReason": "cancelled"}));
+
+        let b = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "bg",
+                "title": "background command",
+                "status": "pending"
+            }),
+            None,
+        );
+        s.send_result(&b["id"], json!({"stopReason": "end_turn"}));
+        s.send_permission_request(
+            json!("perm-1"),
+            TEST_SESSION_ID,
+            "tool-B",
+            standard_permission_options(),
+        );
+        if let Some(frame) = s.read_frame() {
+            sent.send(frame).unwrap();
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tool-B",
+                    "status": "completed"
+                }),
+                None,
+            );
+        }
+        while s.read_frame().is_some() {}
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let binding = session.binding().clone();
+    let h = session
+        .start_turn(TurnRequest::new(&binding, "request-A").unwrap(), "work")
+        .unwrap();
+    let a = session.wait_for_pending_permission(TIMEOUT).unwrap();
+    assert_eq!(a.turn_id, "turn-T");
+    assert_eq!(
+        session.pending_interactive_permissions()[0].tool_call_id,
+        "tool-A"
+    );
+    let stale = PendingPermission::new(a.clone())
+        .unwrap()
+        .decide(&a, PermissionDecision::AllowOnce)
+        .unwrap();
+    let _ = session.interrupt(&binding, "turn-T", TIMEOUT);
+    let _ = session.wait_for_turn(&h, TIMEOUT);
+    assert_eq!(
+        session.observe(&binding, TIMEOUT),
+        Ok(AdapterReadiness::ReadyIdle)
+    );
+
+    let h2 = session
+        .start_turn(TurnRequest::new(&binding, next).unwrap(), "next")
+        .unwrap();
+    assert!(session.wait_for_turn(&h2, TIMEOUT).is_accepted());
+
+    let b = session.wait_for_pending_permission(TIMEOUT);
+    if next == "turn-T" {
+        assert!(
+            b.is_none(),
+            "duplicate public (binding, turn-T, perm-1) must be refused: {b:?}"
+        );
+        assert!(session.pending_permissions().is_empty());
+        assert!(session.pending_acp_permissions().is_empty());
+        {
+            let (lock, _) = &*session.conn.state;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(guard.protocol_integrity_fence);
+            assert!(
+                guard.protocol_integrity_reason.as_deref().is_some_and(|r| {
+                    r.contains("duplicate public") && r.contains("turn-T") && r.contains("perm-1")
+                }),
+                "expected duplicate public key diagnostic naming (turn-T, perm-1), got {:?}",
+                guard.protocol_integrity_reason
+            );
+            assert!(guard.tracked_permissions.is_empty());
+            assert!(
+                guard
+                    .tracker
+                    .as_ref()
+                    .expect("tracker")
+                    .pending_permissions()
+                    .is_empty()
+            );
+        }
+    } else {
+        let admitted = b.expect("distinct turn-U permission must be admitted");
+        assert_eq!(admitted.turn_id, "turn-U");
+        assert_ne!(admitted, a);
+        assert_eq!(
+            session.pending_interactive_permissions()[0].tool_call_id,
+            "tool-B"
+        );
+        {
+            let (lock, _) = &*session.conn.state;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!guard.protocol_integrity_fence);
+        }
+    }
+
+    let result = session.respond(stale, TIMEOUT);
+    drop(session);
+    server.join();
+    let sent_frame = received.try_recv().ok();
+    assert!(
+        matches!(result, TurnDeliveryOutcome::Rejected { .. }),
+        "stale permission response must be Rejected, got {result:?}"
+    );
+    assert!(
+        sent_frame.is_none(),
+        "stale permission response must not write any wire frame, got {sent_frame:?}"
+    );
+}
+
+#[test]
+fn public_permission_key_from_turn_0_remains_rejected_after_65_completed_turns() {
+    let rollover_turns = MAX_RETAINED_COMPLETED_PERMISSION_TURNS + 1;
+    let (unexpected_tx, unexpected_rx) = std::sync::mpsc::channel();
+    let (transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        for t in 0..=rollover_turns {
+            let prompt = s.expect_method("session/prompt");
+            let perm_id = format!("perm-r-{t}");
+            let tool_id = format!("tool-r-{t}");
+            s.send_permission_request(
+                json!(perm_id),
+                TEST_SESSION_ID,
+                &tool_id,
+                standard_permission_options(),
+            );
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": tool_id,
+                    "status": "completed"
+                }),
+                None,
+            );
+            s.send_result(&prompt["id"], json!({"stopReason": "end_turn"}));
+        }
+
+        // Turn 66 replays Turn 0's public key ("turn-r-0", "perm-r-0") after
+        // `seen_turn_permission_ids` has already rolled over at 64 turns.
+        let replay_prompt = s.expect_method("session/prompt");
+        s.send_permission_request(
+            json!("perm-r-0"),
+            TEST_SESSION_ID,
+            "tool-replay-0",
+            standard_permission_options(),
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 700,
+                "size": 1000
+            }),
+            None,
+        );
+        s.send_result(&replay_prompt["id"], json!({"stopReason": "end_turn"}));
+        if let Some(frame) = s.read_frame() {
+            let _ = unexpected_tx.send(frame);
+        }
+        while s.read_frame().is_some() {}
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let binding = session.binding().clone();
+
+    for t in 0..=rollover_turns {
+        let req_id = format!("turn-r-{t}");
+        let h = session
+            .start_turn(TurnRequest::new(&binding, &req_id).unwrap(), "work")
+            .unwrap();
+        assert!(session.wait_for_turn(&h, TIMEOUT).is_accepted());
+    }
+
+    {
+        let (lock, _) = &*session.conn.state;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!guard.protocol_integrity_fence);
+        assert_eq!(
+            guard.seen_turn_permission_ids.len(),
+            MAX_RETAINED_COMPLETED_PERMISSION_TURNS
+        );
+        assert!(
+            !guard
+                .seen_turn_permission_ids
+                .contains_key(&PermissionTurnScope::Prompt("turn-r-0".to_owned())),
+            "seen_turn_permission_ids must have rolled over past turn-r-0"
+        );
+        assert_eq!(guard.seen_public_permission_keys.len(), rollover_turns + 1);
+        assert!(
+            guard
+                .seen_public_permission_keys
+                .contains(&("turn-r-0".to_owned(), "perm-r-0".to_owned()))
+        );
+    }
+
+    // Reusing Turn 0's public key ("turn-r-0", "perm-r-0") MUST still be rejected.
+    let replay = session
+        .start_turn(TurnRequest::new(&binding, "turn-r-0").unwrap(), "replay")
+        .unwrap();
+    assert!(session.wait_for_pending_permission(TIMEOUT).is_none());
+    assert!(session.wait_for_turn(&replay, TIMEOUT).is_accepted());
+
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while session.usage_snapshot().and_then(|u| u.used_tokens) != Some(700) {
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    assert!(session.pending_permissions().is_empty());
+    assert!(session.pending_acp_permissions().is_empty());
+    {
+        let (lock, _) = &*session.conn.state;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(guard.protocol_integrity_fence);
+        assert!(
+            guard.protocol_integrity_reason.as_deref().is_some_and(|r| {
+                r.contains("duplicate public") && r.contains("turn-r-0") && r.contains("perm-r-0")
+            }),
+            "expected duplicate public key diagnostic for turn-r-0/perm-r-0, got {:?}",
+            guard.protocol_integrity_reason
+        );
+        assert!(guard.tracked_permissions.is_empty());
+        assert!(
+            guard
+                .tracker
+                .as_ref()
+                .expect("tracker")
+                .pending_permissions()
+                .is_empty()
+        );
+    }
+
+    drop(session);
+    server.join();
+    assert!(
+        unexpected_rx.try_recv().is_err(),
+        "rejected replay permission must not produce any wire write"
+    );
+}
+
+#[test]
+fn per_binding_public_permission_key_capacity_enforces_exact_4096_boundary_across_turns() {
+    // 65 turns * 63 permissions = 4095 keys (> 64 turns so seen_turn_permission_ids rolls over),
+    // Turn 65 admits and answers key #4096 cleanly, and Turn 66 refuses key #4097 without eviction.
+    const BULK_TURNS: usize = 65;
+    const PERMS_PER_BULK_TURN: usize = 63;
+    assert_eq!(
+        BULK_TURNS * PERMS_PER_BULK_TURN + 1,
+        MAX_SEEN_PUBLIC_PERMISSION_KEYS
+    );
+
+    let (unexpected_tx, unexpected_rx) = std::sync::mpsc::channel();
+    let (transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        for t in 0..BULK_TURNS {
+            let prompt = s.expect_method("session/prompt");
+            for i in 0..PERMS_PER_BULK_TURN {
+                let perm_id = format!("p-{t}-{i}");
+                let tool_id = format!("tc-{t}-{i}");
+                s.send_permission_request(
+                    json!(perm_id),
+                    TEST_SESSION_ID,
+                    &tool_id,
+                    standard_permission_options(),
+                );
+                s.send_update(
+                    TEST_SESSION_ID,
+                    json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": tool_id,
+                        "status": "completed"
+                    }),
+                    None,
+                );
+            }
+            s.send_result(&prompt["id"], json!({"stopReason": "end_turn"}));
+        }
+
+        // Turn 65: key #4096 MUST be admitted AND answerable with Accepted.
+        let p4096 = s.expect_method("session/prompt");
+        s.send_permission_request(
+            json!("perm-4096"),
+            TEST_SESSION_ID,
+            "tool-4096",
+            standard_permission_options(),
+        );
+        let reply_4096 = s.read_frame().expect("client response for perm-4096");
+        assert_eq!(reply_4096["id"], "perm-4096");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-4096",
+                "status": "completed"
+            }),
+            None,
+        );
+        s.send_result(&p4096["id"], json!({"stopReason": "end_turn"}));
+
+        // Turn 66: key #4097 MUST be refused before mutating tracker/tracked_permissions.
+        let p4097 = s.expect_method("session/prompt");
+        s.send_permission_request(
+            json!("perm-4097"),
+            TEST_SESSION_ID,
+            "tool-4097",
+            standard_permission_options(),
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 4097,
+                "size": 8192
+            }),
+            None,
+        );
+        s.send_result(&p4097["id"], json!({"stopReason": "end_turn"}));
+
+        if let Some(frame) = s.read_frame() {
+            let _ = unexpected_tx.send(frame);
+        }
+        while s.read_frame().is_some() {}
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let binding = session.binding().clone();
+
+    for t in 0..BULK_TURNS {
+        let req_id = format!("cap-turn-{t}");
+        let h = session
+            .start_turn(TurnRequest::new(&binding, &req_id).unwrap(), "batch")
+            .unwrap();
+        assert!(session.wait_for_turn(&h, TIMEOUT).is_accepted());
+    }
+
+    // Turn 65 admits key #4096 and confirms answering it.
+    let h4096 = session
+        .start_turn(TurnRequest::new(&binding, "cap-turn-65").unwrap(), "4096th")
+        .unwrap();
+    let req_4096 = session
+        .wait_for_pending_permission(TIMEOUT)
+        .expect("4096th unique public key must be admitted");
+    assert_eq!(req_4096.turn_id, "cap-turn-65");
+    assert_eq!(req_4096.request_id, "perm-4096");
+    {
+        let (lock, _) = &*session.conn.state;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!guard.protocol_integrity_fence);
+        assert_eq!(
+            guard.seen_public_permission_keys.len(),
+            MAX_SEEN_PUBLIC_PERMISSION_KEYS
+        );
+        assert_eq!(
+            guard.seen_turn_permission_ids.len(),
+            MAX_RETAINED_COMPLETED_PERMISSION_TURNS
+        );
+        assert!(
+            !guard
+                .seen_turn_permission_ids
+                .contains_key(&PermissionTurnScope::Prompt("cap-turn-0".to_owned()))
+        );
+        assert!(
+            guard
+                .seen_public_permission_keys
+                .contains(&("cap-turn-0".to_owned(), "p-0-0".to_owned()))
+        );
+    }
+    let resp_4096 = PendingPermission::new(req_4096.clone())
+        .unwrap()
+        .decide(&req_4096, PermissionDecision::AllowOnce)
+        .unwrap();
+    assert!(
+        session.respond(resp_4096, TIMEOUT).is_accepted(),
+        "4096th permission must be answerable with Accepted"
+    );
+    assert!(session.wait_for_turn(&h4096, TIMEOUT).is_accepted());
+    {
+        let (lock, _) = &*session.conn.state;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!guard.protocol_integrity_fence);
+        assert_eq!(
+            guard.seen_public_permission_keys.len(),
+            MAX_SEEN_PUBLIC_PERMISSION_KEYS
+        );
+    }
+
+    // Turn 66 sends key #4097 -> refused cleanly, protocol_integrity_fence latched, zero eviction.
+    let h4097 = session
+        .start_turn(TurnRequest::new(&binding, "cap-turn-66").unwrap(), "4097th")
+        .unwrap();
+    assert!(
+        session.wait_for_pending_permission(TIMEOUT).is_none(),
+        "4097th permission must be refused promptly"
+    );
+    assert!(session.wait_for_turn(&h4097, TIMEOUT).is_accepted());
+
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while session.usage_snapshot().and_then(|u| u.used_tokens) != Some(4097) {
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    assert!(session.pending_permissions().is_empty());
+    assert!(session.pending_acp_permissions().is_empty());
+    assert_eq!(
+        session.observe(&binding, TIMEOUT),
+        Ok(AdapterReadiness::Unknown)
+    );
+    {
+        let (lock, _) = &*session.conn.state;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(guard.protocol_integrity_fence);
+        assert!(
+            guard
+                .protocol_integrity_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("4096")),
+            "expected exhaustion diagnostic mentioning 4096, got {:?}",
+            guard.protocol_integrity_reason
+        );
+        assert!(guard.tracked_permissions.is_empty());
+        assert!(
+            guard
+                .tracker
+                .as_ref()
+                .expect("tracker")
+                .pending_permissions()
+                .is_empty()
+        );
+        assert_eq!(
+            guard.seen_public_permission_keys.len(),
+            MAX_SEEN_PUBLIC_PERMISSION_KEYS
+        );
+        assert!(
+            !guard
+                .seen_public_permission_keys
+                .contains(&("cap-turn-66".to_owned(), "perm-4097".to_owned()))
+        );
+        assert!(
+            guard
+                .seen_public_permission_keys
+                .contains(&("cap-turn-0".to_owned(), "p-0-0".to_owned())),
+            "Turn 0 key must not be silently evicted at 4096 cap"
+        );
+    }
+
+    // Subsequent prompt must be rejected without auto-restart or silent fallback.
+    let follow_up = session.deliver(
+        TurnRequest::new(&binding, "cap-turn-67").unwrap(),
+        "after-cap",
+        TIMEOUT,
+    );
+    assert!(
+        matches!(
+            &follow_up,
+            TurnDeliveryOutcome::Rejected { reason }
+                if reason.contains("protocol integrity") && reason.contains("4096")
+        ),
+        "follow-up turn after 4096 cap must be Rejected, got {follow_up:?}"
+    );
+
+    drop(session);
+    server.join();
+    assert!(
+        unexpected_rx.try_recv().is_err(),
+        "refused 4097th permission must not write any wire frame"
+    );
 }

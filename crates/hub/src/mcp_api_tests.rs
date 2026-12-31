@@ -139,6 +139,7 @@ fn hub(base: &Path, repo: &Path, home: &Path) -> HubState {
         enable_terminal: false,
         session_ttl_secs: 3600,
         home_override: Some(home.to_path_buf()),
+        isolate_lifecycle_runtime: false,
         github: crate::github_pr::HubGithub::default(),
     });
     state.mcp.set_records_dir(base.join("state/fl/mcp"));

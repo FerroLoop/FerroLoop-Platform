@@ -19,6 +19,7 @@ fn hub(tmp: &TempDir) -> HubState {
         enable_terminal: false,
         session_ttl_secs: 3600,
         home_override: Some(tmp.path().to_path_buf()),
+        isolate_lifecycle_runtime: false,
         github: crate::github_pr::HubGithub::default(),
     })
 }

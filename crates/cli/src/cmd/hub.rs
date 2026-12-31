@@ -571,6 +571,7 @@ fn cmd_serve(
         enable_terminal,
         session_ttl_secs,
         home_override: None,
+        isolate_lifecycle_runtime: false,
     };
 
     let rt = tokio::runtime::Builder::new_multi_thread()

@@ -1279,7 +1279,6 @@ pub fn acp_usage_updated_frame(
 }
 
 /// Broadcast [`ACP_EVENT_PERMISSION_REQUESTED`] to all connected `/ws/v1` clients.
-#[allow(dead_code)] // Consumed by Phase 2B Hub ACP session observer bridge.
 pub fn broadcast_acp_permission_requested(
     state: &HubState,
     session_id: impl Into<String>,
@@ -1311,7 +1310,6 @@ pub fn broadcast_acp_config_updated(
 }
 
 /// Broadcast [`ACP_EVENT_USAGE_UPDATED`] to all connected `/ws/v1` clients.
-#[allow(dead_code)] // Consumed by Phase 2B Hub ACP session observer bridge.
 pub fn broadcast_acp_usage_updated(
     state: &HubState,
     session_id: impl Into<String>,

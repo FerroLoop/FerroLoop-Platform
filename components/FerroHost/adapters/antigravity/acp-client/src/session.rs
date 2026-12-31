@@ -1,7 +1,7 @@
 //! Zero-deadlock reader/writer ACP session controller (`AcpSession`), strict `launch` /
 //! `resume` / `load` handshakes, live config updates, and pluggable read-only replay loader.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -50,6 +50,8 @@ pub const ACP_CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_COMPLETED_PROMPTS: usize = 64;
 const MAX_PENDING_CONFIG_RPCS: usize = 64;
 const MAX_PRE_BIND_UPDATES: usize = 1024;
+pub(crate) const MAX_RETAINED_COMPLETED_PERMISSION_TURNS: usize = 64;
+const MAX_PERMISSIONS_PER_TURN: usize = 4096;
 pub(crate) const MAX_SEEN_PUBLIC_PERMISSION_KEYS: usize = 4096;
 pub(crate) const MAX_PRE_PUBLISH_DRAIN_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_EPOCH_QUEUE_BYTES: usize = MAX_FRAME_BYTES + MAX_PRE_PUBLISH_DRAIN_BYTES;
@@ -649,11 +651,18 @@ pub(crate) enum PromptCompletion {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum PermissionTurnScope {
+    Prompt(String),
+    ToolCall(String),
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct TrackedPermission {
     pub(crate) rpc_id: RpcId,
     pub(crate) tool_call_id: String,
     pub(crate) prompt_rpc_id: Option<RpcId>,
+    pub(crate) turn_scope: PermissionTurnScope,
     pub(crate) turn_cancelled_seq: u64,
     pub(crate) ambiguous_collision: bool,
     pub(crate) contract_request: PermissionRequest,
@@ -672,6 +681,7 @@ pub(crate) struct TransmittingPermission {
     pub(crate) rpc_id: RpcId,
     pub(crate) tool_call_id: String,
     pub(crate) prompt_rpc_id: Option<RpcId>,
+    pub(crate) turn_scope: PermissionTurnScope,
     pub(crate) decision: PermissionDecision,
     pub(crate) cancelled_seq_before: u64,
     pub(crate) published_seq: Arc<AtomicU64>,
@@ -684,6 +694,7 @@ pub(crate) struct TransmittingPermission {
 pub(crate) struct InFlightPermissionResponse {
     pub(crate) tool_call_id: String,
     pub(crate) prompt_rpc_id: Option<RpcId>,
+    pub(crate) turn_scope: PermissionTurnScope,
     pub(crate) decision: PermissionDecision,
     pub(crate) published_seq: u64,
     pub(crate) unprovable_receive_order: bool,
@@ -790,10 +801,14 @@ pub(crate) struct SessionState {
     pub(crate) server_settled_prompt_rpcs: HashSet<RpcId>,
     server_settled_prompt_order: VecDeque<RpcId>,
     pub(crate) timed_out_prompt_rpcs: HashSet<RpcId>,
+    last_prompt_request_id: Option<String>,
     pub(crate) tracked_permissions: Vec<TrackedPermission>,
     pub(crate) transmitting_permission: Option<TransmittingPermission>,
     pub(crate) in_flight_permissions: HashMap<RpcId, InFlightPermissionResponse>,
     pub(crate) active_permission_responders: Vec<ActivePermissionResponder>,
+    pub(crate) unresolved_permission_scopes: HashMap<RpcId, PermissionTurnScope>,
+    pub(crate) seen_turn_permission_ids: BTreeMap<PermissionTurnScope, BTreeSet<String>>,
+    pub(crate) seen_turn_permission_order: VecDeque<PermissionTurnScope>,
     pub(crate) seen_public_permission_keys: BTreeSet<(String, String)>,
     rejected_permission_request_ids: BTreeSet<String>,
     all_permission_ids_fenced: bool,
@@ -844,10 +859,14 @@ impl SessionState {
             server_settled_prompt_rpcs: HashSet::new(),
             server_settled_prompt_order: VecDeque::new(),
             timed_out_prompt_rpcs: HashSet::new(),
+            last_prompt_request_id: None,
             tracked_permissions: Vec::new(),
             transmitting_permission: None,
             in_flight_permissions: HashMap::new(),
             active_permission_responders: Vec::new(),
+            unresolved_permission_scopes: HashMap::new(),
+            seen_turn_permission_ids: BTreeMap::new(),
+            seen_turn_permission_order: VecDeque::new(),
             seen_public_permission_keys: BTreeSet::new(),
             rejected_permission_request_ids: BTreeSet::new(),
             all_permission_ids_fenced: false,
@@ -913,6 +932,60 @@ impl SessionState {
         self.pending_config_rpcs
             .values()
             .any(|kind| matches!(kind, PendingConfigRpc::SetMode { .. }))
+    }
+
+    pub(crate) fn prune_unresolved_permission_scopes(&mut self) {
+        if let Some(tracker) = self.tracker.as_ref() {
+            let pending = tracker.pending_permissions();
+            self.unresolved_permission_scopes
+                .retain(|rpc_id, _| pending.contains_key(rpc_id));
+        } else {
+            self.unresolved_permission_scopes.clear();
+        }
+    }
+
+    fn prepare_seen_turn_permission_capacity(&mut self, scope: &PermissionTurnScope) -> bool {
+        self.prune_unresolved_permission_scopes();
+        if self.seen_turn_permission_ids.contains_key(scope) {
+            return true;
+        }
+        if self.seen_turn_permission_ids.len() < MAX_RETAINED_COMPLETED_PERMISSION_TURNS {
+            return true;
+        }
+        if let Some(tracker) = self.tracker.as_ref() {
+            let mut excess = self
+                .seen_turn_permission_ids
+                .len()
+                .saturating_sub(MAX_RETAINED_COMPLETED_PERMISSION_TURNS - 1);
+            let mut evict = Vec::new();
+            for candidate in &self.seen_turn_permission_order {
+                if excess == 0 {
+                    break;
+                }
+                if !is_live_permission_scope(self, tracker, candidate) {
+                    evict.push(candidate.clone());
+                    excess -= 1;
+                }
+            }
+            if !evict.is_empty() {
+                for key in &evict {
+                    self.seen_turn_permission_ids.remove(key);
+                }
+                self.seen_turn_permission_order
+                    .retain(|candidate| !evict.contains(candidate));
+            }
+        }
+        self.seen_turn_permission_ids.len() < MAX_RETAINED_COMPLETED_PERMISSION_TURNS
+    }
+
+    fn record_seen_turn_permission(&mut self, scope: PermissionTurnScope, request_id: String) {
+        if !self.seen_turn_permission_ids.contains_key(&scope) {
+            self.seen_turn_permission_order.push_back(scope.clone());
+        }
+        self.seen_turn_permission_ids
+            .entry(scope)
+            .or_default()
+            .insert(request_id);
     }
 
     fn latch_protocol_integrity_fence(&mut self, reason: String) {
@@ -1091,6 +1164,7 @@ impl SessionState {
             InFlightPermissionResponse {
                 tool_call_id: tx.tool_call_id,
                 prompt_rpc_id: tx.prompt_rpc_id,
+                turn_scope: tx.turn_scope,
                 decision: tx.decision,
                 published_seq,
                 unprovable_receive_order,
@@ -1132,6 +1206,7 @@ impl SessionState {
                 let _ = tracker.on_permission_resolved(rpc_id);
             }
         }
+        self.prune_unresolved_permission_scopes();
     }
 
     /// Cancel and retire all tracked and in-flight permissions bound to `prompt_rpc_id` (plus
@@ -1159,6 +1234,7 @@ impl SessionState {
                 let _ = tracker.on_permission_resolved(rpc_id);
             }
         }
+        self.prune_unresolved_permission_scopes();
         self.turn_cancelled_seq = self.turn_cancelled_seq.wrapping_add(1);
     }
 
@@ -3340,6 +3416,7 @@ fn handle_incoming_message(
                         if cancelled {
                             state.tracked_permissions.clear();
                             state.in_flight_permissions.clear();
+                            state.prune_unresolved_permission_scopes();
                             state.turn_cancelled_seq = state.turn_cancelled_seq.wrapping_add(1);
                         } else {
                             state.latch_sole_in_flight_permission_confirmation(
@@ -3612,7 +3689,15 @@ fn handle_incoming_message(
             let timed_out_sole_rpc = (state.timed_out_prompt_rpcs.len() == 1)
                 .then(|| state.timed_out_prompt_rpcs.iter().next().cloned())
                 .flatten();
-            let (prompt_rpc_id, has_active_prompt, turn_id) = {
+            let request_id_str = id.to_string();
+            let (
+                prompt_rpc_id,
+                has_active_prompt,
+                turn_id,
+                turn_scope,
+                pending_permission_has_id,
+                pending_permission_count,
+            ) = {
                 let Some(tracker) = state.tracker.as_ref() else {
                     return;
                 };
@@ -3624,6 +3709,10 @@ fn handle_incoming_message(
                     .map(|a| a.rpc_id.clone())
                     .or(timed_out_sole_rpc);
                 let has_active_prompt = tracker.active_prompt().is_some();
+                let post_end_turn_or_timed_out_prompt = (tracker.is_awaiting_post_end_turn_tools()
+                    || !state.timed_out_prompt_rpcs.is_empty())
+                .then(|| state.last_prompt_request_id.clone())
+                .flatten();
                 let turn_id = tracker
                     .active_prompt()
                     .and_then(|a| a.observed_turn_id.clone())
@@ -3635,21 +3724,38 @@ fn handle_incoming_message(
                                 .unwrap_or_else(|| f.request_id.clone())
                         })
                     })
+                    .or_else(|| post_end_turn_or_timed_out_prompt.clone())
                     .unwrap_or_else(|| perm_req.tool_call.tool_call_id.clone());
-                (prompt_rpc_id, has_active_prompt, turn_id)
+                let turn_scope = tracker
+                    .active_prompt()
+                    .map(|a| PermissionTurnScope::Prompt(a.request_id.clone()))
+                    .or_else(|| {
+                        tracker
+                            .unconfirmed_fence()
+                            .map(|f| PermissionTurnScope::Prompt(f.request_id.clone()))
+                    })
+                    .or_else(|| post_end_turn_or_timed_out_prompt.map(PermissionTurnScope::Prompt))
+                    .unwrap_or_else(|| {
+                        PermissionTurnScope::ToolCall(perm_req.tool_call.tool_call_id.clone())
+                    });
+                let pending = tracker.pending_permissions();
+                (
+                    prompt_rpc_id,
+                    has_active_prompt,
+                    turn_id,
+                    turn_scope,
+                    pending
+                        .keys()
+                        .any(|k| *k == id || k.to_string() == request_id_str),
+                    pending.len(),
+                )
             };
             let tool_call_id = perm_req.tool_call.tool_call_id.clone();
-            let request_id_str = id.to_string();
             if !is_valid_contract_id(&request_id_str)
                 || state.all_permission_ids_fenced
                 || state
                     .rejected_permission_request_ids
                     .contains(&request_id_str)
-                || state.tracker.as_ref().is_some_and(|t| {
-                    t.pending_permissions()
-                        .keys()
-                        .any(|k| *k == id || k.to_string() == request_id_str)
-                })
                 || state
                     .tracked_permissions
                     .iter()
@@ -3680,11 +3786,22 @@ fn handle_incoming_message(
                 );
                 return;
             }
+            if state
+                .seen_turn_permission_ids
+                .get(&turn_scope)
+                .is_some_and(|set| set.contains(&request_id_str))
+            {
+                state.record_rejected_permission_ambiguity(&id, &request_id_str, &tool_call_id);
+                state.latch_protocol_integrity_fence(format!(
+                    "duplicate session/request_permission key ({turn_id}, {request_id_str}) within the same turn"
+                ));
+                return;
+            }
             let public_key = (turn_id.clone(), request_id_str.clone());
             if state.seen_public_permission_keys.contains(&public_key) {
                 state.record_rejected_permission_ambiguity(&id, &request_id_str, &tool_call_id);
                 state.latch_protocol_integrity_fence(format!(
-                    "reused session/request_permission key ({turn_id}, {request_id_str})"
+                    "duplicate public session/request_permission key ({turn_id}, {request_id_str}) on bound session"
                 ));
                 return;
             }
@@ -3695,21 +3812,58 @@ fn handle_incoming_message(
                 ));
                 return;
             }
+            if state
+                .seen_turn_permission_ids
+                .get(&turn_scope)
+                .is_some_and(|set| set.len() >= MAX_PERMISSIONS_PER_TURN)
+            {
+                state.record_rejected_permission_ambiguity(&id, &request_id_str, &tool_call_id);
+                state.latch_protocol_integrity_fence(format!(
+                    "session/request_permission limit ({MAX_PERMISSIONS_PER_TURN}) exceeded for turn `{turn_id}`"
+                ));
+                return;
+            }
+            if pending_permission_has_id {
+                state.record_rejected_permission_ambiguity(&id, &request_id_str, &tool_call_id);
+                state.latch_protocol_integrity_fence(format!(
+                    "duplicate pending session/request_permission id `{request_id_str}`"
+                ));
+                return;
+            }
+            if pending_permission_count >= MAX_PERMISSIONS_PER_TURN {
+                state.record_rejected_permission_ambiguity(&id, &request_id_str, &tool_call_id);
+                state.latch_protocol_integrity_fence(format!(
+                    "unresolved session/request_permission limit ({MAX_PERMISSIONS_PER_TURN}) exceeded"
+                ));
+                return;
+            }
+            if !state.prepare_seen_turn_permission_capacity(&turn_scope) {
+                state.record_rejected_permission_ambiguity(&id, &request_id_str, &tool_call_id);
+                state.latch_protocol_integrity_fence(format!(
+                    "live permission turn scope limit ({MAX_RETAINED_COMPLETED_PERMISSION_TURNS}) exceeded"
+                ));
+                return;
+            }
             let record_result = state
                 .tracker
                 .as_mut()
                 .expect("checked tracker presence")
                 .on_permission_request(id.clone(), perm_req.clone());
             if record_result.is_ok() {
+                state
+                    .unresolved_permission_scopes
+                    .insert(id.clone(), turn_scope.clone());
+                state.record_seen_turn_permission(turn_scope.clone(), request_id_str.clone());
+                state.seen_public_permission_keys.insert(public_key);
                 if has_active_prompt {
                     state.active_prompt_saw_evidence = true;
                 }
-                state.seen_public_permission_keys.insert(public_key);
                 let turn_cancelled_seq = state.turn_cancelled_seq;
                 state.tracked_permissions.push(TrackedPermission {
                     rpc_id: id,
                     tool_call_id,
                     prompt_rpc_id,
+                    turn_scope,
                     turn_cancelled_seq,
                     ambiguous_collision: false,
                     contract_request: PermissionRequest {
@@ -3727,6 +3881,72 @@ fn handle_incoming_message(
             }
         }
     }
+}
+
+fn is_live_permission_scope(
+    state: &SessionState,
+    tracker: &AcpTurnTracker,
+    scope: &PermissionTurnScope,
+) -> bool {
+    match scope {
+        PermissionTurnScope::Prompt(req_id) => {
+            if tracker
+                .active_prompt()
+                .is_some_and(|active| active.request_id == *req_id)
+            {
+                return true;
+            }
+            if tracker
+                .unconfirmed_fence()
+                .is_some_and(|fence| fence.request_id == *req_id)
+            {
+                return true;
+            }
+            if (tracker.is_awaiting_post_end_turn_tools()
+                || !state.timed_out_prompt_rpcs.is_empty())
+                && state.last_prompt_request_id.as_deref() == Some(req_id.as_str())
+            {
+                return true;
+            }
+        }
+        PermissionTurnScope::ToolCall(tc_id) => {
+            if tracker.active_tools().contains_key(tc_id)
+                || tracker
+                    .pending_permissions()
+                    .values()
+                    .any(|perm| perm.tool_call_id == *tc_id)
+            {
+                return true;
+            }
+        }
+    }
+
+    if state
+        .tracked_permissions
+        .iter()
+        .any(|entry| &entry.turn_scope == scope)
+    {
+        return true;
+    }
+    if state
+        .transmitting_permission
+        .as_ref()
+        .is_some_and(|entry| &entry.turn_scope == scope)
+    {
+        return true;
+    }
+    if state
+        .in_flight_permissions
+        .values()
+        .any(|entry| &entry.turn_scope == scope)
+    {
+        return true;
+    }
+    let pending = tracker.pending_permissions();
+    state
+        .unresolved_permission_scopes
+        .iter()
+        .any(|(rpc_id, unresolved_scope)| unresolved_scope == scope && pending.contains_key(rpc_id))
 }
 
 fn status_confirms_permission_decision(
@@ -4460,7 +4680,13 @@ impl AcpSession {
             }
         };
 
-        let (rpc_id, frame, prior_turn_usage, prior_streaming_turn_usage) = {
+        let (
+            rpc_id,
+            frame,
+            prior_last_prompt_request_id,
+            prior_turn_usage,
+            prior_streaming_turn_usage,
+        ) = {
             let (lock, _) = &*self.conn.state;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             let alive = self.conn.is_alive(&guard);
@@ -4522,9 +4748,18 @@ impl AcpSession {
                     reason: err.to_string(),
                 });
             }
+            let prior_last_prompt_request_id = guard
+                .last_prompt_request_id
+                .replace(request.request_id().to_owned());
             let (prior_turn_usage, prior_streaming_turn_usage) = guard.begin_turn_usage();
             guard.active_prompt_saw_evidence = false;
-            (rpc_id, frame, prior_turn_usage, prior_streaming_turn_usage)
+            (
+                rpc_id,
+                frame,
+                prior_last_prompt_request_id,
+                prior_turn_usage,
+                prior_streaming_turn_usage,
+            )
         };
 
         let write_result =
@@ -4539,6 +4774,7 @@ impl AcpSession {
                 if let Some(tracker) = guard.tracker.as_mut() {
                     let _ = tracker.on_prompt_error(&rpc_id);
                 }
+                guard.last_prompt_request_id = prior_last_prompt_request_id;
                 guard.restore_turn_usage(prior_turn_usage, prior_streaming_turn_usage);
                 cvar.notify_all();
                 return Err(TurnDeliveryOutcome::Rejected {
@@ -4751,7 +4987,7 @@ impl AcpSession {
             {
                 return Some(first.contract_request.clone());
             }
-            if !self.conn.is_alive(&guard) {
+            if !self.conn.is_alive(&guard) || guard.protocol_integrity_fence {
                 return None;
             }
             let now = Instant::now();

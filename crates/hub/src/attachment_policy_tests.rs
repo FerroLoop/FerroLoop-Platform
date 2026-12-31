@@ -70,6 +70,7 @@ fn env() -> Env {
         enable_terminal: false,
         session_ttl_secs: 3600,
         home_override: Some(base.join("data")),
+        isolate_lifecycle_runtime: false,
         github: crate::github_pr::HubGithub::default(),
     });
     Env {

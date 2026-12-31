@@ -329,6 +329,7 @@ impl TurnInterrupt for AcpSession {
                     let _ = tracker.on_permission_resolved(rpc_id);
                 }
             }
+            guard.prune_unresolved_permission_scopes();
             // Latch `cancel_in_progress` while the accepted cancel write + confirmation wait is
             // active so no successor prompt can be admitted across an in-flight `session/cancel`.
             guard.cancel_in_progress = guard.cancel_in_progress.saturating_add(1);
@@ -537,6 +538,7 @@ impl PermissionResponder for AcpSession {
             let request_id = entry.contract_request.request_id.clone();
             let tool_call_id = entry.tool_call_id.clone();
             let prompt_rpc_id = entry.prompt_rpc_id.clone();
+            let turn_scope = entry.turn_scope.clone();
             let turn_id = entry.contract_request.turn_id.clone();
             let ambiguous_collision = entry.ambiguous_collision;
             let frame = match encode_permission_selected(rpc_id.clone(), &option_id) {
@@ -573,6 +575,7 @@ impl PermissionResponder for AcpSession {
                 rpc_id: rpc_id.clone(),
                 tool_call_id,
                 prompt_rpc_id,
+                turn_scope,
                 decision,
                 cancelled_seq_before,
                 published_seq: Arc::clone(&published_seq),
@@ -698,6 +701,7 @@ impl PermissionResponder for AcpSession {
                     if let Some(tracker) = guard.tracker.as_mut() {
                         let _ = tracker.on_permission_resolved(&rpc_id);
                     }
+                    guard.prune_unresolved_permission_scopes();
                     cvar.notify_all();
                     return TurnDeliveryOutcome::Accepted {
                         turn_id: Some(turn_id),

@@ -239,6 +239,10 @@ impl From<StoreError> for LifecycleError {
 pub struct LifecycleEnv<'a> {
     /// Replaces `$HOME` when it locates the wire route table (tests, hub `home_override`).
     pub home_override: Option<&'a Path>,
+    /// Explicit opt-in that isolates lifecycle host/tmux fence sockets strictly inside
+    /// `home_override` (failing closed if `home_override` is `None`) without reading
+    /// ambient `FL_HOST_SOCK`, `FL_WIRE_TMUX_BIN`, `TMUX`, or `TMUX_TMPDIR`.
+    pub isolate_lifecycle_runtime: bool,
     pub(crate) hub_route_files: Option<RouteFiles<'a>>,
     /// `false`: no runtime is started, stopped or looked up.
     pub spawn_runtime: bool,
@@ -314,6 +318,7 @@ impl<'a> LifecycleEnv<'a> {
             cfg!(test) || std::env::var("FL_TEST_SPINUP_NO_SPAWN").is_ok_and(|v| v.trim() == "1");
         Self {
             home_override,
+            isolate_lifecycle_runtime: false,
             hub_route_files: None,
             spawn_runtime: !disabled,
             runtime: &HostRuntime,
@@ -3852,6 +3857,7 @@ impl FakeRuntime {
     pub(crate) fn env<'a>(&'a self, home: &'a Path) -> LifecycleEnv<'a> {
         LifecycleEnv {
             home_override: Some(home),
+            isolate_lifecycle_runtime: false,
             hub_route_files: None,
             spawn_runtime: true,
             runtime: self,
@@ -13498,6 +13504,15 @@ where
     Ok(respawned)
 }
 
+/// Reattach persisted opt-in ACP sessions via exact-session `session/load` during Hub boot.
+pub fn reconcile_acp_sessions_at_boot_in_hub(state: &crate::HubState) {
+    let records = match state.open_store() {
+        Ok(store) => list_hosted_sessions(&*store).unwrap_or_default(),
+        Err(_) => return,
+    };
+    acp::reconcile_acp_sessions_at_boot(state, &records);
+}
+
 pub fn reconcile_and_respawn_hosted_sessions_in_hub(
     state: &crate::HubState,
 ) -> Result<Vec<RestartResponse>, LifecycleError> {
@@ -15744,6 +15759,7 @@ mod tests {
     fn env(home: &TempDir) -> LifecycleEnv<'_> {
         LifecycleEnv {
             home_override: Some(home.path()),
+            isolate_lifecycle_runtime: false,
             hub_route_files: None,
             spawn_runtime: false,
             runtime: &TmuxRuntime,

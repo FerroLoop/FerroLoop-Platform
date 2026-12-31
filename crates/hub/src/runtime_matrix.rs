@@ -1269,13 +1269,34 @@ impl ProbeGate {
     }
 }
 
+/// Vault path used by Hub probes.
+///
+/// When `home_override` is supplied, the path is strictly confined under that home directory
+/// and ignores ambient `FL_VAULT_PATH` so sandboxed hubs and qualification fixtures cannot leak
+/// secrets from the host environment.
+pub(crate) fn vault_path_for_home(home_override: Option<&Path>) -> PathBuf {
+    match home_override {
+        Some(home) => home
+            .join(".local")
+            .join("share")
+            .join("fl")
+            .join("vault.enc"),
+        None => resolve_vault_path(None),
+    }
+}
+
 /// Metadata of the vault's secrets, read without the master key: nothing is decrypted, so the
 /// key file is neither read nor created, and a missing vault file reads as empty. (`Vault::open`
 /// only needs a key to seal and open secret values.)
+///
+/// When `home_override` is supplied, the lookup is strictly confined under that home directory
+/// and ignores ambient `FL_VAULT_PATH` so sandboxed hubs and qualification fixtures cannot leak
+/// secrets from the host environment.
 pub(crate) fn vault_metadata(
     home_override: Option<&Path>,
 ) -> Result<Vec<VaultSecretMetadata>, String> {
-    Vault::open(resolve_vault_path(home_override), [0u8; MASTER_KEY_LEN])
+    let path = vault_path_for_home(home_override);
+    Vault::open(path, [0u8; MASTER_KEY_LEN])
         .map(|v| v.list())
         .map_err(|e| e.to_string())
 }
@@ -1716,8 +1737,81 @@ mod tests {
     fn reading_vault_metadata_creates_neither_a_key_nor_a_vault_file() {
         let home = TempDir::new().unwrap();
         assert!(vault_metadata(Some(home.path())).unwrap().is_empty());
-        assert!(!fl_gate::resolve_master_key_path(Some(home.path())).exists());
-        assert!(!resolve_vault_path(Some(home.path())).exists());
+        assert!(!home.path().join(".config/fl/vault.key").exists());
+        assert!(!home.path().join(".local/share/fl/vault.enc").exists());
+    }
+
+    #[test]
+    fn vault_metadata_home_override_ignores_ambient_fl_vault_path() {
+        use fl_gate::SetSecretArgs;
+
+        struct RestoreVaultEnv {
+            prev: Option<std::ffi::OsString>,
+            _lock: std::sync::MutexGuard<'static, ()>,
+        }
+        impl Drop for RestoreVaultEnv {
+            fn drop(&mut self) {
+                // SAFETY: SECRET_ENV_LOCK is held across set/restore.
+                unsafe {
+                    match self.prev.take() {
+                        Some(val) => std::env::set_var("FL_VAULT_PATH", val),
+                        None => std::env::remove_var("FL_VAULT_PATH"),
+                    }
+                }
+            }
+        }
+
+        let ambient_dir = TempDir::new().unwrap();
+        let ambient_vault = ambient_dir.path().join("ambient-vault.enc");
+        Vault::open(&ambient_vault, [7u8; MASTER_KEY_LEN])
+            .unwrap()
+            .set(SetSecretArgs {
+                name: "AMBIENT_HOST_SECRET".into(),
+                value: "not-a-real-secret".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let isolated_home = TempDir::new().unwrap();
+        let lock = crate::SECRET_ENV_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let prev = std::env::var_os("FL_VAULT_PATH");
+        // SAFETY: SECRET_ENV_LOCK serializes all tests touching FL_VAULT_PATH.
+        unsafe { std::env::set_var("FL_VAULT_PATH", &ambient_vault) };
+        let _restore = RestoreVaultEnv { prev, _lock: lock };
+
+        // Confined home_override must never read ambient FL_VAULT_PATH.
+        assert!(
+            vault_metadata(Some(isolated_home.path()))
+                .unwrap()
+                .is_empty()
+        );
+
+        // A vault placed inside home_override is read exclusively.
+        let isolated_vault = isolated_home.path().join(".local/share/fl/vault.enc");
+        Vault::open(&isolated_vault, [9u8; MASTER_KEY_LEN])
+            .unwrap()
+            .set(SetSecretArgs {
+                name: "ISOLATED_HOME_SECRET".into(),
+                value: "also-not-real".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let isolated_names: Vec<String> = vault_metadata(Some(isolated_home.path()))
+            .unwrap()
+            .into_iter()
+            .map(|m| m.name)
+            .collect();
+        assert_eq!(isolated_names, vec!["ISOLATED_HOME_SECRET"]);
+
+        // Without home_override, ambient FL_VAULT_PATH continues to apply.
+        let ambient_names: Vec<String> = vault_metadata(None)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.name)
+            .collect();
+        assert_eq!(ambient_names, vec!["AMBIENT_HOST_SECRET"]);
     }
 
     #[cfg(unix)]

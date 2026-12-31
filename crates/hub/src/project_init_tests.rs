@@ -890,6 +890,7 @@ impl Hub {
             enable_terminal: false,
             session_ttl_secs: 3600,
             home_override: Some(base.join("home")),
+            isolate_lifecycle_runtime: false,
             github: crate::github_pr::HubGithub::default(),
         });
         state.store_backend = Some(fl_store::BackendKind::Ferro);
