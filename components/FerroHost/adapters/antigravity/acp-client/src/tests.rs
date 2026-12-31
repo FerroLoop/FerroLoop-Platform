@@ -6903,3 +6903,409 @@ fn set_mode_recovers_from_mode_uncertain_with_matching_async_notification_and_fa
         assert_eq!(sent_modes, vec!["plan", "plan"]);
     }
 }
+
+mod newline {
+    use super::*;
+
+    struct R4DelayTerminator {
+        inner: Box<dyn std::io::Write + Send>,
+        waiting_for_lf: bool,
+        after: bool,
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+    impl std::io::Write for R4DelayTerminator {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let text = String::from_utf8_lossy(buf);
+            if text.contains("optionId") {
+                self.waiting_for_lf = true;
+                if buf.ends_with(b"\n") {
+                    return self.inner.write(&buf[..buf.len() - 1]);
+                }
+            }
+            if !self.after && self.waiting_for_lf && buf == b"\n" {
+                self.waiting_for_lf = false;
+                self.entered.send(()).unwrap();
+                self.release.recv_timeout(TIMEOUT).unwrap();
+            }
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()?;
+            if self.after && self.waiting_for_lf {
+                self.waiting_for_lf = false;
+                self.entered.send(()).unwrap();
+                self.release.recv_timeout(TIMEOUT).unwrap();
+            }
+            Ok(())
+        }
+    }
+    fn r4_terminator(deny: bool, end: bool, after: bool) {
+        let (entered, rx) = std::sync::mpsc::channel();
+        let (tx, release) = std::sync::mpsc::channel();
+        let (observed_tx, observed_rx) = std::sync::mpsc::channel();
+        let (mut transport, server) = spawn_fake_server(move |s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+            let p = s.expect_method("session/prompt");
+            s.send_permission_request(
+                json!("P"),
+                TEST_SESSION_ID,
+                "T",
+                standard_permission_options(),
+            );
+            rx.recv_timeout(TIMEOUT).unwrap();
+            if after {
+                assert_eq!(s.read_frame().unwrap()["id"], json!("P"));
+            }
+            let update = if deny {
+                json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"a"}})
+            } else {
+                json!({"sessionUpdate":"tool_call_update","toolCallId":"T","status":"in_progress"})
+            };
+            if end {
+                s.send_result(&p["id"], json!({"stopReason":"end_turn"}));
+            } else {
+                s.send_update(TEST_SESSION_ID, update, None);
+            }
+            while s.read_frame().is_some() {}
+        });
+        transport.reader = Box::new(LineCountObserverBufRead {
+            inner: transport.reader,
+            target_newlines: 4,
+            seen_newlines: 0,
+            notified: false,
+            on_next_fill_after_target: Some(observed_tx),
+        });
+        transport.writer = Box::new(R4DelayTerminator {
+            inner: transport.writer,
+            waiting_for_lf: false,
+            after,
+            entered,
+            release,
+        });
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+        let _h = session
+            .start_turn(TurnRequest::new(session.binding(), "R").unwrap(), "x")
+            .unwrap();
+        let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+        let response = PendingPermission::new(req.clone())
+            .unwrap()
+            .decide(
+                &req,
+                if deny {
+                    PermissionDecision::Deny
+                } else {
+                    PermissionDecision::AllowOnce
+                },
+            )
+            .unwrap();
+        let result = thread::scope(|scope| {
+            let replied = scope.spawn(|| session.respond(response, Duration::from_millis(350)));
+            observed_rx.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!(
+                server.recorder.permission_responses().len(),
+                usize::from(after)
+            );
+            tx.send(()).unwrap();
+            replied.join().unwrap()
+        });
+        drop(session);
+        server.join();
+        assert_eq!(
+            result.is_accepted(),
+            after,
+            "progress after complete line={after}, got {result:?}"
+        );
+    }
+    #[test]
+    fn r4_772_before_newline_tool() {
+        r4_terminator(false, false, false);
+    }
+    #[test]
+    fn r4_772_before_newline_chunk() {
+        r4_terminator(true, false, false);
+    }
+    #[test]
+    fn r4_772_before_newline_end_turn() {
+        r4_terminator(false, true, false);
+    }
+    #[test]
+    fn r4_772_after_newline_tool() {
+        r4_terminator(false, false, true);
+    }
+    #[test]
+    fn r4_772_after_newline_chunk() {
+        r4_terminator(true, false, true);
+    }
+    #[test]
+    fn r4_772_after_newline_end_turn() {
+        r4_terminator(false, true, true);
+    }
+}
+
+mod mode_control {
+    use super::*;
+
+    #[test]
+    fn r4_772_same_plan_retry_after_timeout() {
+        let (transport, server) = spawn_fake_server(|s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+            let first = s.expect_method("session/set_mode");
+            let retry = s.expect_method("session/set_mode");
+            assert_eq!(first["params"]["modeId"], "plan");
+            assert_eq!(retry["params"]["modeId"], "plan");
+            let mut plan = carbon_config_options();
+            plan[2]["currentValue"] = json!("plan");
+            s.send_result(&first["id"], json!({"configOptions": plan}));
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({"sessionUpdate":"current_mode_update","currentModeId":"plan"}),
+                None,
+            );
+            s.send_result(&retry["id"], json!({}));
+            while let Some(frame) = s.read_frame() {
+                s.send_result(&frame["id"], json!({}));
+            }
+        });
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+        assert!(matches!(
+            session.set_mode("plan", false, Duration::from_millis(50)),
+            Err(AcpClientError::Timeout { .. })
+        ));
+        let retry = session
+            .set_mode("plan", true, TIMEOUT)
+            .map(|cfg| cfg.mode.unwrap().current_value);
+        let cache = session.config().mode.unwrap().current_value;
+        let ordinary = session
+            .set_mode("plan", false, TIMEOUT)
+            .map(|cfg| cfg.mode.unwrap().current_value);
+        let explicit = session
+            .set_mode("plan", true, TIMEOUT)
+            .map(|cfg| cfg.mode.unwrap().current_value);
+        drop(session);
+        server.join();
+        assert!(
+            matches!(&retry, Ok(v) if v == "plan") && ordinary.is_ok(),
+            "retry={retry:?}, cache={cache}, subsequent={ordinary:?}, explicit={explicit:?}"
+        );
+    }
+
+    #[test]
+    fn post_notification_snapshot_or_contradictory_update_before_retry_still_fails_closed() {
+        // Subcase A: A `SetConfigOption` snapshot carrying `mode = "default"` arrives *after*
+        // the matching `current_mode_update("plan")` before `retry`'s `{}`. Must fail closed and
+        // keep `mode_uncertain` latched.
+        {
+            let (transport, server) = spawn_fake_server(|s| {
+                s.handle_standard_initialize();
+                s.handle_standard_session_new(TEST_SESSION_ID);
+                let first = s.expect_method("session/set_mode");
+                let effort = s.expect_method("session/set_config_option");
+                let retry = s.expect_method("session/set_mode");
+                assert_eq!(first["params"]["modeId"], "plan");
+                assert_eq!(retry["params"]["modeId"], "plan");
+                let mut plan = carbon_config_options();
+                plan[2]["currentValue"] = json!("plan");
+                let mut default_high = carbon_config_options();
+                default_high[1]["currentValue"] = json!("high");
+                s.send_result(&first["id"], json!({"configOptions": plan}));
+                s.send_update(
+                    TEST_SESSION_ID,
+                    json!({"sessionUpdate":"current_mode_update","currentModeId":"plan"}),
+                    None,
+                );
+                s.send_result(&effort["id"], json!({"configOptions": default_high}));
+                s.send_result(&retry["id"], json!({}));
+                while let Some(frame) = s.read_frame() {
+                    s.send_result(&frame["id"], json!({}));
+                }
+            });
+            let session = AcpSession::launch_with_transport(
+                launch_cfg(),
+                binding_seed(),
+                transport,
+                None,
+                TIMEOUT,
+            )
+            .unwrap();
+            assert!(matches!(
+                session.set_mode("plan", false, Duration::from_millis(50)),
+                Err(AcpClientError::Timeout { .. })
+            ));
+            assert!(matches!(
+                session.set_thought_level("high", Duration::from_millis(50)),
+                Err(AcpClientError::Timeout { .. })
+            ));
+            let retry_err = session.set_mode("plan", true, TIMEOUT).unwrap_err();
+            assert!(
+                matches!(retry_err, AcpClientError::Protocol(_)),
+                "expected Protocol error when SetConfigOption snapshot intervenes after current_mode_update, got {retry_err:?}"
+            );
+            let follow_up_err = session.set_mode("plan", false, TIMEOUT).unwrap_err();
+            assert!(
+                matches!(
+                    follow_up_err,
+                    AcpClientError::PrivilegeEscalationRefused { ref from, ref to }
+                        if from == "unknown" && to == "plan"
+                ),
+                "mode_uncertain must remain latched after SetConfigOption snapshot, got {follow_up_err:?}"
+            );
+            drop(session);
+            let rec = server.recorder.clone();
+            server.join();
+            let sent_modes: Vec<_> = rec
+                .snapshot()
+                .frames
+                .iter()
+                .filter_map(|f| f["params"]["modeId"].as_str().map(str::to_owned))
+                .collect();
+            assert_eq!(sent_modes, vec!["plan", "plan"]);
+        }
+
+        // Subcase B: A contradictory `current_mode_update("default")` arrives *after* the matching
+        // `current_mode_update("plan")` before `retry`'s `{}`. Must fail closed and keep
+        // `mode_uncertain` latched.
+        {
+            let (transport, server) = spawn_fake_server(|s| {
+                s.handle_standard_initialize();
+                s.handle_standard_session_new(TEST_SESSION_ID);
+                let first = s.expect_method("session/set_mode");
+                let retry = s.expect_method("session/set_mode");
+                assert_eq!(first["params"]["modeId"], "plan");
+                assert_eq!(retry["params"]["modeId"], "plan");
+                let mut plan = carbon_config_options();
+                plan[2]["currentValue"] = json!("plan");
+                s.send_result(&first["id"], json!({"configOptions": plan}));
+                s.send_update(
+                    TEST_SESSION_ID,
+                    json!({"sessionUpdate":"current_mode_update","currentModeId":"plan"}),
+                    None,
+                );
+                s.send_update(
+                    TEST_SESSION_ID,
+                    json!({"sessionUpdate":"current_mode_update","currentModeId":"default"}),
+                    None,
+                );
+                s.send_result(&retry["id"], json!({}));
+                while let Some(frame) = s.read_frame() {
+                    s.send_result(&frame["id"], json!({}));
+                }
+            });
+            let session = AcpSession::launch_with_transport(
+                launch_cfg(),
+                binding_seed(),
+                transport,
+                None,
+                TIMEOUT,
+            )
+            .unwrap();
+            assert!(matches!(
+                session.set_mode("plan", false, Duration::from_millis(50)),
+                Err(AcpClientError::Timeout { .. })
+            ));
+            let retry_err = session.set_mode("plan", true, TIMEOUT).unwrap_err();
+            assert!(
+                matches!(retry_err, AcpClientError::Protocol(_)),
+                "expected Protocol error when contradictory current_mode_update arrives before retry {{}}, got {retry_err:?}"
+            );
+            let follow_up_err = session.set_mode("plan", false, TIMEOUT).unwrap_err();
+            assert!(
+                matches!(
+                    follow_up_err,
+                    AcpClientError::PrivilegeEscalationRefused { ref from, ref to }
+                        if from == "unknown" && to == "plan"
+                ),
+                "mode_uncertain must remain latched after contradictory mode update, got {follow_up_err:?}"
+            );
+            drop(session);
+            let rec = server.recorder.clone();
+            server.join();
+            let sent_modes: Vec<_> = rec
+                .snapshot()
+                .frames
+                .iter()
+                .filter_map(|f| f["params"]["modeId"].as_str().map(str::to_owned))
+                .collect();
+            assert_eq!(sent_modes, vec!["plan", "plan"]);
+        }
+
+        // Subcase C: `first`'s `configOptions(mode = "plan")` snapshot arrives *after* the
+        // matching `current_mode_update("plan")` before `retry`'s `{}`. Because `retry` is still
+        // pending when `first` arrives, `first` latches `mode_uncertain` (clearing
+        // `last_valid_async_mode_notification_version`), so `retry`'s `{}` MUST still fail closed.
+        {
+            let (transport, server) = spawn_fake_server(|s| {
+                s.handle_standard_initialize();
+                s.handle_standard_session_new(TEST_SESSION_ID);
+                let first = s.expect_method("session/set_mode");
+                let retry = s.expect_method("session/set_mode");
+                assert_eq!(first["params"]["modeId"], "plan");
+                assert_eq!(retry["params"]["modeId"], "plan");
+                let mut plan = carbon_config_options();
+                plan[2]["currentValue"] = json!("plan");
+                s.send_update(
+                    TEST_SESSION_ID,
+                    json!({"sessionUpdate":"current_mode_update","currentModeId":"plan"}),
+                    None,
+                );
+                s.send_result(&first["id"], json!({"configOptions": plan}));
+                s.send_result(&retry["id"], json!({}));
+                while let Some(frame) = s.read_frame() {
+                    s.send_result(&frame["id"], json!({}));
+                }
+            });
+            let session = AcpSession::launch_with_transport(
+                launch_cfg(),
+                binding_seed(),
+                transport,
+                None,
+                TIMEOUT,
+            )
+            .unwrap();
+            assert!(matches!(
+                session.set_mode("plan", false, Duration::from_millis(50)),
+                Err(AcpClientError::Timeout { .. })
+            ));
+            let retry_err = session.set_mode("plan", true, TIMEOUT).unwrap_err();
+            assert!(
+                matches!(retry_err, AcpClientError::Protocol(_)),
+                "expected Protocol error when older SetMode snapshot arrives after current_mode_update before retry {{}}, got {retry_err:?}"
+            );
+            let follow_up_err = session.set_mode("plan", false, TIMEOUT).unwrap_err();
+            assert!(
+                matches!(
+                    follow_up_err,
+                    AcpClientError::PrivilegeEscalationRefused { ref from, ref to }
+                        if from == "unknown" && to == "plan"
+                ),
+                "mode_uncertain must remain latched when older SetMode snapshot arrives after current_mode_update, got {follow_up_err:?}"
+            );
+            drop(session);
+            let rec = server.recorder.clone();
+            server.join();
+            let sent_modes: Vec<_> = rec
+                .snapshot()
+                .frames
+                .iter()
+                .filter_map(|f| f["params"]["modeId"].as_str().map(str::to_owned))
+                .collect();
+            assert_eq!(sent_modes, vec!["plan", "plan"]);
+        }
+    }
+}

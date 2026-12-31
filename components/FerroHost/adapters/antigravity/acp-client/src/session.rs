@@ -329,10 +329,7 @@ impl WriterLease<'_> {
         stage: &'static str,
         deadline: Option<Instant>,
     ) -> Result<(), WriteFrameError> {
-        let mut payload = Vec::with_capacity(frame.len().saturating_add(1));
-        payload.extend_from_slice(frame.as_bytes());
-        payload.push(b'\n');
-        self.write_segments_until_with_hook(&payload, &[], control, stage, deadline, || {})
+        self.write_frame_until_with_after_write(frame, control, stage, deadline, || {})
     }
 
     pub(crate) fn write_frame_until_with_after_write<F>(
@@ -346,19 +343,14 @@ impl WriterLease<'_> {
     where
         F: FnOnce(),
     {
-        // Write the complete JSON frame body first (so zero-byte errors and pre-byte write stalls
-        // occur strictly before `after_write()` arms `in_flight_permissions`), then run
-        // `after_write()` BEFORE writing the NDJSON line terminator `'\n'` and flushing. That
-        // guarantees pre-byte server events can never confirm an unsent decision while preventing
-        // a fast server from replying to the completed line before `after_write()` runs.
-        self.write_segments_until_with_hook(
-            frame.as_bytes(),
-            b"\n",
-            control,
-            stage,
-            deadline,
-            after_write,
-        )
+        // Assemble the complete NDJSON line (`frame + "\n"`) and write every byte (including the
+        // trailing `'\n'` terminator) BEFORE invoking `after_write()` and strictly BEFORE calling
+        // `writer.flush()`. That guarantees zero-byte failures and stalls before `'\n'` never arm
+        // permission confirmation, while `after_write()` runs before any flush-time pause or error.
+        let mut payload = Vec::with_capacity(frame.len().saturating_add(1));
+        payload.extend_from_slice(frame.as_bytes());
+        payload.push(b'\n');
+        self.write_payload_until_with_after_write(&payload, control, stage, deadline, after_write)
     }
 
     pub(crate) fn write_frames_until(
@@ -374,7 +366,7 @@ impl WriterLease<'_> {
             payload.extend_from_slice(frame.as_bytes());
             payload.push(b'\n');
         }
-        self.write_segments_until_with_hook(&payload, &[], control, stage, deadline, || {})
+        self.write_payload_until_with_after_write(&payload, control, stage, deadline, || {})
     }
 
     fn retire_stream(&mut self) {
@@ -386,7 +378,6 @@ impl WriterLease<'_> {
     fn write_all_segment(
         writer: &mut dyn Write,
         bytes: &[u8],
-        already_written: bool,
         stage: &'static str,
         started: Instant,
     ) -> Result<bool, WriteFrameError> {
@@ -398,7 +389,7 @@ impl WriterLease<'_> {
                         error: AcpClientError::Transport(
                             "ACP stdin closed unexpectedly (wrote 0 bytes)".to_owned(),
                         ),
-                        partial_bytes_written: already_written || written > 0,
+                        partial_bytes_written: written > 0,
                     });
                 }
                 Ok(n) => written += n,
@@ -411,7 +402,7 @@ impl WriterLease<'_> {
                             stage: stage.to_owned(),
                             timeout_ms,
                         },
-                        partial_bytes_written: already_written || written > 0,
+                        partial_bytes_written: written > 0,
                     });
                 }
                 Err(err) => {
@@ -419,22 +410,21 @@ impl WriterLease<'_> {
                         error: AcpClientError::Transport(format!(
                             "failed writing ACP frame: {err}"
                         )),
-                        partial_bytes_written: already_written || written > 0,
+                        partial_bytes_written: written > 0,
                     });
                 }
             }
         }
-        Ok(already_written || written > 0)
+        Ok(written > 0)
     }
 
-    fn write_segments_until_with_hook<F>(
+    fn write_payload_until_with_after_write<F>(
         &mut self,
-        head: &[u8],
-        tail: &[u8],
+        payload: &[u8],
         control: &dyn AcpProcessControl,
         stage: &'static str,
         deadline: Option<Instant>,
-        after_head: F,
+        after_write: F,
     ) -> Result<(), WriteFrameError>
     where
         F: FnOnce(),
@@ -467,8 +457,7 @@ impl WriterLease<'_> {
                 .as_mut()
                 .expect("checked writer presence")
                 .as_mut(),
-            head,
-            false,
+            payload,
             stage,
             started,
         ) {
@@ -481,30 +470,7 @@ impl WriterLease<'_> {
             }
         };
 
-        after_head();
-
-        let any_written = if !tail.is_empty() {
-            match Self::write_all_segment(
-                self.writer
-                    .as_mut()
-                    .expect("writer still present before tail")
-                    .as_mut(),
-                tail,
-                any_written,
-                stage,
-                started,
-            ) {
-                Ok(any_written) => any_written,
-                Err(err) => {
-                    if err.partial_bytes_written {
-                        self.retire_stream();
-                    }
-                    return Err(err);
-                }
-            }
-        } else {
-            any_written
-        };
+        after_write();
 
         let flush_result = self
             .writer
@@ -944,7 +910,7 @@ impl SessionState {
                     self.async_mode_notification_version =
                         self.async_mode_notification_version.wrapping_add(1);
                     self.last_valid_async_mode_notification_version =
-                        Some(self.async_mode_notification_version);
+                        Some(self.notification_mode_version);
                     if !self.has_pending_set_mode() {
                         self.mode_uncertain = false;
                     }
@@ -960,7 +926,7 @@ impl SessionState {
                 if self.config.apply_current_mode(mode_id).is_ok() {
                     self.config_version = self.config_version.wrapping_add(1);
                     self.last_valid_async_mode_notification_version =
-                        Some(self.async_mode_notification_version);
+                        Some(self.notification_mode_version);
                     if !self.has_pending_set_mode() {
                         self.mode_uncertain = false;
                     }
@@ -1667,16 +1633,17 @@ fn apply_config_rpc_response_in_receive_order(
                         {
                             // A server notification arrived AFTER this `SetMode` was sent: do NOT
                             // overwrite the newer notification's mode with a potentially stale reply.
-                            // If this was the sole pending `SetMode`, the latest async notification
-                            // was valid, and its cached mode matches the reply's `effective_mode`,
-                            // clear `mode_uncertain` so recovery from `mode_uncertain == true`
-                            // succeeds when servers emit `current_mode_update` /
-                            // `config_option_update` immediately before replying.
+                            // If this was the sole pending `SetMode`, the latest mode event was a
+                            // valid async notification, and its cached mode matches the reply's
+                            // `effective_mode`, clear `mode_uncertain` so recovery from
+                            // `mode_uncertain == true` succeeds when servers emit
+                            // `current_mode_update` / `config_option_update` immediately before
+                            // replying.
                             let cached_mode =
                                 state.config.mode.as_ref().map(|m| m.current_value.clone());
                             if !state.has_pending_set_mode()
                                 && state.last_valid_async_mode_notification_version
-                                    == Some(state.async_mode_notification_version)
+                                    == Some(state.notification_mode_version)
                                 && effective_mode.is_some()
                                 && effective_mode == cached_mode
                             {
@@ -1805,25 +1772,18 @@ fn apply_config_rpc_response_in_receive_order(
                 // notification (`current_mode_update` / `config_option_update`) or explicit config
                 // snapshot arrived before this bare `{}` reply. Never overwrite a newer confirmed
                 // mode or clear a newer `mode_uncertain`; however, if this was the sole pending
-                // `SetMode`, only valid async mode notifications intervened, and the latest cached
-                // mode matches `requested_mode`, clear `mode_uncertain` and confirm the mode.
-                // Otherwise, if the current authoritative effective mode does not match
+                // `SetMode`, the latest mode event was a valid async mode notification since send,
+                // and its cached mode matches `requested_mode`, clear `mode_uncertain` and confirm
+                // the mode. Otherwise, if the current authoritative effective mode does not match
                 // `requested_mode` or another `SetMode` is still pending, fail closed with
                 // `mode_uncertain = true`.
                 let cached_mode = state.config.mode.as_ref().map(|m| m.current_value.clone());
-                let only_async_notifications = state
-                    .notification_mode_version
-                    .wrapping_sub(notification_mode_version_at_send)
-                    == state
-                        .async_mode_notification_version
-                        .wrapping_sub(async_mode_notification_version_at_send);
                 if !is_stale
                     && !state.has_pending_set_mode()
                     && state.async_mode_notification_version
                         != async_mode_notification_version_at_send
-                    && only_async_notifications
                     && state.last_valid_async_mode_notification_version
-                        == Some(state.async_mode_notification_version)
+                        == Some(state.notification_mode_version)
                     && cached_mode.as_deref() == Some(requested_mode.as_str())
                 {
                     state.mode_uncertain = false;
