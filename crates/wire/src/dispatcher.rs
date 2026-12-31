@@ -63,6 +63,7 @@ use crate::dispatch_diagnostics::{
     DispatchCallOutcome, DispatchNativeRefusal, DispatchReport, FailureStage, FenceRecoveryOutcome,
     QueueGuardHold,
 };
+use crate::hub_managed::{NativeRouteReservation, native_route_reserved};
 use crate::identity::{RouteEntry, RouteTable, VendorRoute, normalize_persona, resolve_agy_exe};
 
 use crate::vendor_adapter::HostVendorAdapterRegistry;
@@ -96,6 +97,15 @@ impl std::error::Error for SessionResetRefusal {}
 /// Check reset support without inspecting or changing any transport or runtime.
 pub fn preflight_session_reset(route: &VendorRoute) -> Result<(), SessionResetRefusal> {
     match route {
+        VendorRoute::HubManaged { vendor, .. } => Err(SessionResetRefusal {
+            code: "reset_unsupported",
+            vendor: vendor.clone(),
+            reason: "hub_managed_operation",
+            alternative: "hub_session_controls",
+            error: format!(
+                "Clear/Reforge for {vendor} requires a supported Hub session operation."
+            ),
+        }),
         VendorRoute::Codex { .. }
         | VendorRoute::Muse { .. }
         | VendorRoute::Grok { .. }
@@ -269,6 +279,32 @@ fn dispatch_to_route_observing_steer_error(
                 &formatted,
             )
             .map(|()| DeliveryStatus::Acked)
+        }
+        VendorRoute::HubManaged {
+            vendor,
+            hosted_id,
+            session_protocol,
+            hub_socket_path,
+            native_session_id,
+            generation,
+        } => {
+            if let Some(guard) = queue_guard {
+                guard.recheck_unwritten()?;
+            }
+            let request = crate::hub_managed::HubEnqueueRequest {
+                vendor: vendor.clone(),
+                hosted_id: hosted_id.clone(),
+                session_protocol: *session_protocol,
+                native_session_id: native_session_id.clone(),
+                generation: *generation,
+                wire_message_id: msg.id.to_string(),
+                body: format_push_message(msg),
+            };
+            return crate::hub_managed::enqueue(hub_socket_path, &request)
+                .map(|()| DeliveryStatus::Delivered)
+                .map_err(|_| {
+                    WirePushError::failed("Hub did not confirm durable Wire admission".into())
+                });
         }
         VendorRoute::Webhook { socket_path } => {
             return push_webhook_message(socket_path, msg)
@@ -506,6 +542,12 @@ where
         return None;
     }
     let store = ScopedQueueGuardStore(open_store);
+    if !matches!(
+        native_route_reserved(&*(store.0)().ok()?, &receipt.recipient_name, route),
+        Ok(false)
+    ) {
+        return None;
+    }
     let lookup_control_hold = |native: &str| hosted_native_control_pending(&*(store.0)()?, native);
     let mut guard = ReceiptQueueGuard::new(&store, receipt, queue_guard_format_raise_enabled());
     guard.lookup_control_hold = Some(&lookup_control_hold);
@@ -2655,6 +2697,9 @@ pub fn plan_interrupt(
                 ls_address: ls_address.clone(),
                 csrf_token: csrf_token.clone(),
             });
+        }
+        VendorRoute::HubManaged { .. } => {
+            return Err("interrupt this session through Hub session controls".into());
         }
         VendorRoute::Webhook { .. } => {
             return Err("a webhook route cannot be interrupted".to_string());
@@ -7526,9 +7571,10 @@ pub fn probe_route_composer_ready(route: &VendorRoute) -> Option<bool> {
             .unwrap_or(session_id.as_str())
             .to_string(),
         VendorRoute::Claude { .. } => claude_route_live_pane(route)?,
-        VendorRoute::Codex { .. } | VendorRoute::Agy { .. } | VendorRoute::Webhook { .. } => {
-            return None;
-        }
+        VendorRoute::Codex { .. }
+        | VendorRoute::Agy { .. }
+        | VendorRoute::HubManaged { .. }
+        | VendorRoute::Webhook { .. } => return None,
     };
     if target.trim().is_empty() {
         return None;
@@ -8131,6 +8177,9 @@ pub fn dispatch_operator_prompt_to_route(
             tmux_pane.as_deref(),
             &prefixed_operator_body(sender_name, body),
         ),
+        VendorRoute::HubManaged { .. } => {
+            Err("operator prompts for this session must enter the Hub queue".into())
+        }
         VendorRoute::Webhook { socket_path } => {
             push_webhook_operator_prompt(socket_path, sender_name, body).map_err(String::from)
         }
@@ -8521,6 +8570,7 @@ pub fn dispatch_message_for_store<S: MessageStore + StateStore>(
         None,
         None,
         Some(&|native| hosted_native_control_pending(store, native)),
+        Some(&|persona, route| native_route_reserved(store, persona, route)),
         dispatch_to_route_for_recipient_with_push_error,
     )
     .0
@@ -8590,6 +8640,7 @@ pub fn dispatch_message_for_workspace_store<S: MessageStore + StateStore>(
             }
         }),
         Some(&|native| hosted_native_control_pending(store, native)),
+        Some(&|persona, route| native_route_reserved(store, persona, route)),
         dispatch_to_route_for_recipient_with_push_error,
     );
     failure.into_inner().map_or(Ok(()), Err)
@@ -8617,6 +8668,7 @@ pub(crate) fn dispatch_message_for_recipient<S: MessageStore + StateStore>(
         None,
         None,
         &|native| hosted_native_control_pending(store, native),
+        Some(&|persona, route| native_route_reserved(store, persona, route)),
     )
 }
 
@@ -8634,6 +8686,7 @@ pub(crate) fn dispatch_message_for_recipient_with_report<S: MessageStore>(
     write_receipt: Option<&DispatchReceiptWriter<'_>>,
     admit_direct: Option<&DirectRouteAdmission<'_>>,
     lookup_control_hold: &NativeControlLookup<'_>,
+    native_route_reservation: Option<&NativeRouteReservation<'_>>,
 ) -> (Vec<DeliveryReceipt>, Option<bool>) {
     dispatch_message_selected_with_status(
         check_assignment,
@@ -8648,6 +8701,7 @@ pub(crate) fn dispatch_message_for_recipient_with_report<S: MessageStore>(
         write_receipt,
         admit_direct,
         Some(lookup_control_hold),
+        native_route_reservation,
         dispatch_to_route_for_recipient_with_push_error,
     )
 }
@@ -8685,6 +8739,7 @@ pub(crate) fn dispatch_message_for_recipient_on_recovery_target<S: MessageStore>
             refusal: &mut refusal,
         }),
         Some(write_receipt),
+        None,
         None,
         None,
         dispatch_to_route_for_recipient_with_push_error,
@@ -8725,6 +8780,7 @@ pub(crate) fn dispatch_message_for_recipient_with_test_dispatch<S: MessageStore>
         write_receipt,
         admit_direct,
         None,
+        None,
         |route, _recipient, msg, _guard, _native_refusal| {
             dispatch(route, msg)
                 .map(|()| DeliveryStatus::Acked)
@@ -8759,6 +8815,7 @@ fn dispatch_message_selected<S: MessageStore>(
         write_receipt,
         None,
         None,
+        None,
         |route, _recipient, msg, _guard, _native_refusal| {
             dispatch(route, msg)
                 .map(|()| DeliveryStatus::Acked)
@@ -8790,6 +8847,7 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
     write_receipt: Option<&DispatchReceiptWriter<'_>>,
     admit_direct: Option<&DirectRouteAdmission<'_>>,
     lookup_control_hold: Option<&NativeControlLookup<'_>>,
+    native_route_reservation: Option<&NativeRouteReservation<'_>>,
     mut dispatch: impl FnMut(
         &VendorRoute,
         Option<&str>,
@@ -8850,6 +8908,9 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         routes.discover_routes(home_override, now.clone());
     }
     let allow_probes = crate::identity::host_probes_allowed(home_override);
+    let permitted_route = |persona: &str, route: &VendorRoute| {
+        native_route_reservation.is_none_or(|check| matches!(check(persona, route), Ok(false)))
+    };
     let admit_direct = admit_direct.filter(|_| msg.to.is_direct() || report.rechecking_queue_guard);
     let mut updated = Vec::new();
     let mut attempted = false;
@@ -8886,6 +8947,12 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                     break;
                 }
             }
+        }
+        if let Some(entry) = entry
+            && !permitted_route(&rcpt.recipient_name, &entry.route)
+        {
+            report.waiting_for_hosted_registration = true;
+            continue;
         }
         let mut guard = ReceiptQueueGuard::new(store, &rcpt, allow_format_raise);
         guard.lookup_control_hold = lookup_control_hold;
@@ -8996,8 +9063,10 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                     && may_have_sent_keys
                     && matches!(&entry.route, VendorRoute::Codex { .. });
                 if recovery.is_none()
+                    && !matches!(entry.route, VendorRoute::HubManaged { .. })
                     && routes.refresh_persona(&rcpt.recipient_name, home_override, now.clone())
                     && let Some(fresh) = routes.get(&rcpt.recipient_name).cloned()
+                    && permitted_route(&rcpt.recipient_name, &fresh.route)
                     && check_assignment.is_none_or(|check| matches!(check(&rcpt), Ok(true)))
                     && admit_direct.is_none_or(|admit| {
                         admit(&rcpt, Some(&fresh), may_have_sent_keys) == DirectAdmission::Permit
@@ -10136,6 +10205,7 @@ mod tests {
                 None,
                 None,
                 &|_| Ok(false),
+                None,
             );
             assert_eq!(attempted, Some(true));
             assert_eq!(updated.len(), 1);
@@ -10186,6 +10256,7 @@ mod tests {
             None,
             None,
             &|_| Ok(false),
+            None,
         );
         assert_eq!(result, (vec![], None));
         assert_eq!(*store.calls.borrow(), ["receipts"]);
@@ -10489,6 +10560,7 @@ mod tests {
                 At::from_unix_millis(20),
                 Some("diagnostic-recipient"),
                 &mut report,
+                None,
                 None,
                 None,
                 None,
@@ -11656,6 +11728,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             dispatch_to_route_for_recipient_with_push_error,
         );
 
@@ -12107,6 +12180,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 dispatch_to_route_for_recipient_with_push_error,
             );
             assert_eq!(updated.len(), 1);
@@ -12143,6 +12217,7 @@ mod tests {
                     At::from_unix_millis(31),
                     Some("synthetic-recipient-c"),
                     &mut DispatchReport::default(),
+                    None,
                     None,
                     None,
                     None,
@@ -12860,6 +12935,127 @@ mod tests {
             error.contains("remodel") && error.contains("same vendor"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn hub_managed_wire_push_requires_durable_enqueue_ack() {
+        use crate::hub_managed::{
+            HubEnqueueResponse, read_enqueue_request, write_enqueue_response,
+        };
+        use fl_core::SessionProtocolKind;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().canonicalize().unwrap().join("hub.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let route = VendorRoute::HubManaged {
+            vendor: AGY_VENDOR_ID.into(),
+            hosted_id: format!("{AGY_VENDOR_ID}:ada"),
+            session_protocol: SessionProtocolKind::AcpV1Stdio,
+            hub_socket_path: path,
+            native_session_id: "exact-session".into(),
+            generation: 9,
+        };
+        let message = mail_to(&MemStore::default(), "ada");
+        let message_id = message.id.to_string();
+        let body = format_push_message(&message);
+        let listener = std::thread::spawn(move || {
+            for accepted in [false, true] {
+                let (stream, _) = listener.accept().unwrap();
+                let request = read_enqueue_request(&stream).unwrap();
+                assert_eq!(request.vendor, AGY_VENDOR_ID);
+                assert_eq!(request.hosted_id, format!("{AGY_VENDOR_ID}:ada"));
+                assert_eq!(request.session_protocol, SessionProtocolKind::AcpV1Stdio);
+                assert_eq!(request.native_session_id, "exact-session");
+                assert_eq!(request.generation, 9);
+                assert_eq!(request.wire_message_id, message_id);
+                assert_eq!(request.body, body);
+                write_enqueue_response(&stream, &HubEnqueueResponse { accepted }).unwrap();
+            }
+        });
+        assert!(dispatch_to_route_with_status(&route, &message).is_err());
+        assert_eq!(
+            dispatch_to_route_with_status(&route, &message).unwrap(),
+            DeliveryStatus::Delivered,
+        );
+        listener.join().unwrap();
+    }
+
+    #[test]
+    fn hub_managed_reservation_holds_native_push_before_publication_and_after_stop() {
+        use fl_core::state::{
+            MergeMode, RuntimeEntry, SensitivityPatch, StatePayload, StateScope, UpsertStateArgs,
+        };
+
+        let store = MemStore::default();
+        let msg = mail_to(&store, "ada");
+        let mut routes = RouteTable::default();
+        let now = At::from_unix_millis(10);
+        routes.upsert_explicit(
+            "ada",
+            VendorRoute::Agy {
+                conversation_id: "stale-native".into(),
+                ls_pid: None,
+                ls_address: None,
+                csrf_token: None,
+                agentapi_exe: None,
+            },
+            now.clone(),
+        );
+        routes.set_last_discovery(Some(Instant::now()));
+        for status in ["running", "stopped"] {
+            store
+                .upsert_state(UpsertStateArgs {
+                    scope: StateScope::Workspace,
+                    slug: format!("hosted-session-{AGY_VENDOR_ID}-ada"),
+                    sensitivity: SensitivityPatch::Inherit,
+                    payload: StatePayload::Runtime(RuntimeEntry {
+                        value: serde_json::json!({
+                            "session_id": format!("{AGY_VENDOR_ID}:ada"),
+                            "session_protocol": "acp_v1_stdio",
+                            "status": status,
+                        }),
+                        merge_mode: MergeMode::LastWriter,
+                    }),
+                    at: now.clone(),
+                    by: "fixture".into(),
+                })
+                .unwrap();
+            let updated = dispatch_message_for_store(&store, &mut routes, None, &msg, now.clone());
+            assert!(
+                updated.is_empty(),
+                "native delivery was attempted while {status}"
+            );
+            assert_eq!(store.list_wire_receipts(&msg.id).unwrap()[0].attempts, 0);
+        }
+
+        routes.upsert_explicit(
+            "ada",
+            VendorRoute::codex("stale-cross-vendor".into(), None),
+            now.clone(),
+        );
+        assert!(dispatch_message_for_store(&store, &mut routes, None, &msg, now).is_empty());
+        assert_eq!(store.list_wire_receipts(&msg.id).unwrap()[0].attempts, 0);
+    }
+
+    #[test]
+    fn hub_managed_reset_requires_a_supported_hub_operation() {
+        use fl_core::SessionProtocolKind;
+
+        let route = VendorRoute::HubManaged {
+            vendor: AGY_VENDOR_ID.into(),
+            hosted_id: format!("{AGY_VENDOR_ID}:ada"),
+            session_protocol: SessionProtocolKind::AcpV1Stdio,
+            hub_socket_path: PathBuf::from("unused"),
+            native_session_id: "exact-session".into(),
+            generation: 9,
+        };
+        let refusal = preflight_session_reset(&route).unwrap_err();
+        assert_eq!(refusal.code, "reset_unsupported");
+        assert_eq!(refusal.vendor, AGY_VENDOR_ID);
+        assert_eq!(refusal.alternative, "hub_session_controls");
     }
 
     #[test]
@@ -15506,6 +15702,7 @@ mod tests {
                 None,
                 Some(&|_, _, _| DirectAdmission::Permit),
                 None,
+                None,
                 |route, _, _, _, _| {
                     let (_, thread) = route.session_identity().unwrap();
                     targets.push(thread.to_string());
@@ -15720,6 +15917,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             |route, recipient, msg, guard, refusal| {
                 let result = dispatch_to_route_for_recipient_with_push_error(
                     route, recipient, msg, guard, refusal,
@@ -15838,6 +16036,7 @@ mod tests {
                 None,
                 Some(&|_, _, _| DirectAdmission::Permit),
                 None,
+                None,
                 |route, recipient, msg, guard, refusal| {
                     let original_route = route.session_identity() == Some(("codex", "old-thread"));
                     let _bin = EnvGuard::set(
@@ -15945,6 +16144,7 @@ mod tests {
                     write_dispatch_receipt(&store, receipt, exact, status, increment, at)
                 }),
                 Some(&|_, _, _| DirectAdmission::Permit),
+                None,
                 None,
                 |route, _, _, _, _| match route.session_identity() {
                     Some(("codex", "original-thread")) => {
@@ -16559,6 +16759,7 @@ mod tests {
             None,
             None,
             &|native| hosted_native_control_pending(&store, native),
+            None,
         );
         assert_eq!((updated, attempted), (Vec::new(), Some(false)));
         assert!(report.native_control_inbox_only);
@@ -16630,6 +16831,7 @@ mod tests {
                     Ok(false)
                 }
             },
+            None,
         );
         assert_eq!((updated, attempted), (Vec::new(), Some(false)));
         assert!(late_report.native_control_inbox_only);
@@ -16675,6 +16877,7 @@ mod tests {
             None,
             None,
             &|native| hosted_native_control_pending(&store, native),
+            None,
         );
         assert_eq!((updated, attempted), (Vec::new(), Some(false)));
         assert!(report.native_control_inbox_only);
@@ -18246,6 +18449,7 @@ exit 1"#,
                 None,
                 None,
                 None,
+                None,
                 |route, name, msg, guard, refusal| {
                     let result = dispatch_to_route_for_recipient_with_push_error(
                         route, name, msg, guard, refusal,
@@ -18612,6 +18816,7 @@ exit 1"#,
                 None,
                 Some(&|_, _, _| DirectAdmission::Permit),
                 &|_| Ok(false),
+                None,
             );
             let frames = server.join().unwrap();
             let methods: Vec<_> = frames
@@ -22111,6 +22316,7 @@ exit 1"#,
                 None,
                 None,
                 &|_| Ok(false),
+                None,
             );
             assert_eq!(attempted, Some(true), "{label}");
             assert_eq!(updated.len(), 1, "{label}");
@@ -24523,6 +24729,7 @@ exit 1"#,
                 None,
                 None,
                 &|_| Ok(false),
+                None,
             );
             assert_eq!(attempted, Some(true), "{label}");
             assert_eq!(updated[0].status, DeliveryStatus::Pending, "{label}");
@@ -27855,6 +28062,7 @@ exit 1"#,
                     admissions.borrow_mut().push(may_have_sent_keys);
                     DirectAdmission::Permit
                 }),
+                None,
                 None,
                 |route, persona, msg, guard, native_refusal| {
                     let result = dispatch_to_route_for_recipient_with_push_error(

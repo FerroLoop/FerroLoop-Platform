@@ -209,6 +209,15 @@ pub enum VendorRoute {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tmux_pane: Option<String>,
     },
+    /// Exact hosted session binding whose durable prompt queue is owned by the Hub.
+    HubManaged {
+        vendor: String,
+        hosted_id: String,
+        session_protocol: fl_core::SessionProtocolKind,
+        hub_socket_path: PathBuf,
+        native_session_id: String,
+        generation: u64,
+    },
     /// Used by deterministic integration tests to capture pushed deliveries without vendor binaries.
     Webhook { socket_path: PathBuf },
 }
@@ -359,7 +368,9 @@ impl VendorRoute {
 
     pub fn canonical_vendor(&self) -> &str {
         match self {
-            Self::HostCli { vendor, .. } => canonical_vendor_id(vendor),
+            Self::HostCli { vendor, .. } | Self::HubManaged { vendor, .. } => {
+                canonical_vendor_id(vendor)
+            }
             _ => self.hosted_vendor_id().unwrap_or("webhook"),
         }
     }
@@ -373,7 +384,7 @@ impl VendorRoute {
             Self::Codex { .. } => Some(codex_route::VENDOR_ID),
             Self::Muse { .. } => Some(muse_route::VENDOR_ID),
             Self::Grok { .. } => Some(grok_route::VENDOR_ID),
-            Self::HostCli { vendor, .. } => Some(vendor),
+            Self::HostCli { vendor, .. } | Self::HubManaged { vendor, .. } => Some(vendor),
             Self::Webhook { .. } => None,
         }
     }
@@ -424,6 +435,11 @@ impl VendorRoute {
                             == Some(session_id.as_str())
                         || requested.strip_prefix("host_cli-") == Some(session_id.as_str()))
             }
+            Self::HubManaged {
+                hosted_id,
+                native_session_id,
+                ..
+            } => requested == hosted_id || requested == native_session_id,
             Self::Webhook { .. } => false,
         }
     }
@@ -438,10 +454,41 @@ impl VendorRoute {
             Self::Muse { session_id, .. } => (muse_route::VENDOR_ID, session_id.as_str()),
             Self::Grok { session_id, .. } => (grok_route::VENDOR_ID, session_id.as_str()),
             Self::HostCli { session_id, .. } => ("host_cli", session_id.as_str()),
+            Self::HubManaged {
+                native_session_id, ..
+            } => ("hub_managed", native_session_id.as_str()),
             Self::Webhook { .. } => return None,
         };
         let id = raw_id.trim();
         (!id.is_empty()).then_some((kind, id))
+    }
+
+    pub fn is_hub_managed(&self) -> bool {
+        matches!(self, Self::HubManaged { .. })
+    }
+
+    fn hub_managed_matches_persona(&self, persona: &str) -> bool {
+        let Self::HubManaged {
+            vendor,
+            hosted_id,
+            session_protocol,
+            hub_socket_path,
+            native_session_id,
+            generation,
+        } = self
+        else {
+            return false;
+        };
+        *session_protocol == fl_core::SessionProtocolKind::AcpV1Stdio
+            && *generation != 0
+            && !native_session_id.trim().is_empty()
+            && hub_socket_path.is_absolute()
+            && vendor == canonical_vendor_id(vendor)
+            && parse_hosted_identity(hosted_id).is_ok_and(|(parsed_vendor, parsed_persona)| {
+                parsed_vendor == *vendor
+                    && parsed_persona == persona
+                    && *hosted_id == format!("{vendor}:{persona}")
+            })
     }
 
     pub fn route_pid(&self) -> Option<u32> {
@@ -811,6 +858,25 @@ fn incoming_beats_incumbent(
     incumbent: &RouteEntry,
     same_persona: bool,
 ) -> bool {
+    if same_persona && (challenger.route.is_hub_managed() || incumbent.route.is_hub_managed()) {
+        return match (&challenger.route, &incumbent.route) {
+            (
+                VendorRoute::HubManaged {
+                    generation: challenger_generation,
+                    ..
+                },
+                VendorRoute::HubManaged {
+                    generation: incumbent_generation,
+                    ..
+                },
+            ) => {
+                (challenger_generation, &challenger.updated_at)
+                    > (incumbent_generation, &incumbent.updated_at)
+            }
+            (VendorRoute::HubManaged { .. }, _) => true,
+            _ => false,
+        };
+    }
     let challenger_generation = challenger.registered_codex_generation();
     let incumbent_generation = incumbent.registered_codex_generation();
     if challenger_generation.is_some() != incumbent_generation.is_some()
@@ -1064,6 +1130,14 @@ fn legacy_writer_route_fields_known(source: &Value, route: &VendorRoute) -> bool
         VendorRoute::Muse { .. } => muse_route::LEGACY_TYPED_FIELDS,
         VendorRoute::Grok { .. } => grok_route::LEGACY_TYPED_FIELDS,
         VendorRoute::HostCli { .. } => &["vendor", "session_id", "cwd", "tmux_target", "tmux_pane"],
+        VendorRoute::HubManaged { .. } => &[
+            "vendor",
+            "hosted_id",
+            "session_protocol",
+            "hub_socket_path",
+            "native_session_id",
+            "generation",
+        ],
         VendorRoute::Webhook { .. } => &["socket_path"],
     };
     route_object
@@ -1579,7 +1653,7 @@ fn update_decommissioned_session_ids_at(
 }
 
 /// Vendors whose `vendor:persona` slug is a hosted session name, not a native id.
-const PERSONA_DERIVED_VENDORS: [&str; 9] = [
+pub(crate) const PERSONA_DERIVED_VENDORS: [&str; 9] = [
     claude_route::VENDOR_ID,
     antigravity_route::VENDOR_ID,
     antigravity_route::LEGACY_ROUTE_ID,
@@ -2614,7 +2688,9 @@ pub fn explicit_route_is_dead_with_start_time(
             }
             !targets.any(crate::dispatcher::tmux_target_alive_passive)
         }
-        VendorRoute::Codex { .. } => false,
+        // A restart can temporarily leave the exact Hub endpoint unavailable. Native
+        // discovery cannot take ownership of the session during that time.
+        VendorRoute::Codex { .. } | VendorRoute::HubManaged { .. } => false,
     }
 }
 
@@ -2975,6 +3051,8 @@ impl RouteTable {
                 if normalize_persona(&entry.persona)? != alias
                     || !writer_entry_fields_known(raw)
                     || !route_fields_known(raw.get("route")?, &entry.route)
+                    || (entry.route.is_hub_managed()
+                        && (!entry.explicit || !entry.route.hub_managed_matches_persona(&alias)))
                 {
                     return None;
                 }
@@ -3238,7 +3316,8 @@ impl RouteTable {
             let entries = [before, after];
             if !same_opt_registration_identity(before, after)
                 && entries.iter().flatten().any(|entry| {
-                    entry.registered_codex_generation().is_some()
+                    entry.route.is_hub_managed()
+                        || entry.registered_codex_generation().is_some()
                         || entry.external_codex_thread_id().is_some()
                 })
             {
@@ -3459,6 +3538,13 @@ impl RouteTable {
         assignment_checked: bool,
     ) -> Result<bool, String> {
         let persona = normalize_persona(persona).ok_or_else(|| "invalid persona".to_owned())?;
+        if route.is_hub_managed()
+            || self
+                .get(&persona)
+                .is_some_and(|entry| entry.route.is_hub_managed())
+        {
+            return Err(format!("route for `{persona}` is controlled by the Hub"));
+        }
         if !assignment_checked
             && let Some(agent) = registry
                 .agent_by_name(&persona)
@@ -3572,6 +3658,16 @@ impl RouteTable {
                 diagnostic: None,
             });
         };
+        if matches!(args.route, VendorRoute::HubManaged { .. })
+            || self
+                .get(&norm)
+                .is_some_and(|entry| matches!(entry.route, VendorRoute::HubManaged { .. }))
+        {
+            return Err(RegisterRouteRefusal {
+                message: format!("route for `{norm}` is controlled by the Hub"),
+                diagnostic: None,
+            });
+        }
         if !args.explicit {
             self.upsert(&norm, args.route, args.at);
             return Ok(None);
@@ -3911,6 +4007,125 @@ impl RouteTable {
         }
     }
 
+    /// Check the owning route before a factory call. An existing Hub endpoint must
+    /// belong to the exact persisted conversation, and either be the caller's already-bound
+    /// endpoint or have no live listener.
+    pub fn check_hub_managed_attach(
+        &self,
+        persona: &str,
+        hosted_id: &str,
+        native_session_id: Option<&str>,
+        local_socket_path: &Path,
+    ) -> io::Result<()> {
+        let Some(incumbent) = self.get(persona).filter(|entry| entry.explicit) else {
+            return Ok(());
+        };
+        if let VendorRoute::HubManaged {
+            hosted_id: current_hosted_id,
+            native_session_id: current_native_id,
+            hub_socket_path,
+            ..
+        } = &incumbent.route
+            && current_hosted_id == hosted_id
+            && native_session_id == Some(current_native_id)
+            && (hub_socket_path == local_socket_path
+                || crate::hub_managed::endpoint_is_vacant(hub_socket_path)?)
+        {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "Hub attach conflicts with an incumbent registration",
+        ))
+    }
+
+    /// Install an exact Hub route while holding the route-file writer lock. Only the
+    /// owning lifecycle may install or advance Hub-managed bindings.
+    pub fn install_hub_managed_route(
+        &mut self,
+        persona: &str,
+        route: VendorRoute,
+        at: At,
+    ) -> io::Result<()> {
+        let Some(persona) = normalize_persona(persona) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Hub route persona",
+            ));
+        };
+        let VendorRoute::HubManaged {
+            hosted_id,
+            native_session_id,
+            hub_socket_path,
+            generation,
+            ..
+        } = &route
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected Hub-managed route",
+            ));
+        };
+        if !route.hub_managed_matches_persona(&persona) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Hub route binding",
+            ));
+        }
+        if let Some(incumbent) = self.entries.get(&persona) {
+            if incumbent.route == route {
+                return Ok(());
+            }
+            if let VendorRoute::HubManaged {
+                generation: current_generation,
+                ..
+            } = &incumbent.route
+                && current_generation > generation
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "Hub route generation regressed",
+                ));
+            }
+            self.check_hub_managed_attach(
+                &persona,
+                hosted_id,
+                Some(native_session_id),
+                hub_socket_path,
+            )?;
+        }
+        self.insert_route_entry(
+            persona.clone(),
+            RouteEntry {
+                persona,
+                route,
+                updated_at: at,
+                identity_at: None,
+                explicit: true,
+                hosted_id: None,
+                hydration_generation: None,
+                registered_hosted_native_id: None,
+                external_rebind_from: None,
+                pid_start_time: None,
+            },
+        );
+        Ok(())
+    }
+
+    /// Remove only the exact Hub binding selected by the owning lifecycle.
+    pub fn remove_hub_managed_route(&mut self, persona: &str, expected: &VendorRoute) -> bool {
+        if expected.is_hub_managed()
+            && self
+                .get(persona)
+                .is_some_and(|entry| &entry.route == expected)
+        {
+            self.unregister_route(persona);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn upsert_explicit_with_meta(
         &mut self,
         persona: &str,
@@ -3976,6 +4191,9 @@ impl RouteTable {
         clear_existing_meta: bool,
         bind_hosted: bool,
     ) {
+        if route.is_hub_managed() {
+            return;
+        }
         if let Some(norm) = normalize_persona(persona) {
             if !requested_explicit
                 && route.session_identity().is_some_and(|identity| {
@@ -3990,6 +4208,9 @@ impl RouteTable {
                 return;
             }
             let explicit = if let Some(existing) = self.entries.get(&norm) {
+                if matches!(existing.route, VendorRoute::HubManaged { .. }) {
+                    return;
+                }
                 if !requested_explicit
                     && existing.explicit
                     && (existing.is_external_rebind()
@@ -5680,6 +5901,8 @@ fn checked_legacy_route_item(alias: &str, item: &Value) -> Option<(String, Vendo
                 None,
                 Some(["sessionId", "session_id"]),
             ),
+            // Hub-managed bindings are available only as complete typed rows.
+            VendorRoute::HubManaged { .. } => return None,
             VendorRoute::Webhook { .. } => (&["socket_path"], None, None),
         };
     let valid_pid = |value: &Value| {
@@ -10703,6 +10926,93 @@ mod tests {
                 "{junk:?} produced routes"
             );
         }
+    }
+
+    #[test]
+    fn hub_managed_route_survives_native_discovery_and_requires_vacant_predecessor() {
+        use fl_core::SessionProtocolKind;
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|error| panic!("test directory: {error}"));
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let old_path = dir.join("old.sock");
+        let new_path = dir.join("new.sock");
+        let listener = UnixListener::bind(&old_path).unwrap();
+        fs::set_permissions(&old_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let hosted = format!("{}:ada", antigravity_route::VENDOR_ID);
+        let managed = |path, native: &str| VendorRoute::HubManaged {
+            vendor: antigravity_route::VENDOR_ID.into(),
+            hosted_id: hosted.clone(),
+            session_protocol: SessionProtocolKind::AcpV1Stdio,
+            hub_socket_path: path,
+            native_session_id: native.into(),
+            generation: 4,
+        };
+        let old = managed(old_path.clone(), "conversation-id");
+        let successor = managed(new_path.clone(), "conversation-id");
+        let now = At::from_unix_millis(5);
+        let mut table = RouteTable::default();
+        table
+            .install_hub_managed_route("ada", old.clone(), now.clone())
+            .unwrap();
+        let file = dir.join("routes.json");
+        table.save(Some(&file)).unwrap();
+        let mut table = RouteTable::load_for_write(Some(&file)).unwrap();
+        assert_eq!(table.get("ada").unwrap().route, old);
+
+        let native = VendorRoute::codex("competing-native".into(), None);
+        let mut stale_discovery = RouteTable::default();
+        stale_discovery.upsert_explicit("ada", native.clone(), At::from_unix_millis(100));
+        table.merge_newer(stale_discovery);
+        assert_eq!(table.get("ada").unwrap().route, old);
+        assert!(
+            table
+                .register_route_checked(RegisterRouteCheckArgs {
+                    persona: "ada".into(),
+                    route: native,
+                    explicit: true,
+                    replace: true,
+                    hosted_id: None,
+                    hydration_generation: None,
+                    hosted_session_verified: false,
+                    unverified_process: false,
+                    allow_host_probes: false,
+                    incumbent_dead_override: Some(true),
+                    at: now.clone(),
+                })
+                .is_err()
+        );
+        assert!(
+            table
+                .check_hub_managed_attach("ada", &hosted, Some("conversation-id"), &old_path)
+                .is_ok()
+        );
+        assert!(
+            table
+                .check_hub_managed_attach("ada", &hosted, Some("conversation-id"), &new_path)
+                .is_err()
+        );
+        assert!(
+            table
+                .install_hub_managed_route("ada", successor.clone(), now.clone())
+                .is_err()
+        );
+        drop(listener);
+        assert!(
+            table
+                .check_hub_managed_attach("ada", &hosted, Some("another-conversation"), &new_path)
+                .is_err()
+        );
+        table
+            .install_hub_managed_route("ada", successor.clone(), now)
+            .unwrap();
+        assert!(!table.remove_hub_managed_route("ada", &old));
+        assert!(table.remove_hub_managed_route("ada", &successor));
     }
 
     #[test]

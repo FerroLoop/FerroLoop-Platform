@@ -58,6 +58,7 @@ use crate::dispatcher::{
     write_dispatch_receipt,
 };
 use crate::hosted_socket_hook::HostedClaudeHook;
+use crate::hub_managed::native_route_reserved;
 use crate::identity::{
     HostedCodexAssistantBinding, LockedRouteSnapshot, RouteEntry, RouteTable, VendorRoute,
     hosted_codex_assistant_binding, hosted_codex_delivery_binding, normalize_persona,
@@ -1858,6 +1859,7 @@ struct DaemonInner<S> {
     hosted_codex_lookup: HostedCodexLookup<S>,
     hosted_codex_delivery_lookup: HostedCodexDeliveryLookup<S>,
     lookup_native_control_hold: fn(&S, &str) -> Result<bool, StoreError>,
+    native_route_reserved: fn(&S, &str, &VendorRoute) -> Result<bool, StoreError>,
     attach_recovery_excerpts: fn(&S, &WireFilter, &mut [WireInboxItem]),
     recovery_host_lookup: RecoveryHostLookup<S>,
     fence_recovery_policy: FenceRecoveryPolicy,
@@ -2101,6 +2103,12 @@ where
                     self.commit_worker_receipt(receipt, exact, status, increment, at)
                 },
                 |owns_guard| {
+                    if !matches!(
+                        (self.native_route_reserved)(self.store.as_ref(), recipient, &entry.route),
+                        Ok(false)
+                    ) {
+                        return Err(FenceRecoveryOutcome::HostedBindingUnavailable);
+                    }
                     let binding_check = if let Some(ref expected) = binding {
                         (self.recovery_host_lookup)(self.store.as_ref(), recipient, entry).and_then(
                             |current| match current {
@@ -2414,7 +2422,10 @@ where
                 .filter_map(|(name, queue)| {
                     let entry = routes.get(name)?;
                     let binding = (self.hosted_codex_lookup)(self.store.as_ref(), name);
-                    let ready = binding.as_ref().is_ok_and(|binding| {
+                    let ready = matches!(
+                        (self.native_route_reserved)(self.store.as_ref(), name, &entry.route),
+                        Ok(false)
+                    ) && binding.as_ref().is_ok_and(|binding| {
                         binding
                             .as_ref()
                             .is_none_or(|binding| binding.allows_route(name, Some(entry)))
@@ -2777,6 +2788,9 @@ where
                 admission
             }),
             &|native| (self.lookup_native_control_hold)(self.store.as_ref(), native),
+            Some(&|persona, route| {
+                (self.native_route_reserved)(self.store.as_ref(), persona, route)
+            }),
         );
         // Discovery inside the dispatch also learns replaced sessions and prunes dead routes;
         // carry both back, and persist them so a restart starts from the refreshed table.
@@ -6279,6 +6293,17 @@ where
                             );
                         }
                     };
+                    if !matches!(
+                        (self.native_route_reserved)(self.store.as_ref(), &norm, &route),
+                        Ok(false)
+                    ) {
+                        return (
+                            LocalResponse::Error {
+                                message: format!("route for `{norm}` is reserved by the Hub"),
+                            },
+                            None,
+                        );
+                    }
                     if let Some(claim) = &hosted_claude_claim
                         && let Err(message) =
                             self.verify_hosted_claude_hook(claim, Some(&route), peer_cred)
@@ -6541,6 +6566,17 @@ where
                             );
                         }
                     };
+                if routes
+                    .get(&persona)
+                    .is_some_and(|entry| entry.route.is_hub_managed())
+                {
+                    return (
+                        LocalResponse::Error {
+                            message: format!("route for `{persona}` is controlled by the Hub"),
+                        },
+                        None,
+                    );
+                }
                 let before = routes.clone();
                 routes.unregister_route(&persona);
                 if let Err(error) = self.persist_route_change(before, &mut routes) {
@@ -8154,6 +8190,7 @@ where
         hosted_codex_lookup: hosted_codex_assistant_binding::<S>,
         hosted_codex_delivery_lookup: hosted_codex_delivery_binding::<S>,
         lookup_native_control_hold: hosted_native_control_pending,
+        native_route_reserved,
         attach_recovery_excerpts: crate::hosted_recovery_notice::attach_to_local_inbox,
         recovery_host_lookup: recovery_host_session::<S>,
         fence_recovery_policy: FenceRecoveryPolicy::from_env(),
@@ -8682,6 +8719,7 @@ mod tests {
             hosted_codex_lookup: |_, _| Ok(None),
             hosted_codex_delivery_lookup: |_, _| Ok((None, None)),
             lookup_native_control_hold: |_, _| Ok(false),
+            native_route_reserved: |_, _, _| Ok(false),
             attach_recovery_excerpts,
             recovery_host_lookup: |_, _, _| Ok(None),
             fence_recovery_policy: FenceRecoveryPolicy::default(),
@@ -9234,6 +9272,7 @@ mod tests {
         write_receipt: Option<&crate::dispatcher::DispatchReceiptWriter<'_>>,
         admit_direct: Option<&crate::dispatcher::DirectRouteAdmission<'_>>,
         lookup_control_hold: &crate::dispatcher::NativeControlLookup<'_>,
+        native_route_reservation: Option<&crate::hub_managed::NativeRouteReservation<'_>>,
     ) -> (Vec<DeliveryReceipt>, Option<bool>) {
         if TRANSPORT_RESULT.with(|cell| cell.borrow().is_some()) {
             crate::dispatcher::dispatch_message_for_recipient_with_test_dispatch(
@@ -9270,6 +9309,7 @@ mod tests {
                 write_receipt,
                 admit_direct,
                 lookup_control_hold,
+                native_route_reservation,
             )
         }
     }
