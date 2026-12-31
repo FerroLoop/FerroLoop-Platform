@@ -1,8 +1,10 @@
 //! Native teardown operates on a single recorded launch, including across Prepare and retries.
+use super::exit_evidence::AgyRegistryAnchor;
 use super::*;
 use ferrohost_antigravity_route_evidence::control::TeardownPresence;
+use fl_core::agent::RegistryEventKind;
 use fl_host_proto::StreamId;
-use fl_wire::identity::RouteEntry;
+use fl_wire::identity::{RouteEntry, proc_alive_matching_start};
 
 /// Capture the exact launch, including a canonical slot selected through a
 /// matching adopted record. Prepared launches are never eligible for hydration.
@@ -70,6 +72,7 @@ pub(super) struct NativeTeardown {
     stream: Option<StreamId>,
     generation: Option<String>,
     pinned: Option<TeardownPresence>,
+    agy_registry_anchor: Option<AgyRegistryAnchor>,
 }
 
 impl NativeTeardown {
@@ -82,12 +85,90 @@ impl NativeTeardown {
         if (record.hosted || record.runtime_spawned)
             && let Some(agent) = store.agent_by_name(&record.persona)?
             && agent.status == AgentStatus::Active
-            && (!agent.project.eq_ignore_ascii_case(&record.project)
-                || agent.role != agent_role_from_label(&record.role))
+            && !Self::matches_assignment(record, &agent)
         {
             return Err(LifecycleError::Conflict(
                 "the active assignment changed before native teardown".into(),
             ));
+        }
+        Ok(())
+    }
+
+    fn matches_assignment(record: &HostedSessionRecord, agent: &AgentRecord) -> bool {
+        agent.project.eq_ignore_ascii_case(&record.project)
+            && agent.role == agent_role_from_label(&record.role)
+    }
+
+    fn verify_agy_history_assignment<S: AgentRegistry>(
+        store: &S,
+        record: &HostedSessionRecord,
+        anchor: Option<&AgyRegistryAnchor>,
+    ) -> Result<(), LifecycleError> {
+        let Some(agent) = store
+            .agent_by_name(&record.persona)?
+            .filter(|agent| agent.status == AgentStatus::Active)
+        else {
+            return Ok(());
+        };
+        let replaced = || {
+            LifecycleError::Conflict(
+                "the active assignment changed after the Antigravity launch".into(),
+            )
+        };
+        if is_decommissioned(record) || !Self::matches_assignment(record, &agent) {
+            return Err(replaced());
+        }
+
+        // The registry reuses agent IDs after retirement. Only the local journal
+        // orders an imported event relative to launch. For a legacy launch with
+        // no anchor, any relevant transition makes active ownership ambiguous.
+        let events = if let Some(anchor) = anchor {
+            let (sequence, expected) = anchor
+                .last_event
+                .as_ref()
+                .filter(|_| anchor.agent_id.as_ref() == Some(&agent.id))
+                .ok_or_else(replaced)?;
+            let mut events = store
+                .registry_events_after(sequence.saturating_sub(1))?
+                .into_iter();
+            if !events
+                .next()
+                .is_some_and(|(actual, event)| actual == *sequence && event.event_id == *expected)
+            {
+                return Err(replaced());
+            }
+            events
+        } else {
+            store.registry_events_after(0)?.into_iter()
+        };
+        for (_, event) in events {
+            let boundary = match event.kind {
+                RegistryEventKind::AgentRetire { id } => {
+                    id == agent.id
+                        || store
+                            .get_agent(&id)?
+                            .is_some_and(|target| target.id == agent.id)
+                }
+                RegistryEventKind::AgentUpsert(observed) => {
+                    if observed.id == agent.id
+                        || observed.name_key.eq_ignore_ascii_case(&record.persona)
+                    {
+                        observed.id != agent.id
+                            || observed.status != AgentStatus::Active
+                            || !Self::matches_assignment(record, &observed)
+                    } else {
+                        // An imported Lead can displace a same-project Lead
+                        // without a separate retirement event.
+                        agent.role == AgentRole::Lead
+                            && observed.status == AgentStatus::Active
+                            && Self::matches_assignment(record, &observed)
+                    }
+                }
+                _ => false,
+            };
+            if boundary {
+                return Err(replaced());
+            }
         }
         Ok(())
     }
@@ -155,6 +236,7 @@ impl NativeTeardown {
             hosted_id: slot_owner,
             stream,
             pinned: state.exit_evidence.pending_teardown(&binding).cloned(),
+            agy_registry_anchor: state.exit_evidence.agy_registry_anchor(&binding).cloned(),
             generation: binding.hydration_generation,
         };
         plan.check(env.runtime)?;
@@ -171,6 +253,222 @@ impl NativeTeardown {
         key.eq_ignore_ascii_case(&record.persona)
             && entry.persona.eq_ignore_ascii_case(&record.persona)
             && entry.route.matches_hosted_vendor(&record.vendor)
+    }
+
+    fn agy_launch_without_conversation(record: &HostedSessionRecord) -> bool {
+        record.vendor == ANTIGRAVITY_VENDOR_ID
+            && record.hosted
+            && record.session_id == format!("{}:{}", record.vendor, record.persona)
+            && record.hydration_status != HydrationStatus::Confirmed
+            && record.vendor_session_id.is_none()
+            && record.tombstone_ids.is_empty()
+    }
+
+    pub(super) fn stopped_agy_launch(record: &HostedSessionRecord) -> bool {
+        record.status.eq_ignore_ascii_case(STATUS_STOPPED)
+            && Self::agy_launch_without_conversation(record)
+    }
+
+    fn unconfirmed_antigravity_launch<S: StateStore>(
+        store: &S,
+        record: &HostedSessionRecord,
+    ) -> Result<bool, LifecycleError> {
+        Ok(Self::agy_launch_without_conversation(record)
+            && load_hydration_receipt(store, record)?
+                .is_none_or(|receipt| !receipt_matches_record(&receipt, record)))
+    }
+
+    fn agy_process_is_live(record: &HostedSessionRecord) -> bool {
+        record
+            .pid
+            .is_some_and(|pid| proc_alive_matching_start(pid, record.pid_start_time))
+            || record
+                .runtime_leader_pid
+                .filter(|pid| Some(*pid) != record.pid)
+                .is_some_and(|pid| proc_alive_matching_start(pid, None))
+    }
+
+    fn provisional_agy_route(record: &HostedSessionRecord, slot: &str, entry: &RouteEntry) -> bool {
+        let VendorRoute::Agy {
+            conversation_id,
+            ls_pid,
+            ls_address: None,
+            csrf_token: None,
+            ..
+        } = &entry.route
+        else {
+            return false;
+        };
+        let id = conversation_id.trim();
+        let same_registration = entry.hosted_id.as_deref() == Some(record.session_id.as_str())
+            && record.hydration_generation.is_some()
+            && entry.hydration_generation == record.hydration_generation;
+        // Wire's passive Host discovery uses the terminal slot as a placeholder.
+        // Older snapshots can carry the hosted key or an empty ID.
+        (id.is_empty() || id == slot || id == record.session_id)
+            && (same_registration
+                || (!entry.explicit
+                    && entry.hosted_id.is_none()
+                    && entry.hydration_generation.is_none()))
+            && entry.registered_hosted_native_id.is_none()
+            && entry.external_rebind_from.is_none()
+            && ls_pid.is_none_or(|pid| {
+                !proc_alive_matching_start(pid, entry.pid_start_time)
+                    && (record.pid.is_none() && record.runtime_leader_pid.is_none()
+                        || Some(pid) == record.pid
+                        || Some(pid) == record.runtime_leader_pid)
+                    && (Some(pid) != record.pid
+                        || entry.pid_start_time.is_none()
+                        || record.pid_start_time.is_none()
+                        || entry.pid_start_time == record.pid_start_time)
+            })
+    }
+
+    fn route_names_persona(record: &HostedSessionRecord, key: &str, entry: &RouteEntry) -> bool {
+        key.eq_ignore_ascii_case(&record.persona)
+            || entry.persona.eq_ignore_ascii_case(&record.persona)
+    }
+
+    pub(super) fn has_passive_agy_route(record: &HostedSessionRecord, table: &RouteTable) -> bool {
+        table.get(&record.persona).is_some_and(|entry| {
+            !entry.explicit
+                && Self::route_for_persona(record, &record.persona, entry)
+                && matches!(entry.route, VendorRoute::Agy { .. })
+        })
+    }
+
+    fn unambiguous_provisional_agy_routes(
+        record: &HostedSessionRecord,
+        slot: &str,
+        files: &[LockedRouteFile],
+    ) -> bool {
+        files
+            .iter()
+            .flat_map(|file| &file.table.entries)
+            .filter(|(key, entry)| {
+                Self::route_names_persona(record, key, entry)
+                    && entry.route.matches_hosted_vendor(&record.vendor)
+            })
+            .all(|(key, entry)| {
+                Self::route_for_persona(record, key, entry)
+                    && Self::provisional_agy_route(record, slot, entry)
+            })
+    }
+
+    pub(super) fn unconfirmed_agy_history<S: StateStore>(
+        &self,
+        store: &S,
+        record: &HostedSessionRecord,
+    ) -> Result<bool, LifecycleError> {
+        let completed = is_decommissioned(record)
+            && !record.runtime_spawned
+            && record.hydration_generation.is_none()
+            && self.stream.is_none();
+        Ok(
+            (record.status.eq_ignore_ascii_case(STATUS_STOPPED) || completed)
+                && self.pinned.is_none()
+                && Self::unconfirmed_antigravity_launch(store, record)?,
+        )
+    }
+
+    pub(super) fn verify_agy_history_routes(
+        &self,
+        record: &HostedSessionRecord,
+        files: &[LockedRouteFile],
+        persona_still_running: bool,
+    ) -> Result<(), LifecycleError> {
+        let target = hosted_tmux_target(&record.vendor, &record.persona);
+        let slot = exact_host_unit(&target, &self.hosted_id);
+        let competing_vendor = !persona_still_running
+            && files
+                .iter()
+                .flat_map(|file| &file.table.entries)
+                .any(|(key, entry)| {
+                    Self::route_names_persona(record, key, entry)
+                        && !entry.route.matches_hosted_vendor(&record.vendor)
+                });
+        if competing_vendor
+            || !slot.is_some_and(|slot| {
+                Self::unambiguous_provisional_agy_routes(record, slot.as_str(), files)
+            })
+        {
+            return Err(LifecycleError::Conflict(
+                "cannot confirm the selected native conversation; keep its route and retry teardown".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_agy_history_vacant<S: AgentRegistry>(
+        &self,
+        store: &S,
+        runtime: &dyn SessionRuntime,
+        record: &HostedSessionRecord,
+    ) -> Result<(), LifecycleError> {
+        if Self::agy_process_is_live(record) {
+            return Err(LifecycleError::Conflict(
+                "the selected native launch still has a live process; retry teardown".into(),
+            ));
+        }
+        runtime.stop_transfer_stream(Some(&self.host), None, &self.hosted_id)?;
+        Self::verify_agy_history_assignment(store, record, self.agy_registry_anchor.as_ref())
+    }
+
+    /// Remove a discovery placeholder only after the bound launch vacates
+    /// the whole Host slot. The route files could already name a successor.
+    pub(super) fn release_dead_agy_route<S: StateStore + AgentRegistry>(
+        store: &S,
+        env: &LifecycleEnv<'_>,
+        record: &HostedSessionRecord,
+        evidence: &HostedExitIncident,
+    ) -> Result<(), LifecycleError> {
+        if !env.runtime.separate_vendor_units()
+            || !Self::unconfirmed_antigravity_launch(store, record)?
+            || Self::agy_process_is_live(record)
+            || evidence.pending_teardown(record).is_some()
+        {
+            return Ok(());
+        }
+        let target = hosted_tmux_target(&record.vendor, &record.persona);
+        let Some(stream) = evidence.bound_stream(record).filter(|stream| {
+            exact_host_unit(&target, &record.session_id).as_ref() == Some(&stream.session)
+                && record
+                    .host_session_id
+                    .as_deref()
+                    .is_none_or(|id| id == stream.session.as_str())
+        }) else {
+            return Ok(());
+        };
+        if !runtime_sharers(store, env.runtime, record)?.is_empty() {
+            return Ok(());
+        }
+        edit_saved_routes(env.route_files(), |files| {
+            if !files
+                .iter()
+                .any(|file| Self::has_passive_agy_route(record, &file.table))
+                || !Self::unambiguous_provisional_agy_routes(record, stream.session.as_str(), files)
+            {
+                return Ok(());
+            }
+            env.runtime
+                .stop_transfer_stream(Some(&stream.host), None, &record.session_id)?;
+            Self::verify_agy_history_assignment(
+                store,
+                record,
+                evidence.agy_registry_anchor(record),
+            )?;
+            for file in files {
+                let before = file.table.entries.len();
+                file.table.entries.retain(|key, entry| {
+                    let owned_placeholder = !entry.explicit
+                        && Self::route_for_persona(record, key, entry)
+                        && Self::provisional_agy_route(record, stream.session.as_str(), entry);
+                    !owned_placeholder
+                });
+                file.changed = before != file.table.entries.len();
+            }
+            Ok(())
+        })
     }
 
     // While another conversation keeps the persona, only this exact registration
