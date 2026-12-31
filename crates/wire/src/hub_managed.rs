@@ -1,13 +1,17 @@
 //! Authenticated local handoff from Wire to the Hub's durable prompt queue.
 
+use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use ferrohost_codex_route_evidence as codex_route;
 use fl_core::SessionProtocolKind;
-use fl_core::state::{StateConcern, StatePayload, StateScope, validate_slug};
+use fl_core::state::{
+    StateConcern, StatePayload, StateScope, hosted_respawn_state_slug, validate_slug,
+};
 use fl_core::store::{StateStore, StoreError};
 
 use crate::identity::{
@@ -19,6 +23,150 @@ use socket2::{Domain, SockAddr, Socket, Type};
 const TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 1024;
+const HOSTED_SESSION_SLUG_PREFIX: &str = "hosted-session-";
+const STATUS_DECOMMISSIONING: &str = "decommissioning";
+const STATUS_DECOMMISSIONED: &str = "decommissioned";
+
+#[derive(Deserialize)]
+struct HostedHandbackFence {
+    generation: String,
+    #[serde(default)]
+    prior_generations: BTreeSet<String>,
+}
+
+impl HostedHandbackFence {
+    fn fences_generation(&self, generation: &str) -> bool {
+        self.generation == generation || self.prior_generations.contains(generation)
+    }
+}
+
+#[derive(Deserialize)]
+struct HostedSessionFenceRow {
+    persona: String,
+    status: String,
+    #[serde(default)]
+    hydration_generation: Option<String>,
+}
+
+/// `true` when `s` is a valid 36-character lowercase hex UUIDv7 generation token.
+pub fn is_valid_hydration_generation(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (i, &ch) in b.iter().enumerate() {
+        match i {
+            8 | 13 | 18 | 23 => {
+                if ch != b'-' {
+                    return false;
+                }
+            }
+            14 => {
+                if ch != b'7' {
+                    return false;
+                }
+            }
+            19 => {
+                if !matches!(ch, b'8' | b'9' | b'a' | b'b') {
+                    return false;
+                }
+            }
+            _ => {
+                if !matches!(ch, b'0'..=b'9' | b'a'..=b'f') {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Refuse workspace registration when `caller_generation` is a valid UUIDv7 token
+/// that has been handed back, superseded by a newer hosted launch, or matches only
+/// decommissioning/decommissioned hosted sessions for `persona`.
+pub fn fence_hydration_register(
+    store: &(impl StateStore + ?Sized),
+    persona: &str,
+    caller_generation: Option<&str>,
+) -> Result<(), String> {
+    let Some(g_caller) = caller_generation.map(str::trim).filter(|g| !g.is_empty()) else {
+        return Ok(());
+    };
+    if !is_valid_hydration_generation(g_caller) {
+        return Ok(());
+    }
+    let persona_lower = persona.trim().to_ascii_lowercase();
+    let handback_slug =
+        hosted_respawn_state_slug(&format!("{}:{persona_lower}", codex_route::VENDOR_ID));
+    if let Some(entry) = store
+        .get_state_by_key(
+            &StateScope::Workspace,
+            StateConcern::Runtime,
+            &handback_slug,
+        )
+        .map_err(|error| error.to_string())?
+        && let StatePayload::Runtime(mut runtime) = entry.payload
+        && let Some(raw_handback) = runtime
+            .value
+            .as_object_mut()
+            .and_then(|fields| fields.remove("handback"))
+    {
+        let handback: HostedHandbackFence = serde_json::from_value(raw_handback)
+            .map_err(|_| "cannot verify hosted handback intent".to_owned())?;
+        if handback.fences_generation(g_caller) {
+            return Err(format!(
+                "registration refused for `{persona_lower}`: launch generation `{g_caller}` was handed back"
+            ));
+        }
+    }
+    let entries = store
+        .list_state(Some(&StateScope::Workspace), Some(StateConcern::Runtime))
+        .map_err(|error| error.to_string())?;
+    let matching: Vec<HostedSessionFenceRow> = entries
+        .into_iter()
+        .filter(|entry| entry.slug.starts_with(HOSTED_SESSION_SLUG_PREFIX))
+        .filter_map(|entry| {
+            let StatePayload::Runtime(runtime) = entry.payload else {
+                return None;
+            };
+            serde_json::from_value::<HostedSessionFenceRow>(runtime.value).ok()
+        })
+        .filter(|row| row.persona.eq_ignore_ascii_case(&persona_lower))
+        .collect();
+    if matching.is_empty() {
+        return Ok(());
+    }
+    let superseded_by_newer = matching.iter().any(|row| {
+        row.hydration_generation
+            .as_deref()
+            .is_some_and(|g_rec| g_caller < g_rec)
+    });
+    let has_matching_live = matching.iter().any(|row| {
+        !matches!(
+            row.status.as_str(),
+            STATUS_DECOMMISSIONING | STATUS_DECOMMISSIONED
+        ) && row.hydration_generation.as_deref() == Some(g_caller)
+    });
+    let all_matching_decommissioned = !has_matching_live
+        && matching.iter().any(|row| {
+            matches!(
+                row.status.as_str(),
+                STATUS_DECOMMISSIONING | STATUS_DECOMMISSIONED
+            )
+        })
+        && !matching.iter().any(|row| {
+            !matches!(
+                row.status.as_str(),
+                STATUS_DECOMMISSIONING | STATUS_DECOMMISSIONED
+            )
+        });
+    if !has_matching_live && (superseded_by_newer || all_matching_decommissioned) {
+        return Err(format!(
+            "registration refused for `{persona_lower}`: session launch generation `{g_caller}` was superseded by a newer launch; this process should exit"
+        ));
+    }
+    Ok(())
+}
 
 /// One Wire delivery to a particular Hub-bound session generation.
 #[derive(Serialize, Deserialize)]
@@ -350,5 +498,142 @@ mod tests {
             })
             .unwrap();
         assert!(native_route_reserved(&store, "ada", &route).unwrap());
+    }
+
+    #[test]
+    fn fence_hydration_register_enforces_superseded_decommissioned_handback_and_multivendor() {
+        const G1: &str = "01950000-0000-7000-8000-000000000001";
+        const G2: &str = "01950000-0000-7000-8000-000000000002";
+        const G3: &str = "01950000-0000-7000-8000-000000000003";
+
+        assert!(is_valid_hydration_generation(G1));
+        assert!(!is_valid_hydration_generation("not-a-uuidv7"));
+        assert!(!is_valid_hydration_generation(
+            "01950000-0000-4000-8000-000000000001"
+        ));
+
+        let put = |store: &MemStore, slug: &str, value: serde_json::Value| {
+            store
+                .upsert_state(UpsertStateArgs {
+                    scope: StateScope::Workspace,
+                    slug: slug.into(),
+                    sensitivity: SensitivityPatch::Inherit,
+                    payload: StatePayload::Runtime(RuntimeEntry {
+                        value,
+                        merge_mode: MergeMode::LastWriter,
+                    }),
+                    at: At::from_unix_millis(10),
+                    by: "fixture".into(),
+                })
+                .unwrap();
+        };
+
+        let store = MemStore::default();
+        assert!(fence_hydration_register(&store, "ada", Some(G1)).is_ok());
+        assert!(fence_hydration_register(&store, "ada", None).is_ok());
+        assert!(fence_hydration_register(&store, "ada", Some("non-uuid")).is_ok());
+
+        // Superseded generation is refused; live matching generation is allowed.
+        put(
+            &store,
+            "hosted-session-codex-ada",
+            serde_json::json!({
+                "session_id": "codex:ada",
+                "persona": "Ada",
+                "status": "running",
+                "hydration_generation": G2,
+            }),
+        );
+        assert!(
+            fence_hydration_register(&store, "ada", Some(G1))
+                .unwrap_err()
+                .contains("was superseded by a newer launch")
+        );
+        assert!(fence_hydration_register(&store, "ada", Some(G2)).is_ok());
+
+        // Multi-vendor: a second live session on G1 keeps G1 admissible even while G2 > G1 exists.
+        put(
+            &store,
+            "hosted-session-claude-ada",
+            serde_json::json!({
+                "session_id": "claude:ada",
+                "persona": "ada",
+                "status": "running",
+                "hydration_generation": G1,
+            }),
+        );
+        assert!(fence_hydration_register(&store, "ada", Some(G1)).is_ok());
+
+        // All matching sessions decommissioning/decommissioned refuses any valid generation.
+        put(
+            &store,
+            "hosted-session-codex-ada",
+            serde_json::json!({
+                "session_id": "codex:ada",
+                "persona": "ada",
+                "status": "decommissioned",
+            }),
+        );
+        put(
+            &store,
+            "hosted-session-claude-ada",
+            serde_json::json!({
+                "session_id": "claude:ada",
+                "persona": "ada",
+                "status": "decommissioning",
+            }),
+        );
+        assert!(
+            fence_hydration_register(&store, "ada", Some(G3))
+                .unwrap_err()
+                .contains("was superseded by a newer launch")
+        );
+
+        // Handback fences both `generation` and `prior_generations`, even if a live row exists.
+        put(
+            &store,
+            "hosted-session-codex-ada",
+            serde_json::json!({
+                "session_id": "codex:ada",
+                "persona": "ada",
+                "status": "running",
+                "hydration_generation": G2,
+            }),
+        );
+        let handback_slug = hosted_respawn_state_slug("codex:ada");
+        put(
+            &store,
+            &handback_slug,
+            serde_json::json!({
+                "handback": {
+                    "generation": G2,
+                    "prior_generations": [G1],
+                    "published": true,
+                }
+            }),
+        );
+        assert!(
+            fence_hydration_register(&store, "ada", Some(G2))
+                .unwrap_err()
+                .contains("was handed back")
+        );
+        assert!(
+            fence_hydration_register(&store, "ada", Some(G1))
+                .unwrap_err()
+                .contains("was handed back")
+        );
+        assert!(fence_hydration_register(&store, "ada", Some(G3)).is_ok());
+
+        // Malformed handback fails closed.
+        put(
+            &store,
+            &handback_slug,
+            serde_json::json!({ "handback": 42 }),
+        );
+        assert!(
+            fence_hydration_register(&store, "ada", Some(G3))
+                .unwrap_err()
+                .contains("cannot verify hosted handback intent")
+        );
     }
 }

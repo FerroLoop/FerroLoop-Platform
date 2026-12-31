@@ -1,5 +1,6 @@
 //! Black-box CLI integration tests for exclusive assignment authority through
 //! the Wire daemon (`fl wire register` + `fl wire daemon`).
+#![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};

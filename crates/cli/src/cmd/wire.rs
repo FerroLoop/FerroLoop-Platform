@@ -9170,6 +9170,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn assignment_change_never_falls_back_on_daemon_rejection_busy_unexpected_or_lost_reply() {
         use std::io::{BufRead, BufReader, Write};

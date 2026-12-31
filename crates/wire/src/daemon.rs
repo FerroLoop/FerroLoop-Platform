@@ -6258,6 +6258,16 @@ where
                     }
                     Err(message) => return (LocalResponse::Error { message }, None),
                 }
+                if (registration.replace || args.replace || expected_agent.is_none())
+                    && let Some(store) = self.workspace_registry.as_deref()
+                    && let Err(message) = crate::hub_managed::fence_hydration_register(
+                        store,
+                        &persona,
+                        registration.hydration_generation.as_deref(),
+                    )
+                {
+                    return (LocalResponse::Error { message }, None);
+                }
                 (Some(guard), supervisor)
             }
             LocalRequest::RegisterRoute { .. } if hosted_claude_route => (None, false),
@@ -12886,6 +12896,343 @@ mod tests {
                 "new"
             );
             assert!(!lock(&inner.overflow_recipients).contains("held"));
+        });
+    }
+
+    #[test]
+    fn workspace_assignment_enforces_hydration_generation_and_handback_fencing() {
+        use fl_core::state::{
+            MergeMode, RuntimeEntry, SensitivityPatch, UpsertStateArgs, hosted_respawn_state_slug,
+        };
+
+        const G_PRIOR: &str = "01950000-0000-7000-8000-000000000001";
+        const G_STALE: &str = "01950000-0000-7000-8000-000000000002";
+        const G_LIVE: &str = "01950000-0000-7000-8000-000000000003";
+
+        let put_runtime = |store: &AnyStore, slug: &str, value: serde_json::Value| {
+            store
+                .upsert_state(UpsertStateArgs {
+                    scope: StateScope::Workspace,
+                    slug: slug.into(),
+                    sensitivity: SensitivityPatch::Inherit,
+                    payload: StatePayload::Runtime(RuntimeEntry {
+                        value,
+                        merge_mode: MergeMode::LastWriter,
+                    }),
+                    at: now_at(),
+                    by: "test".into(),
+                })
+                .unwrap();
+        };
+
+        let gen_req = |registry: &AnyStore, existing: &AgentRecord, generation: &str| {
+            let mut req = assignment_request(
+                registry,
+                Some(existing.clone()),
+                "new",
+                AgentRole::Assistant,
+                VendorRoute::Codex {
+                    thread_id: "new-session".into(),
+                    cwd: None,
+                },
+            );
+            if let LocalRequest::RegisterWorkspaceAssignment {
+                ref mut registration,
+                ..
+            } = req
+            {
+                registration.hydration_generation = Some(generation.into());
+            }
+            req
+        };
+
+        let (_tmp, inner, registry, existing) = fault_workspace_assignment_rig();
+        lock(&inner.store.writes).push_back(Fault::Error);
+        with_transport(Ok(()), || {
+            let _first = run_fault_job(&inner, "held");
+            assert!(lock(&inner.overflow_recipients).contains("held"));
+            let routes_path = inner.config.routes_path.as_deref().unwrap();
+            let before_bytes = fs::read(routes_path).unwrap();
+            let before_route = lock(&inner.routes).get("held").unwrap().clone();
+
+            let assert_untouched = || {
+                assert_eq!(
+                    registry.agent_by_name("held").unwrap().unwrap().project,
+                    "old"
+                );
+                assert_eq!(lock(&inner.routes).get("held"), Some(&before_route));
+                assert_eq!(lock(&inner.routes_disk).get("held"), Some(&before_route));
+                assert_eq!(fs::read(routes_path).unwrap(), before_bytes);
+                assert!(lock(&inner.overflow_recipients).contains("held"));
+            };
+
+            // (a) Superseded generation is refused under exclusive authority.
+            put_runtime(
+                &registry,
+                "hosted-session-codex-held",
+                serde_json::json!({
+                    "session_id": "codex:held",
+                    "persona": "held",
+                    "vendor": "codex",
+                    "status": "running",
+                    "hydration_generation": G_LIVE,
+                }),
+            );
+            let (resp, _) = inner.handle_local_request(gen_req(&registry, &existing, G_STALE));
+            assert!(
+                matches!(&resp, LocalResponse::Error { message }
+                    if message.contains("was superseded by a newer launch")),
+                "{resp:?}"
+            );
+            assert_untouched();
+
+            // (b) Decommissioned (and decommissioning) generation is refused.
+            for status in ["decommissioning", "decommissioned"] {
+                put_runtime(
+                    &registry,
+                    "hosted-session-codex-held",
+                    serde_json::json!({
+                        "session_id": "codex:held",
+                        "persona": "held",
+                        "vendor": "codex",
+                        "status": status,
+                    }),
+                );
+                let (resp, _) = inner.handle_local_request(gen_req(&registry, &existing, G_LIVE));
+                assert!(
+                    matches!(&resp, LocalResponse::Error { message }
+                        if message.contains("was superseded by a newer launch")),
+                    "{status}: {resp:?}"
+                );
+                assert_untouched();
+            }
+
+            // (c) Handed-back generation (both `generation` and `prior_generations`) is refused.
+            put_runtime(
+                &registry,
+                "hosted-session-codex-held",
+                serde_json::json!({
+                    "session_id": "codex:held",
+                    "persona": "held",
+                    "vendor": "codex",
+                    "status": "running",
+                    "hydration_generation": G_LIVE,
+                }),
+            );
+            put_runtime(
+                &registry,
+                &hosted_respawn_state_slug("codex:held"),
+                serde_json::json!({
+                    "handback": {
+                        "generation": G_STALE,
+                        "prior_generations": [G_PRIOR],
+                        "published": true,
+                    }
+                }),
+            );
+            for fenced in [G_STALE, G_PRIOR] {
+                let (resp, _) = inner.handle_local_request(gen_req(&registry, &existing, fenced));
+                assert!(
+                    matches!(&resp, LocalResponse::Error { message }
+                        if message.contains("was handed back")),
+                    "{fenced}: {resp:?}"
+                );
+                assert_untouched();
+            }
+
+            // (d) Matching live generation not fenced by handback succeeds cleanly.
+            let (ok_resp, _) = inner.handle_local_request(gen_req(&registry, &existing, G_LIVE));
+            assert!(
+                matches!(&ok_resp, LocalResponse::WorkspaceAssignmentRegistered { agent }
+                    if agent.name_key == "held" && agent.project == "new"),
+                "{ok_resp:?}"
+            );
+            assert_eq!(
+                registry.agent_by_name("held").unwrap().unwrap().project,
+                "new"
+            );
+            let saved = RouteTable::load(Some(routes_path));
+            assert_eq!(
+                saved.get("held").unwrap().route,
+                VendorRoute::Codex {
+                    thread_id: "new-session".into(),
+                    cwd: None,
+                }
+            );
+            assert!(!lock(&inner.overflow_recipients).contains("held"));
+        });
+    }
+
+    #[test]
+    fn workspace_assignment_rejects_identity_explicit_expected_agent_and_reserved_route_guards() {
+        use fl_core::state::{MergeMode, RuntimeEntry, SensitivityPatch, UpsertStateArgs};
+
+        let (_tmp, mut inner, registry, existing) = fault_workspace_assignment_rig();
+        Arc::get_mut(&mut inner).unwrap().native_route_reserved =
+            |store, persona, route| native_route_reserved(&store.inner, persona, route);
+
+        lock(&inner.store.writes).push_back(Fault::Error);
+        with_transport(Ok(()), || {
+            let _first = run_fault_job(&inner, "held");
+            assert!(lock(&inner.overflow_recipients).contains("held"));
+            let routes_path = inner.config.routes_path.as_deref().unwrap();
+            let before_bytes = fs::read(routes_path).unwrap();
+            let before_route = lock(&inner.routes).get("held").unwrap().clone();
+
+            let assert_untouched = || {
+                assert_eq!(
+                    registry.agent_by_name("held").unwrap().unwrap().project,
+                    "old"
+                );
+                assert!(registry.agent_by_name("other").unwrap().is_none());
+                assert_eq!(lock(&inner.routes).get("held"), Some(&before_route));
+                assert_eq!(lock(&inner.routes_disk).get("held"), Some(&before_route));
+                assert_eq!(fs::read(routes_path).unwrap(), before_bytes);
+                assert!(lock(&inner.overflow_recipients).contains("held"));
+            };
+
+            let new_route = VendorRoute::Codex {
+                thread_id: "new-session".into(),
+                cwd: None,
+            };
+
+            // (a) args.display_name vs registration.persona mismatch.
+            let mut mismatch_req = assignment_request(
+                &registry,
+                Some(existing.clone()),
+                "new",
+                AgentRole::Assistant,
+                new_route.clone(),
+            );
+            if let LocalRequest::RegisterWorkspaceAssignment { ref mut args, .. } = mismatch_req {
+                args.display_name = "Other".into();
+            }
+            let (resp, _) = inner.handle_local_request(mismatch_req);
+            assert!(
+                matches!(&resp, LocalResponse::Error { message }
+                    if message.contains("does not match route persona")),
+                "{resp:?}"
+            );
+            assert_untouched();
+
+            // (b) registration.explicit == false.
+            let mut non_explicit_req = assignment_request(
+                &registry,
+                Some(existing.clone()),
+                "new",
+                AgentRole::Assistant,
+                new_route.clone(),
+            );
+            if let LocalRequest::RegisterWorkspaceAssignment {
+                ref mut registration,
+                ..
+            } = non_explicit_req
+            {
+                registration.explicit = false;
+            }
+            let (resp, _) = inner.handle_local_request(non_explicit_req);
+            assert!(
+                matches!(&resp, LocalResponse::Error { message }
+                    if message.contains("workspace route registration must be explicit")),
+                "{resp:?}"
+            );
+            assert_untouched();
+
+            // (c) expected_agent mismatch (missing or stale snapshot).
+            let mut stale_agent = existing.clone();
+            stale_agent.project = "stale".into();
+            for expected in [None, Some(stale_agent)] {
+                let req = assignment_request(
+                    &registry,
+                    expected,
+                    "new",
+                    AgentRole::Assistant,
+                    new_route.clone(),
+                );
+                let (resp, _) = inner.handle_local_request(req);
+                assert!(
+                    matches!(&resp, LocalResponse::Error { message }
+                        if message.contains("workspace registry assignment for `held` changed")),
+                    "{resp:?}"
+                );
+                assert_untouched();
+            }
+
+            // (d) native_route_reserved refusal when Hub holds an ACP session for the persona.
+            registry
+                .upsert_state(UpsertStateArgs {
+                    scope: StateScope::Workspace,
+                    slug: "hosted-session-codex-held".into(),
+                    sensitivity: SensitivityPatch::Inherit,
+                    payload: StatePayload::Runtime(RuntimeEntry {
+                        value: serde_json::json!({
+                            "session_id": "codex:held",
+                            "session_protocol": "acp_v1_stdio",
+                            "status": "running",
+                        }),
+                        merge_mode: MergeMode::LastWriter,
+                    }),
+                    at: now_at(),
+                    by: "test".into(),
+                })
+                .unwrap();
+            let reserved_req = assignment_request(
+                &registry,
+                Some(existing),
+                "new",
+                AgentRole::Assistant,
+                new_route,
+            );
+            let (resp, _) = inner.handle_local_request(reserved_req);
+            assert!(
+                matches!(&resp, LocalResponse::Error { message }
+                    if message.contains("reserved by the Hub")),
+                "{resp:?}"
+            );
+            assert_untouched();
+        });
+    }
+
+    #[test]
+    fn workspace_assignment_unchanged_route_updates_store_without_releasing_retained_fence() {
+        let (_tmp, inner, registry, existing) = fault_workspace_assignment_rig();
+        let old_route = lock(&inner.routes).get("held").unwrap().route.clone();
+        lock(&inner.store.writes).push_back(Fault::Error);
+        with_transport(Ok(()), || {
+            let first = run_fault_job(&inner, "held");
+            assert!(lock(&inner.overflow_recipients).contains("held"));
+            assert_eq!(lock(&inner.fence_routes).get("held"), Some(&old_route));
+
+            let req = assignment_request(
+                &registry,
+                Some(existing),
+                "new",
+                AgentRole::Tester,
+                old_route.clone(),
+            );
+            let (resp, _) = inner.handle_local_request(req);
+            assert!(
+                matches!(&resp, LocalResponse::WorkspaceAssignmentRegistered { agent }
+                    if agent.name_key == "held"
+                        && agent.project == "new"
+                        && agent.role == AgentRole::Tester),
+                "{resp:?}"
+            );
+            let updated = registry.agent_by_name("held").unwrap().unwrap();
+            assert_eq!(updated.project, "new");
+            assert_eq!(updated.role, AgentRole::Tester);
+            assert_eq!(lock(&inner.routes).get("held").unwrap().route, old_route);
+            let saved = RouteTable::load(inner.config.routes_path.as_deref());
+            assert_eq!(saved.get("held").unwrap().route, old_route);
+            assert!(
+                lock(&inner.overflow_recipients).contains("held"),
+                "unchanged-route assignment update must not release a retained fence"
+            );
+            assert_eq!(lock(&inner.fence_routes).get("held"), Some(&old_route));
+            assert_eq!(
+                inner.store.list_wire_receipts(&first).unwrap()[0].status,
+                DeliveryStatus::Pending
+            );
         });
     }
 
