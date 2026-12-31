@@ -37,20 +37,23 @@ stack (`AntigravityInteractiveSessionFactory` -> `AcpSession` -> `SupervisedStdi
 `HubState` -> `QueueJournal` -> `AcpWireIngress` -> `fl_wire::dispatcher`):
 
 ```bash
-TMPDIR=/var/tmp/ferris-tmp cargo test --locked -p fl-cli --test acp_qualification
-TMPDIR=/var/tmp/ferris-tmp cargo test --locked -p fl-cli --test acp_qualification
+cargo test --locked -p fl-cli --test acp_qualification
+cargo test --locked -p fl-cli --test acp_qualification
 ```
 
 ### 2.2 Isolated Disposable Live `agy acp` Verification
 
 Never qualify against a live production Hub, store, or `$HOME`. Launch a throwaway Hub with an
-isolated `HOME`, `FL_DB`, and ephemeral port:
+isolated `HOME`, `XDG_CONFIG_HOME`, `FL_DB`, owner-token file, and ephemeral port:
 
 ```bash
-QUAL_DIR=$(mktemp -d /var/tmp/ferrohost-acp-qual.XXXXXX)
+QUAL_DIR=$(mktemp -d "${TMPDIR:-/tmp}/ferrohost-acp-qual.XXXXXX")
 chmod 700 "$QUAL_DIR"
-HOME="$QUAL_DIR" FL_DB="$QUAL_DIR/store.fls" FL_HUB_OWNER_TOKEN="qual-owner-secret" \
-  fl hub serve --listen 127.0.0.1:18429 --repo-root "$QUAL_DIR"
+printf '%s\n' 'qual-owner-secret' > "$QUAL_DIR/owner-token"
+chmod 600 "$QUAL_DIR/owner-token"
+HOME="$QUAL_DIR" XDG_CONFIG_HOME="$QUAL_DIR/.config" FL_DB="$QUAL_DIR/store.fls" \
+  fl hub serve --listen 127.0.0.1:18429 --repo-root "$QUAL_DIR" \
+  --owner-token-file "$QUAL_DIR/owner-token"
 ```
 
 Verify each qualification gate against the disposable Hub (`http://127.0.0.1:18429`) before sign-off:

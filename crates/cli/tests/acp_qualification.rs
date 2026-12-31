@@ -345,6 +345,10 @@ def main():
                     )
 
                 mutate_state(_rec_perm)
+                if read_control().get("exit_on_permission_reply"):
+                    with stdout_lock:
+                        sys.stdout.flush()
+                    os._exit(0)
                 sid = pending_perm["session_id"]
                 tc_id = pending_perm["tool_call_id"]
                 prompt_rpc_id = pending_perm["prompt_rpc_id"]
@@ -871,14 +875,14 @@ if __name__ == "__main__":
 "#;
 
 struct QualificationFixture {
-    _home: TempDir,
+    ingress: Option<AcpWireIngress>,
+    state: Option<HubState>,
+    rt: tokio::runtime::Runtime,
     cwd: PathBuf,
     state_file: PathBuf,
     control_file: PathBuf,
     config: HubServerConfig,
-    rt: tokio::runtime::Runtime,
-    state: Option<HubState>,
-    ingress: Option<AcpWireIngress>,
+    _home: TempDir,
 }
 
 impl QualificationFixture {
@@ -936,14 +940,14 @@ impl QualificationFixture {
         };
 
         Self {
-            _home: home,
+            ingress: Some(ingress),
+            state: Some(state),
+            rt,
             cwd,
             state_file,
             control_file,
             config,
-            rt,
-            state: Some(state),
-            ingress: Some(ingress),
+            _home: home,
         }
     }
 
@@ -1151,6 +1155,26 @@ fn acp_qualification_opt_in_native_default_and_rollback() {
     assert_eq!(fx.set_acp_opt_in(true)["acp_opt_in"], true);
     let hosted_id = fx.spin_up_acp_ok("qual-optin");
     assert_eq!(fx.mock_state()["session_new_count"], 1);
+    let cli_args = fx.mock_state()["cli_args_seen"][0]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        cli_args,
+        vec![
+            json!("acp"),
+            json!("--stdio"),
+            json!("--sandbox"),
+            json!("--disable-telemetry"),
+            json!("--include-default-customizations=false"),
+        ]
+    );
+    assert!(
+        !cli_args
+            .iter()
+            .any(|arg| arg == "--dangerously-skip-permissions" || arg == "--yolo"),
+        "posture: auto must never pass escalating CLI flags: {cli_args:?}"
+    );
     assert_eq!(fx.mock_state()["disable_auto_update_seen"][0], "true");
 
     let sessions = check(fx.owner_request("GET", SESSIONS, None), 200);
@@ -1568,6 +1592,87 @@ fn acp_qualification_pending_permissions_allow_once_deny_no_escalation() {
         .clone();
     assert_eq!(perm_responses.len(), 2);
     assert_eq!(perm_responses[1]["optionId"], "opt-reject-once");
+
+    // Turn 3: mock records the permission reply and exits immediately before emitting any tool
+    // progress or PromptResult -> HTTP returns 200 with outcome == "outcome_unknown" and a
+    // non-empty detail string (never falsely claiming "confirmed"), and WS broadcasts
+    // acp.permission_resolved with outcome == "outcome_unknown".
+    fx.update_control(json!({
+        "session_id": session_uuid,
+        "prompt_mode": "permission",
+        "exit_on_permission_reply": true,
+    }));
+    check(
+        fx.owner_request(
+            "POST",
+            &format!("{SESSIONS}/{hosted_id}/prompt"),
+            Some(json!({"prompt": "Run tool with dropped permission confirmation"})),
+        ),
+        200,
+    );
+    wait_until(Duration::from_secs(5), "perm-3 arrives", || {
+        let p = check(
+            fx.owner_request("GET", &format!("{SESSIONS}/{hosted_id}/permissions"), None),
+            200,
+        );
+        p["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["request"]["request_id"] == "perm-3")
+    });
+
+    let unknown = check(
+        fx.owner_request(
+            "POST",
+            &format!("{SESSIONS}/{hosted_id}/permissions/perm-3/respond"),
+            Some(json!({"decision": "allow_once"})),
+        ),
+        200,
+    );
+    assert_eq!(unknown["session_id"], hosted_id);
+    assert_eq!(unknown["permission_id"], "perm-3");
+    assert_eq!(unknown["outcome"], "outcome_unknown");
+    assert!(
+        unknown["detail"]
+            .as_str()
+            .is_some_and(|detail| !detail.trim().is_empty()),
+        "outcome_unknown response must include non-empty detail: {unknown}"
+    );
+
+    drain_ws_events(&mut ws_rx, &mut ws_events);
+    assert!(
+        ws_events.iter().any(|f| {
+            f.channel == ACP_WS_CHANNEL
+                && f.event == ACP_EVENT_PERMISSION_RESOLVED
+                && f.data["session_id"] == hosted_id
+                && f.data["permission_id"] == "perm-3"
+                && f.data["outcome"] == "outcome_unknown"
+        }),
+        "expected acp.permission_resolved(outcome_unknown) WS frame for perm-3: {ws_events:?}"
+    );
+
+    let perm_responses = fx.mock_state()["permission_responses"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(perm_responses.len(), 3);
+    assert_eq!(perm_responses[2]["id"], "perm-3");
+    assert_eq!(perm_responses[2]["optionId"], "opt-allow-once");
+
+    // Wait for the background turn-3 delivery thread to finish settling on EOF before dropping
+    // the fixture.
+    wait_until(
+        Duration::from_secs(5),
+        "turn 3 settles as unconfirmed after EOF",
+        || {
+            let q = check(
+                fx.owner_request("GET", &format!("{SESSIONS}/{hosted_id}/queue"), None),
+                200,
+            );
+            q["in_flight_unconfirmed"] == true
+        },
+    );
 }
 
 // ===========================================================================
@@ -2151,11 +2256,14 @@ fn acp_qualification_unsupported_ops_and_live_config_usage() {
         "expected acp.config_updated WS broadcast for mode escalation"
     );
 
-    // 5. Usage telemetry preserves nullable context (None vs Some(0)) + cached_write_tokens.
+    // 5. Usage telemetry preserves nullable context (None vs Some(0)) + cached_write_tokens
+    //    across both live WS acp.usage_updated broadcasts and HTTP GET /acp/config.
     let prompt_path = format!("{SESSIONS}/{hosted_id}/prompt");
     let queue_path = format!("{SESSIONS}/{hosted_id}/queue");
 
     // Turn 1: used_tokens == None, context_window_tokens == None, cached_write_tokens == 30.
+    drain_ws_events(&mut ws_rx, &mut ws_events);
+    let t1_ws_start = ws_events.len();
     check(
         fx.owner_request(
             "POST",
@@ -2172,6 +2280,38 @@ fn acp_qualification_unsupported_ops_and_live_config_usage() {
                 .unwrap()
                 .is_empty()
     });
+    drain_ws_events(&mut ws_rx, &mut ws_events);
+    let t1_usage_frame = ws_events[t1_ws_start..]
+        .iter()
+        .rev()
+        .find(|f| {
+            f.channel == ACP_WS_CHANNEL
+                && f.event == ACP_EVENT_USAGE_UPDATED
+                && f.data["session_id"] == hosted_id
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "expected acp.usage_updated WS frame after turn 1, got {:?}",
+                &ws_events[t1_ws_start..]
+            )
+        });
+    assert!(
+        t1_usage_frame.data["usage"].get("used_tokens").is_none()
+            || t1_usage_frame.data["usage"]["used_tokens"].is_null(),
+        "turn 1 WS usage must keep unmeasured used_tokens absent/null: {}",
+        t1_usage_frame.data["usage"]
+    );
+    assert!(
+        t1_usage_frame.data["usage"]
+            .get("context_window_tokens")
+            .is_none()
+            || t1_usage_frame.data["usage"]["context_window_tokens"].is_null(),
+        "turn 1 WS usage must keep unmeasured context_window_tokens absent/null: {}",
+        t1_usage_frame.data["usage"]
+    );
+    assert_eq!(t1_usage_frame.data["usage"]["cached_write_tokens"], 30);
+    assert_eq!(t1_usage_frame.data["usage"]["total_tokens"], 165);
+
     let cfg_t1 = check(fx.owner_request("GET", &cfg_path, None), 200);
     assert!(
         cfg_t1["usage"].get("used_tokens").is_none() || cfg_t1["usage"]["used_tokens"].is_null(),
@@ -2189,6 +2329,8 @@ fn acp_qualification_unsupported_ops_and_live_config_usage() {
 
     // Turn 2: used_tokens == Some(0) (distinct from None), context_window_tokens == 200000,
     // cached_write_tokens == 55.
+    drain_ws_events(&mut ws_rx, &mut ws_events);
+    let t2_ws_start = ws_events.len();
     check(
         fx.owner_request(
             "POST",
@@ -2205,6 +2347,30 @@ fn acp_qualification_unsupported_ops_and_live_config_usage() {
                 .unwrap()
                 .is_empty()
     });
+    drain_ws_events(&mut ws_rx, &mut ws_events);
+    let t2_usage_frame = ws_events[t2_ws_start..]
+        .iter()
+        .rev()
+        .find(|f| {
+            f.channel == ACP_WS_CHANNEL
+                && f.event == ACP_EVENT_USAGE_UPDATED
+                && f.data["session_id"] == hosted_id
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "expected acp.usage_updated WS frame after turn 2, got {:?}",
+                &ws_events[t2_ws_start..]
+            )
+        });
+    assert_eq!(t2_usage_frame.data["usage"]["used_tokens"], 0);
+    assert_eq!(
+        t2_usage_frame.data["usage"]["context_window_tokens"],
+        200_000
+    );
+    assert_eq!(t2_usage_frame.data["usage"]["cached_write_tokens"], 55);
+    assert_eq!(t2_usage_frame.data["usage"]["thought_tokens"], 15);
+    assert_eq!(t2_usage_frame.data["usage"]["total_tokens"], 280);
+
     let cfg_t2 = check(fx.owner_request("GET", &cfg_path, None), 200);
     assert_eq!(cfg_t2["usage"]["used_tokens"], 0);
     assert_eq!(cfg_t2["usage"]["context_window_tokens"], 200_000);
