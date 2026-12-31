@@ -2,6 +2,7 @@
 members = [
     "adapters/allowance-window-evidence",
     "adapters/antigravity",
+    "adapters/antigravity/acp-client",
     "adapters/antigravity/acp-protocol",
     "adapters/antigravity/attempt",
     "adapters/antigravity/connect-rpc",

@@ -156,6 +156,14 @@ paths = [
 ]
 
 [[components]]
+id = "ferrohost_antigravity_acp_client"
+title = "Antigravity ACP Client"
+kind = "crate"
+description = "Supervised stdio ACP session controller implementing FerroHost interactive session contracts"
+package = "ferrohost-antigravity-acp-client"
+paths = ["components/FerroHost/adapters/antigravity/acp-client/**"]
+
+[[components]]
 id = "ferrohost_antigravity_acp_protocol"
 title = "Antigravity ACP Protocol"
 kind = "crate"
@@ -772,6 +780,16 @@ label = "composes the native Antigravity attempt dialect"
 from = "ferrohost_antigravity_attempt"
 to = "ferrohost_contracts"
 label = "implements the AttemptDialect contract"
+
+[[edges]]
+from = "ferrohost_antigravity_acp_client"
+to = "ferrohost_contracts"
+label = "implements the FerroHost interactive session contracts and error/identity types"
+
+[[edges]]
+from = "ferrohost_antigravity_acp_client"
+to = "ferrohost_antigravity_acp_protocol"
+label = "uses pure ACP framing, capability/config validation, and turn-state reduction"
 
 [[edges]]
 from = "ferrohost_antigravity_acp_protocol"
