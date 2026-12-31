@@ -28,8 +28,10 @@ use fl_core::ids::MessageId;
 use fl_core::iri::Iri;
 use fl_core::state::{StateScope, validate_slug};
 use fl_core::store::{AgentRegistry, MessageStore, StoreError};
-use fl_store::AnyStore;
-use fl_store::registry_authority::{RegistryAuthorityError, RegistryAuthorityGuard};
+use fl_store::registry_authority::{
+    RegistryAuthorityError, RegistryAuthorityGuard, RegistryAuthorityIdentity,
+};
+use fl_store::{AnyStore, BackendKind};
 use fl_wire::daemon::{
     DEFAULT_LOCAL_RPC_TIMEOUT, DaemonConfig, LocalClient, LocalEvent, LocalRequest, LocalResponse,
     WorkspaceRouteRegistration, default_socket_path, spawn_workspace_daemon,
@@ -3024,16 +3026,49 @@ fn registration_error(error: StoreError) -> (i32, String) {
 
 const STARTUP_WAIT: Duration = Duration::from_secs(5);
 
+#[derive(Clone)]
+struct BoundLocalRegistry {
+    identity: RegistryAuthorityIdentity,
+    path: PathBuf,
+    kind: BackendKind,
+}
+
+impl BoundLocalRegistry {
+    fn from_open(store: &AnyStore, guard: &RegistryAuthorityGuard) -> Result<Self, (i32, String)> {
+        let path = store.registry_path().map_err(registration_error)?;
+        let kind = store.kind();
+        Ok(Self {
+            identity: guard.identity().clone(),
+            path,
+            kind,
+        })
+    }
+}
+
+fn daemon_socket_absent(sock: &Path) -> bool {
+    !sock.exists()
+        && matches!(
+            sock.symlink_metadata(),
+            Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound
+        )
+}
+
+enum StandaloneExclusiveOutcome {
+    Completed(i32),
+    DaemonAppeared,
+}
+
 fn open_registration_registry(
     env: &StateEnv<'_>,
     generation: Option<&str>,
     ready: impl FnMut(&AnyStore) -> Result<bool, String>,
 ) -> Result<(AnyStore, RegistryAuthorityGuard), (i32, String)> {
-    open_registration_registry_with_mode(env, generation, false, ready)
+    open_registration_registry_with_mode(env, None, generation, false, ready)
 }
 
 fn open_registration_registry_with_mode(
     env: &StateEnv<'_>,
+    bound: Option<&BoundLocalRegistry>,
     generation: Option<&str>,
     exclusive: bool,
     mut ready: impl FnMut(&AnyStore) -> Result<bool, String>,
@@ -3041,26 +3076,64 @@ fn open_registration_registry_with_mode(
     const RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
     let deadline = Instant::now() + STARTUP_WAIT;
-    let store = env
-        .open_for_scope(Some(&StateScope::Workspace))
-        .map_err(|error| (1, error))?;
+    let allow_retry = sanitize_generation_token(generation).is_some();
     let mut pending = false;
-    match RegistryAuthorityGuard::acquire(&store, exclusive) {
-        Ok(guard) => {
-            if ready(&store).map_err(|error| (1, error))? {
-                return Ok((store, guard));
-            }
-            pending = true;
-        }
-        Err(RegistryAuthorityError::Busy) if sanitize_generation_token(generation).is_some() => {}
-        Err(error) => return Err((1, error.to_string())),
-    }
 
-    // The Owner may hold the assignment guard, or Hub may still be publishing
-    // a resumed process. Share one deadline and keep neither handle while asleep.
-    let path = store.registry_path().map_err(registration_error)?;
-    let kind = store.kind();
-    drop(store);
+    let (path, kind, expected_identity) = if let Some(bound) = bound {
+        match RegistryAuthorityGuard::acquire_for_bound_file(
+            bound.path.clone(),
+            bound.kind,
+            exclusive,
+        ) {
+            Ok(guard) => {
+                if guard.identity() != &bound.identity {
+                    return Err((1, "workspace registry identity changed; retry".to_owned()));
+                }
+                let reopened = if allow_retry {
+                    guard.try_reopen_store()
+                } else {
+                    guard.reopen_store()
+                };
+                match reopened {
+                    Ok(store) => {
+                        if ready(&store).map_err(|error| (1, error))? {
+                            return Ok((store, guard));
+                        }
+                        pending = true;
+                    }
+                    Err(RegistryAuthorityError::Store(error))
+                        if allow_retry && fl_store::is_redb_busy(&error) => {}
+                    Err(error) => return Err((1, error.to_string())),
+                }
+            }
+            Err(RegistryAuthorityError::Busy) if allow_retry => {}
+            Err(error) => return Err((1, error.to_string())),
+        }
+        (bound.path.clone(), bound.kind, bound.identity.clone())
+    } else {
+        let store = env
+            .open_for_scope(Some(&StateScope::Workspace))
+            .map_err(|error| (1, error))?;
+        match RegistryAuthorityGuard::acquire(&store, exclusive) {
+            Ok(guard) => {
+                if ready(&store).map_err(|error| (1, error))? {
+                    return Ok((store, guard));
+                }
+                pending = true;
+            }
+            Err(RegistryAuthorityError::Busy) if allow_retry => {}
+            Err(error) => return Err((1, error.to_string())),
+        }
+        // The Owner may hold the assignment guard, or Hub may still be publishing
+        // a resumed process. Share one deadline and keep neither handle while asleep.
+        let expected_identity = RegistryAuthorityIdentity::from_store(&store)
+            .map_err(|error| (1, error.to_string()))?;
+        let path = store.registry_path().map_err(registration_error)?;
+        let kind = store.kind();
+        drop(store);
+        (path, kind, expected_identity)
+    };
+
     loop {
         std::thread::sleep(RETRY_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
         if Instant::now() >= deadline {
@@ -3072,19 +3145,25 @@ fn open_registration_registry_with_mode(
             return Err((1, error));
         }
         match RegistryAuthorityGuard::acquire_for_bound_file(path.clone(), kind, exclusive) {
-            Ok(guard) => match guard.try_reopen_store() {
-                Ok(store) => {
-                    if ready(&store).map_err(|error| (1, error))? {
-                        if Instant::now() < deadline {
-                            return Ok((store, guard));
-                        }
-                    } else {
-                        pending = true;
-                    }
+            Ok(guard) => {
+                if guard.identity() != &expected_identity {
+                    return Err((1, "workspace registry identity changed; retry".to_owned()));
                 }
-                Err(RegistryAuthorityError::Store(error)) if fl_store::is_redb_busy(&error) => {}
-                Err(error) => return Err((1, error.to_string())),
-            },
+                match guard.try_reopen_store() {
+                    Ok(store) => {
+                        if ready(&store).map_err(|error| (1, error))? {
+                            if Instant::now() < deadline {
+                                return Ok((store, guard));
+                            }
+                        } else {
+                            pending = true;
+                        }
+                    }
+                    Err(RegistryAuthorityError::Store(error)) if fl_store::is_redb_busy(&error) => {
+                    }
+                    Err(error) => return Err((1, error.to_string())),
+                }
+            }
             Err(RegistryAuthorityError::Busy) => {}
             Err(error) => return Err((1, error.to_string())),
         }
@@ -3275,8 +3354,85 @@ fn finish_register_output(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn register_assignment_via_daemon(
+    mut client: LocalClient,
+    bound_registry: &BoundLocalRegistry,
+    request: &LocalRequest,
+    by: &str,
+    prune_roster: bool,
+    replace: bool,
+    verdict: &RegistrationGuardVerdict,
+    captured_route_pid: Option<u32>,
+    hosted_identity_dropped: bool,
+    hydration_generation_dropped: bool,
+    json: bool,
+) -> Result<i32, (i32, String)> {
+    let rec = match client.request(request) {
+        Ok(LocalResponse::WorkspaceAssignmentRegistered { agent }) => agent,
+        Ok(other) => {
+            return Err((
+                1,
+                format!("route registration failed: unexpected daemon response: {other:?}"),
+            ));
+        }
+        Err(error) => {
+            return Err((1, format!("route registration failed: {error}")));
+        }
+    };
+    if prune_roster {
+        prune_muse_roster(by).map_err(|error| {
+            (
+                1,
+                format!(
+                    "route registration failed: route registered but Muse boot roster could not be updated: {error}"
+                ),
+            )
+        })?;
+    }
+    // Reacquire shared authority on the exact originally bound registry and verify
+    // registry identity, committed assignment, and hydration generation fence before
+    // writing a hydration receipt.
+    let post = match RegistryAuthorityGuard::acquire_for_bound_file(
+        bound_registry.path.clone(),
+        bound_registry.kind,
+        false,
+    ) {
+        Ok(guard) if guard.identity() == &bound_registry.identity => {
+            guard.reopen_store().ok().map(|store| (store, guard))
+        }
+        _ => None,
+    };
+    let allow_hydration_ack = replace
+        && post.as_ref().is_some_and(|(store, guard)| {
+            guard.identity() == &bound_registry.identity
+                && matches!(
+                    store.agent_by_name(&rec.name_key),
+                    Ok(Some(ref current)) if current == &rec
+                )
+                && fl_hub::lifecycle::fence_hydration_register(
+                    store,
+                    &rec.name_key,
+                    verdict.effective_generation.as_deref(),
+                )
+                .is_ok()
+        });
+    Ok(finish_register_output(
+        post.as_ref().map(|(s, _)| s),
+        &rec,
+        allow_hydration_ack,
+        verdict,
+        captured_route_pid,
+        hosted_identity_dropped,
+        hydration_generation_dropped,
+        json,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute_standalone_exclusive_register(
     env: &StateEnv<'_>,
+    bound_registry: &BoundLocalRegistry,
+    require_daemon_absence: bool,
     name: String,
     project: String,
     parsed_role: AgentRole,
@@ -3295,9 +3451,20 @@ fn execute_standalone_exclusive_register(
     captured_session_id: Option<&str>,
     captured_route_pid: Option<u32>,
     json: bool,
-) -> Result<i32, (i32, String)> {
-    let (store, _assignments) =
-        open_registration_registry_with_mode(env, fence_generation, true, |_| Ok(true))?;
+) -> Result<StandaloneExclusiveOutcome, (i32, String)> {
+    let (store, _assignments) = open_registration_registry_with_mode(
+        env,
+        Some(bound_registry),
+        fence_generation,
+        true,
+        |_| Ok(true),
+    )?;
+    let sock = resolve_socket_path(env, None);
+    if require_daemon_absence && !daemon_socket_absent(&sock) {
+        drop(store);
+        drop(_assignments);
+        return Ok(StandaloneExclusiveOutcome::DaemonAppeared);
+    }
     let verdict = match evaluate_registration_guard(RegistrationGuardArgs {
         env,
         store: Some(&store),
@@ -3384,6 +3551,12 @@ fn execute_standalone_exclusive_register(
         let (_lock, mut candidate, incumbent_dead_override) =
             lock_standalone_route_registration(&rpath, by, true, &route, &meta)
                 .map_err(|error| (1, format!("route registration failed: {error}")))?;
+        if !daemon_socket_absent(&sock) {
+            drop(_lock);
+            drop(store);
+            drop(_assignments);
+            return Ok(StandaloneExclusiveOutcome::DaemonAppeared);
+        }
         if !matches!(
             fl_wire::hub_managed::native_route_reserved(&store, by, &route),
             Ok(false)
@@ -3417,18 +3590,51 @@ fn execute_standalone_exclusive_register(
         {
             return Err((1, format!("route registration failed: {}", refusal.message)));
         }
-        // Commit the registry assignment BEFORE writing routes.json on disk.
+        // Phase 1: stage the route snapshot on the target filesystem BEFORE mutating
+        // the registry store so unwritable route directories or non-file targets abort
+        // with zero store mutation.
+        let staged = if write_route {
+            Some(
+                candidate
+                    .stage_save(Some(&rpath))
+                    .map_err(|error| (1, format!("route registration failed: {error}")))?,
+            )
+        } else {
+            None
+        };
+        // Phase 2: commit the registry assignment under exclusive authority.
         let rec = if let Some(supervisor) = reattachment {
             supervisor.clone()
         } else {
-            store
-                .register_agent_with_policy(args, AgentRegistrationPolicy::MemberOnly)
-                .map_err(registration_error)?
+            match store.register_agent_with_policy(args, AgentRegistrationPolicy::MemberOnly) {
+                Ok(rec) => rec,
+                Err(error) => {
+                    drop(staged);
+                    return Err(registration_error(error));
+                }
+            }
         };
-        if write_route {
-            candidate
-                .save(Some(&rpath))
-                .map_err(|error| (1, format!("route registration failed: {error}")))?;
+        // Phase 3: atomically rename the staged route snapshot; roll back the store
+        // assignment under the still-held exclusive authority guard if rename fails.
+        if let Some(staged) = staged
+            && let Err(error) = staged.commit()
+        {
+            if reattachment.is_none()
+                && let Err(rollback_error) = fl_wire::identity::rollback_member_assignment(
+                    &store,
+                    existing.as_ref(),
+                    &rec,
+                    &now_at(),
+                )
+            {
+                return Err((
+                    1,
+                    format!(
+                        "route registration failed: {error}; registry rollback also failed: {rollback_error}"
+                    ),
+                ));
+            }
+            return Err((1, format!("route registration failed: {error}")));
         }
         if prune_roster {
             prune_muse_roster(by).map_err(|error| {
@@ -3449,15 +3655,17 @@ fn execute_standalone_exclusive_register(
             .map_err(registration_error)?
     };
 
-    Ok(finish_register_output(
-        Some(&store),
-        &rec,
-        replace && (reattachment.is_none() || hosted_reattachment),
-        &verdict,
-        captured_route_pid,
-        hosted_identity_dropped,
-        hydration_generation_dropped,
-        json,
+    Ok(StandaloneExclusiveOutcome::Completed(
+        finish_register_output(
+            Some(&store),
+            &rec,
+            replace && (reattachment.is_none() || hosted_reattachment),
+            &verdict,
+            captured_route_pid,
+            hosted_identity_dropped,
+            hydration_generation_dropped,
+            json,
+        ),
     ))
 }
 
@@ -3611,7 +3819,7 @@ fn execute_register_with_hydration_env_output(
         .map_err(registration_error)?;
 
     if assignment_changes && reattachment.is_none() {
-        let registry_identity = assignments.identity().clone();
+        let bound_registry = BoundLocalRegistry::from_open(&store, &assignments)?;
         let expected_agent = existing.clone();
         let prune_roster = route
             .as_ref()
@@ -3620,69 +3828,42 @@ fn execute_register_with_hydration_env_output(
         // fallback) to acquire exclusive authority.
         drop(store);
         drop(assignments);
-        if let Some(route) = route {
+        let daemon_request = route.map(|route| LocalRequest::RegisterWorkspaceAssignment {
+            registry: bound_registry.identity.clone(),
+            expected_agent,
+            args,
+            registration: WorkspaceRouteRegistration {
+                persona: by.clone(),
+                route,
+                explicit: true,
+                replace,
+                hosted_id: verdict.effective_hosted_id.clone(),
+                hydration_generation: verdict.effective_generation.clone(),
+                hosted_session_verified: verdict.hosted_session_verified,
+                unverified_process: verdict.unverified_process,
+            },
+        });
+        if let Some(ref request) = daemon_request {
             let sock = resolve_socket_path(env, None);
             match LocalClient::connect(&sock, DEFAULT_LOCAL_RPC_TIMEOUT) {
-                Ok(mut client) => {
-                    let request = LocalRequest::RegisterWorkspaceAssignment {
-                        registry: registry_identity,
-                        expected_agent,
-                        args,
-                        registration: WorkspaceRouteRegistration {
-                            persona: by.clone(),
-                            route,
-                            explicit: true,
-                            replace,
-                            hosted_id: verdict.effective_hosted_id.clone(),
-                            hydration_generation: verdict.effective_generation.clone(),
-                            hosted_session_verified: verdict.hosted_session_verified,
-                            unverified_process: verdict.unverified_process,
-                        },
-                    };
-                    let rec = match client.request(&request) {
-                        Ok(LocalResponse::WorkspaceAssignmentRegistered { agent }) => agent,
-                        Ok(other) => {
-                            return Err((
-                                1,
-                                format!(
-                                    "route registration failed: unexpected daemon response: {other:?}"
-                                ),
-                            ));
-                        }
-                        Err(error) => {
-                            return Err((1, format!("route registration failed: {error}")));
-                        }
-                    };
-                    if prune_roster {
-                        prune_muse_roster(&by).map_err(|error| {
-                            (
-                                1,
-                                format!(
-                                    "route registration failed: route registered but Muse boot roster could not be updated: {error}"
-                                ),
-                            )
-                        })?;
-                    }
-                    let post = open_registration_registry(env, fence_generation, |_| Ok(true)).ok();
-                    return Ok(finish_register_output(
-                        post.as_ref().map(|(s, _)| s),
-                        &rec,
+                Ok(client) => {
+                    return register_assignment_via_daemon(
+                        client,
+                        &bound_registry,
+                        request,
+                        &by,
+                        prune_roster,
                         replace,
                         &verdict,
                         captured_route_pid,
                         hosted_identity_dropped,
                         hydration_generation_dropped,
                         json,
-                    ));
+                    );
                 }
                 Err(err) => {
-                    let daemon_absent = err.kind() == std::io::ErrorKind::NotFound
-                        && !sock.exists()
-                        && matches!(
-                            sock.symlink_metadata(),
-                            Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound
-                        );
-                    if !daemon_absent {
+                    if !(err.kind() == std::io::ErrorKind::NotFound && daemon_socket_absent(&sock))
+                    {
                         return Err((
                             1,
                             format!(
@@ -3693,8 +3874,10 @@ fn execute_register_with_hydration_env_output(
                 }
             }
         }
-        return execute_standalone_exclusive_register(
+        return match execute_standalone_exclusive_register(
             env,
+            &bound_registry,
+            daemon_request.is_some(),
             name,
             project,
             parsed_role,
@@ -3713,7 +3896,41 @@ fn execute_register_with_hydration_env_output(
             captured_session_id.as_deref(),
             captured_route_pid,
             json,
-        );
+        )? {
+            StandaloneExclusiveOutcome::Completed(code) => Ok(code),
+            StandaloneExclusiveOutcome::DaemonAppeared => {
+                let Some(ref request) = daemon_request else {
+                    return Err((
+                        1,
+                        "route registration failed: Wire daemon appeared while waiting for workspace authority; retry"
+                            .to_owned(),
+                    ));
+                };
+                let sock = resolve_socket_path(env, None);
+                let client =
+                    LocalClient::connect(&sock, DEFAULT_LOCAL_RPC_TIMEOUT).map_err(|err| {
+                        (
+                            1,
+                            format!(
+                                "route registration failed: Wire daemon appeared while waiting for workspace authority, and cannot connect: {err}"
+                            ),
+                        )
+                    })?;
+                register_assignment_via_daemon(
+                    client,
+                    &bound_registry,
+                    request,
+                    &by,
+                    prune_roster,
+                    replace,
+                    &verdict,
+                    captured_route_pid,
+                    hosted_identity_dropped,
+                    hydration_generation_dropped,
+                    json,
+                )
+            }
+        };
     }
 
     if let Some(route) = route {
@@ -9168,6 +9385,260 @@ pub(crate) mod tests {
                 d.stop();
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_777_handback_parity() {
+        use fl_core::StateStore;
+        use fl_core::state::{
+            MergeMode, RuntimeEntry, SensitivityPatch, StatePayload, UpsertStateArgs,
+            hosted_respawn_state_slug,
+        };
+        const G_PRIOR: &str = "01950000-0000-7000-8000-000000000001";
+        const G_STALE: &str = "01950000-0000-7000-8000-000000000002";
+        const G_LIVE: &str = "01950000-0000-7000-8000-000000000003";
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = fl_store::open_store(&dir.path().join("workspace.fls")).unwrap();
+        assert!(fl_hub::lifecycle::fence_hydration_register(&store, "held", Some(G_LIVE)).is_ok());
+        assert!(
+            fl_wire::hub_managed::fence_hydration_register(&store, "held", Some(G_LIVE)).is_ok()
+        );
+
+        // Partial handback missing required Hub fields must fail closed identically in Hub & Wire.
+        store
+            .upsert_state(UpsertStateArgs {
+                scope: StateScope::Workspace,
+                slug: hosted_respawn_state_slug("codex:held"),
+                sensitivity: SensitivityPatch::Inherit,
+                payload: StatePayload::Runtime(RuntimeEntry {
+                    value: serde_json::json!({
+                        "handback": {
+                            "generation": G_STALE,
+                            "prior_generations": [G_PRIOR],
+                            "published": true,
+                        }
+                    }),
+                    merge_mode: MergeMode::LastWriter,
+                }),
+                at: now_at(),
+                by: "test".into(),
+            })
+            .unwrap();
+        let hub = fl_hub::lifecycle::fence_hydration_register(&store, "held", Some(G_LIVE));
+        let wire = fl_wire::hub_managed::fence_hydration_register(&store, "held", Some(G_LIVE));
+        assert!(
+            hub.as_ref()
+                .is_err_and(|m| m.contains("cannot verify hosted handback intent")),
+            "hub={hub:?}"
+        );
+        assert!(
+            wire.as_ref()
+                .is_err_and(|m| m.contains("cannot verify hosted handback intent")),
+            "hub={hub:?}, wire={wire:?}"
+        );
+
+        // Complete valid handback must agree on both fenced and non-fenced generations.
+        let assignment = fl_core::AgentId(fl_core::ids::seq_iri(1));
+        let predecessor = uuid::Uuid::parse_str("01950000-0000-7000-8000-000000000010").unwrap();
+        let successor = uuid::Uuid::parse_str("01950000-0000-7000-8000-000000000020").unwrap();
+        store
+            .upsert_state(UpsertStateArgs {
+                scope: StateScope::Workspace,
+                slug: hosted_respawn_state_slug("codex:held"),
+                sensitivity: SensitivityPatch::Inherit,
+                payload: StatePayload::Runtime(RuntimeEntry {
+                    value: serde_json::json!({
+                        "handback": {
+                            "generation": G_STALE,
+                            "prior_generations": [G_PRIOR],
+                            "predecessor": predecessor,
+                            "successor": successor,
+                            "successor_route": VendorRoute::codex(successor.to_string(), None),
+                            "assignment": assignment,
+                            "predecessor_route": VendorRoute::codex(predecessor.to_string(), None),
+                            "primary": dir.path().join("routes.json"),
+                            "fallback": null,
+                            "published": true,
+                        }
+                    }),
+                    merge_mode: MergeMode::LastWriter,
+                }),
+                at: now_at(),
+                by: "test".into(),
+            })
+            .unwrap();
+        for fenced in [G_STALE, G_PRIOR] {
+            let hub = fl_hub::lifecycle::fence_hydration_register(&store, "held", Some(fenced));
+            let wire = fl_wire::hub_managed::fence_hydration_register(&store, "held", Some(fenced));
+            assert!(
+                hub.as_ref().is_err_and(|m| m.contains("was handed back")),
+                "{fenced}: hub={hub:?}"
+            );
+            assert!(
+                wire.as_ref().is_err_and(|m| m.contains("was handed back")),
+                "{fenced}: wire={wire:?}"
+            );
+        }
+        assert!(fl_hub::lifecycle::fence_hydration_register(&store, "held", Some(G_LIVE)).is_ok());
+        assert!(
+            fl_wire::hub_managed::fence_hydration_register(&store, "held", Some(G_LIVE)).is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_777_late_ack_after_decommission() {
+        use fl_core::StateStore;
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        let rig = HookRig::new(None);
+        let db_path = rig.dir.path().join("workspace.fls");
+        let env = StateEnv {
+            explicit_db: Some(&db_path),
+            default_store: &db_path,
+            cfg: &rig.cfg,
+            cwd: rig.dir.path(),
+        };
+        let store = fl_store::open_store(&db_path).unwrap();
+        store
+            .register_agent(RegisterAgentArgs {
+                display_name: "Fixture".into(),
+                email: None,
+                project: "old".into(),
+                role: AgentRole::Assistant,
+                extra_areas: vec![],
+                create_area: true,
+                replace: false,
+                at: now_at(),
+                by: "fixture".into(),
+            })
+            .unwrap();
+        let sock_path = rig.dir.path().join("none.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let generation = fl_hub::lifecycle::next_hydration_generation();
+        let g1 = generation.clone();
+        let db = db_path.clone();
+        let server = std::thread::spawn(move || {
+            loop {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+                let req: LocalRequest = serde_json::from_str(&line).unwrap();
+                if matches!(req, LocalRequest::Status { .. }) {
+                    // evaluate_registration_guard probes Status before registration;
+                    // reject Status so it reads routes.json and proceeds to the RPC.
+                    stream
+                        .write_all(b"{\"status\":\"error\",\"message\":\"status unavailable\"}\n")
+                        .unwrap();
+                    continue;
+                }
+                let LocalRequest::RegisterWorkspaceAssignment { args, .. } = req else {
+                    panic!("unexpected request");
+                };
+                let registry = fl_store::open_store(&db).unwrap();
+                let agent = {
+                    let _guard = RegistryAuthorityGuard::acquire(&registry, true).unwrap();
+                    registry
+                        .register_agent_with_policy(args, AgentRegistrationPolicy::MemberOnly)
+                        .unwrap()
+                };
+                // Decommission after the daemon commit and before the CLI receives its reply.
+                {
+                    let _guard = RegistryAuthorityGuard::acquire(&registry, true).unwrap();
+                    let rec = fl_hub::lifecycle::HostedSessionRecord {
+                        session_protocol: fl_core::SessionProtocolKind::Native,
+                        acp_session_id: None,
+                        acp_generation: None,
+                        acp_profile_fingerprint: None,
+                        acp_assignment: None,
+                        session_id: "codex:fixture".into(),
+                        persona: "fixture".into(),
+                        project: "new".into(),
+                        role: "assistant".into(),
+                        vendor: "codex".into(),
+                        model: None,
+                        thinking_level: None,
+                        node_id: "local".into(),
+                        hosted: true,
+                        status: fl_hub::lifecycle::STATUS_DECOMMISSIONED.into(),
+                        block: None,
+                        stop_reason: None,
+                        launch_prerequisite_detail: None,
+                        restart_policy: "on-failure".into(),
+                        restart_count: 0,
+                        tmux_target: Some("Fixture:codex".into()),
+                        host_session_id: Some("Fixture.codex".into()),
+                        cwd: None,
+                        context_window: None,
+                        posture: fl_core::permissions::Posture::Auto,
+                        launch_permission: None,
+                        permission_preset: None,
+                        permission_preset_confirmed: false,
+                        confirmed_permission: None,
+                        hydration_dispatched: true,
+                        hydration_status: fl_hub::lifecycle::HydrationStatus::Unconfirmed,
+                        hydration_generation: Some(g1.clone()),
+                        runtime_spawned: true,
+                        tombstone_ids: Vec::new(),
+                        vendor_session_id: None,
+                        pid: None,
+                        runtime_leader_pid: None,
+                        pid_start_time: None,
+                        created_at_ms: 1,
+                        updated_at_ms: 1,
+                        supervisor_transfer: false,
+                        decommission_prepared_at_ms: None,
+                    };
+                    fl_hub::lifecycle::persist_hosted_session(&registry, &rec, "owner").unwrap();
+                    assert!(
+                        fl_hub::lifecycle::fence_hydration_register(
+                            &registry,
+                            "fixture",
+                            Some(&g1)
+                        )
+                        .is_err()
+                    );
+                }
+                let response = LocalResponse::WorkspaceAssignmentRegistered { agent };
+                writeln!(stream, "{}", serde_json::to_string(&response).unwrap()).unwrap();
+                break;
+            }
+        });
+        // SAFETY: HookRig holds the environment lock.
+        unsafe {
+            std::env::set_var("CODEX_THREAD_ID", "t-new");
+        }
+        let result = execute_register_with_hydration_env(
+            &env,
+            "Fixture".into(),
+            "new".into(),
+            "assistant".into(),
+            None,
+            true,
+            Some(&generation),
+            None,
+        );
+        server.join().unwrap();
+        assert_eq!(result.unwrap(), 0);
+        assert!(
+            fl_hub::lifecycle::fence_hydration_register(&store, "fixture", Some(&generation))
+                .is_err()
+        );
+        assert!(
+            store
+                .get_state_by_key(
+                    &StateScope::Workspace,
+                    fl_core::state::StateConcern::Runtime,
+                    &fl_hub::lifecycle::hydration_ack_slug(&generation)
+                )
+                .unwrap()
+                .is_none(),
+            "stale receipt exists after decommission"
+        );
     }
 
     #[cfg(unix)]

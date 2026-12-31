@@ -1865,6 +1865,11 @@ impl StartupGuardSnapshot {
     }
 }
 
+struct WorkspaceAssignmentCommit {
+    args: RegisterAgentArgs,
+    expected_agent: Option<AgentRecord>,
+}
+
 struct DaemonInner<S> {
     store: Arc<S>,
     workspace_registry: Option<Arc<AnyStore>>,
@@ -1921,6 +1926,8 @@ struct DaemonInner<S> {
     queue_limit_override: AtomicUsize,
     #[cfg(test)]
     registration_locked_hook: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    #[cfg(test)]
+    before_assignment_route_commit_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     registration_probe_hook: Mutex<Option<RegistrationProbeHook>>,
     peers: Mutex<BTreeMap<u64, ConnectedPeer>>,
@@ -2405,6 +2412,21 @@ where
             });
         }
         live
+    }
+
+    /// The caller holds the writer file and the live table. Stage the delta against
+    /// the latest disk snapshot on the target filesystem without publishing it yet.
+    fn stage_route_change(
+        &self,
+        before: &RouteTable,
+        candidate: &RouteTable,
+    ) -> io::Result<(RouteTable, crate::identity::StagedRouteSave)> {
+        let mut disk = lock(&self.routes_disk).clone();
+        disk.apply_persisted_delta(before, candidate, |name| {
+            (self.hosted_codex_lookup)(self.store.as_ref(), name)
+        });
+        let staged = disk.stage_save(self.config.routes_path.as_deref())?;
+        Ok((disk, staged))
     }
 
     /// The caller holds the writer file and the live table. Write the change
@@ -5544,7 +5566,7 @@ where
     fn handle_route_registration(
         self: &Arc<Self>,
         registration: WorkspaceRouteRegistration,
-        mut assignment_args: Option<RegisterAgentArgs>,
+        mut assignment: Option<WorkspaceAssignmentCommit>,
         peer_cred: PeerCred,
         now: At,
         hosted_claude_route: bool,
@@ -5680,7 +5702,7 @@ where
                         assignment_checked,
                     ) {
                         Ok(true) => {}
-                        Ok(false) if assignment_args.is_none() => {
+                        Ok(false) if assignment.is_none() => {
                             return if report_route_write {
                                 LocalResponse::RouteAlreadyRegistered
                             } else {
@@ -5700,7 +5722,7 @@ where
                     if attempt + 1 < MAX_REGISTER_ROUTE_ATTEMPTS && Instant::now() < deadline {
                         continue;
                     }
-                    if assignment_args.is_none() {
+                    if assignment.is_none() {
                         let latest_inc = routes.get(&norm);
                         let diag = RouteRegistrationDiagnostic {
                             at: now.clone(),
@@ -5771,10 +5793,14 @@ where
                     let _ = resume.recv_timeout(Duration::from_secs(5));
                 }
                 let before = routes.clone();
-                if let Some(agent_args) = assignment_args.take() {
-                    // Validate ALL route checks on an in-memory clone BEFORE committing to
-                    // the registry store, mutating live routes, persisting disk, releasing
-                    // fences, or waking workers.
+                if let Some(WorkspaceAssignmentCommit {
+                    args: agent_args,
+                    expected_agent,
+                }) = assignment.take()
+                {
+                    // Validate ALL route checks on an in-memory clone BEFORE staging
+                    // routes, committing to the registry store, mutating live routes,
+                    // releasing fences, or waking workers.
                     let mut candidate = routes.clone();
                     if let Err(refusal) = candidate.register_workspace_hosted_route_checked(
                         crate::identity::RegisterRouteCheckArgs {
@@ -5796,27 +5822,61 @@ where
                             message: refusal.message,
                         };
                     }
-                    // Commit the registry assignment under exclusive authority BEFORE writing
-                    // routes to disk, releasing fences, or waking workers. Policy is always
-                    // MemberOnly daemon-side.
+                    // Phase 1: stage the route snapshot on the target filesystem BEFORE
+                    // mutating the registry store so unwritable route directories or
+                    // non-file targets abort with zero store mutation.
+                    let (disk, staged) = match self.stage_route_change(&before, &candidate) {
+                        Ok(staged) => staged,
+                        Err(error) => {
+                            return LocalResponse::Error {
+                                message: format!("cannot save route: {error}"),
+                            };
+                        }
+                    };
+                    // Phase 2: commit the registry assignment under exclusive authority.
+                    // Policy is always MemberOnly daemon-side.
                     let rec = match self
                         .store
                         .register_agent_with_policy(agent_args, AgentRegistrationPolicy::MemberOnly)
                     {
                         Ok(rec) => rec,
                         Err(error) => {
+                            drop(staged);
                             return LocalResponse::Error {
                                 message: error.to_string(),
                             };
                         }
                     };
-                    *routes = candidate;
-                    let route_gone_before = !before.entries.contains_key(&norm);
-                    if let Err(error) = self.persist_route_change(before, &mut routes) {
+                    // Phase 3: atomically rename the staged route snapshot. If this
+                    // unexpectedly fails, roll back the store assignment under the
+                    // still-held exclusive authority and route writer locks.
+                    #[cfg(test)]
+                    if let Some(hook) = lock(&self.before_assignment_route_commit_hook).take() {
+                        hook();
+                    }
+                    if let Err(error) = staged.commit() {
+                        if let Err(rollback_error) = crate::identity::rollback_member_assignment(
+                            self.store.as_ref(),
+                            expected_agent.as_ref(),
+                            &rec,
+                            &now,
+                        ) {
+                            warn(&format!(
+                                "cannot roll back workspace assignment for `{norm}` after route save failure: {rollback_error}"
+                            ));
+                            return LocalResponse::Error {
+                                message: format!(
+                                    "cannot save route: {error}; registry rollback also failed: {rollback_error}"
+                                ),
+                            };
+                        }
                         return LocalResponse::Error {
                             message: format!("cannot save route: {error}"),
                         };
                     }
+                    *routes = candidate;
+                    *lock(&self.routes_disk) = disk;
+                    let route_gone_before = !before.entries.contains_key(&norm);
                     registered_agent = Some(rec);
                     if let Some(new_entry) = routes.get(&norm)
                         && self.should_release_fence_for(
@@ -6654,11 +6714,17 @@ where
                 (response, None)
             }
             LocalRequest::RegisterWorkspaceAssignment {
-                args, registration, ..
+                expected_agent,
+                args,
+                registration,
+                ..
             } => {
                 let response = self.handle_route_registration(
                     registration,
-                    Some(args),
+                    Some(WorkspaceAssignmentCommit {
+                        args,
+                        expected_agent,
+                    }),
                     peer_cred,
                     now,
                     hosted_claude_route,
@@ -8401,6 +8467,8 @@ where
         #[cfg(test)]
         registration_locked_hook: Mutex::new(None),
         #[cfg(test)]
+        before_assignment_route_commit_hook: Mutex::new(None),
+        #[cfg(test)]
         registration_probe_hook: Mutex::new(None),
         peers: Mutex::new(BTreeMap::new()),
         peer_sync_cursors: Mutex::new(BTreeMap::new()),
@@ -8931,6 +8999,7 @@ mod tests {
             fail_next_worker_spawn: AtomicBool::new(false),
             queue_limit_override: AtomicUsize::new(MAX_QUEUED_PER_RECIPIENT),
             registration_locked_hook: Mutex::new(None),
+            before_assignment_route_commit_hook: Mutex::new(None),
             registration_probe_hook: Mutex::new(None),
             peers: Mutex::new(BTreeMap::new()),
             peer_sync_cursors: Mutex::new(BTreeMap::new()),
@@ -9305,6 +9374,15 @@ mod tests {
         }
         fn retire_agent(&self, id: &AgentId, at: At, by: &str) -> Result<AgentRecord, StoreError> {
             self.inner.retire_agent(id, at, by)
+        }
+        fn retire_agent_with_policy(
+            &self,
+            id: &AgentId,
+            at: At,
+            by: &str,
+            policy: AgentRegistrationPolicy,
+        ) -> Result<AgentRecord, StoreError> {
+            self.inner.retire_agent_with_policy(id, at, by, policy)
         }
         fn get_agent(&self, id: &AgentId) -> Result<Option<AgentRecord>, StoreError> {
             if self.fail_next_agent_read.swap(false, Ordering::SeqCst) {
@@ -12721,6 +12799,15 @@ mod tests {
                 inner.store.list_wire_receipts(&first).unwrap()[0].status,
                 DeliveryStatus::Pending
             );
+            let leaked_temps: Vec<_> = fs::read_dir(routes_path.parent().unwrap())
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| entry.file_name().to_string_lossy().contains(".json.tmp."))
+                .collect();
+            assert!(
+                leaked_temps.is_empty(),
+                "failed store commit leaked staged route temp files: {leaked_temps:?}"
+            );
         });
     }
 
@@ -12744,7 +12831,7 @@ mod tests {
             let backup = routes_path.with_extension("backup");
             let req = assignment_request(
                 &registry,
-                Some(existing),
+                Some(existing.clone()),
                 "new",
                 AgentRole::Assistant,
                 VendorRoute::Codex {
@@ -12787,6 +12874,151 @@ mod tests {
             );
             fs::remove_dir(&routes_path).unwrap();
             fs::rename(&backup, &routes_path).unwrap();
+            assert_eq!(
+                registry.agent_by_name("held").unwrap().unwrap().project,
+                existing.project,
+                "the prior route remains installed after the registration error"
+            );
+        });
+    }
+
+    #[test]
+    fn workspace_assignment_failed_route_commit_after_stage_rolls_back_store_and_keeps_fence() {
+        let (_tmp, inner, registry, existing) = fault_workspace_assignment_rig();
+        lock(&inner.store.writes).push_back(Fault::Error);
+        with_transport(Ok(()), || {
+            let first = run_fault_job(&inner, "held");
+            assert!(lock(&inner.overflow_recipients).contains("held"));
+            let routes_path = inner.config.routes_path.as_deref().unwrap().to_path_buf();
+            let before_bytes = fs::read(&routes_path).unwrap();
+            let before_route = lock(&inner.routes).get("held").unwrap().clone();
+            let gen_before = lock(&inner.dispatch_queues)
+                .get("held")
+                .map(|q| q.route_generation);
+
+            let backup = routes_path.with_extension("backup");
+            let hook_routes = routes_path.clone();
+            let hook_backup = backup.clone();
+            *lock(&inner.before_assignment_route_commit_hook) = Some(Box::new(move || {
+                fs::rename(&hook_routes, &hook_backup).unwrap();
+                fs::create_dir(&hook_routes).unwrap();
+            }));
+            let req = assignment_request(
+                &registry,
+                Some(existing.clone()),
+                "new",
+                AgentRole::Assistant,
+                VendorRoute::Codex {
+                    thread_id: "new-session".into(),
+                    cwd: None,
+                },
+            );
+            let (response, _) = inner.handle_local_request(req);
+            assert!(
+                matches!(&response, LocalResponse::Error { message }
+                if message.contains("cannot save route")),
+                "{response:?}"
+            );
+            assert_eq!(
+                registry.agent_by_name("held").unwrap().unwrap().project,
+                existing.project,
+                "store assignment must roll back when final route rename fails after staging"
+            );
+            assert_eq!(lock(&inner.routes).get("held"), Some(&before_route));
+            assert_eq!(lock(&inner.routes_disk).get("held"), Some(&before_route));
+            assert_eq!(fs::read(&backup).unwrap(), before_bytes);
+            assert!(lock(&inner.overflow_recipients).contains("held"));
+            let queues = lock(&inner.dispatch_queues);
+            assert_eq!(queues.get("held").map(|q| q.route_generation), gen_before);
+            assert!(!queues.get("held").is_some_and(|q| q.worker_active));
+            drop(queues);
+            assert_eq!(
+                inner.store.list_wire_receipts(&first).unwrap()[0].status,
+                DeliveryStatus::Pending
+            );
+            fs::remove_dir(&routes_path).unwrap();
+            fs::rename(&backup, &routes_path).unwrap();
+            let leaked_temps: Vec<_> = fs::read_dir(routes_path.parent().unwrap())
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| entry.file_name().to_string_lossy().contains(".json.tmp."))
+                .collect();
+            assert!(
+                leaked_temps.is_empty(),
+                "failed route commit leaked staged temp files: {leaked_temps:?}"
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_assignment_readonly_route_dir_leaves_store_and_routes_intact() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_tmp, mut inner, registry, existing) = fault_workspace_assignment_rig();
+        let routes_dir = inner
+            .config
+            .routes_path
+            .as_deref()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("ro-routes");
+        fs::create_dir_all(&routes_dir).unwrap();
+        let routes_path = routes_dir.join("table.json");
+        let seeded = lock(&inner.routes).clone();
+        seeded.save(Some(&routes_path)).unwrap();
+        // Pre-create registration lock file just like after a prior registration.
+        drop(RouteTable::lock_registration_file(&routes_path).unwrap());
+        Arc::get_mut(&mut inner).unwrap().config.routes_path = Some(routes_path.clone());
+        *lock(&inner.routes_disk) = seeded;
+
+        lock(&inner.store.writes).push_back(Fault::Error);
+        with_transport(Ok(()), || {
+            let first = run_fault_job(&inner, "held");
+            assert!(lock(&inner.overflow_recipients).contains("held"));
+            let before_bytes = fs::read(&routes_path).unwrap();
+            let before_route = lock(&inner.routes).get("held").unwrap().clone();
+            let gen_before = lock(&inner.dispatch_queues)
+                .get("held")
+                .map(|q| q.route_generation);
+
+            fs::set_permissions(&routes_dir, fs::Permissions::from_mode(0o500)).unwrap();
+            let req = assignment_request(
+                &registry,
+                Some(existing.clone()),
+                "new",
+                AgentRole::Assistant,
+                VendorRoute::Codex {
+                    thread_id: "new-session".into(),
+                    cwd: None,
+                },
+            );
+            let (response, _) = inner.handle_local_request(req);
+            fs::set_permissions(&routes_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+            assert!(
+                matches!(&response, LocalResponse::Error { message }
+                if message.contains("cannot save route")),
+                "{response:?}"
+            );
+            assert_eq!(
+                registry.agent_by_name("held").unwrap().unwrap().project,
+                existing.project,
+                "read-only route dir must abort before mutating store assignment"
+            );
+            assert_eq!(lock(&inner.routes).get("held"), Some(&before_route));
+            assert_eq!(lock(&inner.routes_disk).get("held"), Some(&before_route));
+            assert_eq!(fs::read(&routes_path).unwrap(), before_bytes);
+            assert!(lock(&inner.overflow_recipients).contains("held"));
+            let queues = lock(&inner.dispatch_queues);
+            assert_eq!(queues.get("held").map(|q| q.route_generation), gen_before);
+            assert!(!queues.get("held").is_some_and(|q| q.worker_active));
+            drop(queues);
+            assert_eq!(
+                inner.store.list_wire_receipts(&first).unwrap()[0].status,
+                DeliveryStatus::Pending
+            );
         });
     }
 
@@ -13019,6 +13251,10 @@ mod tests {
                     "hydration_generation": G_LIVE,
                 }),
             );
+            let predecessor =
+                uuid::Uuid::parse_str("01950000-0000-7000-8000-000000000010").unwrap();
+            let successor = uuid::Uuid::parse_str("01950000-0000-7000-8000-000000000020").unwrap();
+            // Partial handback missing required Hub fields fails closed.
             put_runtime(
                 &registry,
                 &hosted_respawn_state_slug("codex:held"),
@@ -13026,6 +13262,33 @@ mod tests {
                     "handback": {
                         "generation": G_STALE,
                         "prior_generations": [G_PRIOR],
+                        "published": true,
+                    }
+                }),
+            );
+            let (partial_resp, _) =
+                inner.handle_local_request(gen_req(&registry, &existing, G_LIVE));
+            assert!(
+                matches!(&partial_resp, LocalResponse::Error { message }
+                    if message.contains("cannot verify hosted handback intent")),
+                "{partial_resp:?}"
+            );
+            assert_untouched();
+
+            put_runtime(
+                &registry,
+                &hosted_respawn_state_slug("codex:held"),
+                serde_json::json!({
+                    "handback": {
+                        "generation": G_STALE,
+                        "prior_generations": [G_PRIOR],
+                        "predecessor": predecessor,
+                        "successor": successor,
+                        "successor_route": VendorRoute::codex(successor.to_string(), None),
+                        "assignment": existing.id,
+                        "predecessor_route": VendorRoute::codex(predecessor.to_string(), None),
+                        "primary": routes_path,
+                        "fallback": null,
                         "published": true,
                     }
                 }),

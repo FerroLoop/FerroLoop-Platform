@@ -311,3 +311,201 @@ fn same_store_daemon_assignment_change_respects_shared_authority_guard() {
     let routes_after_move = std::fs::read_to_string(&env.routes_file).unwrap();
     assert!(routes_after_move.contains("t2"));
 }
+
+#[test]
+fn queued_replacement_refused_when_mismatched_daemon_arrives_during_wait() {
+    let env = WireAuthorityEnv::new();
+    let store_a = env.root.join("a.fls");
+    let store_b = env.root.join("b.fls");
+
+    // Seed `Fixture` in `old` on Store B.
+    let init = env
+        .fl(&store_b)
+        .args([
+            "wire",
+            "register",
+            "Fixture",
+            "--project",
+            "old",
+            "--role",
+            "assistant",
+            "--replace",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "initial register failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&init.stdout),
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    // Hold a shared authority guard on Store B so a queued replacement waits for exclusive lock.
+    let handle_b = fl_store::open_store(&store_b).unwrap();
+    let shared = RegistryAuthorityGuard::acquire(&handle_b, false).unwrap();
+
+    let mut queued = env
+        .fl(&store_b)
+        .env("CODEX_THREAD_ID", "thread-new")
+        .env(
+            "AGENT_HYDRATION_GENERATION",
+            "01a1eb3a-351b-7000-8000-8225f982f971",
+        )
+        .args([
+            "wire",
+            "register",
+            "Fixture",
+            "--project",
+            "new",
+            "--role",
+            "assistant",
+            "--replace",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Confirm the client is still waiting on Store B's authority lock before starting Store A's daemon.
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(
+        queued.try_wait().unwrap().is_none(),
+        "queued replacement exited before Store A daemon arrived"
+    );
+
+    let _daemon = env.spawn_daemon(&store_a);
+
+    // Control check: same-project registration against Store B fails against Store A's daemon.
+    let control = env
+        .fl(&store_b)
+        .env("CODEX_THREAD_ID", "thread-control")
+        .args([
+            "wire",
+            "register",
+            "Fixture",
+            "--project",
+            "old",
+            "--role",
+            "assistant",
+            "--replace",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !control.status.success(),
+        "control registration against mismatched daemon must fail"
+    );
+
+    // Release Store B's shared guard and verify the queued replacement rechecks daemon absence,
+    // routes through the newly arrived daemon with Store B's original identity, and is refused.
+    drop(shared);
+    let queued_out = queued.wait_with_output().unwrap();
+    assert!(
+        !queued_out.status.success(),
+        "queued replacement must be refused after Store A daemon arrives:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&queued_out.stdout),
+        String::from_utf8_lossy(&queued_out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&queued_out.stderr);
+    assert!(
+        stderr.contains("different workspace registry"),
+        "expected registry mismatch refusal, got: {stderr}"
+    );
+    assert!(
+        !env.routes_file.exists(),
+        "routes.json must stay absent after queued replacement refusal"
+    );
+    assert_eq!(
+        handle_b.agent_by_name("fixture").unwrap().unwrap().project,
+        "old",
+        "Store B assignment must remain `old`"
+    );
+    let reopened_a = fl_store::open_store(&store_a).unwrap();
+    assert!(
+        reopened_a.agent_by_name("fixture").unwrap().is_none(),
+        "Store A must remain untouched"
+    );
+}
+
+#[test]
+fn readonly_route_dir_aborts_before_store_mutation_for_both_standalone_and_daemon() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestoreDirMode(PathBuf);
+    impl Drop for RestoreDirMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    for mode in ["standalone", "daemon"] {
+        let mut env = WireAuthorityEnv::new();
+        let routes_dir = env.root.join("routes");
+        std::fs::create_dir_all(&routes_dir).unwrap();
+        std::fs::set_permissions(&routes_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        env.routes_file = routes_dir.join("table.json");
+        let db = env.root.join("workspace.fls");
+
+        let _daemon = (mode == "daemon").then(|| env.spawn_daemon(&db));
+
+        let init = env
+            .fl(&db)
+            .env("CODEX_THREAD_ID", "thread-old")
+            .args([
+                "wire",
+                "register",
+                "Fixture",
+                "--project",
+                "old",
+                "--role",
+                "assistant",
+                "--replace",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            init.status.success(),
+            "{mode}: initial register failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&init.stdout),
+            String::from_utf8_lossy(&init.stderr)
+        );
+        let before = std::fs::read(&env.routes_file).unwrap();
+
+        let _restore = RestoreDirMode(routes_dir.clone());
+        std::fs::set_permissions(&routes_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let failed = env
+            .fl(&db)
+            .env("CODEX_THREAD_ID", "thread-new")
+            .args([
+                "wire",
+                "register",
+                "Fixture",
+                "--project",
+                "new",
+                "--role",
+                "assistant",
+                "--replace",
+            ])
+            .output()
+            .unwrap();
+        drop(_restore);
+
+        assert!(
+            !failed.status.success(),
+            "{mode}: registration into read-only routes dir must fail:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&failed.stdout),
+            String::from_utf8_lossy(&failed.stderr)
+        );
+        assert_eq!(
+            std::fs::read(&env.routes_file).unwrap(),
+            before,
+            "{mode}: route file must remain unchanged (still pointing to thread-old)"
+        );
+        let reopened = fl_store::open_store(&db).unwrap();
+        assert_eq!(
+            reopened.agent_by_name("fixture").unwrap().unwrap().project,
+            "old",
+            "{mode}: store assignment must remain `old` when route save fails"
+        );
+    }
+}

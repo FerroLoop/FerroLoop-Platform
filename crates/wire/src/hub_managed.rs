@@ -32,6 +32,32 @@ struct HostedHandbackFence {
     generation: String,
     #[serde(default)]
     prior_generations: BTreeSet<String>,
+    #[allow(dead_code)]
+    predecessor: uuid::Uuid,
+    #[allow(dead_code)]
+    successor: uuid::Uuid,
+    #[allow(dead_code)]
+    successor_route: VendorRoute,
+    #[allow(dead_code)]
+    assignment: fl_core::AgentId,
+    #[allow(dead_code)]
+    predecessor_route: VendorRoute,
+    #[allow(dead_code)]
+    primary: std::path::PathBuf,
+    #[allow(dead_code)]
+    fallback: Option<std::path::PathBuf>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    prior_external_fallback: Option<crate::identity::RouteEntry>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    stop_boot_id: Option<uuid::Uuid>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    runtime_released: bool,
+    #[serde(default)]
+    #[allow(dead_code)]
+    published: bool,
 }
 
 impl HostedHandbackFence {
@@ -601,6 +627,9 @@ mod tests {
             }),
         );
         let handback_slug = hosted_respawn_state_slug("codex:ada");
+        let assignment = fl_core::AgentId(fl_core::ids::seq_iri(1));
+        let predecessor = uuid::Uuid::parse_str("01950000-0000-7000-8000-000000000010").unwrap();
+        let successor = uuid::Uuid::parse_str("01950000-0000-7000-8000-000000000020").unwrap();
         put(
             &store,
             &handback_slug,
@@ -608,6 +637,13 @@ mod tests {
                 "handback": {
                     "generation": G2,
                     "prior_generations": [G1],
+                    "predecessor": predecessor,
+                    "successor": successor,
+                    "successor_route": VendorRoute::codex(successor.to_string(), None),
+                    "assignment": assignment,
+                    "predecessor_route": VendorRoute::codex(predecessor.to_string(), None),
+                    "primary": "/tmp/routes.json",
+                    "fallback": null,
                     "published": true,
                 }
             }),
@@ -623,6 +659,24 @@ mod tests {
                 .contains("was handed back")
         );
         assert!(fence_hydration_register(&store, "ada", Some(G3)).is_ok());
+
+        // Partial handback missing required Hub fields fails closed.
+        put(
+            &store,
+            &handback_slug,
+            serde_json::json!({
+                "handback": {
+                    "generation": G2,
+                    "prior_generations": [G1],
+                    "published": true,
+                }
+            }),
+        );
+        assert!(
+            fence_hydration_register(&store, "ada", Some(G3))
+                .unwrap_err()
+                .contains("cannot verify hosted handback intent")
+        );
 
         // Malformed handback fails closed.
         put(
