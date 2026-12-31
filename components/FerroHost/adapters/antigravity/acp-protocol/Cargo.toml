@@ -1,0 +1,14 @@
+[package]
+name = "ferrohost-antigravity-acp-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Pure JSON-RPC 2.0 ACP protocol codec and deterministic turn tracker for Antigravity"
+
+[dependencies]
+ferrohost-contracts = { path = "../../../contracts" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

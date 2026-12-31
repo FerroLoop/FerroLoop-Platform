@@ -298,6 +298,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrohost-antigravity-acp-protocol"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "ferrohost-antigravity-attempt"
 version = "0.1.0"
 dependencies = [
