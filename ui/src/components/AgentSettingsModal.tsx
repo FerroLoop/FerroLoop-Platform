@@ -4,6 +4,7 @@ import { HubApiClient, HubApiError } from "../api/client";
 import { effectsRecord } from "../api/ruleSets";
 import { roleLabel, roleOptions, selectedRoleOptions, useRoles } from "../hooks/useRoles";
 import { useRuleSets } from "../hooks/useRuleSets";
+import { useVendorCatalog } from "../hooks/useVendors";
 import type { AreaRecord, HubAuthority, ProjectSummary, SessionQuotaUsage } from "../types/api";
 import { projectChoices } from "../hooks/useProjects";
 import {
@@ -38,6 +39,7 @@ import {
   buildCanonicalPermissionPolicy,
   compileUniversalPermissions,
   computeWorktreeBootstrapPreview,
+  isPendingLiveCatalog,
   permissionModeRules,
   resolvePermissionChangeClass,
   resolveVendorPermissionPreview,
@@ -796,10 +798,78 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
       : rawPropAdapter;
   const knownAdapter = resolveSessionVendor(chosenAdapter, rawSelectedModel);
   const effectiveAdapter = knownAdapter || chosenAdapter || null;
+  const isAgyVendor = isAntigravityAdapter(knownAdapter || effectiveAdapter);
+  const effectiveVendor = canonicalAdapter(effectiveAdapter ?? "");
+  const hasVendorCatalogClient =
+    typeof apiClient?.getVendorCatalog === "function" &&
+    typeof apiClient?.getBaseUrl === "function" &&
+    typeof apiClient?.getPrincipalKey === "function";
+  const hasSessionOrPropModels =
+    Boolean(fetchedSession?.availableModels && fetchedSession.availableModels.length > 0) ||
+    Boolean(availableModels && availableModels.length > 0);
+  const shouldFetchAgyCatalog =
+    isOpen &&
+    isAgyVendor &&
+    hasVendorCatalogClient &&
+    Boolean(effectiveVendor) &&
+    !hasSessionOrPropModels;
+  const agyVendorCatalog = useVendorCatalog(
+    shouldFetchAgyCatalog ? effectiveVendor : null,
+    hasVendorCatalogClient ? apiClient : undefined,
+  );
+  const agyPendingLiveCatalog = isPendingLiveCatalog(agyVendorCatalog.catalog);
+  const agyCatalogReloads = useRef<{ vendor: string; attempts: number }>({
+    vendor: "",
+    attempts: 0,
+  });
+  useEffect(() => {
+    if (!shouldFetchAgyCatalog) {
+      agyCatalogReloads.current = { vendor: "", attempts: 0 };
+      return;
+    }
+    if (agyCatalogReloads.current.vendor !== effectiveVendor) {
+      agyCatalogReloads.current = { vendor: effectiveVendor, attempts: 0 };
+    }
+    if (!agyPendingLiveCatalog) {
+      agyCatalogReloads.current.attempts = 0;
+      return;
+    }
+    if (
+      agyVendorCatalog.loading ||
+      agyVendorCatalog.refreshing ||
+      agyVendorCatalog.error ||
+      agyCatalogReloads.current.attempts >= 4
+    ) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      agyCatalogReloads.current.attempts += 1;
+      void agyVendorCatalog.reload();
+    }, 1_500);
+    return () => window.clearTimeout(timer);
+  }, [
+    shouldFetchAgyCatalog,
+    effectiveVendor,
+    agyPendingLiveCatalog,
+    agyVendorCatalog.loading,
+    agyVendorCatalog.refreshing,
+    agyVendorCatalog.error,
+    agyVendorCatalog.reload,
+  ]);
+  const liveAgyCatalogModels =
+    isAgyVendor &&
+    agyVendorCatalog.catalog &&
+    !agyPendingLiveCatalog &&
+    agyVendorCatalog.catalog.models_source.source !== "built_in" &&
+    agyVendorCatalog.catalog.models.length > 0
+      ? agyVendorCatalog.catalog.models.map((m) => m.id)
+      : null;
   const effectiveAvailableModels =
     fetchedSession?.availableModels && fetchedSession.availableModels.length > 0
       ? fetchedSession.availableModels
-      : availableModels;
+      : availableModels && availableModels.length > 0
+        ? availableModels
+        : liveAgyCatalogModels;
   const candidateModel = rawSelectedModel;
   const isStaleAntigravityModel =
     !isAntigravityAdapter(knownAdapter) &&
@@ -828,7 +898,6 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
       ? fetchedSession.adapter
       : requestSnapshotRef.current.adapter) ?? "",
   );
-  const effectiveVendor = canonicalAdapter(effectiveAdapter ?? "");
   const currentPoolKey = resolveQuotaPoolKey(effectiveAdapter, effectiveModel);
   const candidateQuotaUsage = (() => {
     const fetchedQuota = fetchedSession?.quotaUsage ?? null;

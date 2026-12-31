@@ -828,3 +828,28 @@ fn agy_xhigh_and_unsuffixed_models_preserve_native_ids_and_parse_settings_change
     assert_eq!(orch.model.as_deref(), Some("gemini-pro-orchestrator-neon"));
     assert_eq!(orch.thinking_level, None);
 }
+
+#[test]
+fn resolve_model_normalizes_dotted_display_names_against_config_when_catalog_is_empty() {
+    let config = parse_model_config(AGY_PENDING_CONFIG_FIXTURE).expect("config parses");
+    assert_eq!(
+        config.base_model_ids(),
+        strings(&[
+            "gemini-4-argon",
+            "claude-sonnet-5-5",
+            "claude-opus-5-5",
+            "gemini-3.8-flash",
+            "gpt-oss-120b",
+        ])
+    );
+
+    let info = resolve_model(&config, Some("Claude Sonnet 5.5 (High)"), &Vec::new);
+    assert_eq!(info.model.as_deref(), Some("claude-sonnet-5-5"));
+    assert_eq!(info.thinking_level.as_deref(), Some("high"));
+    assert_eq!(info.source, Some(ModelSource::Observed));
+    assert!(
+        info.available_models
+            .iter()
+            .any(|model| model == "claude-sonnet-5-5")
+    );
+}

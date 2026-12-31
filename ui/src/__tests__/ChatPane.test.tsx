@@ -2094,6 +2094,7 @@ describe("Resizable chat composer (Record 57 & Record 112)", () => {
       "claude · claude-opus-5-5 (unknown)",
     );
 
+    // Without live availableModels, never carry over Claude's model or fabricate gemini-4-argon.
     rerender(
       <ChatPane
         agentName="ferris"
@@ -2106,11 +2107,28 @@ describe("Resizable chat composer (Record 57 & Record 112)", () => {
     );
 
     expect(screen.getByTestId("chat-active-model-badge")).toHaveTextContent(
-      "antigravity · gemini-4-argon (unknown)",
+      "antigravity · default (unknown)",
+    );
+    const select = screen.getByTestId("session-model-select") as HTMLSelectElement;
+    expect(select.value).toBe("");
+
+    // Once live availableModels arrive, selectedModel resets to opts[0].
+    rerender(
+      <ChatPane
+        agentName="ferris"
+        agentDisplayName="Ferris"
+        adapter="antigravity"
+        model={null}
+        availableModels={["gemini-4-carbon", "gemini-helium"]}
+        turns={[]}
+        agentSettingsOpen={true}
+      />,
     );
 
-    const select = screen.getByTestId("session-model-select") as HTMLSelectElement;
-    expect(select.value).toBe("gemini-4-argon");
+    expect(screen.getByTestId("chat-active-model-badge")).toHaveTextContent(
+      "antigravity · gemini-4-carbon (unknown)",
+    );
+    expect(select.value).toBe("gemini-4-carbon");
   });
 
   it("renders docked since-last-prompt-bar with activity summary, expands step details, and scrolls to prompt turn on jump", () => {
