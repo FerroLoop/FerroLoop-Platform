@@ -1078,6 +1078,75 @@ impl QualificationFixture {
         format!("{ANTIGRAVITY_VENDOR}:{persona}")
     }
 
+    fn permission_is_pending(&self, hosted_id: &str, perm_id: &str) -> bool {
+        let perms = check(
+            self.owner_request("GET", &format!("{SESSIONS}/{hosted_id}/permissions"), None),
+            200,
+        );
+        perms["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["request"]["request_id"] == perm_id)
+    }
+
+    /// Execute a permission response deterministically in S6 (`WPER`):
+    /// hold the mock after it receives `W` until `GET /permissions` proves `acp-client` completed
+    /// `publish_after_full_line()` (`P`) and `after_write()` promoted `perm_id` out of
+    /// `tracked_permissions`, then release the mock and join the worker thread.
+    fn respond_permission_held_until_published(
+        &self,
+        session_uuid: &str,
+        hosted_id: &str,
+        perm_id: &str,
+        decision: &str,
+        expected_responses: usize,
+    ) -> Value {
+        self.update_control(json!({
+            "session_id": session_uuid,
+            "prompt_mode": "permission",
+            "hold_permission_reply": true,
+            "release_permission_reply": false,
+        }));
+
+        let release_control = json!({
+            "session_id": session_uuid,
+            "prompt_mode": "permission",
+            "hold_permission_reply": true,
+            "release_permission_reply": true,
+        });
+
+        let respond_state = self.state().clone();
+        let respond_path = format!("{SESSIONS}/{hosted_id}/permissions/{perm_id}/respond");
+        let decision_owned = decision.to_owned();
+        let mut release_guard = ReleasePermissionOnDrop::new(
+            self,
+            release_control.clone(),
+            std::thread::spawn(move || {
+                let req = HttpRequest::new("POST", &respond_path)
+                    .with_header("Authorization", format!("Bearer {OWNER_TOKEN}"))
+                    .with_json_body(&json!({"decision": decision_owned}));
+                handle_http_request(&respond_state, &req)
+            }),
+        );
+
+        wait_until(
+            Duration::from_secs(5),
+            &format!(
+                "mock receives {perm_id} reply and acp-client completes post-publish promotion"
+            ),
+            || {
+                let mock_received = self.mock_state()["permission_responses"]
+                    .as_array()
+                    .is_some_and(|arr| arr.len() >= expected_responses);
+                mock_received && !self.permission_is_pending(hosted_id, perm_id)
+            },
+        );
+
+        self.update_control(release_control);
+        check(release_guard.join(), 200)
+    }
+
     /// Simulate a full Hub daemon restart: tear down the live HubState & WireIngress (reaping
     /// the supervised ACP child), construct a brand-new HubState on the SAME persisted store &
     /// home, start fresh WireIngress, and invoke real boot reconciliation (`session/load`).
@@ -1100,6 +1169,50 @@ impl Drop for QualificationFixture {
         self.ingress.take();
         self.state.take();
         BINARY_OVERRIDES.lock().unwrap().remove(&self.cwd);
+    }
+}
+
+/// Drop guard that always releases a held mock permission reply and joins the background
+/// permission-respond thread before [`QualificationFixture`] drops its `TempDir`, even on panic.
+struct ReleasePermissionOnDrop {
+    control_file: PathBuf,
+    release_control: Value,
+    respond_thread: Option<std::thread::JoinHandle<HttpResponse>>,
+}
+
+impl ReleasePermissionOnDrop {
+    fn new(
+        fx: &QualificationFixture,
+        release_control: Value,
+        respond_thread: std::thread::JoinHandle<HttpResponse>,
+    ) -> Self {
+        Self {
+            control_file: fx.control_file.clone(),
+            release_control,
+            respond_thread: Some(respond_thread),
+        }
+    }
+
+    fn join(&mut self) -> HttpResponse {
+        self.respond_thread
+            .take()
+            .expect("permission respond thread already joined")
+            .join()
+            .expect("permission respond thread panicked")
+    }
+}
+
+impl Drop for ReleasePermissionOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.respond_thread.take() {
+            if let Ok(bytes) = serde_json::to_vec(&self.release_control) {
+                let tmp = self.control_file.with_extension("json.tmp");
+                if fs::write(&tmp, bytes).is_ok() {
+                    let _ = fs::rename(&tmp, &self.control_file);
+                }
+            }
+            let _ = handle.join();
+        }
     }
 }
 
@@ -1863,13 +1976,14 @@ fn acp_qualification_pending_permissions_allow_once_deny_no_escalation() {
 
     // Owner approves with allow_once -> mock receives ONLY opt-allow-once, completes tool & turn,
     // HTTP returns 200 confirmed, WS broadcasts acp.permission_resolved(confirmed) & acp.usage_updated.
-    let approved = check(
-        fx.owner_request(
-            "POST",
-            &respond_path,
-            Some(json!({"decision": "allow_once"})),
-        ),
-        200,
+    // Synchronize the mock's reply past `publish_after_full_line()` (`P`) so 2-vCPU scheduling
+    // jitter cannot race the reply into #779's fail-closed S5 (`WERP`) path.
+    let approved = fx.respond_permission_held_until_published(
+        session_uuid,
+        &hosted_id,
+        "perm-1",
+        "allow_once",
+        1,
     );
     assert_eq!(approved["outcome"], "confirmed");
 
@@ -1931,14 +2045,8 @@ fn acp_qualification_pending_permissions_allow_once_deny_no_escalation() {
             .any(|item| item["request"]["request_id"] == "perm-2")
     });
 
-    let denied = check(
-        fx.owner_request(
-            "POST",
-            &format!("{SESSIONS}/{hosted_id}/permissions/perm-2/respond"),
-            Some(json!({"decision": "deny"})),
-        ),
-        200,
-    );
+    let denied =
+        fx.respond_permission_held_until_published(session_uuid, &hosted_id, "perm-2", "deny", 2);
     assert_eq!(denied["outcome"], "confirmed");
 
     wait_until(
@@ -3175,55 +3283,38 @@ fn acp_qualification_assignment_change_blocked_during_live_control() {
         },
     );
 
-    // Ensure the mock permission reply is always released and the respond thread is joined
-    // before `fx` drops its TempDir, even if an assertion unwinds.
-    struct ReleasePermissionOnDrop {
-        control_file: PathBuf,
-        session_uuid: &'static str,
-        respond_thread: Option<std::thread::JoinHandle<HttpResponse>>,
-    }
-    impl Drop for ReleasePermissionOnDrop {
-        fn drop(&mut self) {
-            let payload = json!({
-                "session_id": self.session_uuid,
-                "prompt_mode": "normal",
-                "hold_permission_reply": true,
-                "release_permission_reply": true,
-            });
-            if let Ok(bytes) = serde_json::to_vec(&payload) {
-                let tmp = self.control_file.with_extension("json.tmp");
-                if fs::write(&tmp, bytes).is_ok() {
-                    let _ = fs::rename(&tmp, &self.control_file);
-                }
-            }
-            if let Some(handle) = self.respond_thread.take() {
-                let _ = handle.join();
-            }
-        }
-    }
-
     // 2. Spawn a thread responding to perm-1 (allow_once), acquiring with_owned_live_driver's
     //    shared RegistryAuthorityGuard and blocking inside AcpSession::respond awaiting mock
     //    confirmation. Declared AFTER `fx` so `release_guard` drops BEFORE `fx` deletes TempDir.
     let respond_state = fx.state().clone();
     let respond_path = format!("{SESSIONS}/{hosted_id}/permissions/perm-1/respond");
-    let mut release_guard = ReleasePermissionOnDrop {
-        control_file: fx.control_file.clone(),
-        session_uuid,
-        respond_thread: Some(std::thread::spawn(move || {
+    let mut release_guard = ReleasePermissionOnDrop::new(
+        &fx,
+        json!({
+            "session_id": session_uuid,
+            "prompt_mode": "normal",
+            "hold_permission_reply": true,
+            "release_permission_reply": true,
+        }),
+        std::thread::spawn(move || {
             let req = HttpRequest::new("POST", &respond_path)
                 .with_header("Authorization", format!("Bearer {OWNER_TOKEN}"))
                 .with_json_body(&json!({"decision": "allow_once"}));
             handle_http_request(&respond_state, &req)
-        })),
-    };
+        }),
+    );
 
-    // 3. Wait until the mock records receipt of the permission reply (proving the live control
-    //    is actively holding the shared RegistryAuthorityGuard).
+    // 3. Wait until the mock records receipt of the permission reply (`W`) AND `GET /permissions`
+    //    no longer lists `perm-1` (`acp-client` completed `publish_after_full_line()` `P` and
+    //    `after_write()` promotion), proving both that live control holds shared authority and
+    //    that releasing the mock later executes strictly in S6 (`WPER`).
     wait_until(
         Duration::from_secs(5),
-        "mock receives held permission reply while live control holds shared authority",
-        || fx.mock_state()["permission_reply_received"] == true,
+        "mock receives held permission reply and acp-client completes post-publish promotion",
+        || {
+            fx.mock_state()["permission_reply_received"] == true
+                && !fx.permission_is_pending(&hosted_id, "perm-1")
+        },
     );
 
     // 4. Invoke the real `fl` CLI binary (`CARGO_BIN_EXE_fl`) against the exact same store.
@@ -3319,10 +3410,7 @@ fn acp_qualification_assignment_change_blocked_during_live_control() {
         "hold_permission_reply": true,
         "release_permission_reply": true,
     }));
-    let respond_body = check(
-        release_guard.respond_thread.take().unwrap().join().unwrap(),
-        200,
-    );
+    let respond_body = check(release_guard.join(), 200);
     assert_eq!(respond_body["session_id"], hosted_id);
     assert_eq!(respond_body["permission_id"], "perm-1");
     assert_eq!(respond_body["outcome"], "confirmed");
