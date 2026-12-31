@@ -18,8 +18,12 @@ use crate::messages::{
     AcpPermissionRequest, AcpSessionUpdate, AcpSessionUpdateKind, AcpStopReason, AcpToolCallStatus,
     AcpTurnUsage, PromptResult, RpcId,
 };
+use crate::unique_json::is_valid_correlation_id;
 
-/// Upper bound on historical `message_id` and terminal `tool_call_id` entries retained per
+/// Upper bound on historical `message_id` entries retained per tracker so long-lived sessions
+/// stay bounded in memory.
+const MAX_PRIOR_MESSAGE_IDS: usize = 4096;
+/// Upper bound on historical terminal and permission-known `tool_call_id` entries retained per
 /// tracker so long-lived sessions stay bounded in memory.
 const MAX_TRACKED_HISTORICAL_IDS: usize = 4096;
 
@@ -43,17 +47,32 @@ impl BoundedIdSet {
         self.set.contains(id)
     }
 
-    fn insert(&mut self, id: String) {
+    /// Insert `id` into the bounded set, returning `true` when an older entry was evicted.
+    fn insert(&mut self, id: String) -> bool {
         if self.capacity == 0 || self.set.contains(&id) {
-            return;
+            return false;
         }
+        let mut evicted_any = false;
         while self.order.len() >= self.capacity {
             if let Some(evicted) = self.order.pop_front() {
                 self.set.remove(&evicted);
+                evicted_any = true;
             }
         }
         self.set.insert(id.clone());
         self.order.push_back(id);
+        evicted_any
+    }
+
+    fn remove(&mut self, id: &str) -> bool {
+        if self.set.remove(id) {
+            if let Some(pos) = self.order.iter().position(|entry| entry == id) {
+                self.order.remove(pos);
+            }
+            true
+        } else {
+            false
+        }
     }
 
     fn drain_in_order(&mut self) -> VecDeque<String> {
@@ -96,7 +115,9 @@ pub struct AcpTurnTracker {
     active_prompt: Option<ActivePrompt>,
     active_tools: BTreeMap<String, AcpToolCallStatus>,
     terminal_tools: BoundedIdSet,
+    known_permission_tools: BoundedIdSet,
     prior_message_ids: BoundedIdSet,
+    prior_message_history_truncated: bool,
     current_turn_message_ids: BoundedIdSet,
     pending_permissions: BTreeMap<RpcId, PendingAcpPermission>,
     unconfirmed_fence: Option<UnconfirmedDeliveryFence>,
@@ -113,8 +134,10 @@ impl AcpTurnTracker {
             active_prompt: None,
             active_tools: BTreeMap::new(),
             terminal_tools: BoundedIdSet::new(MAX_TRACKED_HISTORICAL_IDS),
-            prior_message_ids: BoundedIdSet::new(MAX_TRACKED_HISTORICAL_IDS),
-            current_turn_message_ids: BoundedIdSet::new(MAX_TRACKED_HISTORICAL_IDS),
+            known_permission_tools: BoundedIdSet::new(MAX_TRACKED_HISTORICAL_IDS),
+            prior_message_ids: BoundedIdSet::new(MAX_PRIOR_MESSAGE_IDS),
+            prior_message_history_truncated: false,
+            current_turn_message_ids: BoundedIdSet::new(MAX_PRIOR_MESSAGE_IDS),
             pending_permissions: BTreeMap::new(),
             unconfirmed_fence: None,
             awaiting_post_end_turn_tools: false,
@@ -173,13 +196,14 @@ impl AcpTurnTracker {
         for id in message_ids {
             let id_str = id.as_ref();
             if is_valid_correlation_id(id_str) {
-                self.prior_message_ids.insert(id_str.to_owned());
+                self.record_prior_message_id(id_str.to_owned());
             }
         }
     }
 
-    /// Seed prior `message_id`s and already-terminal `tool_call_id`s from a replay stream
-    /// belonging to this bound session (ignoring updates for other sessions).
+    /// Seed prior `message_id`s and replay tool lifecycle state (`active_tools` and
+    /// `terminal_tools`) in replay order from a replay stream belonging to this bound session
+    /// (ignoring updates for other sessions).
     pub fn seed_from_replay(&mut self, replayed_updates: &[AcpSessionUpdate]) {
         for update in replayed_updates {
             if update.session_id != self.session_id {
@@ -190,16 +214,34 @@ impl AcpTurnTracker {
                 .as_deref()
                 .filter(|id| is_valid_correlation_id(id))
             {
-                self.prior_message_ids.insert(msg_id.to_owned());
+                self.record_prior_message_id(msg_id.to_owned());
             }
             match &update.kind {
-                AcpSessionUpdateKind::ToolCall(tc) if !tc.status.is_active() => {
-                    self.mark_tool_terminal(tc.tool_call_id.clone());
+                AcpSessionUpdateKind::ToolCall(tc) => {
+                    if tc.status.is_active() {
+                        if !self.terminal_tools.contains(&tc.tool_call_id) {
+                            self.active_tools.insert(tc.tool_call_id.clone(), tc.status);
+                        }
+                    } else {
+                        self.mark_tool_terminal(tc.tool_call_id.clone());
+                    }
                 }
-                AcpSessionUpdateKind::ToolCallUpdate(tcu)
-                    if tcu.status.is_some_and(|s| !s.is_active()) =>
-                {
-                    self.mark_tool_terminal(tcu.tool_call_id.clone());
+                AcpSessionUpdateKind::ToolCallUpdate(tcu) => {
+                    if let Some(status) = tcu.status {
+                        if status.is_active() {
+                            let is_known_active = self.active_tools.contains_key(&tcu.tool_call_id)
+                                || self
+                                    .pending_permissions
+                                    .values()
+                                    .any(|p| p.tool_call_id == tcu.tool_call_id)
+                                || self.known_permission_tools.contains(&tcu.tool_call_id);
+                            if is_known_active && !self.terminal_tools.contains(&tcu.tool_call_id) {
+                                self.active_tools.insert(tcu.tool_call_id.clone(), status);
+                            }
+                        } else {
+                            self.mark_tool_terminal(tcu.tool_call_id.clone());
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -273,38 +315,70 @@ impl AcpTurnTracker {
         }
 
         // Capture server-assigned `messageId` for the active live prompt when causally
-        // consistent: never overwrite an already captured ID, never associate a mismatched
-        // `clientRequestId`, and never latch a `messageId` already seen in a prior turn.
+        // consistent: never overwrite an already captured ID, disprove any previously latched ID
+        // contradicted by a foreign `clientRequestId`, never latch a `messageId` already seen in
+        // a prior turn, and never latch an untagged `messageId` once prior history was evicted.
         if let Some(msg_id) = update
             .message_id
             .as_deref()
             .filter(|id| is_valid_correlation_id(id))
         {
+            if let Some(other_req) = update.client_request_id.as_deref()
+                && let Some(fence) = self.unconfirmed_fence.as_mut()
+                && fence.request_id != other_req
+                && fence.observed_turn_id.as_deref() == Some(msg_id)
+            {
+                fence.observed_turn_id = None;
+            }
+
+            let is_message_chunk = matches!(
+                update.kind,
+                AcpSessionUpdateKind::UserMessageChunk { .. }
+                    | AcpSessionUpdateKind::AgentMessageChunk { .. }
+                    | AcpSessionUpdateKind::AgentThoughtChunk { .. }
+            );
+            let mut record_as_prior = false;
             match self.active_prompt.as_mut() {
                 None => {
-                    self.prior_message_ids.insert(msg_id.to_owned());
+                    record_as_prior = true;
                 }
-                Some(active) => {
-                    let req_matches = update
-                        .client_request_id
-                        .as_deref()
-                        .is_none_or(|req| req == active.request_id);
-                    if !req_matches {
-                        self.prior_message_ids.insert(msg_id.to_owned());
-                    } else if !self.prior_message_ids.contains(msg_id) {
-                        self.current_turn_message_ids.insert(msg_id.to_owned());
-                        if active.observed_turn_id.is_none()
-                            && matches!(
-                                update.kind,
-                                AcpSessionUpdateKind::UserMessageChunk { .. }
-                                    | AcpSessionUpdateKind::AgentMessageChunk { .. }
-                                    | AcpSessionUpdateKind::AgentThoughtChunk { .. }
-                            )
-                        {
-                            active.observed_turn_id = Some(msg_id.to_owned());
+                Some(active) => match update.client_request_id.as_deref() {
+                    Some(other_req) if other_req != active.request_id => {
+                        if active.observed_turn_id.as_deref() == Some(msg_id) {
+                            active.observed_turn_id = None;
+                        }
+                        record_as_prior = true;
+                    }
+                    Some(_) => {
+                        // Server explicitly attributed `msg_id` to `active.request_id`.
+                        if !self.prior_message_ids.contains(msg_id) {
+                            if self.current_turn_message_ids.insert(msg_id.to_owned()) {
+                                self.prior_message_history_truncated = true;
+                            }
+                            if active.observed_turn_id.is_none() && is_message_chunk {
+                                active.observed_turn_id = Some(msg_id.to_owned());
+                            }
                         }
                     }
-                }
+                    None => {
+                        // Untagged chunk: freshness cannot be proved against evicted prior
+                        // history once `prior_message_history_truncated` is set.
+                        if !self.prior_message_ids.contains(msg_id) {
+                            if self.current_turn_message_ids.insert(msg_id.to_owned()) {
+                                self.prior_message_history_truncated = true;
+                            }
+                            if !self.prior_message_history_truncated
+                                && active.observed_turn_id.is_none()
+                                && is_message_chunk
+                            {
+                                active.observed_turn_id = Some(msg_id.to_owned());
+                            }
+                        }
+                    }
+                },
+            }
+            if record_as_prior {
+                self.record_prior_message_id(msg_id.to_owned());
             }
         }
 
@@ -325,7 +399,8 @@ impl AcpTurnTracker {
                             || self
                                 .pending_permissions
                                 .values()
-                                .any(|p| p.tool_call_id == tcu.tool_call_id);
+                                .any(|p| p.tool_call_id == tcu.tool_call_id)
+                            || self.known_permission_tools.contains(&tcu.tool_call_id);
                         if is_known_active && !self.terminal_tools.contains(&tcu.tool_call_id) {
                             self.active_tools.insert(tcu.tool_call_id.clone(), status);
                         }
@@ -357,6 +432,9 @@ impl AcpTurnTracker {
             )));
         }
         let tool_call_id = request.tool_call.tool_call_id.clone();
+        if !self.terminal_tools.contains(&tool_call_id) {
+            self.known_permission_tools.insert(tool_call_id.clone());
+        }
         self.pending_permissions.insert(
             rpc_id.clone(),
             PendingAcpPermission {
@@ -403,10 +481,15 @@ impl AcpTurnTracker {
 
         if result.stop_reason == AcpStopReason::Cancelled {
             for tool_call_id in std::mem::take(&mut self.active_tools).into_keys() {
+                self.known_permission_tools.remove(&tool_call_id);
                 self.terminal_tools.insert(tool_call_id);
             }
             for perm in std::mem::take(&mut self.pending_permissions).into_values() {
+                self.known_permission_tools.remove(&perm.tool_call_id);
                 self.terminal_tools.insert(perm.tool_call_id);
+            }
+            for tool_call_id in self.known_permission_tools.drain_in_order() {
+                self.terminal_tools.insert(tool_call_id);
             }
             self.awaiting_post_end_turn_tools = false;
         } else if !self.active_tools.is_empty() {
@@ -463,6 +546,14 @@ impl AcpTurnTracker {
                 existing.request_id
             )));
         }
+        if let Some(active) = &self.active_prompt
+            && active.request_id != request_id
+        {
+            return Err(AcpProtocolError::InvalidParams(format!(
+                "cannot record transport uncertainty for `{request_id}` while prompt `{}` is active",
+                active.request_id
+            )));
+        }
 
         let active_observed = self
             .active_prompt
@@ -508,7 +599,7 @@ impl AcpTurnTracker {
             .is_some_and(|fence| fence.request_id == request_id)
         {
             if let Some(id) = turn_id.as_deref().filter(|id| is_valid_correlation_id(id)) {
-                self.prior_message_ids.insert(id.to_owned());
+                self.record_prior_message_id(id.to_owned());
             }
             if let Some(fence) = self.unconfirmed_fence.take()
                 && let Some(id) = fence
@@ -516,15 +607,22 @@ impl AcpTurnTracker {
                     .as_deref()
                     .filter(|id| is_valid_correlation_id(id))
             {
-                self.prior_message_ids.insert(id.to_owned());
+                self.record_prior_message_id(id.to_owned());
             }
             return true;
         }
         false
     }
 
+    fn record_prior_message_id(&mut self, message_id: String) {
+        if self.prior_message_ids.insert(message_id) {
+            self.prior_message_history_truncated = true;
+        }
+    }
+
     fn mark_tool_terminal(&mut self, tool_call_id: String) {
         self.active_tools.remove(&tool_call_id);
+        self.known_permission_tools.remove(&tool_call_id);
         self.terminal_tools.insert(tool_call_id);
         if self.active_tools.is_empty() {
             self.awaiting_post_end_turn_tools = false;
@@ -533,9 +631,15 @@ impl AcpTurnTracker {
 
     fn retire_current_turn_message_ids(&mut self) {
         for id in self.current_turn_message_ids.drain_in_order() {
-            self.prior_message_ids.insert(id);
+            self.record_prior_message_id(id);
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplayMessageClaim<'a> {
+    Single(&'a str),
+    Conflicted,
 }
 
 /// Pure causal replay reconciliation for an unconfirmed `session/prompt` delivery.
@@ -571,19 +675,55 @@ pub fn reconcile_replay(
         };
     }
 
-    // Pre-scan ALL updates for `expected_session` for contradictions against
-    // `(request_id, observed_turn_id)`.
+    // Pre-scan ALL updates for `expected_session`:
+    // - Reject malformed correlation IDs defensively (even if constructed outside the decoder).
+    // - Track which `clientRequestId`s claim each `message_id`; any `message_id` claimed by >=2
+    //   distinct `clientRequestId`s is poisoned as `Conflicted`.
     // - Hard contradiction: any update carrying `observed_turn_id` with a different
     //   `clientRequestId` immediately fails closed to `OutcomeUnknown`.
     // - Request-side contradiction: on a multi-message turn the server may echo `request_id`
     //   across distinct user/thought/agent `message_id`s, so a different `message_id` on an
     //   update for `request_id` is only a contradiction when `request_id` carried at least one
     //   `message_id` on `expected_session` and never matched `observed_turn_id`.
-    let mut saw_req_with_any_msg_id = false;
-    let mut saw_req_matching_obs_id = false;
+    let mut claims_by_msg: BTreeMap<&str, ReplayMessageClaim<'_>> = BTreeMap::new();
+    let mut req_msg_ids: BTreeSet<&str> = BTreeSet::new();
     for update in replayed_updates {
         if update.session_id != *expected_session {
             continue;
+        }
+        if update
+            .message_id
+            .as_deref()
+            .is_some_and(|id| !is_valid_correlation_id(id))
+        {
+            return TurnDeliveryOutcome::OutcomeUnknown {
+                stage: "reconcile_replay".to_owned(),
+                message: "replayed session updates contain an invalid message_id".to_owned(),
+            };
+        }
+        if update
+            .client_request_id
+            .as_deref()
+            .is_some_and(|id| !is_valid_correlation_id(id))
+        {
+            return TurnDeliveryOutcome::OutcomeUnknown {
+                stage: "reconcile_replay".to_owned(),
+                message: "replayed session updates contain an invalid client_request_id".to_owned(),
+            };
+        }
+        if let (Some(msg_id), Some(echoed_req)) = (
+            update.message_id.as_deref(),
+            update.client_request_id.as_deref(),
+        ) {
+            claims_by_msg
+                .entry(msg_id)
+                .and_modify(|claim| match *claim {
+                    ReplayMessageClaim::Single(existing) if existing != echoed_req => {
+                        *claim = ReplayMessageClaim::Conflicted;
+                    }
+                    _ => {}
+                })
+                .or_insert(ReplayMessageClaim::Single(echoed_req));
         }
         if let Some(obs_id) = observed_turn_id
             && update.message_id.as_deref() == Some(obs_id)
@@ -599,12 +739,33 @@ pub fn reconcile_replay(
         if update.client_request_id.as_deref() == Some(request_id)
             && let Some(msg_id) = update.message_id.as_deref()
         {
-            saw_req_with_any_msg_id = true;
-            if observed_turn_id == Some(msg_id) {
-                saw_req_matching_obs_id = true;
-            }
+            req_msg_ids.insert(msg_id);
         }
     }
+
+    if req_msg_ids
+        .iter()
+        .any(|msg_id| claims_by_msg.get(msg_id) == Some(&ReplayMessageClaim::Conflicted))
+    {
+        return TurnDeliveryOutcome::OutcomeUnknown {
+            stage: "reconcile_replay".to_owned(),
+            message:
+                "replayed session updates contain conflicting clientRequestId claims for message_id"
+                    .to_owned(),
+        };
+    }
+    if let Some(obs_id) = observed_turn_id
+        && claims_by_msg.get(obs_id) == Some(&ReplayMessageClaim::Conflicted)
+    {
+        return TurnDeliveryOutcome::OutcomeUnknown {
+            stage: "reconcile_replay".to_owned(),
+            message: "replayed session updates contain conflicting clientRequestId claims for observed_turn_id"
+                .to_owned(),
+        };
+    }
+
+    let saw_req_with_any_msg_id = !req_msg_ids.is_empty();
+    let saw_req_matching_obs_id = observed_turn_id.is_some_and(|obs| req_msg_ids.contains(obs));
     if observed_turn_id.is_some() && saw_req_with_any_msg_id && !saw_req_matching_obs_id {
         return TurnDeliveryOutcome::OutcomeUnknown {
             stage: "reconcile_replay".to_owned(),
@@ -624,10 +785,7 @@ pub fn reconcile_replay(
         if update.client_request_id.as_deref() == Some(request_id) {
             leg1_matched = true;
             if leg1_turn_id.is_none() {
-                leg1_turn_id = update
-                    .message_id
-                    .clone()
-                    .filter(|id| is_valid_correlation_id(id));
+                leg1_turn_id = update.message_id.clone();
             }
         }
     }
@@ -672,10 +830,6 @@ fn validate_rpc_id(rpc_id: &RpcId) -> Result<(), AcpProtocolError> {
         ));
     }
     Ok(())
-}
-
-fn is_valid_correlation_id(id: &str) -> bool {
-    !id.is_empty() && id.trim() == id && !id.chars().any(char::is_control)
 }
 
 #[cfg(test)]
@@ -1178,13 +1332,35 @@ mod tests {
             );
         }
 
-        // Invalid observed_turn_id must immediately fail closed even when request_id matches.
+        // Invalid observed_turn_id must immediately fail closed even when request_id matches
+        // (both with and without a `message_id` on the echoed update).
         let echoed_chunk = vec![user_chunk(sid_a(), "hi", Some("msg-2"), Some("req-2"))];
+        let echoed_chunk_no_msg = vec![user_chunk(sid_a(), "hi", None, Some("req-2"))];
         for bad_obs in ["", "   ", " msg-2", "msg-2 ", "msg\n2", "msg\x1b2"] {
             assert!(
                 reconcile_replay(&sid_a(), "req-2", Some(bad_obs), &echoed_chunk)
                     .is_outcome_unknown(),
                 "expected OutcomeUnknown for invalid observed_turn_id {bad_obs:?}"
+            );
+            assert!(
+                reconcile_replay(&sid_a(), "req-2", Some(bad_obs), &echoed_chunk_no_msg)
+                    .is_outcome_unknown(),
+                "expected OutcomeUnknown for invalid observed_turn_id {bad_obs:?} without message_id"
+            );
+        }
+
+        // Defensively reject malformed correlation IDs inside replayed updates on expected_session.
+        for bad_id in ["", " ", " M ", "M\n", "M\x7f"] {
+            let bad_msg_replay = vec![user_chunk(sid_a(), "hi", Some(bad_id), Some("req-2"))];
+            assert!(
+                reconcile_replay(&sid_a(), "req-2", None, &bad_msg_replay).is_outcome_unknown(),
+                "expected OutcomeUnknown for malformed replay message_id {bad_id:?}"
+            );
+            let bad_req_replay = vec![user_chunk(sid_a(), "hi", Some("msg-2"), Some(bad_id))];
+            assert!(
+                reconcile_replay(&sid_a(), "req-2", Some("msg-2"), &bad_req_replay)
+                    .is_outcome_unknown(),
+                "expected OutcomeUnknown for malformed replay client_request_id {bad_id:?}"
             );
         }
 
@@ -1774,5 +1950,63 @@ mod tests {
             .unwrap();
         assert!(tracker.active_tools().is_empty());
         assert_eq!(tracker.readiness(true), AdapterReadiness::ReadyIdle);
+    }
+
+    #[test]
+    fn live_late_disproof_clears_fence_observed_turn_id_and_truncated_history_allows_tagged_latch()
+    {
+        // Foreign clientRequestId disproves an already-fenced observed_turn_id too.
+        let mut tracker = AcpTurnTracker::new(sid_a());
+        tracker
+            .begin_prompt(RpcId::Number(1), "req-a".into(), true)
+            .unwrap();
+        tracker
+            .on_session_update(&agent_chunk(sid_a(), "part", Some("msg-x"), None))
+            .unwrap();
+        tracker
+            .on_transport_uncertainty("req-a".into(), "disconnect".into())
+            .unwrap();
+        assert_eq!(
+            tracker
+                .unconfirmed_fence()
+                .unwrap()
+                .observed_turn_id
+                .as_deref(),
+            Some("msg-x")
+        );
+        tracker
+            .on_session_update(&agent_chunk(sid_a(), "part", Some("msg-x"), Some("req-b")))
+            .unwrap();
+        assert_eq!(tracker.unconfirmed_fence().unwrap().observed_turn_id, None);
+        assert!(tracker.has_prior_message_id("msg-x"));
+
+        // After prior history truncation, untagged chunks cannot latch, but explicit
+        // server-tagged chunks matching active.request_id still can.
+        let mut truncated = AcpTurnTracker::new(sid_a());
+        truncated.record_known_message_ids((0..=MAX_PRIOR_MESSAGE_IDS).map(|n| format!("m{n}")));
+        assert!(truncated.prior_message_history_truncated);
+        truncated
+            .begin_prompt(RpcId::Number(2), "req-a".into(), true)
+            .unwrap();
+        truncated
+            .on_session_update(&agent_chunk(sid_a(), "old", Some("m0"), None))
+            .unwrap();
+        assert_eq!(truncated.active_prompt().unwrap().observed_turn_id, None);
+        truncated
+            .on_session_update(&agent_chunk(
+                sid_a(),
+                "tagged",
+                Some("m-fresh"),
+                Some("req-a"),
+            ))
+            .unwrap();
+        assert_eq!(
+            truncated
+                .active_prompt()
+                .unwrap()
+                .observed_turn_id
+                .as_deref(),
+            Some("m-fresh")
+        );
     }
 }

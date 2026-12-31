@@ -313,42 +313,114 @@ fn parse_capabilities_from_init(
         }
     }
 
-    // `_meta.antigravity` may be carried under `agentCapabilities._meta` or at the top level
-    // of the `initialize` result. Check both without letting an unrelated or null
-    // `agentCapabilities._meta.antigravity` mask a non-null top-level `_meta.antigravity`.
-    let caps_agy = match caps_obj.and_then(|c| c.get("_meta")) {
-        Some(meta) => optional_object(Some(meta), "agentCapabilities._meta")?
-            .and_then(|m| m.get("antigravity"))
-            .filter(|v| !v.is_null()),
-        None => None,
-    };
-    let top_agy = match init_obj.get("_meta") {
-        Some(meta) => optional_object(Some(meta), "_meta")?
-            .and_then(|m| m.get("antigravity"))
-            .filter(|v| !v.is_null()),
-        None => None,
-    };
-    let agy_val = caps_agy.or(top_agy);
-    if let Some(agy) = optional_object(agy_val, "_meta.antigravity")? {
+    // `_meta.antigravity` may be carried under `agentCapabilities._meta`, at the top level of
+    // the `initialize` result, or split across both. Inspect both objects and merge/fallback per
+    // field while rejecting conflicting values if both specify the same field differently.
+    let caps_agy = optional_object(
+        match caps_obj.and_then(|c| c.get("_meta")) {
+            Some(meta) => optional_object(Some(meta), "agentCapabilities._meta")?
+                .and_then(|m| m.get("antigravity")),
+            None => None,
+        },
+        "agentCapabilities._meta.antigravity",
+    )?;
+    let top_agy = optional_object(
+        match init_obj.get("_meta") {
+            Some(meta) => optional_object(Some(meta), "_meta")?.and_then(|m| m.get("antigravity")),
+            None => None,
+        },
+        "_meta.antigravity",
+    )?;
+
+    if caps_agy.is_some() || top_agy.is_some() {
+        let caps_tier = caps_agy
+            .map(|a| parse_optional_presence_or_bool_cap(a.get("tier"), "_meta.antigravity.tier"))
+            .transpose()?
+            .flatten();
+        let top_tier = top_agy
+            .map(|a| parse_optional_presence_or_bool_cap(a.get("tier"), "_meta.antigravity.tier"))
+            .transpose()?
+            .flatten();
         caps.antigravity_tier =
-            parse_presence_or_bool_cap(agy.get("tier"), "_meta.antigravity.tier")?;
-        caps.antigravity_auto_review = parse_presence_or_bool_cap(
-            get_field_alias(agy, "autoReview", "auto_review")?,
+            merge_antigravity_cap(caps_tier, top_tier, "_meta.antigravity.tier")?;
+
+        let caps_auto_review = caps_agy
+            .map(|a| {
+                let val = get_field_alias(a, "autoReview", "auto_review")?;
+                parse_optional_presence_or_bool_cap(val, "_meta.antigravity.autoReview")
+            })
+            .transpose()?
+            .flatten();
+        let top_auto_review = top_agy
+            .map(|a| {
+                let val = get_field_alias(a, "autoReview", "auto_review")?;
+                parse_optional_presence_or_bool_cap(val, "_meta.antigravity.autoReview")
+            })
+            .transpose()?
+            .flatten();
+        caps.antigravity_auto_review = merge_antigravity_cap(
+            caps_auto_review,
+            top_auto_review,
             "_meta.antigravity.autoReview",
         )?;
-        caps.antigravity_turn_usage = parse_presence_or_bool_cap(
-            get_field_alias(agy, "turnUsage", "turn_usage")?,
+
+        let caps_turn_usage = caps_agy
+            .map(|a| {
+                let val = get_field_alias(a, "turnUsage", "turn_usage")?;
+                parse_optional_presence_or_bool_cap(val, "_meta.antigravity.turnUsage")
+            })
+            .transpose()?
+            .flatten();
+        let top_turn_usage = top_agy
+            .map(|a| {
+                let val = get_field_alias(a, "turnUsage", "turn_usage")?;
+                parse_optional_presence_or_bool_cap(val, "_meta.antigravity.turnUsage")
+            })
+            .transpose()?
+            .flatten();
+        caps.antigravity_turn_usage = merge_antigravity_cap(
+            caps_turn_usage,
+            top_turn_usage,
             "_meta.antigravity.turnUsage",
         )?;
-        if let Some(sp) = optional_object(
-            get_field_alias(agy, "systemPrompt", "system_prompt")?,
-            "_meta.antigravity.systemPrompt",
-        )? {
-            caps.antigravity_system_prompt_append = parse_presence_or_bool_cap(
-                sp.get("append"),
-                "_meta.antigravity.systemPrompt.append",
-            )?;
-        }
+
+        let caps_sp = caps_agy
+            .map(|a| {
+                let val = get_field_alias(a, "systemPrompt", "system_prompt")?;
+                optional_object(val, "_meta.antigravity.systemPrompt")
+            })
+            .transpose()?
+            .flatten();
+        let top_sp = top_agy
+            .map(|a| {
+                let val = get_field_alias(a, "systemPrompt", "system_prompt")?;
+                optional_object(val, "_meta.antigravity.systemPrompt")
+            })
+            .transpose()?
+            .flatten();
+        let caps_sp_append = caps_sp
+            .map(|sp| {
+                parse_optional_presence_or_bool_cap(
+                    sp.get("append"),
+                    "_meta.antigravity.systemPrompt.append",
+                )
+            })
+            .transpose()?
+            .flatten();
+        let top_sp_append = top_sp
+            .map(|sp| {
+                parse_optional_presence_or_bool_cap(
+                    sp.get("append"),
+                    "_meta.antigravity.systemPrompt.append",
+                )
+            })
+            .transpose()?
+            .flatten();
+        caps.antigravity_system_prompt_append = merge_antigravity_cap(
+            caps_sp_append,
+            top_sp_append,
+            "_meta.antigravity.systemPrompt.append",
+        )?;
     }
 
     Ok(caps)
@@ -412,13 +484,34 @@ fn parse_presence_or_bool_cap(
     val: Option<&Value>,
     field: &'static str,
 ) -> Result<bool, AcpProtocolError> {
+    Ok(parse_optional_presence_or_bool_cap(val, field)?.unwrap_or(false))
+}
+
+fn parse_optional_presence_or_bool_cap(
+    val: Option<&Value>,
+    field: &'static str,
+) -> Result<Option<bool>, AcpProtocolError> {
     match val {
-        None | Some(Value::Null) => Ok(false),
-        Some(Value::Bool(b)) => Ok(*b),
-        Some(Value::Object(_)) => Ok(true),
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(Value::Object(_)) => Ok(Some(true)),
         Some(_) => Err(AcpProtocolError::InvalidJsonRpc(format!(
             "`{field}` must be a boolean or capability object"
         ))),
+    }
+}
+
+fn merge_antigravity_cap(
+    caps_val: Option<bool>,
+    top_val: Option<bool>,
+    field: &'static str,
+) -> Result<bool, AcpProtocolError> {
+    match (caps_val, top_val) {
+        (Some(a), Some(b)) if a != b => Err(AcpProtocolError::InvalidJsonRpc(format!(
+            "conflicting `{field}` values between `agentCapabilities._meta.antigravity` and `_meta.antigravity`"
+        ))),
+        (Some(a), _) | (None, Some(a)) => Ok(a),
+        (None, None) => Ok(false),
     }
 }
 
@@ -729,5 +822,72 @@ mod tests {
             AcpOperationSupport::from_initialize(&init).status(AcpOperation::Usage),
             AcpOperationStatus::Supported
         );
+    }
+
+    #[test]
+    fn empty_or_partial_nested_antigravity_meta_merges_with_top_level_and_rejects_conflicts() {
+        // Empty nested `agentCapabilities._meta.antigravity` must not mask top-level fields.
+        let mut empty_nested = valid_init_json();
+        empty_nested["agentCapabilities"]["_meta"] = json!({ "antigravity": {} });
+        empty_nested["_meta"] = json!({
+            "antigravity": {
+                "tier": true,
+                "systemPrompt": { "append": true },
+                "autoReview": true,
+                "turnUsage": true
+            }
+        });
+        let init = InitializeResult::from_value(&empty_nested).unwrap();
+        assert!(init.capabilities.antigravity_tier);
+        assert!(init.capabilities.antigravity_system_prompt_append);
+        assert!(init.capabilities.antigravity_auto_review);
+        assert!(init.capabilities.antigravity_turn_usage);
+
+        // Partial nested + partial top-level merge cleanly per field (including nested
+        // `systemPrompt: {}` falling back to top-level `systemPrompt.append`).
+        let mut split = valid_init_json();
+        split["agentCapabilities"]["_meta"] = json!({
+            "antigravity": {
+                "tier": true,
+                "systemPrompt": {}
+            }
+        });
+        split["_meta"] = json!({
+            "antigravity": {
+                "autoReview": true,
+                "turnUsage": true,
+                "systemPrompt": { "append": true }
+            }
+        });
+        let split_init = InitializeResult::from_value(&split).unwrap();
+        assert!(split_init.capabilities.antigravity_tier);
+        assert!(split_init.capabilities.antigravity_system_prompt_append);
+        assert!(split_init.capabilities.antigravity_auto_review);
+        assert!(split_init.capabilities.antigravity_turn_usage);
+
+        // Conflicting values across nested and top-level `_meta.antigravity` must fail closed.
+        for (nested_agy, top_agy) in [
+            (json!({ "turnUsage": false }), json!({ "turnUsage": true })),
+            (json!({ "tier": true }), json!({ "tier": false })),
+            (
+                json!({ "autoReview": true }),
+                json!({ "auto_review": false }),
+            ),
+            (
+                json!({ "systemPrompt": { "append": true } }),
+                json!({ "system_prompt": { "append": false } }),
+            ),
+        ] {
+            let mut conflict = valid_init_json();
+            conflict["agentCapabilities"]["_meta"] = json!({ "antigravity": nested_agy });
+            conflict["_meta"] = json!({ "antigravity": top_agy });
+            assert!(
+                matches!(
+                    InitializeResult::from_value(&conflict),
+                    Err(AcpProtocolError::InvalidJsonRpc(_))
+                ),
+                "expected InvalidJsonRpc for conflicting _meta.antigravity"
+            );
+        }
     }
 }

@@ -94,10 +94,13 @@ impl AcpSessionConfig {
 
     /// Decode `model`, `thought_level`, and `mode` axes from an ACP `configOptions` array.
     ///
-    /// Axes omitted by the server (for example `thought_level` on an unsuffixed orchestrator
-    /// model) remain `None`.
+    /// Rejects duplicate wire `id`s, entries whose recognized `id` and recognized `category`
+    /// disagree (e.g. `id = "mode"` with `category = "model"`), and multiple entries mapping to
+    /// the same recognized axis. Axes omitted by the server (for example `thought_level` on an
+    /// unsuffixed orchestrator model) remain `None`.
     pub fn from_config_options(options: &[Value]) -> Result<Self, AcpProtocolError> {
         let mut config = Self::default();
+        let mut seen_ids = BTreeSet::new();
         for entry in options {
             let obj = entry.as_object().ok_or_else(|| {
                 AcpProtocolError::InvalidJsonRpc(
@@ -105,24 +108,41 @@ impl AcpSessionConfig {
                 )
             })?;
             let id = get_required_nonempty_str_alias(obj, "configOptions", "id", "id")?;
+            if !seen_ids.insert(id.clone()) {
+                return Err(AcpProtocolError::InvalidJsonRpc(format!(
+                    "duplicate `{id}` id in `configOptions`"
+                )));
+            }
             let category = get_optional_str_alias(obj, "category", "category", true)?;
 
-            let slot = match (id.as_str(), category.as_deref()) {
-                ("model", _) | (_, Some("model")) => Some(&mut config.model),
-                ("thought_level", _) | (_, Some("thought_level")) => {
-                    Some(&mut config.thought_level)
+            let id_axis = RecognizedConfigAxis::from_wire(&id);
+            let category_axis = category
+                .as_deref()
+                .and_then(RecognizedConfigAxis::from_wire);
+            let resolved_axis = match (id_axis, category_axis) {
+                (Some(a), Some(b)) if a != b => {
+                    return Err(AcpProtocolError::InvalidJsonRpc(format!(
+                        "conflicting `configOptions` id `{id}` and category `{}`",
+                        category.as_deref().unwrap_or_default()
+                    )));
                 }
-                ("mode", _) | (_, Some("mode")) => Some(&mut config.mode),
-                _ => None,
+                (Some(axis), _) | (None, Some(axis)) => Some(axis),
+                (None, None) => None,
             };
 
-            let Some(target) = slot else {
+            let Some(axis) = resolved_axis else {
                 // Unknown future config options are tolerated without failing decoding.
                 continue;
             };
+            let target = match axis {
+                RecognizedConfigAxis::Model => &mut config.model,
+                RecognizedConfigAxis::ThoughtLevel => &mut config.thought_level,
+                RecognizedConfigAxis::Mode => &mut config.mode,
+            };
             if target.is_some() {
                 return Err(AcpProtocolError::InvalidJsonRpc(format!(
-                    "duplicate `{id}` axis in `configOptions`"
+                    "duplicate `{}` axis in `configOptions`",
+                    axis.as_str()
                 )));
             }
 
@@ -306,6 +326,32 @@ impl AcpLaunchPosture {
             Self::Default => Some("default"),
             Self::AcceptEdits => Some("accept-edits"),
             Self::Bypass => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecognizedConfigAxis {
+    Model,
+    ThoughtLevel,
+    Mode,
+}
+
+impl RecognizedConfigAxis {
+    fn from_wire(raw: &str) -> Option<Self> {
+        match raw {
+            "model" => Some(Self::Model),
+            "thought_level" => Some(Self::ThoughtLevel),
+            "mode" => Some(Self::Mode),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::ThoughtLevel => "thought_level",
+            Self::Mode => "mode",
         }
     }
 }
@@ -617,7 +663,7 @@ mod tests {
                 {
                     "id": "mode",
                     "name": "Mode",
-                    "currentValue": "default",
+                    "currentValue": "plan",
                     "options": [
                         { "value": "plan", "name": "Plan" },
                         { "value": "default", "name": "Default" }
@@ -629,8 +675,43 @@ mod tests {
         )
         .unwrap();
 
+        // Model axis is replaced with the new model snapshot.
+        assert_eq!(
+            cfg.model.as_ref().unwrap().current_value,
+            "gemini-pro-orchestrator-neon"
+        );
+        cfg.validate_model("gemini-pro-orchestrator-neon").unwrap();
+        assert_eq!(
+            cfg.validate_model("gemini-4-carbon"),
+            Err(AcpProtocolError::UnsupportedConfigValue {
+                axis: "model",
+                value: "gemini-4-carbon".to_owned(),
+            })
+        );
+
+        // Mode axis is replaced with the new mode snapshot.
+        assert_eq!(cfg.mode.as_ref().unwrap().current_value, "plan");
+        cfg.validate_mode_transition("plan", false).unwrap();
+        cfg.validate_mode_transition("default", true).unwrap();
+        for removed_mode in ["accept-edits", "auto"] {
+            assert_eq!(
+                cfg.validate_mode_transition(removed_mode, true),
+                Err(AcpProtocolError::UnsupportedConfigValue {
+                    axis: "mode",
+                    value: removed_mode.to_owned(),
+                })
+            );
+        }
+
+        // Thought level is cleared while tier metadata is preserved.
         assert!(cfg.thought_level.is_none());
-        assert!(cfg.tier.is_some());
+        assert_eq!(
+            cfg.tier,
+            Some(AcpTierInfo {
+                id: "g1-ultra-tier".to_owned(),
+                name: "Google AI Ultra".to_owned(),
+            })
+        );
         for level in ["low", "medium", "high", "xhigh", ""] {
             assert_eq!(
                 cfg.validate_thought_level(level),
@@ -746,6 +827,81 @@ mod tests {
             AcpSessionConfig::from_value(&dup_opt),
             Err(AcpProtocolError::InvalidJsonRpc(_))
         ));
+
+        // Conflicting recognized id vs recognized category must be rejected.
+        for (id, category) in [
+            ("mode", "model"),
+            ("model", "mode"),
+            ("model", "thought_level"),
+            ("thought_level", "mode"),
+        ] {
+            let mixed = json!({
+                "configOptions": [
+                    {
+                        "id": id,
+                        "category": category,
+                        "currentValue": "default",
+                        "options": [{ "value": "default", "name": "Default" }]
+                    }
+                ]
+            });
+            assert!(
+                matches!(
+                    AcpSessionConfig::from_value(&mixed),
+                    Err(AcpProtocolError::InvalidJsonRpc(_))
+                ),
+                "expected InvalidJsonRpc for conflicting id={id} category={category}"
+            );
+        }
+
+        // Duplicate wire id across unknown extra options or distinct ids mapping to the same axis.
+        let dup_extra_id = json!({
+            "configOptions": [
+                { "id": "custom_flag", "currentValue": "a", "options": [] },
+                { "id": "custom_flag", "currentValue": "b", "options": [] }
+            ]
+        });
+        assert!(matches!(
+            AcpSessionConfig::from_value(&dup_extra_id),
+            Err(AcpProtocolError::InvalidJsonRpc(_))
+        ));
+
+        let dup_mapped_axis = json!({
+            "configOptions": [
+                { "id": "model", "currentValue": "a", "options": [{ "value": "a", "name": "A" }] },
+                {
+                    "id": "vendor_model",
+                    "category": "model",
+                    "currentValue": "b",
+                    "options": [{ "value": "b", "name": "B" }]
+                }
+            ]
+        });
+        assert!(matches!(
+            AcpSessionConfig::from_value(&dup_mapped_axis),
+            Err(AcpProtocolError::InvalidJsonRpc(_))
+        ));
+
+        // Legitimate vendor-specific id with a unique recognized category + extra options still works.
+        let vendor_axis = AcpSessionConfig::from_value(&json!({
+            "configOptions": [
+                {
+                    "id": "agy_model",
+                    "category": "model",
+                    "currentValue": "m1",
+                    "options": [{ "value": "m1", "name": "M1" }]
+                },
+                {
+                    "id": "vendor_extra",
+                    "category": "vendor_custom",
+                    "currentValue": "on",
+                    "options": [{ "value": "on", "name": "On" }]
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(vendor_axis.model.as_ref().unwrap().id, "agy_model");
+        vendor_axis.validate_model("m1").unwrap();
     }
 
     #[test]

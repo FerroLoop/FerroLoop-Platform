@@ -13,7 +13,7 @@ use crate::error::{AcpProtocolError, RpcErrorObject};
 use crate::identity::AcpSessionId;
 use crate::unique_json::{
     MAX_FRAME_BYTES, get_field_alias, get_optional_str_alias, get_required_nonempty_str_alias,
-    parse_unique_json_frame,
+    is_valid_correlation_id, parse_unique_json_frame,
 };
 
 /// JSON-RPC 2.0 request/response identifier.
@@ -455,7 +455,12 @@ pub fn encode_permission_selected(
     option_id: &str,
 ) -> Result<String, AcpProtocolError> {
     validate_rpc_id(&rpc_id)?;
-    validate_nonempty_param("option_id", option_id)?;
+    if !is_valid_correlation_id(option_id) {
+        return Err(AcpProtocolError::InvalidParams(
+            "`option_id` must be non-empty without surrounding whitespace or control characters"
+                .to_owned(),
+        ));
+    }
     serialize_frame(&json!({
         "jsonrpc": "2.0",
         "id": rpc_id.to_json_value(),
@@ -967,6 +972,12 @@ pub fn decode_permission_request(params: &Value) -> Result<AcpPermissionRequest,
             "optionId",
             "option_id",
         )?;
+        if !is_valid_correlation_id(&option_id) {
+            return Err(AcpProtocolError::InvalidJsonRpc(
+                "permission `optionId` must be non-empty without surrounding whitespace or control characters"
+                    .to_owned(),
+            ));
+        }
         if !seen_option_ids.insert(option_id.clone()) {
             return Err(AcpProtocolError::InvalidJsonRpc(format!(
                 "duplicate permission optionId `{option_id}`"
@@ -1023,7 +1034,7 @@ pub fn decode_session_update(params: &Value) -> Result<AcpSessionUpdate, AcpProt
         "session_update",
     )?;
 
-    let message_id = get_optional_str_alias(update_obj, "messageId", "message_id", true)?;
+    let message_id = get_optional_correlation_id_alias(update_obj, "messageId", "message_id")?;
     let top_req_id = extract_meta_client_request_id(obj)?;
     let nested_req_id = extract_meta_client_request_id(update_obj)?;
     let client_request_id = match (top_req_id, nested_req_id) {
@@ -1167,16 +1178,45 @@ pub fn decode_session_update(params: &Value) -> Result<AcpSessionUpdate, AcpProt
 // ---------------------------------------------------------------------------
 
 fn serialize_frame(value: &Value) -> Result<String, AcpProtocolError> {
-    let encoded = serde_json::to_string(value)
+    let raw = serde_json::to_string(value)
         .map_err(|err| AcpProtocolError::InvalidJson(err.to_string()))?;
-    if encoded.len() > MAX_FRAME_BYTES {
+    let encoded = escape_del_and_c1_controls(raw)?;
+    debug_assert!(!encoded.chars().any(|c| c.is_control() && c != '\t'));
+    Ok(encoded)
+}
+
+fn escape_del_and_c1_controls(raw: String) -> Result<String, AcpProtocolError> {
+    let mut needs_escape = false;
+    let mut final_bytes = 0usize;
+    for ch in raw.chars() {
+        if matches!(ch, '\u{007f}'..='\u{009f}') {
+            needs_escape = true;
+            final_bytes = final_bytes.saturating_add(6);
+        } else {
+            final_bytes = final_bytes.saturating_add(ch.len_utf8());
+        }
+    }
+    if final_bytes > MAX_FRAME_BYTES {
         return Err(AcpProtocolError::FrameTooLarge {
-            bytes: encoded.len(),
+            bytes: final_bytes,
             max_bytes: MAX_FRAME_BYTES,
         });
     }
-    debug_assert!(!encoded.contains('\n') && !encoded.contains('\r'));
-    Ok(encoded)
+    if !needs_escape {
+        return Ok(raw);
+    }
+
+    let mut out = String::with_capacity(final_bytes);
+    for ch in raw.chars() {
+        if matches!(ch, '\u{007f}'..='\u{009f}') {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "\\u{:04x}", ch as u32);
+        } else {
+            out.push(ch);
+        }
+    }
+    debug_assert_eq!(out.len(), final_bytes);
+    Ok(out)
 }
 
 fn validate_rpc_id(id: &RpcId) -> Result<(), AcpProtocolError> {
@@ -1217,6 +1257,20 @@ fn expect_object<'a>(
     })
 }
 
+fn get_optional_correlation_id_alias(
+    obj: &Map<String, Value>,
+    camel: &str,
+    snake: &str,
+) -> Result<Option<String>, AcpProtocolError> {
+    match get_optional_str_alias(obj, camel, snake, false)? {
+        None => Ok(None),
+        Some(id) if is_valid_correlation_id(&id) => Ok(Some(id)),
+        Some(_) => Err(AcpProtocolError::InvalidJsonRpc(format!(
+            "field `{camel}` must be non-empty without surrounding whitespace or control characters"
+        ))),
+    }
+}
+
 fn extract_meta_client_request_id(
     obj: &Map<String, Value>,
 ) -> Result<Option<String>, AcpProtocolError> {
@@ -1227,7 +1281,7 @@ fn extract_meta_client_request_id(
         return Ok(None);
     }
     let meta_obj = expect_object(meta, "_meta")?;
-    get_optional_str_alias(meta_obj, "clientRequestId", "client_request_id", true)
+    get_optional_correlation_id_alias(meta_obj, "clientRequestId", "client_request_id")
 }
 
 fn extract_content_chunk(
@@ -1859,6 +1913,115 @@ mod tests {
                 ]
             })),
             Err(AcpProtocolError::InvalidJsonRpc(_))
+        ));
+
+        // Malformed optionId rejected consistently by both decode_permission_request and
+        // encode_permission_selected.
+        for bad_opt_id in [
+            "",
+            "   ",
+            " allow",
+            "allow ",
+            "allow\n",
+            "allow\x7f",
+            "allow\u{0085}",
+        ] {
+            assert!(
+                decode_permission_request(&json!({
+                    "sessionId": SID,
+                    "toolCall": { "toolCallId": "tc-1" },
+                    "options": [
+                        { "optionId": bad_opt_id, "name": "Allow", "kind": "allow_once" }
+                    ]
+                }))
+                .is_err(),
+                "expected decode_permission_request error for optionId {bad_opt_id:?}"
+            );
+            assert!(
+                matches!(
+                    encode_permission_selected(RpcId::String("1".into()), bad_opt_id),
+                    Err(AcpProtocolError::InvalidParams(_))
+                ),
+                "expected InvalidParams for encode_permission_selected option_id {bad_opt_id:?}"
+            );
+        }
+
+        // Malformed correlation IDs on session/update must fail decoding instead of silently
+        // becoming None, while explicit null remains None.
+        for bad_corr in [
+            "",
+            " ",
+            " M ",
+            " M",
+            "M ",
+            "M\n",
+            "M\x1b",
+            "M\x7f",
+            "M\u{0085}",
+        ] {
+            assert!(
+                matches!(
+                    decode_session_update(&json!({
+                        "sessionId": SID,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "messageId": bad_corr
+                        }
+                    })),
+                    Err(AcpProtocolError::InvalidJsonRpc(_))
+                ),
+                "expected InvalidJsonRpc for messageId {bad_corr:?}"
+            );
+            assert!(
+                matches!(
+                    decode_session_update(&json!({
+                        "sessionId": SID,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "messageId": "M",
+                            "_meta": { "clientRequestId": bad_corr }
+                        }
+                    })),
+                    Err(AcpProtocolError::InvalidJsonRpc(_))
+                ),
+                "expected InvalidJsonRpc for clientRequestId {bad_corr:?}"
+            );
+        }
+        let null_corr = decode_session_update(&json!({
+            "sessionId": SID,
+            "_meta": { "clientRequestId": null },
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": null,
+                "_meta": { "clientRequestId": null }
+            }
+        }))
+        .unwrap();
+        assert_eq!(null_corr.message_id, None);
+        assert_eq!(null_corr.client_request_id, None);
+
+        // DEL and C1 control characters escape to \u00XX on outbound framing and round-trip
+        // through parse_unique_json_frame; MAX_FRAME_BYTES is enforced on the final escaped size.
+        let mut all_del_and_c1 = String::new();
+        for code in 0x7fu32..=0x9fu32 {
+            all_del_and_c1.push(char::from_u32(code).unwrap());
+        }
+        let encoded_ctrl =
+            encode_session_prompt(RpcId::Number(1), &sid(), &all_del_and_c1, None).unwrap();
+        assert!(encoded_ctrl.contains("\\u007f"));
+        assert!(encoded_ctrl.contains("\\u0085"));
+        assert!(encoded_ctrl.contains("\\u009f"));
+        let decoded_ctrl = parse_unique_json_frame(&encoded_ctrl).unwrap();
+        assert_eq!(decoded_ctrl["params"]["prompt"][0]["text"], all_del_and_c1);
+
+        // A payload whose raw JSON length fits within MAX_FRAME_BYTES but whose escaped DEL/C1
+        // serialization exceeds MAX_FRAME_BYTES MUST return FrameTooLarge.
+        let del_payload = "\u{007f}".repeat((MAX_FRAME_BYTES / 6) + 1);
+        assert!(del_payload.len() < MAX_FRAME_BYTES);
+        assert!(matches!(
+            encode_session_prompt(RpcId::Number(1), &sid(), &del_payload, None),
+            Err(AcpProtocolError::FrameTooLarge { bytes, max_bytes })
+                if bytes > MAX_FRAME_BYTES && max_bytes == MAX_FRAME_BYTES
         ));
     }
 }

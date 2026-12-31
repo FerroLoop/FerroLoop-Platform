@@ -80,6 +80,13 @@ pub(crate) fn get_field_alias<'a>(
     }
 }
 
+/// Validate a correlation identifier (`request_id`, `messageId`, `clientRequestId`,
+/// `optionId`, string JSON-RPC `id`): non-empty, no surrounding whitespace, and no control
+/// characters.
+pub(crate) fn is_valid_correlation_id(id: &str) -> bool {
+    !id.is_empty() && id.trim() == id && !id.chars().any(char::is_control)
+}
+
 /// Look up an optional string field under a camelCase/snake_case alias pair.
 ///
 /// Treats missing or `null` as `Ok(None)`, rejects non-string types, and treats empty or
