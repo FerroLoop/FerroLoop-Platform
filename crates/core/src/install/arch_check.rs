@@ -27,6 +27,7 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     "ferrohost_adapter_claude",
     CLAUDE_SESSION_MAINTENANCE_COMPONENT,
     CLAUDE_TERMINAL_COMPONENT,
+    "ferrohost_antigravity_acp_protocol",
     ANTIGRAVITY_CONNECT_RPC_COMPONENT,
     ANTIGRAVITY_MODEL_EVIDENCE_COMPONENT,
     "ferrohost_antigravity_permission_syntax",
