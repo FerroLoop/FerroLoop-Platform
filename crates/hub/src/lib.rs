@@ -1010,11 +1010,14 @@ impl PromptQueueState {
 
     fn has_room(&mut self, session_key: &str) -> bool {
         self.expire_refused_claude_drafts(Instant::now());
-        !self.session_full(session_key)
-            && self.queues.values().map(Vec::len).sum::<usize>()
-                + self.refused_claude_drafts.len()
-                + self.direct_park_reservations.len()
-                < MAX_HUB_QUEUED_PROMPTS
+        !self.session_full(session_key) && self.workspace_has_room()
+    }
+
+    fn workspace_has_room(&self) -> bool {
+        self.queues.values().map(Vec::len).sum::<usize>()
+            + self.refused_claude_drafts.len()
+            + self.direct_park_reservations.len()
+            < MAX_HUB_QUEUED_PROMPTS
     }
 
     /// After `has_room` refuses: true when retained refused drafts count toward the

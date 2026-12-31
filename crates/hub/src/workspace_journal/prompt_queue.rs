@@ -286,7 +286,12 @@ impl PromptQueueState {
                 QueuedDeliveryState::Refused => {}
             }
             let queue = self.queues.entry(item.session_id.clone()).or_default();
-            if queue.len() >= MAX_SESSION_QUEUED_PROMPTS {
+            if queue
+                .iter()
+                .filter(|older| older.same_queue_conversation(&item))
+                .count()
+                >= MAX_SESSION_QUEUED_PROMPTS
+            {
                 return Err(invalid());
             }
             queue.push(item);

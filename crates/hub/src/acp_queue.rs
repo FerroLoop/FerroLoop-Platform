@@ -1,14 +1,17 @@
 //! ACP and native sessions share the Hub queue journal. ACP rows pin a logical driver
 //! identity so an exact-session load can recover them without authorizing native delivery.
 
+use crate::acp_sessions::record_matches_driver;
+use crate::lifecycle::{self, STATUS_RUNNING};
 use crate::{
-    DirectPromptInput, DirectQueueRefusal, HubState, PromptQueueState, PromptSource,
-    QueuedDeliveryState, QueuedOperatorPrompt, stamp,
+    DirectPromptInput, DirectQueueRefusal, HubState, MAX_SESSION_QUEUED_PROMPTS, PromptQueueState,
+    PromptSource, QueuedDeliveryState, QueuedOperatorPrompt, stamp,
 };
 use fl_core::vendor_adapter::{
     AdapterIdentityBinding, AdapterReadiness, InteractiveSessionDriver, TurnDeliveryOutcome,
     TurnRequest,
 };
+use fl_store::registry_authority::RegistryAuthorityGuard;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
@@ -95,6 +98,21 @@ impl AcpQueueBinding {
     }
 }
 
+impl QueuedOperatorPrompt {
+    pub(crate) fn acp_same_conversation(&self, session_id: &str, native_id: &str) -> bool {
+        self.acp_binding
+            .as_ref()
+            .is_some_and(|pin| pin.host_session == session_id && pin.vendor_session_id == native_id)
+    }
+
+    pub(crate) fn same_queue_conversation(&self, other: &Self) -> bool {
+        match &other.acp_binding {
+            Some(pin) => self.acp_same_conversation(&pin.host_session, &pin.vendor_session_id),
+            None => self.acp_binding.is_none(),
+        }
+    }
+}
+
 impl HubState {
     /// Operator and Wire admissions use the same mutex, sequence and checkpoint. A duplicate
     /// Wire ID is acknowledged only when the journal still owns its durable image.
@@ -143,9 +161,20 @@ impl HubState {
                 return Err(DirectQueueRefusal::Unavailable);
             }
         }
-        if !queues.has_room(session_id) {
+        queues.expire_refused_claude_drafts(std::time::Instant::now());
+        let conversation_full = queues.queues.get(session_id).is_some_and(|queue| {
+            queue
+                .iter()
+                .filter(|item| {
+                    item.acp_same_conversation(&pin.host_session, &pin.vendor_session_id)
+                })
+                .count()
+                >= MAX_SESSION_QUEUED_PROMPTS
+        });
+        if conversation_full || !queues.workspace_has_room() {
             return Err(DirectQueueRefusal::Full {
-                refused_drafts_hold_room: queues.refused_drafts_hold_room(session_id),
+                refused_drafts_hold_room: !conversation_full
+                    && !queues.refused_claude_drafts.is_empty(),
             });
         }
         if !input.fits_queue() {
@@ -184,40 +213,46 @@ impl HubState {
             .queues
             .get(session_id)
             .is_some_and(|queue| queue.iter().any(|item| item.acp_binding.is_some()));
-        let recently_reconciled = queues
-            .queue_head(session_id)
-            .and_then(|item| item.unconfirmed_since)
-            .is_some_and(|time| time.elapsed() < RECONCILE_INTERVAL);
         drop(queues);
         let Some(driver) = self.acp_driver(session_id) else {
             return has_acp_item;
         };
-        if !recently_reconciled && let Some(claim) = self.claim_acp_queue_head(session_id) {
+        if let Some(claim) = self.claim_acp_queue_head(session_id, &driver.binding(), true) {
             let _ = std::thread::Builder::new()
                 .name("hub-acp-queue".into())
-                .spawn(move || {
-                    claim.run(driver.as_ref(), || {
-                        claim
-                            .state
-                            .acp_driver(&claim.item.session_id)
-                            .is_some_and(|current| Arc::ptr_eq(&current, &driver))
-                    });
-                });
+                .spawn(move || claim.run_protected(driver));
         }
         true
     }
 
-    fn claim_acp_queue_head(&self, session_id: &str) -> Option<AcpDrainClaim> {
+    fn claim_acp_queue_head(
+        &self,
+        session_id: &str,
+        binding: &AdapterIdentityBinding,
+        throttle_reconcile: bool,
+    ) -> Option<AcpDrainClaim> {
         let mut queues = self.prompt_queues.lock().ok()?;
         if !queues.queue_available() || queues.active_queue_sends.contains(session_id) {
             return None;
         }
-        let item = queues.queue_head(session_id)?.clone();
-        if item.acp_binding.is_none()
+        let native_id = binding.vendor_session_id.as_deref()?;
+        // Rows visible under the same hosted ID can belong to previous conversations.
+        // An older row for this native ID still fences a different binding generation.
+        let item = queues
+            .queues
+            .get(session_id)?
+            .iter()
+            .find(|item| item.acp_same_conversation(session_id, native_id))?
+            .clone();
+        if !item.acp_binding.as_ref()?.matches(binding)
             || !matches!(
                 item.delivery_state,
                 QueuedDeliveryState::Pending | QueuedDeliveryState::Unconfirmed
             )
+            || (throttle_reconcile
+                && item
+                    .unconfirmed_since
+                    .is_some_and(|time| time.elapsed() < RECONCILE_INTERVAL))
         {
             return None;
         }
@@ -235,6 +270,35 @@ struct AcpDrainClaim {
 }
 
 impl AcpDrainClaim {
+    fn run_protected(&self, driver: Arc<dyn InteractiveSessionDriver>) {
+        let Some(_authority) = self.dispatch_authority(driver.as_ref()) else {
+            return;
+        };
+        self.run(driver.as_ref(), || {
+            self.state
+                .acp_driver(&self.item.session_id)
+                .is_some_and(|current| Arc::ptr_eq(&current, &driver))
+        });
+    }
+
+    fn dispatch_authority(
+        &self,
+        driver: &dyn InteractiveSessionDriver,
+    ) -> Option<RegistryAuthorityGuard> {
+        let store = self.state.try_open_lifecycle_store().ok()?;
+        let authority = RegistryAuthorityGuard::acquire(&store, false).ok()?;
+        let record = lifecycle::get_hosted_session_by_id(&*store, &self.item.session_id).ok()??;
+        if !record.hosted
+            || record.status != STATUS_RUNNING
+            || !record_matches_driver(&record, driver)
+        {
+            return None;
+        }
+        lifecycle::ensure_acp_assignment(&*store, &record).ok()?;
+        // Keep the assignment stable while the driver runs without keeping the Store open.
+        Some(authority)
+    }
+
     fn run(&self, driver: &dyn InteractiveSessionDriver, is_current: impl Fn() -> bool) {
         let binding = driver.binding();
         let Some(pin) = &self.item.acp_binding else {
@@ -317,8 +381,8 @@ impl AcpDrainClaim {
         queues
             .queues
             .get_mut(&self.item.session_id)?
-            .first_mut()
-            .filter(|head| head.id == self.item.id)
+            .iter_mut()
+            .find(|head| head.id == self.item.id)
     }
 
     fn settle(&self, outcome: TurnDeliveryOutcome) {
@@ -329,18 +393,18 @@ impl AcpDrainClaim {
         let Some(queue) = queues.queues.get_mut(&item.session_id) else {
             return;
         };
-        let Some(head) = queue.first_mut().filter(|head| head.id == item.id) else {
+        let Some(position) = queue.iter().position(|head| head.id == item.id) else {
             return;
         };
-        let original = head.clone();
+        let original = queue[position].clone();
         let unknown = outcome.is_outcome_unknown();
         if unknown {
-            mark_unknown(head);
+            mark_unknown(&mut queue[position]);
             if original.delivery_state == QueuedDeliveryState::Unconfirmed {
                 return;
             }
         } else {
-            queue.remove(0);
+            queue.remove(position);
         }
         let remaining = queue.clone();
         if !queues.checkpoint() {
@@ -348,9 +412,9 @@ impl AcpDrainClaim {
             mark_unknown(&mut original);
             let queue = queues.queues.entry(item.session_id.clone()).or_default();
             if unknown {
-                queue[0] = original;
+                queue[position] = original;
             } else {
-                queue.insert(0, original);
+                queue.insert(position, original);
             }
             return;
         }

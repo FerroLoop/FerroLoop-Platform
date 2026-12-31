@@ -1,5 +1,7 @@
 use super::*;
 use crate::HubServerConfig;
+use crate::lifecycle::{Caller, DecommissionMode, SpinUpRequest};
+use fl_core::store::AgentRegistry;
 use fl_core::vendor_adapter::{
     Adapter, InteractiveOperationCapability, InteractiveOperationSupport,
     InteractivePendingPermission, InteractiveSessionConfig, InteractiveUsageSnapshot,
@@ -9,7 +11,7 @@ use fl_core::vendor_adapter::{
 use std::sync::{Barrier, Mutex};
 use tempfile::TempDir;
 
-const HOSTED_ID: &str = "test:queue";
+const HOSTED_ID: &str = "claude:queue";
 const WIRE_ID: &str = "urn:uuid:da59a05b-1750-4078-b7d4-36d6627ccbea";
 
 fn hub(dir: &TempDir) -> HubState {
@@ -31,7 +33,7 @@ fn input(body: &str) -> DirectPromptInput {
         queue_target: None,
         claude_terminal: false,
         claude_binding: None,
-        intended_vendor: Some("test".into()),
+        intended_vendor: Some("claude".into()),
         intended_codex_thread_id: None,
         codex_registration: None,
         persona: Some("queue".into()),
@@ -50,6 +52,18 @@ fn unknown() -> TurnDeliveryOutcome {
     TurnDeliveryOutcome::OutcomeUnknown {
         stage: "delivery".into(),
         message: "acknowledgement lost".into(),
+    }
+}
+
+fn operation_support() -> InteractiveOperationSupport {
+    use InteractiveOperationCapability::Unsupported;
+    InteractiveOperationSupport {
+        approvals: Unsupported,
+        interrupt: Unsupported,
+        reset: Unsupported,
+        compact: Unsupported,
+        thread_identity: Unsupported,
+        usage: Unsupported,
     }
 }
 
@@ -76,7 +90,7 @@ impl FakeDriver {
     }
 
     fn drain_step(&self, hub: &HubState) {
-        if let Some(claim) = hub.claim_acp_queue_head(HOSTED_ID) {
+        if let Some(claim) = hub.claim_acp_queue_head(HOSTED_ID, &self.binding, false) {
             claim.run(self, || true);
         }
     }
@@ -84,7 +98,7 @@ impl FakeDriver {
 
 impl Adapter for FakeDriver {
     fn vendor_id(&self) -> &'static str {
-        "test"
+        "claude"
     }
 }
 
@@ -185,19 +199,11 @@ impl InteractiveSessionDriver for FakeDriver {
     }
 
     fn operation_support(&self) -> InteractiveOperationSupport {
-        use InteractiveOperationCapability::Unsupported;
-        InteractiveOperationSupport {
-            approvals: Unsupported,
-            interrupt: Unsupported,
-            reset: Unsupported,
-            compact: Unsupported,
-            thread_identity: Unsupported,
-            usage: Unsupported,
-        }
+        operation_support()
     }
 
     fn close_session(&self, _: Duration) -> Result<(), VendorAdapterError> {
-        unreachable!("the FIFO does not close drivers")
+        Ok(())
     }
 }
 
@@ -290,9 +296,19 @@ fn uncertainty_fences_the_fifo_across_restart_and_never_retries_a_turn() {
 
     let restarted = self::hub(&dir);
     let successor = FakeDriver::new(binding(6), accepted());
+    let (successor_prompt, _) = restarted
+        .enqueue_bound_acp_prompt(HOSTED_ID, &successor.binding, input("successor"), None)
+        .ok()
+        .flatten()
+        .expect("successor prompt was admitted");
     successor.drain_step(&restarted);
     assert!(successor.reconciliations.lock().unwrap().is_empty());
     assert!(successor.deliveries.lock().unwrap().is_empty());
+    assert!(
+        restarted
+            .remove_queued_prompt(HOSTED_ID, &successor_prompt.id)
+            .is_some()
+    );
     let wrong_conversation = FakeDriver::new(
         binding(5).with_vendor_session_id("different-conversation"),
         accepted(),
@@ -354,4 +370,242 @@ fn recovered_sending_claim_is_reconciled_without_redispatch() {
     );
     assert!(driver.deliveries.lock().unwrap().is_empty());
     assert!(restarted.session_queue(HOSTED_ID).is_empty());
+}
+
+#[derive(Debug, Default)]
+struct FakeFactory(Mutex<Vec<Arc<FakeDriver>>>);
+
+impl Adapter for FakeFactory {
+    fn vendor_id(&self) -> &'static str {
+        "claude"
+    }
+}
+
+impl fl_core::vendor_adapter::InteractiveSessionFactory for FakeFactory {
+    fn launch(
+        &self,
+        request: &fl_core::vendor_adapter::InteractiveLaunchRequest,
+        _: Duration,
+    ) -> Result<Arc<dyn InteractiveSessionDriver>, VendorAdapterError> {
+        let mut launches = self.0.lock().unwrap();
+        let binding = request
+            .binding
+            .clone()
+            .with_vendor_session_id(format!("native-{}", launches.len()));
+        let outcome = if launches.is_empty() {
+            unknown()
+        } else {
+            accepted()
+        };
+        let driver = Arc::new(FakeDriver::new(binding, outcome));
+        launches.push(driver.clone());
+        Ok(driver)
+    }
+
+    fn resume(
+        &self,
+        _: &fl_core::vendor_adapter::InteractiveResumeRequest,
+        _: Duration,
+    ) -> Result<Arc<dyn InteractiveSessionDriver>, VendorAdapterError> {
+        unreachable!("the test creates two distinct conversations")
+    }
+
+    fn operation_support(&self) -> InteractiveOperationSupport {
+        operation_support()
+    }
+}
+
+fn drain_scheduled(hub: &HubState) {
+    assert!(hub.schedule_acp_queue_drain(HOSTED_ID));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while hub
+        .prompt_queues
+        .lock()
+        .unwrap()
+        .active_queue_sends
+        .contains(HOSTED_ID)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "ACP drain did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+struct HostedQueueFixture {
+    _dir: TempDir,
+    hub: HubState,
+    factory: Arc<FakeFactory>,
+    request: SpinUpRequest,
+}
+
+impl HostedQueueFixture {
+    fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        let hub = hub(&dir);
+        hub.set_acp_wire_socket(Some(dir.path().join("hub-acp.sock")));
+        let factory = Arc::new(FakeFactory::default());
+        hub.acp_sessions.registry.register(factory.clone());
+        crate::settings::update(
+            dir.path(),
+            serde_json::from_value(json!({"acp_opt_in": true})).unwrap(),
+        )
+        .unwrap();
+        let request = SpinUpRequest {
+            session_protocol: fl_core::SessionProtocolKind::AcpV1Stdio,
+            persona: "queue".into(),
+            project: "test-project".into(),
+            role: "assistant".into(),
+            vendor: "claude".into(),
+            cwd: Some(dir.path().canonicalize().unwrap().to_str().unwrap().into()),
+            ..SpinUpRequest::default()
+        };
+        Self {
+            _dir: dir,
+            hub,
+            factory,
+            request,
+        }
+    }
+
+    fn start(&self) -> Arc<FakeDriver> {
+        lifecycle::spin_up_acp_http(
+            &self.hub,
+            &crate::api::lifecycle_env(&self.hub),
+            &self.request,
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap();
+        self.factory.0.lock().unwrap().last().unwrap().clone()
+    }
+
+    fn decommission(&self, mode: DecommissionMode) {
+        let record =
+            lifecycle::get_hosted_session_by_id(&*self.hub.open_store().unwrap(), HOSTED_ID)
+                .unwrap()
+                .unwrap();
+        lifecycle::decommission_acp_http(
+            &self.hub,
+            &crate::api::lifecycle_env(&self.hub),
+            &record,
+            mode,
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap();
+    }
+
+    fn enqueue(&self, driver: &FakeDriver, body: &str, wire_id: Option<&str>) {
+        assert!(matches!(
+            self.hub
+                .enqueue_acp_prompt(HOSTED_ID, &driver.binding, input(body), wire_id),
+            Ok(Some(_))
+        ));
+    }
+}
+
+#[test]
+fn pending_head_cannot_dispatch_after_decommission_prepare() {
+    let fixture = HostedQueueFixture::new();
+    let driver = fixture.start();
+    *driver.readiness.lock().unwrap() = AdapterReadiness::Busy;
+    fixture.enqueue(&driver, "pending", None);
+    drain_scheduled(&fixture.hub);
+    fixture.decommission(DecommissionMode::Prepare);
+    *driver.readiness.lock().unwrap() = AdapterReadiness::ReadyIdle;
+    drain_scheduled(&fixture.hub);
+    assert!(driver.deliveries.lock().unwrap().is_empty());
+    assert_eq!(
+        fixture.hub.session_queue(HOSTED_ID)[0].delivery_state,
+        QueuedDeliveryState::Pending,
+    );
+}
+
+#[test]
+fn pending_head_cannot_dispatch_after_the_same_agent_id_reacquires_the_persona() {
+    use fl_core::agent::RegisterAgentArgs;
+
+    let fixture = HostedQueueFixture::new();
+    let driver = fixture.start();
+    *driver.readiness.lock().unwrap() = AdapterReadiness::Busy;
+    fixture.enqueue(&driver, "pending", None);
+    drain_scheduled(&fixture.hub);
+    {
+        let store = fixture.hub.open_store().unwrap();
+        let agent = store.agent_by_name("queue").unwrap().unwrap();
+        store
+            .retire_agent(&agent.id, agent.updated_at.clone(), "owner")
+            .unwrap();
+        let renewed = store
+            .register_agent(RegisterAgentArgs {
+                display_name: agent.display_name,
+                email: Some(agent.email),
+                project: agent.project,
+                role: agent.role,
+                extra_areas: agent.extra_areas,
+                create_area: false,
+                replace: true,
+                at: agent.updated_at,
+                by: "owner".into(),
+            })
+            .unwrap();
+        assert_eq!(renewed.id, agent.id);
+    }
+    *driver.readiness.lock().unwrap() = AdapterReadiness::ReadyIdle;
+    drain_scheduled(&fixture.hub);
+    assert!(driver.deliveries.lock().unwrap().is_empty());
+    assert_eq!(
+        fixture.hub.session_queue(HOSTED_ID)[0].delivery_state,
+        QueuedDeliveryState::Pending,
+    );
+}
+
+#[test]
+fn decommission_fences_admitted_work_and_a_new_conversation_drains_its_own_fifo() {
+    let fixture = HostedQueueFixture::new();
+    let hub = &fixture.hub;
+    let original = fixture.start();
+    *original.readiness.lock().unwrap() = AdapterReadiness::Busy;
+    fixture.enqueue(&original, "unknown", Some(WIRE_ID));
+    fixture.enqueue(&original, "pending", None);
+    drain_scheduled(hub);
+    assert!(original.deliveries.lock().unwrap().is_empty());
+    *original.readiness.lock().unwrap() = AdapterReadiness::ReadyIdle;
+    drain_scheduled(hub);
+    assert_eq!(original.deliveries.lock().unwrap().len(), 1);
+    {
+        // Make reconciliation eligible now so Prepare's durable fence, rather than
+        // the process-local backoff, prevents the original driver's second call.
+        let mut queue = hub.prompt_queues.lock().unwrap();
+        queue.queues.get_mut(HOSTED_ID).unwrap()[0].unconfirmed_since = None;
+    }
+    fixture.decommission(DecommissionMode::Prepare);
+    drain_scheduled(hub);
+    assert!(original.reconciliations.lock().unwrap().is_empty());
+    assert_eq!(hub.session_queue(HOSTED_ID).len(), 2);
+    fixture.decommission(DecommissionMode::Teardown);
+    let successor = fixture.start();
+    assert!(matches!(
+        hub.enqueue_acp_prompt(
+            HOSTED_ID,
+            &successor.binding,
+            input("repeat"),
+            Some(WIRE_ID)
+        ),
+        Ok(None)
+    ));
+    fixture.enqueue(&successor, "current", None);
+    drain_scheduled(hub);
+    assert_eq!(successor.deliveries.lock().unwrap()[0].1, "current");
+    assert_eq!(original.deliveries.lock().unwrap().len(), 1);
+    assert!(successor.reconciliations.lock().unwrap().is_empty());
+    let historical = hub.session_queue(HOSTED_ID);
+    assert_eq!(historical.len(), 2);
+    assert_eq!(
+        historical[0].delivery_state,
+        QueuedDeliveryState::Unconfirmed
+    );
+    assert_eq!(historical[1].delivery_state, QueuedDeliveryState::Pending);
 }
