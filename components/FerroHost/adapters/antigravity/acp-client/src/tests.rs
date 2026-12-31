@@ -6940,6 +6940,122 @@ mod newline {
             Ok(())
         }
     }
+    #[test]
+    fn jarvis_already_seen_frame_temporarily_hidden_must_not_confirm() {
+        struct Visible {
+            inner: Box<dyn std::io::BufRead + Send>,
+            lines: usize,
+            release_writer: std::sync::mpsc::Sender<()>,
+            written: std::sync::mpsc::Receiver<()>,
+            checked: bool,
+        }
+        impl std::io::Read for Visible {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                let mut src = std::io::BufRead::fill_buf(self)?;
+                let n = std::io::Read::read(&mut src, b)?;
+                std::io::BufRead::consume(self, n);
+                Ok(n)
+            }
+        }
+        impl std::io::BufRead for Visible {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                if self.lines == 5 && !self.checked {
+                    self.checked = true;
+                    self.release_writer.send(()).unwrap();
+                    self.written.recv_timeout(TIMEOUT).unwrap();
+                }
+                let b = self.inner.fill_buf()?;
+                if self.lines == 3 {
+                    assert_eq!(b.iter().filter(|x| **x == b'\n').count(), 4);
+                    assert!(
+                        b.windows(b"tool_call_update".len())
+                            .any(|w| w == b"tool_call_update")
+                    );
+                }
+                if self.lines == 4 {
+                    return Ok(&b[..=b.iter().position(|c| *c == b'\n').unwrap()]);
+                }
+                Ok(b)
+            }
+            fn consume(&mut self, n: usize) {
+                self.lines += self.inner.fill_buf().unwrap()[..n]
+                    .iter()
+                    .filter(|x| **x == b'\n')
+                    .count();
+                self.inner.consume(n);
+            }
+        }
+
+        let (entered, stalled) = std::sync::mpsc::channel();
+        let (release_writer, release) = std::sync::mpsc::channel();
+        let (published, written) = std::sync::mpsc::channel();
+        let (mut transport, server) = spawn_fake_server(move |s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+            s.expect_method("session/prompt");
+            s.send_permission_request(
+                json!("P"),
+                TEST_SESSION_ID,
+                "T",
+                standard_permission_options(),
+            );
+            stalled.recv_timeout(TIMEOUT).unwrap();
+            let wrap = |v: serde_json::Value| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {"sessionId": TEST_SESSION_ID, "update": v}
+                })
+            };
+            let info = wrap(json!({"sessionUpdate": "usage_update", "used": 101, "size": 1000}));
+            let event = wrap(
+                json!({"sessionUpdate": "tool_call_update", "toolCallId": "T", "status": "in_progress"}),
+            );
+            s.send_burst(&[info.clone(), info.clone(), event, info]);
+            assert_eq!(s.read_frame().unwrap()["id"], "P");
+            published.send(()).unwrap();
+            while s.read_frame().is_some() {}
+        });
+        transport.reader = Box::new(Visible {
+            inner: transport.reader,
+            lines: 0,
+            checked: false,
+            release_writer,
+            written,
+        });
+        transport.writer = Box::new(R4DelayTerminator {
+            inner: transport.writer,
+            waiting_for_lf: false,
+            after: false,
+            entered,
+            release,
+        });
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+        let _h = session
+            .start_turn(TurnRequest::new(session.binding(), "R").unwrap(), "x")
+            .unwrap();
+        let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+        let response = PendingPermission::new(req.clone())
+            .unwrap()
+            .decide(&req, PermissionDecision::AllowOnce)
+            .unwrap();
+        let result = session.respond(response, Duration::from_millis(450));
+        let rec = server.recorder.clone();
+        drop(session);
+        server.join();
+        assert_eq!(rec.permission_responses().len(), 1);
+        assert!(
+            result.is_outcome_unknown(),
+            "pre-LF event, no later evidence, got {result:?}"
+        );
+    }
     fn r4_terminator(deny: bool, end: bool, after: bool) {
         let (entered, rx) = std::sync::mpsc::channel();
         let (tx, release) = std::sync::mpsc::channel();
@@ -10910,6 +11026,34 @@ fn jarvis_rollover_case(n: usize) {
     }
     rx.recv_timeout(TIMEOUT).unwrap();
     let pending = session.pending_interactive_permissions();
+    assert!(
+        pending.is_empty(),
+        "even the 4097th distinct key must be refused"
+    );
+    {
+        let state = session.conn.state.0.lock().unwrap();
+        assert!(state.protocol_integrity_fence);
+        assert_eq!(state.seen_public_permission_keys.len(), 4096);
+        assert!(
+            state
+                .seen_public_permission_keys
+                .contains(&("one-turn".to_string(), "req-0".to_string()))
+        );
+        assert!(
+            state
+                .seen_public_permission_keys
+                .contains(&("one-turn".to_string(), "req-4095".to_string()))
+        );
+        assert!(
+            state
+                .tracker
+                .as_ref()
+                .unwrap()
+                .pending_permissions()
+                .is_empty()
+        );
+        assert!(state.tracked_permissions.is_empty());
+    }
     let next = pending
         .iter()
         .map(|p| p.tool_call_id.clone())

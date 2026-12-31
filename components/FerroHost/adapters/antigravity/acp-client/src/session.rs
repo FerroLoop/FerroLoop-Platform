@@ -1867,8 +1867,9 @@ impl Drop for SessionOpenGuard<'_> {
 }
 
 /// Tracks the first observable post-`inner.fill_buf()` `permission_publish_seq` load for newly
-/// exposed bytes, preserving original byte-run sequences for already-buffered prefixes (including
-/// growing-buffer `BufRead` implementations).
+/// exposed bytes, preserving original byte-run sequences for already-observed unread bytes across
+/// growing or temporarily shrinking `BufRead::fill_buf()` views (only `consume()` / `read()`
+/// drain tracked runs).
 ///
 /// Unresolved blocking `std::io::BufRead` limitation (`#3B` / `acp-receive-ordering`): if
 /// `inner.fill_buf()` returns a pre-LF frame and the reader thread is preempted before loading
@@ -1924,21 +1925,6 @@ impl<'a> PublishSeqReader<'a> {
         }
         (drained, first_seq)
     }
-
-    fn trim_back(buffered_runs: &mut VecDeque<(usize, u64)>, mut amt: usize) {
-        while amt > 0 {
-            let Some((run_len, _)) = buffered_runs.back_mut() else {
-                break;
-            };
-            if amt < *run_len {
-                *run_len -= amt;
-                amt = 0;
-            } else {
-                amt -= *run_len;
-                buffered_runs.pop_back();
-            }
-        }
-    }
 }
 
 impl io::Read for PublishSeqReader<'_> {
@@ -1962,8 +1948,8 @@ impl io::Read for PublishSeqReader<'_> {
 impl io::BufRead for PublishSeqReader<'_> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         let buf = self.inner.fill_buf()?;
-        let total_tracked: usize = self.buffered_runs.iter().map(|(len, _)| *len).sum();
         if !buf.is_empty() {
+            let total_tracked: usize = self.buffered_runs.iter().map(|(len, _)| *len).sum();
             if buf.len() > total_tracked {
                 let extra = buf.len() - total_tracked;
                 let seq = self.publish_seq.load(Ordering::Acquire);
@@ -1975,16 +1961,12 @@ impl io::BufRead for PublishSeqReader<'_> {
                 } else {
                     self.buffered_runs.push_back((extra, seq));
                 }
-            } else if buf.len() < total_tracked {
-                Self::trim_back(&mut self.buffered_runs, total_tracked - buf.len());
             }
             let front_seq = self
                 .buffered_runs
                 .front()
                 .map_or(self.last_observed_seq, |(_, seq)| *seq);
             self.line_first_fill_seq.get_or_insert(front_seq);
-        } else {
-            self.buffered_runs.clear();
         }
         Ok(buf)
     }
@@ -4452,5 +4434,60 @@ mod tests {
             Some("c")
         );
         assert_eq!(reader.finish_line_seq(), 1);
+    }
+
+    #[test]
+    fn jarvis_unread_run_visibility_changes() {
+        struct VarReader(usize);
+        impl io::Read for VarReader {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                unreachable!()
+            }
+        }
+        impl io::BufRead for VarReader {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                let end = if self.0 == 2 { 4 } else { 8 };
+                Ok(&b"a\nb\nc\nd\n"[self.0..end])
+            }
+            fn consume(&mut self, n: usize) {
+                self.0 += n;
+            }
+        }
+
+        let seq = AtomicU64::new(0);
+        let mut inner = VarReader(0);
+        let mut reader = PublishSeqReader::new(&mut inner, &seq);
+        let mut stamped = Vec::new();
+        for name in ["a", "b", "c", "d"] {
+            if name == "c" {
+                seq.store(1, Ordering::Release);
+            }
+            reader.begin_line();
+            assert_eq!(
+                read_acp_frame_line(&mut reader).unwrap().as_deref(),
+                Some(name)
+            );
+            stamped.push(reader.finish_line_seq());
+        }
+        assert_eq!(
+            stamped,
+            [0, 0, 0, 0],
+            "all bytes previously observed before publication"
+        );
+    }
+
+    #[test]
+    fn jarvis_rejected_capacity() {
+        let mut s = SessionState::new();
+        for i in 0..4096 {
+            s.record_rejected_permission_id(&format!("P{i}"));
+        }
+        assert!(!s.all_permission_ids_fenced);
+        s.record_rejected_permission_id("P0");
+        assert!(!s.all_permission_ids_fenced);
+        s.record_rejected_permission_id("P4096");
+        assert!(s.all_permission_ids_fenced);
+        assert_eq!(s.rejected_permission_request_ids.len(), 4096);
+        assert!(s.rejected_permission_request_ids.contains("P0"));
     }
 }
