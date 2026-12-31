@@ -1554,6 +1554,21 @@ impl HubState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         session_actions::apply_model_overrides(&mut sessions, &mut guard);
+        drop(guard);
+        let agy_vendor = ferrohost_antigravity_route_evidence::VENDOR_ID;
+        if sessions
+            .iter()
+            .any(|s| s.adapter == agy_vendor && s.available_models.is_empty())
+        {
+            let live_models = self.vendor_catalogs.cached_model_ids(agy_vendor);
+            if !live_models.is_empty() {
+                for session in &mut sessions {
+                    if session.adapter == agy_vendor && session.available_models.is_empty() {
+                        session.available_models = live_models.clone();
+                    }
+                }
+            }
+        }
         sessions
     }
 
@@ -11603,6 +11618,67 @@ mod tests {
         // With no override a flagged model still shows.
         let shown = state.with_model_overrides(poll("default-model", true));
         assert_eq!(shown[0].model.as_deref(), Some("default-model"));
+    }
+
+    #[test]
+    fn offline_antigravity_session_uses_live_cached_catalog_models_never_built_in() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let offline_session = || {
+            vec![discovery::DiscoveredSessionSummary {
+                id: "agy-offline".to_string(),
+                source: "route".to_string(),
+                adapter: "antigravity".to_string(),
+                persona: Some("Ada".to_string()),
+                hosted_launch: None,
+                status: "active".to_string(),
+                updated_at: None,
+                cwd: None,
+                record_id: None,
+                transcript_path: None,
+                quota_usage: None,
+                model: None,
+                thinking_level: None,
+                available_models: Vec::new(),
+                context_usage: None,
+                execution_mode: None,
+                model_is_default: false,
+            }]
+        };
+        // Cold cache or built-in-only cache must leave offline available_models empty.
+        assert!(
+            state.with_model_overrides(offline_session())[0]
+                .available_models
+                .is_empty()
+        );
+        state.vendor_catalogs.seed(
+            "antigravity",
+            crate::effort_check::test_catalog(&[("gemini-4-argon", &["medium"])]),
+            crate::vendors_api::At::now(),
+        );
+        assert!(
+            state.with_model_overrides(offline_session())[0]
+                .available_models
+                .is_empty()
+        );
+
+        // Once a live Antigravity catalog is cached, offline sessions expose those live models.
+        let mut live_catalog = crate::effort_check::test_catalog(&[
+            ("gemini-4-carbon", &["low", "medium", "high"]),
+            ("gemini-helium", &["low", "medium", "high", "xhigh"]),
+        ]);
+        live_catalog.models_source = fl_core::vendor_adapter::Provenance {
+            source: fl_core::vendor_adapter::CatalogSource::Live,
+            observed_at: Some(std::time::SystemTime::now()),
+            max_age: Some(Duration::from_secs(900)),
+        };
+        state
+            .vendor_catalogs
+            .seed("antigravity", live_catalog, crate::vendors_api::At::now());
+        assert_eq!(
+            state.with_model_overrides(offline_session())[0].available_models,
+            vec!["gemini-4-carbon".to_string(), "gemini-helium".to_string()]
+        );
     }
 
     #[test]

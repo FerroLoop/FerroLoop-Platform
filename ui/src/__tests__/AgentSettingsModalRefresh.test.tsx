@@ -478,14 +478,21 @@ describe("AgentSettingsModal trusts the session adapter over the model id", () =
     );
     expect(badge()).toHaveTextContent(`antigravity · ${model}`);
     const options = modelSelectOptions();
-    expect(options).toContain("gemini-4-argon");
+    expect(options).toEqual([model]);
+    expect(options).not.toContain("gemini-4-argon");
     expect(options).not.toContain("claude-haiku-4-5");
     expect(options).not.toContain("gpt-5.4");
   });
 
   it("takes an antigravity adapter that only the session list reports", async () => {
     const getSessions = vi.fn().mockResolvedValue({
-      sessions: [session({ adapter: "antigravity", model: "claude-opus-5-5" })],
+      sessions: [
+        session({
+          adapter: "antigravity",
+          model: "claude-opus-5-5",
+          available_models: ["gemini-4-carbon", "claude-opus-5-5"],
+        }),
+      ],
     });
     render(
       <AgentSettingsModal
@@ -497,7 +504,7 @@ describe("AgentSettingsModal trusts the session adapter over the model id", () =
       />,
     );
     await waitFor(() => expect(badge()).toHaveTextContent("antigravity · claude-opus-5-5"));
-    expect(modelSelectOptions()).toContain("gemini-4-argon");
+    expect(modelSelectOptions()).toEqual(["gemini-4-carbon", "claude-opus-5-5"]);
   });
 
   it.each([
@@ -519,10 +526,11 @@ describe("vendor resolution outside the modal", () => {
     expect(resolveSessionVendor(null, "mystery")).toBe("");
   });
 
-  it("offers the Antigravity model list for Antigravity sessions holding Claude or GPT-OSS ids", () => {
+  it("keeps Antigravity sessions off other vendors' lists without fabricating stale built-ins", () => {
     for (const model of ["claude-sonnet-5-5", "claude-opus-5-5", "gpt-oss-120b-high"]) {
       const options = getVendorModelOptions("antigravity", model);
-      expect(options).toContain("gemini-4-argon");
+      expect(options).toEqual([model]);
+      expect(options).not.toContain("gemini-4-argon");
       expect(options).not.toContain("claude-haiku-4-5");
     }
     expect(getVendorModelOptions("", "claude-sonnet-5-5")).toContain("claude-haiku-4-5");
@@ -544,7 +552,8 @@ describe("vendor resolution outside the modal", () => {
         />,
       );
       expect(badge()).toHaveTextContent(`antigravity · ${model}`);
-      expect(modelSelectOptions()).toContain("gemini-4-argon");
+      expect(modelSelectOptions()).toEqual([model]);
+      expect(modelSelectOptions()).not.toContain("gemini-4-argon");
       expect(modelSelectOptions()).not.toContain("claude-haiku-4-5");
       unmount();
     }
@@ -567,11 +576,188 @@ describe("resolveSessionVendor adapter precedence", () => {
   });
 
   it("offers the options of the known adapter, not of a conflicting model id", () => {
-    expect(getVendorModelOptions("antigravity", "claude-sonnet-5-5")).toContain("gemini-4-argon");
+    expect(
+      getVendorModelOptions("antigravity", "claude-sonnet-5-5", [
+        "gemini-4-carbon",
+        "claude-sonnet-5-5",
+      ]),
+    ).toEqual(["gemini-4-carbon", "claude-sonnet-5-5"]);
+    expect(getVendorModelOptions("antigravity", "claude-sonnet-5-5")).toEqual([
+      "claude-sonnet-5-5",
+    ]);
     expect(getVendorModelOptions("antigravity", "claude-sonnet-5-5")).not.toContain("claude-haiku-4-5");
     expect(getVendorModelOptions("claude", "gpt-oss-120b")).toContain("claude-haiku-4-5");
     expect(getVendorModelOptions("claude", "gpt-oss-120b")).not.toContain("gemini-4-argon");
     expect(getVendorModelOptions("unknown", "claude-sonnet-5-5")).toContain("claude-haiku-4-5");
     expect(getVendorModelOptions("", "claude-sonnet-5-5")).toContain("claude-haiku-4-5");
+  });
+});
+
+describe("Antigravity vendor settings never fabricate stale built-in models (antigravity-stale-picker-argon)", () => {
+  it("returns no fabricated gemini-4-argon when Antigravity has no live availableModels", () => {
+    expect(getVendorModelOptions("antigravity")).toEqual([]);
+    expect(getVendorModelOptions("agy")).toEqual([]);
+    expect(getVendorModelOptions("antigravity", "claude-sonnet-5-5")).toEqual([
+      "claude-sonnet-5-5",
+    ]);
+  });
+
+  it("populates Antigravity AgentSettingsModal from live vendor catalog when session available_models is empty", async () => {
+    const getSessions = vi.fn().mockResolvedValue({
+      sessions: [
+        session({
+          adapter: "antigravity",
+          model: "gemini-4-carbon",
+          thinking_level: "high",
+          available_models: [],
+        }),
+      ],
+    });
+    const getVendorCatalog = vi.fn().mockResolvedValue({
+      vendor: "antigravity",
+      models: [
+        {
+          id: "gemini-4-carbon",
+          label: "Gemini Carbon",
+          is_default: false,
+          efforts: [
+            { id: "low", label: "Low" },
+            { id: "medium", label: "Medium" },
+            { id: "high", label: "High" },
+          ],
+          default_effort: "medium",
+          effort_required: true,
+          context_window: null,
+          selectable_windows: [],
+        },
+        {
+          id: "gemini-helium",
+          label: "Gemini Helium",
+          is_default: false,
+          efforts: [
+            { id: "low", label: "Low" },
+            { id: "medium", label: "Medium" },
+            { id: "high", label: "High" },
+            { id: "xhigh", label: "Extra high" },
+          ],
+          default_effort: "medium",
+          effort_required: true,
+          context_window: null,
+          selectable_windows: [],
+        },
+      ],
+      models_source: { source: "live", observed_at_ms: Date.now(), max_age_ms: 900_000 },
+      permission_modes: [],
+      permission_presets: [],
+      permission_source: { source: "built_in", observed_at_ms: null, max_age_ms: null },
+      stale: false,
+      error: null,
+    });
+    const apiClient = {
+      getSessions,
+      getVendorCatalog,
+      getBaseUrl: () => "http://hub.test",
+      getPrincipalKey: () => "owner-token",
+    } as unknown as HubApiClient;
+
+    render(
+      <AgentSettingsModal
+        {...modalProps({
+          adapter: "antigravity",
+          selectedModel: "gemini-4-carbon",
+          selectedThinkingLevel: "high",
+          availableModels: [],
+          apiClient,
+        })}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(modelSelectOptions()).toEqual(["gemini-4-carbon", "gemini-helium"]);
+    });
+    expect(modelSelectOptions()).not.toContain("gemini-4-argon");
+  });
+
+  it("withholds cold stale built-in Antigravity models in AgentSettingsModal and auto-reloads live catalog", async () => {
+    const getSessions = vi.fn().mockResolvedValue({
+      sessions: [
+        session({
+          adapter: "antigravity",
+          model: null,
+          available_models: [],
+        }),
+      ],
+    });
+    const staleBuiltIn = {
+      vendor: "antigravity",
+      models: [
+        {
+          id: "gemini-4-argon",
+          label: "Gemini 4 Argon",
+          is_default: false,
+          efforts: [{ id: "medium", label: "Medium" }],
+          default_effort: "medium",
+          effort_required: false,
+          context_window: null,
+          selectable_windows: [],
+        },
+      ],
+      models_source: { source: "built_in", observed_at_ms: null, max_age_ms: null },
+      permission_modes: [],
+      permission_presets: [],
+      permission_source: { source: "built_in", observed_at_ms: null, max_age_ms: null },
+      stale: true,
+      error: null,
+    };
+    const liveCatalog = {
+      ...staleBuiltIn,
+      models: [
+        {
+          id: "gemini-4-carbon",
+          label: "Gemini Carbon",
+          is_default: false,
+          efforts: [
+            { id: "low", label: "Low" },
+            { id: "medium", label: "Medium" },
+            { id: "high", label: "High" },
+          ],
+          default_effort: "medium",
+          effort_required: true,
+          context_window: null,
+          selectable_windows: [],
+        },
+      ],
+      models_source: { source: "live", observed_at_ms: Date.now(), max_age_ms: 900_000 },
+      stale: false,
+    };
+    const getVendorCatalog = vi
+      .fn()
+      .mockResolvedValueOnce(staleBuiltIn)
+      .mockResolvedValueOnce(liveCatalog);
+    const apiClient = {
+      getSessions,
+      getVendorCatalog,
+      getBaseUrl: () => "http://hub-cold-agy.test",
+      getPrincipalKey: () => "owner-token",
+    } as unknown as HubApiClient;
+
+    render(
+      <AgentSettingsModal
+        {...modalProps({
+          adapter: "antigravity",
+          selectedModel: undefined,
+          availableModels: [],
+          apiClient,
+        })}
+      />,
+    );
+
+    await waitFor(() => expect(getVendorCatalog).toHaveBeenCalledTimes(1));
+    expect(modelSelectOptions()).toEqual([""]);
+    expect(modelSelectOptions()).not.toContain("gemini-4-argon");
+
+    await waitFor(() => expect(modelSelectOptions()).toEqual(["gemini-4-carbon"]), {
+      timeout: 4_000,
+    });
   });
 });

@@ -351,6 +351,13 @@ impl HubServer {
         });
         // Independent from hosted recovery: a daemon read can consume its whole deadline.
         if run_hosted_reconcile {
+            // Warm registered vendor catalogs asynchronously on daemon boot/restart so live CLI
+            // probes (such as `agy --no-server models`) are already populated or in flight before
+            // the first UI picker open.
+            state.vendor_catalogs.warm_registered(
+                crate::vendors_api::CatalogInputs::for_hub(&state),
+                crate::vendors_api::At::now(),
+            );
             let version_state = state.clone();
             let mut version_stop = shutdown_rx.clone();
             tokio::spawn(async move {

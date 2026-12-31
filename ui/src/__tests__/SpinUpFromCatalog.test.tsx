@@ -1063,3 +1063,74 @@ describe("spin-up after the vendor list fails with an earlier list on hand (#635
     await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
   });
 });
+
+describe("cold startup stale built-in catalog handling (antigravity-stale-picker-argon)", () => {
+  it("withholds stale built-in models while live refresh is in flight and automatically loads live models", async () => {
+    const staleBuiltIn = parseVendorCatalogResponse(
+      goldenCatalogJson(FIRST_LAUNCH_VENDOR, {
+        models: [
+          {
+            id: "gemini-4-argon",
+            label: "Gemini 4 Argon",
+            is_default: false,
+            efforts: [{ id: "medium", label: "Medium" }],
+            default_effort: "medium",
+            effort_required: false,
+            context_window: null,
+            selectable_windows: [],
+          },
+        ],
+        models_source: { source: "built_in", observed_at_ms: null, max_age_ms: null },
+        stale: true,
+        error: null,
+      }),
+    );
+    const liveCatalog = parseVendorCatalogResponse(
+      goldenCatalogJson(FIRST_LAUNCH_VENDOR, {
+        models: [
+          {
+            id: "gemini-4-carbon",
+            label: "Gemini Carbon",
+            is_default: false,
+            efforts: [
+              { id: "low", label: "Low" },
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High" },
+            ],
+            default_effort: "medium",
+            effort_required: true,
+            context_window: null,
+            selectable_windows: [],
+          },
+        ],
+        models_source: { source: "live", observed_at_ms: Date.now(), max_age_ms: 900_000 },
+        stale: false,
+        error: null,
+      }),
+    );
+
+    const { catalog } = stubGoldenVendors();
+    catalog
+      .mockResolvedValueOnce(staleBuiltIn)
+      .mockResolvedValueOnce(liveCatalog);
+
+    renderDialog();
+    await catalogLoaded();
+
+    // Cold stale built-in fallback must NEVER offer obsolete models as selectable choices.
+    expect(options(modelSelect())).toEqual([["", "Vendor default"]]);
+
+    // Once the Hub's background live refresh finishes, the open dialog automatically reloads it.
+    await waitFor(
+      () =>
+        expect(options(modelSelect())).toEqual([
+          ["", "Vendor default"],
+          ["gemini-4-carbon", "Gemini Carbon"],
+        ]),
+      { timeout: 4_000 },
+    );
+    expect(screen.getByTestId("spin-up-catalog-source")).toHaveTextContent(
+      /^Models: read from the vendor$/,
+    );
+  });
+});

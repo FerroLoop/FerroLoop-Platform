@@ -158,10 +158,26 @@ export function formatContextWindow(tokens: number): string {
 }
 
 /**
+ * True when the Hub returned a cold built-in fallback (`stale: true`, no `error`, `source: "built_in"`)
+ * while live vendor model discovery is still running on the Hub's background thread.
+ */
+export function isPendingLiveCatalog(catalog: VendorCatalogResponse | null): boolean {
+  return (
+    catalog !== null &&
+    catalog.stale &&
+    !catalog.error &&
+    catalog.models_source.source === "built_in"
+  );
+}
+
+/**
  * Where the catalog's model list came from (`models_source`), for the small note under the model
  * select, with the catalog's stale and error state.
  */
 export function catalogSourceNote(catalog: VendorCatalogResponse): string {
+  if (isPendingLiveCatalog(catalog)) {
+    return "Models: refreshing live list from the vendor…";
+  }
   const source = catalog.models_source.source;
   const parts = [
     source === "live"
@@ -1030,8 +1046,46 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
   const permissionPreviewKnown = hasPermissionPreview(vendor);
   const vendorCatalog = useVendorCatalog(isOpen && vendor ? vendor : null, apiClient);
   const modelCatalog = vendorCatalog.catalog;
-  const chosenModel = modelCatalog?.models.some((m) => m.id === model) ? model : "";
-  const effectiveModel = spinUpEffectiveModel(modelCatalog, chosenModel);
+  const pendingLiveCatalog = isPendingLiveCatalog(modelCatalog);
+  const coldCatalogReloads = useRef<{ vendor: string; attempts: number }>({
+    vendor: "",
+    attempts: 0,
+  });
+  useEffect(() => {
+    if (!isOpen || !vendor) {
+      coldCatalogReloads.current = { vendor: "", attempts: 0 };
+      return;
+    }
+    if (coldCatalogReloads.current.vendor !== vendor) {
+      coldCatalogReloads.current = { vendor, attempts: 0 };
+    }
+    if (!pendingLiveCatalog) {
+      coldCatalogReloads.current.attempts = 0;
+      return;
+    }
+    if (vendorCatalog.loading || vendorCatalog.refreshing || coldCatalogReloads.current.attempts >= 4) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      coldCatalogReloads.current.attempts += 1;
+      void vendorCatalog.reload();
+    }, 1_500);
+    return () => window.clearTimeout(timer);
+  }, [
+    isOpen,
+    vendor,
+    pendingLiveCatalog,
+    vendorCatalog.loading,
+    vendorCatalog.refreshing,
+    vendorCatalog.reload,
+  ]);
+  // Never surface stale cold-startup built-in placeholders as selectable live models while
+  // the Hub's background live probe is still finishing.
+  const selectableModels = pendingLiveCatalog ? [] : (modelCatalog?.models ?? []);
+  const chosenModel = selectableModels.some((m) => m.id === model) ? model : "";
+  const effectiveModel = pendingLiveCatalog
+    ? null
+    : spinUpEffectiveModel(modelCatalog, chosenModel);
   const choiceKey = JSON.stringify([vendor, chosenModel]);
   const efforts = effectiveModel?.efforts ?? [];
   const effortRequired = effectiveModel?.effort_required ?? false;
@@ -1608,7 +1662,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                 style={{ width: "100%" }}
               >
                 <option value="">Vendor default</option>
-                {(modelCatalog?.models ?? []).map((m) => (
+                {selectableModels.map((m) => (
                   <option key={m.id} value={m.id}>
                     {spinUpModelLabel(m)}
                   </option>

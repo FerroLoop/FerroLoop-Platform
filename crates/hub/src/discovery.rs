@@ -7846,19 +7846,16 @@ not json
     }
 
     #[test]
-    fn agy_without_a_reachable_language_server_lists_the_default_models() {
+    fn agy_without_a_reachable_language_server_lists_no_stale_built_in_models() {
         let _catalog = TestCatalogRegistry::install_defaults();
-        let models = strings(&[
-            "gemini-4-argon",
-            "gemini-3.8-flash",
-            "claude-opus-5-5",
-            "claude-sonnet-5-5",
-            "gpt-oss-120b",
-        ]);
         let offline = offline_agy_model_info();
         assert_eq!(offline.model, None);
         assert_eq!(offline.thinking_level, None);
-        assert_eq!(offline.available_models, models);
+        assert!(
+            offline.available_models.is_empty(),
+            "offline Antigravity discovery must not list stale built-in models: {:?}",
+            offline.available_models
+        );
         // No address, no csrf token, a dead port, and an unusable token all stay offline.
         assert_eq!(agy_live_model_info(None, None, "c1", false), offline);
         assert_eq!(
@@ -7886,7 +7883,11 @@ not json
         assert_eq!(agy.adapter, "antigravity");
         assert_eq!(agy.model, None);
         assert_eq!(agy.thinking_level, None);
-        assert_eq!(agy.available_models, models);
+        assert!(
+            agy.available_models.is_empty(),
+            "offline discovered Antigravity session must not list stale built-in models: {:?}",
+            agy.available_models
+        );
     }
 
     /// Serve canned Antigravity language-server replies on a loopback port. Records each
