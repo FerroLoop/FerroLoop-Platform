@@ -1197,6 +1197,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retired_acp_refuses_a_provisional_native_successor_alias() {
+        let provisional = "agy:acp-test";
+        let (_home, state, hosted_id) = retired_acp_with_native_route(provisional);
+        let lifecycle_path = format!("{SESSIONS}/{hosted_id}/decommission");
+        let retired =
+            lifecycle::get_hosted_session_record(&*state.open_store().unwrap(), &hosted_id)
+                .unwrap()
+                .unwrap();
+
+        check(
+            request(
+                &state,
+                "POST",
+                &lifecycle_path,
+                Some(json!({"mode": "prepare"})),
+            ),
+            409,
+        );
+        assert!(state.session_queue(&hosted_id).is_empty());
+        assert!(state.session_queue(provisional).is_empty());
+
+        let teardown = check(
+            request(
+                &state,
+                "POST",
+                &lifecycle_path,
+                Some(json!({"mode": "teardown"})),
+            ),
+            200,
+        );
+        assert_eq!(teardown["session_id"], hosted_id);
+        assert_eq!(teardown["unregistered"], false);
+
+        let store = state.open_store().unwrap();
+        assert_eq!(
+            lifecycle::get_hosted_session_record(&*store, &hosted_id).unwrap(),
+            Some(retired),
+        );
+        assert!(
+            lifecycle::get_hosted_session_record(&*store, provisional)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn retired_acp_lifecycle_detects_a_successor_change_after_adoption() {
         let native = "native-successor";
         let (_home, state, hosted_id) = retired_acp_with_native_route(native);

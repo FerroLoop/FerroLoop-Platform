@@ -1272,6 +1272,7 @@ pub(crate) fn native_successor_entry(
         && entry.registered_hosted_native_id.is_none()
         && !entry.route.is_hub_managed()
         && entry.route.canonical_vendor() == vendor
+        && is_native_session_id(native_id)
         && entry
             .route
             .session_identity()
