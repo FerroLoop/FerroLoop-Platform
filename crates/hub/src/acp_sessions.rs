@@ -642,7 +642,7 @@ pub(crate) mod tests {
             });
             state.acp_sessions.registry.register(factory.clone());
             Self {
-                home: home,
+                home,
                 state,
                 factory,
             }
