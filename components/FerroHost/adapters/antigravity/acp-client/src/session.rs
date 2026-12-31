@@ -1176,18 +1176,19 @@ impl SessionState {
     }
 
     /// Retire any unanswered `tracked_permissions` bound to `prompt_rpc_id`, removing them from
-    /// both `tracked_permissions` and `tracker.pending_permissions` so `pending_permissions()`
-    /// never exposes unanswerable entries after the prompt's actual terminal response.
+    /// `tracked_permissions` (so `pending_permissions()` never exposes unanswerable entries after
+    /// the prompt's actual terminal response) and resolving them in `tracker.pending_permissions`.
     ///
-    /// Already-answered permissions (already popped from `tracked_permissions` on transmission,
-    /// or currently in `transmitting_permission` with `published_seq > 0` awaiting `after_write`)
-    /// are intentionally left untouched in `tracker.pending_permissions` so `OutcomeUnknown`
-    /// permission fences stay intact across both writer-wins-lock and reader-wins-lock schedules.
+    /// Permissions already promoted out of `tracked_permissions` or currently armed in
+    /// `transmitting_permission` (even before local post-write publication `P` finishes) are
+    /// intentionally kept in `tracker.pending_permissions` so the uncertain-decision fence holds
+    /// consistently across `W..P` (`WERP` and `WEPR` schedules). If an armed write fails with
+    /// proved zero bytes written (`!partial_bytes_written` and `published_seq == 0`),
+    /// `PermissionResponder::respond()` resolves the deferred tracker fence cleanly.
     fn retire_unanswered_permissions_for_prompt(&mut self, prompt_rpc_id: &RpcId) {
-        let published_tx_rpc_id = self
+        let active_tx_rpc_id = self
             .transmitting_permission
             .as_ref()
-            .filter(|tx| tx.published_seq.load(Ordering::Acquire) > 0)
             .map(|tx| tx.rpc_id.clone());
         let mut retired_rpc_ids = Vec::new();
         self.tracked_permissions.retain(|entry| {
@@ -1200,7 +1201,7 @@ impl SessionState {
         });
         if let Some(tracker) = self.tracker.as_mut() {
             for rpc_id in &retired_rpc_ids {
-                if published_tx_rpc_id.as_ref() == Some(rpc_id) {
+                if active_tx_rpc_id.as_ref() == Some(rpc_id) {
                     continue;
                 }
                 let _ = tracker.on_permission_resolved(rpc_id);

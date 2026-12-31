@@ -2145,8 +2145,8 @@ fn acp_qualification_pending_permissions_allow_once_deny_no_escalation() {
     assert_eq!(perm_responses[2]["id"], "perm-3");
     assert_eq!(perm_responses[2]["optionId"], "opt-allow-once");
 
-    // Wait for the background turn-3 delivery thread to finish settling on EOF before dropping
-    // the fixture.
+    // Wait for the background turn-3 delivery thread to finish settling on EOF before testing
+    // explicit safe recovery.
     wait_until(
         Duration::from_secs(5),
         "turn 3 settles as unconfirmed after EOF",
@@ -2159,6 +2159,87 @@ fn acp_qualification_pending_permissions_allow_once_deny_no_escalation() {
             q["in_flight_unconfirmed"] == true
         },
     );
+
+    // Explicit safe recovery after outcome_unknown:
+    // - GET /permissions is empty (no blind retry)
+    // - POST /interrupt returns 409 no_active_turn (Turn 3 is no longer active)
+    // - Queued follow-up Turn 4 stays pending (prompt_count stays 3) and cancels cleanly via DELETE
+    // - POST /restart reattaches cleanly to the exact persisted session via session/resume (never
+    //   session/new), and POST /decommission teardown stops the resumed session cleanly.
+    fx.update_control(json!({
+        "session_id": session_uuid,
+        "prompt_mode": "normal",
+        "exit_on_permission_reply": false,
+    }));
+    let post_unknown_perms = check(
+        fx.owner_request("GET", &format!("{SESSIONS}/{hosted_id}/permissions"), None),
+        200,
+    );
+    assert!(
+        post_unknown_perms["permissions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let post_unknown_interrupt = check(
+        fx.owner_request("POST", &format!("{SESSIONS}/{hosted_id}/interrupt"), None),
+        409,
+    );
+    assert_eq!(post_unknown_interrupt["code"], "no_active_turn");
+
+    let queued_followup = check(
+        fx.owner_request(
+            "POST",
+            &format!("{SESSIONS}/{hosted_id}/prompt"),
+            Some(json!({"prompt": "Queued after outcome_unknown"})),
+        ),
+        200,
+    );
+    let followup_id = queued_followup["prompt_id"].as_str().unwrap().to_owned();
+    drain_ready_session_queues(fx.state());
+    assert_eq!(fx.mock_state()["prompt_count"], 3);
+
+    let cancelled = check(
+        fx.owner_request(
+            "DELETE",
+            &format!("{SESSIONS}/{hosted_id}/queue/{followup_id}"),
+            None,
+        ),
+        200,
+    );
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(cancelled["prompt_id"], followup_id);
+
+    let restarted = check(
+        fx.owner_request(
+            "POST",
+            &format!("/api/v1/hosted-sessions/{hosted_id}/restart"),
+            None,
+        ),
+        200,
+    );
+    assert_eq!(restarted["runtime_live"], true);
+    let post_restart_mock = fx.mock_state();
+    assert_eq!(post_restart_mock["session_new_count"], 1);
+    assert_eq!(post_restart_mock["session_resume_count"], 1);
+    assert_eq!(
+        post_restart_mock["session_resume_ids"],
+        json!([session_uuid])
+    );
+    assert_eq!(post_restart_mock["prompt_count"], 3);
+
+    let teardown = check(
+        fx.owner_request(
+            "POST",
+            &format!("{SESSIONS}/{hosted_id}/decommission"),
+            Some(json!({"mode": "teardown"})),
+        ),
+        200,
+    );
+    assert_eq!(teardown["status"], "decommissioned");
+    assert_eq!(teardown["runtime_stopped"], true);
+    assert_eq!(teardown["unregistered"], true);
 }
 
 // ===========================================================================

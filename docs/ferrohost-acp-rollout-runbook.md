@@ -379,9 +379,32 @@ automatic draining of all queued follow-up prompts:
   `POST "$TARGET_HUB/api/v1/sessions/:id/permissions/:permission_id/respond"` with
   `{"decision": "allow_once"}` or `{"decision": "deny"}` only. Any persistent-grant decision
   (`allow_always`, `reject_always`) is refused with `400 permission_decision_refused`.
-- If the response returns `"outcome": "outcome_unknown"`, the permission frame may have been
-  written before stdout closed or timed out: do **not** assume the tool was blocked—inspect tool
-  side effects and session status before issuing follow-up work.
+- **Uncertain-decision fence (`"outcome": "outcome_unknown"`):** If the permission response returns
+  `"outcome": "outcome_unknown"`—including when a fast turn completion arrives before local
+  post-write publication can prove causality (for either `allow_once` or `deny`), or when stdout
+  closes/times out after writing—the permission decision **was written on the wire**. Do **not**
+  assume the tool was blocked and do **not** blindly retry:
+  - The session stays **fenced** (`is_busy: true`), `GET "$TARGET_HUB/api/v1/sessions/:id/permissions"`
+    returns `{"permissions": []}` (preventing blind retry), and any queued follow-up prompts stay
+    `pending` without auto-draining.
+  - **Explicit safe recovery procedure (Owner only):**
+    1. **Inspect state and side effects:** Check `GET "$TARGET_HUB/api/v1/sessions/:id/queue"`,
+       `GET "$TARGET_HUB/api/v1/sessions/:id/permissions"`, and any tool side effects before taking
+       action. Do not blindly retry the permission or prompt; note that
+       `POST "$TARGET_HUB/api/v1/sessions/:id/interrupt"` returns `409 no_active_turn` (or
+       `409 interrupt_rejected` if racing turn completion) once the active turn has already ended.
+    2. **Cancel any unwanted queued follow-up prompt(s):** Remove any queued `pending` prompt(s)
+       that should not run after recovery via
+       `DELETE "$TARGET_HUB/api/v1/sessions/:id/queue/:prompt_id"` (Owner only).
+    3. **Recover explicitly via restart or teardown:**
+       - **Resume the same ACP conversation (`POST "$TARGET_HUB/api/v1/hosted-sessions/:id/restart"`):**
+         Owner only. Cleanly closes the fenced ACP process and reattaches to the exact persisted
+         `acp_session_id` via `session/resume`, clearing the in-memory fence so remaining queued or
+         new prompts proceed.
+       - **Or tear down the seat (`POST "$TARGET_HUB/api/v1/sessions/:id/decommission"` with
+         `{"mode": "teardown"}`):** Owner only. Cleanly stops/reaps the fenced ACP process and
+         archives queued items as `retired_acp: true` audit history for fresh spin-up or Direct PTY
+         rollback per §5.
 
 ### 4.3 Expected `409 unsupported_operation` Refusals
 

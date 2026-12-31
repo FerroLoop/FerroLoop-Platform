@@ -641,6 +641,18 @@ impl PermissionResponder for AcpSession {
                     .is_some_and(|tx| Arc::ptr_eq(&tx.published_seq, &published_seq))
                 {
                     guard.transmitting_permission = None;
+                    if !err.partial_bytes_written
+                        && published_seq.load(Ordering::Acquire) == 0
+                        && !guard
+                            .tracked_permissions
+                            .iter()
+                            .any(|entry| entry.rpc_id == rpc_id)
+                    {
+                        if let Some(tracker) = guard.tracker.as_mut() {
+                            let _ = tracker.on_permission_resolved(&rpc_id);
+                        }
+                        guard.prune_unresolved_permission_scopes();
+                    }
                     cvar.notify_all();
                 }
                 if err.partial_bytes_written {
@@ -676,7 +688,7 @@ impl PermissionResponder for AcpSession {
                     guard.in_flight_permissions.remove(&rpc_id);
                     return TurnDeliveryOutcome::OutcomeUnknown {
                         stage: "session/request_permission".to_owned(),
-                        message: "active turn completed before permission decision was transmitted"
+                        message: "permission decision was written, but turn completion arrived before local post-write publication could prove causality; inspect tool side effects and recover explicitly via session restart or teardown (do not blindly retry)"
                             .to_owned(),
                     };
                 }
