@@ -1031,6 +1031,12 @@ fn record_caller_route_with_provenance_meta(
                 std::env::var_os("HOME").ok_or("could not resolve the hosted Claude home")?;
             claim.verify(registry, std::process::id(), Some(&route), Path::new(&home))?;
         }
+        if !matches!(
+            fl_wire::hub_managed::native_route_reserved(registry, persona, &route),
+            Ok(false)
+        ) {
+            return Err(format!("route for `{persona}` is reserved by the Hub"));
+        }
         if !table.workspace_registration_needs_write(
             registry,
             persona,
