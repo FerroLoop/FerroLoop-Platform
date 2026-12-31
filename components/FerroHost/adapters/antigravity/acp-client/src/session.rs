@@ -1959,13 +1959,27 @@ impl Drop for SessionOpenGuard<'_> {
 struct DatedLineQueue {
     buf: VecDeque<u8>,
     runs: VecDeque<(usize, u64)>,
+    max_frame_bytes: usize,
+    trailing_line_len: usize,
+    trailing_ends_cr: bool,
+    /// Effective length of the first `\n`-terminated line currently buffered in `buf` that exceeds
+    /// `max_frame_bytes`, maintained incrementally in O(data.len()) on `push`.
+    oversize_line_bytes: Option<usize>,
 }
 
 impl DatedLineQueue {
     fn new() -> Self {
+        Self::with_max_frame_bytes(MAX_FRAME_BYTES)
+    }
+
+    fn with_max_frame_bytes(max_frame_bytes: usize) -> Self {
         Self {
             buf: VecDeque::new(),
             runs: VecDeque::new(),
+            max_frame_bytes,
+            trailing_line_len: 0,
+            trailing_ends_cr: false,
+            oversize_line_bytes: None,
         }
     }
 
@@ -1976,12 +1990,74 @@ impl DatedLineQueue {
     fn clear(&mut self) {
         self.buf.clear();
         self.runs.clear();
+        self.trailing_line_len = 0;
+        self.trailing_ends_cr = false;
+        self.oversize_line_bytes = None;
+    }
+
+    fn scan_slice(
+        mut data: &[u8],
+        max_frame_bytes: usize,
+        trailing_line_len: &mut usize,
+        trailing_ends_cr: &mut bool,
+        oversize_line_bytes: &mut Option<usize>,
+    ) {
+        while let Some(nl_idx) = data.iter().position(|&b| b == b'\n') {
+            let raw_len = trailing_line_len.saturating_add(nl_idx);
+            let ends_with_cr = if nl_idx > 0 {
+                data[nl_idx - 1] == b'\r'
+            } else {
+                *trailing_ends_cr
+            };
+            let effective_len = raw_len.saturating_sub(usize::from(ends_with_cr));
+            if effective_len > max_frame_bytes && oversize_line_bytes.is_none() {
+                *oversize_line_bytes = Some(effective_len);
+            }
+            *trailing_line_len = 0;
+            *trailing_ends_cr = false;
+            data = &data[nl_idx + 1..];
+        }
+        if !data.is_empty() {
+            *trailing_line_len = trailing_line_len.saturating_add(data.len());
+            *trailing_ends_cr = data.last() == Some(&b'\r');
+        }
+    }
+
+    fn recompute_oversize_state(&mut self) {
+        let mut trailing_line_len = 0usize;
+        let mut trailing_ends_cr = false;
+        let mut oversize_line_bytes = None;
+        let (first, second) = self.buf.as_slices();
+        Self::scan_slice(
+            first,
+            self.max_frame_bytes,
+            &mut trailing_line_len,
+            &mut trailing_ends_cr,
+            &mut oversize_line_bytes,
+        );
+        Self::scan_slice(
+            second,
+            self.max_frame_bytes,
+            &mut trailing_line_len,
+            &mut trailing_ends_cr,
+            &mut oversize_line_bytes,
+        );
+        self.trailing_line_len = trailing_line_len;
+        self.trailing_ends_cr = trailing_ends_cr;
+        self.oversize_line_bytes = oversize_line_bytes;
     }
 
     fn push(&mut self, data: &[u8], seq: u64) {
         if data.is_empty() {
             return;
         }
+        Self::scan_slice(
+            data,
+            self.max_frame_bytes,
+            &mut self.trailing_line_len,
+            &mut self.trailing_ends_cr,
+            &mut self.oversize_line_bytes,
+        );
         self.buf.extend(data.iter().copied());
         if let Some((last_len, last_seq)) = self.runs.back_mut()
             && *last_seq == seq
@@ -1992,9 +2068,7 @@ impl DatedLineQueue {
         }
     }
 
-    fn drain_bytes(&mut self, count: usize, fallback_seq: u64) -> (Vec<u8>, u64) {
-        let bytes: Vec<u8> = self.buf.drain(..count).collect();
-        let mut remaining = count;
+    fn consume_runs(&mut self, mut remaining: usize, fallback_seq: u64) -> u64 {
         let mut first_seq = None;
         while remaining > 0 {
             let Some((run_len, run_seq)) = self.runs.front_mut() else {
@@ -2011,76 +2085,104 @@ impl DatedLineQueue {
                 self.runs.pop_front();
             }
         }
-        (bytes, first_seq.unwrap_or(fallback_seq))
+        first_seq.unwrap_or(fallback_seq)
     }
 
-    fn oversize_line_len(&self, max_frame_bytes: usize) -> Option<usize> {
-        let mut line_start = 0usize;
-        for (idx, &byte) in self.buf.iter().enumerate() {
-            if byte == b'\n' {
-                let raw_len = idx - line_start;
-                let ends_with_cr = raw_len > 0 && self.buf[idx - 1] == b'\r';
-                let effective_len = raw_len.saturating_sub(usize::from(ends_with_cr));
-                if effective_len > max_frame_bytes {
-                    return Some(effective_len);
-                }
-                line_start = idx + 1;
-            }
+    fn drain_bytes(&mut self, count: usize, fallback_seq: u64) -> (Vec<u8>, u64) {
+        let mut bytes = Vec::with_capacity(count);
+        let (first, second) = self.buf.as_slices();
+        let take_first = count.min(first.len());
+        bytes.extend_from_slice(&first[..take_first]);
+        let take_second = count - take_first;
+        if take_second > 0 {
+            bytes.extend_from_slice(&second[..take_second]);
         }
-        let trailing_len = self.buf.len().saturating_sub(line_start);
-        let soft_limit = max_frame_bytes.saturating_add(1);
-        if trailing_len > soft_limit
-            || (trailing_len == soft_limit && self.buf.back() != Some(&b'\r'))
+        self.buf.drain(..count);
+        if self.buf.is_empty() {
+            self.trailing_line_len = 0;
+            self.trailing_ends_cr = false;
+            self.oversize_line_bytes = None;
+        }
+        let first_seq = self.consume_runs(count, fallback_seq);
+        (bytes, first_seq)
+    }
+
+    fn trailing_oversize_len(&self) -> Option<usize> {
+        let soft_limit = self.max_frame_bytes.saturating_add(1);
+        if self.trailing_line_len > soft_limit
+            || (self.trailing_line_len == soft_limit && !self.trailing_ends_cr)
         {
-            Some(trailing_len)
+            Some(self.trailing_line_len)
         } else {
             None
         }
     }
 
+    fn oversize_line_len(&self) -> Option<usize> {
+        self.oversize_line_bytes
+            .or_else(|| self.trailing_oversize_len())
+    }
+
+    fn find_newline(&self) -> Option<usize> {
+        let (first, second) = self.buf.as_slices();
+        if let Some(pos) = first.iter().position(|&b| b == b'\n') {
+            return Some(pos);
+        }
+        second
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|pos| first.len() + pos)
+    }
+
     fn try_pop_complete_line(
         &mut self,
-        max_frame_bytes: usize,
         fallback_seq: u64,
     ) -> Option<Result<(String, u64), AcpClientError>> {
-        if let Some(nl_pos) = self.buf.iter().position(|&b| b == b'\n') {
-            let ends_with_cr = nl_pos > 0 && self.buf[nl_pos - 1] == b'\r';
-            let effective_len = nl_pos.saturating_sub(usize::from(ends_with_cr));
-            if effective_len > max_frame_bytes {
-                let _ = self.drain_bytes(nl_pos + 1, fallback_seq);
-                return Some(Err(AcpClientError::Protocol(
-                    AcpProtocolError::FrameTooLarge {
-                        bytes: effective_len,
-                        max_bytes: max_frame_bytes,
-                    },
-                )));
-            }
-            let (mut bytes, first_seq) = self.drain_bytes(nl_pos + 1, fallback_seq);
-            bytes.pop(); // trailing `\n`
-            if ends_with_cr {
-                bytes.pop();
-            }
-            return Some(
-                String::from_utf8(bytes)
-                    .map(|line| (line, first_seq))
-                    .map_err(|_| {
-                        AcpClientError::Protocol(AcpProtocolError::InvalidFrame(
-                            "ACP frame is not valid UTF-8".to_owned(),
-                        ))
-                    }),
+        if self.trailing_line_len < self.buf.len() {
+            let nl_pos = self.find_newline();
+            debug_assert!(
+                nl_pos.is_some(),
+                "DatedLineQueue invariant violated: trailing_line_len ({}) < buf.len() ({}) without newline",
+                self.trailing_line_len,
+                self.buf.len()
             );
+            if let Some(nl_pos) = nl_pos {
+                let ends_with_cr = nl_pos > 0 && self.buf[nl_pos - 1] == b'\r';
+                let effective_len = nl_pos.saturating_sub(usize::from(ends_with_cr));
+                if effective_len > self.max_frame_bytes {
+                    self.buf.drain(..nl_pos + 1);
+                    let _ = self.consume_runs(nl_pos + 1, fallback_seq);
+                    self.recompute_oversize_state();
+                    return Some(Err(AcpClientError::Protocol(
+                        AcpProtocolError::FrameTooLarge {
+                            bytes: effective_len,
+                            max_bytes: self.max_frame_bytes,
+                        },
+                    )));
+                }
+                let (mut bytes, first_seq) = self.drain_bytes(nl_pos + 1, fallback_seq);
+                bytes.pop(); // trailing `\n`
+                if ends_with_cr {
+                    bytes.pop();
+                }
+                return Some(
+                    String::from_utf8(bytes)
+                        .map(|line| (line, first_seq))
+                        .map_err(|_| {
+                            AcpClientError::Protocol(AcpProtocolError::InvalidFrame(
+                                "ACP frame is not valid UTF-8".to_owned(),
+                            ))
+                        }),
+                );
+            }
         }
 
-        let soft_limit = max_frame_bytes.saturating_add(1);
-        if self.buf.len() > soft_limit
-            || (self.buf.len() == soft_limit && self.buf.back() != Some(&b'\r'))
-        {
-            let bytes = self.buf.len();
+        if let Some(bytes) = self.trailing_oversize_len() {
             self.clear();
             return Some(Err(AcpClientError::Protocol(
                 AcpProtocolError::FrameTooLarge {
                     bytes,
-                    max_bytes: max_frame_bytes,
+                    max_bytes: self.max_frame_bytes,
                 },
             )));
         }
@@ -2090,7 +2192,6 @@ impl DatedLineQueue {
 
     fn pop_trailing_on_eof(
         &mut self,
-        max_frame_bytes: usize,
         fallback_seq: u64,
     ) -> Option<Result<(String, u64), AcpClientError>> {
         if self.buf.is_empty() {
@@ -2101,11 +2202,11 @@ impl DatedLineQueue {
         if bytes.last() == Some(&b'\r') {
             bytes.pop();
         }
-        if bytes.len() > max_frame_bytes {
+        if bytes.len() > self.max_frame_bytes {
             return Some(Err(AcpClientError::Protocol(
                 AcpProtocolError::FrameTooLarge {
                     bytes: bytes.len(),
-                    max_bytes: max_frame_bytes,
+                    max_bytes: self.max_frame_bytes,
                 },
             )));
         }
@@ -2144,10 +2245,7 @@ struct EpochReaderState {
 
 impl EpochReaderState {
     fn finish_eof_locked(&mut self) -> EpochPopOutcome {
-        match self
-            .queue
-            .pop_trailing_on_eof(MAX_FRAME_BYTES, self.publish_seq)
-        {
+        match self.queue.pop_trailing_on_eof(self.publish_seq) {
             Some(Ok((line, received_at_publish_seq))) => EpochPopOutcome::Line {
                 line,
                 received_at_publish_seq,
@@ -2168,10 +2266,7 @@ impl EpochReaderState {
         }
 
         // 2. Pop any already-buffered complete line (or reject oversize unterminated frame).
-        if let Some(res) = self
-            .queue
-            .try_pop_complete_line(MAX_FRAME_BYTES, self.publish_seq)
-        {
+        if let Some(res) = self.queue.try_pop_complete_line(self.publish_seq) {
             return match res {
                 Ok((line, received_at_publish_seq)) => EpochPopOutcome::Line {
                     line,
@@ -2225,10 +2320,7 @@ impl EpochReaderState {
                     #[cfg(test)]
                     test_hooks::maybe_pause_after_nonblocking_try_read(conn_id, &chunk[..n]);
                     self.queue.push(&chunk[..n], self.publish_seq);
-                    if let Some(res) = self
-                        .queue
-                        .try_pop_complete_line(MAX_FRAME_BYTES, self.publish_seq)
-                    {
+                    if let Some(res) = self.queue.try_pop_complete_line(self.publish_seq) {
                         return match res {
                             Ok((line, received_at_publish_seq)) => EpochPopOutcome::Line {
                                 line,
@@ -2372,7 +2464,7 @@ impl EpochReadEngine {
                     .saturating_sub(guard.queue.len());
                 let room = drain_room.min(queue_room);
                 if room == 0 {
-                    if let Some(bytes) = guard.queue.oversize_line_len(MAX_FRAME_BYTES) {
+                    if let Some(bytes) = guard.queue.oversize_line_len() {
                         guard.terminal_error =
                             Some(AcpClientError::Protocol(AcpProtocolError::FrameTooLarge {
                                 bytes,
@@ -2412,7 +2504,7 @@ impl EpochReadEngine {
                         let old_seq = guard.publish_seq;
                         guard.queue.push(&chunk[..n], old_seq);
                         drained = drained.saturating_add(n);
-                        if let Some(bytes) = guard.queue.oversize_line_len(MAX_FRAME_BYTES) {
+                        if let Some(bytes) = guard.queue.oversize_line_len() {
                             guard.terminal_error =
                                 Some(AcpClientError::Protocol(AcpProtocolError::FrameTooLarge {
                                     bytes,
@@ -5486,44 +5578,48 @@ mod tests {
 
     #[test]
     fn dated_line_queue_preserves_prefix_split_fill_coalesced_crlf_and_unterminated_eof_epochs() {
-        let mut q = DatedLineQueue::new();
+        let mut q = DatedLineQueue::with_max_frame_bytes(32);
 
         // Split line across epochs 0 and 1, coalesced with a second line in epoch 1.
         q.push(b"prefix-", 0);
-        assert!(q.try_pop_complete_line(32, 0).is_none());
+        assert!(q.try_pop_complete_line(0).is_none());
         q.push(b"tail\rcoalesced", 1);
-        assert!(q.try_pop_complete_line(32, 1).is_none());
+        assert!(q.try_pop_complete_line(1).is_none());
         q.clear();
 
         // Real split across `\r\n` boundary + coalesced second line at newer epoch.
         q.push(b"first-half-", 0);
         q.push(b"second\r", 1);
-        assert!(q.try_pop_complete_line(32, 1).is_none());
+        assert!(q.try_pop_complete_line(1).is_none());
         q.push(b"\nsecond-line\n", 1);
         assert_eq!(
-            q.try_pop_complete_line(32, 1).unwrap().unwrap(),
+            q.try_pop_complete_line(1).unwrap().unwrap(),
             ("first-half-second".to_owned(), 0)
         );
         assert_eq!(
-            q.try_pop_complete_line(32, 1).unwrap().unwrap(),
+            q.try_pop_complete_line(1).unwrap().unwrap(),
             ("second-line".to_owned(), 1)
         );
-        assert!(q.try_pop_complete_line(32, 1).is_none());
+        assert!(q.try_pop_complete_line(1).is_none());
 
         // Exact `max_frame_bytes` payload followed by `\r` then `\n` in separate pushes succeeds.
-        q.push(&[b'a'; 16], 2);
-        q.push(b"\r", 3);
-        assert!(q.try_pop_complete_line(16, 3).is_none());
-        q.push(b"\n", 4);
+        let mut q16 = DatedLineQueue::with_max_frame_bytes(16);
+        q16.push(&[b'a'; 16], 2);
+        q16.push(b"\r", 3);
+        assert_eq!(q16.oversize_line_len(), None);
+        assert!(q16.try_pop_complete_line(3).is_none());
+        q16.push(b"\n", 4);
+        assert_eq!(q16.oversize_line_len(), None);
         assert_eq!(
-            q.try_pop_complete_line(16, 4).unwrap().unwrap(),
+            q16.try_pop_complete_line(4).unwrap().unwrap(),
             ("a".repeat(16), 2)
         );
 
         // `max_frame_bytes + 1` not ending in `\r` fails immediately with `FrameTooLarge`.
-        q.push(&[b'b'; 17], 5);
+        q16.push(&[b'b'; 17], 5);
+        assert_eq!(q16.oversize_line_len(), Some(17));
         assert!(matches!(
-            q.try_pop_complete_line(16, 5),
+            q16.try_pop_complete_line(5),
             Some(Err(AcpClientError::Protocol(
                 AcpProtocolError::FrameTooLarge {
                     bytes: 17,
@@ -5531,12 +5627,13 @@ mod tests {
                 }
             )))
         ));
-        assert_eq!(q.len(), 0);
+        assert_eq!(q16.len(), 0);
+        assert_eq!(q16.oversize_line_len(), None);
 
         // Invalid UTF-8 rejected cleanly.
-        q.push(&[0xff, 0xfe, b'\n'], 6);
+        q16.push(&[0xff, 0xfe, b'\n'], 6);
         assert!(matches!(
-            q.try_pop_complete_line(16, 6),
+            q16.try_pop_complete_line(6),
             Some(Err(AcpClientError::Protocol(
                 AcpProtocolError::InvalidFrame(_)
             )))
@@ -5545,12 +5642,12 @@ mod tests {
         // Unterminated trailing bytes on EOF retain their original epoch (NOT overwritten by newer
         // `fallback_seq`) and strip optional trailing `\r`.
         q.push(b"unterminated-eof\r", 7);
-        assert!(q.try_pop_complete_line(32, 9).is_none());
+        assert!(q.try_pop_complete_line(9).is_none());
         assert_eq!(
-            q.pop_trailing_on_eof(32, 9).unwrap().unwrap(),
+            q.pop_trailing_on_eof(9).unwrap().unwrap(),
             ("unterminated-eof".to_owned(), 7)
         );
-        assert!(q.pop_trailing_on_eof(32, 9).is_none());
+        assert!(q.pop_trailing_on_eof(9).is_none());
     }
 
     #[test]
@@ -5693,7 +5790,7 @@ mod tests {
 
     #[test]
     fn dated_line_queue_oversize_line_len_scans_all_lines_and_trailing_segment() {
-        let mut q = DatedLineQueue::new();
+        let mut q = DatedLineQueue::with_max_frame_bytes(16);
 
         // Line 1 small valid, line 2 exact `max_frame_bytes` with LF and CRLF, plus empty lines.
         q.push(b"ok\n", 0);
@@ -5701,46 +5798,122 @@ mod tests {
         q.push(b"\n\n\r\n", 0);
         q.push(&[b'b'; 16], 0);
         q.push(b"\r\n", 0);
-        assert_eq!(q.oversize_line_len(16), None);
+        assert_eq!(q.oversize_line_len(), None);
 
-        // Trailing unterminated exact `max_frame_bytes + \r` is still allowed (preserves CRLF).
+        // Trailing unterminated exact `max_frame_bytes + \r` is still allowed (preserves CRLF),
+        // and cross-chunk `\n` as byte 0 of the next chunk strips the prior `\r` and stays valid.
         q.push(&[b'c'; 16], 0);
         q.push(b"\r", 0);
-        assert_eq!(q.oversize_line_len(16), None);
+        assert_eq!(q.oversize_line_len(), None);
+        q.push(b"\n", 0);
+        assert_eq!(q.oversize_line_len(), None);
+
+        // Exact `MAX_FRAME_BYTES` default constructor with cross-chunk `\r` + `\n` stays valid.
+        let mut q_default = DatedLineQueue::new();
+        q_default.push(&vec![b'm'; MAX_FRAME_BYTES], 0);
+        q_default.push(b"\r", 0);
+        assert_eq!(q_default.oversize_line_len(), None);
+        q_default.push(b"\n", 0);
+        assert_eq!(q_default.oversize_line_len(), None);
 
         // Line 1 small valid, line 2 terminated > `max_frame_bytes` (LF).
         q.clear();
         q.push(b"ok\n", 0);
         q.push(&[b'd'; 17], 0);
         q.push(b"\n", 0);
-        assert_eq!(q.oversize_line_len(16), Some(17));
+        assert_eq!(q.oversize_line_len(), Some(17));
+        // Popping valid line 1 keeps line 2's oversize state intact.
+        assert_eq!(
+            q.try_pop_complete_line(0).unwrap().unwrap(),
+            ("ok".to_owned(), 0)
+        );
+        assert_eq!(q.oversize_line_len(), Some(17));
+        // Popping oversize line 2 rejects and resets oversize state once drained.
+        assert!(matches!(
+            q.try_pop_complete_line(0),
+            Some(Err(AcpClientError::Protocol(
+                AcpProtocolError::FrameTooLarge {
+                    bytes: 17,
+                    max_bytes: 16,
+                }
+            )))
+        ));
+        assert_eq!(q.oversize_line_len(), None);
 
-        // Line 1 small valid, line 2 terminated > `max_frame_bytes` (CRLF).
+        // Line 1 small valid, line 2 terminated > `max_frame_bytes` (CRLF, including split `\r` + `\n`).
         q.clear();
         q.push(b"ok\n", 0);
         q.push(&[b'e'; 17], 0);
-        q.push(b"\r\n", 0);
-        assert_eq!(q.oversize_line_len(16), Some(17));
+        assert_eq!(q.oversize_line_len(), Some(17));
+        q.push(b"\r", 0);
+        assert_eq!(q.oversize_line_len(), Some(18));
+        q.push(b"\n", 0);
+        assert_eq!(q.oversize_line_len(), Some(17));
 
         // Line 1 small valid, line 2 unterminated > `max_frame_bytes` (not ending in `\r`).
         q.clear();
         q.push(b"ok\n", 0);
         q.push(&[b'f'; 17], 0);
-        assert_eq!(q.oversize_line_len(16), Some(17));
+        assert_eq!(q.oversize_line_len(), Some(17));
 
         // Line 1 small valid, line 2 unterminated `max_frame_bytes + 2` ending in `\r`.
         q.clear();
         q.push(b"ok\n", 0);
         q.push(&[b'g'; 17], 0);
         q.push(b"\r", 0);
-        assert_eq!(q.oversize_line_len(16), Some(18));
+        assert_eq!(q.oversize_line_len(), Some(18));
 
         // Line 1 and line 2 valid, line 3 oversize.
         q.clear();
         q.push(b"ok1\nok2\n", 0);
         q.push(&[b'h'; 19], 0);
         q.push(b"\n", 0);
-        assert_eq!(q.oversize_line_len(16), Some(19));
+        assert_eq!(q.oversize_line_len(), Some(19));
+
+        // Multiple oversize lines (including wraparound across `VecDeque::as_slices()`):
+        // popping oversize line 1 recomputes to oversize line 2, then trailing oversize line 3.
+        q.clear();
+        // Advance ring-buffer head so subsequent writes wrap around internal storage.
+        q.push(b"pad-pad-pad-pad\n", 0);
+        assert_eq!(
+            q.try_pop_complete_line(0).unwrap().unwrap(),
+            ("pad-pad-pad-pad".to_owned(), 0)
+        );
+        q.push(&[b'i'; 18], 0);
+        q.push(b"\n", 0);
+        q.push(&[b'j'; 16], 0);
+        q.push(b"\r\n", 0);
+        q.push(&[b'k'; 20], 0);
+        q.push(b"\r\n", 0);
+        q.push(&[b'l'; 19], 0);
+        assert_eq!(q.oversize_line_len(), Some(18));
+        assert!(matches!(
+            q.try_pop_complete_line(0),
+            Some(Err(AcpClientError::Protocol(
+                AcpProtocolError::FrameTooLarge {
+                    bytes: 18,
+                    max_bytes: 16,
+                }
+            )))
+        ));
+        // After recompute, valid line 2 (`16` + `\r\n`) is skipped and oversize line 3 (`20`) is reported.
+        assert_eq!(q.oversize_line_len(), Some(20));
+        assert_eq!(
+            q.try_pop_complete_line(0).unwrap().unwrap(),
+            ("j".repeat(16), 0)
+        );
+        assert_eq!(q.oversize_line_len(), Some(20));
+        assert!(matches!(
+            q.try_pop_complete_line(0),
+            Some(Err(AcpClientError::Protocol(
+                AcpProtocolError::FrameTooLarge {
+                    bytes: 20,
+                    max_bytes: 16,
+                }
+            )))
+        ));
+        // After popping line 3, trailing unterminated segment (`19`) is reported.
+        assert_eq!(q.oversize_line_len(), Some(19));
     }
 
     #[test]

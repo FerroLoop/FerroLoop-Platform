@@ -78,6 +78,22 @@ pub fn pipe_pair() -> (PipeReader, PipeWriter) {
     (reader, writer)
 }
 
+fn drain_deque_into(buf: &mut VecDeque<u8>, out: &mut [u8]) -> usize {
+    let n = out.len().min(buf.len());
+    if n == 0 {
+        return 0;
+    }
+    let (first, second) = buf.as_slices();
+    let take_first = n.min(first.len());
+    out[..take_first].copy_from_slice(&first[..take_first]);
+    let take_second = n - take_first;
+    if take_second > 0 {
+        out[take_first..n].copy_from_slice(&second[..take_second]);
+    }
+    buf.drain(..n);
+    n
+}
+
 impl NonBlockingAcpReader for PipeReader {
     fn try_read(&mut self, out: &mut [u8]) -> io::Result<TryReadStatus> {
         if out.is_empty() {
@@ -86,10 +102,7 @@ impl NonBlockingAcpReader for PipeReader {
         let (lock, _) = &*self.pipe.0;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.buf.is_empty() {
-            let n = out.len().min(guard.buf.len());
-            for slot in &mut out[..n] {
-                *slot = guard.buf.pop_front().unwrap();
-            }
+            let n = drain_deque_into(&mut guard.buf, out);
             return Ok(TryReadStatus::Bytes(n));
         }
         if guard.writer_closed {
@@ -135,11 +148,7 @@ impl Read for PipeReader {
         if guard.buf.is_empty() {
             return Ok(0);
         }
-        let n = out.len().min(guard.buf.len());
-        for slot in &mut out[..n] {
-            *slot = guard.buf.pop_front().unwrap();
-        }
-        Ok(n)
+        Ok(drain_deque_into(&mut guard.buf, out))
     }
 }
 
