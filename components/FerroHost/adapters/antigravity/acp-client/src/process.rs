@@ -2006,14 +2006,27 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn kill_unreaped_process_group_and_reap_kills_same_group_descendants() {
+        use std::os::unix::io::{AsRawFd, OwnedFd};
         use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
 
+        struct UnreapedChildGuard(Option<Child>);
+        impl Drop for UnreapedChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    kill_unreaped_process_group_and_reap(&mut child);
+                }
+            }
+        }
+
         let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", "sleep 30 & echo $!; exec sleep 30"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+        cmd.args([
+            "-c",
+            "exec 3<&0; (printf 'ready\\n'; exec cat <&3) & exec >/dev/null; exec cat <&3",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
         // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates the spawned shell and its
         // background worker in a fresh process group whose PGID equals `child.id()`.
         unsafe {
@@ -2031,73 +2044,209 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner());
             cmd.spawn().expect("spawn isolated process group")
         };
-        let leader_pid = libc::pid_t::try_from(child.id()).expect("leader pid fits pid_t");
+        let stdin_keepalive = child.stdin.take().expect("stdin pipe");
         let stdout = child.stdout.take().expect("stdout pipe");
-        let mut reader = BufReader::new(stdout);
+        let mut child_guard = UnreapedChildGuard(Some(child));
+        let stdout_fd = OwnedFd::from(stdout);
+        set_fd_nonblocking(stdout_fd.as_raw_fd(), "test stdout")
+            .expect("set test stdout nonblocking");
 
-        struct DescendantGuard {
-            leader_pid: libc::pid_t,
-            worker_pid: Option<libc::pid_t>,
-            disarmed: bool,
-        }
-        impl Drop for DescendantGuard {
-            fn drop(&mut self) {
-                if !self.disarmed {
-                    unsafe {
-                        let _ = libc::kill(-self.leader_pid, libc::SIGKILL);
-                        if let Some(worker) = self.worker_pid {
-                            let _ = libc::kill(worker, libc::SIGKILL);
-                        }
-                    }
+        // Wait with a bounded byte buffer and strict deadline for `"ready\n"`, proving the
+        // background same-group worker started and owns the stdout pipe write end.
+        let startup_deadline = Instant::now() + Duration::from_secs(2);
+        let mut ready_buf = [0u8; 64];
+        let mut ready_len = 0usize;
+        while &ready_buf[..ready_len] != b"ready\n" {
+            let now = Instant::now();
+            assert!(
+                now < startup_deadline,
+                "timed out waiting for background worker ready marker (read {:?})",
+                String::from_utf8_lossy(&ready_buf[..ready_len])
+            );
+            let remaining = startup_deadline - now;
+            let timeout_ms =
+                remaining.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd: stdout_fd.as_raw_fd(),
+                events: libc::POLLIN | libc::POLLHUP,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to one valid `pollfd` for our owned `stdout_fd`.
+            let poll_rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if poll_rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
                 }
+                panic!("poll waiting for worker ready marker failed: {err}");
+            }
+            if poll_rc == 0 {
+                continue;
+            }
+            assert_eq!(
+                pfd.revents & (libc::POLLERR | libc::POLLNVAL),
+                0,
+                "unexpected poll error revents={:#x} while waiting for worker startup",
+                pfd.revents
+            );
+            loop {
+                let dst = &mut ready_buf[ready_len..];
+                if dst.is_empty() {
+                    panic!(
+                        "worker startup output exceeded {} bytes: {:?}",
+                        ready_buf.len(),
+                        String::from_utf8_lossy(&ready_buf[..ready_len])
+                    );
+                }
+                // SAFETY: `stdout_fd` is a valid owned non-blocking FD and `dst` is valid
+                // writable memory.
+                let read_rc = unsafe {
+                    libc::read(stdout_fd.as_raw_fd(), dst.as_mut_ptr().cast(), dst.len())
+                };
+                if read_rc > 0 {
+                    ready_len += read_rc as usize;
+                    assert!(
+                        b"ready\n".starts_with(&ready_buf[..ready_len]),
+                        "unexpected worker startup output: {:?}",
+                        String::from_utf8_lossy(&ready_buf[..ready_len])
+                    );
+                    if ready_len == b"ready\n".len() {
+                        break;
+                    }
+                    continue;
+                }
+                if read_rc == 0 {
+                    panic!(
+                        "stdout reached unexpected EOF during worker startup after {:?}",
+                        String::from_utf8_lossy(&ready_buf[..ready_len])
+                    );
+                }
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock
+                    || err.raw_os_error() == Some(libc::EAGAIN)
+                    || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                {
+                    break;
+                }
+                panic!("non-blocking read during worker startup failed: {err}");
             }
         }
-        let mut guard = DescendantGuard {
-            leader_pid,
-            worker_pid: None,
-            disarmed: false,
-        };
+        assert_eq!(&ready_buf[..ready_len], b"ready\n");
 
-        let mut line = String::new();
-        reader.read_line(&mut line).expect("read worker pid");
-        let worker_pid: libc::pid_t = line
-            .trim()
-            .parse()
-            .expect("background worker pid must parse as pid_t");
-        assert!(worker_pid > 0 && worker_pid != leader_pid);
-        guard.worker_pid = Some(worker_pid);
-
-        // Confirm both leader and same-group worker are alive before teardown.
-        assert_eq!(unsafe { libc::kill(leader_pid, 0) }, 0);
-        assert_eq!(unsafe { libc::kill(worker_pid, 0) }, 0);
-
-        kill_unreaped_process_group_and_reap(&mut child);
-
-        // Both processes inherited stdout; reading to EOF event-waits until both have exited
-        // without using any sleeps.
-        let mut sink = [0u8; 16];
-        while reader.read(&mut sink).expect("drain stdout to EOF") > 0 {}
-
-        // Leader is already reaped by `child.wait()`.
-        assert_eq!(unsafe { libc::kill(leader_pid, 0) }, -1);
-        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
-
-        // Reparented killed worker may briefly remain a zombie until init/subreaper reaps it;
-        // bounded yield poll with zero sleeps verifies `ESRCH`.
-        let deadline = Instant::now() + Duration::from_secs(2);
+        // Confirm stdout is not yet at EOF while the background worker is alive holding it open.
+        let mut probe = [0u8; 16];
         loop {
-            if unsafe { libc::kill(worker_pid, 0) } == -1
-                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-            {
-                guard.disarmed = true;
+            // SAFETY: `stdout_fd` is a valid owned non-blocking FD and `probe` is valid writable
+            // memory.
+            let rc = unsafe {
+                libc::read(
+                    stdout_fd.as_raw_fd(),
+                    probe.as_mut_ptr().cast(),
+                    probe.len(),
+                )
+            };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                assert!(
+                    err.kind() == io::ErrorKind::WouldBlock
+                        || err.raw_os_error() == Some(libc::EAGAIN)
+                        || err.raw_os_error() == Some(libc::EWOULDBLOCK),
+                    "expected WouldBlock on live worker stdout, got {err}"
+                );
                 break;
             }
-            assert!(
-                Instant::now() < deadline,
-                "same-group descendant pid {worker_pid} survived kill_unreaped_process_group_and_reap"
-            );
-            thread::yield_now();
+            panic!("expected worker stdout to remain open and idle before teardown, got rc={rc}");
         }
+
+        // Disarm `UnreapedChildGuard` permanently BEFORE reaping so a subsequent assertion failure
+        // can never signal a recycled PID or PGID; any surviving worker exits via stdin EOF when
+        // `stdin_keepalive` drops on unwind.
+        let mut child = child_guard
+            .0
+            .take()
+            .expect("unreaped child must still be present before teardown");
+        kill_unreaped_process_group_and_reap(&mut child);
+
+        // Wait with a strict bounded deadline for stdout EOF while `stdin_keepalive` is STILL open.
+        // Because the leader closed stdout (`exec >/dev/null`) and is reaped, EOF proves the
+        // same-group worker exited and closed its FDs even under deferred PID 1 / subreaper
+        // zombie reaping.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut sink = [0u8; 64];
+        let mut saw_eof = false;
+        while !saw_eof {
+            let now = Instant::now();
+            assert!(
+                now < deadline,
+                "same-group descendant kept stdout open past deadline after kill_unreaped_process_group_and_reap"
+            );
+            let remaining = deadline - now;
+            let timeout_ms =
+                remaining.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd: stdout_fd.as_raw_fd(),
+                events: libc::POLLIN | libc::POLLHUP,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to one valid `pollfd` for our owned `stdout_fd`.
+            let poll_rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if poll_rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                panic!("poll waiting for worker stdout EOF failed: {err}");
+            }
+            if poll_rc == 0 {
+                continue;
+            }
+            assert_eq!(
+                pfd.revents & (libc::POLLERR | libc::POLLNVAL),
+                0,
+                "unexpected poll error revents={:#x} while waiting for worker stdout EOF",
+                pfd.revents
+            );
+            loop {
+                // SAFETY: `stdout_fd` is a valid owned non-blocking FD and `sink` is valid
+                // writable memory.
+                let read_rc = unsafe {
+                    libc::read(stdout_fd.as_raw_fd(), sink.as_mut_ptr().cast(), sink.len())
+                };
+                if read_rc == 0 {
+                    saw_eof = true;
+                    break;
+                }
+                if read_rc > 0 {
+                    panic!(
+                        "unexpected trailing bytes on worker stdout during teardown: {:?}",
+                        String::from_utf8_lossy(&sink[..read_rc as usize])
+                    );
+                }
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock
+                    || err.raw_os_error() == Some(libc::EAGAIN)
+                    || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                {
+                    break;
+                }
+                panic!("non-blocking read waiting for worker stdout EOF failed: {err}");
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "worker stdout EOF arrived after deadline"
+        );
+
+        drop(stdin_keepalive);
     }
 
     #[cfg(unix)]
