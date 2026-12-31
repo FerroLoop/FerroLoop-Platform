@@ -1737,11 +1737,57 @@ mod tests {
         assert!(store.agent_by_name("grace").unwrap().is_none());
 
         drop(guard);
+        run_for_workspace(&store, parse(&["fl", "retire", "ada", "--by", "owner"])).unwrap();
+        assert_eq!(
+            store.agent_by_name("ada").unwrap().unwrap().status,
+            AgentStatus::Retired
+        );
+    }
 
-        // Shared live-control authority (e.g. an in-flight ACP control) must also block
-        // `fl agent register` (including assignment-changing --replace) and `fl agent retire`.
+    #[test]
+    fn agent_register_and_retire_blocked_by_shared_authority_guard() {
+        use clap::Parser;
+
+        let _env = crate::cmd::wire::tests::hook_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let store = fl_store::open_store(&dir.path().join("workspace.fls")).unwrap();
+        let parse = |args: &[&str]| AgentTestCli::try_parse_from(args).unwrap().cmd;
+        run_for_workspace(
+            &store,
+            parse(&[
+                "fl",
+                "register",
+                "Ada",
+                "--project",
+                "ferroloop",
+                "--role",
+                "assistant",
+                "--create-area",
+                "--by",
+                "owner",
+            ]),
+        )
+        .unwrap();
+        let before = store.agent_by_name("ada").unwrap().unwrap();
+        let journal = store.registry_events_after(0).unwrap();
+
+        // A shared guard (e.g., live Hub ACP control) must block exclusive CLI mutations.
         let shared =
             fl_store::registry_authority::RegistryAuthorityGuard::acquire(&store, false).unwrap();
+        let new_reg = run_for_workspace(
+            &store,
+            parse(&[
+                "fl",
+                "register",
+                "Grace",
+                "--project",
+                "ferroloop",
+                "--role",
+                "assistant",
+                "--by",
+                "owner",
+            ]),
+        );
         let reassign = run_for_workspace(
             &store,
             parse(&[
@@ -1749,7 +1795,7 @@ mod tests {
                 "register",
                 "Ada",
                 "--project",
-                "other-area",
+                "other",
                 "--role",
                 "assistant",
                 "--create-area",
@@ -1758,18 +1804,39 @@ mod tests {
                 "owner",
             ]),
         );
-        let retire_shared =
-            run_for_workspace(&store, parse(&["fl", "retire", "ada", "--by", "owner"]));
-        for result in [reassign, retire_shared] {
+        let retire = run_for_workspace(&store, parse(&["fl", "retire", "ada", "--by", "owner"]));
+        for result in [new_reg, reassign, retire] {
             assert!(matches!(
                 result,
-                Err((_, message)) if message.contains("lifecycle operation is in progress")
+                Err((_, message)) if message.contains("operation is in progress")
             ));
         }
         assert_eq!(store.registry_events_after(0).unwrap(), journal);
         assert_eq!(store.agent_by_name("ada").unwrap().unwrap(), before);
-        drop(shared);
+        assert!(store.agent_by_name("grace").unwrap().is_none());
 
+        drop(shared);
+        run_for_workspace(
+            &store,
+            parse(&[
+                "fl",
+                "register",
+                "Ada",
+                "--project",
+                "other",
+                "--role",
+                "assistant",
+                "--create-area",
+                "--replace",
+                "--by",
+                "owner",
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            store.agent_by_name("ada").unwrap().unwrap().project,
+            "other"
+        );
         run_for_workspace(&store, parse(&["fl", "retire", "ada", "--by", "owner"])).unwrap();
         assert_eq!(
             store.agent_by_name("ada").unwrap().unwrap().status,

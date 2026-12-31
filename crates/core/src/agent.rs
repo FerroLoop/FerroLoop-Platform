@@ -415,7 +415,7 @@ impl ProjectAssignmentMatcher<'_> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegisterAgentArgs {
     pub display_name: String,
     pub email: Option<String>,

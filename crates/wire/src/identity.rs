@@ -29,7 +29,9 @@ use ferrohost_lemonade_terminal as lemonade_terminal;
 use ferrohost_muse_route_evidence::{self as muse_route, transcripts as muse_transcripts};
 use ferrohost_muse_transcript_evidence::{identity_model_messages_text, is_accepted_user_intent};
 use ferrohost_ollama_terminal as ollama_terminal;
-use fl_core::agent::{AgentRole, AgentStatus};
+use fl_core::agent::{
+    AgentRecord, AgentRegistrationPolicy, AgentRole, AgentStatus, RegisterAgentArgs,
+};
 use fl_core::at::At;
 use fl_core::ferrowire::{WireDeliveryRuntime, hosted_codex_runtime_slug};
 use fl_core::ids::RevisionId;
@@ -969,16 +971,25 @@ pub struct RouteTable {
     external_codex_registrations: BTreeMap<String, Arc<str>>,
 }
 
-/// A private, complete route snapshot ready for an atomic rename on its own filesystem.
-struct PreparedRouteSave<'a> {
-    target: &'a Path,
+/// A private, complete route snapshot staged on the target filesystem and ready for
+/// atomic publication via [`StagedRouteSave::commit`]. Dropping without committing
+/// unlinks the staged temporary file.
+pub struct StagedRouteSave {
+    target: PathBuf,
     temporary: PathBuf,
+    committed: bool,
 }
 
-impl<'a> PreparedRouteSave<'a> {
-    fn new(target: &'a Path, bytes: &[u8]) -> io::Result<Self> {
-        if let Some(parent) = target.parent() {
+impl StagedRouteSave {
+    fn new(target: PathBuf, bytes: &[u8]) -> io::Result<Self> {
+        if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
+        }
+        if fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_dir()) {
+            return Err(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                format!("route table path `{}` is a directory", target.display()),
+            ));
         }
         // A name of our own per call: no two writers can share a half-written file.
         static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -993,20 +1004,94 @@ impl<'a> PreparedRouteSave<'a> {
             opts.mode(0o600);
         }
         let mut file = opts.open(&temporary)?;
-        let prepared = Self { target, temporary };
+        let staged = Self {
+            target,
+            temporary,
+            committed: false,
+        };
         file.write_all(bytes)?;
         file.sync_all()?;
-        Ok(prepared)
+        Ok(staged)
     }
 
-    fn publish(self) -> io::Result<()> {
-        fs::rename(&self.temporary, self.target)
+    pub fn commit(mut self) -> io::Result<()> {
+        fs::rename(&self.temporary, &self.target)?;
+        self.committed = true;
+        Ok(())
     }
 }
 
-impl Drop for PreparedRouteSave<'_> {
+impl Drop for StagedRouteSave {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.temporary);
+        if !self.committed {
+            let _ = fs::remove_file(&self.temporary);
+        }
+    }
+}
+
+/// Roll back a just-committed `MemberOnly` registration when the accompanying route
+/// publication fails after staging. The caller must still hold exclusive workspace
+/// registry authority.
+pub fn rollback_member_assignment(
+    store: &(impl AgentRegistry + ?Sized),
+    expected_agent: Option<&AgentRecord>,
+    committed: &AgentRecord,
+    at: &At,
+) -> Result<(), StoreError> {
+    match expected_agent {
+        Some(prior) => {
+            store.register_agent_with_policy(
+                RegisterAgentArgs {
+                    display_name: prior.display_name.clone(),
+                    email: Some(prior.email.clone()),
+                    project: prior.project.clone(),
+                    role: prior.role.clone(),
+                    extra_areas: prior.extra_areas.clone(),
+                    create_area: true,
+                    replace: true,
+                    at: at.clone(),
+                    by: prior.by.clone(),
+                },
+                AgentRegistrationPolicy::MemberOnly,
+            )?;
+            if prior.status == AgentStatus::Retired {
+                store.retire_agent_with_policy(
+                    &committed.id,
+                    at.clone(),
+                    &prior.by,
+                    AgentRegistrationPolicy::MemberOnly,
+                )?;
+            }
+            Ok(())
+        }
+        None => {
+            store.retire_agent_with_policy(
+                &committed.id,
+                at.clone(),
+                &committed.by,
+                AgentRegistrationPolicy::MemberOnly,
+            )?;
+            Ok(())
+        }
+    }
+}
+
+/// A private, complete route snapshot ready for an atomic rename on its own filesystem.
+struct PreparedRouteSave<'a> {
+    target: &'a Path,
+    staged: StagedRouteSave,
+}
+
+impl<'a> PreparedRouteSave<'a> {
+    fn new(target: &'a Path, bytes: &[u8]) -> io::Result<Self> {
+        Ok(Self {
+            target,
+            staged: StagedRouteSave::new(target.to_path_buf(), bytes)?,
+        })
+    }
+
+    fn publish(self) -> io::Result<()> {
+        self.staged.commit()
     }
 }
 
@@ -3918,6 +4003,20 @@ impl RouteTable {
         }
     }
 
+    /// Stage a private, synced route snapshot on the target filesystem without replacing
+    /// the target file yet. Call [`StagedRouteSave::commit`] to atomically publish it;
+    /// dropping the returned handle cleans up the temporary file.
+    pub fn stage_save(&self, custom_path: Option<&Path>) -> std::io::Result<StagedRouteSave> {
+        #[cfg(test)]
+        refuse_default_route_path(custom_path, "stage_save");
+        let target = resolve_routes_path(
+            custom_path,
+            std::env::var_os("FL_WIRE_ROUTES").as_deref(),
+            None,
+        );
+        StagedRouteSave::new(target, &self.serialized()?)
+    }
+
     pub fn save(&self, custom_path: Option<&Path>) -> std::io::Result<()> {
         #[cfg(test)]
         refuse_default_route_path(custom_path, "save");
@@ -3926,7 +4025,7 @@ impl RouteTable {
             std::env::var_os("FL_WIRE_ROUTES").as_deref(),
             None,
         );
-        PreparedRouteSave::new(&target, &self.serialized()?)?.publish()
+        StagedRouteSave::new(target, &self.serialized()?)?.commit()
     }
 
     fn serialized(&self) -> io::Result<Vec<u8>> {
@@ -11111,7 +11210,7 @@ mod tests {
         let stage = || table.prepare_external_rebind_fallback(&legacy).unwrap();
         let failed = stage();
         assert_eq!(fs::read(&legacy).unwrap(), before);
-        fs::remove_file(&failed.fallback.temporary).unwrap();
+        fs::remove_file(&failed.fallback.staged.temporary).unwrap();
         assert!(failed.publish().is_err());
         assert_eq!(fs::read(&legacy).unwrap(), before);
 
