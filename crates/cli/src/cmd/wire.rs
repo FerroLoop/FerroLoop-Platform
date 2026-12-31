@@ -397,6 +397,7 @@ struct WorkspaceRouteAssignment<'a> {
     store: &'a AnyStore,
     guard: &'a RegistryAuthorityGuard,
     expected_agent: Option<&'a AgentRecord>,
+    exclusive_authority: bool,
 }
 
 fn cli_host_probes_allowed() -> bool {
@@ -963,7 +964,17 @@ fn record_caller_route_with_provenance_meta(
                 .map_err(|error| error.to_string())?
                 .is_some_and(|agent| agent.role.has_review_authority()));
     let sock = resolve_socket_path(env, None);
-    let connection = LocalClient::connect(&sock, DEFAULT_LOCAL_RPC_TIMEOUT);
+    let skip_daemon_rpc = meta
+        .workspace_assignment
+        .is_some_and(|assignment| assignment.exclusive_authority);
+    let connection = if skip_daemon_rpc {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "skip daemon route RPC while holding exclusive registry authority",
+        ))
+    } else {
+        LocalClient::connect(&sock, DEFAULT_LOCAL_RPC_TIMEOUT)
+    };
     if let Ok(mut client) = connection {
         let hosted_id = meta.hosted_id.map(str::to_string);
         let hydration_generation = meta.hydration_generation.map(str::to_string);
@@ -2717,6 +2728,7 @@ fn execute_hosted_claude_hook(
                     store: &store,
                     guard: &assignments,
                     expected_agent: None,
+                    exclusive_authority: false,
                 }),
                 hosted_claude_hook: Some(&claim),
             },
@@ -3027,6 +3039,15 @@ const STARTUP_WAIT: Duration = Duration::from_secs(5);
 fn open_registration_registry(
     env: &StateEnv<'_>,
     generation: Option<&str>,
+    ready: impl FnMut(&AnyStore) -> Result<bool, String>,
+) -> Result<(AnyStore, RegistryAuthorityGuard), (i32, String)> {
+    open_registration_registry_with_mode(env, generation, false, ready)
+}
+
+fn open_registration_registry_with_mode(
+    env: &StateEnv<'_>,
+    generation: Option<&str>,
+    exclusive: bool,
     mut ready: impl FnMut(&AnyStore) -> Result<bool, String>,
 ) -> Result<(AnyStore, RegistryAuthorityGuard), (i32, String)> {
     const RETRY_INTERVAL: Duration = Duration::from_millis(50);
@@ -3036,7 +3057,7 @@ fn open_registration_registry(
         .open_for_scope(Some(&StateScope::Workspace))
         .map_err(|error| (1, error))?;
     let mut pending = false;
-    match RegistryAuthorityGuard::acquire(&store, false) {
+    match RegistryAuthorityGuard::acquire(&store, exclusive) {
         Ok(guard) => {
             if ready(&store).map_err(|error| (1, error))? {
                 return Ok((store, guard));
@@ -3062,7 +3083,7 @@ fn open_registration_registry(
             };
             return Err((1, error));
         }
-        match RegistryAuthorityGuard::acquire_for_bound_file(path.clone(), kind, false) {
+        match RegistryAuthorityGuard::acquire_for_bound_file(path.clone(), kind, exclusive) {
             Ok(guard) => match guard.try_reopen_store() {
                 Ok(store) => {
                     if ready(&store).map_err(|error| (1, error))? {
@@ -3080,6 +3101,39 @@ fn open_registration_registry(
             Err(error) => return Err((1, error.to_string())),
         }
     }
+}
+
+/// True when registering `args` against `existing` mutates an agent's assignment
+/// (reactivating a retired agent, changing normalized `project`, `role`, or
+/// normalized `extra_areas`, or replacing a Lead slot) rather than refreshing an
+/// identical active assignment or registering a fresh non-Lead member.
+fn registration_changes_assignment(
+    existing: Option<&AgentRecord>,
+    args: &RegisterAgentArgs,
+) -> bool {
+    let Some(prev) = existing else {
+        return args.role == AgentRole::Lead && args.replace;
+    };
+    if prev.status != AgentStatus::Active {
+        return true;
+    }
+    let Ok(project) = validate_slug(&args.project) else {
+        return false;
+    };
+    let Ok(mut extra_areas) = args
+        .extra_areas
+        .iter()
+        .map(|area| validate_slug(area))
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return false;
+    };
+    extra_areas.sort();
+    extra_areas.dedup();
+    let mut prev_extras = prev.extra_areas.clone();
+    prev_extras.sort();
+    prev_extras.dedup();
+    prev.project != project || prev.role != args.role || prev_extras != extra_areas
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3144,113 +3198,163 @@ fn execute_register_with_hydration_env_output(
         caller_generation
     };
 
-    // Route publication is an external effect of the checked assignment. Hold the
-    // workspace guard until publication, registration and hydration acknowledgement finish.
-    let (store, assignments) = open_registration_registry(env, fence_generation, |_| Ok(true))?;
-
     let captured_session_id = captured_route
         .as_ref()
         .and_then(VendorRoute::session_identity)
         .map(|(_kind, sid)| sid);
     let captured_route_pid = captured_route.as_ref().and_then(VendorRoute::route_pid);
-    let verdict = match evaluate_registration_guard(RegistrationGuardArgs {
-        env,
-        store: Some(&store),
-        persona: &by,
-        challenger_vendor: challenger_vendor_from_env,
-        challenger_adapter: chal_adapter,
-        challenger_session_identity: captured_route
-            .as_ref()
-            .and_then(VendorRoute::session_identity),
-        challenger_pid: captured_route_pid,
-        raw_hosted_id: trimmed_hid,
-        raw_generation: caller_generation,
-        env_persona: env_persona.as_deref(),
-        has_foreign_agy_env,
-        ignore_process_hosted_env: false,
-        replace,
-        proc_ctx: CallerProcessContext::Register {
-            self_pid: std::process::id(),
-            captured_route_pid,
-            session_id: captured_session_id,
-        },
-    }) {
-        Ok(verdict) => verdict,
-        Err(refusal) => {
-            record_registration_diagnostic(env, *refusal.diagnostic);
-            return Err((1, refusal.message));
-        }
-    };
 
-    let hosted_identity_dropped = trimmed_hid.is_some() && verdict.effective_hosted_id.is_none();
-    let hydration_generation_dropped = caller_generation
-        .map(str::trim)
-        .is_some_and(|g| !g.is_empty())
-        && verdict.effective_generation.is_none();
+    // Route publication is an external effect of the checked assignment. Hold the
+    // workspace guard until publication, registration and hydration acknowledgement finish.
+    // Ordinary same-assignment registration/hydration stays on shared authority; assignment
+    // changes upgrade to exclusive authority so live ACP controls are mutually excluded.
+    let mut exclusive_authority = false;
+    let (
+        store,
+        assignments,
+        verdict,
+        existing,
+        args,
+        reattachment,
+        hosted_reattachment,
+        route,
+        hosted_identity_dropped,
+        hydration_generation_dropped,
+    ) = loop {
+        let (store, assignments) = open_registration_registry_with_mode(
+            env,
+            fence_generation,
+            exclusive_authority,
+            |_| Ok(true),
+        )?;
 
-    let existing = store.agent_by_name(&by).map_err(registration_error)?;
-    let (role, extra_areas) = preserve_on_replace(
-        existing.as_ref(),
-        replace,
-        parsed_role,
-        extras,
-        extra_areas.is_some(),
-    );
-    let args = RegisterAgentArgs {
-        display_name: name,
-        email: None,
-        project,
-        role,
-        extra_areas,
-        create_area: true,
-        replace,
-        at: now_at(),
-        by: by.clone(),
-    };
-    if replace || existing.is_none() {
-        fl_hub::lifecycle::fence_hydration_register(&store, &by, fence_generation)
-            .map_err(|msg| (1, msg))?;
-    }
-    let reattachment =
-        supervisor_reattachment(&args, existing.as_ref()).map_err(registration_error)?;
-    let mut hosted_reattachment = false;
-    let route = match (reattachment, captured_route) {
-        (Some(supervisor), Some(captured)) => {
-            let incumbent = existing_route_for(env, &by);
-            let hosted_route = verdict.hosted_assignment.as_ref().and_then(|assignment| {
-                let route =
-                    hosted_supervisor_route(assignment, supervisor, &captured, incumbent.as_ref())?;
-                if let Some(binding) = route.codex_binding()
-                    && !fl_wire::supervisor_startup::writable_thread(
-                        &store,
-                        supervisor,
-                        verdict.effective_hosted_id.as_deref()?,
-                        verdict.effective_generation.as_deref()?,
-                        route.session_identity()?.1,
-                        binding.cwd(),
-                    )
-                {
-                    return None;
-                }
-                Some(route)
-            });
-            hosted_reattachment = hosted_route.is_some();
-            let same_route = incumbent.as_ref().is_some_and(|route| {
-                route == &captured
-                    || (route.canonical_vendor() == captured.canonical_vendor()
-                        && route.session_identity().is_some()
-                        && route.session_identity() == captured.session_identity())
-            });
-            if !hosted_reattachment && !same_route {
-                return Err(registration_error(
-                    StoreError::SupervisorRegistrationRequiresOwner,
-                ));
+        let verdict = match evaluate_registration_guard(RegistrationGuardArgs {
+            env,
+            store: Some(&store),
+            persona: &by,
+            challenger_vendor: challenger_vendor_from_env,
+            challenger_adapter: chal_adapter,
+            challenger_session_identity: captured_route
+                .as_ref()
+                .and_then(VendorRoute::session_identity),
+            challenger_pid: captured_route_pid,
+            raw_hosted_id: trimmed_hid,
+            raw_generation: caller_generation,
+            env_persona: env_persona.as_deref(),
+            has_foreign_agy_env,
+            ignore_process_hosted_env: false,
+            replace,
+            proc_ctx: CallerProcessContext::Register {
+                self_pid: std::process::id(),
+                captured_route_pid,
+                session_id: captured_session_id,
+            },
+        }) {
+            Ok(verdict) => verdict,
+            Err(refusal) => {
+                record_registration_diagnostic(env, *refusal.diagnostic);
+                return Err((1, refusal.message));
             }
-            hosted_route
+        };
+
+        let hosted_identity_dropped =
+            trimmed_hid.is_some() && verdict.effective_hosted_id.is_none();
+        let hydration_generation_dropped = caller_generation
+            .map(str::trim)
+            .is_some_and(|g| !g.is_empty())
+            && verdict.effective_generation.is_none();
+
+        let existing = store.agent_by_name(&by).map_err(registration_error)?;
+        let (role, extra_areas) = preserve_on_replace(
+            existing.as_ref(),
+            replace,
+            parsed_role.clone(),
+            extras.clone(),
+            extra_areas.is_some(),
+        );
+        let args = RegisterAgentArgs {
+            display_name: name.clone(),
+            email: None,
+            project: project.clone(),
+            role,
+            extra_areas,
+            create_area: true,
+            replace,
+            at: now_at(),
+            by: by.clone(),
+        };
+        if replace || existing.is_none() {
+            fl_hub::lifecycle::fence_hydration_register(&store, &by, fence_generation)
+                .map_err(|msg| (1, msg))?;
         }
-        (Some(_), None) => None,
-        (None, route) if replace || existing.is_none() => route,
-        (None, _) => None,
+        let reattachment =
+            supervisor_reattachment(&args, existing.as_ref()).map_err(registration_error)?;
+        if !exclusive_authority
+            && reattachment.is_none()
+            && replace
+            && registration_changes_assignment(existing.as_ref(), &args)
+        {
+            drop(store);
+            drop(assignments);
+            exclusive_authority = true;
+            continue;
+        }
+        let mut hosted_reattachment = false;
+        let route = match (reattachment, captured_route.clone()) {
+            (Some(supervisor), Some(captured)) => {
+                let incumbent = existing_route_for(env, &by);
+                let hosted_route = verdict.hosted_assignment.as_ref().and_then(|assignment| {
+                    let route = hosted_supervisor_route(
+                        assignment,
+                        supervisor,
+                        &captured,
+                        incumbent.as_ref(),
+                    )?;
+                    if let Some(binding) = route.codex_binding()
+                        && !fl_wire::supervisor_startup::writable_thread(
+                            &store,
+                            supervisor,
+                            verdict.effective_hosted_id.as_deref()?,
+                            verdict.effective_generation.as_deref()?,
+                            route.session_identity()?.1,
+                            binding.cwd(),
+                        )
+                    {
+                        return None;
+                    }
+                    Some(route)
+                });
+                hosted_reattachment = hosted_route.is_some();
+                let same_route = incumbent.as_ref().is_some_and(|route| {
+                    route == &captured
+                        || (route.canonical_vendor() == captured.canonical_vendor()
+                            && route.session_identity().is_some()
+                            && route.session_identity() == captured.session_identity())
+                });
+                if !hosted_reattachment && !same_route {
+                    return Err(registration_error(
+                        StoreError::SupervisorRegistrationRequiresOwner,
+                    ));
+                }
+                hosted_route
+            }
+            (Some(_), None) => None,
+            (None, route) if replace || existing.is_none() => route,
+            (None, _) => None,
+        };
+        let reattachment = reattachment.cloned();
+        break (
+            store,
+            assignments,
+            verdict,
+            existing,
+            args,
+            reattachment,
+            hosted_reattachment,
+            route,
+            hosted_identity_dropped,
+            hydration_generation_dropped,
+        );
     };
 
     if let Some(route) = route {
@@ -3269,6 +3373,7 @@ fn execute_register_with_hydration_env_output(
                     store: &store,
                     guard: &assignments,
                     expected_agent: existing.as_ref(),
+                    exclusive_authority,
                 }),
                 hosted_claude_hook: None,
             },
@@ -3276,7 +3381,7 @@ fn execute_register_with_hydration_env_output(
         .map_err(|error| (1, format!("route registration failed: {error}")))?;
     }
 
-    let result = if let Some(supervisor) = reattachment {
+    let result = if let Some(ref supervisor) = reattachment {
         Ok(supervisor.clone())
     } else {
         store.register_agent_with_policy(args, AgentRegistrationPolicy::MemberOnly)
@@ -8470,5 +8575,211 @@ pub(crate) mod tests {
             std::env::remove_var("FL_WIRE_DISABLE_HOST_DISCOVERY");
             std::env::remove_var("FL_HOSTED_ID");
         }
+    }
+
+    #[test]
+    fn registration_changes_assignment_classifies_same_vs_changed_assignments() {
+        let base_args = |project: &str, role: AgentRole, extra_areas: Vec<&str>, replace: bool| {
+            RegisterAgentArgs {
+                display_name: "acp-test".into(),
+                email: None,
+                project: project.into(),
+                role,
+                extra_areas: extra_areas.into_iter().map(ToOwned::to_owned).collect(),
+                create_area: true,
+                replace,
+                at: now_at(),
+                by: "acp-test".into(),
+            }
+        };
+        let active = AgentRecord {
+            id: fl_core::ids::AgentId(fl_core::ids::seq_iri(1)),
+            name_key: "acp-test".into(),
+            display_name: "acp-test".into(),
+            email: "acp-test@ferroloop.local".into(),
+            project: "test-project".into(),
+            role: AgentRole::Assistant,
+            extra_areas: vec!["alpha".into(), "beta".into()],
+            status: AgentStatus::Active,
+            updated_at: now_at(),
+            by: "owner".into(),
+        };
+
+        // Fresh non-Lead member registration has no prior live assignment to mutate.
+        assert!(!registration_changes_assignment(
+            None,
+            &base_args("test-project", AgentRole::Assistant, vec![], false)
+        ));
+        // Lead replacement may displace another active Lead.
+        assert!(registration_changes_assignment(
+            None,
+            &base_args("test-project", AgentRole::Lead, vec![], true)
+        ));
+        // Same active assignment (including slug normalization, duplicate/order differences).
+        assert!(!registration_changes_assignment(
+            Some(&active),
+            &base_args(
+                "Test-Project",
+                AgentRole::Assistant,
+                vec!["Beta", "alpha", "ALPHA"],
+                true,
+            )
+        ));
+        // Project, role, extra_areas, or retired reactivation all mutate assignment.
+        assert!(registration_changes_assignment(
+            Some(&active),
+            &base_args(
+                "new-area",
+                AgentRole::Assistant,
+                vec!["alpha", "beta"],
+                true
+            )
+        ));
+        assert!(registration_changes_assignment(
+            Some(&active),
+            &base_args(
+                "test-project",
+                AgentRole::Custom("developer".into()),
+                vec!["alpha", "beta"],
+                true,
+            )
+        ));
+        assert!(registration_changes_assignment(
+            Some(&active),
+            &base_args("test-project", AgentRole::Assistant, vec!["alpha"], true)
+        ));
+        let mut retired = active.clone();
+        retired.status = AgentStatus::Retired;
+        assert!(registration_changes_assignment(
+            Some(&retired),
+            &base_args(
+                "test-project",
+                AgentRole::Assistant,
+                vec!["alpha", "beta"],
+                true,
+            )
+        ));
+    }
+
+    #[test]
+    fn wire_register_assignment_change_requires_exclusive_authority_while_same_assignment_succeeds()
+    {
+        let rig = HookRig::new(Some("acp-test"));
+        let env = StateEnv {
+            explicit_db: Some(&rig.db),
+            default_store: &rig.db,
+            cfg: &rig.cfg,
+            cwd: rig.dir.path(),
+        };
+        let store = env.open_for_scope(Some(&StateScope::Workspace)).unwrap();
+        store
+            .register_agent(RegisterAgentArgs {
+                display_name: "acp-test".into(),
+                email: None,
+                project: "test-project".into(),
+                role: AgentRole::Assistant,
+                extra_areas: vec![],
+                create_area: true,
+                replace: false,
+                at: now_at(),
+                by: "owner".into(),
+            })
+            .unwrap();
+
+        // Simulate a live ACP control holding shared RegistryAuthorityGuard.
+        let live_control = RegistryAuthorityGuard::acquire(&store, false).unwrap();
+        drop(store);
+
+        // Assignment-changing re-registrations must fail fast with Busy and leave registry untouched.
+        let (_, err) = execute_register_with_hydration_env(
+            &env,
+            "acp-test".into(),
+            "new-area".into(),
+            "assistant".into(),
+            None,
+            true,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("operation is in progress"),
+            "expected Busy refusal for project change under shared live-control guard, got: {err}"
+        );
+        let (_, role_err) = execute_register_with_hydration_env(
+            &env,
+            "acp-test".into(),
+            "test-project".into(),
+            "developer".into(),
+            None,
+            true,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            role_err.contains("operation is in progress"),
+            "expected Busy refusal for role change under shared live-control guard, got: {role_err}"
+        );
+        let (_, extra_err) = execute_register_with_hydration_env(
+            &env,
+            "acp-test".into(),
+            "test-project".into(),
+            "assistant".into(),
+            Some("extra-one".into()),
+            true,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            extra_err.contains("operation is in progress"),
+            "expected Busy refusal for extra_areas change under shared live-control guard, got: {extra_err}"
+        );
+
+        let store = env.open_for_scope(Some(&StateScope::Workspace)).unwrap();
+        let unchanged = store.agent_by_name("acp-test").unwrap().unwrap();
+        assert_eq!(unchanged.project, "test-project");
+        assert_eq!(unchanged.role, AgentRole::Assistant);
+        assert!(unchanged.extra_areas.is_empty());
+        drop(store);
+
+        // Ordinary same-assignment refresh stays on shared authority and still succeeds.
+        assert_eq!(
+            execute_register_with_hydration_env(
+                &env,
+                "acp-test".into(),
+                "test-project".into(),
+                "assistant".into(),
+                None,
+                true,
+                None,
+                None,
+            )
+            .unwrap(),
+            0
+        );
+
+        // Releasing the shared live-control guard allows the assignment change to proceed.
+        drop(live_control);
+        assert_eq!(
+            execute_register_with_hydration_env(
+                &env,
+                "acp-test".into(),
+                "new-area".into(),
+                "assistant".into(),
+                None,
+                true,
+                None,
+                None,
+            )
+            .unwrap(),
+            0
+        );
+        let store = env.open_for_scope(Some(&StateScope::Workspace)).unwrap();
+        assert_eq!(
+            store.agent_by_name("acp-test").unwrap().unwrap().project,
+            "new-area"
+        );
     }
 }

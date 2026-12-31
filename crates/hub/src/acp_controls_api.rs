@@ -32,7 +32,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::HubState;
-use crate::acp_sessions::AcpPermissionResponseOutcome;
+use crate::acp_sessions::{AcpPermissionResponseOutcome, BeginPermissionResponse};
 use crate::api::{HttpRequest, HttpResponse, percent_decode};
 use crate::auth::HubAuthority;
 use crate::ws::{
@@ -514,12 +514,18 @@ fn handle_post_permission_respond<L: AcpDriverLookup + ?Sized>(
     }
 
     crate::api::acp::with_owned_live_driver(state, &canonical_id, &driver, |_, _, _| {
+        let start_epoch = state.acp_permission_state_epoch(&canonical_id, &driver)?;
         let matched = driver
             .pending_permissions()
             .into_iter()
             .find(|perm| perm.request.request_id == permission_id);
         let Some(matched) = matched else {
-            state.mark_absent_acp_permission_cancelled(&canonical_id, &driver, permission_id);
+            state.mark_absent_acp_permission_cancelled(
+                &canonical_id,
+                &driver,
+                permission_id,
+                start_epoch,
+            );
             return Some(HttpResponse::json(
                 200,
                 json!({
@@ -535,8 +541,48 @@ fn handle_post_permission_respond<L: AcpDriverLookup + ?Sized>(
             Err(resp) => return Some(resp),
         };
 
-        let in_flight_guard =
-            state.begin_acp_permission_response(&canonical_id, &driver, matched.clone())?;
+        let in_flight_guard = match state.begin_acp_permission_response(
+            &canonical_id,
+            &driver,
+            matched.clone(),
+            start_epoch,
+        ) {
+            BeginPermissionResponse::Claimed(guard) => *guard,
+            BeginPermissionResponse::DriverUnavailable => return None,
+            BeginPermissionResponse::AlreadyResolvedOrSuperseded => {
+                return Some(HttpResponse::json(
+                    200,
+                    json!({
+                        "session_id": canonical_id,
+                        "permission_id": permission_id,
+                        "outcome": AcpPermissionOutcome::CancelledOrExpired,
+                    }),
+                ));
+            }
+            BeginPermissionResponse::InFlightConflict => {
+                return Some(HttpResponse::json(
+                    409,
+                    json!({
+                        "error": format!(
+                            "permission `{permission_id}` already has a response in progress"
+                        ),
+                        "code": "permission_response_in_progress",
+                    }),
+                ));
+            }
+        };
+
+        if !driver.pending_permissions().iter().any(|p| p == &matched) {
+            in_flight_guard.finish(AcpPermissionResponseOutcome::StaleNotDispatched);
+            return Some(HttpResponse::json(
+                200,
+                json!({
+                    "session_id": canonical_id,
+                    "permission_id": permission_id,
+                    "outcome": AcpPermissionOutcome::CancelledOrExpired,
+                }),
+            ));
+        }
 
         let (outcome, detail) = match driver.respond(response, ACP_CONTROL_TIMEOUT) {
             TurnDeliveryOutcome::Accepted { .. } => {

@@ -1737,6 +1737,39 @@ mod tests {
         assert!(store.agent_by_name("grace").unwrap().is_none());
 
         drop(guard);
+
+        // Shared live-control authority (e.g. an in-flight ACP control) must also block
+        // `fl agent register` (including assignment-changing --replace) and `fl agent retire`.
+        let shared =
+            fl_store::registry_authority::RegistryAuthorityGuard::acquire(&store, false).unwrap();
+        let reassign = run_for_workspace(
+            &store,
+            parse(&[
+                "fl",
+                "register",
+                "Ada",
+                "--project",
+                "other-area",
+                "--role",
+                "assistant",
+                "--create-area",
+                "--replace",
+                "--by",
+                "owner",
+            ]),
+        );
+        let retire_shared =
+            run_for_workspace(&store, parse(&["fl", "retire", "ada", "--by", "owner"]));
+        for result in [reassign, retire_shared] {
+            assert!(matches!(
+                result,
+                Err((_, message)) if message.contains("lifecycle operation is in progress")
+            ));
+        }
+        assert_eq!(store.registry_events_after(0).unwrap(), journal);
+        assert_eq!(store.agent_by_name("ada").unwrap().unwrap(), before);
+        drop(shared);
+
         run_for_workspace(&store, parse(&["fl", "retire", "ada", "--by", "owner"])).unwrap();
         assert_eq!(
             store.agent_by_name("ada").unwrap().unwrap().status,
