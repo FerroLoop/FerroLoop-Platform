@@ -2228,6 +2228,11 @@ fn a_failed_remodel_refreshes_tombstones_when_it_undoes_the_new_record() {
     let home = TempDir::new().unwrap();
     let env = env(&home);
     let grok = HostedSessionRecord {
+        session_protocol: fl_core::SessionProtocolKind::Native,
+        acp_session_id: None,
+        acp_generation: None,
+        acp_profile_fingerprint: None,
+        acp_assignment: None,
         session_id: "grok:ada".into(),
         persona: "ada".into(),
         project: "FerroLoop".into(),

@@ -30,7 +30,8 @@ use fl_core::state::{
 };
 use fl_core::store::{AgentRegistry, Catalog, MessageStore, StateStore, StoreError};
 use fl_core::{
-    LaunchSignInIssue, VendorDescriptor, VendorRegistry, VendorTransport, lookup_vendor,
+    AcpProfileFingerprint, LaunchSignInIssue, SessionProtocolKind, VendorDescriptor,
+    VendorRegistry, VendorTransport, lookup_vendor,
 };
 use fl_exec::stamp;
 use fl_wire::dispatcher::{
@@ -44,6 +45,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::{reforge_role_label, synthesize_decommission_prompt};
 
+mod acp;
+use acp::acp_native_lifecycle_refusal;
+pub(crate) use acp::{
+    decommission_acp_http, ensure_acp_assignment, reconcile_acp_sessions_at_boot, restart_acp_http,
+    spin_up_acp_http,
+};
 mod assistant_reattach;
 pub(crate) mod blockers;
 mod exit_evidence;
@@ -51,7 +58,7 @@ pub(crate) mod external_rebind;
 mod interactive_resume;
 #[cfg(all(test, target_os = "linux"))]
 mod native_trust_tests;
-pub use exit_evidence::HostedExitIncident;
+pub use exit_evidence::{HostedExitIncident, HostedRegistryAssignment};
 pub use external_rebind::HostedHandback;
 #[cfg(test)]
 mod fence_tests;
@@ -164,6 +171,8 @@ pub enum LifecycleError {
     Forbidden(String),
     /// The request conflicts with registry state (409).
     Conflict(String),
+    /// A named refusal from the interactive session lifecycle (409).
+    ProtocolConflict { code: &'static str, detail: String },
     /// A named, retryable vendor prerequisite is unavailable (409), before launch effects.
     PrerequisiteUnavailable { code: String, detail: String },
     /// The store failed (500).
@@ -183,7 +192,9 @@ impl LifecycleError {
             Self::Invalid(_) => 400,
             Self::NotFound(_) => 404,
             Self::Forbidden(_) => 403,
-            Self::Conflict(_) | Self::PrerequisiteUnavailable { .. } => 409,
+            Self::Conflict(_)
+            | Self::ProtocolConflict { .. }
+            | Self::PrerequisiteUnavailable { .. } => 409,
             Self::Store(_) => 500,
             Self::Partial { .. } => 502,
         }
@@ -197,6 +208,7 @@ impl std::fmt::Display for LifecycleError {
                 f,
                 "{code}: {detail}; restart the Codex app-server from its clean systemd user unit before retrying"
             ),
+            Self::ProtocolConflict { detail, .. } => f.write_str(detail),
             Self::Invalid(m)
             | Self::NotFound(m)
             | Self::Forbidden(m)
@@ -4322,6 +4334,8 @@ impl SessionRuntime for FakeRuntime {
 #[serde(deny_unknown_fields)]
 pub struct SpinUpRequest {
     #[serde(default)]
+    pub session_protocol: SessionProtocolKind,
+    #[serde(default)]
     pub persona: String,
     #[serde(default)]
     pub project: String,
@@ -5142,6 +5156,17 @@ pub struct SpinUpResponse {
 /// Durable record of a hosted session, one `hosted-session-*` workspace runtime entry each.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostedSessionRecord {
+    #[serde(default)]
+    pub session_protocol: SessionProtocolKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_profile_fingerprint: Option<AcpProfileFingerprint>,
+    /// Authority at launch, checked against the local registry journal before reattachment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_assignment: Option<HostedRegistryAssignment>,
     pub session_id: String,
     pub persona: String,
     pub project: String,
@@ -6469,6 +6494,9 @@ pub fn set_hosted_session_context_window<S: StateStore>(
     let Some(mut record) = find_hosted_session(store, keys)? else {
         return Ok(None);
     };
+    if record.session_protocol != SessionProtocolKind::Native {
+        return Err(acp_native_lifecycle_refusal());
+    }
     record.context_window = context_window;
     record.updated_at_ms = now_ms();
     persist_hosted_session(store, &record, by)?;
@@ -6486,6 +6514,9 @@ pub fn set_hosted_session_posture<S: StateStore>(
     let Some(mut record) = find_hosted_session(store, keys)? else {
         return Ok(None);
     };
+    if record.session_protocol != SessionProtocolKind::Native {
+        return Err(acp_native_lifecycle_refusal());
+    }
     record.set_posture(posture);
     record.updated_at_ms = now_ms();
     persist_hosted_session(store, &record, by)?;
@@ -7549,7 +7580,11 @@ fn route_looks_live(route: &VendorRoute, home_override: Option<&Path>) -> bool {
         VendorRoute::Claude { pid, .. } if check_proc && *pid > 0 => {
             Path::new(&format!("/proc/{pid}")).exists()
         }
-        VendorRoute::Webhook { socket_path } => socket_path.exists(),
+        VendorRoute::Webhook { socket_path }
+        | VendorRoute::HubManaged {
+            hub_socket_path: socket_path,
+            ..
+        } => socket_path.exists(),
         VendorRoute::Codex { thread_id, .. } => {
             !fl_wire::identity::load_decommissioned_session_ids(home_override).contains(thread_id)
         }
@@ -7745,7 +7780,11 @@ pub(crate) fn undeliverable(route: &VendorRoute) -> Option<Undeliverable> {
             .exists())
         .then_some(Undeliverable::ProcessGone { pid: *pid }),
         VendorRoute::Claude { .. } | VendorRoute::Agy { .. } | VendorRoute::Codex { .. } => None,
-        VendorRoute::Webhook { socket_path } => socket_path
+        VendorRoute::Webhook { socket_path }
+        | VendorRoute::HubManaged {
+            hub_socket_path: socket_path,
+            ..
+        } => socket_path
             .symlink_metadata()
             .is_err()
             .then_some(Undeliverable::NoSocket),
@@ -8683,7 +8722,17 @@ where
     F: FnMut() -> Result<G, LifecycleError>,
 {
     let store: &S = &store_guard;
+    if req.session_protocol != SessionProtocolKind::Native {
+        return Err(acp_native_lifecycle_refusal());
+    }
     let (mut v, validated_options) = req.validate_with_permission(env)?;
+    if list_hosted_sessions(store)?.iter().any(|record| {
+        record.persona == v.persona
+            && record.session_protocol == SessionProtocolKind::AcpV1Stdio
+            && !is_decommissioned(record)
+    }) {
+        return Err(acp_native_lifecycle_refusal());
+    }
     external_rebind::reject_pending_handback(store, &v.persona)?;
     let recast_assignment = current_recast_assignment(store, &v.persona)?;
     let recast_staged_in_store = recast_assignment.is_some();
@@ -9223,6 +9272,11 @@ where
         respawn_state.transfer = None;
     }
     let mut record = HostedSessionRecord {
+        session_protocol: fl_core::SessionProtocolKind::Native,
+        acp_session_id: None,
+        acp_generation: None,
+        acp_profile_fingerprint: None,
+        acp_assignment: None,
         session_id: session_id.clone(),
         persona: v.persona.clone(),
         project: v.project.clone(),
@@ -9820,6 +9874,11 @@ fn record_for_target<S: AgentRegistry>(
         .unwrap_or_else(|| ("unknown".to_string(), "assistant".to_string()));
     let now = now_ms();
     Ok(HostedSessionRecord {
+        session_protocol: fl_core::SessionProtocolKind::Native,
+        acp_session_id: None,
+        acp_generation: None,
+        acp_profile_fingerprint: None,
+        acp_assignment: None,
         session_id: target.session_id.clone(),
         persona: target.persona.clone(),
         project,
@@ -9929,6 +9988,13 @@ fn prepare_decommission_fenced<S: AgentRegistry + StateStore>(
     by: &str,
     caller: Caller,
 ) -> Result<DecommissionResponse, LifecycleError> {
+    if target
+        .hosted
+        .as_ref()
+        .is_some_and(|record| record.session_protocol != SessionProtocolKind::Native)
+    {
+        return Err(acp_native_lifecycle_refusal());
+    }
     // Prepare adopts an unmanaged session into a hosted record, which teardown then accepts from
     // any caller, so the adoption gate applies here too, before any side effect. Order: this
     // gate runs before the decommissioned 409 below. A Peer is refused with 403 when the agent
@@ -10592,7 +10658,9 @@ where
 }
 
 fn is_dead_reconcile_candidate(record: &HostedSessionRecord) -> bool {
-    record.status.eq_ignore_ascii_case(STATUS_RUNNING) && vendor_has_runtime(&record.vendor)
+    record.session_protocol == SessionProtocolKind::Native
+        && record.status.eq_ignore_ascii_case(STATUS_RUNNING)
+        && vendor_has_runtime(&record.vendor)
 }
 
 fn reconcile_dead_hosted_sessions_with_launch_guard<S, G, F>(
@@ -10624,11 +10692,12 @@ where
         Vec::new()
     };
     for candidate in records.into_iter().filter(|record| {
-        is_dead_reconcile_candidate(record)
-            || (NativeTeardown::stopped_agy_launch(record)
-                && routes
-                    .iter()
-                    .any(|table| NativeTeardown::has_passive_agy_route(record, table)))
+        record.session_protocol == SessionProtocolKind::Native
+            && (is_dead_reconcile_candidate(record)
+                || (NativeTeardown::stopped_agy_launch(record)
+                    && routes
+                        .iter()
+                        .any(|table| NativeTeardown::has_passive_agy_route(record, table))))
     }) {
         with_background_lifecycle_fence(env, &candidate, "dead-reconcile", |env| {
             let guard = reopen_store()?;
@@ -10964,6 +11033,9 @@ fn preflight_teardown_runtime<S: AgentRegistry + StateStore>(
     caller: Caller,
 ) -> Result<TeardownRuntimePlan, LifecycleError> {
     let mut record = record_for_target(store, target)?;
+    if record.session_protocol != SessionProtocolKind::Native {
+        return Err(acp_native_lifecycle_refusal());
+    }
     if record.vendor == "unknown"
         && let Some(vendor) = infer_vendor_from_routes(env.route_files(), &record, target)
             .or_else(|| infer_vendor_from_hosted_siblings(store, &record))
@@ -11114,6 +11186,13 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
 ) -> Result<DecommissionResponse, LifecycleError> {
     authorize_unmanaged_teardown(store, target, caller)?;
     external_rebind::reject_pending_handback(store, &target.persona)?;
+    if target
+        .hosted
+        .as_ref()
+        .is_some_and(|record| record.session_protocol != SessionProtocolKind::Native)
+    {
+        return Err(acp_native_lifecycle_refusal());
+    }
     if let Some(record) = target.hosted.as_ref().filter(|r| r.supervisor_transfer) {
         return supervisor_transfer::teardown(
             store,
@@ -11735,6 +11814,9 @@ where
     let store: &S = &store_guard;
     let mut record = get_hosted_session_by_id(store, id)?
         .ok_or_else(|| LifecycleError::NotFound(format!("no hosted session `{id}`")))?;
+    if record.session_protocol != SessionProtocolKind::Native {
+        return Err(acp_native_lifecycle_refusal());
+    }
     if !env
         .lifecycle_fence
         .is_some_and(|fence| fence.covers(&record.persona))
@@ -13081,7 +13163,8 @@ fn confirm_codex_startup<S: StateStore + AgentRegistry, G: std::ops::Deref<Targe
 }
 
 fn is_auto_respawn_candidate(record: &HostedSessionRecord) -> bool {
-    record.hosted
+    record.session_protocol == SessionProtocolKind::Native
+        && record.hosted
         && vendor_has_runtime(&record.vendor)
         && record.status.eq_ignore_ascii_case(STATUS_STOPPED)
         && record.restart_policy.eq_ignore_ascii_case("on-failure")
@@ -13425,7 +13508,8 @@ where
 }
 
 fn is_pid_reconcile_candidate(record: &HostedSessionRecord) -> bool {
-    record.status.eq_ignore_ascii_case(STATUS_RUNNING)
+    record.session_protocol == SessionProtocolKind::Native
+        && record.status.eq_ignore_ascii_case(STATUS_RUNNING)
 }
 
 fn reconcile_running_session_pids_with_launch_guard<S, G, F>(
@@ -13850,6 +13934,13 @@ fn plan_remodel<S: AgentRegistry + StateStore + Catalog>(
     caller: Caller,
 ) -> Result<RemodelPlan, LifecycleError> {
     let mode = RemodelMode::parse(req.mode.as_deref())?;
+    if target
+        .hosted
+        .as_ref()
+        .is_some_and(|record| record.session_protocol != SessionProtocolKind::Native)
+    {
+        return Err(acp_native_lifecycle_refusal());
+    }
     authorize_teardown(store, env, target, caller)?;
     // Same adoption as Prepare (issue #485): a decommissioned record with a live route is
     // treated as no record for the Owner; without a live route the 409 stays.
@@ -20941,6 +21032,11 @@ mod tests {
         let tmux_target = Some(format!("{}:{vendor}", capitalize(persona)));
         let host_session_id = host_session_id_for_target(tmux_target.as_deref());
         HostedSessionRecord {
+            session_protocol: fl_core::SessionProtocolKind::Native,
+            acp_session_id: None,
+            acp_generation: None,
+            acp_profile_fingerprint: None,
+            acp_assignment: None,
             session_id: format!("{vendor}:{persona}"),
             persona: persona.into(),
             project: "FerroLoop".into(),

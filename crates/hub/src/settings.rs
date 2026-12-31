@@ -64,6 +64,9 @@ pub(crate) struct Settings {
     pub subsystems: Subsystems,
     pub notifications: Notifications,
     pub hub_connection: HubConnection,
+    /// Explicitly permits experimental ACP spin-up. Native remains the default protocol.
+    #[serde(default)]
+    pub acp_opt_in: bool,
     /// Days the hub keeps uploaded chat attachments (`0..=365`, default 7). The hub deletes an
     /// attachment older than this after an upload and on its periodic sweep. `0` turns automatic
     /// deletion off. Expiry does not check whether a message still refers to the file, so an
@@ -112,6 +115,7 @@ impl Default for Settings {
                 auto_reconnect_ws: true,
                 poll_interval_secs: 10,
             },
+            acp_opt_in: false,
             attachment_retention_days: DEFAULT_ATTACHMENT_RETENTION_DAYS,
             artifacts_dir: None,
             project_artifacts_dirs: BTreeMap::new(),
@@ -199,6 +203,7 @@ pub(crate) struct SettingsPatch {
     pub subsystems: Option<SubsystemsPatch>,
     pub notifications: Option<NotificationsPatch>,
     pub hub_connection: Option<HubConnectionPatch>,
+    pub acp_opt_in: Option<bool>,
     /// See [`Settings::attachment_retention_days`]. A value above 365 is refused.
     pub attachment_retention_days: Option<u64>,
     /// See [`Settings::context_window_defaults`]. Merged per vendor: a number sets that vendor's
@@ -271,6 +276,7 @@ impl Settings {
     /// or attachment retention is invalid.
     pub(crate) fn merged(&self, patch: SettingsPatch) -> Result<Self, String> {
         let mut next = self.clone();
+        set(&mut next.acp_opt_in, patch.acp_opt_in);
         if let Some(theme) = patch.theme_preference {
             next.theme_preference = theme;
         }
@@ -417,6 +423,10 @@ impl Settings {
                 *slot = b;
             }
         };
+        set(
+            &mut s.acp_opt_in,
+            root.get("acp_opt_in").and_then(Value::as_bool),
+        );
         flag(
             "subsystems",
             "ferrogate_enabled",
@@ -1321,5 +1331,23 @@ mod tests {
         let doc: Value =
             serde_json::from_slice(&std::fs::read(settings_path(tmp.path())).unwrap()).unwrap();
         assert!(doc.get("auto_approval").is_none());
+    }
+}
+
+#[cfg(test)]
+mod acp_opt_in_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_settings_default_to_native_and_owned_patches_can_toggle_opt_in() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(!load(home.path()).acp_opt_in);
+        let patch =
+            |enabled| serde_json::from_value(serde_json::json!({"acp_opt_in": enabled})).unwrap();
+        let enabled = update(home.path(), patch(true)).unwrap();
+        assert!(enabled.acp_opt_in);
+        assert!(load(home.path()).acp_opt_in);
+        assert!(!update(home.path(), patch(false)).unwrap().acp_opt_in);
+        assert!(!load(home.path()).acp_opt_in);
     }
 }

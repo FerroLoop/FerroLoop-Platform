@@ -1,5 +1,5 @@
 //! Native teardown operates on a single recorded launch, including across Prepare and retries.
-use super::exit_evidence::AgyRegistryAnchor;
+use super::exit_evidence::HostedRegistryAssignment;
 use super::*;
 use ferrohost_antigravity_route_evidence::control::TeardownPresence;
 use fl_core::agent::RegistryEventKind;
@@ -72,7 +72,7 @@ pub(super) struct NativeTeardown {
     stream: Option<StreamId>,
     generation: Option<String>,
     pinned: Option<TeardownPresence>,
-    agy_registry_anchor: Option<AgyRegistryAnchor>,
+    agy_registry_anchor: Option<HostedRegistryAssignment>,
 }
 
 impl NativeTeardown {
@@ -102,18 +102,26 @@ impl NativeTeardown {
     fn verify_agy_history_assignment<S: AgentRegistry>(
         store: &S,
         record: &HostedSessionRecord,
-        anchor: Option<&AgyRegistryAnchor>,
+        anchor: Option<&HostedRegistryAssignment>,
+    ) -> Result<(), LifecycleError> {
+        Self::verify_anchored_assignment(store, record, anchor, || {
+            LifecycleError::Conflict(
+                "the active assignment changed after the Antigravity launch".into(),
+            )
+        })
+    }
+
+    pub(super) fn verify_anchored_assignment<S: AgentRegistry>(
+        store: &S,
+        record: &HostedSessionRecord,
+        anchor: Option<&HostedRegistryAssignment>,
+        replaced: impl Fn() -> LifecycleError,
     ) -> Result<(), LifecycleError> {
         let Some(agent) = store
             .agent_by_name(&record.persona)?
             .filter(|agent| agent.status == AgentStatus::Active)
         else {
             return Ok(());
-        };
-        let replaced = || {
-            LifecycleError::Conflict(
-                "the active assignment changed after the Antigravity launch".into(),
-            )
         };
         if is_decommissioned(record) || !Self::matches_assignment(record, &agent) {
             return Err(replaced());
@@ -127,7 +135,7 @@ impl NativeTeardown {
                 .last_event
                 .as_ref()
                 .filter(|_| anchor.agent_id.as_ref() == Some(&agent.id))
-                .ok_or_else(replaced)?;
+                .ok_or_else(&replaced)?;
             let mut events = store
                 .registry_events_after(sequence.saturating_sub(1))?
                 .into_iter();

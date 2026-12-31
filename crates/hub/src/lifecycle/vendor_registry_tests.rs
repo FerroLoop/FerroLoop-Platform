@@ -685,6 +685,11 @@ fn the_host_probe_does_not_count_an_expired_vault_secret() {
 fn stored_record(session_id: &str) -> HostedSessionRecord {
     let (vendor, persona) = session_id.split_once(':').unwrap();
     HostedSessionRecord {
+        session_protocol: fl_core::SessionProtocolKind::Native,
+        acp_session_id: None,
+        acp_generation: None,
+        acp_profile_fingerprint: None,
+        acp_assignment: None,
         session_id: session_id.into(),
         persona: persona.into(),
         project: "FerroLoop".into(),

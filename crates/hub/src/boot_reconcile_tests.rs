@@ -1256,6 +1256,11 @@ fn reconcile_pass_refreshes_decommission_tombstones_from_the_store_before_scanni
     {
         let store = state.open_store().unwrap();
         let rec = crate::lifecycle::HostedSessionRecord {
+            session_protocol: fl_core::SessionProtocolKind::Native,
+            acp_session_id: None,
+            acp_generation: None,
+            acp_profile_fingerprint: None,
+            acp_assignment: None,
             session_id: "codex:fiona".into(),
             persona: "fiona".into(),
             project: "FerroLoop".into(),
@@ -1486,6 +1491,11 @@ fn reconcile_pass_formats_notice_using_hosted_session_hydration_ack_baseline() {
     std::fs::create_dir_all(&cwd).unwrap();
     let generation = "019dc759-7b95-7000-8000-000000000001";
     let rec = crate::lifecycle::HostedSessionRecord {
+        session_protocol: fl_core::SessionProtocolKind::Native,
+        acp_session_id: None,
+        acp_generation: None,
+        acp_profile_fingerprint: None,
+        acp_assignment: None,
         session_id: "claude:ada".into(),
         persona: "ada".into(),
         project: "FerroLoop".into(),
@@ -1704,6 +1714,11 @@ fn service_resume_notice_skips_duplicate_when_unread_notice_exists_and_skips_ret
     {
         let store = state.open_store().unwrap();
         let rec = crate::lifecycle::HostedSessionRecord {
+            session_protocol: fl_core::SessionProtocolKind::Native,
+            acp_session_id: None,
+            acp_generation: None,
+            acp_profile_fingerprint: None,
+            acp_assignment: None,
             session_id: "claude:ada".into(),
             persona: "ada".into(),
             project: "FerroLoop".into(),
@@ -1894,6 +1909,11 @@ fn reconcile_pass_does_not_copy_pid_from_route_without_runtime_evidence() {
     table.save(Some(&fx.routes_path())).unwrap();
 
     let rec = crate::lifecycle::HostedSessionRecord {
+        session_protocol: fl_core::SessionProtocolKind::Native,
+        acp_session_id: None,
+        acp_generation: None,
+        acp_profile_fingerprint: None,
+        acp_assignment: None,
         session_id: "claude:ada".into(),
         persona: "ada".into(),
         project: "ferroloop".into(),
