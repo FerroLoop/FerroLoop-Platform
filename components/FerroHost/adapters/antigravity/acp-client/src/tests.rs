@@ -11336,12 +11336,13 @@ mod acp_receive_ordering_3b_tests {
                 TIMEOUT,
             )
             .unwrap();
+            // Arm the next `wait_readable()` park strictly BEFORE `start_turn` so `reader_loop`
+            // cannot handle frame #3 and enter `wait_readable()` before the gate is armed.
+            let wait_gate = arm_reader_before_wait_readable_gate(session.conn.conn_id, 3);
             let _h = session
                 .start_turn(TurnRequest::new(session.binding(), "R").unwrap(), "x")
                 .unwrap();
 
-            // Arm the next `wait_readable()` park right BEFORE `reader_loop` parks after frame #3.
-            let wait_gate = arm_reader_before_wait_readable_gate(session.conn.conn_id, 3);
             perm_seen_rx.recv_timeout(TIMEOUT).unwrap();
             assert!(wait_gate.wait_until_paused(TIMEOUT));
             waiter_handle.park_enabled.store(true, Ordering::Release);
@@ -12403,6 +12404,244 @@ mod acp_receive_ordering_3b_tests {
         );
     }
 
+    /// Observes when `reader_loop` is genuinely parked inside `inner.wait_readable()` without
+    /// altering wake semantics or introducing any sleeps.
+    struct ParkObservingWaiter<W> {
+        inner: Arc<W>,
+        parked: (Mutex<bool>, Condvar),
+    }
+
+    impl<W> ParkObservingWaiter<W> {
+        fn new(inner: Arc<W>) -> Self {
+            Self {
+                inner,
+                parked: (Mutex::new(false), Condvar::new()),
+            }
+        }
+
+        fn wait_until_parked(&self, timeout: Duration) -> bool {
+            let (lock, cvar) = &self.parked;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = cvar
+                .wait_timeout_while(guard, timeout, |is_parked| !*is_parked)
+                .unwrap_or_else(|e| e.into_inner());
+            *guard
+        }
+    }
+
+    impl<W: AcpReadWaiter> AcpReadWaiter for ParkObservingWaiter<W> {
+        fn wait_readable(&self) -> io::Result<()> {
+            struct ClearOnExit<'a>(&'a (Mutex<bool>, Condvar));
+            impl Drop for ClearOnExit<'_> {
+                fn drop(&mut self) {
+                    let (lock, cvar) = self.0;
+                    *lock.lock().unwrap_or_else(|e| e.into_inner()) = false;
+                    cvar.notify_all();
+                }
+            }
+            {
+                let (lock, cvar) = &self.parked;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                cvar.notify_all();
+            }
+            let _clear = ClearOnExit(&self.parked);
+            self.inner.wait_readable()
+        }
+
+        fn wake(&self) {
+            self.inner.wake();
+        }
+    }
+
+    /// Invalid `TryReadStatus::Bytes(0)` or `TryReadStatus::Bytes(n > to_read)` returned by a
+    /// custom `NonBlockingAcpReader` (during either `publish_after_full_line` or
+    /// `pop_or_try_read_locked`) MUST fail closed to `OutcomeUnknown` with zero panic or spin.
+    #[test]
+    fn invalid_nonblocking_read_byte_counts_fail_closed_without_panic_or_spin() {
+        #[derive(Clone, Copy, Debug)]
+        enum BadCount {
+            Zero,
+            ExceedsCapacity,
+        }
+        #[derive(Clone, Copy, Debug)]
+        enum TriggerSite {
+            DuringPublish,
+            DuringReaderPop,
+        }
+
+        struct InjectBadCountReader {
+            inner: PipeReader,
+            armed: Arc<AtomicBool>,
+            bad_count: BadCount,
+            injected_calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl NonBlockingAcpReader for InjectBadCountReader {
+            fn try_read(&mut self, buf: &mut [u8]) -> io::Result<TryReadStatus> {
+                if self.armed.load(Ordering::Acquire) {
+                    self.injected_calls.fetch_add(1, Ordering::AcqRel);
+                    return Ok(match self.bad_count {
+                        BadCount::Zero => TryReadStatus::Bytes(0),
+                        BadCount::ExceedsCapacity => TryReadStatus::Bytes(buf.len() + 1),
+                    });
+                }
+                self.inner.try_read(buf)
+            }
+
+            fn is_readable_nonblocking(&self) -> io::Result<bool> {
+                self.inner.is_readable_nonblocking()
+            }
+        }
+
+        for bad_count in [BadCount::Zero, BadCount::ExceedsCapacity] {
+            for site in [TriggerSite::DuringPublish, TriggerSite::DuringReaderPop] {
+                let (c2s_reader, c2s_writer) = crate::fake_server::pipe_pair();
+                let (s2c_reader, s2c_waiter, mut s2c_writer) = pipe_pair_with_waiter();
+                let waiter_handle = Arc::clone(&s2c_waiter);
+                let control = Arc::new(FakeProcessControl::new());
+                let armed = Arc::new(AtomicBool::new(false));
+                let injected_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let sent_replies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+                let sent_replies_server = Arc::clone(&sent_replies);
+
+                let server_thread = thread::spawn(move || {
+                    use std::io::{BufReader, Write};
+                    let mut reader = BufReader::new(c2s_reader);
+                    let send = |w: &mut crate::fake_server::PipeWriter, val: &serde_json::Value| {
+                        writeln!(w, "{val}").unwrap();
+                        w.flush().unwrap();
+                    };
+                    let read = |r: &mut BufReader<PipeReader>| -> Option<serde_json::Value> {
+                        let line = crate::process::read_acp_frame_line(r).unwrap()?;
+                        Some(serde_json::from_str(&line).unwrap())
+                    };
+
+                    let init = read(&mut reader).unwrap();
+                    send(
+                        &mut s2c_writer,
+                        &json!({ "jsonrpc": "2.0", "id": init["id"], "result": standard_initialize_result() }),
+                    );
+                    let new_req = read(&mut reader).unwrap();
+                    send(
+                        &mut s2c_writer,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": new_req["id"],
+                            "result": {
+                                "sessionId": TEST_SESSION_ID,
+                                "configOptions": carbon_config_options(),
+                            }
+                        }),
+                    );
+                    let _prompt = read(&mut reader).unwrap();
+                    send(
+                        &mut s2c_writer,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": "P",
+                            "method": "session/request_permission",
+                            "params": {
+                                "sessionId": TEST_SESSION_ID,
+                                "toolCall": {
+                                    "toolCallId": "T",
+                                    "title": "Run tool",
+                                    "kind": "execute",
+                                    "status": "pending"
+                                },
+                                "options": standard_permission_options(),
+                            }
+                        }),
+                    );
+                    while let Some(frame) = read(&mut reader) {
+                        if frame.get("result").is_some() {
+                            sent_replies_server.lock().unwrap().push(frame);
+                        }
+                    }
+                });
+
+                let transport = AcpTransport::new_nonblocking(
+                    Box::new(InjectBadCountReader {
+                        inner: s2c_reader,
+                        armed: Arc::clone(&armed),
+                        bad_count,
+                        injected_calls: Arc::clone(&injected_calls),
+                    }),
+                    s2c_waiter,
+                    Box::new(c2s_writer),
+                    control as Arc<dyn AcpProcessControl>,
+                );
+                assert!(transport.is_nonblocking());
+
+                let session = AcpSession::launch_with_transport(
+                    launch_cfg(),
+                    binding_seed(),
+                    transport,
+                    None,
+                    TIMEOUT,
+                )
+                .unwrap();
+                let wait_gate = arm_reader_before_wait_readable_gate(session.conn.conn_id, 3);
+                let _h = session
+                    .start_turn(TurnRequest::new(session.binding(), "R").unwrap(), "x")
+                    .unwrap();
+                let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+                assert!(wait_gate.wait_until_paused(TIMEOUT));
+
+                if matches!(site, TriggerSite::DuringPublish) {
+                    armed.store(true, Ordering::Release);
+                }
+
+                let response = PendingPermission::new(req.clone())
+                    .unwrap()
+                    .decide(&req, PermissionDecision::AllowOnce)
+                    .unwrap();
+                let rpc_id = RpcId::String("P".to_owned());
+                let writer_gate = arm_after_full_line_before_arm_gate(session.conn.conn_id, rpc_id);
+
+                let outcome = thread::scope(|scope| {
+                    let replied = scope.spawn(|| session.respond(response, TIMEOUT));
+                    assert!(writer_gate.wait_until_paused(TIMEOUT));
+                    if matches!(site, TriggerSite::DuringReaderPop) {
+                        armed.store(true, Ordering::Release);
+                        waiter_handle.wake();
+                    }
+                    wait_gate.release();
+                    {
+                        let (lock, cvar) = &*session.conn.state;
+                        let guard = lock.lock().unwrap();
+                        let (guard, _) = cvar
+                            .wait_timeout_while(guard, TIMEOUT, |st| !st.reader_closed)
+                            .unwrap();
+                        assert!(
+                            matches!(
+                                guard.reader_error,
+                                Some(AcpClientError::Transport(ref msg))
+                                    if msg.contains("invalid non-blocking read byte count")
+                            ),
+                            "expected latched invalid byte count transport error for ({bad_count:?}, {site:?}), got {:?}",
+                            guard.reader_error
+                        );
+                    }
+                    writer_gate.release();
+                    replied.join().unwrap()
+                });
+
+                drop(session);
+                server_thread.join().unwrap();
+                assert_eq!(sent_replies.lock().unwrap().len(), 1);
+                assert_eq!(
+                    injected_calls.load(Ordering::Acquire),
+                    1,
+                    "invalid byte count ({bad_count:?}, {site:?}) must fail once with zero spin"
+                );
+                assert!(
+                    outcome.is_outcome_unknown(),
+                    "invalid byte count ({bad_count:?}, {site:?}) must fail closed, got {outcome:?}"
+                );
+            }
+        }
+    }
+
     /// Real Unix `os.pipe()` (`UnixNonBlockingStdout` + `UnixPipeReadWaiter`) end-to-end
     /// `AcpSession` test covering live `O_NONBLOCK` + `poll`, immediate valid reply (`Accepted`),
     /// pre-LF drain (`OutcomeUnknown`), and `shutdown()` waking a parked `poll()` while stdout
@@ -12418,7 +12657,9 @@ mod acp_receive_ordering_3b_tests {
         let (c2s_read_fd, c2s_write_fd) = test_unix_cloexec_pipe();
         let (s2c_read_fd, s2c_write_fd) = test_unix_cloexec_pipe();
 
-        let (stdout_reader, stdout_waiter) = unix_nonblocking_fd_reader(s2c_read_fd).unwrap();
+        let (stdout_reader, raw_stdout_waiter) = unix_nonblocking_fd_reader(s2c_read_fd).unwrap();
+        let stdout_waiter = Arc::new(ParkObservingWaiter::new(raw_stdout_waiter));
+        let shutdown_waiter = Arc::clone(&stdout_waiter);
         let client_writer = File::from(c2s_write_fd);
         let server_reader_file = File::from(c2s_read_fd);
         let mut server_writer_file = File::from(s2c_write_fd);
@@ -12619,11 +12860,24 @@ mod acp_receive_ordering_3b_tests {
             "Unix os.pipe pre-W end_turn drained during P must fail closed, got {outcome2:?}"
         );
 
-        // Turn 3 / Shutdown: `reader_loop` is parked in real Unix `poll()` with stdout STILL OPEN.
-        // `session.shutdown()` must wake the self-wake pipe immediately without stalling!
+        // Turn 3 / Shutdown: wait until `reader_loop` is genuinely parked in real Unix `poll()`
+        // with stdout STILL OPEN. `session.shutdown()` must wake the self-wake pipe and join
+        // `reader_loop` (`is_reader_done()`) strictly BEFORE the server releases stdout!
+        assert!(
+            shutdown_waiter.wait_until_parked(TIMEOUT),
+            "reader_loop must be parked in Unix poll() before shutdown()"
+        );
+        assert!(
+            !session.conn.is_reader_done(),
+            "reader_loop must still be parked while stdout remains open"
+        );
         let t0 = Instant::now();
         session.shutdown();
         let shutdown_elapsed = t0.elapsed();
+        assert!(
+            session.conn.is_reader_done(),
+            "shutdown() must wake Unix poll() and join reader_loop strictly before stdout closes"
+        );
         assert!(
             shutdown_elapsed < Duration::from_millis(500),
             "Unix self-wake pipe must wake poll() promptly on shutdown (elapsed={shutdown_elapsed:?})"
@@ -12813,16 +13067,55 @@ mod acp_receive_ordering_3b_tests {
             assert!(elapsed < Duration::from_millis(500));
         }
 
-        // (c) `shutdown()` wakes `reader_loop` parked in `PipeReadWaiter::wait_readable()` even
-        // while the server keeps stdout open.
+        // (c) `shutdown()` wakes `reader_loop` parked in `PipeReadWaiter::wait_readable()` and
+        // joins the reader thread (`is_reader_done()`) strictly BEFORE the server closes stdout.
         {
+            let (c2s_reader, c2s_writer) = crate::fake_server::pipe_pair();
+            let (s2c_reader, raw_s2c_waiter, mut s2c_writer) = pipe_pair_with_waiter();
+            let s2c_waiter = Arc::new(ParkObservingWaiter::new(raw_s2c_waiter));
+            let shutdown_waiter = Arc::clone(&s2c_waiter);
+            let control = Arc::new(FakeProcessControl::new());
+
             let (release_server_tx, release_server_rx) = std::sync::mpsc::channel();
-            let (transport, server) = spawn_fake_server(move |s| {
-                s.handle_standard_initialize();
-                s.handle_standard_session_new(TEST_SESSION_ID);
+            let (init_settled_tx, init_settled_rx) = std::sync::mpsc::channel();
+            let server_thread = thread::spawn(move || {
+                use std::io::{BufReader, Write};
+                let mut reader = BufReader::new(c2s_reader);
+                let send = |w: &mut crate::fake_server::PipeWriter, val: &serde_json::Value| {
+                    writeln!(w, "{val}").unwrap();
+                    w.flush().unwrap();
+                };
+                let read = |r: &mut BufReader<PipeReader>| -> serde_json::Value {
+                    let line = crate::process::read_acp_frame_line(r).unwrap().unwrap();
+                    serde_json::from_str(&line).unwrap()
+                };
+                let init = read(&mut reader);
+                send(
+                    &mut s2c_writer,
+                    &json!({ "jsonrpc": "2.0", "id": init["id"], "result": standard_initialize_result() }),
+                );
+                let new_req = read(&mut reader);
+                send(
+                    &mut s2c_writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": new_req["id"],
+                        "result": { "sessionId": TEST_SESSION_ID, "configOptions": carbon_config_options() }
+                    }),
+                );
                 let _ = release_server_rx.recv_timeout(TIMEOUT);
+                drop(s2c_writer);
             });
+
+            let mut transport = AcpTransport::new_nonblocking(
+                Box::new(s2c_reader),
+                s2c_waiter,
+                Box::new(c2s_writer),
+                control as Arc<dyn AcpProcessControl>,
+            );
             assert!(transport.is_nonblocking());
+            // Frames: initialize(1), session/new(2).
+            transport.notify_after_handled_frames(2, init_settled_tx);
 
             let session = AcpSession::launch_with_transport(
                 launch_cfg(),
@@ -12832,9 +13125,23 @@ mod acp_receive_ordering_3b_tests {
                 TIMEOUT,
             )
             .unwrap();
+            init_settled_rx.recv_timeout(TIMEOUT).unwrap();
+            assert!(
+                shutdown_waiter.wait_until_parked(TIMEOUT),
+                "reader_loop must be parked in PipeReadWaiter::wait_readable() before shutdown()"
+            );
+            assert!(
+                !session.conn.is_reader_done(),
+                "reader_loop must still be parked while stdout remains open"
+            );
+
             let t0 = Instant::now();
             session.shutdown();
             let elapsed = t0.elapsed();
+            assert!(
+                session.conn.is_reader_done(),
+                "shutdown() must wake PipeReadWaiter and join reader_loop strictly before stdout closes"
+            );
             assert!(
                 elapsed < Duration::from_millis(500),
                 "shutdown() must wake PipeReadWaiter promptly while stdout stays open (elapsed={elapsed:?})"
@@ -12845,7 +13152,7 @@ mod acp_receive_ordering_3b_tests {
             );
             release_server_tx.send(()).unwrap();
             drop(session);
-            server.join();
+            server_thread.join().unwrap();
         }
     }
 }

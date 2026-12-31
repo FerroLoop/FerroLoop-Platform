@@ -357,11 +357,20 @@ mod tests {
     }
 
     struct MemReader(MemPipe);
-    struct MemWriter(MemPipe);
+    struct MemWriter {
+        pipe: MemPipe,
+        pending: Vec<u8>,
+    }
 
     fn mem_pipe() -> (MemReader, MemWriter) {
         let pipe = MemPipe::default();
-        (MemReader(pipe.clone()), MemWriter(pipe))
+        (
+            MemReader(pipe.clone()),
+            MemWriter {
+                pipe,
+                pending: Vec::new(),
+            },
+        )
     }
 
     fn mem_pipe_with_waiter() -> (MemReader, Arc<MemPipe>, MemWriter) {
@@ -369,7 +378,10 @@ mod tests {
         (
             MemReader(pipe.clone()),
             Arc::new(pipe.clone()),
-            MemWriter(pipe),
+            MemWriter {
+                pipe,
+                pending: Vec::new(),
+            },
         )
     }
 
@@ -441,24 +453,33 @@ mod tests {
 
     impl Write for MemWriter {
         fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-            let (lock, cvar) = &*self.0.inner;
-            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (lock, _) = &*self.pipe.inner;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             if guard.closed {
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed"));
             }
-            guard.buf.extend(data);
-            cvar.notify_all();
+            drop(guard);
+            self.pending.extend_from_slice(data);
             Ok(data.len())
         }
 
         fn flush(&mut self) -> io::Result<()> {
+            let (lock, cvar) = &*self.pipe.inner;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed"));
+            }
+            if !self.pending.is_empty() {
+                guard.buf.extend(self.pending.drain(..));
+                cvar.notify_all();
+            }
             Ok(())
         }
     }
 
     impl Drop for MemWriter {
         fn drop(&mut self) {
-            let (lock, cvar) = &*self.0.inner;
+            let (lock, cvar) = &*self.pipe.inner;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             guard.closed = true;
             cvar.notify_all();

@@ -1885,6 +1885,11 @@ impl RawConnection {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_reader_done(&self) -> bool {
+        *self.reader_done.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub(crate) fn shutdown(&self) {
         self.shutdown_with_grace(DEFAULT_SHUTDOWN_GRACE);
     }
@@ -2010,19 +2015,24 @@ impl DatedLineQueue {
     }
 
     fn oversize_line_len(&self, max_frame_bytes: usize) -> Option<usize> {
-        if let Some(nl_pos) = self.buf.iter().position(|&b| b == b'\n') {
-            let ends_with_cr = nl_pos > 0 && self.buf[nl_pos - 1] == b'\r';
-            let effective_len = nl_pos.saturating_sub(usize::from(ends_with_cr));
-            if effective_len > max_frame_bytes {
-                return Some(effective_len);
+        let mut line_start = 0usize;
+        for (idx, &byte) in self.buf.iter().enumerate() {
+            if byte == b'\n' {
+                let raw_len = idx - line_start;
+                let ends_with_cr = raw_len > 0 && self.buf[idx - 1] == b'\r';
+                let effective_len = raw_len.saturating_sub(usize::from(ends_with_cr));
+                if effective_len > max_frame_bytes {
+                    return Some(effective_len);
+                }
+                line_start = idx + 1;
             }
-            return None;
         }
+        let trailing_len = self.buf.len().saturating_sub(line_start);
         let soft_limit = max_frame_bytes.saturating_add(1);
-        if self.buf.len() > soft_limit
-            || (self.buf.len() == soft_limit && self.buf.back() != Some(&b'\r'))
+        if trailing_len > soft_limit
+            || (trailing_len == soft_limit && self.buf.back() != Some(&b'\r'))
         {
-            Some(self.buf.len())
+            Some(trailing_len)
         } else {
             None
         }
@@ -2204,8 +2214,12 @@ impl EpochReaderState {
 
             let to_read = chunk.len().min(avail);
             match self.reader.try_read(&mut chunk[..to_read]) {
-                Ok(TryReadStatus::Bytes(0)) => {
-                    return EpochPopOutcome::WaitForReadable;
+                Ok(TryReadStatus::Bytes(n)) if n == 0 || n > to_read => {
+                    let client_err = AcpClientError::Transport(format!(
+                        "invalid non-blocking read byte count {n} (buffer capacity {to_read})"
+                    ));
+                    self.terminal_error = Some(client_err.clone());
+                    return EpochPopOutcome::Error(client_err);
                 }
                 Ok(TryReadStatus::Bytes(n)) => {
                     #[cfg(test)]
@@ -2358,9 +2372,7 @@ impl EpochReadEngine {
                     .saturating_sub(guard.queue.len());
                 let room = drain_room.min(queue_room);
                 if room == 0 {
-                    if queue_room == 0
-                        && let Some(bytes) = guard.queue.oversize_line_len(MAX_FRAME_BYTES)
-                    {
+                    if let Some(bytes) = guard.queue.oversize_line_len(MAX_FRAME_BYTES) {
                         guard.terminal_error =
                             Some(AcpClientError::Protocol(AcpProtocolError::FrameTooLarge {
                                 bytes,
@@ -2388,7 +2400,12 @@ impl EpochReadEngine {
 
                 let to_read = chunk.len().min(room);
                 match guard.reader.try_read(&mut chunk[..to_read]) {
-                    Ok(TryReadStatus::Bytes(0)) => {
+                    Ok(TryReadStatus::Bytes(n)) if n == 0 || n > to_read => {
+                        guard.terminal_error = Some(AcpClientError::Transport(format!(
+                            "invalid non-blocking read byte count {n} (buffer capacity {to_read})"
+                        )));
+                        unprovable = true;
+                        saw_eof_or_error = true;
                         break;
                     }
                     Ok(TryReadStatus::Bytes(n)) => {
@@ -5672,5 +5689,245 @@ mod tests {
             engine2.pop_or_try_read(),
             EpochPopOutcome::Error(AcpClientError::Transport(ref msg)) if msg.contains("injected poll fault")
         ));
+    }
+
+    #[test]
+    fn dated_line_queue_oversize_line_len_scans_all_lines_and_trailing_segment() {
+        let mut q = DatedLineQueue::new();
+
+        // Line 1 small valid, line 2 exact `max_frame_bytes` with LF and CRLF, plus empty lines.
+        q.push(b"ok\n", 0);
+        q.push(&[b'a'; 16], 0);
+        q.push(b"\n\n\r\n", 0);
+        q.push(&[b'b'; 16], 0);
+        q.push(b"\r\n", 0);
+        assert_eq!(q.oversize_line_len(16), None);
+
+        // Trailing unterminated exact `max_frame_bytes + \r` is still allowed (preserves CRLF).
+        q.push(&[b'c'; 16], 0);
+        q.push(b"\r", 0);
+        assert_eq!(q.oversize_line_len(16), None);
+
+        // Line 1 small valid, line 2 terminated > `max_frame_bytes` (LF).
+        q.clear();
+        q.push(b"ok\n", 0);
+        q.push(&[b'd'; 17], 0);
+        q.push(b"\n", 0);
+        assert_eq!(q.oversize_line_len(16), Some(17));
+
+        // Line 1 small valid, line 2 terminated > `max_frame_bytes` (CRLF).
+        q.clear();
+        q.push(b"ok\n", 0);
+        q.push(&[b'e'; 17], 0);
+        q.push(b"\r\n", 0);
+        assert_eq!(q.oversize_line_len(16), Some(17));
+
+        // Line 1 small valid, line 2 unterminated > `max_frame_bytes` (not ending in `\r`).
+        q.clear();
+        q.push(b"ok\n", 0);
+        q.push(&[b'f'; 17], 0);
+        assert_eq!(q.oversize_line_len(16), Some(17));
+
+        // Line 1 small valid, line 2 unterminated `max_frame_bytes + 2` ending in `\r`.
+        q.clear();
+        q.push(b"ok\n", 0);
+        q.push(&[b'g'; 17], 0);
+        q.push(b"\r", 0);
+        assert_eq!(q.oversize_line_len(16), Some(18));
+
+        // Line 1 and line 2 valid, line 3 oversize.
+        q.clear();
+        q.push(b"ok1\nok2\n", 0);
+        q.push(&[b'h'; 19], 0);
+        q.push(b"\n", 0);
+        assert_eq!(q.oversize_line_len(16), Some(19));
+    }
+
+    #[test]
+    fn epoch_read_engine_publish_rejects_oversize_second_line_and_room_zero_drain_cap() {
+        struct CountingWaiter(AtomicU64);
+        impl AcpReadWaiter for CountingWaiter {
+            fn wait_readable(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn wake(&self) {
+                self.0.fetch_add(1, Ordering::Release);
+            }
+        }
+
+        // Case A & B: line 1 is valid small JSON, line 2 exceeds MAX_FRAME_BYTES
+        // (both terminated and unterminated).
+        for terminated in [true, false] {
+            let (reader, _inner_waiter, mut writer) = crate::fake_server::pipe_pair_with_waiter();
+            let waiter = Arc::new(CountingWaiter(AtomicU64::new(0)));
+            let engine = EpochReadEngine::with_limits(
+                0,
+                Box::new(reader),
+                Arc::clone(&waiter) as Arc<dyn AcpReadWaiter>,
+                MAX_FRAME_BYTES + 1024,
+                MAX_FRAME_BYTES + 2048,
+            );
+            let mut payload = Vec::with_capacity(MAX_FRAME_BYTES + 32);
+            payload.extend_from_slice(b"{\"ok\":1}\n");
+            payload.resize(payload.len() + MAX_FRAME_BYTES + 1, b'x');
+            if terminated {
+                payload.push(b'\n');
+            }
+            writer.write_all(&payload).unwrap();
+            writer.flush().unwrap();
+
+            let global_seq = AtomicU64::new(0);
+            let entry_seq = AtomicU64::new(0);
+            let unprovable = AtomicBool::new(false);
+            engine.publish_after_full_line(&global_seq, &entry_seq, &unprovable);
+
+            assert!(
+                unprovable.load(Ordering::Acquire),
+                "oversize second line (terminated={terminated}) must latch unprovable"
+            );
+            assert_eq!(entry_seq.load(Ordering::Acquire), 1);
+            assert_eq!(waiter.0.load(Ordering::Acquire), 1);
+            assert!(matches!(
+                engine.pop_or_try_read(),
+                EpochPopOutcome::Error(AcpClientError::Protocol(
+                    AcpProtocolError::FrameTooLarge {
+                        bytes,
+                        max_bytes: MAX_FRAME_BYTES,
+                    }
+                )) if bytes == MAX_FRAME_BYTES + 1
+            ));
+        }
+
+        // Case C: `room == 0` due to `drain_room == 0` while `queue_room > 0` MUST still detect an
+        // oversize second line already buffered in `guard.queue`.
+        let (reader, _inner_waiter, _writer) = crate::fake_server::pipe_pair_with_waiter();
+        let waiter = Arc::new(CountingWaiter(AtomicU64::new(0)));
+        let engine = EpochReadEngine::with_limits(
+            0,
+            Box::new(reader),
+            Arc::clone(&waiter) as Arc<dyn AcpReadWaiter>,
+            0,
+            MAX_FRAME_BYTES + 4096,
+        );
+        {
+            let mut guard = engine.io_epoch.lock().unwrap();
+            guard.queue.push(b"{\"ok\":1}\n", 0);
+            let oversize = vec![b'z'; MAX_FRAME_BYTES + 1];
+            guard.queue.push(&oversize, 0);
+            guard.queue.push(b"\n", 0);
+        }
+        let unprovable = AtomicBool::new(false);
+        engine.publish_after_full_line(&AtomicU64::new(0), &AtomicU64::new(0), &unprovable);
+        assert!(unprovable.load(Ordering::Acquire));
+        assert_eq!(waiter.0.load(Ordering::Acquire), 1);
+        assert!(matches!(
+            engine.pop_or_try_read(),
+            EpochPopOutcome::Error(AcpClientError::Protocol(
+                AcpProtocolError::FrameTooLarge {
+                    bytes,
+                    max_bytes: MAX_FRAME_BYTES,
+                }
+            )) if bytes == MAX_FRAME_BYTES + 1
+        ));
+    }
+
+    #[test]
+    fn epoch_read_engine_rejects_zero_and_oversized_try_read_byte_counts() {
+        struct BadCountReader {
+            reads: VecDeque<io::Result<TryReadStatus>>,
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl NonBlockingAcpReader for BadCountReader {
+            fn try_read(&mut self, buf: &mut [u8]) -> io::Result<TryReadStatus> {
+                self.calls.fetch_add(1, Ordering::AcqRel);
+                match self.reads.pop_front() {
+                    Some(Ok(TryReadStatus::Bytes(usize::MAX))) => {
+                        Ok(TryReadStatus::Bytes(buf.len() + 1))
+                    }
+                    Some(Ok(TryReadStatus::Bytes(n))) if n > 0 && n <= buf.len() => {
+                        buf[..n].fill(b'a');
+                        if n >= 2 {
+                            buf[n - 1] = b'\n';
+                        }
+                        Ok(TryReadStatus::Bytes(n))
+                    }
+                    Some(other) => other,
+                    None => Ok(TryReadStatus::WouldBlock),
+                }
+            }
+
+            fn is_readable_nonblocking(&self) -> io::Result<bool> {
+                Ok(false)
+            }
+        }
+
+        struct CountingWaiter(AtomicU64);
+        impl AcpReadWaiter for CountingWaiter {
+            fn wait_readable(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn wake(&self) {
+                self.0.fetch_add(1, Ordering::Release);
+            }
+        }
+
+        for bad in [TryReadStatus::Bytes(0), TryReadStatus::Bytes(usize::MAX)] {
+            // 1. Direct `pop_or_try_read` path rejects invalid count, latches terminal error, no spin.
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let engine = EpochReadEngine::with_limits(
+                0,
+                Box::new(BadCountReader {
+                    reads: VecDeque::from([Ok(bad)]),
+                    calls: Arc::clone(&calls),
+                }),
+                Arc::new(CountingWaiter(AtomicU64::new(0))),
+                1024,
+                2048,
+            );
+            assert!(matches!(
+                engine.pop_or_try_read(),
+                EpochPopOutcome::Error(AcpClientError::Transport(ref msg))
+                    if msg.contains("invalid non-blocking read byte count")
+            ));
+            assert_eq!(calls.load(Ordering::Acquire), 1);
+            // Latched error returns immediately without invoking `try_read` again.
+            assert!(matches!(
+                engine.pop_or_try_read(),
+                EpochPopOutcome::Error(AcpClientError::Transport(ref msg))
+                    if msg.contains("invalid non-blocking read byte count")
+            ));
+            assert_eq!(calls.load(Ordering::Acquire), 1);
+
+            // 2. `publish_after_full_line` path rejects invalid count (even after a valid line),
+            //    latches unprovable + terminal_error, wakes waiter, and fails before buffered line.
+            let calls_p = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let waiter_p = Arc::new(CountingWaiter(AtomicU64::new(0)));
+            let engine_p = EpochReadEngine::with_limits(
+                0,
+                Box::new(BadCountReader {
+                    reads: VecDeque::from([Ok(TryReadStatus::Bytes(4)), Ok(bad)]),
+                    calls: Arc::clone(&calls_p),
+                }),
+                Arc::clone(&waiter_p) as Arc<dyn AcpReadWaiter>,
+                1024,
+                2048,
+            );
+            let global_seq = AtomicU64::new(0);
+            let entry_seq = AtomicU64::new(0);
+            let unprovable = AtomicBool::new(false);
+            engine_p.publish_after_full_line(&global_seq, &entry_seq, &unprovable);
+
+            assert!(unprovable.load(Ordering::Acquire));
+            assert_eq!(entry_seq.load(Ordering::Acquire), 1);
+            assert_eq!(waiter_p.0.load(Ordering::Acquire), 1);
+            assert_eq!(calls_p.load(Ordering::Acquire), 2);
+            assert!(matches!(
+                engine_p.pop_or_try_read(),
+                EpochPopOutcome::Error(AcpClientError::Transport(ref msg))
+                    if msg.contains("invalid non-blocking read byte count")
+            ));
+            assert_eq!(calls_p.load(Ordering::Acquire), 2);
+        }
     }
 }

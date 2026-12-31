@@ -869,6 +869,11 @@ impl AcpReadWaiter for UnixPipeReadWaiter {
             if (pfds[1].revents & libc::POLLIN) != 0 {
                 drain_nonblocking_fd(self.wake_read.as_raw_fd());
             }
+            if (pfds[0].revents & libc::POLLNVAL) != 0
+                || (pfds[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+            {
+                return Err(io::Error::from_raw_os_error(libc::EBADF));
+            }
             return Ok(());
         }
     }
@@ -1873,7 +1878,11 @@ mod tests {
     #[test]
     fn supervised_stdio_child_spawn_constructs_nonblocking_transport() {
         let mut cfg = AcpLaunchConfig::new("/tmp");
-        cfg.binary = PathBuf::from("/bin/true");
+        cfg.binary = ["/usr/bin/true", "/bin/true"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| p.exists())
+            .unwrap_or_else(|| PathBuf::from("true"));
         let transport = SupervisedStdioChild::spawn(&cfg).unwrap();
         assert!(
             transport.is_nonblocking(),
