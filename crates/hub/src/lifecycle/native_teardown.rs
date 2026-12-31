@@ -1,6 +1,7 @@
 //! Native teardown operates on a single recorded launch, including across Prepare and retries.
 use super::*;
 use ferrohost_antigravity_route_evidence::control::TeardownPresence;
+use fl_core::agent::RegistryEventKind;
 use fl_host_proto::StreamId;
 use fl_wire::identity::{RouteEntry, proc_alive_matching_start};
 
@@ -82,12 +83,82 @@ impl NativeTeardown {
         if (record.hosted || record.runtime_spawned)
             && let Some(agent) = store.agent_by_name(&record.persona)?
             && agent.status == AgentStatus::Active
-            && (!agent.project.eq_ignore_ascii_case(&record.project)
-                || agent.role != agent_role_from_label(&record.role))
+            && !Self::matches_assignment(record, &agent)
         {
             return Err(LifecycleError::Conflict(
                 "the active assignment changed before native teardown".into(),
             ));
+        }
+        Ok(())
+    }
+
+    fn matches_assignment(record: &HostedSessionRecord, agent: &AgentRecord) -> bool {
+        agent.project.eq_ignore_ascii_case(&record.project)
+            && agent.role == agent_role_from_label(&record.role)
+    }
+
+    pub(super) fn verify_agy_history_assignment<S: AgentRegistry>(
+        store: &S,
+        record: &HostedSessionRecord,
+    ) -> Result<(), LifecycleError> {
+        let Some(agent) = store
+            .agent_by_name(&record.persona)?
+            .filter(|agent| agent.status == AgentStatus::Active)
+        else {
+            return Ok(());
+        };
+        let replaced = || {
+            LifecycleError::Conflict(
+                "the active assignment changed after the Antigravity launch".into(),
+            )
+        };
+        if is_decommissioned(record) || !Self::matches_assignment(record, &agent) {
+            return Err(replaced());
+        }
+
+        // The registry reuses the same agent ID after retirement. Match the
+        // assignment across the launch, allowing registration refreshes that
+        // keep the same active ID, project and role.
+        let launched_at = record
+            .hydration_generation
+            .as_deref()
+            .filter(|value| is_valid_hydration_generation(value))
+            .and_then(|value| uuid::Uuid::parse_str(value).ok()?.get_timestamp())
+            .map_or(record.created_at_ms, |timestamp| {
+                let (seconds, nanos) = timestamp.to_unix();
+                seconds * 1_000 + u64::from(nanos / 1_000_000)
+            });
+        for (_, event) in store.registry_events_after(0)? {
+            if event.at.unix_millis() < launched_at {
+                continue;
+            }
+            let boundary = match event.kind {
+                RegistryEventKind::AgentRetire { id } => {
+                    id == agent.id
+                        || store
+                            .get_agent(&id)?
+                            .is_some_and(|target| target.id == agent.id)
+                }
+                RegistryEventKind::AgentUpsert(observed) => {
+                    if observed.id == agent.id
+                        || observed.name_key.eq_ignore_ascii_case(&record.persona)
+                    {
+                        observed.id != agent.id
+                            || observed.status != AgentStatus::Active
+                            || !Self::matches_assignment(record, &observed)
+                    } else {
+                        // An imported Lead can displace a same-project Lead
+                        // without a separate retirement event.
+                        agent.role == AgentRole::Lead
+                            && observed.status == AgentStatus::Active
+                            && Self::matches_assignment(record, &observed)
+                    }
+                }
+                _ => false,
+            };
+            if boundary {
+                return Err(replaced());
+            }
         }
         Ok(())
     }
@@ -173,16 +244,25 @@ impl NativeTeardown {
             && entry.route.matches_hosted_vendor(&record.vendor)
     }
 
-    fn unconfirmed_antigravity_launch<S: StateStore>(
-        store: &S,
-        record: &HostedSessionRecord,
-    ) -> Result<bool, LifecycleError> {
-        Ok(record.vendor == ANTIGRAVITY_VENDOR_ID
+    fn agy_launch_without_conversation(record: &HostedSessionRecord) -> bool {
+        record.vendor == ANTIGRAVITY_VENDOR_ID
             && record.hosted
             && record.session_id == format!("{}:{}", record.vendor, record.persona)
             && record.hydration_status != HydrationStatus::Confirmed
             && record.vendor_session_id.is_none()
             && record.tombstone_ids.is_empty()
+    }
+
+    pub(super) fn stopped_agy_launch(record: &HostedSessionRecord) -> bool {
+        record.status.eq_ignore_ascii_case(STATUS_STOPPED)
+            && Self::agy_launch_without_conversation(record)
+    }
+
+    fn unconfirmed_antigravity_launch<S: StateStore>(
+        store: &S,
+        record: &HostedSessionRecord,
+    ) -> Result<bool, LifecycleError> {
+        Ok(Self::agy_launch_without_conversation(record)
             && load_hydration_receipt(store, record)?
                 .is_none_or(|receipt| !receipt_matches_record(&receipt, record)))
     }
@@ -238,6 +318,14 @@ impl NativeTeardown {
             || entry.persona.eq_ignore_ascii_case(&record.persona)
     }
 
+    pub(super) fn has_passive_agy_route(record: &HostedSessionRecord, table: &RouteTable) -> bool {
+        table.get(&record.persona).is_some_and(|entry| {
+            !entry.explicit
+                && Self::route_for_persona(record, &record.persona, entry)
+                && matches!(entry.route, VendorRoute::Agy { .. })
+        })
+    }
+
     fn unambiguous_provisional_agy_routes(
         record: &HostedSessionRecord,
         slot: &str,
@@ -248,7 +336,7 @@ impl NativeTeardown {
             .flat_map(|file| &file.table.entries)
             .filter(|(key, entry)| {
                 Self::route_names_persona(record, key, entry)
-                    && matches!(entry.route, VendorRoute::Agy { .. })
+                    && entry.route.matches_hosted_vendor(&record.vendor)
             })
             .all(|(key, entry)| {
                 Self::route_for_persona(record, key, entry)
@@ -256,14 +344,20 @@ impl NativeTeardown {
             })
     }
 
-    pub(super) fn stopped_agy_history<S: StateStore>(
+    pub(super) fn unconfirmed_agy_history<S: StateStore>(
         &self,
         store: &S,
         record: &HostedSessionRecord,
     ) -> Result<bool, LifecycleError> {
-        Ok(record.status.eq_ignore_ascii_case(STATUS_STOPPED)
-            && self.pinned.is_none()
-            && Self::unconfirmed_antigravity_launch(store, record)?)
+        let completed = is_decommissioned(record)
+            && !record.runtime_spawned
+            && record.hydration_generation.is_none()
+            && self.stream.is_none();
+        Ok(
+            (record.status.eq_ignore_ascii_case(STATUS_STOPPED) || completed)
+                && self.pinned.is_none()
+                && Self::unconfirmed_antigravity_launch(store, record)?,
+        )
     }
 
     pub(super) fn verify_agy_history_routes(
@@ -309,7 +403,7 @@ impl NativeTeardown {
 
     /// Remove a discovery placeholder only after the bound launch vacates
     /// the whole Host slot. The route files could already name a successor.
-    pub(super) fn release_dead_agy_route<S: StateStore>(
+    pub(super) fn release_dead_agy_route<S: StateStore + AgentRegistry>(
         store: &S,
         env: &LifecycleEnv<'_>,
         record: &HostedSessionRecord,
@@ -336,23 +430,23 @@ impl NativeTeardown {
             return Ok(());
         }
         edit_saved_routes(env.route_files(), |files| {
-            if !files.iter().any(|file| {
-                file.table.entries.iter().any(|(key, entry)| {
-                    !entry.explicit && Self::route_for_persona(record, key, entry)
-                })
-            }) || !Self::unambiguous_provisional_agy_routes(
-                record,
-                stream.session.as_str(),
-                files,
-            ) {
+            if !files
+                .iter()
+                .any(|file| Self::has_passive_agy_route(record, &file.table))
+                || !Self::unambiguous_provisional_agy_routes(record, stream.session.as_str(), files)
+            {
                 return Ok(());
             }
+            Self::verify_agy_history_assignment(store, record)?;
             env.runtime
                 .stop_transfer_stream(Some(&stream.host), None, &record.session_id)?;
             for file in files {
                 let before = file.table.entries.len();
                 file.table.entries.retain(|key, entry| {
-                    entry.explicit || !Self::route_for_persona(record, key, entry)
+                    let owned_placeholder = !entry.explicit
+                        && Self::route_for_persona(record, key, entry)
+                        && Self::provisional_agy_route(record, stream.session.as_str(), entry);
+                    !owned_placeholder
                 });
                 file.changed = before != file.table.entries.len();
             }

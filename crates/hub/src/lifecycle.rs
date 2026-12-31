@@ -8617,7 +8617,7 @@ fn watch_antigravity_workspace_trust<S, G>(
     stream: Option<&fl_host_proto::StreamId>,
 ) -> Result<(G, bool), LifecycleError>
 where
-    S: StateStore,
+    S: StateStore + AgentRegistry,
     G: std::ops::Deref<Target = S>,
 {
     let Some((stream, cwd)) = stream
@@ -10538,9 +10538,9 @@ fn observe_hosted_recovery_health<S: StateStore>(
 /// Called by hub reconciliation and `GET /api/v1/sessions` before discovery.
 /// Prepare/remodel do not invoke a global sweep while holding their transaction.
 ///
-/// A hosted record is considered only when its status is `running` and
-/// `vendor_has_runtime` is true. HTTP API vendors are never marked `stopped` for
-/// lack of tmux.
+/// The dead streak applies to `running` records for vendors with a runtime.
+/// Stopped Antigravity history can retry releasing a provisional route when
+/// the previous cleanup attempt was deferred.
 ///
 /// The route is present when the route table has a route for that persona whose
 /// vendor is this record's vendor. A present route resets the streak.
@@ -10569,7 +10569,7 @@ fn observe_hosted_recovery_health<S: StateStore>(
 /// not decommissioned, so it does not become unmanaged.
 /// For stores without an externally held guard. Hub callers must use the owned-guard
 /// variant so their store mutex is released before acquiring a lifecycle fence.
-pub fn reconcile_dead_hosted_sessions<S: StateStore>(
+pub fn reconcile_dead_hosted_sessions<S: StateStore + AgentRegistry>(
     store: &S,
     env: &LifecycleEnv<'_>,
     by: &str,
@@ -10584,7 +10584,7 @@ pub fn reconcile_dead_hosted_sessions_with_store<S, G, F>(
     by: &str,
 ) -> Result<(), LifecycleError>
 where
-    S: StateStore,
+    S: StateStore + AgentRegistry,
     G: std::ops::Deref<Target = S>,
     F: FnMut() -> Result<G, LifecycleError>,
 {
@@ -10603,13 +10603,33 @@ fn reconcile_dead_hosted_sessions_with_launch_guard<S, G, F>(
     launch_guard: LaunchAuthority<S>,
 ) -> Result<(), LifecycleError>
 where
-    S: StateStore,
+    S: StateStore + AgentRegistry,
     G: std::ops::Deref<Target = S>,
     F: FnMut() -> Result<G, LifecycleError>,
 {
     let records = list_hosted_sessions(&*store_guard)?;
     drop(store_guard);
-    for candidate in records.into_iter().filter(is_dead_reconcile_candidate) {
+    // Retry stopped launches only when a passive route may remain. The
+    // cleanup itself rereads every snapshot under the route writer locks.
+    let routes: Vec<_> = if env.spawn_runtime
+        && env.runtime.separate_vendor_units()
+        && records.iter().any(NativeTeardown::stopped_agy_launch)
+    {
+        env.route_files()
+            .cleanup_paths()
+            .filter(|path| path.is_file())
+            .map(|path| RouteTable::load(Some(&path)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for candidate in records.into_iter().filter(|record| {
+        is_dead_reconcile_candidate(record)
+            || (NativeTeardown::stopped_agy_launch(record)
+                && routes
+                    .iter()
+                    .any(|table| NativeTeardown::has_passive_agy_route(record, table)))
+    }) {
         with_background_lifecycle_fence(env, &candidate, "dead-reconcile", |env| {
             let guard = reopen_store()?;
             let _launch = launch_guard.map(|protect| protect(&*guard)).transpose()?;
@@ -10637,16 +10657,25 @@ pub fn reconcile_dead_hosted_sessions_in_hub(
     )
 }
 
-fn reconcile_dead_hosted_session_fenced<S: StateStore>(
+fn reconcile_dead_hosted_session_fenced<S: StateStore + AgentRegistry>(
     store: &S,
     env: &LifecycleEnv<'_>,
     mut record: HostedSessionRecord,
     by: &str,
 ) -> Result<(), LifecycleError> {
-    if !is_dead_reconcile_candidate(&record) {
+    let retry_agy_cleanup = NativeTeardown::stopped_agy_launch(&record);
+    if !retry_agy_cleanup && !is_dead_reconcile_candidate(&record) {
         return Ok(());
     }
     let mut respawn_state = load_hosted_respawn_state(store, &record.session_id)?;
+    if retry_agy_cleanup {
+        return NativeTeardown::release_dead_agy_route(
+            store,
+            env,
+            &record,
+            &respawn_state.exit_evidence,
+        );
+    }
     let previous_block = record.block;
     let _ = promote_confirmed_hydration(store, &mut record);
     if record.block != previous_block {
@@ -10736,14 +10765,6 @@ fn reconcile_dead_hosted_session_fenced<S: StateStore>(
         RuntimePresence::Gone => {
             let streak = bump_dead_streak(&streak_key);
             if streak >= 2 {
-                // The trust watcher can finish before the operator exits. Retry
-                // provisional cleanup here if inventory or route storage is transient.
-                NativeTeardown::release_dead_agy_route(
-                    store,
-                    env,
-                    &record,
-                    &respawn_state.exit_evidence,
-                )?;
                 let mut unconfirmed_exit = false;
                 if record.vendor == "claude" {
                     let mut rstate = read_claude_resume_state(store, &record.session_id)?;
@@ -10845,6 +10866,13 @@ fn reconcile_dead_hosted_session_fenced<S: StateStore>(
                 with_dead_streaks(|streaks| {
                     streaks.remove(&streak_key);
                 });
+                // Route cleanup can fail independently of the stopped child.
+                return NativeTeardown::release_dead_agy_route(
+                    store,
+                    env,
+                    &record,
+                    &respawn_state.exit_evidence,
+                );
             }
         }
     }
@@ -11145,11 +11173,17 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
         env.route_files(),
         |files| {
             let agy_history = if let Some(plan) = &native
-                && plan.stopped_agy_history(store, &record)?
-                && agy_teardown_id(&record, target, files, None)?.is_none()
+                && plan.unconfirmed_agy_history(store, &record)?
             {
-                plan.verify_agy_history_routes(&record, files, persona_still_running)?;
-                true
+                let no_conversation = agy_teardown_id(&record, target, files, None)?.is_none();
+                if no_conversation {
+                    plan.verify_agy_history_routes(&record, files, persona_still_running)?;
+                } else if is_decommissioned(&record) {
+                    return Err(LifecycleError::Conflict(
+                        "a different conversation appeared after Antigravity teardown".into(),
+                    ));
+                }
+                no_conversation
             } else {
                 false
             };
@@ -11270,7 +11304,7 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
                     if agy_history {
                         // No conversation or child can be stopped here. Recheck
                         // the vacant slot before publishing under the route locks.
-                        NativeTeardown::verify_assignment(store, owner)?;
+                        NativeTeardown::verify_agy_history_assignment(store, owner)?;
                         plan.verify_agy_history_vacant(env.runtime, owner)?;
                         return Ok(false);
                     }

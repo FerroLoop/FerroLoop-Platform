@@ -46,8 +46,10 @@ impl SessionRuntime for NativeRuntime {
         id: &str,
     ) -> Result<(), LifecycleError> {
         assert_eq!(id, self.owner);
-        assert_eq!(host, Some(&self.host));
         let pending = || LifecycleError::Conflict("slot busy".into());
+        if host != Some(&self.host) {
+            return Err(pending());
+        }
         let Some(stream) = stream else {
             if self.current.borrow().is_some() || self.vacancy_probe_fails_once.replace(false) {
                 return Err(pending());
@@ -398,6 +400,30 @@ fn save_agy_route(home: &Path, id: &str, pid: Option<u32>) -> PathBuf {
     path
 }
 
+fn save_generic_agy_route(home: &Path) -> PathBuf {
+    let path = home.join(".cache/agent-bus/routes.json");
+    let mut routes = RouteTable::default();
+    routes.upsert(
+        "ada",
+        VendorRoute::HostCli {
+            vendor: ANTIGRAVITY_VENDOR_ID.into(),
+            session_id: NATIVE_ID.into(),
+            cwd: None,
+            tmux_target: None,
+            tmux_pane: None,
+        },
+        At::from_unix_millis(0),
+    );
+    routes.entries.get_mut("ada").unwrap().hydration_generation = Some("other".into());
+    routes.save(Some(&path)).unwrap();
+    let table = RouteTable::load_for_write(Some(&path)).unwrap();
+    assert!(matches!(
+        table.get("ada").map(|entry| &entry.route),
+        Some(VendorRoute::HostCli { .. })
+    ));
+    path
+}
+
 #[test]
 fn antigravity_trust_exit_watch_releases_a_vacant_provisional_route() {
     let store = MemStore::default();
@@ -443,12 +469,12 @@ fn antigravity_trust_exit_reconcile_releases_the_provisional_route() {
     let original = std::fs::read(&path).unwrap();
     runtime.vacancy_probe_fails_once.set(true);
     reconcile_dead_hosted_sessions(&store, &env, "owner").unwrap();
-    assert_eq!(hosted_status(&store, &record.session_id), STATUS_RUNNING);
+    assert_eq!(hosted_status(&store, &record.session_id), STATUS_STOPPED);
     assert_eq!(std::fs::read(&path).unwrap(), original);
 
     TEST_FAIL_CHECKED_ROUTE_SAVE.with(|failure| failure.replace(Some(path.clone())));
     reconcile_dead_hosted_sessions(&store, &env, "owner").unwrap();
-    assert_eq!(hosted_status(&store, &record.session_id), STATUS_RUNNING);
+    assert_eq!(hosted_status(&store, &record.session_id), STATUS_STOPPED);
     assert_eq!(std::fs::read(&path).unwrap(), original);
 
     reconcile_dead_hosted_sessions(&store, &env, "owner").unwrap();
@@ -481,6 +507,119 @@ fn antigravity_trust_exit_reconcile_preserves_a_native_route() {
     assert_eq!(hosted_status(&store, &record.session_id), STATUS_STOPPED);
     assert_eq!(std::fs::read(&path).unwrap(), original);
     assert!(runtime.stopped.borrow().is_empty());
+}
+
+#[test]
+fn antigravity_trust_exit_reconcile_preserves_a_generic_antigravity_route() {
+    let store = MemStore::default();
+    let home = TempDir::new().unwrap();
+    let (record, runtime) = native_fixture(&store, ANTIGRAVITY_VENDOR_ID, false);
+    runtime.current.replace(None);
+    let path = save_generic_agy_route(home.path());
+    let original = std::fs::read(&path).unwrap();
+    let fake = FakeRuntime::default();
+    let env = LifecycleEnv {
+        runtime: &runtime,
+        ..fake.env(home.path())
+    };
+
+    reconcile_dead_hosted_sessions(&store, &env, "owner").unwrap();
+    reconcile_dead_hosted_sessions(&store, &env, "owner").unwrap();
+    assert_eq!(hosted_status(&store, &record.session_id), STATUS_STOPPED);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert!(runtime.stopped.borrow().is_empty());
+}
+
+#[test]
+fn antigravity_trust_exit_reconcile_stops_history_even_after_host_restart() {
+    let store = MemStore::default();
+    let home = TempDir::new().unwrap();
+    let (record, mut runtime) = native_fixture(&store, ANTIGRAVITY_VENDOR_ID, false);
+    runtime.host = HostInstance::new([2; 16]);
+    runtime.current.replace(None);
+    let path = save_agy_route(home.path(), "Ada.antigravity", None);
+    let original = std::fs::read(&path).unwrap();
+    let fake = FakeRuntime::default();
+    let env = LifecycleEnv {
+        runtime: &runtime,
+        ..fake.env(home.path())
+    };
+
+    for _ in 0..3 {
+        reconcile_dead_hosted_sessions(&store, &env, "owner").unwrap();
+    }
+    assert_eq!(hosted_status(&store, &record.session_id), STATUS_STOPPED);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert!(runtime.stopped.borrow().is_empty());
+}
+
+#[test]
+fn antigravity_trust_exit_history_does_not_retire_a_reactivated_assignment() {
+    for already_decommissioned in [false, true] {
+        let store = MemStore::default();
+        let home = TempDir::new().unwrap();
+        let (mut record, runtime) = native_fixture(&store, ANTIGRAVITY_VENDOR_ID, false);
+        let assignment = |at, replace| {
+            store
+                .register_agent(RegisterAgentArgs {
+                    display_name: "Ada".into(),
+                    email: None,
+                    project: "ferroloop".into(),
+                    role: AgentRole::Assistant,
+                    extra_areas: vec![],
+                    create_area: true,
+                    replace,
+                    at: At::from_unix_millis(at),
+                    by: "owner".into(),
+                })
+                .unwrap()
+        };
+        let previous = assignment(5, false);
+        record.hydration_generation = Some("00000000-000a-7000-8000-000000000000".into());
+        record.status = STATUS_STOPPED.into();
+        record.updated_at_ms = 30;
+        persist_hosted_session(&store, &record, "owner").unwrap();
+        let stream = runtime.current.take().unwrap();
+        save_stream(&store, &record, &stream);
+        // A same-assignment registration refresh after launch is legitimate.
+        assert_eq!(assignment(12, true).id, previous.id);
+        let fake = FakeRuntime::default();
+        let env = LifecycleEnv {
+            runtime: &runtime,
+            ..fake.env(home.path())
+        };
+        if already_decommissioned {
+            for _ in 0..2 {
+                let target = SessionTarget::resolve(&store, &record.session_id, None).unwrap();
+                teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {}).unwrap();
+            }
+        } else {
+            store
+                .retire_agent(&previous.id, At::from_unix_millis(15), "owner")
+                .unwrap();
+        }
+        let successor = assignment(20, true);
+        assert_eq!(successor.id, previous.id);
+        assert!(!env.route_files().primary().exists());
+
+        let target = SessionTarget::resolve(&store, &record.session_id, None).unwrap();
+        let result = teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {
+            panic!("cleared successor queue")
+        });
+        assert!(
+            matches!(result, Err(LifecycleError::Conflict(_))),
+            "{result:?}"
+        );
+        assert_eq!(store.agent_by_name("ada").unwrap().unwrap(), successor);
+        let status = if already_decommissioned {
+            STATUS_DECOMMISSIONED
+        } else {
+            STATUS_STOPPED
+        };
+        assert_eq!(hosted_status(&store, &record.session_id), status);
+        assert!(!env.route_files().primary().exists());
+        assert!(runtime.stopped.borrow().is_empty());
+    }
 }
 
 #[test]
@@ -549,6 +688,7 @@ fn antigravity_trust_exit_history_preserves_teardown_refusals() {
         "native conversation without proof",
         "foreign route metadata",
         "foreign vendor",
+        "generic Antigravity route",
         "live route process",
         "live recorded process",
         "recast assignment",
@@ -615,10 +755,10 @@ fn antigravity_trust_exit_history_preserves_teardown_refusals() {
             table.entries.get_mut("ada").unwrap().hydration_generation = Some("successor".into());
             table.save(Some(&path)).unwrap();
         }
-        let path = if case == "foreign vendor" {
-            save_claude_route(home.path(), "ada", NATIVE_ID)
-        } else {
-            path
+        let path = match case {
+            "foreign vendor" => save_claude_route(home.path(), "ada", NATIVE_ID),
+            "generic Antigravity route" => save_generic_agy_route(home.path()),
+            _ => path,
         };
         match case {
             "occupied" => (),
