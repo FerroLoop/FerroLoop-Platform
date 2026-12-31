@@ -91,6 +91,13 @@ impl AcpQueueBinding {
             })
     }
 
+    fn retired_by(&self, binding: &Self) -> bool {
+        self.host_session == binding.host_session
+            && self.vendor_session_id == binding.vendor_session_id
+            && self.agent_id == binding.agent_id
+            && self.generation <= binding.generation
+    }
+
     fn matches(&self, binding: &AdapterIdentityBinding) -> bool {
         self.agent_id == binding.agent_id
             && self.generation == binding.generation
@@ -114,7 +121,73 @@ impl QueuedOperatorPrompt {
     }
 }
 
+fn acp_retirement_unavailable() -> lifecycle::LifecycleError {
+    crate::acp_sessions::conflict(
+        "acp_queue_unavailable",
+        "The ACP queue is unavailable for teardown",
+    )
+}
+
 impl PromptQueueState {
+    fn retired_acp_count(&self) -> usize {
+        self.retired_acp_prompts.values().map(Vec::len).sum()
+    }
+
+    fn acp_history_full(&self) -> bool {
+        let active_acp = self
+            .queues
+            .values()
+            .flatten()
+            .filter(|item| item.acp_binding.is_some())
+            .count();
+        self.retired_acp_count() + active_acp >= MAX_RETIRED_ACP_PROMPTS
+    }
+
+    fn acp_retirement_binding(
+        &self,
+        record: &lifecycle::HostedSessionRecord,
+    ) -> Result<Option<AcpQueueBinding>, lifecycle::LifecycleError> {
+        let Some(native_id) = record.acp_session_id.as_deref() else {
+            return Ok(None);
+        };
+        if !self.queue_available() {
+            return Err(acp_retirement_unavailable());
+        }
+        let Some(queue) = self.queues.get(&record.session_id) else {
+            return Ok(None);
+        };
+        let (agent_id, generation) = record
+            .acp_assignment
+            .as_ref()
+            .and_then(|assignment| assignment.agent_id())
+            .zip(record.acp_generation)
+            .ok_or_else(acp_retirement_unavailable)?;
+        let binding = AcpQueueBinding {
+            agent_id: agent_id.to_string(),
+            generation,
+            host_session: record.session_id.clone(),
+            vendor_session_id: native_id.to_owned(),
+        };
+        let mut count = 0;
+        for item in queue.iter().filter(|item| {
+            item.acp_binding
+                .as_ref()
+                .is_some_and(|pin| pin.retired_by(&binding))
+        }) {
+            if item.delivery_state == QueuedDeliveryState::Sending {
+                return Err(acp_retirement_unavailable());
+            }
+            count += 1;
+        }
+        if self.retired_acp_count() + count > MAX_RETIRED_ACP_PROMPTS {
+            return Err(crate::acp_sessions::conflict(
+                "acp_queue_history_full",
+                "ACP queue history is full. Cancel unsent ACP prompts to free space before retrying teardown.",
+            ));
+        }
+        Ok((count > 0).then_some(binding))
+    }
+
     fn acp_queue_with_history(&self, session_id: &str) -> Vec<QueuedOperatorPrompt> {
         let mut items: Vec<_> = self
             .queues
@@ -135,65 +208,40 @@ impl PromptQueueState {
 }
 
 impl HubState {
+    /// The caller holds the workspace's exclusive registry authority through teardown,
+    /// so Operator and Wire admission cannot add more ACP work after this check.
+    pub(crate) fn preflight_acp_queue_retirement(
+        &self,
+        record: &lifecycle::HostedSessionRecord,
+    ) -> Result<(), lifecycle::LifecycleError> {
+        self.prompt_queues
+            .lock()
+            .map_err(|_| acp_retirement_unavailable())?
+            .acp_retirement_binding(record)?;
+        Ok(())
+    }
+
     /// Keep the old binding and receipts as evidence after lifecycle has excluded the
     /// runtime, removed its route, and retired the assignment under the authority guard.
     pub(crate) fn retire_acp_queue(
         &self,
         record: &lifecycle::HostedSessionRecord,
     ) -> Result<(), lifecycle::LifecycleError> {
-        let Some(native_id) = record.acp_session_id.as_deref() else {
+        let mut queues = self
+            .prompt_queues
+            .lock()
+            .map_err(|_| acp_retirement_unavailable())?;
+        let Some(binding) = queues.acp_retirement_binding(record)? else {
             return Ok(());
         };
-        let unavailable = || {
-            crate::acp_sessions::conflict(
-                "acp_queue_unavailable",
-                "The decommissioned ACP queue could not be saved",
-            )
-        };
-        let mut queues = self.prompt_queues.lock().map_err(|_| unavailable())?;
-        let Some(queue) = queues.queues.get(&record.session_id) else {
-            return Ok(());
-        };
-        let Some((agent_id, generation)) = record
-            .acp_assignment
-            .as_ref()
-            .and_then(|assignment| assignment.agent_id())
-            .zip(record.acp_generation)
-        else {
-            return Err(unavailable());
-        };
-        let agent_id = agent_id.to_string();
-        let (mut retired, active): (Vec<_>, _) = queue.iter().cloned().partition(|item| {
-            item.acp_binding.as_ref().is_some_and(|pin| {
-                pin.host_session == record.session_id
-                    && pin.vendor_session_id == native_id
-                    && pin.agent_id == agent_id
-                    && pin.generation <= generation
-            })
-        });
-        if retired.is_empty() {
-            return Ok(());
-        }
-        if queues
-            .retired_acp_prompts
-            .values()
-            .map(Vec::len)
-            .sum::<usize>()
-            + retired.len()
-            > MAX_RETIRED_ACP_PROMPTS
-        {
-            return Err(crate::acp_sessions::conflict(
-                "acp_queue_history_full",
-                "ACP queue history is full. Cancel any pending prompts for decommissioned sessions and retry teardown.",
-            ));
-        }
-        if !queues.queue_available()
-            || retired
-                .iter()
-                .any(|item| item.delivery_state == QueuedDeliveryState::Sending)
-        {
-            return Err(unavailable());
-        }
+        let (mut retired, active): (Vec<_>, _) = queues.queues[&record.session_id]
+            .iter()
+            .cloned()
+            .partition(|item| {
+                item.acp_binding
+                    .as_ref()
+                    .is_some_and(|pin| pin.retired_by(&binding))
+            });
         for item in &mut retired {
             item.retired_acp = true;
         }
@@ -212,7 +260,7 @@ impl HubState {
                 .get_mut(key)
                 .expect("retired queue")
                 .truncate(previous_history_len);
-            return Err(unavailable());
+            return Err(acp_retirement_unavailable());
         }
         if queues.queues.get(key).is_some_and(Vec::is_empty) {
             queues.queues.remove(key);
@@ -326,10 +374,12 @@ impl HubState {
                 .count()
                 >= MAX_SESSION_QUEUED_PROMPTS
         });
-        if conversation_full || !queues.workspace_has_room() {
+        // Reserve room to preserve any outcome this admission may leave unresolved.
+        // Native prompts use the existing workspace limit only.
+        let acp_full = conversation_full || queues.acp_history_full();
+        if acp_full || !queues.workspace_has_room() {
             return Err(DirectQueueRefusal::Full {
-                refused_drafts_hold_room: !conversation_full
-                    && !queues.refused_claude_drafts.is_empty(),
+                refused_drafts_hold_room: !acp_full && !queues.refused_claude_drafts.is_empty(),
             });
         }
         if !input.fits_queue() {

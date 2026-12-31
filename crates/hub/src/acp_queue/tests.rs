@@ -73,6 +73,7 @@ struct FakeDriver {
     readiness: Mutex<AdapterReadiness>,
     deliveries: Mutex<Vec<(String, String)>>,
     reconciliations: Mutex<Vec<String>>,
+    closes: Mutex<usize>,
     delivery_outcome: TurnDeliveryOutcome,
     reconciliation_outcome: Mutex<TurnDeliveryOutcome>,
 }
@@ -84,6 +85,7 @@ impl FakeDriver {
             readiness: Mutex::new(AdapterReadiness::ReadyIdle),
             deliveries: Mutex::new(vec![]),
             reconciliations: Mutex::new(vec![]),
+            closes: Mutex::new(0),
             delivery_outcome,
             reconciliation_outcome: Mutex::new(unknown()),
         }
@@ -203,6 +205,7 @@ impl InteractiveSessionDriver for FakeDriver {
     }
 
     fn close_session(&self, _: Duration) -> Result<(), VendorAdapterError> {
+        *self.closes.lock().unwrap() += 1;
         Ok(())
     }
 }
@@ -690,4 +693,122 @@ fn decommissioned_acp_history_does_not_block_the_native_successor() {
         .expect("native worker can claim only its own prompt");
     assert_eq!(claimed.effective_body, "new prompt");
     assert_eq!(original.deliveries.lock().unwrap().len(), 1);
+}
+
+fn seed_unconfirmed_history(hub: &HubState, driver: &FakeDriver, count: usize) {
+    let mut queues = hub.prompt_queues.lock().unwrap();
+    let mut pin = AcpQueueBinding::capture(&driver.binding).unwrap();
+    pin.vendor_session_id = "retired-conversation".into();
+    let mut history = Vec::with_capacity(count);
+    for _ in 0..count {
+        let seq = queues.next_admission_seq();
+        let mut item = queues.make_item(HOSTED_ID, input("retired"), seq);
+        item.acp_request_id = Some(uuid::Uuid::now_v7().to_string());
+        item.acp_binding = Some(pin.clone());
+        item.retired_acp = true;
+        item.mark_unconfirmed();
+        history.push(item);
+    }
+    queues.retired_acp_prompts.insert(HOSTED_ID.into(), history);
+}
+
+#[test]
+fn full_acp_history_refuses_decommission_before_any_lifecycle_change() {
+    let fixture = HostedQueueFixture::new();
+    let hub = &fixture.hub;
+    let driver = fixture.start();
+    fixture.enqueue(&driver, "current uncertain prompt", Some(WIRE_ID));
+    drain_scheduled(hub);
+    let active_queue = hub.session_queue(HOSTED_ID);
+    assert_eq!(
+        active_queue[0].delivery_state,
+        QueuedDeliveryState::Unconfirmed
+    );
+
+    // Simulate the recovery case where retained evidence and the active prompt
+    // predate reservation of history capacity.
+    seed_unconfirmed_history(hub, &driver, MAX_RETIRED_ACP_PROMPTS);
+    let history = hub.retired_acp_queue(HOSTED_ID);
+    let (record, agent) = {
+        let store = hub.open_store().unwrap();
+        (
+            lifecycle::get_hosted_session_by_id(&*store, HOSTED_ID)
+                .unwrap()
+                .unwrap(),
+            store.agent_by_name("queue").unwrap().unwrap(),
+        )
+    };
+    let route = || {
+        fl_wire::identity::RouteTable::read_writer_file(&hub.route_files().primary())
+            .unwrap()
+            .and_then(|routes| routes.get("queue").cloned())
+    };
+    let original_route = route().unwrap();
+
+    for mode in [DecommissionMode::Prepare, DecommissionMode::Teardown] {
+        let error = lifecycle::decommission_acp_http(
+            hub,
+            &crate::api::lifecycle_env(hub),
+            &record,
+            mode,
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            lifecycle::LifecycleError::ProtocolConflict {
+                code: "acp_queue_history_full",
+                ..
+            }
+        ));
+        let store = hub.open_store().unwrap();
+        assert_eq!(
+            lifecycle::get_hosted_session_by_id(&*store, HOSTED_ID).unwrap(),
+            Some(record.clone())
+        );
+        assert_eq!(store.agent_by_name("queue").unwrap(), Some(agent.clone()));
+        assert_eq!(route(), Some(original_route.clone()));
+        assert_eq!(hub.acp_driver(HOSTED_ID).unwrap().binding(), driver.binding);
+        assert_eq!(*driver.closes.lock().unwrap(), 0);
+        assert_eq!(hub.session_queue(HOSTED_ID), active_queue);
+        assert_eq!(hub.retired_acp_queue(HOSTED_ID), history);
+    }
+}
+
+#[test]
+fn acp_admission_reserves_history_without_counting_native_prompts() {
+    let fixture = HostedQueueFixture::new();
+    let hub = &fixture.hub;
+    let driver = fixture.start();
+    seed_unconfirmed_history(hub, &driver, MAX_RETIRED_ACP_PROMPTS - 1);
+    fixture.enqueue(&driver, "last available slot", Some(WIRE_ID));
+    assert!(matches!(
+        hub.enqueue_acp_prompt(HOSTED_ID, &driver.binding, input("one too many"), None),
+        Err(DirectQueueRefusal::Full { .. })
+    ));
+    assert!(matches!(
+        hub.enqueue_acp_prompt(
+            HOSTED_ID,
+            &driver.binding,
+            input("wire retry"),
+            Some(WIRE_ID)
+        ),
+        Ok(None)
+    ));
+    assert!(matches!(
+        hub.admit_direct_prompt(
+            "independent-native",
+            "independent-native",
+            false,
+            true,
+            input("native")
+        ),
+        crate::DirectPromptDecision::Queued(..)
+    ));
+    fixture.decommission(DecommissionMode::Teardown);
+    assert_eq!(
+        hub.retired_acp_queue(HOSTED_ID).len(),
+        MAX_RETIRED_ACP_PROMPTS
+    );
 }

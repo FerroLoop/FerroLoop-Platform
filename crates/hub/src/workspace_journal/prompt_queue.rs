@@ -196,7 +196,12 @@ impl PromptQueueState {
 
     fn restore_rows(&mut self, mut image: Image<QueuedOperatorPrompt>) -> io::Result<()> {
         let retired = image.rows.iter().filter(|row| row.item.retired_acp).count();
-        if retired > MAX_RETIRED_ACP_PROMPTS
+        let acp = image
+            .rows
+            .iter()
+            .filter(|row| row.acp_binding.is_some())
+            .count();
+        if acp > MAX_RETIRED_ACP_PROMPTS
             || image.rows.len() - retired > MAX_HUB_QUEUED_PROMPTS
             || image.next_seq > u64::MAX / 2
             || image.acp_wire_admissions.len() > MAX_WIRE_ADMISSIONS

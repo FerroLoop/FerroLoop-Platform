@@ -714,6 +714,7 @@ pub(crate) fn decommission_acp_http(
                 ensure_acp_assignment(&*store, &record)?;
                 caller.registry_policy().check_retirement(agent)?;
             }
+            state.preflight_acp_queue_retirement(&record)?;
             if mode == DecommissionMode::Prepare {
                 record.status = STATUS_DECOMMISSIONING.into();
                 record
