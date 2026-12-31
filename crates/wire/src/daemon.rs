@@ -6566,9 +6566,14 @@ where
                             );
                         }
                     };
+                // Reconciliation can keep a stale live route when hosted ownership
+                // cannot be resolved. The writer has already loaded the saved route.
                 if routes
                     .get(&persona)
                     .is_some_and(|entry| entry.route.is_hub_managed())
+                    || lock(&self.routes_disk)
+                        .get(&persona)
+                        .is_some_and(|entry| entry.route.is_hub_managed())
                 {
                     return (
                         LocalResponse::Error {
@@ -18071,6 +18076,60 @@ printf '%s\n' "$3" >> '{}'
         assert!(matches!(reply, LocalResponse::RouteUnregistered));
         assert!(lock(&rig.inner.routes).get("ada").is_none());
         assert!(RouteTable::load(Some(&path)).get("ada").is_none());
+    }
+
+    #[test]
+    fn unregister_refuses_a_saved_hub_managed_route_while_the_live_snapshot_is_stale() {
+        let mut rig = rig();
+        let path = rig._tmp.path().join("routes-b.json");
+        Arc::get_mut(&mut rig.inner).unwrap().hosted_codex_lookup =
+            |_, _| Err(StoreError::Backend("hosted lookup unavailable".into()));
+
+        let native_id = "018f1e22-9b8b-761c-8c07-b95a99913201";
+        let native = RouteEntry {
+            persona: "ada".into(),
+            route: VendorRoute::Codex {
+                thread_id: native_id.into(),
+                cwd: None,
+            },
+            updated_at: now_at(),
+            identity_at: None,
+            explicit: true,
+            hosted_id: Some("codex:ada".into()),
+            hydration_generation: Some("gen-1".into()),
+            registered_hosted_native_id: Some(native_id.into()),
+            external_rebind_from: None,
+            pid_start_time: None,
+        };
+        lock(&rig.inner.routes)
+            .entries
+            .insert("ada".into(), native.clone());
+
+        let managed = VendorRoute::HubManaged {
+            vendor: "codex".into(),
+            hosted_id: "codex:ada".into(),
+            session_protocol: fl_core::SessionProtocolKind::AcpV1Stdio,
+            hub_socket_path: rig._tmp.path().join("hub-acp.sock"),
+            native_session_id: "fresh-acp-conversation".into(),
+            generation: 1,
+        };
+        let mut table = RouteTable::default();
+        table
+            .install_hub_managed_route("ada", managed.clone(), now_at())
+            .unwrap();
+        table.save(Some(&path)).unwrap();
+
+        let (reply, _) = rig
+            .inner
+            .handle_local_request(LocalRequest::UnregisterRoute {
+                persona: "ada".into(),
+            });
+        assert!(
+            matches!(reply, LocalResponse::Error { message } if message.contains("controlled by the Hub"))
+        );
+        assert_eq!(lock(&rig.inner.routes).get("ada"), Some(&native));
+        let saved = RouteTable::load_for_write(Some(&path)).unwrap();
+        assert_eq!(saved.get("ada").map(|entry| &entry.route), Some(&managed));
     }
 
     #[test]

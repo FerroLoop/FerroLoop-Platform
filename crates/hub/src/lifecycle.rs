@@ -7985,7 +7985,7 @@ fn deliver_prompt_matching(
     ))
 }
 
-/// Drop every route keyed by one of `personas` or matching one of `session_ids`; returns the count.
+/// Drop native routes keyed by one of `personas` or matching one of `session_ids`; returns the count.
 /// Holds the hub's route-file lock, so a scan the hub saves at the same time cannot put a removed
 /// route back (see [`crate::discovery::with_route_file_lock`] for the window left with the
 /// `fl wire daemon`).
@@ -8065,8 +8065,11 @@ fn route_matches_removal(
     personas: &[&str],
     session_ids: &[&str],
 ) -> bool {
-    personas.iter().any(|p| key.eq_ignore_ascii_case(p.trim()))
-        || session_ids.iter().any(|id| route.matches_session_id(id))
+    // A stale caller may have selected the persona before ACP took ownership.
+    // The route writer's current Hub binding may only be removed by ACP teardown.
+    !route.is_hub_managed()
+        && (personas.iter().any(|p| key.eq_ignore_ascii_case(p.trim()))
+            || session_ids.iter().any(|id| route.matches_session_id(id)))
 }
 
 struct LockedRouteFile {
@@ -10431,6 +10434,7 @@ fn route_for_teardown(
     target: &SessionTarget,
 ) -> Option<VendorRoute> {
     if let Some(entry) = table.get(&record.persona)
+        && !entry.route.is_hub_managed()
         && (record.vendor == "unknown" || entry.route.matches_hosted_vendor(&record.vendor))
     {
         return Some(entry.route.clone());
@@ -10439,9 +10443,10 @@ fn route_for_teardown(
         .entries
         .values()
         .find(|entry| {
-            [&record.session_id, &target.raw_id, &target.discovered_id]
-                .into_iter()
-                .any(|id| entry.route.matches_session_id(id))
+            !entry.route.is_hub_managed()
+                && [&record.session_id, &target.raw_id, &target.discovered_id]
+                    .into_iter()
+                    .any(|id| entry.route.matches_session_id(id))
         })
         .map(|entry| entry.route.clone())
 }
@@ -11318,7 +11323,10 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
             for file in files {
                 let matches = |key: &str, entry: &fl_wire::identity::RouteEntry| {
                     let route = &entry.route;
-                    if native.is_some() && !NativeTeardown::route_for_persona(&record, key, entry) {
+                    if route.is_hub_managed()
+                        || (native.is_some()
+                            && !NativeTeardown::route_for_persona(&record, key, entry))
+                    {
                         return false;
                     }
                     if antigravity {

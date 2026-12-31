@@ -192,6 +192,58 @@ fn drain(rx: &mut tokio::sync::broadcast::Receiver<crate::HubWsFrame>) -> Vec<cr
 }
 
 #[test]
+fn retired_pane_cleanup_keeps_a_hub_managed_route_installed_after_the_boot_snapshot() {
+    struct PanesAfterActivation<F>(F);
+    impl<F: Fn() -> Vec<Pane>> PaneSource for PanesAfterActivation<F> {
+        fn panes(&self) -> Option<Vec<Pane>> {
+            Some((self.0)())
+        }
+    }
+
+    let fx = Fixture::new();
+    let state = fx.state();
+    fx.agent(&state, "Fiona", true);
+    fx.agent(&state, "Ferris", true);
+    fx.codex_route("ferris", stamp::now());
+
+    let path = fx.routes_path();
+    let managed = VendorRoute::HubManaged {
+        vendor: "codex".into(),
+        hosted_id: "codex:fiona".into(),
+        session_protocol: fl_core::SessionProtocolKind::AcpV1Stdio,
+        hub_socket_path: fx.home().join("hub-acp.sock"),
+        native_session_id: "fresh-acp-conversation".into(),
+        generation: 1,
+    };
+    let panes = PanesAfterActivation(|| {
+        // Boot has already snapshotted the retired assignment. Simulate ACP
+        // activation winning before the old pane's route cleanup takes the lock.
+        fx.agent(&state, "Fiona", false);
+        let _writer = RouteTable::lock_registration_file(&path).unwrap();
+        let mut table = RouteTable::load_for_write(Some(&path)).unwrap();
+        table
+            .install_hub_managed_route("fiona", managed.clone(), stamp::now())
+            .unwrap();
+        table.save(Some(&path)).unwrap();
+        vec![pane("Fiona", "%1", "codex"), pane("Ferris", "%2", "codex")]
+    });
+
+    let report = reconcile_pass(&state, &host("boot-a"), &panes).unwrap();
+    assert_eq!(report.orphans.len(), 2);
+    assert_eq!(
+        crate::lifecycle::remove_routes(
+            state.route_files(),
+            &[],
+            &["codex:fiona", "fresh-acp-conversation"],
+        ),
+        0,
+    );
+    let table = RouteTable::load_for_write(Some(&path)).unwrap();
+    assert_eq!(table.get("fiona").map(|entry| &entry.route), Some(&managed));
+    assert!(table.get("ferris").is_none());
+}
+
+#[test]
 fn a_retired_or_unknown_pane_gets_no_route_and_is_reported_once() {
     let fx = Fixture::new();
     let state = fx.state();
