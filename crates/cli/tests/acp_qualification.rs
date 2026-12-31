@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::fs;
 #[cfg(target_os = "linux")]
 use std::io::{BufRead, BufReader};
+use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -80,7 +81,7 @@ const SETTINGS: &str = "/api/v1/settings";
 const SESSIONS: &str = "/api/v1/sessions";
 const SPIN_UP: &str = "/api/v1/sessions/spin-up";
 const VENDORS: &str = "/api/v1/vendors";
-const RUNTIMES_MATRIX: &str = "/api/v1/runtimes/matrix";
+const RUNTIMES_PROBE: &str = "/api/v1/runtimes/probe";
 
 static GLOBAL_ADAPTERS_INIT: Once = Once::new();
 static BINARY_OVERRIDES: LazyLock<Mutex<HashMap<PathBuf, PathBuf>>> =
@@ -205,6 +206,7 @@ def default_state():
         "cancel_count": 0,
         "cancel_before_prompt_2": None,
         "permission_responses": [],
+        "permission_reply_received": False,
         "replay_updates": [],
         "turn1_received": False,
         "model": "gemini-4-carbon",
@@ -373,12 +375,16 @@ def main():
                     st["permission_responses"].append(
                         {"id": resp_id, "optionId": option_id, "outcome": outcome}
                     )
+                    st["permission_reply_received"] = True
 
                 mutate_state(_rec_perm)
                 if read_control().get("exit_on_permission_reply"):
                     with stdout_lock:
                         sys.stdout.flush()
                     os._exit(0)
+                if read_control().get("hold_permission_reply"):
+                    while not read_control().get("release_permission_reply"):
+                        time.sleep(0.015)
                 sid = pending_perm["session_id"]
                 tc_id = pending_perm["tool_call_id"]
                 prompt_rpc_id = pending_perm["prompt_rpc_id"]
@@ -1012,6 +1018,7 @@ impl QualificationFixture {
                 "prompts": [],
                 "cancel_count": 0,
                 "permission_responses": [],
+                "permission_reply_received": false,
             });
         }
         let raw = fs::read_to_string(&self.state_file).unwrap();
@@ -1322,8 +1329,9 @@ fn acp_qualification_opt_in_native_default_and_rollback() {
     .unwrap();
     assert_eq!(native_req.session_protocol, SessionProtocolKind::Native);
 
-    // 2. /api/v1/vendors and /api/v1/runtimes/matrix report acp_supported: true,
-    //    acp_production_admitted: false for Antigravity (Reset & Compact are Unsupported).
+    // 2. /api/v1/vendors and POST /api/v1/runtimes/probe {"target": "vendors"} report
+    //    acp_supported: true, acp_production_admitted: false for Antigravity (Reset & Compact are
+    //    Unsupported) without probing any external local inference engine ports.
     let vendors = check(fx.owner_request("GET", VENDORS, None), 200);
     let agy_vendor = vendors["vendors"]
         .as_array()
@@ -1339,21 +1347,22 @@ fn acp_qualification_opt_in_native_default_and_rollback() {
         "unsupported"
     );
 
-    let matrix = check(fx.owner_request("GET", RUNTIMES_MATRIX, None), 200);
-    let agy_matrix = matrix["vendors"]
+    let probe = check(
+        fx.owner_request("POST", RUNTIMES_PROBE, Some(json!({"target": "vendors"}))),
+        200,
+    );
+    assert_eq!(probe["local_engines"], json!([]));
+    let agy_probe = probe["vendors"]
         .as_array()
         .unwrap()
         .iter()
         .find(|v| v["id"] == ANTIGRAVITY_VENDOR)
-        .expect("antigravity in /api/v1/runtimes/matrix");
-    assert_eq!(agy_matrix["acp_supported"], true);
-    assert_eq!(agy_matrix["acp_production_admitted"], false);
-    assert_eq!(agy_matrix["acp_admission"]["production_admitted"], false);
-    assert_eq!(agy_matrix["acp_operation_support"]["reset"], "unsupported");
-    assert_eq!(
-        agy_matrix["acp_operation_support"]["compact"],
-        "unsupported"
-    );
+        .expect("antigravity in POST /api/v1/runtimes/probe");
+    assert_eq!(agy_probe["acp_supported"], true);
+    assert_eq!(agy_probe["acp_production_admitted"], false);
+    assert_eq!(agy_probe["acp_admission"]["production_admitted"], false);
+    assert_eq!(agy_probe["acp_operation_support"]["reset"], "unsupported");
+    assert_eq!(agy_probe["acp_operation_support"]["compact"], "unsupported");
 
     // 3. Enable acp_opt_in, spin up explicit ACP session, verify persisted state & projections.
     assert_eq!(fx.set_acp_opt_in(true)["acp_opt_in"], true);
@@ -1434,13 +1443,13 @@ fn acp_qualification_opt_in_native_default_and_rollback() {
     );
 
     // Rollback to Direct PTY for the exact same persona works with acp_opt_in == false.
-    // `spawn_runtime = false` is used ONLY to create the hosted `SessionProtocolKind::Native`
-    // record projection without invoking an external `fl-host` daemon. On Linux (where
-    // `fl_wire::identity::native_endpoint_owner` is supported, matching
-    // `crates/hub/src/latency_tests.rs:86` and `crates/cli/tests/wire_e2e.rs:3662`), real Native
-    // `VendorRoute::Agy` Operator prompt dispatch (`drain_ready_session_queues`) and Wire dispatch
-    // (`dispatch_to_route_with_status`) are verified immediately below against the private local
-    // `NativeAgyMockRuntime` bound strictly inside `fx.cwd`.
+    // `spawn_runtime = false` exercises the offline `SessionProtocolKind::Native` record
+    // projection and (on Linux, where `fl_wire::identity::native_endpoint_owner` is supported,
+    // matching `crates/hub/src/latency_tests.rs:86` and `crates/cli/tests/wire_e2e.rs:3662`) real
+    // Native `VendorRoute::Agy` Operator prompt dispatch (`drain_ready_session_queues`) and Wire
+    // dispatch (`dispatch_to_route_with_status`) against the private local `NativeAgyMockRuntime`
+    // without invoking an external `fl-host`. Live `fl-host` spin-up preflight is exercised in
+    // the disposable runbook (`docs/ferrohost-acp-rollout-runbook.md` §2.2/§5).
     let native_conv = "native-pty-rollback-conv";
     #[cfg(target_os = "linux")]
     let native_csrf = "qual-native-rollback-csrf";
@@ -1715,6 +1724,31 @@ fn acp_qualification_restart_exact_resume_and_fail_closed() {
         .expect("stopped ACP session row visible in /api/v1/sessions");
     assert_eq!(stopped_row["status"], "stopped");
     assert_eq!(stopped_row["stop_reason"], "acp_resume_failed");
+
+    // Verify a stopped ACP seat (after acp_resume_failed) tears down cleanly with
+    // runtime_stopped == false (no live ACP driver remained) and disappears from /sessions.
+    fx.set_acp_opt_in(false);
+    let retired = check(
+        fx.owner_request(
+            "POST",
+            &format!("{SESSIONS}/{hosted_id}/decommission"),
+            Some(json!({"mode": "teardown"})),
+        ),
+        200,
+    );
+    assert_eq!(retired["status"], "decommissioned");
+    assert_eq!(retired["runtime_stopped"], false);
+    assert_eq!(retired["unregistered"], true);
+
+    let sessions_after_teardown = check(fx.owner_request("GET", SESSIONS, None), 200);
+    assert!(
+        sessions_after_teardown["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["id"] != hosted_id),
+        "teardown of stopped ACP seat must remove row from /api/v1/sessions: {sessions_after_teardown}"
+    );
 }
 
 // ===========================================================================
@@ -2885,7 +2919,26 @@ fn acp_qualification_fixture_never_touches_external_host_endpoint() {
 
         check(fx.owner_request("GET", SESSIONS, None), 200);
         check(fx.owner_request("GET", VENDORS, None), 200);
-        check(fx.owner_request("GET", RUNTIMES_MATRIX, None), 200);
+        let probe = check(
+            fx.owner_request("POST", RUNTIMES_PROBE, Some(json!({"target": "vendors"}))),
+            200,
+        );
+        assert_eq!(probe["local_engines"], json!([]));
+        assert!(
+            probe["vault_error"].is_null(),
+            "isolated probe must never open external FL_VAULT_PATH: {probe}"
+        );
+        let agy_probe = probe["vendors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"] == ANTIGRAVITY_VENDOR)
+            .expect("antigravity in POST /api/v1/runtimes/probe");
+        assert_eq!(agy_probe["acp_supported"], true);
+        assert_eq!(agy_probe["acp_production_admitted"], false);
+        assert_eq!(agy_probe["acp_admission"]["production_admitted"], false);
+        assert_eq!(agy_probe["acp_operation_support"]["reset"], "unsupported");
+        assert_eq!(agy_probe["acp_operation_support"]["compact"], "unsupported");
         check(
             fx.owner_request(
                 "POST",
@@ -2934,7 +2987,27 @@ fn acp_qualification_fixture_never_touches_external_host_endpoint() {
     let listener = UnixListener::bind(&external_sock).unwrap();
     listener.set_nonblocking(true).unwrap();
 
+    // Private loopback TCP listener catching any unexpected Ollama/Lemonade discovery probes.
+    let local_engine_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    local_engine_listener.set_nonblocking(true).unwrap();
+    let local_engine_port = local_engine_listener.local_addr().unwrap().port();
+
+    // Plant a corrupt ambient vault sentinel in a separate directory so any accidental read of
+    // FL_VAULT_PATH fails `Vault::open` (surfacing a non-null `vault_error`), while keeping
+    // `external_root` pristine so we can also assert zero file creation inside `external_root`.
+    let ambient_vault_dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(ambient_vault_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let sentinel_vault = ambient_vault_dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("vault.enc");
+    let sentinel_vault_bytes = b"corrupt-ambient-vault-sentinel";
+    fs::write(&sentinel_vault, sentinel_vault_bytes).unwrap();
+    let external_vault_key = external_root.join("vault.key");
+
     let connections = Arc::new(AtomicUsize::new(0));
+    let local_engine_connections = Arc::new(AtomicUsize::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     let accept_connections = Arc::clone(&connections);
     let accept_stop = Arc::clone(&stop);
@@ -2951,6 +3024,21 @@ fn acp_qualification_fixture_never_touches_external_host_endpoint() {
             }
         }
     });
+    let tcp_connections = Arc::clone(&local_engine_connections);
+    let tcp_stop = Arc::clone(&stop);
+    let tcp_accept_thread = std::thread::spawn(move || {
+        while !tcp_stop.load(Ordering::SeqCst) {
+            match local_engine_listener.accept() {
+                Ok((_stream, _addr)) => {
+                    tcp_connections.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
 
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
@@ -2958,16 +3046,30 @@ fn acp_qualification_fixture_never_touches_external_host_endpoint() {
             "acp_qualification_fixture_never_touches_external_host_endpoint",
         ])
         .env(CHILD_ENV, "1")
-        .env("FL_HOST_SOCK", &external_sock)
+        .env("HOME", &external_root)
         .env("XDG_RUNTIME_DIR", &external_root)
+        .env("XDG_DATA_HOME", &external_root)
+        .env("XDG_CONFIG_HOME", &external_root)
+        .env("FL_HOST_SOCK", &external_sock)
         .env("FL_WIRE_ROUTES", external_root.join("routes.json"))
         .env("FL_WIRE_TMUX_BIN", "/nonexistent/tmux")
         .env("TMUX", format!("{}/tmux,1,0", external_root.display()))
+        .env(
+            "OLLAMA_HOST",
+            format!("http://127.0.0.1:{local_engine_port}"),
+        )
+        .env("FL_LEMONADE_HOST", "127.0.0.1")
+        .env("FL_LEMONADE_PORT", local_engine_port.to_string())
+        .env("LEMONADE_HOST", "127.0.0.1")
+        .env("LEMONADE_PORT", local_engine_port.to_string())
+        .env("FL_VAULT_PATH", &sentinel_vault)
+        .env("FL_VAULT_KEY_PATH", &external_vault_key)
         .output()
         .unwrap();
 
     stop.store(true, Ordering::SeqCst);
     accept_thread.join().unwrap();
+    tcp_accept_thread.join().unwrap();
 
     assert!(
         output.status.success(),
@@ -2980,6 +3082,16 @@ fn acp_qualification_fixture_never_touches_external_host_endpoint() {
         connections.load(Ordering::SeqCst),
         0,
         "external host.sock received unexpected connections"
+    );
+    assert_eq!(
+        local_engine_connections.load(Ordering::SeqCst),
+        0,
+        "mock local-engine TCP listener received unexpected connections"
+    );
+    assert_eq!(
+        fs::read(&sentinel_vault).unwrap(),
+        sentinel_vault_bytes,
+        "ambient FL_VAULT_PATH sentinel must remain untouched"
     );
 
     let entries: Vec<String> = fs::read_dir(&external_root)
@@ -2999,5 +3111,231 @@ fn acp_qualification_fixture_never_touches_external_host_endpoint() {
     assert!(
         !external_root.join("decommissioned-sessions.json").exists(),
         "external dir must not receive decommissioned-sessions.json, found: {entries:?}"
+    );
+    assert!(
+        !external_root.join("vault.enc").exists(),
+        "external dir must not receive vault.enc, found: {entries:?}"
+    );
+    assert!(
+        !external_vault_key.exists(),
+        "external dir must not receive vault.key, found: {entries:?}"
+    );
+    assert_eq!(
+        entries,
+        vec!["host.sock".to_string()],
+        "external dir must remain completely untouched aside from host.sock, found: {entries:?}"
+    );
+}
+
+// ===========================================================================
+// Scenario 10: Real CLI Writer Assignment-Change Exclusion During Live Control
+// ===========================================================================
+
+#[test]
+fn acp_qualification_assignment_change_blocked_during_live_control() {
+    let session_uuid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let fx = QualificationFixture::new(json!({
+        "session_id": session_uuid,
+        "prompt_mode": "permission",
+        "hold_permission_reply": true,
+        "release_permission_reply": false,
+    }));
+
+    fx.set_acp_opt_in(true);
+    let hosted_id = fx.spin_up_acp_ok("qual-assign");
+    let mut ws_rx = fx.state().subscribe();
+    let mut ws_events = Vec::new();
+
+    // 1. Trigger perm-1 on Turn 1 and wait for real-time WS acp.permission_requested.
+    check(
+        fx.owner_request(
+            "POST",
+            &format!("{SESSIONS}/{hosted_id}/prompt"),
+            Some(json!({"prompt": "Hold permission reply during CLI writer test"})),
+        ),
+        200,
+    );
+    wait_until(
+        Duration::from_secs(5),
+        "real-time acp.permission_requested WS broadcast for perm-1",
+        || {
+            drain_ready_session_queues(fx.state());
+            drain_ws_events(&mut ws_rx, &mut ws_events);
+            ws_events.iter().any(|f| {
+                f.channel == ACP_WS_CHANNEL
+                    && f.event == ACP_EVENT_PERMISSION_REQUESTED
+                    && f.data["session_id"] == hosted_id
+                    && f.data["permission"]["request"]["request_id"] == "perm-1"
+            })
+        },
+    );
+
+    // Ensure the mock permission reply is always released even if an assertion unwinds.
+    struct ReleasePermissionOnDrop {
+        control_file: PathBuf,
+        session_uuid: &'static str,
+    }
+    impl Drop for ReleasePermissionOnDrop {
+        fn drop(&mut self) {
+            write_json_atomic(
+                &self.control_file,
+                &json!({
+                    "session_id": self.session_uuid,
+                    "prompt_mode": "normal",
+                    "hold_permission_reply": true,
+                    "release_permission_reply": true,
+                }),
+            );
+        }
+    }
+    let _release_guard = ReleasePermissionOnDrop {
+        control_file: fx.control_file.clone(),
+        session_uuid,
+    };
+
+    // 2. Spawn a thread responding to perm-1 (allow_once), acquiring with_owned_live_driver's
+    //    shared RegistryAuthorityGuard and blocking inside AcpSession::respond awaiting mock
+    //    confirmation.
+    let respond_state = fx.state().clone();
+    let respond_path = format!("{SESSIONS}/{hosted_id}/permissions/perm-1/respond");
+    let respond_thread = std::thread::spawn(move || {
+        let req = HttpRequest::new("POST", &respond_path)
+            .with_header("Authorization", format!("Bearer {OWNER_TOKEN}"))
+            .with_json_body(&json!({"decision": "allow_once"}));
+        handle_http_request(&respond_state, &req)
+    });
+
+    // 3. Wait until the mock records receipt of the permission reply (proving the live control
+    //    is actively holding the shared RegistryAuthorityGuard).
+    wait_until(
+        Duration::from_secs(5),
+        "mock receives held permission reply while live control holds shared authority",
+        || fx.mock_state()["permission_reply_received"] == true,
+    );
+
+    // 4. Invoke the real `fl` CLI binary (`CARGO_BIN_EXE_fl`) against the exact same store.
+    let run_fl_register = |project: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_fl"));
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &fx.cwd)
+            .env("XDG_RUNTIME_DIR", &fx.cwd)
+            .env("FL_WIRE_ROUTES", fx.routes_path())
+            .env("FL_HOST_SOCK", fx.cwd.join("no-host.sock"))
+            .env("FL_WIRE_DISABLE_HOST_DISCOVERY", "1")
+            .env("FL_DB", &fx.config.store_path)
+            .current_dir(&fx.cwd)
+            .args([
+                "wire",
+                "register",
+                "qual-assign",
+                "--project",
+                project,
+                "--role",
+                "assistant",
+                "--replace",
+            ]);
+        if let Ok(backend) = std::env::var("FL_STORE_BACKEND") {
+            cmd.env("FL_STORE_BACKEND", backend);
+        }
+        cmd.output().expect("run real fl wire register")
+    };
+
+    // Case A (assignment change): MUST fail fast because exclusive authority is blocked by the
+    // live control's shared RegistryAuthorityGuard, leaving store assignment and Hub ACP
+    // assignment validation (`ensure_acp_assignment`) intact.
+    let change_out = run_fl_register("new-area");
+    assert!(
+        !change_out.status.success(),
+        "assignment-changing `fl wire register` must fail while live ACP control holds shared authority\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&change_out.stdout),
+        String::from_utf8_lossy(&change_out.stderr),
+    );
+    let change_stderr = String::from_utf8_lossy(&change_out.stderr);
+    let change_stderr_lc = change_stderr.to_ascii_lowercase();
+    assert!(
+        change_stderr_lc.contains("in progress") || change_stderr_lc.contains("busy"),
+        "expected busy / in-progress refusal in stderr, got: {change_stderr}"
+    );
+    {
+        let store = fx.state().open_store().unwrap();
+        let agent = store
+            .agent_by_name("qual-assign")
+            .unwrap()
+            .expect("qual-assign agent in store");
+        assert_eq!(agent.project, "qual-project");
+        assert_eq!(agent.role, AgentRole::Assistant);
+    }
+    // Verify live Hub assignment verification (`verify_owned_live_session` ->
+    // `ensure_acp_assignment`) still succeeds under shared authority while the permission reply
+    // is held. This queues Turn 2 behind Turn 1; once we switch control to `prompt_mode: "normal"`
+    // and release Turn 1's permission reply, both turns settle cleanly.
+    let assignment_probe = check(
+        fx.owner_request(
+            "POST",
+            &format!("{SESSIONS}/{hosted_id}/prompt"),
+            Some(json!({"prompt": "Verify ensure_acp_assignment still succeeds"})),
+        ),
+        200,
+    );
+    assert_eq!(assignment_probe["queued"], true);
+
+    // Case B (same assignment): stays on shared authority and MUST still succeed with exit 0.
+    let same_out = run_fl_register("qual-project");
+    assert!(
+        same_out.status.success(),
+        "same-assignment `fl wire register` must succeed under shared authority\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&same_out.stdout),
+        String::from_utf8_lossy(&same_out.stderr),
+    );
+    {
+        let store = fx.state().open_store().unwrap();
+        let agent = store
+            .agent_by_name("qual-assign")
+            .unwrap()
+            .expect("qual-assign agent in store");
+        assert_eq!(agent.project, "qual-project");
+        assert_eq!(agent.role, AgentRole::Assistant);
+    }
+
+    // 5. Release the held permission reply -> respond thread returns 200 confirmed, and Turn 1
+    //    (plus the queued assignment-verification follow-up) completes cleanly.
+    fx.update_control(json!({
+        "session_id": session_uuid,
+        "prompt_mode": "normal",
+        "hold_permission_reply": true,
+        "release_permission_reply": true,
+    }));
+    let respond_body = check(respond_thread.join().unwrap(), 200);
+    assert_eq!(respond_body["session_id"], hosted_id);
+    assert_eq!(respond_body["permission_id"], "perm-1");
+    assert_eq!(respond_body["outcome"], "confirmed");
+
+    let queue_path = format!("{SESSIONS}/{hosted_id}/queue");
+    wait_until(
+        Duration::from_secs(5),
+        "turn 1 and queued assignment-probe turn complete cleanly after permission release",
+        || {
+            drain_ready_session_queues(fx.state());
+            let q = check(fx.owner_request("GET", &queue_path, None), 200);
+            fx.mock_state()["prompt_count"] == 2
+                && q["queue"].as_array().unwrap().is_empty()
+                && q["is_busy"] == false
+        },
+    );
+
+    // Confirm post-turn live config mutation (which also re-runs `ensure_acp_assignment` under
+    // shared authority) still succeeds cleanly.
+    let model_resp = check(
+        fx.owner_request(
+            "POST",
+            &format!("{SESSIONS}/{hosted_id}/acp/model"),
+            Some(json!({"model": "gemini-4-neon"})),
+        ),
+        200,
+    );
+    assert_eq!(
+        model_resp["config"]["model"]["current_value"],
+        "gemini-4-neon"
     );
 }

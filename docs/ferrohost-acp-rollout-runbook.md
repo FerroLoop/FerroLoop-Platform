@@ -13,7 +13,7 @@ Antigravity ACP (`SessionProtocolKind::AcpV1Stdio`) hosted sessions in FerroLoop
   `POST /api/v1/sessions/spin-up` with `session_protocol: "acp_v1_stdio"` fails closed with
   `409 acp_opt_in_disabled` and spawns zero ACP subprocesses.
 - **Production admission is `false` on `agy acp 1.6.5`:** `GET /api/v1/vendors`,
-  `GET /api/v1/runtimes/matrix`, and `GET /api/v1/sessions` all report
+  `POST /api/v1/runtimes/probe` (`{"target": "vendors"}`), and `GET /api/v1/sessions` all report
   `acp_production_admitted: false` for Antigravity because `Reset` and `Compact` are classified
   `Unsupported` under `crates/core/src/session_protocol.rs` (no `AcpProfileProofRecord` can admit
   an unproven or unsupported required operation).
@@ -44,8 +44,10 @@ cargo test --locked -p fl-cli --test acp_qualification
 ### 2.2 Isolated Disposable Live `agy acp` Verification
 
 > **WARNING:** Never qualify against a live production Hub, store, Wire route table, Host socket,
-> or `$HOME`. Use one dedicated disposable Hub URL (`QUAL_HUB="http://127.0.0.1:18429"`) and scrub
-> every ambient Hub/Wire/Host/tmux/XDG/GitHub environment variable before launching `fl hub serve`.
+> vault, local inference engine, or `$HOME`. Use one dedicated disposable Hub URL
+> (`QUAL_HUB="http://127.0.0.1:18429"`), a private `fl-host` daemon bound inside `"$QUAL_DIR"`, and
+> an **allowlisted `env -i`** environment (never an `env -u` denylist) before launching either
+> daemon.
 
 > **Parent directory permission requirement:** `workspace_journal` / `fl-store` refuses
 > non-sticky group-writable ancestor directories (such as a `0775` custom `$TMPDIR` or shared
@@ -53,18 +55,20 @@ cargo test --locked -p fl-cli --test acp_qualification
 > non-group-writable owner-private parent!
 
 Create the isolated disposable directory, mint **two distinct random tokens** (Owner and Peer),
-and start the disposable Hub with all ambient variables scrubbed:
+start a private `fl-host` daemon + readiness check, and start the disposable Hub using an
+allowlisted `env -i` environment (keep `PATH` minimal with `fl`, `agy`, and standard utilities):
 
 ```bash
 QUAL_HUB="http://127.0.0.1:18429"
 QUAL_DIR=$(mktemp -d /tmp/ferrohost-acp-qual.XXXXXX)
 mkdir -p \
   "$QUAL_DIR/run" \
+  "$QUAL_DIR/tmp" \
   "$QUAL_DIR/.config" \
   "$QUAL_DIR/.local/share" \
   "$QUAL_DIR/.local/state" \
   "$QUAL_DIR/.cache/agent-bus"
-chmod 700 "$QUAL_DIR" "$QUAL_DIR/run"
+chmod 700 "$QUAL_DIR" "$QUAL_DIR/run" "$QUAL_DIR/tmp"
 
 # Mint two fresh, distinct random tokens: Owner for admin mutations, Peer for 403 checks.
 QUAL_OWNER_TOKEN=$(openssl rand -hex 32)
@@ -72,33 +76,15 @@ QUAL_PEER_TOKEN=$(openssl rand -hex 32)
 (umask 077 && printf '%s\n' "$QUAL_OWNER_TOKEN" > "$QUAL_DIR/owner-token")
 chmod 600 "$QUAL_DIR/owner-token"
 
-# NOTE: FL_HUB_OWNER_TOKEN overrides --owner-token-file (crates/hub/src/auth.rs), so it MUST be
-# unset via `env -u` below. Pass FL_WIRE_TOKEN="$QUAL_PEER_TOKEN" (distinct from Owner) so the
-# disposable Hub immediately enforces the Peer tier for `403 owner_required` checks.
-env \
-  -u FL_HUB_OWNER_TOKEN \
-  -u FL_WIRE_TOKEN \
-  -u FL_WIRE_ROUTES \
-  -u FL_WIRE_SOCKET \
-  -u FL_WIRE_DISABLE_HOST_DISCOVERY \
-  -u FL_WIRE_TMUX_BIN \
-  -u TMUX \
-  -u TMUX_TMPDIR \
-  -u FL_HOST_SOCK \
-  -u FL_DB \
-  -u FL_CONFIG \
-  -u FL_STORE_BACKEND \
-  -u FL_GITHUB_TOKEN \
-  -u GITHUB_TOKEN \
-  -u GH_TOKEN \
-  -u FL_GITHUB_APP_ID \
-  -u FL_GITHUB_PRIVATE_KEY_PATH \
-  -u FL_GITHUB_API_URL \
-  -u XDG_RUNTIME_DIR \
-  -u XDG_CONFIG_HOME \
-  -u XDG_DATA_HOME \
-  -u XDG_STATE_HOME \
-  -u XDG_CACHE_HOME \
+# 1. Start the private fl-host daemon on "$QUAL_DIR/run/host.sock" (standalone
+#    `fl-host --socket "$QUAL_DIR/run/host.sock"` is equivalent) so Native PTY spin-up preflight
+#    succeeds during rollback without touching any production host socket.
+env -i \
+  PATH="$PATH" \
+  USER="${USER:-$(id -un)}" \
+  LANG="${LANG:-C.UTF-8}" \
+  TERM="${TERM:-xterm-256color}" \
+  TMPDIR="$QUAL_DIR/tmp" \
   HOME="$QUAL_DIR" \
   XDG_CONFIG_HOME="$QUAL_DIR/.config" \
   XDG_DATA_HOME="$QUAL_DIR/.local/share" \
@@ -106,48 +92,135 @@ env \
   XDG_CACHE_HOME="$QUAL_DIR/.cache" \
   XDG_RUNTIME_DIR="$QUAL_DIR/run" \
   FL_DB="$QUAL_DIR/store.fls" \
+  FL_VAULT_PATH="$QUAL_DIR/.local/share/fl/vault.enc" \
+  FL_VAULT_KEY_PATH="$QUAL_DIR/.config/fl/vault.key" \
   FL_WIRE_ROUTES="$QUAL_DIR/.cache/agent-bus/routes.json" \
   FL_WIRE_SOCKET="$QUAL_DIR/run/wire.sock" \
   FL_HOST_SOCK="$QUAL_DIR/run/host.sock" \
   FL_WIRE_DISABLE_HOST_DISCOVERY=1 \
+  OLLAMA_HOST="disabled://off" \
+  FL_LEMONADE_HOST="disabled" \
+  FL_LEMONADE_PORT="disabled" \
+  fl host serve --socket "$QUAL_DIR/run/host.sock" \
+  >"$QUAL_DIR/host.log" 2>&1 &
+QUAL_HOST_PID=$!
+
+# Wait for private fl-host readiness.
+HOST_READY=0
+for _ in $(seq 1 50); do
+  if env -i \
+    PATH="$PATH" \
+    HOME="$QUAL_DIR" \
+    XDG_RUNTIME_DIR="$QUAL_DIR/run" \
+    FL_HOST_SOCK="$QUAL_DIR/run/host.sock" \
+    fl host status >/dev/null 2>&1; then
+    HOST_READY=1
+    break
+  fi
+  sleep 0.1
+done
+test "$HOST_READY" -eq 1
+
+# 2. Start the disposable Hub with the same allowlisted `env -i` environment plus
+#    FL_WIRE_TOKEN="$QUAL_PEER_TOKEN" (distinct from Owner for 403 owner_required checks).
+#    Because `env -i` clears ambient variables, FL_HUB_OWNER_TOKEN, TMUX*, GitHub tokens, and
+#    inherited OLLAMA_HOST / LEMONADE_* settings can never leak into the disposable Hub.
+env -i \
+  PATH="$PATH" \
+  USER="${USER:-$(id -un)}" \
+  LANG="${LANG:-C.UTF-8}" \
+  TERM="${TERM:-xterm-256color}" \
+  TMPDIR="$QUAL_DIR/tmp" \
+  HOME="$QUAL_DIR" \
+  XDG_CONFIG_HOME="$QUAL_DIR/.config" \
+  XDG_DATA_HOME="$QUAL_DIR/.local/share" \
+  XDG_STATE_HOME="$QUAL_DIR/.local/state" \
+  XDG_CACHE_HOME="$QUAL_DIR/.cache" \
+  XDG_RUNTIME_DIR="$QUAL_DIR/run" \
+  FL_DB="$QUAL_DIR/store.fls" \
+  FL_VAULT_PATH="$QUAL_DIR/.local/share/fl/vault.enc" \
+  FL_VAULT_KEY_PATH="$QUAL_DIR/.config/fl/vault.key" \
+  FL_WIRE_ROUTES="$QUAL_DIR/.cache/agent-bus/routes.json" \
+  FL_WIRE_SOCKET="$QUAL_DIR/run/wire.sock" \
+  FL_HOST_SOCK="$QUAL_DIR/run/host.sock" \
+  FL_WIRE_DISABLE_HOST_DISCOVERY=1 \
+  OLLAMA_HOST="disabled://off" \
+  FL_LEMONADE_HOST="disabled" \
+  FL_LEMONADE_PORT="disabled" \
   FL_WIRE_TOKEN="$QUAL_PEER_TOKEN" \
   fl hub serve \
     --listen 127.0.0.1:18429 \
     --repo-root "$QUAL_DIR" \
-    --owner-token-file "$QUAL_DIR/owner-token"
+    --owner-token-file "$QUAL_DIR/owner-token" \
+  >"$QUAL_DIR/hub.log" 2>&1 &
+QUAL_HUB_PID=$!
+
+# Wait for disposable Hub readiness.
+HUB_READY=0
+for _ in $(seq 1 50); do
+  if curl -fsS "$QUAL_HUB/api/v1/health" >/dev/null 2>&1; then
+    HUB_READY=1
+    break
+  fi
+  sleep 0.1
+done
+test "$HUB_READY" -eq 1
 ```
 
-Why each isolation variable is mandatory:
+Why the allowlisted `env -i` environment and private `fl-host` are mandatory:
 
-- **`FL_WIRE_ROUTES` + `FL_WIRE_DISABLE_HOST_DISCOVERY=1` (+ `FL_WIRE_SOCKET`):** Hub boot
+- **Allowlisted `env -i` (no ambient inheritance):** Clears `FL_HUB_OWNER_TOKEN` (which otherwise
+  overrides `--owner-token-file` in `crates/hub/src/auth.rs`), `FL_CONFIG`, `FL_STORE_BACKEND`,
+  `TMUX`/`TMUX_TMPDIR`/`FL_WIRE_TMUX_BIN` (preventing boot pane reconciliation and lifecycle fences
+  from touching an ambient tmux server), and all ambient GitHub credentials/overrides
+  (`FL_GITHUB_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, `FL_GITHUB_APP_ID`,
+  `FL_GITHUB_PRIVATE_KEY_PATH`, `FL_GITHUB_API_URL`) automatically.
+- **Private `fl-host` on `FL_HOST_SOCK="$QUAL_DIR/run/host.sock"` + `XDG_RUNTIME_DIR="$QUAL_DIR/run"`:**
+  Isolates FerroHost socket discovery and per-persona lifecycle fence locks (`.fl-lifecycle-<uid>`)
+  from any live host daemon while keeping a healthy Host service available for Native Direct PTY
+  spin-up preflight during rollback.
+- **`FL_WIRE_ROUTES` + `FL_WIRE_DISABLE_HOST_DISCOVERY=1` + `FL_WIRE_SOCKET`:** Hub boot
   reconciles retired personas into the discovered Wire decommission sidecar
   (`decommissioned-sessions.json`) and scans host routes unless pointed strictly inside
   `"$QUAL_DIR"` with host discovery disabled.
-- **`FL_HOST_SOCK` + `XDG_RUNTIME_DIR`:** Isolates FerroHost socket discovery and per-persona
-  lifecycle fence locks (`.fl-lifecycle-<uid>`) from any live host daemon.
-- **`-u FL_WIRE_TMUX_BIN`, `-u TMUX`, `-u TMUX_TMPDIR`:** Prevents boot pane reconciliation
-  (`crates/hub/src/boot_reconcile.rs`) and lifecycle fences (`crates/hub/src/lifecycle/lock.rs`)
-  from querying or locking an ambient tmux server.
-- **`-u FL_HUB_OWNER_TOKEN`:** `FL_HUB_OWNER_TOKEN` takes precedence over `--owner-token-file`
-  (`crates/hub/src/auth.rs`); unsetting it ensures the disposable Hub never inherits a live Hub's
-  owner token.
+- **`FL_VAULT_PATH` + `FL_VAULT_KEY_PATH` + `HOME` + `XDG_*` + `TMPDIR` + `FL_DB`:** Confines
+  vault metadata/key lookups, config/cache paths, temporary files, and the workspace store strictly
+  inside `"$QUAL_DIR"`.
+- **`OLLAMA_HOST="disabled://off"`, `FL_LEMONADE_HOST="disabled"`, `FL_LEMONADE_PORT="disabled"`:**
+  Disables local inference engine discovery so Hub boot never contacts inherited `OLLAMA_HOST` /
+  `LEMONADE_*` endpoints or default loopback ports (`11434`, `8000`, `8097`, `13305`).
 - **`FL_WIRE_TOKEN="$QUAL_PEER_TOKEN"`:** Supplies a distinct random Peer bearer identity so the
-  disposable Hub immediately supports the `403 owner_required` authorization check without touching
-  any ambient Wire token.
-- **`HOME`, `XDG_*`, `FL_DB`, `FL_CONFIG`, `FL_STORE_BACKEND`, and GitHub env vars (`FL_GITHUB_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, `FL_GITHUB_APP_ID`, `FL_GITHUB_PRIVATE_KEY_PATH`, `FL_GITHUB_API_URL`):**
-  Prevents reading or writing host config, production stores, caches, or GitHub user/App
-  credentials and API overrides (`crates/cli/src/cmd/hub.rs`).
+  disposable Hub immediately enforces `403 owner_required` checks without touching any ambient Wire
+  token.
+
+Query vendor capabilities using **`POST "$QUAL_HUB/api/v1/runtimes/probe"` with
+`{"target": "vendors"}`** alongside `GET "$QUAL_HUB/api/v1/vendors"` (never
+`GET /api/v1/runtimes/matrix` during isolated qualification, so local inference engine ports are
+never probed):
+
+```bash
+curl -fsS "$QUAL_HUB/api/v1/vendors" \
+  -H "Authorization: Bearer $QUAL_OWNER_TOKEN"
+
+curl -fsS -X POST "$QUAL_HUB/api/v1/runtimes/probe" \
+  -H "Authorization: Bearer $QUAL_OWNER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"target": "vendors"}'
+```
 
 Verify each qualification gate against `"$QUAL_HUB"` (using `"$QUAL_OWNER_TOKEN"` for Owner calls
 and `"$QUAL_PEER_TOKEN"` for Peer `403` checks) before sign-off:
 
 - [ ] **Opt-in gate & Native default:** `GET "$QUAL_HUB/api/v1/settings"` shows `acp_opt_in: false`;
-      ACP spin-up returns `409 acp_opt_in_disabled`; `/api/v1/vendors` and
-      `/api/v1/runtimes/matrix` report `acp_supported: true` and `acp_production_admitted: false`.
-- [ ] **Restart & exact-session resume:** Restart the disposable Hub (using the same isolated `env`
-      command above); verify boot reconciliation calls `session/load` with the exact persisted
-      `acp_session_id` (no silent `session/new`) and transitions to `stopped` (`acp_resume_failed`)
-      if the session is missing (`-32002`).
+      ACP spin-up returns `409 acp_opt_in_disabled`; `GET "$QUAL_HUB/api/v1/vendors"` and
+      `POST "$QUAL_HUB/api/v1/runtimes/probe"` (`{"target": "vendors"}`) report
+      `acp_supported: true`, `acp_production_admitted: false`, and `local_engines: []`.
+- [ ] **Restart & exact-session resume:** Restart the disposable Hub (using the same allowlisted
+      `env -i` command above); verify boot reconciliation calls `session/load` with the exact
+      persisted `acp_session_id` (no silent `session/new`), transitions to `stopped`
+      (`acp_resume_failed`) if the session is missing (`-32002`), and confirm teardown of that
+      stopped seat returns `200` with `"status": "decommissioned"`, `"unregistered": true`, and
+      `"runtime_stopped": false` (because no live ACP driver remained).
 - [ ] **Pending permissions (`Approve Once` / `Deny`):** Trigger a gated tool call; confirm live
       WS `acp.permission_requested`, refusal of `allow_always` (`400 permission_decision_refused`)
       and Peer calls using `"$QUAL_PEER_TOKEN"` (`403 owner_required`), and clean completion on
@@ -170,8 +243,16 @@ and `"$QUAL_PEER_TOKEN"` for Peer `403` checks) before sign-off:
       gating (`409 escalation_confirmation_required` unless `confirm_escalation: true`), and
       nullable context occupancy (`None` vs `Some(0)`) + `cached_write_tokens`.
 - [ ] **Rollback to Direct PTY:** Disable `acp_opt_in`, teardown the experimental ACP session on
-      `"$QUAL_HUB"`, and verify a Direct PTY seat for the same persona spins up and delivers both
-      Operator prompts and Wire messages cleanly.
+      `"$QUAL_HUB"`, verify the private `fl-host` is healthy, and verify a Direct PTY seat for the
+      same persona spins up and delivers both Operator prompts and Wire messages cleanly.
+
+When disposable qualification finishes, stop both background daemons and remove `"$QUAL_DIR"`:
+
+```bash
+kill "$QUAL_HUB_PID" "$QUAL_HOST_PID" 2>/dev/null || true
+wait "$QUAL_HUB_PID" "$QUAL_HOST_PID" 2>/dev/null || true
+rm -rf "$QUAL_DIR"
+```
 
 ---
 
@@ -284,42 +365,70 @@ ACP_ID="antigravity:<persona>"
    - exact `"id"` equal to `"$ACP_ID"`
    - `"session_protocol": "acp_v1_stdio"` (NEVER decommission a `"session_protocol": "native"` row)
    - expected `"acp_session_id"` (canonical UUID of the experimental ACP session)
-3. **Decommission the verified experimental ACP session cleanly (`teardown`):**
+3. **Decommission the verified experimental ACP session cleanly (`teardown`) while preserving the
+   JSON response body:**
+   Never pass `-f` to `curl` before reading the JSON `.code` field (otherwise `curl -f` discards
+   the `409` JSON body before you can distinguish `acp_queue_busy` from other `409` conflicts):
    ```bash
-   curl -fsS -X POST "$TARGET_HUB/api/v1/sessions/$ACP_ID/decommission" \
-     -H "Authorization: Bearer $TARGET_OWNER_TOKEN" \
-     -H "Content-Type: application/json" \
-     -d '{"mode": "teardown"}'
+   DECOMM_BODY=$(mktemp)
+   DECOMM_STATUS=$(
+     curl -sS -o "$DECOMM_BODY" -w '%{http_code}' \
+       -X POST "$TARGET_HUB/api/v1/sessions/$ACP_ID/decommission" \
+       -H "Authorization: Bearer $TARGET_OWNER_TOKEN" \
+       -H "Content-Type: application/json" \
+       -d '{"mode": "teardown"}'
+   )
+   DECOMM_CODE=$(jq -r '.code // empty' "$DECOMM_BODY")
+   printf 'decommission status=%s code=%s\n' "$DECOMM_STATUS" "$DECOMM_CODE"
+   cat "$DECOMM_BODY"
    ```
-   On success (`200`), confirm `"status": "decommissioned"`, `"runtime_stopped": true`, and
-   `"unregistered": true`. This closes and reaps the supervised ACP child process, removes only the
-   exact `VendorRoute::HubManaged` entry, archives any unresolved queue items as `retired_acp: true`
-   audit history, and retires the experimental agent assignment.
-
-   **Busy teardown (`409 acp_queue_busy`) recovery:** `POST /api/v1/sessions/$ACP_ID/decommission`
-   returns `409` with `"code": "acp_queue_busy"` while a turn or pending permission approval is
-   active. Recover cleanly in order:
-   1. **Interrupt the active turn (Owner bearer):**
-      ```bash
-      curl -fsS -X POST "$TARGET_HUB/api/v1/sessions/$ACP_ID/interrupt" \
-        -H "Authorization: Bearer $TARGET_OWNER_TOKEN"
-      ```
-   2. **Wait for settlement:** Query BOTH endpoints and confirm the session is completely idle:
-      ```bash
-      curl -fsS "$TARGET_HUB/api/v1/sessions/$ACP_ID/queue" \
-        -H "Authorization: Bearer $TARGET_OWNER_TOKEN"
-      curl -fsS "$TARGET_HUB/api/v1/sessions/$ACP_ID/permissions" \
-        -H "Authorization: Bearer $TARGET_OWNER_TOKEN"
-      ```
-      Verify `/queue` reports `"queue": []` and `"is_busy": false`, AND `/permissions` returns
-      `{"permissions": []}` (confirming WS `acp.permission_resolved` with
-      `"outcome": "cancelled_or_expired"` for any cancelled approval).
-   3. **Retry teardown:** Re-run `POST "$TARGET_HUB/api/v1/sessions/$ACP_ID/decommission"` with
-      `{"mode": "teardown"}` and confirm `200` (`"status": "decommissioned"`,
-      `"runtime_stopped": true`, `"unregistered": true`).
-   4. **Verify removal before Direct PTY restore:** Confirm `GET "$TARGET_HUB/api/v1/sessions"` no
-      longer lists `"$ACP_ID"` before starting or reattaching the Direct PTY seat.
-4. **Verify return to Direct PTY:**
+   Handle the result strictly by status and `.code`:
+   - **`200`:** Confirm `"status": "decommissioned"`, `"unregistered": true`, and:
+     - `"runtime_stopped": true` when tearing down an **active** ACP seat (closing and reaping the
+       supervised ACP child process), OR
+     - `"runtime_stopped": false` when tearing down a **previously stopped** ACP seat (for example,
+       after `acp_resume_failed`, when no live ACP driver remained).
+     Teardown removes only the exact `VendorRoute::HubManaged` entry, archives any unresolved queue
+     items as `retired_acp: true` audit history, and retires the experimental agent assignment.
+   - **`409` with `DECOMM_CODE == "acp_queue_busy"`:** A turn or pending permission approval is
+     still active. Recover cleanly in order:
+     1. **Interrupt the active turn (Owner bearer):**
+        ```bash
+        curl -fsS -X POST "$TARGET_HUB/api/v1/sessions/$ACP_ID/interrupt" \
+          -H "Authorization: Bearer $TARGET_OWNER_TOKEN"
+        ```
+     2. **Wait for settlement:** Query BOTH endpoints and confirm the session is completely idle:
+        ```bash
+        curl -fsS "$TARGET_HUB/api/v1/sessions/$ACP_ID/queue" \
+          -H "Authorization: Bearer $TARGET_OWNER_TOKEN"
+        curl -fsS "$TARGET_HUB/api/v1/sessions/$ACP_ID/permissions" \
+          -H "Authorization: Bearer $TARGET_OWNER_TOKEN"
+        ```
+        Verify `/queue` reports `"queue": []` and `"is_busy": false`, AND `/permissions` returns
+        `{"permissions": []}` (confirming WS `acp.permission_resolved` with
+        `"outcome": "cancelled_or_expired"` for any cancelled approval).
+     3. **Retry teardown (preserving status and JSON body):** Re-run the `DECOMM_STATUS` /
+        `DECOMM_BODY` `curl -sS -o "$DECOMM_BODY" -w '%{http_code}'` request above and confirm
+        `200` (`"status": "decommissioned"`, `"unregistered": true`, and `"runtime_stopped": true`
+        for a live driver or `false` if already stopped).
+     4. **Verify removal before Direct PTY restore:** Confirm `GET "$TARGET_HUB/api/v1/sessions"` no
+        longer lists `"$ACP_ID"` before starting or reattaching the Direct PTY seat.
+   - **Any other HTTP status or `409` `.code`:** Stop and inspect `"$DECOMM_BODY"` rather than
+     blindly issuing `/interrupt`. Remove the temporary response file (`rm -f "$DECOMM_BODY"`) once
+     inspection finishes.
+4. **Verify target Host service health & return to Direct PTY:**
+   - Verify the target `fl-host` daemon is healthy against the target `FL_HOST_SOCK` so Native PTY
+     spin-up preflight succeeds (during isolated qualification, target `"$QUAL_DIR/run/host.sock"`):
+     ```bash
+     # Qualification example (private fl-host):
+     env -i \
+       PATH="$PATH" \
+       HOME="$QUAL_DIR" \
+       XDG_RUNTIME_DIR="$QUAL_DIR/run" \
+       FL_HOST_SOCK="$QUAL_DIR/run/host.sock" \
+       fl host status
+     ```
+     (On a non-disposable Hub, run `fl host status` against that Hub's configured `FL_HOST_SOCK`.)
    - Confirm `GET "$TARGET_HUB/api/v1/sessions"` no longer lists the retired ACP row.
    - Spin up (or reattach) the persona on the default `SessionProtocolKind::Native` Direct PTY path
      and verify normal prompting and Wire routing with zero impact on existing Native seats.
