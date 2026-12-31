@@ -314,15 +314,18 @@ fn parse_capabilities_from_init(
     }
 
     // `_meta.antigravity` may be carried under `agentCapabilities._meta` or at the top level
-    // of the `initialize` result. Check both without letting an unrelated `agentCapabilities._meta`
-    // mask a top-level `_meta.antigravity`.
+    // of the `initialize` result. Check both without letting an unrelated or null
+    // `agentCapabilities._meta.antigravity` mask a non-null top-level `_meta.antigravity`.
     let caps_agy = match caps_obj.and_then(|c| c.get("_meta")) {
         Some(meta) => optional_object(Some(meta), "agentCapabilities._meta")?
-            .and_then(|m| m.get("antigravity")),
+            .and_then(|m| m.get("antigravity"))
+            .filter(|v| !v.is_null()),
         None => None,
     };
     let top_agy = match init_obj.get("_meta") {
-        Some(meta) => optional_object(Some(meta), "_meta")?.and_then(|m| m.get("antigravity")),
+        Some(meta) => optional_object(Some(meta), "_meta")?
+            .and_then(|m| m.get("antigravity"))
+            .filter(|v| !v.is_null()),
         None => None,
     };
     let agy_val = caps_agy.or(top_agy);
@@ -633,5 +636,98 @@ mod tests {
             InitializeResult::from_value(&conflicting),
             Err(AcpProtocolError::InvalidJsonRpc(_))
         ));
+
+        let mut conflicting_nested = valid_init_json();
+        conflicting_nested["agentCapabilities"]["mcp_capabilities"] = json!({ "http": false });
+        assert!(matches!(
+            InitializeResult::from_value(&conflicting_nested),
+            Err(AcpProtocolError::InvalidJsonRpc(_))
+        ));
+    }
+
+    #[test]
+    fn decodes_and_verifies_verbatim_agy_1_6_5_initialize_response() {
+        // Exact wire response emitted by live `agy acp 1.6.5` for `initialize`, including
+        // identical camelCase + snake_case alias pairs (`loadSession`/`load_session`,
+        // `sessionCapabilities`/`session_capabilities`, `mcpCapabilities`/`mcp_capabilities`).
+        let raw_line = r#"{"jsonrpc":"2.0","result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"load_session":true,"promptCapabilities":{"image":true,"audio":true,"embeddedContext":true},"sessionCapabilities":{"resume":{},"close":{},"load":{},"list":{},"additionalDirectories":{},"fork":{}},"session_capabilities":{"resume":{},"close":{},"load":{},"list":{},"additionalDirectories":{},"fork":{}},"mcpCapabilities":{"http":true},"mcp_capabilities":{"http":true},"auth":{"logout":{}},"_meta":{"antigravity":{"tier":true,"systemPrompt":{"append":true},"autoReview":true,"turnUsage":true}}},"agentInfo":{"name":"Antigravity ACP Server","version":"1.6.5"},"authMethods":[{"id":"oauth-personal","name":"Continue with Google","description":"Log in with your Google account"},{"id":"gemini-api-key","name":"Gemini API key","description":"Use an API key with Gemini Developer API"},{"id":"agent-platform","name":"Gemini Enterprise Agent Platform","description":"Use Gemini Enterprise Agent Platform (formerly Vertex AI) with Application Default Credentials"}]},"id":1}"#;
+
+        let msg = crate::messages::decode_incoming_line(raw_line).unwrap();
+        let result = match msg {
+            crate::messages::IncomingMessage::Response {
+                id: crate::messages::RpcId::Number(1),
+                result,
+            } => result,
+            other => panic!("expected Response id=1, got {other:?}"),
+        };
+
+        let init = InitializeResult::from_value(&result).unwrap();
+        verify_required_capabilities(&init).unwrap();
+
+        assert_eq!(init.protocol_version, 1);
+        assert_eq!(init.agent_name, "Antigravity ACP Server");
+        assert_eq!(init.agent_version, "1.6.5");
+        assert!(init.capabilities.load_session);
+        assert!(init.capabilities.session_list);
+        assert!(init.capabilities.session_load);
+        assert!(init.capabilities.session_resume);
+        assert!(init.capabilities.session_close);
+        assert!(init.capabilities.session_fork);
+        assert!(init.capabilities.session_additional_directories);
+        assert!(init.capabilities.prompt_image);
+        assert!(init.capabilities.prompt_audio);
+        assert!(init.capabilities.prompt_embedded_context);
+        assert!(init.capabilities.mcp_http);
+        assert!(init.capabilities.antigravity_tier);
+        assert!(init.capabilities.antigravity_system_prompt_append);
+        assert!(init.capabilities.antigravity_auto_review);
+        assert!(init.capabilities.antigravity_turn_usage);
+        assert_eq!(init.auth_methods.len(), 3);
+        assert_eq!(init.auth_methods[0].id, "oauth-personal");
+        assert_eq!(init.auth_methods[1].id, "gemini-api-key");
+        assert_eq!(init.auth_methods[2].id, "agent-platform");
+
+        let support = AcpOperationSupport::from_initialize(&init);
+        assert_eq!(
+            support.status(AcpOperation::ThreadIdentity),
+            AcpOperationStatus::Supported
+        );
+        assert_eq!(
+            support.status(AcpOperation::Usage),
+            AcpOperationStatus::Supported
+        );
+        assert_eq!(
+            support.status(AcpOperation::Reset),
+            AcpOperationStatus::Unsupported
+        );
+        assert_eq!(
+            support.status(AcpOperation::Compact),
+            AcpOperationStatus::Unsupported
+        );
+    }
+
+    #[test]
+    fn null_agent_capabilities_meta_antigravity_does_not_mask_top_level_meta() {
+        let mut payload = valid_init_json();
+        payload["agentCapabilities"]["_meta"] = json!({ "antigravity": null });
+        payload["_meta"] = json!({
+            "antigravity": {
+                "tier": true,
+                "systemPrompt": { "append": true },
+                "autoReview": true,
+                "turnUsage": true
+            }
+        });
+
+        let init = InitializeResult::from_value(&payload).unwrap();
+        verify_required_capabilities(&init).unwrap();
+        assert!(init.capabilities.antigravity_tier);
+        assert!(init.capabilities.antigravity_system_prompt_append);
+        assert!(init.capabilities.antigravity_auto_review);
+        assert!(init.capabilities.antigravity_turn_usage);
+        assert_eq!(
+            AcpOperationSupport::from_initialize(&init).status(AcpOperation::Usage),
+            AcpOperationStatus::Supported
+        );
     }
 }

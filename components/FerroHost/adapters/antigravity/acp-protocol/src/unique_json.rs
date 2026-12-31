@@ -16,8 +16,8 @@ pub const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
 
 /// Validate NDJSON frame invariants before running the JSON parser.
 ///
-/// Rejects oversize lines (`> MAX_FRAME_BYTES`), raw NUL bytes, raw CR/LF newlines, and
-/// empty or whitespace-only frames.
+/// Rejects oversize lines (`> MAX_FRAME_BYTES`), raw NUL bytes, raw CR/LF newlines, raw C0/DEL/C1
+/// control characters (except horizontal tab `\t`), and empty or whitespace-only frames.
 pub fn validate_frame(raw: &str) -> Result<&str, AcpProtocolError> {
     if raw.len() > MAX_FRAME_BYTES {
         return Err(AcpProtocolError::FrameTooLarge {
@@ -34,6 +34,11 @@ pub fn validate_frame(raw: &str) -> Result<&str, AcpProtocolError> {
     if bytes.iter().any(|&b| b == b'\n' || b == b'\r') {
         return Err(AcpProtocolError::InvalidFrame(
             "ACP frame contains an embedded newline".to_owned(),
+        ));
+    }
+    if raw.chars().any(|c| c.is_control() && c != '\t') {
+        return Err(AcpProtocolError::InvalidFrame(
+            "ACP frame contains a raw control character".to_owned(),
         ));
     }
     if raw.trim().is_empty() {
@@ -53,17 +58,23 @@ pub fn parse_unique_json_frame(raw: &str) -> Result<Value, AcpProtocolError> {
         .map_err(|err| AcpProtocolError::InvalidJson(sanitize_error_message(&err.to_string())))
 }
 
-/// Look up a field that may use either camelCase or snake_case, rejecting objects that
-/// provide both aliases simultaneously.
+/// Look up a field that may use either camelCase or snake_case, allowing identical values when
+/// both aliases are present (as emitted by `agy acp 1.6.5`), and rejecting conflicting values.
 pub(crate) fn get_field_alias<'a>(
     obj: &'a Map<String, Value>,
     camel: &str,
     snake: &str,
 ) -> Result<Option<&'a Value>, AcpProtocolError> {
     match (obj.get(camel), obj.get(snake)) {
-        (Some(_), Some(_)) if camel != snake => Err(AcpProtocolError::InvalidJsonRpc(format!(
-            "conflicting duplicate alias fields `{camel}` and `{snake}`"
-        ))),
+        (Some(a), Some(b)) if camel != snake => {
+            if a == b {
+                Ok(Some(a))
+            } else {
+                Err(AcpProtocolError::InvalidJsonRpc(format!(
+                    "conflicting duplicate alias fields `{camel}` and `{snake}`"
+                )))
+            }
+        }
         (Some(value), _) | (None, Some(value)) => Ok(Some(value)),
         (None, None) => Ok(None),
     }
@@ -277,6 +288,73 @@ mod tests {
                 "expected duplicate key rejection for {dup}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_raw_c0_del_and_c1_control_chars_while_allowing_tab_and_escaped_json() {
+        for bad in [
+            "{\"a\":\"\x1b[31m\"}",
+            "{\"a\":1}\x1b",
+            "{\"a\":\"\x7f\"}",
+            "{\"a\":1}\x7f",
+            "{\"a\":\"\u{009b}31m\"}",
+            "{\"a\":1}\u{009b}",
+            "{\"a\":\"\x07\"}",
+            "{\"a\":\"\u{0085}\"}",
+        ] {
+            assert!(
+                matches!(validate_frame(bad), Err(AcpProtocolError::InvalidFrame(_))),
+                "expected InvalidFrame for raw control char in {bad:?}"
+            );
+            assert!(
+                matches!(
+                    parse_unique_json_frame(bad),
+                    Err(AcpProtocolError::InvalidFrame(_))
+                ),
+                "expected InvalidFrame from parse_unique_json_frame for {bad:?}"
+            );
+        }
+
+        // Horizontal tab as JSON whitespace and escaped control sequences in JSON strings remain valid.
+        let valid = "{\t\"a\":\t\"line1\\nline2\\t\\u001b\"\t}";
+        assert_eq!(validate_frame(valid), Ok(valid));
+        let parsed = parse_unique_json_frame(valid).unwrap();
+        assert_eq!(parsed["a"], json!("line1\nline2\t\x1b"));
+    }
+
+    #[test]
+    fn get_field_alias_allows_identical_duplicates_and_rejects_conflicting_duplicates() {
+        let identical = json!({
+            "loadSession": true,
+            "load_session": true,
+            "mcpCapabilities": { "http": true },
+            "mcp_capabilities": { "http": true }
+        });
+        let obj = identical.as_object().unwrap();
+        assert_eq!(
+            get_field_alias(obj, "loadSession", "load_session").unwrap(),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            get_field_alias(obj, "mcpCapabilities", "mcp_capabilities").unwrap(),
+            Some(&json!({ "http": true }))
+        );
+
+        let conflicting = json!({
+            "loadSession": true,
+            "load_session": false,
+            "mcpCapabilities": { "http": true },
+            "mcp_capabilities": { "http": false }
+        });
+        let c_obj = conflicting.as_object().unwrap();
+        assert!(matches!(
+            get_field_alias(c_obj, "loadSession", "load_session"),
+            Err(AcpProtocolError::InvalidJsonRpc(_))
+        ));
+        assert!(matches!(
+            get_field_alias(c_obj, "mcpCapabilities", "mcp_capabilities"),
+            Err(AcpProtocolError::InvalidJsonRpc(_))
+        ));
     }
 
     #[test]
