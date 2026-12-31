@@ -1462,7 +1462,7 @@ export const RosterSidebar: React.FC<RosterSidebarProps> = ({
 
                 {!isGroupCollapsed && (
                   <div style={{ display: "flex", flexDirection: "column", gap: "5px" }}>
-                    {items.map(({ record, livenessState, activityState, adapter, model, quotaUsage, unreadCount, unreadSeverity, contextEstimate }) => {
+                    {items.map(({ record, route, livenessState, activityState, adapter, model, quotaUsage, unreadCount, unreadSeverity, contextEstimate }) => {
                       const primaryReference = record.project || "Workspace";
                       const primarySlug = areaReferences.resolve(primaryReference)?.slug ?? projectReferenceKey(primaryReference);
                       const key = record.name_key.toLowerCase();
@@ -1877,6 +1877,21 @@ export const RosterSidebar: React.FC<RosterSidebarProps> = ({
                                   className={getAdapterBadgeClass(adapter)}
                                 >
                                   {adapter}
+                                </span>
+                              )}
+                              {route?.session_protocol === "acp_v1_stdio" && (
+                                <span
+                                  data-testid={`roster-acp-badge-${key}`}
+                                  className="fd-badge fd-mono"
+                                  title="Experimental ACP (stdio) session transport"
+                                  style={{
+                                    fontSize: "9.5px",
+                                    backgroundColor: "rgba(245, 158, 11, 0.16)",
+                                    borderColor: "rgba(245, 158, 11, 0.45)",
+                                    color: "#FBBF24",
+                                  }}
+                                >
+                                  ACP Experimental
                                 </span>
                               )}
                             </div>

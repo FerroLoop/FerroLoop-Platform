@@ -2,6 +2,7 @@ import { NativeMenu, type NativeMenuTarget } from "./NativeMenu";
 import { QueueAge } from "./QueueAge";
 import React from "react";
 import { HubApiError, type HubApiClient } from "../api/client";
+import type { HubWsClient } from "../api/ws";
 import {
   DEFAULT_SLASH_COMMANDS,
   codexSendNowReceipt,
@@ -10,11 +11,21 @@ import {
   normalizeHydrationStatus,
   normalizeHydrationWarnings,
   promptDeliveryStatus,
+  type AcpConfigMutationResponse,
+  type AcpPermissionDecision,
+  type AcpPermissionOutcome,
+  type AcpPermissionRespondResponse,
+  type AcpSetModeRequest,
+  type AcpSetModelRequest,
   type ClearSessionMode,
   type DecommissionMode,
   type HubAuthority,
   type HostedVendorVersions,
   type HydrationStatus,
+  type InteractiveOperationSupport,
+  type InteractivePendingPermission,
+  type InteractiveSessionConfig,
+  type InteractiveUsageSnapshot,
   type DecommissionSessionResponse,
   type InterruptSessionResponse,
   type PromptAttachment,
@@ -26,11 +37,17 @@ import {
   type QuotaWindowUsage,
   type ContextWindowSource,
   type SessionContextUsage,
+  type SessionProtocolKind,
   type SessionQuotaUsage,
   type SetSessionModelResponse,
   type SlashCommandEntry,
   type TranscriptTurn,
 } from "../types/api";
+import {
+  AcpLiveControlsBar,
+  AcpPermissionBanner,
+  type AcpPermissionOutcomeNotice,
+} from "./AcpSessionControls";
 import {
   createTranscriptReadGuard,
   isObservedTranscriptTurns,
@@ -1625,6 +1642,23 @@ export interface ChatPaneProps {
     item: PendingPermissionPromptItem,
     decision: PermissionResponseDecision,
   ) => Promise<void> | void;
+  /** Phase 2C: Opt-in experimental ACP transport metadata & live controls. */
+  sessionProtocol?: SessionProtocolKind | null;
+  acpConfig?: InteractiveSessionConfig | null;
+  acpOperationSupport?: InteractiveOperationSupport | null;
+  acpUsage?: InteractiveUsageSnapshot | null;
+  acpPendingPermissions?: InteractivePendingPermission[];
+  onRespondAcpPermission?: (
+    permissionId: string,
+    decision: AcpPermissionDecision,
+  ) => Promise<AcpPermissionRespondResponse | void>;
+  onSetAcpModel?: (
+    body: AcpSetModelRequest,
+  ) => Promise<AcpConfigMutationResponse | void>;
+  onSetAcpMode?: (
+    body: AcpSetModeRequest,
+  ) => Promise<AcpConfigMutationResponse | void>;
+  wsClient?: Pick<HubWsClient, "subscribe">;
   apiClient?: HubApiClient;
 }
 
@@ -1711,6 +1745,15 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   onOpenHelpTopic,
   pendingPermissionPrompts,
   onRespondPermissionPrompt,
+  sessionProtocol = null,
+  acpConfig = null,
+  acpOperationSupport = null,
+  acpUsage = null,
+  acpPendingPermissions,
+  onRespondAcpPermission,
+  onSetAcpModel,
+  onSetAcpMode,
+  wsClient,
   apiClient,
 }) => {
   const readGuard = React.useRef(createTranscriptReadGuard()).current;
@@ -1763,6 +1806,163 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const [permResolutionStatus, setPermResolutionStatus] = React.useState<
     string | null
   >(null);
+
+  const isAcpSession = sessionProtocol === "acp_v1_stdio";
+  const [liveAcpState, setLiveAcpState] = React.useState<{
+    sessionId: string | null;
+    config: InteractiveSessionConfig | null;
+    operationSupport: InteractiveOperationSupport | null;
+    usage: InteractiveUsageSnapshot | null;
+    permissions: InteractivePendingPermission[] | null;
+    lastOutcome: AcpPermissionOutcomeNotice | null;
+  }>({
+    sessionId: sessionId ?? null,
+    config: null,
+    operationSupport: null,
+    usage: null,
+    permissions: null,
+    lastOutcome: null,
+  });
+
+  React.useEffect(() => {
+    setLiveAcpState({
+      sessionId: sessionId ?? null,
+      config: null,
+      operationSupport: null,
+      usage: null,
+      permissions: null,
+      lastOutcome: null,
+    });
+  }, [sessionId, sessionProtocol]);
+
+  React.useEffect(() => {
+    if (!isAcpSession || !sessionId || !apiClient) return;
+    let cancelled = false;
+    const targetId = sessionId;
+    if (typeof apiClient.getAcpSessionConfig === "function") {
+      apiClient
+        .getAcpSessionConfig(targetId)
+        .then((res) => {
+          if (cancelled) return;
+          setLiveAcpState((prev) =>
+            prev.sessionId === targetId
+              ? {
+                  ...prev,
+                  config: res.config ?? prev.config,
+                  operationSupport: res.operation_support ?? prev.operationSupport,
+                  usage: res.usage ?? prev.usage,
+                }
+              : prev,
+          );
+        })
+        .catch(() => {
+          // Leave prop/fallback ACP state untouched on transient read failures.
+        });
+    }
+    if (typeof apiClient.getSessionPermissions === "function") {
+      apiClient
+        .getSessionPermissions(targetId)
+        .then((res) => {
+          if (cancelled) return;
+          if (Array.isArray(res.permissions)) {
+            setLiveAcpState((prev) =>
+              prev.sessionId === targetId
+                ? { ...prev, permissions: res.permissions }
+                : prev,
+            );
+          }
+        })
+        .catch(() => {
+          // Leave prop/fallback permissions untouched on transient read failures.
+        });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [isAcpSession, sessionId, apiClient]);
+
+  React.useEffect(() => {
+    if (!isAcpSession || !sessionId || !wsClient) return;
+    const targetId = sessionId;
+    const handleAcpFrame = (frame: { event?: string; data?: unknown }) => {
+      if (!frame || typeof frame.event !== "string" || !frame.data || typeof frame.data !== "object") {
+        return;
+      }
+      const data = frame.data as Record<string, unknown>;
+      if (data.session_id !== targetId) return;
+      if (frame.event === "acp.permission_requested" && data.permission && typeof data.permission === "object") {
+        const perm = data.permission as InteractivePendingPermission;
+        const reqId = perm.request?.request_id;
+        if (!reqId) return;
+        setLiveAcpState((prev) => {
+          if (prev.sessionId !== targetId) return prev;
+          const base = prev.permissions ?? acpPendingPermissions ?? [];
+          const next = [
+            ...base.filter((item) => item.request.request_id !== reqId),
+            perm,
+          ];
+          return { ...prev, permissions: next };
+        });
+      } else if (frame.event === "acp.permission_resolved" && typeof data.permission_id === "string") {
+        const permId = data.permission_id;
+        const outcomeRaw = data.outcome;
+        const outcome: AcpPermissionOutcome =
+          outcomeRaw === "confirmed" ||
+          outcomeRaw === "cancelled_or_expired" ||
+          outcomeRaw === "outcome_unknown"
+            ? outcomeRaw
+            : "outcome_unknown";
+        setLiveAcpState((prev) => {
+          if (prev.sessionId !== targetId) return prev;
+          const base = prev.permissions ?? acpPendingPermissions ?? [];
+          const nextPermissions =
+            outcome === "outcome_unknown"
+              ? base
+              : base.filter((item) => item.request.request_id !== permId);
+          return {
+            ...prev,
+            permissions: nextPermissions,
+            lastOutcome: { permissionId: permId, outcome },
+          };
+        });
+      } else if (frame.event === "acp.config_updated" && data.config && typeof data.config === "object") {
+        const nextConfig = data.config as InteractiveSessionConfig;
+        setLiveAcpState((prev) =>
+          prev.sessionId === targetId ? { ...prev, config: nextConfig } : prev,
+        );
+      } else if (frame.event === "acp.usage_updated" && data.usage && typeof data.usage === "object") {
+        const nextUsage = data.usage as InteractiveUsageSnapshot;
+        setLiveAcpState((prev) =>
+          prev.sessionId === targetId ? { ...prev, usage: nextUsage } : prev,
+        );
+      }
+    };
+    const unsubAcp = wsClient.subscribe("acp", handleAcpFrame);
+    const unsubSessions = wsClient.subscribe("sessions", handleAcpFrame);
+    const unsubSession = wsClient.subscribe("session", handleAcpFrame);
+    return () => {
+      unsubAcp();
+      unsubSessions();
+      unsubSession();
+    };
+  }, [isAcpSession, sessionId, wsClient, acpPendingPermissions]);
+
+  const liveMatchesSession = liveAcpState.sessionId === (sessionId ?? null);
+  const effectiveAcpConfig =
+    (liveMatchesSession ? liveAcpState.config : null) ?? acpConfig ?? null;
+  const effectiveAcpOperationSupport =
+    (liveMatchesSession ? liveAcpState.operationSupport : null) ??
+    acpOperationSupport ??
+    null;
+  const effectiveAcpUsage =
+    (liveMatchesSession ? liveAcpState.usage : null) ?? acpUsage ?? null;
+  const effectiveAcpPermissions =
+    (liveMatchesSession ? liveAcpState.permissions : null) ??
+    acpPendingPermissions ??
+    [];
+  const effectiveAcpLastOutcome = liveMatchesSession
+    ? liveAcpState.lastOutcome
+    : null;
   const [internalIsBusy, setInternalIsBusy] = React.useState<boolean>(false);
   const [internalInFlightUnconfirmed, setInternalInFlightUnconfirmed] = React.useState(false);
   const [internalQueue, setInternalQueue] = React.useState<QueuedOperatorPrompt[]>([]);
@@ -2152,13 +2352,40 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     saveSessionDraft(draftKey, { promptText, attachments });
   }, [promptText, attachments, draftKey]);
 
+  const acpMeasuredContextUsage: SessionContextUsage | null = React.useMemo(() => {
+    if (
+      !isAcpSession ||
+      !effectiveAcpUsage ||
+      typeof effectiveAcpUsage.used_tokens !== "number" ||
+      !Number.isFinite(effectiveAcpUsage.used_tokens) ||
+      typeof effectiveAcpUsage.context_window_tokens !== "number" ||
+      !Number.isFinite(effectiveAcpUsage.context_window_tokens) ||
+      effectiveAcpUsage.context_window_tokens <= 0
+    ) {
+      return null;
+    }
+    return {
+      used_tokens: effectiveAcpUsage.used_tokens,
+      max_tokens: effectiveAcpUsage.context_window_tokens,
+      source: "reported",
+    };
+  }, [isAcpSession, effectiveAcpUsage]);
+
   const contextEstimate = React.useMemo(
     () =>
       estimateSessionContextUsage(
         effectiveTurns,
-        contextUsage ?? (metadataMatches ? internalContextUsage : null),
+        acpMeasuredContextUsage ??
+          contextUsage ??
+          (metadataMatches ? internalContextUsage : null),
       ),
-    [effectiveTurns, contextUsage, internalContextUsage, metadataMatches],
+    [
+      effectiveTurns,
+      acpMeasuredContextUsage,
+      contextUsage,
+      internalContextUsage,
+      metadataMatches,
+    ],
   );
   const effectiveQuotaUsage = quotaUsage ?? (metadataMatches ? internalQuotaUsage : null);
   const showQuotaBadge = hasQuotaUsageData(effectiveQuotaUsage);
@@ -2169,8 +2396,19 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         (effectiveQuotaUsage.primary_window?.used_percent ?? 0) >= 100 ||
         (effectiveQuotaUsage.secondary_window?.used_percent ?? 0) >= 100),
   );
+  const acpCompactSupported =
+    !isAcpSession || effectiveAcpOperationSupport?.compact === "supported";
+  const acpResetSupported =
+    !isAcpSession || effectiveAcpOperationSupport?.reset === "supported";
+  const acpCompactDisabledTooltip = !acpCompactSupported
+    ? `Compact is ${effectiveAcpOperationSupport?.compact ?? "unsupported"} on this experimental ACP transport`
+    : null;
+  const acpResetDisabledTooltip = !acpResetSupported
+    ? `Reset / Clear is ${effectiveAcpOperationSupport?.reset ?? "unsupported"} on this experimental ACP transport`
+    : null;
   // With no known window there is no percent to compare, so the 50% rule does not gate Compact.
   const canCompact =
+    acpCompactSupported &&
     (contextEstimate.percent === null || contextAtCompactThreshold(contextEstimate)) &&
     Boolean(targetSessionOrAgent) &&
     !compacting &&
@@ -2178,7 +2416,12 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     !decommissioning &&
     !submitting;
   const canClear =
-    Boolean(targetSessionOrAgent) && !clearing && !decommissioning && !compacting && !submitting;
+    acpResetSupported &&
+    Boolean(targetSessionOrAgent) &&
+    !clearing &&
+    !decommissioning &&
+    !compacting &&
+    !submitting;
   const canDecommission =
     Boolean(targetSessionOrAgent) && !decommissioning && !clearing && !compacting && !submitting;
   const canInterrupt =
@@ -2261,12 +2504,14 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     }
     return availableSlashCommands.filter((cmd) => {
       const cleanName = cmd.name.replace(/^\/+/, "").toLowerCase();
+      if (!acpCompactSupported && cleanName === "compact") return false;
+      if (!acpResetSupported && cleanName === "clear") return false;
       return (
         cleanName.startsWith(slashQuery) ||
         cleanName.includes(slashQuery)
       );
     });
-  }, [availableSlashCommands, slashQuery]);
+  }, [availableSlashCommands, slashQuery, acpCompactSupported, acpResetSupported]);
 
   const showSlashMenu =
     slashQuery !== null && !slashMenuDismissed && matchingSlashCommands.length > 0;
@@ -2753,6 +2998,81 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       if (teardownOwner && sameTranscriptOwner(teardownOwner, ownerRef.current)) resetPendingRef.current = false;
       setDecommissioning(false);
     }
+  };
+
+  const handleRespondAcpPermission = async (
+    permissionId: string,
+    decision: AcpPermissionDecision,
+  ): Promise<AcpPermissionRespondResponse | void> => {
+    const targetId = sessionId ?? targetSessionOrAgent;
+    let res: AcpPermissionRespondResponse | void;
+    if (onRespondAcpPermission) {
+      res = await onRespondAcpPermission(permissionId, decision);
+    } else if (apiClient && targetId && typeof apiClient.respondSessionPermission === "function") {
+      res = await apiClient.respondSessionPermission(targetId, permissionId, decision);
+    } else {
+      throw new Error("No ACP session route is configured to respond to permissions.");
+    }
+    if (res && res.outcome) {
+      setLiveAcpState((prev) => {
+        if (prev.sessionId !== (sessionId ?? null)) return prev;
+        const base = prev.permissions ?? acpPendingPermissions ?? [];
+        const nextPermissions =
+          res.outcome === "outcome_unknown"
+            ? base
+            : base.filter((item) => item.request.request_id !== permissionId);
+        return {
+          ...prev,
+          permissions: nextPermissions,
+          lastOutcome: {
+            permissionId: res.permission_id || permissionId,
+            outcome: res.outcome,
+            detail: res.detail ?? null,
+          },
+        };
+      });
+    }
+    return res;
+  };
+
+  const handleSetAcpModel = async (
+    body: AcpSetModelRequest,
+  ): Promise<AcpConfigMutationResponse | void> => {
+    const targetId = sessionId ?? targetSessionOrAgent;
+    let res: AcpConfigMutationResponse | void;
+    if (onSetAcpModel) {
+      res = await onSetAcpModel(body);
+    } else if (apiClient && targetId && typeof apiClient.setAcpSessionModel === "function") {
+      res = await apiClient.setAcpSessionModel(targetId, body);
+    } else {
+      throw new Error("No ACP session route is configured to update model or thought level.");
+    }
+    if (res && res.config) {
+      setLiveAcpState((prev) =>
+        prev.sessionId === (sessionId ?? null) ? { ...prev, config: res.config } : prev,
+      );
+    }
+    return res;
+  };
+
+  const handleSetAcpMode = async (
+    body: AcpSetModeRequest,
+  ): Promise<AcpConfigMutationResponse | void> => {
+    const targetId = sessionId ?? targetSessionOrAgent;
+    let res: AcpConfigMutationResponse | void;
+    if (onSetAcpMode) {
+      res = await onSetAcpMode(body);
+    } else if (apiClient && targetId && typeof apiClient.setAcpSessionMode === "function") {
+      res = await apiClient.setAcpSessionMode(targetId, body);
+    } else {
+      throw new Error("No ACP session route is configured to update execution mode.");
+    }
+    if (res && res.config) {
+      setLiveAcpState((prev) =>
+        prev.sessionId === (sessionId ?? null) ? { ...prev, config: res.config } : prev,
+      );
+    }
+    return res;
   };
 
   const handleCompactContext = async () => {
@@ -3720,6 +4040,27 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           >
             {activityLabel}
           </span>
+          {isAcpSession && (
+            <span
+              className="fd-badge fd-mono"
+              data-testid="session-acp-transport-badge"
+              title="Experimental ACP (stdio) session transport — not production-admitted"
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                padding: "2px 8px",
+                whiteSpace: "nowrap",
+                flexShrink: 0,
+                fontSize: "10px",
+                backgroundColor: "rgba(245, 158, 11, 0.16)",
+                borderColor: "rgba(245, 158, 11, 0.45)",
+                color: "#FBBF24",
+                fontWeight: 600,
+              }}
+            >
+              ACP Experimental
+            </span>
+          )}
           {showQuotaBadge && effectiveQuotaUsage && quotaExhausted && (
             <button
               type="button"
@@ -4351,6 +4692,27 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         </div>
       )}
 
+      {isAcpSession && (
+        <AcpLiveControlsBar
+          config={effectiveAcpConfig}
+          operationSupport={effectiveAcpOperationSupport}
+          usage={effectiveAcpUsage}
+          authority={authority}
+          onSetModel={handleSetAcpModel}
+          onSetMode={handleSetAcpMode}
+          testIdPrefix="acp"
+        />
+      )}
+
+      {(isAcpSession || effectiveAcpPermissions.length > 0 || effectiveAcpLastOutcome !== null) && (
+        <AcpPermissionBanner
+          permissions={effectiveAcpPermissions}
+          authority={authority}
+          lastOutcome={effectiveAcpLastOutcome}
+          onRespond={handleRespondAcpPermission}
+        />
+      )}
+
       {/* Record #103: Live Permission-Prompt Interception & Remote Approval Banner */}
       {(() => {
         // Transcript text is not a permission channel. Only explicit structured
@@ -4961,6 +5323,39 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                     >
                       #{idx + 1}
                     </span>
+                    {(item.source === "wire" || item.source === "operator") && (
+                      <span
+                        className="fd-badge fd-mono"
+                        data-testid={`queued-prompt-source-${item.id}`}
+                        data-source={item.source}
+                        style={{
+                          fontSize: "10px",
+                          padding: "1px 6px",
+                          backgroundColor:
+                            item.source === "wire"
+                              ? "rgba(59, 130, 246, 0.16)"
+                              : "rgba(148, 163, 184, 0.14)",
+                          color: item.source === "wire" ? "#93C5FD" : "var(--text-secondary)",
+                        }}
+                      >
+                        {item.source === "wire" ? "Wire" : "Operator"}
+                      </span>
+                    )}
+                    {item.delivery_state === "unconfirmed" && (
+                      <span
+                        className="fd-badge fd-mono"
+                        data-testid={`queued-prompt-unconfirmed-${item.id}`}
+                        style={{
+                          fontSize: "10px",
+                          padding: "1px 6px",
+                          backgroundColor: "rgba(245, 158, 11, 0.16)",
+                          borderColor: "rgba(245, 158, 11, 0.45)",
+                          color: "#FBBF24",
+                        }}
+                      >
+                        Unconfirmed · no auto-retry
+                      </span>
+                    )}
                     {isEditing ? (
                       <>
                         <input
@@ -5787,6 +6182,14 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         returnToSettingsLabel={returnToSettingsLabel}
         onReturnToSettings={onReturnToSettings}
         authority={authority}
+        sessionProtocol={sessionProtocol}
+        acpConfig={effectiveAcpConfig}
+        acpOperationSupport={effectiveAcpOperationSupport}
+        acpUsage={effectiveAcpUsage}
+        onSetAcpModel={handleSetAcpModel}
+        onSetAcpMode={handleSetAcpMode}
+        compactDisabledTooltip={acpCompactDisabledTooltip}
+        clearDisabledTooltip={acpResetDisabledTooltip}
       />
     </section>
   );

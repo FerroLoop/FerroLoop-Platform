@@ -752,6 +752,7 @@ export const App: React.FC<AppProps> = ({
   const [helpTopic, setHelpTopic] = useState<HelpTopicId>("chat");
   const [spinUpModalOpen, setSpinUpModalOpen] = useState<boolean>(false);
   const [spinUpInitialProject, setSpinUpInitialProject] = useState<Pick<ProjectSummary, "slug"> | null>(null);
+  const [acpOptIn, setAcpOptIn] = useState<boolean>(false);
   const [agentSettingsOpen, setAgentSettingsOpen] = useState<boolean>(false);
   const [nodes, setNodes] = useState<EnrolledNode[]>([]);
   const [wsConnected, setWsConnected] = useState<boolean>(false);
@@ -2078,6 +2079,9 @@ export const App: React.FC<AppProps> = ({
       if (settingsRes?.timezone) {
         setActiveTimeZone(settingsRes.timezone);
       }
+      if (typeof settingsRes?.acp_opt_in === "boolean") {
+        setAcpOptIn(settingsRes.acp_opt_in);
+      }
 
       if (nodesRes) {
         setNodes(nodesRes);
@@ -2442,6 +2446,9 @@ export const App: React.FC<AppProps> = ({
         }
         if (updated.timezone) {
           setActiveTimeZone(updated.timezone);
+        }
+        if (typeof updated.acp_opt_in === "boolean") {
+          setAcpOptIn(updated.acp_opt_in);
         }
       }
     });
@@ -4096,6 +4103,24 @@ export const App: React.FC<AppProps> = ({
         setHelpTopic(topic);
         setHelpDrawerOpen(true);
       }}
+      sessionProtocol={
+        activeSession?.session_protocol ??
+        activeRoute?.session_protocol ??
+        activeHostedSession?.session_protocol ??
+        null
+      }
+      acpConfig={activeSession?.acp_config ?? activeRoute?.acp_config ?? null}
+      acpOperationSupport={
+        activeSession?.acp_operation_support ??
+        activeRoute?.acp_operation_support ??
+        null
+      }
+      acpUsage={activeSession?.acp_usage ?? activeRoute?.acp_usage ?? null}
+      acpPendingPermissions={
+        activeSession?.acp_pending_permissions ??
+        activeRoute?.acp_pending_permissions
+      }
+      wsClient={wsClient}
       apiClient={apiClient}
     />
   );
@@ -4429,6 +4454,7 @@ export const App: React.FC<AppProps> = ({
           null
         }
         onSpinUp={handleSpinUpSession}
+        acpOptIn={acpOptIn}
         apiClient={apiClient}
       />
 
@@ -4506,6 +4532,9 @@ export const App: React.FC<AppProps> = ({
           }
           if (updated.timezone) {
             setActiveTimeZone(updated.timezone);
+          }
+          if (typeof updated.acp_opt_in === "boolean") {
+            setAcpOptIn(updated.acp_opt_in);
           }
         }}
         apiClient={apiClient}
