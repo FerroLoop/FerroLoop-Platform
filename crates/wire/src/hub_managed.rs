@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use fl_core::SessionProtocolKind;
-use fl_core::state::{StateConcern, StatePayload, StateScope};
+use fl_core::state::{StateConcern, StatePayload, StateScope, validate_slug};
 use fl_core::store::{StateStore, StoreError};
 
 use crate::identity::{
@@ -58,7 +58,10 @@ pub fn native_route_reserved(
         .into_iter()
         .filter(|vendor| *vendor != selected_vendor && *vendor == canonical_vendor_id(vendor));
     for vendor in std::iter::once(selected_vendor).chain(other_vendors) {
-        let slug = format!("hosted-session-{vendor}-{persona}");
+        // A long persona or a generic CLI vendor can yield a key no state row can use.
+        let Ok(slug) = validate_slug(&format!("hosted-session-{vendor}-{persona}")) else {
+            continue;
+        };
         let Some(row) =
             store.get_state_by_key(&StateScope::Workspace, StateConcern::Runtime, &slug)?
         else {
@@ -294,4 +297,58 @@ fn write_frame(mut stream: &UnixStream, value: &impl Serialize, limit: usize) ->
         bytes = &bytes[written..];
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use fl_core::MemStore;
+    use fl_core::at::At;
+    use fl_core::state::{MergeMode, RuntimeEntry, SensitivityPatch, UpsertStateArgs};
+
+    use super::*;
+
+    #[test]
+    fn native_reservation_accepts_a_valid_persona_with_unrepresentable_hosted_keys() {
+        let store = MemStore::default();
+        let persona = "p".repeat(40);
+        let route = VendorRoute::codex("native-thread".into(), None);
+
+        assert_eq!(
+            normalize_persona(&persona).as_deref(),
+            Some(persona.as_str())
+        );
+        assert!(!native_route_reserved(&store, &persona, &route).unwrap());
+    }
+
+    #[test]
+    fn native_reservation_checks_valid_alternates_for_a_non_slug_host_cli_vendor() {
+        let store = MemStore::default();
+        let route = VendorRoute::HostCli {
+            vendor: "third.party/cli".into(),
+            session_id: "native-session".into(),
+            cwd: None,
+            tmux_target: None,
+            tmux_pane: None,
+        };
+
+        assert!(!native_route_reserved(&store, "ada", &route).unwrap());
+        store
+            .upsert_state(UpsertStateArgs {
+                scope: StateScope::Workspace,
+                slug: "hosted-session-claude-ada".into(),
+                sensitivity: SensitivityPatch::Inherit,
+                payload: StatePayload::Runtime(RuntimeEntry {
+                    value: serde_json::json!({
+                        "session_id": "claude:ada",
+                        "session_protocol": "acp_v1_stdio",
+                        "status": "running",
+                    }),
+                    merge_mode: MergeMode::LastWriter,
+                }),
+                at: At::from_unix_millis(10),
+                by: "fixture".into(),
+            })
+            .unwrap();
+        assert!(native_route_reserved(&store, "ada", &route).unwrap());
+    }
 }
