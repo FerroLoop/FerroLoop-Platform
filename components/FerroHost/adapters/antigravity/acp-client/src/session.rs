@@ -51,6 +51,7 @@ const MAX_PENDING_CONFIG_RPCS: usize = 64;
 const MAX_PRE_BIND_UPDATES: usize = 1024;
 pub(crate) const MAX_RETAINED_COMPLETED_PERMISSION_TURNS: usize = 64;
 const MAX_PERMISSIONS_PER_TURN: usize = 4096;
+pub(crate) const MAX_SEEN_PUBLIC_PERMISSION_KEYS: usize = 4096;
 
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -675,6 +676,7 @@ pub(crate) struct SessionState {
     pub(crate) unresolved_permission_scopes: HashMap<RpcId, PermissionTurnScope>,
     pub(crate) seen_turn_permission_ids: BTreeMap<PermissionTurnScope, BTreeSet<String>>,
     pub(crate) seen_turn_permission_order: VecDeque<PermissionTurnScope>,
+    pub(crate) seen_public_permission_keys: BTreeSet<(String, String)>,
     pub(crate) turn_cancelled_seq: u64,
     pub(crate) cancel_in_progress: usize,
     pub(crate) active_prompt_saw_evidence: bool,
@@ -725,6 +727,7 @@ impl SessionState {
             unresolved_permission_scopes: HashMap::new(),
             seen_turn_permission_ids: BTreeMap::new(),
             seen_turn_permission_order: VecDeque::new(),
+            seen_public_permission_keys: BTreeSet::new(),
             turn_cancelled_seq: 0,
             cancel_in_progress: 0,
             active_prompt_saw_evidence: false,
@@ -2453,6 +2456,19 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                 ));
                 return;
             }
+            let public_key = (turn_id.clone(), request_id_str.clone());
+            if state.seen_public_permission_keys.contains(&public_key) {
+                state.latch_protocol_integrity_fence(format!(
+                    "duplicate public session/request_permission key ({turn_id}, {request_id_str}) on bound session"
+                ));
+                return;
+            }
+            if state.seen_public_permission_keys.len() >= MAX_SEEN_PUBLIC_PERMISSION_KEYS {
+                state.latch_protocol_integrity_fence(format!(
+                    "per-binding public session/request_permission key capacity ({MAX_SEEN_PUBLIC_PERMISSION_KEYS}) exhausted without silent eviction"
+                ));
+                return;
+            }
             if state
                 .seen_turn_permission_ids
                 .get(&turn_scope)
@@ -2491,6 +2507,7 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                     .unresolved_permission_scopes
                     .insert(id.clone(), turn_scope.clone());
                 state.record_seen_turn_permission(turn_scope.clone(), request_id_str.clone());
+                state.seen_public_permission_keys.insert(public_key);
                 if has_active_prompt {
                     state.active_prompt_saw_evidence = true;
                 }
@@ -3615,7 +3632,7 @@ impl AcpSession {
             {
                 return Some(first.contract_request.clone());
             }
-            if !self.conn.is_alive(&guard) {
+            if !self.conn.is_alive(&guard) || guard.protocol_integrity_fence {
                 return None;
             }
             let now = Instant::now();

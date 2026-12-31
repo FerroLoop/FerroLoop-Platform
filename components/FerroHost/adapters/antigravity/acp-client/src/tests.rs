@@ -29,7 +29,8 @@ use crate::fake_server::{
 };
 use crate::process::{AcpLaunchConfig, test_abs_path};
 use crate::session::{
-    AcpResumeMode, AcpSession, MAX_RETAINED_COMPLETED_PERMISSION_TURNS, PermissionTurnScope,
+    AcpResumeMode, AcpSession, MAX_RETAINED_COMPLETED_PERMISSION_TURNS,
+    MAX_SEEN_PUBLIC_PERMISSION_KEYS, PermissionTurnScope,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(2);
@@ -9102,4 +9103,529 @@ fn uncapped_live_tool_call_fallback_permissions_latch_fence_at_scope_limit() {
 
     drop(session);
     server.join();
+}
+
+#[test]
+fn duplicate_public_permission_tuple_across_distinct_scopes_latches_fence_and_blocks_stale() {
+    exercise_public_permission_tuple_across_distinct_scopes("turn-T");
+}
+
+#[test]
+fn distinct_turn_permission_tuple_across_distinct_scopes_is_admitted_and_blocks_stale() {
+    exercise_public_permission_tuple_across_distinct_scopes("turn-U");
+}
+
+fn exercise_public_permission_tuple_across_distinct_scopes(next: &str) {
+    let (sent, received) = std::sync::mpsc::channel();
+    let (transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let a = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "user_message_chunk",
+                "messageId": "turn-T",
+                "content": {"type": "text", "text": "work"}
+            }),
+            None,
+        );
+        s.send_permission_request(
+            json!("perm-1"),
+            TEST_SESSION_ID,
+            "tool-A",
+            standard_permission_options(),
+        );
+        s.expect_method("session/cancel");
+        let cancel = s.read_frame().unwrap();
+        assert_eq!(cancel["id"], "perm-1");
+        assert_eq!(cancel["result"]["outcome"]["outcome"], "cancelled");
+        s.send_result(&a["id"], json!({"stopReason": "cancelled"}));
+
+        let b = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "bg",
+                "title": "background command",
+                "status": "pending"
+            }),
+            None,
+        );
+        s.send_result(&b["id"], json!({"stopReason": "end_turn"}));
+        s.send_permission_request(
+            json!("perm-1"),
+            TEST_SESSION_ID,
+            "tool-B",
+            standard_permission_options(),
+        );
+        if let Some(frame) = s.read_frame() {
+            sent.send(frame).unwrap();
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tool-B",
+                    "status": "completed"
+                }),
+                None,
+            );
+        }
+        while s.read_frame().is_some() {}
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let binding = session.binding().clone();
+    let h = session
+        .start_turn(TurnRequest::new(&binding, "request-A").unwrap(), "work")
+        .unwrap();
+    let a = session.wait_for_pending_permission(TIMEOUT).unwrap();
+    assert_eq!(a.turn_id, "turn-T");
+    assert_eq!(
+        session.pending_interactive_permissions()[0].tool_call_id,
+        "tool-A"
+    );
+    let stale = PendingPermission::new(a.clone())
+        .unwrap()
+        .decide(&a, PermissionDecision::AllowOnce)
+        .unwrap();
+    let _ = session.interrupt(&binding, "turn-T", TIMEOUT);
+    let _ = session.wait_for_turn(&h, TIMEOUT);
+    assert_eq!(
+        session.observe(&binding, TIMEOUT),
+        Ok(AdapterReadiness::ReadyIdle)
+    );
+
+    let h2 = session
+        .start_turn(TurnRequest::new(&binding, next).unwrap(), "next")
+        .unwrap();
+    assert!(session.wait_for_turn(&h2, TIMEOUT).is_accepted());
+
+    let b = session.wait_for_pending_permission(TIMEOUT);
+    if next == "turn-T" {
+        assert!(
+            b.is_none(),
+            "duplicate public (binding, turn-T, perm-1) must be refused: {b:?}"
+        );
+        assert!(session.pending_permissions().is_empty());
+        assert!(session.pending_acp_permissions().is_empty());
+        {
+            let (lock, _) = &*session.conn.state;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(guard.protocol_integrity_fence);
+            assert!(
+                guard.protocol_integrity_reason.as_deref().is_some_and(|r| {
+                    r.contains("duplicate public") && r.contains("turn-T") && r.contains("perm-1")
+                }),
+                "expected duplicate public key diagnostic naming (turn-T, perm-1), got {:?}",
+                guard.protocol_integrity_reason
+            );
+            assert!(guard.tracked_permissions.is_empty());
+            assert!(
+                guard
+                    .tracker
+                    .as_ref()
+                    .expect("tracker")
+                    .pending_permissions()
+                    .is_empty()
+            );
+        }
+    } else {
+        let admitted = b.expect("distinct turn-U permission must be admitted");
+        assert_eq!(admitted.turn_id, "turn-U");
+        assert_ne!(admitted, a);
+        assert_eq!(
+            session.pending_interactive_permissions()[0].tool_call_id,
+            "tool-B"
+        );
+        {
+            let (lock, _) = &*session.conn.state;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!guard.protocol_integrity_fence);
+        }
+    }
+
+    let result = session.respond(stale, TIMEOUT);
+    drop(session);
+    server.join();
+    let sent_frame = received.try_recv().ok();
+    assert!(
+        matches!(result, TurnDeliveryOutcome::Rejected { .. }),
+        "stale permission response must be Rejected, got {result:?}"
+    );
+    assert!(
+        sent_frame.is_none(),
+        "stale permission response must not write any wire frame, got {sent_frame:?}"
+    );
+}
+
+#[test]
+fn public_permission_key_from_turn_0_remains_rejected_after_65_completed_turns() {
+    let rollover_turns = MAX_RETAINED_COMPLETED_PERMISSION_TURNS + 1;
+    let (unexpected_tx, unexpected_rx) = std::sync::mpsc::channel();
+    let (transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        for t in 0..=rollover_turns {
+            let prompt = s.expect_method("session/prompt");
+            let perm_id = format!("perm-r-{t}");
+            let tool_id = format!("tool-r-{t}");
+            s.send_permission_request(
+                json!(perm_id),
+                TEST_SESSION_ID,
+                &tool_id,
+                standard_permission_options(),
+            );
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": tool_id,
+                    "status": "completed"
+                }),
+                None,
+            );
+            s.send_result(&prompt["id"], json!({"stopReason": "end_turn"}));
+        }
+
+        // Turn 66 replays Turn 0's public key ("turn-r-0", "perm-r-0") after
+        // `seen_turn_permission_ids` has already rolled over at 64 turns.
+        let replay_prompt = s.expect_method("session/prompt");
+        s.send_permission_request(
+            json!("perm-r-0"),
+            TEST_SESSION_ID,
+            "tool-replay-0",
+            standard_permission_options(),
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 700,
+                "size": 1000
+            }),
+            None,
+        );
+        s.send_result(&replay_prompt["id"], json!({"stopReason": "end_turn"}));
+        if let Some(frame) = s.read_frame() {
+            let _ = unexpected_tx.send(frame);
+        }
+        while s.read_frame().is_some() {}
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let binding = session.binding().clone();
+
+    for t in 0..=rollover_turns {
+        let req_id = format!("turn-r-{t}");
+        let h = session
+            .start_turn(TurnRequest::new(&binding, &req_id).unwrap(), "work")
+            .unwrap();
+        assert!(session.wait_for_turn(&h, TIMEOUT).is_accepted());
+    }
+
+    {
+        let (lock, _) = &*session.conn.state;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!guard.protocol_integrity_fence);
+        assert_eq!(
+            guard.seen_turn_permission_ids.len(),
+            MAX_RETAINED_COMPLETED_PERMISSION_TURNS
+        );
+        assert!(
+            !guard
+                .seen_turn_permission_ids
+                .contains_key(&PermissionTurnScope::Prompt("turn-r-0".to_owned())),
+            "seen_turn_permission_ids must have rolled over past turn-r-0"
+        );
+        assert_eq!(guard.seen_public_permission_keys.len(), rollover_turns + 1);
+        assert!(
+            guard
+                .seen_public_permission_keys
+                .contains(&("turn-r-0".to_owned(), "perm-r-0".to_owned()))
+        );
+    }
+
+    // Reusing Turn 0's public key ("turn-r-0", "perm-r-0") MUST still be rejected.
+    let replay = session
+        .start_turn(TurnRequest::new(&binding, "turn-r-0").unwrap(), "replay")
+        .unwrap();
+    assert!(session.wait_for_pending_permission(TIMEOUT).is_none());
+    assert!(session.wait_for_turn(&replay, TIMEOUT).is_accepted());
+
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while session.usage_snapshot().and_then(|u| u.used_tokens) != Some(700) {
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    assert!(session.pending_permissions().is_empty());
+    assert!(session.pending_acp_permissions().is_empty());
+    {
+        let (lock, _) = &*session.conn.state;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(guard.protocol_integrity_fence);
+        assert!(
+            guard.protocol_integrity_reason.as_deref().is_some_and(|r| {
+                r.contains("duplicate public") && r.contains("turn-r-0") && r.contains("perm-r-0")
+            }),
+            "expected duplicate public key diagnostic for turn-r-0/perm-r-0, got {:?}",
+            guard.protocol_integrity_reason
+        );
+        assert!(guard.tracked_permissions.is_empty());
+        assert!(
+            guard
+                .tracker
+                .as_ref()
+                .expect("tracker")
+                .pending_permissions()
+                .is_empty()
+        );
+    }
+
+    drop(session);
+    server.join();
+    assert!(
+        unexpected_rx.try_recv().is_err(),
+        "rejected replay permission must not produce any wire write"
+    );
+}
+
+#[test]
+fn per_binding_public_permission_key_capacity_enforces_exact_4096_boundary_across_turns() {
+    // 65 turns * 63 permissions = 4095 keys (> 64 turns so seen_turn_permission_ids rolls over),
+    // Turn 65 admits and answers key #4096 cleanly, and Turn 66 refuses key #4097 without eviction.
+    const BULK_TURNS: usize = 65;
+    const PERMS_PER_BULK_TURN: usize = 63;
+    assert_eq!(
+        BULK_TURNS * PERMS_PER_BULK_TURN + 1,
+        MAX_SEEN_PUBLIC_PERMISSION_KEYS
+    );
+
+    let (unexpected_tx, unexpected_rx) = std::sync::mpsc::channel();
+    let (transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        for t in 0..BULK_TURNS {
+            let prompt = s.expect_method("session/prompt");
+            for i in 0..PERMS_PER_BULK_TURN {
+                let perm_id = format!("p-{t}-{i}");
+                let tool_id = format!("tc-{t}-{i}");
+                s.send_permission_request(
+                    json!(perm_id),
+                    TEST_SESSION_ID,
+                    &tool_id,
+                    standard_permission_options(),
+                );
+                s.send_update(
+                    TEST_SESSION_ID,
+                    json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": tool_id,
+                        "status": "completed"
+                    }),
+                    None,
+                );
+            }
+            s.send_result(&prompt["id"], json!({"stopReason": "end_turn"}));
+        }
+
+        // Turn 65: key #4096 MUST be admitted AND answerable with Accepted.
+        let p4096 = s.expect_method("session/prompt");
+        s.send_permission_request(
+            json!("perm-4096"),
+            TEST_SESSION_ID,
+            "tool-4096",
+            standard_permission_options(),
+        );
+        let reply_4096 = s.read_frame().expect("client response for perm-4096");
+        assert_eq!(reply_4096["id"], "perm-4096");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-4096",
+                "status": "completed"
+            }),
+            None,
+        );
+        s.send_result(&p4096["id"], json!({"stopReason": "end_turn"}));
+
+        // Turn 66: key #4097 MUST be refused before mutating tracker/tracked_permissions.
+        let p4097 = s.expect_method("session/prompt");
+        s.send_permission_request(
+            json!("perm-4097"),
+            TEST_SESSION_ID,
+            "tool-4097",
+            standard_permission_options(),
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 4097,
+                "size": 8192
+            }),
+            None,
+        );
+        s.send_result(&p4097["id"], json!({"stopReason": "end_turn"}));
+
+        if let Some(frame) = s.read_frame() {
+            let _ = unexpected_tx.send(frame);
+        }
+        while s.read_frame().is_some() {}
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let binding = session.binding().clone();
+
+    for t in 0..BULK_TURNS {
+        let req_id = format!("cap-turn-{t}");
+        let h = session
+            .start_turn(TurnRequest::new(&binding, &req_id).unwrap(), "batch")
+            .unwrap();
+        assert!(session.wait_for_turn(&h, TIMEOUT).is_accepted());
+    }
+
+    // Turn 65 admits key #4096 and confirms answering it.
+    let h4096 = session
+        .start_turn(TurnRequest::new(&binding, "cap-turn-65").unwrap(), "4096th")
+        .unwrap();
+    let req_4096 = session
+        .wait_for_pending_permission(TIMEOUT)
+        .expect("4096th unique public key must be admitted");
+    assert_eq!(req_4096.turn_id, "cap-turn-65");
+    assert_eq!(req_4096.request_id, "perm-4096");
+    {
+        let (lock, _) = &*session.conn.state;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!guard.protocol_integrity_fence);
+        assert_eq!(
+            guard.seen_public_permission_keys.len(),
+            MAX_SEEN_PUBLIC_PERMISSION_KEYS
+        );
+        assert_eq!(
+            guard.seen_turn_permission_ids.len(),
+            MAX_RETAINED_COMPLETED_PERMISSION_TURNS
+        );
+        assert!(
+            !guard
+                .seen_turn_permission_ids
+                .contains_key(&PermissionTurnScope::Prompt("cap-turn-0".to_owned()))
+        );
+        assert!(
+            guard
+                .seen_public_permission_keys
+                .contains(&("cap-turn-0".to_owned(), "p-0-0".to_owned()))
+        );
+    }
+    let resp_4096 = PendingPermission::new(req_4096.clone())
+        .unwrap()
+        .decide(&req_4096, PermissionDecision::AllowOnce)
+        .unwrap();
+    assert!(
+        session.respond(resp_4096, TIMEOUT).is_accepted(),
+        "4096th permission must be answerable with Accepted"
+    );
+    assert!(session.wait_for_turn(&h4096, TIMEOUT).is_accepted());
+    {
+        let (lock, _) = &*session.conn.state;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!guard.protocol_integrity_fence);
+        assert_eq!(
+            guard.seen_public_permission_keys.len(),
+            MAX_SEEN_PUBLIC_PERMISSION_KEYS
+        );
+    }
+
+    // Turn 66 sends key #4097 -> refused cleanly, protocol_integrity_fence latched, zero eviction.
+    let h4097 = session
+        .start_turn(TurnRequest::new(&binding, "cap-turn-66").unwrap(), "4097th")
+        .unwrap();
+    assert!(
+        session.wait_for_pending_permission(TIMEOUT).is_none(),
+        "4097th permission must be refused promptly"
+    );
+    assert!(session.wait_for_turn(&h4097, TIMEOUT).is_accepted());
+
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while session.usage_snapshot().and_then(|u| u.used_tokens) != Some(4097) {
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    assert!(session.pending_permissions().is_empty());
+    assert!(session.pending_acp_permissions().is_empty());
+    assert_eq!(
+        session.observe(&binding, TIMEOUT),
+        Ok(AdapterReadiness::Unknown)
+    );
+    {
+        let (lock, _) = &*session.conn.state;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(guard.protocol_integrity_fence);
+        assert!(
+            guard
+                .protocol_integrity_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("4096")),
+            "expected exhaustion diagnostic mentioning 4096, got {:?}",
+            guard.protocol_integrity_reason
+        );
+        assert!(guard.tracked_permissions.is_empty());
+        assert!(
+            guard
+                .tracker
+                .as_ref()
+                .expect("tracker")
+                .pending_permissions()
+                .is_empty()
+        );
+        assert_eq!(
+            guard.seen_public_permission_keys.len(),
+            MAX_SEEN_PUBLIC_PERMISSION_KEYS
+        );
+        assert!(
+            !guard
+                .seen_public_permission_keys
+                .contains(&("cap-turn-66".to_owned(), "perm-4097".to_owned()))
+        );
+        assert!(
+            guard
+                .seen_public_permission_keys
+                .contains(&("cap-turn-0".to_owned(), "p-0-0".to_owned())),
+            "Turn 0 key must not be silently evicted at 4096 cap"
+        );
+    }
+
+    // Subsequent prompt must be rejected without auto-restart or silent fallback.
+    let follow_up = session.deliver(
+        TurnRequest::new(&binding, "cap-turn-67").unwrap(),
+        "after-cap",
+        TIMEOUT,
+    );
+    assert!(
+        matches!(
+            &follow_up,
+            TurnDeliveryOutcome::Rejected { reason }
+                if reason.contains("protocol integrity") && reason.contains("4096")
+        ),
+        "follow-up turn after 4096 cap must be Rejected, got {follow_up:?}"
+    );
+
+    drop(session);
+    server.join();
+    assert!(
+        unexpected_rx.try_recv().is_err(),
+        "refused 4097th permission must not write any wire frame"
+    );
 }

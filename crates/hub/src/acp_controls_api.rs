@@ -32,7 +32,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::HubState;
-use crate::acp_sessions::{AcpPermissionResponseOutcome, BeginPermissionResponse};
+use crate::acp_sessions::{AcpPermissionResponseOutcome, BeginPermissionResponse, EnsureAnnounced};
 use crate::api::{HttpRequest, HttpResponse, percent_decode};
 use crate::auth::HubAuthority;
 use crate::ws::{
@@ -561,6 +561,27 @@ fn handle_post_permission_respond<L: AcpDriverLookup + ?Sized>(
                     }),
                 ));
             }
+            BeginPermissionResponse::InterruptInProgress => {
+                let still_pending = driver.pending_permissions().iter().any(|p| p == &matched);
+                if !still_pending {
+                    state.reconcile_interrupted_absent_permission(&canonical_id, &driver, matched);
+                    return Some(HttpResponse::json(
+                        200,
+                        json!({
+                            "session_id": canonical_id,
+                            "permission_id": permission_id,
+                            "outcome": AcpPermissionOutcome::CancelledOrExpired,
+                        }),
+                    ));
+                }
+                return Some(HttpResponse::json(
+                    409,
+                    json!({
+                        "error": "an interrupt is currently in progress for this session",
+                        "code": "interrupt_in_progress",
+                    }),
+                ));
+            }
             BeginPermissionResponse::InFlightConflict => {
                 return Some(HttpResponse::json(
                     409,
@@ -586,8 +607,42 @@ fn handle_post_permission_respond<L: AcpDriverLookup + ?Sized>(
             ));
         }
 
-        if !in_flight_guard.ensure_announced() {
-            return None;
+        match in_flight_guard.ensure_announced() {
+            EnsureAnnounced::Ready => {}
+            EnsureAnnounced::DriverUnavailable => return None,
+            EnsureAnnounced::InterruptedOrSuperseded => {
+                in_flight_guard.finish(AcpPermissionResponseOutcome::StaleNotDispatched);
+                return Some(HttpResponse::json(
+                    200,
+                    json!({
+                        "session_id": canonical_id,
+                        "permission_id": permission_id,
+                        "outcome": AcpPermissionOutcome::CancelledOrExpired,
+                    }),
+                ));
+            }
+            EnsureAnnounced::InterruptInProgress => {
+                let still_pending = driver.pending_permissions().iter().any(|p| p == &matched);
+                if !still_pending {
+                    in_flight_guard.finish(AcpPermissionResponseOutcome::StaleNotDispatched);
+                    return Some(HttpResponse::json(
+                        200,
+                        json!({
+                            "session_id": canonical_id,
+                            "permission_id": permission_id,
+                            "outcome": AcpPermissionOutcome::CancelledOrExpired,
+                        }),
+                    ));
+                }
+                in_flight_guard.finish(AcpPermissionResponseOutcome::StillPending);
+                return Some(HttpResponse::json(
+                    409,
+                    json!({
+                        "error": "an interrupt is currently in progress for this session",
+                        "code": "interrupt_in_progress",
+                    }),
+                ));
+            }
         }
 
         let (outcome, detail) = match driver.respond(response, ACP_CONTROL_TIMEOUT) {

@@ -46,6 +46,8 @@ struct LiveDriver {
     resolved_permissions: VecDeque<(u64, InteractivePendingPermission)>,
     evicted_resolved_through_epoch: u64,
     permission_state_epoch: u64,
+    interrupt_in_progress: usize,
+    interrupt_invalidated_through_epoch: u64,
     needs_permission_resync: bool,
     last_broadcast_usage: Option<InteractiveUsageSnapshot>,
     event_sync_lock: Arc<Mutex<()>>,
@@ -62,11 +64,28 @@ impl LiveDriver {
             resolved_permissions: VecDeque::new(),
             evicted_resolved_through_epoch: 0,
             permission_state_epoch: 0,
+            interrupt_in_progress: 0,
+            interrupt_invalidated_through_epoch: 0,
             needs_permission_resync: false,
             last_broadcast_usage: None,
             event_sync_lock: Arc::new(Mutex::new(())),
             control_mutation_lock: Arc::new(Mutex::new(())),
         }
+    }
+
+    fn announced_visible_snapshot(
+        &self,
+    ) -> (
+        Vec<InteractivePendingPermission>,
+        Option<InteractiveUsageSnapshot>,
+    ) {
+        let permissions = self
+            .announced_permissions
+            .values()
+            .filter(|announced| !announced.explicitly_resolved_unknown)
+            .map(|announced| announced.permission.clone())
+            .collect();
+        (permissions, self.last_broadcast_usage.clone())
     }
 
     fn bump_permission_epoch(&mut self) -> u64 {
@@ -119,7 +138,82 @@ pub(crate) enum BeginPermissionResponse {
     Claimed(Box<AcpInFlightPermissionGuard>),
     DriverUnavailable,
     AlreadyResolvedOrSuperseded,
+    InterruptInProgress,
     InFlightConflict,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EnsureAnnounced {
+    Ready,
+    InterruptedOrSuperseded,
+    InterruptInProgress,
+    DriverUnavailable,
+}
+
+/// RAII guard bracketing an active `driver.interrupt(...)` call on a live ACP driver.
+///
+/// While active (`interrupt_in_progress > 0`), concurrent permission claims, announcements, and
+/// event-sync polls defer publishing or acting on pre/during-interrupt observations without
+/// holding `acp_sessions.drivers` across blocking driver I/O. Dropping without explicitly
+/// finishing fails closed by invalidating all pre-interrupt observations.
+pub(crate) struct AcpInterruptGuard {
+    state: HubState,
+    session_id: String,
+    driver: Arc<dyn InteractiveSessionDriver>,
+    finished: bool,
+}
+
+impl AcpInterruptGuard {
+    fn complete_invalidating(&mut self) {
+        self.finished = true;
+        let mut drivers = self
+            .state
+            .acp_sessions
+            .drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = drivers.get_mut(&self.session_id)
+            && Arc::ptr_eq(&entry.driver, &self.driver)
+        {
+            entry.interrupt_in_progress = entry.interrupt_in_progress.saturating_sub(1);
+            let epoch = entry.bump_permission_epoch();
+            entry.interrupt_invalidated_through_epoch =
+                entry.interrupt_invalidated_through_epoch.max(epoch);
+            entry.needs_permission_resync = true;
+        }
+    }
+
+    /// Complete an `Accepted` or `OutcomeUnknown` interrupt, atomically ending
+    /// `interrupt_in_progress` and advancing `interrupt_invalidated_through_epoch` in the same
+    /// `acp_sessions.drivers` lock acquisition.
+    pub(crate) fn finish_invalidating(mut self) {
+        self.complete_invalidating();
+    }
+
+    /// Complete a definite `Rejected` interrupt, ending `interrupt_in_progress` without
+    /// invalidating pre-interrupt observations or still-pending permissions.
+    pub(crate) fn finish_rejected(mut self) {
+        self.finished = true;
+        let mut drivers = self
+            .state
+            .acp_sessions
+            .drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = drivers.get_mut(&self.session_id)
+            && Arc::ptr_eq(&entry.driver, &self.driver)
+        {
+            entry.interrupt_in_progress = entry.interrupt_in_progress.saturating_sub(1);
+        }
+    }
+}
+
+impl Drop for AcpInterruptGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.complete_invalidating();
+        }
+    }
 }
 
 /// RAII guard tracking an exclusively claimed in-flight `driver.respond(...)` call for a
@@ -131,14 +225,15 @@ pub(crate) struct AcpInFlightPermissionGuard {
     session_id: String,
     driver: Arc<dyn InteractiveSessionDriver>,
     permission: InteractivePendingPermission,
+    start_epoch: u64,
     finished: bool,
 }
 
 impl AcpInFlightPermissionGuard {
     /// Ensure this claimed permission incarnation has been announced to WS subscribers before
     /// dispatching `driver.respond(...)`, atomically verifying under `acp_sessions.drivers` that
-    /// the driver is still live and non-closing.
-    pub(crate) fn ensure_announced(&self) -> bool {
+    /// the driver is still live, non-closing, and not invalidated or blocked by an interrupt.
+    pub(crate) fn ensure_announced(&self) -> EnsureAnnounced {
         let perm_id = self.permission.request.request_id.clone();
         let mut drivers = self
             .state
@@ -147,10 +242,16 @@ impl AcpInFlightPermissionGuard {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let Some(entry) = drivers.get_mut(&self.session_id) else {
-            return false;
+            return EnsureAnnounced::DriverUnavailable;
         };
         if entry.closing || !Arc::ptr_eq(&entry.driver, &self.driver) {
-            return false;
+            return EnsureAnnounced::DriverUnavailable;
+        }
+        if entry.interrupt_invalidated_through_epoch > self.start_epoch {
+            return EnsureAnnounced::InterruptedOrSuperseded;
+        }
+        if entry.interrupt_in_progress > 0 {
+            return EnsureAnnounced::InterruptInProgress;
         }
         if !entry.announced_permissions.contains_key(&perm_id) {
             let epoch = entry.bump_permission_epoch();
@@ -168,7 +269,7 @@ impl AcpInFlightPermissionGuard {
                 self.permission.clone(),
             );
         }
-        true
+        EnsureAnnounced::Ready
     }
 
     pub(crate) fn finish(mut self, outcome: AcpPermissionResponseOutcome) {
@@ -244,7 +345,8 @@ impl AcpInFlightPermissionGuard {
                         crate::ws::AcpPermissionOutcome::OutcomeUnknown,
                     );
                 }
-                AcpPermissionResponseOutcome::CancelledOrExpired => {
+                AcpPermissionResponseOutcome::CancelledOrExpired
+                | AcpPermissionResponseOutcome::StaleNotDispatched => {
                     let matches_announced = entry
                         .announced_permissions
                         .get(&perm_id)
@@ -270,8 +372,7 @@ impl AcpInFlightPermissionGuard {
                         );
                     }
                 }
-                AcpPermissionResponseOutcome::StillPending
-                | AcpPermissionResponseOutcome::StaleNotDispatched => {}
+                AcpPermissionResponseOutcome::StillPending => {}
             }
             entry.needs_permission_resync = true;
             Arc::clone(&entry.event_sync_lock)
@@ -552,6 +653,31 @@ impl HubState {
         false
     }
 
+    /// Begin an interrupt boundary for the exact live, non-closing driver without holding
+    /// `acp_sessions.drivers` across the blocking `driver.interrupt(...)` call.
+    pub(crate) fn begin_acp_interrupt(
+        &self,
+        session_id: &str,
+        driver: &Arc<dyn InteractiveSessionDriver>,
+    ) -> Option<AcpInterruptGuard> {
+        let mut drivers = self
+            .acp_sessions
+            .drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = drivers.get_mut(session_id)?;
+        if entry.closing || !Arc::ptr_eq(&entry.driver, driver) {
+            return None;
+        }
+        entry.interrupt_in_progress += 1;
+        Some(AcpInterruptGuard {
+            state: self.clone(),
+            session_id: session_id.to_string(),
+            driver: Arc::clone(driver),
+            finished: false,
+        })
+    }
+
     /// Snapshot the current monotonic permission state epoch for the exact live, non-closing
     /// driver before reading `driver.pending_permissions()`.
     pub(crate) fn acp_permission_state_epoch(
@@ -587,10 +713,10 @@ impl HubState {
         if entry.closing || !Arc::ptr_eq(&entry.driver, driver) {
             return BeginPermissionResponse::DriverUnavailable;
         }
-        let perm_id = permission.request.request_id.clone();
-        if entry.in_flight_permissions.contains_key(&perm_id) {
-            return BeginPermissionResponse::InFlightConflict;
+        if entry.interrupt_invalidated_through_epoch > start_epoch {
+            return BeginPermissionResponse::AlreadyResolvedOrSuperseded;
         }
+        let perm_id = permission.request.request_id.clone();
         if entry.was_any_id_resolved_since(&perm_id, start_epoch) {
             return BeginPermissionResponse::AlreadyResolvedOrSuperseded;
         }
@@ -598,6 +724,12 @@ impl HubState {
             && announced.permission != permission
         {
             return BeginPermissionResponse::AlreadyResolvedOrSuperseded;
+        }
+        if entry.in_flight_permissions.contains_key(&perm_id) {
+            return BeginPermissionResponse::InFlightConflict;
+        }
+        if entry.interrupt_in_progress > 0 {
+            return BeginPermissionResponse::InterruptInProgress;
         }
         entry
             .in_flight_permissions
@@ -607,8 +739,65 @@ impl HubState {
             session_id: session_id.to_string(),
             driver: Arc::clone(driver),
             permission,
+            start_epoch,
             finished: false,
         }))
+    }
+
+    /// Reconcile a permission observed absent while an interrupt is in progress without claiming
+    /// `in_flight_permissions`: if not in-flight and not superseded by a newer announced
+    /// incarnation, record resolution history and remove+broadcast `cancelled_or_expired` only if
+    /// this exact incarnation was already announced and not explicitly marked `OutcomeUnknown`.
+    pub(crate) fn reconcile_interrupted_absent_permission(
+        &self,
+        session_id: &str,
+        driver: &Arc<dyn InteractiveSessionDriver>,
+        permission: InteractivePendingPermission,
+    ) {
+        let perm_id = permission.request.request_id.clone();
+        let mut drivers = self
+            .acp_sessions
+            .drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = drivers.get_mut(session_id) else {
+            return;
+        };
+        if entry.closing || !Arc::ptr_eq(&entry.driver, driver) {
+            return;
+        }
+        if entry.in_flight_permissions.contains_key(&perm_id) {
+            return;
+        }
+        if entry
+            .announced_permissions
+            .get(&perm_id)
+            .is_some_and(|announced| announced.permission != permission)
+        {
+            return;
+        }
+        let matches_announced = entry
+            .announced_permissions
+            .get(&perm_id)
+            .is_some_and(|announced| announced.permission == permission);
+        let should_broadcast = entry
+            .announced_permissions
+            .get(&perm_id)
+            .is_some_and(|announced| {
+                announced.permission == permission && !announced.explicitly_resolved_unknown
+            });
+        if matches_announced {
+            entry.announced_permissions.remove(&perm_id);
+        }
+        entry.record_resolved_permission(permission);
+        if should_broadcast {
+            crate::ws::broadcast_acp_permission_resolved(
+                self,
+                session_id,
+                &perm_id,
+                crate::ws::AcpPermissionOutcome::CancelledOrExpired,
+            );
+        }
     }
 
     /// Reconcile a permission ID that is already absent from `driver.pending_permissions()` during
@@ -764,6 +953,13 @@ impl HubState {
                     .unwrap_or_else(PoisonError::into_inner);
                 match drivers.get_mut(session_id) {
                     Some(entry) if !entry.closing && Arc::ptr_eq(&entry.driver, driver) => {
+                        if entry.interrupt_in_progress > 0 {
+                            entry.needs_permission_resync = true;
+                            let snapshot =
+                                first_result.unwrap_or_else(|| entry.announced_visible_snapshot());
+                            drop(sync_guard.take());
+                            return snapshot;
+                        }
                         entry.needs_permission_resync = false;
                         entry.permission_state_epoch
                     }
@@ -795,6 +991,15 @@ impl HubState {
             if entry.closing || !Arc::ptr_eq(&entry.driver, driver) {
                 drop(sync_guard.take());
                 return first_result.unwrap_or_else(|| (Vec::new(), None));
+            }
+            if entry.interrupt_in_progress > 0 {
+                entry.needs_permission_resync = true;
+                let snapshot = first_result.unwrap_or_else(|| entry.announced_visible_snapshot());
+                drop(sync_guard.take());
+                return snapshot;
+            }
+            if entry.interrupt_invalidated_through_epoch > start_epoch {
+                continue;
             }
 
             let current_ids: BTreeSet<&str> = pending
