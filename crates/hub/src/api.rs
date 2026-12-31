@@ -468,6 +468,9 @@ fn route_http_request(state: &HubState, req: &HttpRequest) -> HttpResponse {
     if let Some(resp) = crate::vendors_api::route(state, &authority, req) {
         return resp;
     }
+    if let Some(resp) = crate::acp_controls_api::route(state, &authority, req) {
+        return resp;
+    }
     if let Some(resp) = crate::permissions_api::route(req) {
         return resp;
     }

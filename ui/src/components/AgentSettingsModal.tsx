@@ -5,7 +5,20 @@ import { effectsRecord } from "../api/ruleSets";
 import { roleLabel, roleOptions, selectedRoleOptions, useRoles } from "../hooks/useRoles";
 import { useRuleSets } from "../hooks/useRuleSets";
 import { useVendorCatalog } from "../hooks/useVendors";
-import type { AreaRecord, HubAuthority, ProjectSummary, SessionQuotaUsage } from "../types/api";
+import type {
+  AcpConfigMutationResponse,
+  AcpSetModeRequest,
+  AcpSetModelRequest,
+  AreaRecord,
+  HubAuthority,
+  InteractiveOperationSupport,
+  InteractiveSessionConfig,
+  InteractiveUsageSnapshot,
+  ProjectSummary,
+  SessionProtocolKind,
+  SessionQuotaUsage,
+} from "../types/api";
+import { AcpLiveControlsBar } from "./AcpSessionControls";
 import { projectChoices } from "../hooks/useProjects";
 import {
   isLiveSessionStatus,
@@ -402,6 +415,18 @@ export interface AgentSettingsModalProps {
    * selector is absent unless `authority.tier` is `owner` (the hub refuses a peer anyway).
    */
   authority?: HubAuthority | null;
+  sessionProtocol?: SessionProtocolKind | null;
+  acpConfig?: InteractiveSessionConfig | null;
+  acpOperationSupport?: InteractiveOperationSupport | null;
+  acpUsage?: InteractiveUsageSnapshot | null;
+  onSetAcpModel?: (
+    body: AcpSetModelRequest,
+  ) => Promise<AcpConfigMutationResponse | void>;
+  onSetAcpMode?: (
+    body: AcpSetModeRequest,
+  ) => Promise<AcpConfigMutationResponse | void>;
+  compactDisabledTooltip?: string | null;
+  clearDisabledTooltip?: string | null;
 }
 
 /** What the last context window request answered; shown in the status line or the alert. */
@@ -526,7 +551,20 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
   onReturnToSettings,
   projects = [],
   authority = null,
+  sessionProtocol = null,
+  acpConfig = null,
+  acpOperationSupport = null,
+  acpUsage = null,
+  onSetAcpModel,
+  onSetAcpMode,
+  compactDisabledTooltip = null,
+  clearDisabledTooltip = null,
 }) => {
+  const isAcpSession = sessionProtocol === "acp_v1_stdio";
+  const effectiveCanCompact =
+    canCompact && (!isAcpSession || acpOperationSupport?.compact === "supported");
+  const effectiveCanClear =
+    canClear && (!isAcpSession || acpOperationSupport?.reset === "supported");
   const { pinnedAgents } = usePinnedState();
   const areaReferences = useMemo(() => areaReferenceIndex(projects, areas), [projects, areas]);
   const [activeTab, setActiveTab] = useState<AgentSettingsTabId>(initialTab);
@@ -1501,6 +1539,40 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
             </div>
 
             {/* Model & Thinking Level Selectors */}
+            {isAcpSession ? (
+              <div
+                data-testid="agent-settings-acp-section"
+                style={{ display: "flex", flexDirection: "column", gap: "8px" }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                  <span
+                    className="fd-badge fd-mono"
+                    data-testid="agent-settings-acp-badge"
+                    style={{
+                      fontSize: "10px",
+                      backgroundColor: "rgba(245, 158, 11, 0.16)",
+                      borderColor: "rgba(245, 158, 11, 0.45)",
+                      color: "#FBBF24",
+                    }}
+                  >
+                    ACP Experimental
+                  </span>
+                  <span style={{ fontSize: "11.5px", color: "var(--text-secondary)" }}>
+                    Live controls populated strictly from server-advertised ACP options.
+                  </span>
+                </div>
+                <AcpLiveControlsBar
+                  key={sessionId ?? ""}
+                  config={acpConfig}
+                  operationSupport={acpOperationSupport}
+                  usage={acpUsage}
+                  authority={authority}
+                  onSetModel={onSetAcpModel}
+                  onSetMode={onSetAcpMode}
+                  testIdPrefix="agent-settings-acp"
+                />
+              </div>
+            ) : (
             <div
               style={{
                 display: "grid",
@@ -1753,6 +1825,7 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
                 )}
               </div>
             </div>
+            )}
 
             {/* Context Meter & Execution Mode */}
             <div
@@ -3107,15 +3180,18 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
 
             <button
               type="button"
-              className={`fd-btn${canCompact ? " fd-btn-primary" : ""}`}
+              className={`fd-btn${effectiveCanCompact ? " fd-btn-primary" : ""}`}
               data-testid="compact-context-btn"
-              disabled={!canCompact}
+              disabled={!effectiveCanCompact}
               title={
-                contextEstimate.percent === null
-                  ? "Context window unknown \u2014 compact anyway"
-                  : contextAtCompactThreshold(contextEstimate)
-                    ? "Snapshot a FerroState checkpoint, then send /compact to the session"
-                    : "Available when context reaches 50%"
+                isAcpSession && acpOperationSupport?.compact !== "supported"
+                  ? (compactDisabledTooltip ??
+                    `Compact is ${acpOperationSupport?.compact ?? "unsupported"} on this experimental ACP transport`)
+                  : contextEstimate.percent === null
+                    ? "Context window unknown \u2014 compact anyway"
+                    : contextAtCompactThreshold(contextEstimate)
+                      ? "Snapshot a FerroState checkpoint, then send /compact to the session"
+                      : "Available when context reaches 50%"
               }
               onClick={onCompactContext}
             >
@@ -3126,8 +3202,13 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
               type="button"
               className="fd-btn"
               data-testid="open-clear-reforge-modal-btn"
-              disabled={!canClear}
-              title="Clear session context or reforge with registered agent identity"
+              disabled={!effectiveCanClear}
+              title={
+                isAcpSession && acpOperationSupport?.reset !== "supported"
+                  ? (clearDisabledTooltip ??
+                    `Reset / Clear is ${acpOperationSupport?.reset ?? "unsupported"} on this experimental ACP transport`)
+                  : "Clear session context or reforge with registered agent identity"
+              }
               onClick={() => {
                 onClose();
                 onOpenClearModal();

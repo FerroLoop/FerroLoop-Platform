@@ -10,6 +10,7 @@ interface Snapshot {
   queue: {
     id: string;
     session_id: string;
+    source?: "operator" | "wire" | string;
     intended_codex_thread_id?: string | null;
     state: "pending" | "sending" | "refused" | "unconfirmed";
     codex_thread_unavailable: "archived" | "unloaded" | null;
@@ -123,8 +124,12 @@ export function PromptQueueObservatory({ apiClient }: { apiClient: HubApiClient 
   const historicalCount = snapshot?.native_claim_refusals?.length ?? 0;
   const legacyCount = snapshot?.legacy_registration_refusals.length ?? 0;
   const queuedUnconfirmed = snapshot?.queue.filter(({ state }) => state === "unconfirmed") ?? [];
+  const totalUnconfirmed = queuedUnconfirmed.length + (snapshot?.unconfirmed_dispatches.length ?? 0);
   const ageUnknown = queuedUnconfirmed.filter(({ unconfirmed_age_ms }) => unconfirmed_age_ms === null).length
     + (snapshot?.unconfirmed_dispatches.filter(({ age_ms }) => age_ms === null).length ?? 0);
+  const operatorCount = snapshot?.queue.filter(({ source }) => source === "operator").length ?? 0;
+  const wireCount = snapshot?.queue.filter(({ source }) => source === "wire").length ?? 0;
+  const hasSourceBreakdown = operatorCount > 0 || wireCount > 0;
 
   return (
     <section aria-labelledby="prompt-queue-observatory-title" style={{ overflowWrap: "anywhere" }}>
@@ -135,8 +140,18 @@ export function PromptQueueObservatory({ apiClient }: { apiClient: HubApiClient 
             {snapshot.queue.filter(({ state }) => state === "pending").length} waiting ·{" "}
             {snapshot.queue.filter(({ state }) => state === "sending").length} sending ·{" "}
             {snapshot.queue.filter(({ state }) => state === "refused").length} refused ·{" "}
-            {queuedUnconfirmed.length + snapshot.unconfirmed_dispatches.length} unconfirmed
+            {totalUnconfirmed} unconfirmed
           </p>
+          {hasSourceBreakdown && (
+            <p data-testid="queue-observatory-sources">
+              Sources: {operatorCount} operator · {wireCount} wire
+            </p>
+          )}
+          {totalUnconfirmed > 0 && (
+            <p data-testid="queue-observatory-unconfirmed-note">
+              Unconfirmed items are held without automatic retry until verified.
+            </p>
+          )}
           <p>
             {archiveCount} recorded archive refusal{archiveCount === 1 ? "" : "s"}
             {ageUnknown > 0 && " · unconfirmed age unknown for " + ageUnknown}

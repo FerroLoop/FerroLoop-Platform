@@ -2,6 +2,7 @@
 //! (`HubAuthority::Owner` vs. `HubAuthority::Peer`), host session/worktree/architecture
 //! discovery, static `FerroDeck` serving, and `/api/v1/*` REST API (spec §2–§4).
 
+mod acp_controls_api;
 mod acp_queue;
 mod acp_sessions;
 mod agents;

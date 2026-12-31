@@ -29,6 +29,8 @@ import {
   FALLBACK_COLOUR_TOKEN,
   type ColourToken,
   type EffortOption,
+  type InteractiveOperationCapability,
+  type InteractiveOperationSupport,
   type ModelOption,
   type PermissionModeOption,
   type PermissionPosture,
@@ -178,6 +180,41 @@ export function normalizeColourToken(value: unknown): ColourToken {
     : FALLBACK_COLOUR_TOKEN;
 }
 
+const KNOWN_OPERATION_CAPABILITIES: readonly InteractiveOperationCapability[] = [
+  "supported",
+  "unsupported",
+  "unproven",
+];
+
+function parseOperationCapability(
+  c: Checker,
+  raw: unknown,
+  path: string,
+): InteractiveOperationCapability {
+  const value = c.id(raw, path);
+  if ((KNOWN_OPERATION_CAPABILITIES as readonly string[]).includes(value)) {
+    return value as InteractiveOperationCapability;
+  }
+  return "unproven";
+}
+
+function parseOperationSupport(
+  c: Checker,
+  raw: unknown,
+  path: string,
+): InteractiveOperationSupport | null {
+  if (raw === undefined || raw === null) return null;
+  const obj = c.object(raw, path);
+  return {
+    approvals: parseOperationCapability(c, obj.approvals, `${path}.approvals`),
+    interrupt: parseOperationCapability(c, obj.interrupt, `${path}.interrupt`),
+    reset: parseOperationCapability(c, obj.reset, `${path}.reset`),
+    compact: parseOperationCapability(c, obj.compact, `${path}.compact`),
+    thread_identity: parseOperationCapability(c, obj.thread_identity, `${path}.thread_identity`),
+    usage: parseOperationCapability(c, obj.usage, `${path}.usage`),
+  };
+}
+
 /** Parse `GET /api/v1/vendors`. Throws `MalformedVendorResponseError` on a malformed body. */
 export function parseVendorsResponse(raw: unknown): VendorsResponse {
   const c = new Checker("vendor list");
@@ -196,6 +233,26 @@ export function parseVendorsResponse(raw: unknown): VendorsResponse {
       ...(v.google_remote_control === undefined
         ? {}
         : { google_remote_control: c.flag(v.google_remote_control, `${at}.google_remote_control`) }),
+      ...(v.acp_supported === undefined
+        ? {}
+        : { acp_supported: c.flag(v.acp_supported, `${at}.acp_supported`) }),
+      ...(v.acp_production_admitted === undefined
+        ? {}
+        : {
+            acp_production_admitted: c.flag(
+              v.acp_production_admitted,
+              `${at}.acp_production_admitted`,
+            ),
+          }),
+      ...(v.acp_operation_support === undefined
+        ? {}
+        : {
+            acp_operation_support: parseOperationSupport(
+              c,
+              v.acp_operation_support,
+              `${at}.acp_operation_support`,
+            ),
+          }),
     };
   });
   return { vendors };
