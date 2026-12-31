@@ -14,8 +14,12 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, LazyLock, Mutex, Once};
 use std::time::{Duration, Instant};
 
@@ -39,9 +43,31 @@ use fl_hub::{
 };
 use fl_wire::dispatcher::dispatch_to_route_with_status;
 use fl_wire::identity::{RouteTable, VendorRoute};
+use fl_wire::runtime_context::{VendorHomeScope, pin_vendor_home};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::broadcast;
+
+// Libtest runs dependency code without propagating cfg(test). Turn on fl-host-proto's host
+// isolation guard before any test runs so HostEndpoint::discover() always fails closed for any
+// unregistered ambient or external FL_HOST_SOCK.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+mod isolate_host_before_tests {
+    extern "C" fn enable() {
+        fl_host_proto::enable_hub_test_isolation();
+    }
+
+    #[used]
+    #[cfg_attr(
+        target_vendor = "apple",
+        unsafe(link_section = "__DATA,__mod_init_func")
+    )]
+    #[cfg_attr(
+        all(unix, not(target_vendor = "apple")),
+        unsafe(link_section = ".init_array")
+    )]
+    static INITIALIZE: extern "C" fn() = enable;
+}
 
 const OWNER_TOKEN: &str = "qual-owner-token";
 const PEER_TOKEN: &str = "qual-peer-token";
@@ -109,6 +135,7 @@ impl InteractiveSessionFactory for BinaryOverrideFactory {
 
 fn ensure_global_adapters_installed() {
     GLOBAL_ADAPTERS_INIT.call_once(|| {
+        fl_host_proto::enable_hub_test_isolation();
         fl_hub::lifecycle::set_global_vendor_version_adapters(
             fl_vendor_adapters::default_vendor_version_registry(),
         );
@@ -554,6 +581,11 @@ def main():
                     st["cancel_before_prompt_2"] = st["prompt_count"] == 1
 
             mutate_state(_on_cancel)
+            if pending_perm is not None and read_control().get("cancel_permission"):
+                held_rpc = pending_perm["prompt_rpc_id"]
+                pending_perm = None
+                finish_active_prompt_counter()
+                send_result(held_rpc, {"stopReason": "cancelled"})
             if held_cancel_prompt is not None:
                 held_rpc = held_cancel_prompt["rpc_id"]
                 held_cancel_prompt = None
@@ -882,6 +914,7 @@ struct QualificationFixture {
     state_file: PathBuf,
     control_file: PathBuf,
     config: HubServerConfig,
+    _vendor_home: VendorHomeScope,
     _home: TempDir,
 }
 
@@ -892,6 +925,7 @@ impl QualificationFixture {
         let home = tempfile::tempdir().unwrap();
         fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let cwd = home.path().canonicalize().unwrap();
+        let vendor_home = pin_vendor_home(&cwd);
         let store_path = cwd.join("store.redb");
         let state_file = cwd.join("mock_state.json");
         let control_file = cwd.join("mock_control.json");
@@ -926,6 +960,7 @@ impl QualificationFixture {
             home_override: Some(cwd.clone()),
             owner_token: Some(OWNER_TOKEN.into()),
             peer_token: Some(PEER_TOKEN.into()),
+            isolate_lifecycle_runtime: true,
             ..Default::default()
         };
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -947,6 +982,7 @@ impl QualificationFixture {
             state_file,
             control_file,
             config,
+            _vendor_home: vendor_home,
             _home: home,
         }
     }
@@ -1073,6 +1109,168 @@ fn wait_until(timeout: Duration, label: &str, mut cond: impl FnMut() -> bool) {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(cond(), "timed out after {timeout:?} waiting for: {label}");
+}
+
+/// Private local Native Antigravity mock runtime isolated strictly inside `home`:
+/// - Holds an exclusive presence lock and loopback listener (`127.0.0.1:0`) in a dedicated child
+///   process so `NativeEndpointOwner::capture` verifies the exact local listener without touching
+///   any ambient host service.
+/// - Provides a private `agentapi_exe` script that logs every `agentapi send-message` delivery
+///   (both Hub Operator prompts and Wire dispatches) to `native_agy_deliveries.jsonl`.
+struct NativeAgyMockRuntime {
+    child: Child,
+    _stdout: BufReader<ChildStdout>,
+    address: String,
+    agentapi_exe: PathBuf,
+    deliveries_file: PathBuf,
+    conversation_id: String,
+}
+
+impl NativeAgyMockRuntime {
+    fn start(home: &Path, conversation_id: &str) -> Self {
+        let bin_dir = home.join(".local/bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let agentapi_exe = bin_dir.join("mock-agy-agentapi");
+        let deliveries_file = home.join("native_agy_deliveries.jsonl");
+        let deliveries_lock = home.join("native_agy_deliveries.lock");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import fcntl
+import json
+import os
+import sys
+
+DELIVERIES = {deliveries}
+LOCK = {lock}
+
+record = {{
+    "args": sys.argv[1:],
+    "conversation_id": os.environ.get("ANTIGRAVITY_CONVERSATION_ID"),
+    "ls_address": os.environ.get("ANTIGRAVITY_LS_ADDRESS"),
+    "csrf_token": os.environ.get("ANTIGRAVITY_CSRF_TOKEN"),
+}}
+with open(LOCK, "a+", encoding="utf-8") as lfh:
+    fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+    try:
+        with open(DELIVERIES, "a", encoding="utf-8") as dfh:
+            dfh.write(json.dumps(record, separators=(",", ":")) + "\n")
+            dfh.flush()
+    finally:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+"#,
+            deliveries =
+                serde_json::to_string(&deliveries_file.to_string_lossy().into_owned()).unwrap(),
+            lock = serde_json::to_string(&deliveries_lock.to_string_lossy().into_owned()).unwrap(),
+        );
+        fs::write(&agentapi_exe, script).unwrap();
+        fs::set_permissions(&agentapi_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let lock_path = ferrohost_antigravity_route_evidence::control::presence_lock_path(
+            home,
+            conversation_id,
+        )
+        .expect("valid native Antigravity conversation id");
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+
+        let mut child = Command::new("/usr/bin/python3")
+            .args([
+                "-u",
+                "-c",
+                r#"
+import contextlib
+import fcntl
+import socket
+import sys
+
+lock_path = sys.argv[1]
+with open(lock_path, "w", encoding="utf-8") as lock:
+    fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    with contextlib.closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        listener.listen()
+        print(f"127.0.0.1:{port}", flush=True)
+        sys.stdin.readline()
+"#,
+            ])
+            .arg(&lock_path)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn private native Antigravity mock runtime");
+
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut address = String::new();
+        stdout.read_line(&mut address).unwrap();
+        address.truncate(address.trim_end().len());
+        assert!(
+            address.starts_with("127.0.0.1:"),
+            "unexpected mock native listener address: {address:?}"
+        );
+
+        Self {
+            child,
+            _stdout: stdout,
+            address,
+            agentapi_exe,
+            deliveries_file,
+            conversation_id: conversation_id.to_owned(),
+        }
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn write_transcript(&self, home: &Path, persona: &str, include_reply: bool) {
+        let logs = home
+            .join(".gemini/antigravity-cli/brain")
+            .join(&self.conversation_id)
+            .join(".system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+        let mut body = format!(
+            "{}\n",
+            json!({
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "content": format!("You will take the name of {persona}. Ready for rollback."),
+                "created_at": "2026-12-31T10:00:00Z",
+            })
+        );
+        if include_reply {
+            body.push_str(&format!(
+                "{}\n",
+                json!({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "content": "Ready on Direct PTY.",
+                    "created_at": "2026-12-31T10:00:01Z",
+                })
+            ));
+        }
+        fs::write(logs.join("transcript.jsonl"), body).unwrap();
+    }
+
+    fn deliveries(&self) -> Vec<Value> {
+        if !self.deliveries_file.exists() {
+            return Vec::new();
+        }
+        fs::read_to_string(&self.deliveries_file)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+}
+
+impl Drop for NativeAgyMockRuntime {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 fn drain_ws_events(rx: &mut broadcast::Receiver<HubWsFrame>, sink: &mut Vec<HubWsFrame>) {
@@ -1230,12 +1428,28 @@ fn acp_qualification_opt_in_native_default_and_rollback() {
     );
 
     // Rollback to Direct PTY for the exact same persona works with acp_opt_in == false.
+    // `spawn_runtime = false` is used ONLY to create the hosted `SessionProtocolKind::Native`
+    // record projection without invoking an external `fl-host` daemon; real Native `VendorRoute::Agy`
+    // Operator prompt dispatch (`drain_ready_session_queues`) and Wire dispatch
+    // (`dispatch_to_route_with_status`) are verified immediately below against the private local
+    // `NativeAgyMockRuntime` bound strictly inside `fx.cwd`.
+    let native_conv = "native-pty-rollback-conv";
+    let native_csrf = "qual-native-rollback-csrf";
+    let native_mock = NativeAgyMockRuntime::start(&fx.cwd, native_conv);
+    native_mock.write_transcript(&fx.cwd, "qual-optin", false);
+
     let mut env = LifecycleEnv::new(Some(&fx.cwd));
+    env.isolate_lifecycle_runtime = true;
     env.spawn_runtime = false;
-    {
+    let (native_hosted_id, native_generation) = {
         let store = fx.state().open_store().unwrap();
         let spun = lifecycle::spin_up(&*store, &env, &native_req, "owner", Caller::Owner).unwrap();
         assert_eq!(spun.persona, "qual-optin");
+        let rec = lifecycle::get_hosted_session_by_id(&*store, &spun.session_id)
+            .unwrap()
+            .expect("persisted native hosted session record");
+        assert_eq!(rec.session_protocol, SessionProtocolKind::Native);
+        assert_eq!(rec.status, "running");
         store
             .register_agent(RegisterAgentArgs {
                 display_name: "qual-optin".into(),
@@ -1249,19 +1463,24 @@ fn acp_qualification_opt_in_native_default_and_rollback() {
                 by: "owner".into(),
             })
             .unwrap();
-    }
-    let native_conv = "native-pty-rollback-conv";
+        (spun.session_id, rec.hydration_generation)
+    };
+
+    let native_route = VendorRoute::Agy {
+        conversation_id: native_conv.into(),
+        ls_pid: Some(native_mock.pid()),
+        ls_address: Some(native_mock.address.clone()),
+        csrf_token: Some(native_csrf.into()),
+        agentapi_exe: Some(native_mock.agentapi_exe.clone()),
+    };
     let mut routes = RouteTable::default();
-    routes.upsert_explicit(
+    routes.upsert_explicit_with_meta(
         "qual-optin",
-        VendorRoute::Agy {
-            conversation_id: native_conv.into(),
-            ls_pid: None,
-            ls_address: None,
-            csrf_token: None,
-            agentapi_exe: None,
-        },
+        native_route.clone(),
         At::from_unix_millis(1_700_000_000_000),
+        Some(native_hosted_id),
+        native_generation,
+        false,
     );
     routes.save(Some(&fx.routes_path())).unwrap();
 
@@ -1276,8 +1495,8 @@ fn acp_qualification_opt_in_native_default_and_rollback() {
     assert_eq!(native_row["source"], "route");
     assert_eq!(native_row["persona"], "qual-optin");
 
-    // Prompting the rolled-back Native PTY route works cleanly with zero ACP interference.
-    fx.state().mark_session_in_flight_released(native_conv);
+    // 1. Operator prompt queues while Native transcript ends in USER_INPUT, then drains via
+    //    `drain_ready_session_queues` all the way to the private Native mock runtime once idle.
     let native_prompt = check(
         fx.owner_request(
             "POST",
@@ -1288,6 +1507,82 @@ fn acp_qualification_opt_in_native_default_and_rollback() {
     );
     assert_eq!(native_prompt["session_id"], native_conv);
     assert_eq!(native_prompt["queued"], true);
+    assert!(
+        native_mock.deliveries().is_empty(),
+        "busy native transcript must hold queued prompt until idle"
+    );
+
+    native_mock.write_transcript(&fx.cwd, "qual-optin", true);
+    wait_until(
+        Duration::from_secs(5),
+        "native rollback operator prompt drains to private mock runtime",
+        || {
+            drain_ready_session_queues(fx.state());
+            let q = check(
+                fx.owner_request("GET", &format!("{SESSIONS}/{native_conv}/queue"), None),
+                200,
+            );
+            q["queue"].as_array().unwrap().is_empty() && native_mock.deliveries().len() == 1
+        },
+    );
+    let op_deliveries = native_mock.deliveries();
+    assert_eq!(op_deliveries.len(), 1);
+    assert_eq!(op_deliveries[0]["args"][0], "agentapi");
+    assert_eq!(op_deliveries[0]["args"][1], "send-message");
+    assert_eq!(op_deliveries[0]["args"][3], native_conv);
+    assert!(
+        op_deliveries[0]["args"][4]
+            .as_str()
+            .is_some_and(|body| body.contains("Native PTY rollback verification")),
+        "expected operator prompt body in native mock delivery: {}",
+        op_deliveries[0]
+    );
+    assert_eq!(op_deliveries[0]["conversation_id"], native_conv);
+    assert_eq!(op_deliveries[0]["ls_address"], native_mock.address);
+    assert_eq!(op_deliveries[0]["csrf_token"], native_csrf);
+
+    // 2. Wire push routes directly through `dispatch_to_route_with_status` to the private Native
+    //    mock runtime and reports `DeliveryStatus::Delivered`.
+    let rollback_wire_msg = fl_core::mem::MemStore::default()
+        .send_wire(SendWireArgs {
+            id: None,
+            sender_id: None,
+            sender_name: "qual-peer".into(),
+            sender_host: None,
+            to: WireAddress::AgentName("qual-optin".into()),
+            kind: MessageKind::Mail,
+            urgency: MessageUrgency::Normal,
+            durable: false,
+            subject: "Native rollback Wire check".into(),
+            body: "Native PTY Wire rollback payload".into(),
+            reply_to: None,
+            thread_id: None,
+            deadline_at: None,
+            at: At::from_unix_millis(1_700_000_000_000),
+        })
+        .unwrap()
+        .0;
+    let wire_status = dispatch_to_route_with_status(&native_route, &rollback_wire_msg).unwrap();
+    assert_eq!(wire_status, DeliveryStatus::Delivered);
+
+    let all_deliveries = native_mock.deliveries();
+    assert_eq!(all_deliveries.len(), 2);
+    assert_eq!(all_deliveries[1]["args"][0], "agentapi");
+    assert_eq!(all_deliveries[1]["args"][1], "send-message");
+    assert_eq!(all_deliveries[1]["args"][3], native_conv);
+    assert!(
+        all_deliveries[1]["args"][4]
+            .as_str()
+            .is_some_and(|body| body.contains("Native PTY Wire rollback payload")),
+        "expected Wire payload in native mock delivery: {}",
+        all_deliveries[1]
+    );
+    assert_eq!(all_deliveries[1]["conversation_id"], native_conv);
+    assert_eq!(all_deliveries[1]["ls_address"], native_mock.address);
+    assert_eq!(all_deliveries[1]["csrf_token"], native_csrf);
+
+    // 3. Zero additional ACP subprocesses were spawned throughout Native rollback and routing.
+    assert_eq!(fx.mock_state()["session_new_count"], 1);
 }
 
 // ===========================================================================
@@ -1413,10 +1708,12 @@ fn acp_qualification_pending_permissions_allow_once_deny_no_escalation() {
     );
 
     // Wait for real-time WS acp.permission_requested while turn 1 is still blocked!
+    // Drive only the normal Hub queue ticker (never GET /permissions) so real-time WS push is proven.
     wait_until(
         Duration::from_secs(5),
         "real-time acp.permission_requested WS broadcast",
         || {
+            drain_ready_session_queues(fx.state());
             drain_ws_events(&mut ws_rx, &mut ws_events);
             ws_events.iter().any(|f| {
                 f.channel == ACP_WS_CHANNEL
@@ -1504,6 +1801,7 @@ fn acp_qualification_pending_permissions_allow_once_deny_no_escalation() {
         Duration::from_secs(5),
         "turn 1 completion and WS resolved/usage broadcasts",
         || {
+            drain_ready_session_queues(fx.state());
             drain_ws_events(&mut ws_rx, &mut ws_events);
             let q = check(
                 fx.owner_request("GET", &format!("{SESSIONS}/{hosted_id}/queue"), None),
@@ -1545,6 +1843,7 @@ fn acp_qualification_pending_permissions_allow_once_deny_no_escalation() {
         200,
     );
     wait_until(Duration::from_secs(5), "perm-2 arrives", || {
+        drain_ready_session_queues(fx.state());
         let p = check(
             fx.owner_request("GET", &format!("{SESSIONS}/{hosted_id}/permissions"), None),
             200,
@@ -1570,6 +1869,7 @@ fn acp_qualification_pending_permissions_allow_once_deny_no_escalation() {
         Duration::from_secs(5),
         "turn 2 completes after deny",
         || {
+            drain_ready_session_queues(fx.state());
             drain_ws_events(&mut ws_rx, &mut ws_events);
             let q = check(
                 fx.owner_request("GET", &format!("{SESSIONS}/{hosted_id}/queue"), None),
@@ -1611,6 +1911,7 @@ fn acp_qualification_pending_permissions_allow_once_deny_no_escalation() {
         200,
     );
     wait_until(Duration::from_secs(5), "perm-3 arrives", || {
+        drain_ready_session_queues(fx.state());
         let p = check(
             fx.owner_request("GET", &format!("{SESSIONS}/{hosted_id}/permissions"), None),
             200,
@@ -1666,6 +1967,7 @@ fn acp_qualification_pending_permissions_allow_once_deny_no_escalation() {
         Duration::from_secs(5),
         "turn 3 settles as unconfirmed after EOF",
         || {
+            drain_ready_session_queues(fx.state());
             let q = check(
                 fx.owner_request("GET", &format!("{SESSIONS}/{hosted_id}/queue"), None),
                 200,
@@ -1727,6 +2029,7 @@ fn acp_qualification_single_fifo_operator_wire_and_active_tool_guard() {
         Duration::from_secs(5),
         "turn 1 premature end_turn settles while tool-1 keeps session busy",
         || {
+            drain_ready_session_queues(fx.state());
             let q = check(
                 fx.owner_request("GET", &format!("{SESSIONS}/{hosted_id}/queue"), None),
                 200,
@@ -1874,6 +2177,7 @@ fn acp_qualification_explicit_interrupt_separate_from_fifo() {
         Duration::from_secs(5),
         "turn 1 active with observed_turn_id latched",
         || {
+            drain_ready_session_queues(fx.state());
             let cfg = check(fx.owner_request("GET", &config_path, None), 200);
             cfg["usage"]["used_tokens"] == 100
         },
@@ -1962,6 +2266,8 @@ fn acp_qualification_lost_reply_reconcile_no_blind_retry() {
         );
     }
     wait_until(Duration::from_secs(5), "both mocks received turn 1", || {
+        drain_ready_session_queues(fx_corr.state());
+        drain_ready_session_queues(fx_inconc.state());
         fx_corr.mock_state()["turn1_received"] == true
             && fx_inconc.mock_state()["turn1_received"] == true
     });
@@ -1996,6 +2302,7 @@ fn acp_qualification_lost_reply_reconcile_no_blind_retry() {
         (&fx_inconc, &inconc_id, "inconclusive session unconfirmed"),
     ] {
         wait_until(Duration::from_secs(5), label, || {
+            drain_ready_session_queues(fx.state());
             let q = check(
                 fx.owner_request("GET", &format!("{SESSIONS}/{id}/queue"), None),
                 200,
@@ -2377,4 +2684,283 @@ fn acp_qualification_unsupported_ops_and_live_config_usage() {
     assert_eq!(cfg_t2["usage"]["cached_write_tokens"], 55);
     assert_eq!(cfg_t2["usage"]["thought_tokens"], 15);
     assert_eq!(cfg_t2["usage"]["total_tokens"], 280);
+}
+
+// ===========================================================================
+// Scenario 8: Interrupted Pending Permission & Busy Teardown Recovery
+// ===========================================================================
+
+#[test]
+fn acp_qualification_interrupt_permission_and_busy_teardown_recovery() {
+    let session_uuid = "88888888-8888-4888-8888-888888888888";
+    let fx = QualificationFixture::new(json!({
+        "session_id": session_uuid,
+        "prompt_mode": "permission",
+        "cancel_permission": true,
+    }));
+
+    fx.set_acp_opt_in(true);
+    let hosted_id = fx.spin_up_acp_ok("qual-withdraw");
+    let mut ws_rx = fx.state().subscribe();
+    let mut ws_events = Vec::new();
+
+    // 1. Trigger perm-1 and wait for real-time WS acp.permission_requested (no GET /permissions!).
+    check(
+        fx.owner_request(
+            "POST",
+            &format!("{SESSIONS}/{hosted_id}/prompt"),
+            Some(json!({"prompt": "Run tool pending approval before teardown"})),
+        ),
+        200,
+    );
+    wait_until(
+        Duration::from_secs(5),
+        "real-time acp.permission_requested WS broadcast for perm-1",
+        || {
+            drain_ready_session_queues(fx.state());
+            drain_ws_events(&mut ws_rx, &mut ws_events);
+            ws_events.iter().any(|f| {
+                f.channel == ACP_WS_CHANNEL
+                    && f.event == ACP_EVENT_PERMISSION_REQUESTED
+                    && f.data["session_id"] == hosted_id
+                    && f.data["permission"]["request"]["request_id"] == "perm-1"
+            })
+        },
+    );
+
+    // 2. Teardown while perm-1 is active MUST fail closed with 409 acp_queue_busy.
+    let busy_teardown = check(
+        fx.owner_request(
+            "POST",
+            &format!("{SESSIONS}/{hosted_id}/decommission"),
+            Some(json!({"mode": "teardown"})),
+        ),
+        409,
+    );
+    assert_eq!(busy_teardown["code"], "acp_queue_busy");
+
+    // 3. Interrupt the active turn to cancel perm-1 and unblock teardown.
+    let interrupted = check(
+        fx.owner_request("POST", &format!("{SESSIONS}/{hosted_id}/interrupt"), None),
+        200,
+    );
+    assert_eq!(interrupted["interrupted"], true);
+    assert_eq!(interrupted["method"], "acp");
+
+    // 4. Wait for WS acp.permission_resolved(cancelled_or_expired) for perm-1, verify GET
+    //    /permissions is empty, and verify a second GET /permissions emits ZERO duplicate frames.
+    wait_until(
+        Duration::from_secs(5),
+        "acp.permission_resolved(cancelled_or_expired) WS broadcast after interrupt",
+        || {
+            drain_ready_session_queues(fx.state());
+            drain_ws_events(&mut ws_rx, &mut ws_events);
+            ws_events.iter().any(|f| {
+                f.channel == ACP_WS_CHANNEL
+                    && f.event == ACP_EVENT_PERMISSION_RESOLVED
+                    && f.data["session_id"] == hosted_id
+                    && f.data["permission_id"] == "perm-1"
+                    && f.data["outcome"] == "cancelled_or_expired"
+            })
+        },
+    );
+
+    let perms_path = format!("{SESSIONS}/{hosted_id}/permissions");
+    let perms_first = check(fx.owner_request("GET", &perms_path, None), 200);
+    assert_eq!(perms_first["permissions"], json!([]));
+    let perms_second = check(fx.owner_request("GET", &perms_path, None), 200);
+    assert_eq!(perms_second["permissions"], json!([]));
+    drain_ws_events(&mut ws_rx, &mut ws_events);
+
+    let resolved_perm1: Vec<_> = ws_events
+        .iter()
+        .filter(|f| {
+            f.channel == ACP_WS_CHANNEL
+                && f.event == ACP_EVENT_PERMISSION_RESOLVED
+                && f.data["session_id"] == hosted_id
+                && f.data["permission_id"] == "perm-1"
+        })
+        .collect();
+    assert_eq!(
+        resolved_perm1.len(),
+        1,
+        "expected exactly one acp.permission_resolved frame for perm-1: {resolved_perm1:?}"
+    );
+    assert_eq!(resolved_perm1[0].data["outcome"], "cancelled_or_expired");
+
+    // 5. Wait for queue to settle completely idle before retrying teardown.
+    let queue_path = format!("{SESSIONS}/{hosted_id}/queue");
+    wait_until(
+        Duration::from_secs(5),
+        "queue settles idle after interrupted permission",
+        || {
+            drain_ready_session_queues(fx.state());
+            let q = check(fx.owner_request("GET", &queue_path, None), 200);
+            q["queue"].as_array().unwrap().is_empty() && q["is_busy"] == false
+        },
+    );
+
+    // 6. Retry teardown -> succeeds cleanly and removes the retired ACP row from /sessions.
+    let teardown = check(
+        fx.owner_request(
+            "POST",
+            &format!("{SESSIONS}/{hosted_id}/decommission"),
+            Some(json!({"mode": "teardown"})),
+        ),
+        200,
+    );
+    assert_eq!(teardown["status"], "decommissioned");
+    assert_eq!(teardown["runtime_stopped"], true);
+    assert_eq!(teardown["unregistered"], true);
+
+    let sessions = check(fx.owner_request("GET", SESSIONS, None), 200);
+    assert!(
+        sessions["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["id"] != hosted_id),
+        "retired ACP row must disappear after teardown: {sessions}"
+    );
+}
+
+// ===========================================================================
+// Scenario 9: Subprocess Regression — Complete External Host/Wire/Lifecycle Isolation
+// ===========================================================================
+
+#[test]
+fn acp_qualification_fixture_never_touches_external_host_endpoint() {
+    const CHILD_ENV: &str = "FL_TEST_ACP_QUAL_ISOLATION_CHILD";
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        // Pre-main host test isolation must fail closed on the external FL_HOST_SOCK immediately.
+        assert!(
+            fl_host_proto::HostEndpoint::discover().is_err(),
+            "HostEndpoint::discover() must fail closed on unregistered external FL_HOST_SOCK"
+        );
+
+        let fx = QualificationFixture::new(json!({
+            "session_id": "99999999-9999-4999-8999-999999999999",
+            "prompt_mode": "normal",
+        }));
+        fx.set_acp_opt_in(true);
+        let hosted_id = fx.spin_up_acp_ok("qual-iso");
+
+        check(fx.owner_request("GET", SESSIONS, None), 200);
+        check(fx.owner_request("GET", VENDORS, None), 200);
+        check(fx.owner_request("GET", RUNTIMES_MATRIX, None), 200);
+        check(
+            fx.owner_request(
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/prompt"),
+                Some(json!({"prompt": "Isolation verification prompt"})),
+            ),
+            200,
+        );
+        let queue_path = format!("{SESSIONS}/{hosted_id}/queue");
+        wait_until(Duration::from_secs(5), "isolation turn settles", || {
+            drain_ready_session_queues(fx.state());
+            let q = check(fx.owner_request("GET", &queue_path, None), 200);
+            fx.mock_state()["prompt_count"] == 1
+                && q["queue"].as_array().unwrap().is_empty()
+                && q["is_busy"] == false
+        });
+        let teardown = check(
+            fx.owner_request(
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/decommission"),
+                Some(json!({"mode": "teardown"})),
+            ),
+            200,
+        );
+        assert_eq!(teardown["status"], "decommissioned");
+        assert_eq!(teardown["runtime_stopped"], true);
+        assert_eq!(teardown["unregistered"], true);
+        // Confirm lifecycle fence locks were created strictly inside the fixture's private cwd.
+        let local_entries: Vec<String> = fs::read_dir(&fx.cwd)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            local_entries
+                .iter()
+                .any(|name| name.starts_with(".fl-lifecycle-")),
+            "expected private .fl-lifecycle-* lock directory inside fixture cwd, found: {local_entries:?}"
+        );
+        return;
+    }
+
+    let external_dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(external_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let external_root = external_dir.path().canonicalize().unwrap();
+    let external_sock = external_root.join("host.sock");
+    let listener = UnixListener::bind(&external_sock).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let connections = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let accept_connections = Arc::clone(&connections);
+    let accept_stop = Arc::clone(&stop);
+    let accept_thread = std::thread::spawn(move || {
+        while !accept_stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((_stream, _addr)) => {
+                    accept_connections.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "acp_qualification_fixture_never_touches_external_host_endpoint",
+        ])
+        .env(CHILD_ENV, "1")
+        .env("FL_HOST_SOCK", &external_sock)
+        .env("XDG_RUNTIME_DIR", &external_root)
+        .env("FL_WIRE_ROUTES", external_root.join("routes.json"))
+        .env("FL_WIRE_TMUX_BIN", "/nonexistent/tmux")
+        .env("TMUX", format!("{}/tmux,1,0", external_root.display()))
+        .output()
+        .unwrap();
+
+    stop.store(true, Ordering::SeqCst);
+    accept_thread.join().unwrap();
+
+    assert!(
+        output.status.success(),
+        "isolation child failed (status={:?})\nstdout:\n{}\nstderr:\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        0,
+        "external host.sock received unexpected connections"
+    );
+
+    let entries: Vec<String> = fs::read_dir(&external_root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !entries
+            .iter()
+            .any(|name| name.starts_with(".fl-lifecycle-")),
+        "external dir must contain zero .fl-lifecycle-* entries, found: {entries:?}"
+    );
+    assert!(
+        !external_root.join("routes.json").exists(),
+        "external dir must not receive routes.json, found: {entries:?}"
+    );
+    assert!(
+        !external_root.join("decommissioned-sessions.json").exists(),
+        "external dir must not receive decommissioned-sessions.json, found: {entries:?}"
+    );
 }

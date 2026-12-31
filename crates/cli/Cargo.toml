@@ -48,6 +48,7 @@ base64.workspace = true
 fl-install = { path = "../install", features = ["fault-injection", "fixtures"] }
 fl-github = { path = "../github", features = ["fake"] }
 fl-mcp = { path = "../mcp", features = ["fake"] }
+fl-host-proto = { path = "../../components/FerroHost/proto", features = ["hub-test-isolation"] }
 tempfile.workspace = true
 assert_cmd.workspace = true
 tiny_http.workspace = true
