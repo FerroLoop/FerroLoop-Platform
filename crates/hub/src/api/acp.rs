@@ -108,13 +108,11 @@ pub(super) fn sessions_view(
     }
     for record in records {
         let live = active_driver(state, record);
-        if let Some(driver) = live.as_ref() {
-            state.sync_acp_driver_events(&record.session_id, driver);
-        }
+        let (pending_permissions, acp_usage) = live.as_ref().map_or_else(
+            || (Vec::new(), None),
+            |driver| state.sync_acp_driver_events(&record.session_id, driver),
+        );
         let operation_support = live.as_ref().map(|driver| driver.operation_support());
-        let pending_permissions = live
-            .as_ref()
-            .map_or_else(Vec::new, |driver| driver.pending_permissions());
         sessions.push(json!({
             "id": record.session_id,
             "source": if live.is_some() { "route" } else { "hosted" },
@@ -132,7 +130,7 @@ pub(super) fn sessions_view(
             "operation_support": operation_support,
             "acp_operation_support": operation_support,
             "acp_config": live.as_ref().map(|driver| driver.config()),
-            "acp_usage": live.as_ref().and_then(|driver| driver.usage_snapshot()),
+            "acp_usage": acp_usage,
             "pending_permissions_count": pending_permissions.len(),
             "acp_pending_permissions": pending_permissions,
         }));
@@ -1548,6 +1546,8 @@ mod tests {
         assert_eq!(factory.launches.lock().unwrap().len(), 1);
     }
 
+    type SyncGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
     #[derive(Debug)]
     struct InteractiveControlDriver {
         vendor: &'static str,
@@ -1560,6 +1560,15 @@ mod tests {
         approval_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
         post_approval_usage:
             std::sync::Mutex<Option<fl_core::vendor_adapter::InteractiveUsageSnapshot>>,
+        pending_permissions_calls: std::sync::atomic::AtomicUsize,
+        usage_snapshot_calls: std::sync::atomic::AtomicUsize,
+        mutate_after_pending_read:
+            std::sync::Mutex<Option<Vec<fl_core::vendor_adapter::InteractivePendingPermission>>>,
+        mutate_after_usage_read:
+            std::sync::Mutex<Option<Option<fl_core::vendor_adapter::InteractiveUsageSnapshot>>>,
+        pending_read_gate: std::sync::Mutex<Option<SyncGate>>,
+        set_model_gate: std::sync::Mutex<Option<SyncGate>>,
+        set_mode_gate: std::sync::Mutex<Option<SyncGate>>,
     }
 
     impl InteractiveControlDriver {
@@ -1612,6 +1621,11 @@ mod tests {
                             InteractiveConfigOption {
                                 value: "model-beta".into(),
                                 name: "Model Beta".into(),
+                                description: None,
+                            },
+                            InteractiveConfigOption {
+                                value: "model-gamma".into(),
+                                name: "Model Gamma".into(),
                                 description: None,
                             },
                         ],
@@ -1670,6 +1684,13 @@ mod tests {
                 approval_tx: std::sync::Mutex::new(approval_tx),
                 approval_rx: std::sync::Mutex::new(approval_rx),
                 post_approval_usage: std::sync::Mutex::new(None),
+                pending_permissions_calls: std::sync::atomic::AtomicUsize::new(0),
+                usage_snapshot_calls: std::sync::atomic::AtomicUsize::new(0),
+                mutate_after_pending_read: std::sync::Mutex::new(None),
+                mutate_after_usage_read: std::sync::Mutex::new(None),
+                pending_read_gate: std::sync::Mutex::new(None),
+                set_model_gate: std::sync::Mutex::new(None),
+                set_mode_gate: std::sync::Mutex::new(None),
             })
         }
 
@@ -1809,6 +1830,11 @@ mod tests {
             fl_core::vendor_adapter::InteractiveSessionConfig,
             fl_core::vendor_adapter::VendorAdapterError,
         > {
+            let gate = self.set_model_gate.lock().unwrap().take();
+            if let Some((entered_tx, release_rx)) = gate {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+            }
             let mut cfg = self.config.lock().unwrap();
             if let Some(axis) = cfg.model.as_mut() {
                 axis.current_value = model.to_string();
@@ -1840,6 +1866,11 @@ mod tests {
             fl_core::vendor_adapter::InteractiveSessionConfig,
             fl_core::vendor_adapter::VendorAdapterError,
         > {
+            let gate = self.set_mode_gate.lock().unwrap().take();
+            if let Some((entered_tx, release_rx)) = gate {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+            }
             let mut cfg = self.config.lock().unwrap();
             if mode == "auto" && !allow_escalation {
                 return Err(
@@ -1858,11 +1889,33 @@ mod tests {
         fn pending_permissions(
             &self,
         ) -> Vec<fl_core::vendor_adapter::InteractivePendingPermission> {
-            self.permissions.lock().unwrap().clone()
+            self.pending_permissions_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let snapshot = {
+                let mut perms = self.permissions.lock().unwrap();
+                let snapshot = perms.clone();
+                if let Some(next) = self.mutate_after_pending_read.lock().unwrap().take() {
+                    *perms = next;
+                }
+                snapshot
+            };
+            let gate = self.pending_read_gate.lock().unwrap().take();
+            if let Some((entered_tx, release_rx)) = gate {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+            }
+            snapshot
         }
 
         fn usage_snapshot(&self) -> Option<fl_core::vendor_adapter::InteractiveUsageSnapshot> {
-            self.usage.lock().unwrap().clone()
+            self.usage_snapshot_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut usage = self.usage.lock().unwrap();
+            let snapshot = usage.clone();
+            if let Some(next) = self.mutate_after_usage_read.lock().unwrap().take() {
+                *usage = next;
+            }
+            snapshot
         }
 
         fn operation_support(&self) -> fl_core::vendor_adapter::InteractiveOperationSupport {
@@ -1882,6 +1935,7 @@ mod tests {
         vendor: &'static str,
         initial_permission: bool,
         block_for_approval: bool,
+        allow_resume: std::sync::Mutex<bool>,
         drivers: std::sync::Mutex<Vec<Arc<InteractiveControlDriver>>>,
     }
 
@@ -1891,6 +1945,7 @@ mod tests {
                 vendor: FakeFactory::default().vendor_id(),
                 initial_permission,
                 block_for_approval,
+                allow_resume: std::sync::Mutex::new(false),
                 drivers: std::sync::Mutex::new(Vec::new()),
             })
         }
@@ -1930,16 +1985,27 @@ mod tests {
 
         fn resume(
             &self,
-            _: &fl_core::vendor_adapter::InteractiveResumeRequest,
+            request: &fl_core::vendor_adapter::InteractiveResumeRequest,
             _: std::time::Duration,
         ) -> Result<
             Arc<dyn fl_core::vendor_adapter::InteractiveSessionDriver>,
             fl_core::vendor_adapter::VendorAdapterError,
         > {
-            Err(fl_core::vendor_adapter::VendorAdapterError::Transport {
-                vendor: self.vendor.into(),
-                reason: "synthetic resume refusal".into(),
-            })
+            if !*self.allow_resume.lock().unwrap() {
+                return Err(fl_core::vendor_adapter::VendorAdapterError::Transport {
+                    vendor: self.vendor.into(),
+                    reason: "synthetic resume refusal".into(),
+                });
+            }
+            let mut drivers = self.drivers.lock().unwrap();
+            let driver = InteractiveControlDriver::new(
+                self.vendor,
+                request.request.binding.clone(),
+                false,
+                false,
+            );
+            drivers.push(driver.clone());
+            Ok(driver)
         }
 
         fn operation_support(&self) -> fl_core::vendor_adapter::InteractiveOperationSupport {
@@ -2440,5 +2506,427 @@ mod tests {
                 "unchanged usage must not re-broadcast acp.usage_updated"
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replaced_acp_driver_cannot_overwrite_model_or_broadcast_stale_config_updated() {
+        let (home, state, factory) = interactive_fixture(false, false);
+        *factory.allow_resume.lock().unwrap() = true;
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        let response = spin_up(&state, &home, factory.vendor_id());
+        assert!(
+            matches!(response.status, 200 | 201),
+            "{:?}",
+            response.json_value()
+        );
+        let hosted_id = format!("{}:acp-test", factory.vendor_id());
+        let d1 = factory.latest_driver();
+
+        // 1. Start an in-flight POST /acp/model on D1 and pause inside D1.set_model().
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *d1.set_model_gate.lock().unwrap() = Some((entered_tx, release_rx));
+
+        let d1_state = state.clone();
+        let d1_path = format!("{SESSIONS}/{hosted_id}/acp/model");
+        let d1_thread = std::thread::spawn(move || {
+            check(
+                request(
+                    &d1_state,
+                    "POST",
+                    &d1_path,
+                    Some(json!({"model": "model-beta"})),
+                ),
+                200,
+            )
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("D1 should enter set_model");
+
+        // 2. Restart the hosted ACP session via resume_acp_fenced, replacing D1 with D2
+        //    under the exact same session_id, acp_session_id, and acp_generation.
+        check(
+            request(
+                &state,
+                "POST",
+                &format!("/api/v1/hosted-sessions/{hosted_id}/restart"),
+                None,
+            ),
+            200,
+        );
+        let d2 = factory.latest_driver();
+        assert!(!Arc::ptr_eq(&d1, &d2));
+        assert_eq!(d1.binding(), d2.binding());
+
+        // Set D2's model to model-gamma and confirm durable store reflects D2's model.
+        check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/model"),
+                Some(json!({"model": "model-gamma"})),
+            ),
+            200,
+        );
+        {
+            let store = state.open_store().unwrap();
+            let saved = lifecycle::get_hosted_session_by_id(&*store, &hosted_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.model.as_deref(), Some("model-gamma"));
+        }
+
+        // 3. Release D1's in-flight model change; D1 must NOT overwrite D2's persisted model
+        //    or broadcast a stale acp.config_updated frame.
+        let mut ws_rx = state.subscribe();
+        release_tx.send(()).unwrap();
+        let _ = d1_thread.join().unwrap();
+
+        {
+            let store = state.open_store().unwrap();
+            let saved = lifecycle::get_hosted_session_by_id(&*store, &hosted_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                saved.model.as_deref(),
+                Some("model-gamma"),
+                "replaced D1 must never overwrite D2's persisted model"
+            );
+        }
+        while let Ok(frame) = ws_rx.try_recv() {
+            assert_ne!(
+                frame.event,
+                crate::ws::ACP_EVENT_CONFIG_UPDATED,
+                "replaced D1 must never broadcast stale acp.config_updated: {frame:?}"
+            );
+        }
+
+        // 4. Verify the same protection for POST /acp/mode when D2 is replaced by D3 in flight.
+        let (mode_entered_tx, mode_entered_rx) = std::sync::mpsc::channel();
+        let (mode_release_tx, mode_release_rx) = std::sync::mpsc::channel();
+        *d2.set_mode_gate.lock().unwrap() = Some((mode_entered_tx, mode_release_rx));
+
+        let d2_state = state.clone();
+        let d2_mode_path = format!("{SESSIONS}/{hosted_id}/acp/mode");
+        let d2_mode_thread = std::thread::spawn(move || {
+            check(
+                request(
+                    &d2_state,
+                    "POST",
+                    &d2_mode_path,
+                    Some(json!({"mode": "plan"})),
+                ),
+                200,
+            )
+        });
+        mode_entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("D2 should enter set_mode");
+
+        check(
+            request(
+                &state,
+                "POST",
+                &format!("/api/v1/hosted-sessions/{hosted_id}/restart"),
+                None,
+            ),
+            200,
+        );
+        let d3 = factory.latest_driver();
+        assert!(!Arc::ptr_eq(&d2, &d3));
+
+        let mut ws_rx = state.subscribe();
+        mode_release_tx.send(()).unwrap();
+        let _ = d2_mode_thread.join().unwrap();
+        while let Ok(frame) = ws_rx.try_recv() {
+            assert_ne!(
+                frame.event,
+                crate::ws::ACP_EVENT_CONFIG_UPDATED,
+                "replaced D2 must never broadcast stale mode acp.config_updated: {frame:?}"
+            );
+        }
+
+        // 5. While an exclusive RegistryAuthorityGuard is held (e.g. concurrent resume_acp_fenced),
+        //    live D3 must neither overwrite the store nor broadcast acp.config_updated.
+        let (store_path, store_kind) = {
+            let store = state.open_store().unwrap();
+            (store.registry_path().unwrap(), store.kind())
+        };
+        let _exclusive =
+            RegistryAuthorityGuard::acquire_for_bound_file(store_path, store_kind, true).unwrap();
+        let mut ws_rx = state.subscribe();
+        check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/acp/model"),
+                Some(json!({"model": "model-alpha"})),
+            ),
+            200,
+        );
+        {
+            let store = state.open_store().unwrap();
+            let saved = lifecycle::get_hosted_session_by_id(&*store, &hosted_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                saved.model.as_deref(),
+                Some("model-gamma"),
+                "model persistence must respect exclusive RegistryAuthorityGuard"
+            );
+        }
+        while let Ok(frame) = ws_rx.try_recv() {
+            assert_ne!(
+                frame.event,
+                crate::ws::ACP_EVENT_CONFIG_UPDATED,
+                "fenced model update must not broadcast acp.config_updated: {frame:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn permissions_config_and_sessions_view_serve_synchronized_snapshot_without_stale_rebroadcast()
+     {
+        use std::sync::atomic::Ordering;
+
+        let (home, state, factory) = interactive_fixture(true, false);
+        *factory.allow_resume.lock().unwrap() = true;
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        let response = spin_up(&state, &home, factory.vendor_id());
+        assert!(
+            matches!(response.status, 200 | 201),
+            "{:?}",
+            response.json_value()
+        );
+        let hosted_id = format!("{}:acp-test", factory.vendor_id());
+        let d1 = factory.latest_driver();
+        let make_perm = |id: &str| fl_core::vendor_adapter::InteractivePendingPermission {
+            request: fl_core::vendor_adapter::PermissionRequest {
+                binding: d1.binding(),
+                turn_id: "turn-sync".into(),
+                request_id: id.into(),
+            },
+            tool_call_id: format!("tc-{id}"),
+            tool_name: Some("shell_exec".into()),
+            title: Some(format!("Approve {id}")),
+            allow_once_available: true,
+            deny_available: true,
+        };
+        let make_usage = |total: u64| fl_core::vendor_adapter::InteractiveUsageSnapshot {
+            used_tokens: Some(total),
+            context_window_tokens: Some(200_000),
+            input_tokens: Some(total),
+            output_tokens: Some(0),
+            cached_read_tokens: None,
+            cached_write_tokens: None,
+            thought_tokens: None,
+            total_tokens: Some(total),
+        };
+
+        // 1. GET /permissions calls pending_permissions() ONCE inside sync_acp_driver_events
+        //    and returns that exact synchronized snapshot even if driver state mutates right after.
+        let mut ws_rx = state.subscribe();
+        d1.pending_permissions_calls.store(0, Ordering::SeqCst);
+        *d1.mutate_after_pending_read.lock().unwrap() = Some(vec![make_perm("perm-mutated-later")]);
+        let perms = check(
+            request(
+                &state,
+                "GET",
+                &format!("{SESSIONS}/{hosted_id}/permissions"),
+                None,
+            ),
+            200,
+        );
+        assert_eq!(d1.pending_permissions_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(perms["permissions"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            perms["permissions"][0]["request"]["request_id"],
+            "perm-init-1"
+        );
+        let frame = ws_rx.try_recv().expect("synced acp.permission_requested");
+        assert_eq!(frame.event, crate::ws::ACP_EVENT_PERMISSION_REQUESTED);
+        assert_eq!(
+            frame.data["permission"]["request"]["request_id"],
+            "perm-init-1"
+        );
+        assert!(ws_rx.try_recv().is_err());
+
+        // 2. GET /api/v1/sessions (sessions_view) serves the exact synchronized (permissions, usage)
+        //    returned by sync_acp_driver_events with a single driver read each.
+        *d1.permissions.lock().unwrap() = vec![make_perm("perm-view-1")];
+        *d1.usage.lock().unwrap() = Some(make_usage(1_111));
+        *d1.mutate_after_pending_read.lock().unwrap() = Some(Vec::new());
+        *d1.mutate_after_usage_read.lock().unwrap() = Some(Some(make_usage(2_222)));
+        d1.pending_permissions_calls.store(0, Ordering::SeqCst);
+        d1.usage_snapshot_calls.store(0, Ordering::SeqCst);
+
+        let sessions = check(request(&state, "GET", SESSIONS, None), 200);
+        assert_eq!(d1.pending_permissions_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(d1.usage_snapshot_calls.load(Ordering::SeqCst), 1);
+        let row = sessions["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == hosted_id)
+            .unwrap();
+        assert_eq!(row["pending_permissions_count"], 1);
+        assert_eq!(
+            row["acp_pending_permissions"][0]["request"]["request_id"],
+            "perm-view-1"
+        );
+        assert_eq!(row["acp_usage"]["total_tokens"], 1_111);
+        let mut saw_view_perm = false;
+        let mut saw_view_usage = false;
+        while let Ok(frame) = ws_rx.try_recv() {
+            match frame.event.as_str() {
+                crate::ws::ACP_EVENT_PERMISSION_REQUESTED => {
+                    assert_eq!(
+                        frame.data["permission"]["request"]["request_id"],
+                        "perm-view-1"
+                    );
+                    saw_view_perm = true;
+                }
+                crate::ws::ACP_EVENT_USAGE_UPDATED => {
+                    assert_eq!(frame.data["usage"]["total_tokens"], 1_111);
+                    saw_view_usage = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_view_perm && saw_view_usage);
+
+        // 3. GET /acp/config serves the exact synchronized usage snapshot with a single read.
+        *d1.mutate_after_usage_read.lock().unwrap() = Some(Some(make_usage(3_333)));
+        d1.usage_snapshot_calls.store(0, Ordering::SeqCst);
+        let cfg = check(
+            request(
+                &state,
+                "GET",
+                &format!("{SESSIONS}/{hosted_id}/acp/config"),
+                None,
+            ),
+            200,
+        );
+        assert_eq!(d1.usage_snapshot_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cfg["usage"]["total_tokens"], 2_222);
+        let usage_frame = ws_rx.try_recv().expect("synced acp.usage_updated");
+        assert_eq!(usage_frame.event, crate::ws::ACP_EVENT_USAGE_UPDATED);
+        assert_eq!(usage_frame.data["usage"]["total_tokens"], 2_222);
+
+        // 4. Concurrent/stale poll during permission resolution cannot re-broadcast
+        //    acp.permission_requested either during or after resolution.
+        *d1.permissions.lock().unwrap() = vec![make_perm("perm-race-1")];
+        let initial = check(
+            request(
+                &state,
+                "GET",
+                &format!("{SESSIONS}/{hosted_id}/permissions"),
+                None,
+            ),
+            200,
+        );
+        assert_eq!(initial["permissions"].as_array().unwrap().len(), 1);
+        let announced = ws_rx.try_recv().expect("initial perm-race-1 broadcast");
+        assert_eq!(announced.event, crate::ws::ACP_EVENT_PERMISSION_REQUESTED);
+        assert_eq!(
+            announced.data["permission"]["request"]["request_id"],
+            "perm-race-1"
+        );
+        while ws_rx.try_recv().is_ok() {}
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *d1.pending_read_gate.lock().unwrap() = Some((entered_tx, release_rx));
+
+        let poll1_state = state.clone();
+        let poll1_path = format!("{SESSIONS}/{hosted_id}/permissions");
+        let poll1 =
+            std::thread::spawn(move || check(request(&poll1_state, "GET", &poll1_path, None), 200));
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("poll1 should snapshot perm-race-1 under event_sync_lock");
+
+        // Resolve perm-race-1 while poll1 holds the pre-resolution snapshot inside event_sync_lock.
+        let resolved = check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/permissions/perm-race-1/respond"),
+                Some(json!({"decision": "allow_once"})),
+            ),
+            200,
+        );
+        assert_eq!(resolved["outcome"], "confirmed");
+
+        let poll2_state = state.clone();
+        let poll2 =
+            std::thread::spawn(move || check(request(&poll2_state, "GET", SESSIONS, None), 200));
+
+        release_tx.send(()).unwrap();
+        let poll1_body = poll1.join().unwrap();
+        assert_eq!(
+            poll1_body["permissions"][0]["request"]["request_id"],
+            "perm-race-1"
+        );
+        let poll2_body = poll2.join().unwrap();
+        let poll2_row = poll2_body["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == hosted_id)
+            .unwrap();
+        assert_eq!(poll2_row["pending_permissions_count"], 0);
+        assert_eq!(poll2_row["acp_pending_permissions"], json!([]));
+
+        // Follow-up polls also return empty permissions and emit zero acp.permission_requested.
+        let after_perms = check(
+            request(
+                &state,
+                "GET",
+                &format!("{SESSIONS}/{hosted_id}/permissions"),
+                None,
+            ),
+            200,
+        );
+        assert_eq!(after_perms["permissions"], json!([]));
+        while let Ok(frame) = ws_rx.try_recv() {
+            assert_ne!(
+                frame.event,
+                crate::ws::ACP_EVENT_PERMISSION_REQUESTED,
+                "stale poll must never re-broadcast acp.permission_requested after resolution: {frame:?}"
+            );
+        }
+
+        // 5. After D1 is replaced by D2, calling sync_acp_driver_events with stale D1 emits
+        //    nothing and returns (Vec::new(), None).
+        *d1.permissions.lock().unwrap() = vec![make_perm("perm-stale-d1")];
+        *d1.usage.lock().unwrap() = Some(make_usage(9_999));
+        check(
+            request(
+                &state,
+                "POST",
+                &format!("/api/v1/hosted-sessions/{hosted_id}/restart"),
+                None,
+            ),
+            200,
+        );
+        let stale_driver: Arc<dyn fl_core::vendor_adapter::InteractiveSessionDriver> = d1.clone();
+        while ws_rx.try_recv().is_ok() {}
+        let (stale_perms, stale_usage) = state.sync_acp_driver_events(&hosted_id, &stale_driver);
+        assert!(stale_perms.is_empty());
+        assert!(stale_usage.is_none());
+        assert!(
+            ws_rx.try_recv().is_err(),
+            "stale replaced driver must emit no WS events"
+        );
     }
 }

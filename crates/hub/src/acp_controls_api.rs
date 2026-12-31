@@ -115,6 +115,16 @@ impl Drop for TestInteractiveSessionRegistry {
     }
 }
 
+#[cfg(test)]
+fn is_test_acp_driver(session_id: &str, driver: &Arc<dyn InteractiveSessionDriver>) -> bool {
+    TEST_ACP_DRIVERS.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|map| map.get(session_id))
+            .is_some_and(|registered| Arc::ptr_eq(registered, driver))
+    })
+}
+
 impl AcpDriverLookup for HubState {
     fn lookup_driver(&self, session_id: &str) -> Option<Arc<dyn InteractiveSessionDriver>> {
         self.resolve_driver(session_id).map(|(_, driver)| driver)
@@ -132,8 +142,12 @@ impl AcpDriverLookup for HubState {
         }) {
             return Some((session_id.to_string(), driver));
         }
-        let snap = crate::api::load_discovery_snapshot(self);
-        let record = crate::api::acp::target(&snap.acp_records, session_id)?;
+        let Ok(store) = self.open_store() else {
+            return None;
+        };
+        let names = crate::discovery::snapshot_discovery_names(&store);
+        drop(store);
+        let record = crate::api::acp::target(&names.acp_records, session_id)?;
         let driver = crate::api::acp::active_driver(self, record)?;
         Some((record.session_id.clone(), driver))
     }
@@ -287,7 +301,7 @@ pub(crate) fn route_with_lookup<L: AcpDriverLookup + ?Sized>(
                 state,
                 authority,
                 &canonical_id,
-                driver.as_ref(),
+                &driver,
                 req,
             ))
         }
@@ -387,8 +401,7 @@ fn handle_get_permissions<L: AcpDriverLookup + ?Sized>(
     let Some((canonical_id, driver)) = lookup.resolve_driver(session_id) else {
         return acp_session_not_found(session_id);
     };
-    state.sync_acp_driver_events(&canonical_id, &driver);
-    let permissions = driver.pending_permissions();
+    let (permissions, _) = state.sync_acp_driver_events(&canonical_id, &driver);
     HttpResponse::json(
         200,
         json!({
@@ -564,10 +577,9 @@ fn handle_get_acp_config<L: AcpDriverLookup + ?Sized>(
     let Some((canonical_id, driver)) = lookup.resolve_driver(session_id) else {
         return acp_session_not_found(session_id);
     };
-    state.sync_acp_driver_events(&canonical_id, &driver);
+    let (_, usage) = state.sync_acp_driver_events(&canonical_id, &driver);
     let config = driver.config();
     let operation_support = driver.operation_support();
-    let usage = driver.usage_snapshot();
     HttpResponse::json(
         200,
         json!({
@@ -677,23 +689,43 @@ fn map_driver_config_error(err: VendorAdapterError, escalation_promptable: bool)
 fn persist_acp_model_best_effort(
     state: &HubState,
     session_id: &str,
-    driver: &dyn InteractiveSessionDriver,
+    driver: &Arc<dyn InteractiveSessionDriver>,
     config: &InteractiveSessionConfig,
     model_mutated: bool,
     by: &str,
-) {
+) -> bool {
     let Ok(store) = state.open_store() else {
-        return;
+        return false;
     };
-    let Ok(Some(mut record)) = crate::lifecycle::get_hosted_session_by_id(&*store, session_id)
+    let Ok(authority_guard) =
+        fl_store::registry_authority::RegistryAuthorityGuard::acquire(&store, false)
     else {
-        return;
+        return false;
+    };
+    let mut record = match crate::lifecycle::get_hosted_session_by_id(&*store, session_id) {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            drop(store);
+            drop(authority_guard);
+            #[cfg(test)]
+            if is_test_acp_driver(session_id, driver) {
+                return true;
+            }
+            return false;
+        }
+        Err(_) => return false,
     };
     if record.status != crate::lifecycle::STATUS_RUNNING
         || !crate::lifecycle::is_live_hosted(&record)
-        || !crate::acp_sessions::record_matches_driver(&record, driver)
+        || !crate::acp_sessions::record_matches_driver(&record, driver.as_ref())
+        || crate::lifecycle::ensure_acp_assignment(&*store, &record).is_err()
+        || !state
+            .acp_driver(session_id)
+            .is_some_and(|live| Arc::ptr_eq(&live, driver))
     {
-        return;
+        drop(store);
+        drop(authority_guard);
+        return false;
     }
     let next_model = config
         .model
@@ -729,6 +761,47 @@ fn persist_acp_model_best_effort(
             state.discovery_snapshots.invalidate();
         }
     }
+    drop(store);
+    drop(authority_guard);
+    true
+}
+
+fn acp_driver_authorized_for_broadcast(
+    state: &HubState,
+    session_id: &str,
+    driver: &Arc<dyn InteractiveSessionDriver>,
+) -> bool {
+    let Ok(store) = state.open_store() else {
+        return false;
+    };
+    let Ok(authority_guard) =
+        fl_store::registry_authority::RegistryAuthorityGuard::acquire(&store, false)
+    else {
+        return false;
+    };
+    let record = match crate::lifecycle::get_hosted_session_by_id(&*store, session_id) {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            drop(store);
+            drop(authority_guard);
+            #[cfg(test)]
+            if is_test_acp_driver(session_id, driver) {
+                return true;
+            }
+            return false;
+        }
+        Err(_) => return false,
+    };
+    let authorized = record.status == crate::lifecycle::STATUS_RUNNING
+        && crate::lifecycle::is_live_hosted(&record)
+        && crate::acp_sessions::record_matches_driver(&record, driver.as_ref())
+        && crate::lifecycle::ensure_acp_assignment(&*store, &record).is_ok()
+        && state
+            .acp_driver(session_id)
+            .is_some_and(|live| Arc::ptr_eq(&live, driver));
+    drop(store);
+    drop(authority_guard);
+    authorized
 }
 
 /// Handle live ACP model and/or thinking-level updates against a bound [`InteractiveSessionDriver`].
@@ -739,7 +812,7 @@ pub(crate) fn handle_post_acp_model_for_driver(
     state: &HubState,
     authority: &HubAuthority,
     session_id: &str,
-    driver: &dyn InteractiveSessionDriver,
+    driver: &Arc<dyn InteractiveSessionDriver>,
     req: &HttpRequest,
 ) -> HttpResponse {
     if !authority.is_owner() {
@@ -853,15 +926,16 @@ pub(crate) fn handle_post_acp_model_for_driver(
             requested_level,
             "unadvertised_thinking_level",
         ) {
-            if mutated {
-                persist_acp_model_best_effort(
+            if mutated
+                && persist_acp_model_best_effort(
                     state,
                     session_id,
                     driver,
                     &latest_config,
                     model_mutated,
                     authority.actor_name(),
-                );
+                )
+            {
                 broadcast_acp_config_updated(state, session_id, latest_config);
             }
             return resp;
@@ -872,15 +946,16 @@ pub(crate) fn handle_post_acp_model_for_driver(
                 mutated = true;
             }
             Err(err) => {
-                if mutated {
-                    persist_acp_model_best_effort(
+                if mutated
+                    && persist_acp_model_best_effort(
                         state,
                         session_id,
                         driver,
                         &latest_config,
                         model_mutated,
                         authority.actor_name(),
-                    );
+                    )
+                {
                     broadcast_acp_config_updated(state, session_id, latest_config);
                 }
                 return map_driver_config_error(err, false);
@@ -888,15 +963,16 @@ pub(crate) fn handle_post_acp_model_for_driver(
         }
     }
 
-    if mutated {
-        persist_acp_model_best_effort(
+    if mutated
+        && persist_acp_model_best_effort(
             state,
             session_id,
             driver,
             &latest_config,
             model_mutated,
             authority.actor_name(),
-        );
+        )
+    {
         broadcast_acp_config_updated(state, session_id, latest_config.clone());
     }
     HttpResponse::json(
@@ -964,7 +1040,9 @@ fn handle_post_acp_mode<L: AcpDriverLookup + ?Sized>(
     }
     match driver.set_mode(mode, body.confirm_escalation, ACP_CONTROL_TIMEOUT) {
         Ok(updated) => {
-            broadcast_acp_config_updated(state, &canonical_id, updated.clone());
+            if acp_driver_authorized_for_broadcast(state, &canonical_id, &driver) {
+                broadcast_acp_config_updated(state, &canonical_id, updated.clone());
+            }
             HttpResponse::json(
                 200,
                 json!({

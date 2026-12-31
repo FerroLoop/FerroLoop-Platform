@@ -508,7 +508,7 @@ impl AcpEventWatcherGuard {
             .spawn(move || {
                 let (lock, cvar) = &*thread_signal;
                 while !thread_stopped.load(Ordering::Acquire) {
-                    state.sync_acp_driver_events(&session_id, &driver);
+                    let _ = state.sync_acp_driver_events(&session_id, &driver);
                     let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
                     if *guard || thread_stopped.load(Ordering::Acquire) {
                         break;
@@ -641,7 +641,8 @@ impl AcpDrainClaim {
             _ => return,
         };
         if let Some(live) = live_driver {
-            self.state
+            let _ = self
+                .state
                 .sync_acp_driver_events(&self.item.session_id, live);
         }
         self.settle(outcome);

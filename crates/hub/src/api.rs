@@ -11647,7 +11647,7 @@ pub(crate) fn handle_post_session_model_with(
             state,
             authority,
             &record.session_id,
-            driver.as_ref(),
+            &driver,
             req,
         );
     }
