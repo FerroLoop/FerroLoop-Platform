@@ -194,12 +194,12 @@ impl AcpTurnTracker {
             }
             match &update.kind {
                 AcpSessionUpdateKind::ToolCall(tc) if !tc.status.is_active() => {
-                    self.terminal_tools.insert(tc.tool_call_id.clone());
+                    self.mark_tool_terminal(tc.tool_call_id.clone());
                 }
                 AcpSessionUpdateKind::ToolCallUpdate(tcu)
                     if tcu.status.is_some_and(|s| !s.is_active()) =>
                 {
-                    self.terminal_tools.insert(tcu.tool_call_id.clone());
+                    self.mark_tool_terminal(tcu.tool_call_id.clone());
                 }
                 _ => {}
             }
@@ -315,11 +315,7 @@ impl AcpTurnTracker {
                         self.active_tools.insert(tc.tool_call_id.clone(), tc.status);
                     }
                 } else {
-                    self.active_tools.remove(&tc.tool_call_id);
-                    self.terminal_tools.insert(tc.tool_call_id.clone());
-                    if self.active_tools.is_empty() {
-                        self.awaiting_post_end_turn_tools = false;
-                    }
+                    self.mark_tool_terminal(tc.tool_call_id.clone());
                 }
             }
             AcpSessionUpdateKind::ToolCallUpdate(tcu) => {
@@ -334,11 +330,7 @@ impl AcpTurnTracker {
                             self.active_tools.insert(tcu.tool_call_id.clone(), status);
                         }
                     } else {
-                        self.active_tools.remove(&tcu.tool_call_id);
-                        self.terminal_tools.insert(tcu.tool_call_id.clone());
-                        if self.active_tools.is_empty() {
-                            self.awaiting_post_end_turn_tools = false;
-                        }
+                        self.mark_tool_terminal(tcu.tool_call_id.clone());
                     }
                 }
             }
@@ -531,6 +523,14 @@ impl AcpTurnTracker {
         false
     }
 
+    fn mark_tool_terminal(&mut self, tool_call_id: String) {
+        self.active_tools.remove(&tool_call_id);
+        self.terminal_tools.insert(tool_call_id);
+        if self.active_tools.is_empty() {
+            self.awaiting_post_end_turn_tools = false;
+        }
+    }
+
     fn retire_current_turn_message_ids(&mut self) {
         for id in self.current_turn_message_ids.drain_in_order() {
             self.prior_message_ids.insert(id);
@@ -571,22 +571,19 @@ pub fn reconcile_replay(
         };
     }
 
-    // Pre-scan ALL updates for `expected_session` for any contradiction against
-    // `(request_id, observed_turn_id)`. Any contradiction anywhere in the replay for
-    // `expected_session` immediately fails closed to `OutcomeUnknown`.
+    // Pre-scan ALL updates for `expected_session` for contradictions against
+    // `(request_id, observed_turn_id)`.
+    // - Hard contradiction: any update carrying `observed_turn_id` with a different
+    //   `clientRequestId` immediately fails closed to `OutcomeUnknown`.
+    // - Request-side contradiction: on a multi-message turn the server may echo `request_id`
+    //   across distinct user/thought/agent `message_id`s, so a different `message_id` on an
+    //   update for `request_id` is only a contradiction when `request_id` carried at least one
+    //   `message_id` on `expected_session` and never matched `observed_turn_id`.
+    let mut saw_req_with_any_msg_id = false;
+    let mut saw_req_matching_obs_id = false;
     for update in replayed_updates {
         if update.session_id != *expected_session {
             continue;
-        }
-        if update.client_request_id.as_deref() == Some(request_id)
-            && let (Some(obs_id), Some(msg_id)) = (observed_turn_id, update.message_id.as_deref())
-            && msg_id != obs_id
-        {
-            return TurnDeliveryOutcome::OutcomeUnknown {
-                stage: "reconcile_replay".to_owned(),
-                message: "replayed session updates contain contradictory message_id for request_id"
-                    .to_owned(),
-            };
         }
         if let Some(obs_id) = observed_turn_id
             && update.message_id.as_deref() == Some(obs_id)
@@ -599,6 +596,21 @@ pub fn reconcile_replay(
                     .to_owned(),
             };
         }
+        if update.client_request_id.as_deref() == Some(request_id)
+            && let Some(msg_id) = update.message_id.as_deref()
+        {
+            saw_req_with_any_msg_id = true;
+            if observed_turn_id == Some(msg_id) {
+                saw_req_matching_obs_id = true;
+            }
+        }
+    }
+    if observed_turn_id.is_some() && saw_req_with_any_msg_id && !saw_req_matching_obs_id {
+        return TurnDeliveryOutcome::OutcomeUnknown {
+            stage: "reconcile_replay".to_owned(),
+            message: "replayed session updates contain contradictory message_id for request_id"
+                .to_owned(),
+        };
     }
 
     // Correlation leg 1: explicit server-echoed `_meta.clientRequestId == request_id` on
@@ -621,7 +633,11 @@ pub fn reconcile_replay(
     }
     if leg1_matched {
         return TurnDeliveryOutcome::Accepted {
-            turn_id: leg1_turn_id.or_else(|| observed_turn_id.map(ToOwned::to_owned)),
+            turn_id: if saw_req_matching_obs_id {
+                observed_turn_id.map(ToOwned::to_owned)
+            } else {
+                leg1_turn_id.or_else(|| observed_turn_id.map(ToOwned::to_owned))
+            },
         };
     }
 
@@ -730,6 +746,23 @@ mod tests {
         AcpSessionUpdate {
             session_id,
             kind: AcpSessionUpdateKind::UserMessageChunk {
+                text: Some(text.to_owned()),
+                content_type: Some("text".to_owned()),
+            },
+            message_id: message_id.map(ToOwned::to_owned),
+            client_request_id: client_request_id.map(ToOwned::to_owned),
+        }
+    }
+
+    fn agent_chunk(
+        session_id: AcpSessionId,
+        text: &str,
+        message_id: Option<&str>,
+        client_request_id: Option<&str>,
+    ) -> AcpSessionUpdate {
+        AcpSessionUpdate {
+            session_id,
+            kind: AcpSessionUpdateKind::AgentMessageChunk {
                 text: Some(text.to_owned()),
                 content_type: Some("text".to_owned()),
             },
@@ -1592,6 +1625,154 @@ mod tests {
             .on_prompt_error(&RpcId::String("p-1".into()))
             .unwrap();
         assert!(tracker.active_prompt().is_none());
+        assert_eq!(tracker.readiness(true), AdapterReadiness::ReadyIdle);
+    }
+
+    #[test]
+    fn reconcile_replay_accepts_multi_message_turn_when_request_id_matches_observed_turn_id() {
+        // Normal multi-message turn: server echoes clientRequestId across distinct user, thought,
+        // and agent message_ids. Agreement on `observed_turn_id` ("msg-1") MUST accept and prefer
+        // `observed_turn_id` regardless of chunk order.
+        let multi_msg = vec![
+            user_chunk(sid_a(), "run checks", Some("msg-1"), Some("req-1")),
+            agent_chunk(sid_a(), "running checks", Some("msg-2"), Some("req-1")),
+        ];
+        assert_eq!(
+            reconcile_replay(&sid_a(), "req-1", Some("msg-1"), &multi_msg),
+            TurnDeliveryOutcome::Accepted {
+                turn_id: Some("msg-1".to_owned()),
+            }
+        );
+
+        let reversed_multi_msg = vec![
+            agent_chunk(sid_a(), "running checks", Some("msg-2"), Some("req-1")),
+            AcpSessionUpdate {
+                session_id: sid_a(),
+                kind: AcpSessionUpdateKind::AgentThoughtChunk {
+                    text: Some("thinking".to_owned()),
+                    content_type: Some("text".to_owned()),
+                },
+                message_id: Some("msg-3".to_owned()),
+                client_request_id: Some("req-1".to_owned()),
+            },
+            user_chunk(sid_a(), "run checks", Some("msg-1"), Some("req-1")),
+        ];
+        assert_eq!(
+            reconcile_replay(&sid_a(), "req-1", Some("msg-1"), &reversed_multi_msg),
+            TurnDeliveryOutcome::Accepted {
+                turn_id: Some("msg-1".to_owned()),
+            }
+        );
+
+        // True contradiction: `req-1` paired ONLY with different message_id(s) (never "msg-1")
+        // MUST STILL fail closed to OutcomeUnknown.
+        let agent_contradiction = vec![
+            agent_chunk(sid_a(), "other", Some("msg-other"), Some("req-1")),
+            agent_chunk(sid_a(), "tail", None, Some("req-1")),
+        ];
+        assert!(
+            reconcile_replay(&sid_a(), "req-1", Some("msg-1"), &agent_contradiction)
+                .is_outcome_unknown()
+        );
+
+        // Hard contradiction: any update for `observed_turn_id` carrying a different
+        // clientRequestId MUST STILL fail closed even when another update matched both.
+        let hard_contradiction = vec![
+            user_chunk(sid_a(), "run checks", Some("msg-1"), Some("req-1")),
+            agent_chunk(sid_a(), "running checks", Some("msg-2"), Some("req-1")),
+            user_chunk(sid_a(), "conflict", Some("msg-1"), Some("req-other")),
+        ];
+        assert!(
+            reconcile_replay(&sid_a(), "req-1", Some("msg-1"), &hard_contradiction)
+                .is_outcome_unknown()
+        );
+    }
+
+    #[test]
+    fn seed_from_replay_clears_active_tools_and_restores_ready_idle_maintaining_disjoint_sets() {
+        let mut tracker = AcpTurnTracker::new(sid_a());
+        tracker
+            .begin_prompt(RpcId::Number(1), "req-1".into(), true)
+            .unwrap();
+        tracker
+            .on_session_update(&tool_call_start(
+                sid_a(),
+                "tc-1",
+                AcpToolCallStatus::Pending,
+            ))
+            .unwrap();
+        tracker
+            .on_session_update(&tool_call_start(
+                sid_a(),
+                "tc-2",
+                AcpToolCallStatus::InProgress,
+            ))
+            .unwrap();
+        tracker
+            .on_prompt_result(
+                &RpcId::Number(1),
+                PromptResult {
+                    stop_reason: AcpStopReason::EndTurn,
+                    usage: None,
+                },
+            )
+            .unwrap();
+
+        assert!(tracker.is_awaiting_post_end_turn_tools());
+        assert_eq!(tracker.readiness(true), AdapterReadiness::Busy);
+        assert!(!tracker.can_accept_prompt(true));
+
+        // Seed terminal ToolCall for tc-1 on bound session and a foreign-session terminal
+        // ToolCallUpdate for tc-2 (which must be ignored).
+        tracker.seed_from_replay(&[
+            tool_call_start(sid_a(), "tc-1", AcpToolCallStatus::Completed),
+            tool_call_update(sid_b(), "tc-2", AcpToolCallStatus::Completed),
+        ]);
+        assert!(!tracker.active_tools().contains_key("tc-1"));
+        assert!(tracker.terminal_tools.contains("tc-1"));
+        assert!(tracker.active_tools().contains_key("tc-2"));
+        assert!(!tracker.terminal_tools.contains("tc-2"));
+        assert!(
+            tracker
+                .active_tools()
+                .keys()
+                .all(|id| !tracker.terminal_tools.contains(id))
+        );
+        assert!(tracker.is_awaiting_post_end_turn_tools());
+        assert_eq!(tracker.readiness(true), AdapterReadiness::Busy);
+
+        // Seed terminal ToolCallUpdate for remaining active tool tc-2 -> clears active_tools,
+        // clears awaiting_post_end_turn_tools, and restores ReadyIdle.
+        tracker.seed_from_replay(&[tool_call_update(sid_a(), "tc-2", AcpToolCallStatus::Failed)]);
+        assert!(tracker.active_tools().is_empty());
+        assert!(tracker.terminal_tools.contains("tc-1"));
+        assert!(tracker.terminal_tools.contains("tc-2"));
+        assert!(
+            tracker
+                .active_tools()
+                .keys()
+                .all(|id| !tracker.terminal_tools.contains(id))
+        );
+        assert!(!tracker.is_awaiting_post_end_turn_tools());
+        assert_eq!(tracker.readiness(true), AdapterReadiness::ReadyIdle);
+        assert!(tracker.can_accept_prompt(true));
+
+        // Late active updates for replay-terminated tools MUST NOT reactivate them.
+        tracker
+            .on_session_update(&tool_call_start(
+                sid_a(),
+                "tc-1",
+                AcpToolCallStatus::InProgress,
+            ))
+            .unwrap();
+        tracker
+            .on_session_update(&tool_call_update(
+                sid_a(),
+                "tc-2",
+                AcpToolCallStatus::InProgress,
+            ))
+            .unwrap();
+        assert!(tracker.active_tools().is_empty());
         assert_eq!(tracker.readiness(true), AdapterReadiness::ReadyIdle);
     }
 }
