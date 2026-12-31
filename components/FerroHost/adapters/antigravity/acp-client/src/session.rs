@@ -1,7 +1,7 @@
 //! Zero-deadlock reader/writer ACP session controller (`AcpSession`), strict `launch` /
 //! `resume` / `load` handshakes, live config updates, and pluggable read-only replay loader.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -49,7 +49,7 @@ pub const ACP_CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_COMPLETED_PROMPTS: usize = 64;
 const MAX_PENDING_CONFIG_RPCS: usize = 64;
 const MAX_PRE_BIND_UPDATES: usize = 1024;
-const MAX_SEEN_PERMISSION_KEYS: usize = 4096;
+pub(crate) const MAX_SEEN_PUBLIC_PERMISSION_KEYS: usize = 4096;
 
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -769,10 +769,11 @@ pub(crate) struct SessionState {
     pub(crate) transmitting_permission: Option<TransmittingPermission>,
     pub(crate) in_flight_permissions: HashMap<RpcId, InFlightPermissionResponse>,
     pub(crate) active_permission_responders: Vec<ActivePermissionResponder>,
-    seen_permission_keys: HashSet<(String, String)>,
-    seen_permission_key_order: VecDeque<(String, String)>,
-    ambiguous_permission_tools: HashSet<String>,
-    all_permission_tools_ambiguous: bool,
+    pub(crate) seen_public_permission_keys: BTreeSet<(String, String)>,
+    rejected_permission_request_ids: BTreeSet<String>,
+    all_permission_ids_fenced: bool,
+    pub(crate) ambiguous_permission_tools: HashSet<String>,
+    pub(crate) all_permission_tools_ambiguous: bool,
     ambiguous_session_permissions: bool,
     pub(crate) turn_cancelled_seq: u64,
     pub(crate) cancel_in_progress: usize,
@@ -822,8 +823,9 @@ impl SessionState {
             transmitting_permission: None,
             in_flight_permissions: HashMap::new(),
             active_permission_responders: Vec::new(),
-            seen_permission_keys: HashSet::new(),
-            seen_permission_key_order: VecDeque::new(),
+            seen_public_permission_keys: BTreeSet::new(),
+            rejected_permission_request_ids: BTreeSet::new(),
+            all_permission_ids_fenced: false,
             ambiguous_permission_tools: HashSet::new(),
             all_permission_tools_ambiguous: false,
             ambiguous_session_permissions: false,
@@ -921,22 +923,23 @@ impl SessionState {
         self.completed_prompts.insert(rpc_id, completion);
     }
 
-    fn record_seen_permission_key(&mut self, turn_id: String, request_id: String) {
-        let key = (turn_id, request_id);
-        if !self.seen_permission_keys.contains(&key) {
-            while self.seen_permission_key_order.len() >= MAX_SEEN_PERMISSION_KEYS {
-                if let Some(evicted) = self.seen_permission_key_order.pop_front() {
-                    self.seen_permission_keys.remove(&evicted);
-                }
-            }
-            self.seen_permission_key_order.push_back(key.clone());
-            self.seen_permission_keys.insert(key);
+    fn record_rejected_permission_id(&mut self, request_id: &str) {
+        if self.all_permission_ids_fenced
+            || self.rejected_permission_request_ids.contains(request_id)
+        {
+            return;
+        }
+        if self.rejected_permission_request_ids.len() >= MAX_SEEN_PUBLIC_PERMISSION_KEYS {
+            self.all_permission_ids_fenced = true;
+        } else {
+            self.rejected_permission_request_ids
+                .insert(request_id.to_owned());
         }
     }
 
     fn mark_tool_ambiguous(&mut self, tool_call_id: &str) {
         if !self.ambiguous_permission_tools.contains(tool_call_id) {
-            if self.ambiguous_permission_tools.len() >= MAX_SEEN_PERMISSION_KEYS {
+            if self.ambiguous_permission_tools.len() >= MAX_SEEN_PUBLIC_PERMISSION_KEYS {
                 self.all_permission_tools_ambiguous = true;
             } else {
                 self.ambiguous_permission_tools
@@ -951,6 +954,7 @@ impl SessionState {
         request_id: &str,
         tool_call_id: &str,
     ) {
+        self.record_rejected_permission_id(request_id);
         self.mark_tool_ambiguous(tool_call_id);
         self.ambiguous_session_permissions = true;
         let mut collided_tools = Vec::new();
@@ -986,7 +990,8 @@ impl SessionState {
         }
     }
 
-    fn record_corrupt_permission_ambiguity(&mut self) {
+    fn record_corrupt_permission_ambiguity(&mut self, rpc_id: &RpcId) {
+        self.record_rejected_permission_id(&rpc_id.to_string());
         self.all_permission_tools_ambiguous = true;
         self.ambiguous_session_permissions = true;
         for entry in &mut self.tracked_permissions {
@@ -1439,6 +1444,11 @@ impl RawConnection {
         entry: &TrackedPermission,
     ) -> bool {
         self.is_alive(state)
+            && !entry.ambiguous_collision
+            && !state.all_permission_tools_ambiguous
+            && !state
+                .ambiguous_permission_tools
+                .contains(&entry.tool_call_id)
             && entry.turn_cancelled_seq == state.turn_cancelled_seq
             && match &entry.prompt_rpc_id {
                 Some(expected_prompt_rpc) => {
@@ -1856,11 +1866,19 @@ impl Drop for SessionOpenGuard<'_> {
     }
 }
 
+/// Tracks the first observable post-`inner.fill_buf()` `permission_publish_seq` load for newly
+/// exposed bytes, preserving original byte-run sequences for already-buffered prefixes (including
+/// growing-buffer `BufRead` implementations).
+///
+/// Unresolved blocking `std::io::BufRead` limitation (`#3B` / `acp-receive-ordering`): if
+/// `inner.fill_buf()` returns a pre-LF frame and the reader thread is preempted before loading
+/// `permission_publish_seq` while `\n` publishes, the sampled sequence matches an immediate
+/// post-publication reply and is NOT causal proof of peer acknowledgment.
 struct PublishSeqReader<'a> {
     inner: &'a mut dyn std::io::BufRead,
     publish_seq: &'a AtomicU64,
-    remaining_in_last_fill: usize,
-    last_fill_seq: u64,
+    buffered_runs: VecDeque<(usize, u64)>,
+    last_observed_seq: u64,
     line_first_fill_seq: Option<u64>,
 }
 
@@ -1869,8 +1887,8 @@ impl<'a> PublishSeqReader<'a> {
         Self {
             inner,
             publish_seq,
-            remaining_in_last_fill: 0,
-            last_fill_seq: publish_seq.load(Ordering::Acquire),
+            buffered_runs: VecDeque::new(),
+            last_observed_seq: publish_seq.load(Ordering::Acquire),
             line_first_fill_seq: None,
         }
     }
@@ -1880,41 +1898,99 @@ impl<'a> PublishSeqReader<'a> {
     }
 
     fn finish_line_seq(&self) -> u64 {
-        self.line_first_fill_seq.unwrap_or(self.last_fill_seq)
+        self.line_first_fill_seq.unwrap_or(self.last_observed_seq)
+    }
+
+    fn drain_front(&mut self, mut amt: usize) -> (usize, Option<u64>) {
+        let mut drained = 0usize;
+        let mut first_seq = None;
+        while amt > 0 {
+            let Some((run_len, run_seq)) = self.buffered_runs.front_mut() else {
+                break;
+            };
+            if first_seq.is_none() {
+                first_seq = Some(*run_seq);
+            }
+            if amt < *run_len {
+                *run_len -= amt;
+                drained += amt;
+                amt = 0;
+            } else {
+                let taken = *run_len;
+                amt -= taken;
+                drained += taken;
+                self.buffered_runs.pop_front();
+            }
+        }
+        (drained, first_seq)
+    }
+
+    fn trim_back(buffered_runs: &mut VecDeque<(usize, u64)>, mut amt: usize) {
+        while amt > 0 {
+            let Some((run_len, _)) = buffered_runs.back_mut() else {
+                break;
+            };
+            if amt < *run_len {
+                *run_len -= amt;
+                amt = 0;
+            } else {
+                amt -= *run_len;
+                buffered_runs.pop_back();
+            }
+        }
     }
 }
 
 impl io::Read for PublishSeqReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let was_empty = self.remaining_in_last_fill == 0;
         let n = self.inner.read(buf)?;
         if n > 0 {
-            if was_empty {
-                self.last_fill_seq = self.publish_seq.load(Ordering::Acquire);
-            }
-            self.line_first_fill_seq.get_or_insert(self.last_fill_seq);
+            let (drained, first_drained_seq) = self.drain_front(n);
+            let line_seq = if drained < n {
+                let seq = self.publish_seq.load(Ordering::Acquire);
+                self.last_observed_seq = seq;
+                first_drained_seq.unwrap_or(seq)
+            } else {
+                first_drained_seq.unwrap_or(self.last_observed_seq)
+            };
+            self.line_first_fill_seq.get_or_insert(line_seq);
         }
-        self.remaining_in_last_fill = self.remaining_in_last_fill.saturating_sub(n);
         Ok(n)
     }
 }
 
 impl io::BufRead for PublishSeqReader<'_> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        let was_empty = self.remaining_in_last_fill == 0;
         let buf = self.inner.fill_buf()?;
+        let total_tracked: usize = self.buffered_runs.iter().map(|(len, _)| *len).sum();
         if !buf.is_empty() {
-            if was_empty || buf.len() > self.remaining_in_last_fill {
-                self.last_fill_seq = self.publish_seq.load(Ordering::Acquire);
-                self.remaining_in_last_fill = buf.len();
+            if buf.len() > total_tracked {
+                let extra = buf.len() - total_tracked;
+                let seq = self.publish_seq.load(Ordering::Acquire);
+                self.last_observed_seq = seq;
+                if let Some((last_len, last_seq)) = self.buffered_runs.back_mut()
+                    && *last_seq == seq
+                {
+                    *last_len += extra;
+                } else {
+                    self.buffered_runs.push_back((extra, seq));
+                }
+            } else if buf.len() < total_tracked {
+                Self::trim_back(&mut self.buffered_runs, total_tracked - buf.len());
             }
-            self.line_first_fill_seq.get_or_insert(self.last_fill_seq);
+            let front_seq = self
+                .buffered_runs
+                .front()
+                .map_or(self.last_observed_seq, |(_, seq)| *seq);
+            self.line_first_fill_seq.get_or_insert(front_seq);
+        } else {
+            self.buffered_runs.clear();
         }
         Ok(buf)
     }
 
     fn consume(&mut self, amt: usize) {
-        self.remaining_in_last_fill = self.remaining_in_last_fill.saturating_sub(amt);
+        self.drain_front(amt);
         self.inner.consume(amt);
     }
 }
@@ -2672,7 +2748,7 @@ fn handle_incoming_message(
                     if (state.open_sealed || state.replay_buffer.is_none())
                         && is_params_relevant_to_bound_session(state, &params)
                     {
-                        state.record_corrupt_permission_ambiguity();
+                        state.record_corrupt_permission_ambiguity(&id);
                         state.latch_protocol_integrity_fence(format!(
                             "corrupt session/request_permission on bound ACP session: {proto_err}"
                         ));
@@ -2715,10 +2791,19 @@ fn handle_incoming_message(
             let tool_call_id = perm_req.tool_call.tool_call_id.clone();
             let request_id_str = id.to_string();
             if !is_valid_contract_id(&request_id_str)
+                || state.all_permission_ids_fenced
+                || state
+                    .rejected_permission_request_ids
+                    .contains(&request_id_str)
+                || state.tracker.as_ref().is_some_and(|t| {
+                    t.pending_permissions()
+                        .keys()
+                        .any(|k| *k == id || k.to_string() == request_id_str)
+                })
                 || state
                     .tracked_permissions
                     .iter()
-                    .any(|p| p.contract_request.request_id == request_id_str)
+                    .any(|p| p.rpc_id == id || p.contract_request.request_id == request_id_str)
                 || state
                     .transmitting_permission
                     .as_ref()
@@ -2745,13 +2830,18 @@ fn handle_incoming_message(
                 );
                 return;
             }
-            if state
-                .seen_permission_keys
-                .contains(&(turn_id.clone(), request_id_str.clone()))
-            {
+            let public_key = (turn_id.clone(), request_id_str.clone());
+            if state.seen_public_permission_keys.contains(&public_key) {
                 state.record_rejected_permission_ambiguity(&id, &request_id_str, &tool_call_id);
                 state.latch_protocol_integrity_fence(format!(
                     "reused session/request_permission key ({turn_id}, {request_id_str})"
+                ));
+                return;
+            }
+            if state.seen_public_permission_keys.len() >= MAX_SEEN_PUBLIC_PERMISSION_KEYS {
+                state.record_rejected_permission_ambiguity(&id, &request_id_str, &tool_call_id);
+                state.latch_protocol_integrity_fence(format!(
+                    "per-binding public session/request_permission key capacity ({MAX_SEEN_PUBLIC_PERMISSION_KEYS}) exhausted without silent eviction"
                 ));
                 return;
             }
@@ -2764,7 +2854,7 @@ fn handle_incoming_message(
                 if has_active_prompt {
                     state.active_prompt_saw_evidence = true;
                 }
-                state.record_seen_permission_key(turn_id.clone(), request_id_str.clone());
+                state.seen_public_permission_keys.insert(public_key);
                 let turn_cancelled_seq = state.turn_cancelled_seq;
                 state.tracked_permissions.push(TrackedPermission {
                     rpc_id: id,
@@ -4313,13 +4403,54 @@ mod tests {
             "EOF refill after publish_seq increment must not overwrite pre-LF line seq"
         );
         assert_eq!(
-            seq_reader.last_fill_seq, 0,
-            "empty EOF fill_buf must not overwrite last_fill_seq"
+            seq_reader.last_observed_seq, 0,
+            "empty EOF fill_buf must not overwrite last_observed_seq"
         );
 
-        // Also verify `Read::read` does not overwrite `last_fill_seq` on 0-byte EOF.
+        // Also verify `Read::read` does not overwrite `last_observed_seq` on 0-byte EOF.
         let mut scratch = [0u8; 8];
         assert_eq!(seq_reader.read(&mut scratch).unwrap(), 0);
-        assert_eq!(seq_reader.last_fill_seq, 0);
+        assert_eq!(seq_reader.last_observed_seq, 0);
+    }
+
+    #[test]
+    fn jarvis_fill_growing_prefix() {
+        struct Growing(usize);
+        impl io::Read for Growing {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                unreachable!()
+            }
+        }
+        impl io::BufRead for Growing {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                let len = if self.0 == 0 { 4 } else { 6 };
+                Ok(&b"a\nb\nc\n"[self.0..len])
+            }
+            fn consume(&mut self, n: usize) {
+                self.0 += n;
+            }
+        }
+        let seq = AtomicU64::new(0);
+        let mut inner = Growing(0);
+        let mut reader = PublishSeqReader::new(&mut inner, &seq);
+        reader.begin_line();
+        assert_eq!(
+            read_acp_frame_line(&mut reader).unwrap().as_deref(),
+            Some("a")
+        );
+        assert_eq!(reader.finish_line_seq(), 0);
+        seq.store(1, Ordering::Release);
+        reader.begin_line();
+        assert_eq!(
+            read_acp_frame_line(&mut reader).unwrap().as_deref(),
+            Some("b")
+        );
+        assert_eq!(reader.finish_line_seq(), 0, "b was already visible with a");
+        reader.begin_line();
+        assert_eq!(
+            read_acp_frame_line(&mut reader).unwrap().as_deref(),
+            Some("c")
+        );
+        assert_eq!(reader.finish_line_seq(), 1);
     }
 }

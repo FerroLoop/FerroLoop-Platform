@@ -10479,47 +10479,35 @@ mod post_full_line_handoff {
     #[test]
     fn colliding_permission_while_tracked_poisons_subsequent_respond_and_tool_update() {
         use std::collections::VecDeque;
-        use std::time::Instant;
 
+        let (send_dup_tx, send_dup_rx) = std::sync::mpsc::channel();
         let (dup_processed_tx, dup_processed_rx) = std::sync::mpsc::channel();
-        let (update_processed_tx, update_processed_rx) = std::sync::mpsc::channel();
         let (mut transport, server) = spawn_fake_server(move |s| {
             s.handle_standard_initialize();
             s.handle_standard_session_new(TEST_SESSION_ID);
             let _p = s.expect_method("session/prompt");
-            // Original permission String("1") for tool "T", followed immediately BEFORE
-            // `respond()` starts by colliding Number(1) for tool "T-dup".
+            // Original permission String("1") for tool "T", followed BEFORE `respond()` starts
+            // by colliding Number(1) for tool "T-dup".
             s.send_permission_request(
                 json!("1"),
                 TEST_SESSION_ID,
                 "T",
                 standard_permission_options(),
             );
+            send_dup_rx.recv_timeout(TIMEOUT).unwrap();
             s.send_permission_request(
                 json!(1),
                 TEST_SESSION_ID,
                 "T-dup",
                 standard_permission_options(),
             );
-            let answer = s.read_frame().expect("permission reply for String(\"1\")");
-            assert_eq!(answer["id"], json!("1"));
-            s.send_update(
-                TEST_SESSION_ID,
-                json!({
-                    "sessionUpdate": "tool_call_update",
-                    "toolCallId": "T",
-                    "status": "completed"
-                }),
-                None,
-            );
             while s.read_frame().is_some() {}
         });
         // Line 4 = colliding Number(1) processed while String("1") is still in `tracked_permissions`.
-        // Line 5 = tool_call_update("T", "completed") processed after permission reply is published.
         transport.reader = Box::new(MultiThresholdLineObserverBufRead {
             inner: transport.reader,
             seen_newlines: 0,
-            thresholds: VecDeque::from([(4, dup_processed_tx), (5, update_processed_tx)]),
+            thresholds: VecDeque::from([(4, dup_processed_tx)]),
         });
 
         let session = AcpSession::launch_with_transport(
@@ -10533,10 +10521,16 @@ mod post_full_line_handoff {
         let _h = session
             .start_turn(TurnRequest::new(session.binding(), "R").unwrap(), "x")
             .unwrap();
-        // Wait until BOTH String("1") and colliding Number(1) have been handled by `reader_loop`.
-        dup_processed_rx.recv_timeout(TIMEOUT).unwrap();
         let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
         assert_eq!(req.request_id, "1");
+        let response = PendingPermission::new(req.clone())
+            .unwrap()
+            .decide(&req, PermissionDecision::AllowOnce)
+            .unwrap();
+
+        // Now deliver colliding Number(1) before `respond()` runs and wait until processed.
+        send_dup_tx.send(()).unwrap();
+        dup_processed_rx.recv_timeout(TIMEOUT).unwrap();
         {
             let guard = session.conn.state.0.lock().unwrap();
             assert!(guard.protocol_integrity_fence);
@@ -10550,45 +10544,22 @@ mod post_full_line_handoff {
                 "colliding Number(1) while String(\"1\") is in tracked_permissions must poison TrackedPermission::ambiguous_collision"
             );
         }
+        assert!(
+            session.pending_interactive_permissions().is_empty(),
+            "poisoned tracked permission must be hidden from pending_interactive_permissions()"
+        );
+        assert!(
+            session.pending_permissions().is_empty(),
+            "poisoned tracked permission must be hidden from pending_permissions()"
+        );
 
-        let response = PendingPermission::new(req.clone())
-            .unwrap()
-            .decide(&req, PermissionDecision::AllowOnce)
-            .unwrap();
-        let rpc_id = RpcId::String("1".to_owned());
-        let gate = arm_after_full_line_before_arm_gate(session.conn.conn_id, rpc_id.clone());
-        let (outcome, exit_elapsed) = thread::scope(|scope| {
-            let replied = scope.spawn(|| session.respond(response, TIMEOUT));
-            assert!(gate.wait_until_paused(TIMEOUT));
-            update_processed_rx.recv_timeout(TIMEOUT).unwrap();
-            {
-                let guard = session.conn.state.0.lock().unwrap();
-                assert!(
-                    guard
-                        .in_flight_permissions
-                        .get(&rpc_id)
-                        .is_some_and(|inf| inf.ambiguous_collision && !inf.confirmed),
-                    "tool_call_update(\"T\", \"completed\") must NOT confirm poisoned String(\"1\")"
-                );
-            }
-            let t0 = Instant::now();
-            gate.release();
-            (replied.join().unwrap(), t0.elapsed())
-        });
-
+        let outcome = session.respond(response, TIMEOUT);
         assert!(
             matches!(
                 outcome,
-                TurnDeliveryOutcome::OutcomeUnknown {
-                    ref stage,
-                    ref message,
-                } if stage == "session/request_permission" && message.contains("ambiguous")
+                TurnDeliveryOutcome::Rejected { ref reason } if reason.contains("ambiguous")
             ),
-            "colliding Number(1) before respond() must force OutcomeUnknown (NOT Accepted), got {outcome:?}"
-        );
-        assert!(
-            exit_elapsed < Duration::from_millis(500),
-            "poisoned respond() must exit promptly (elapsed={exit_elapsed:?})"
+            "colliding Number(1) before respond() must reject pre-flight with zero wire frames, got {outcome:?}"
         );
         assert_eq!(
             session.observe(session.binding(), TIMEOUT),
@@ -10598,7 +10569,11 @@ mod post_full_line_handoff {
         let rec = server.recorder.clone();
         drop(session);
         server.join();
-        assert_eq!(rec.permission_responses().len(), 1);
+        assert!(
+            rec.permission_responses().is_empty(),
+            "pre-flight ambiguity rejection must transmit zero wire frames, got {:?}",
+            rec.permission_responses()
+        );
     }
 
     #[test]
@@ -10607,6 +10582,7 @@ mod post_full_line_handoff {
         use std::time::Instant;
 
         for while_in_flight in [true, false] {
+            let (send_corrupt_tx, send_corrupt_rx) = std::sync::mpsc::channel();
             let (corrupt_before_respond_tx, corrupt_before_respond_rx) = std::sync::mpsc::channel();
             let (update_processed_tx, update_processed_rx) = std::sync::mpsc::channel();
 
@@ -10632,14 +10608,15 @@ mod post_full_line_handoff {
                 });
                 if !while_in_flight {
                     // Corrupt request arrives while `"1"` for `"A"` is still in `tracked_permissions`.
+                    send_corrupt_rx.recv_timeout(TIMEOUT).unwrap();
                     s.send_json(&corrupt_frame);
+                    while s.read_frame().is_some() {}
+                    return;
                 }
                 let answer = s.read_frame().expect("permission reply for \"1\"");
                 assert_eq!(answer["id"], json!("1"));
-                if while_in_flight {
-                    // Corrupt request with unrelated id `"corrupt-99"` arrives while `"1"` for `"A"` is in flight.
-                    s.send_json(&corrupt_frame);
-                }
+                // Corrupt request with unrelated id `"corrupt-99"` arrives while `"1"` for `"A"` is in flight.
+                s.send_json(&corrupt_frame);
                 s.send_update(
                     TEST_SESSION_ID,
                     json!({
@@ -10654,7 +10631,7 @@ mod post_full_line_handoff {
             let thresholds = if while_in_flight {
                 VecDeque::from([(5, update_processed_tx)])
             } else {
-                VecDeque::from([(4, corrupt_before_respond_tx), (5, update_processed_tx)])
+                VecDeque::from([(4, corrupt_before_respond_tx)])
             };
             transport.reader = Box::new(MultiThresholdLineObserverBufRead {
                 inner: transport.reader,
@@ -10673,23 +10650,55 @@ mod post_full_line_handoff {
             let _h = session
                 .start_turn(TurnRequest::new(session.binding(), "R").unwrap(), "x")
                 .unwrap();
-            if !while_in_flight {
-                corrupt_before_respond_rx.recv_timeout(TIMEOUT).unwrap();
-            }
             let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
             assert_eq!(req.request_id, "1");
-            if !while_in_flight {
-                let guard = session.conn.state.0.lock().unwrap();
-                assert!(guard.protocol_integrity_fence);
-                assert!(
-                    guard.tracked_permissions[0].ambiguous_collision,
-                    "corrupt permission request must poison tracked_permissions entries"
-                );
-            }
             let response = PendingPermission::new(req.clone())
                 .unwrap()
                 .decide(&req, PermissionDecision::AllowOnce)
                 .unwrap();
+
+            if !while_in_flight {
+                send_corrupt_tx.send(()).unwrap();
+                corrupt_before_respond_rx.recv_timeout(TIMEOUT).unwrap();
+                {
+                    let guard = session.conn.state.0.lock().unwrap();
+                    assert!(guard.protocol_integrity_fence);
+                    assert!(
+                        guard.tracked_permissions[0].ambiguous_collision,
+                        "corrupt permission request must poison tracked_permissions entries"
+                    );
+                }
+                assert!(
+                    session.pending_interactive_permissions().is_empty(),
+                    "corrupt permission request must hide tracked permissions from pending_interactive_permissions()"
+                );
+                assert!(
+                    session.pending_permissions().is_empty(),
+                    "corrupt permission request must hide tracked permissions from pending_permissions()"
+                );
+                let outcome = session.respond(response, TIMEOUT);
+                assert!(
+                    matches!(
+                        outcome,
+                        TurnDeliveryOutcome::Rejected { ref reason } if reason.contains("ambiguous")
+                    ),
+                    "pre-dispatch corrupt permission request must reject respond() with zero wire frames, got {outcome:?}"
+                );
+                assert_eq!(
+                    session.observe(session.binding(), TIMEOUT),
+                    Ok(AdapterReadiness::Unknown)
+                );
+
+                let rec = server.recorder.clone();
+                drop(session);
+                server.join();
+                assert!(
+                    rec.permission_responses().is_empty(),
+                    "pre-dispatch corrupt permission rejection must transmit zero wire frames, got {:?}",
+                    rec.permission_responses()
+                );
+                continue;
+            }
 
             let rpc_id = RpcId::String("1".to_owned());
             let gate = arm_after_full_line_before_arm_gate(session.conn.conn_id, rpc_id.clone());
@@ -10738,4 +10747,293 @@ mod post_full_line_handoff {
             assert_eq!(rec.permission_responses().len(), 1);
         }
     }
+}
+
+#[test]
+fn jarvis_preflight_identical_rpc_id_does_not_transmit() {
+    let (send, resume) = std::sync::mpsc::channel();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (mut transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        s.expect_method("session/prompt");
+        s.send_permission_request(
+            json!("same"),
+            TEST_SESSION_ID,
+            "A",
+            standard_permission_options(),
+        );
+        resume.recv_timeout(TIMEOUT).unwrap();
+        s.send_permission_request(
+            json!("same"),
+            TEST_SESSION_ID,
+            "B",
+            standard_permission_options(),
+        );
+        while s.read_frame().is_some() {}
+    });
+    transport.reader = Box::new(LineCountObserverBufRead {
+        inner: transport.reader,
+        target_newlines: 4,
+        seen_newlines: 0,
+        notified: false,
+        on_next_fill_after_target: Some(tx),
+    });
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let _h = session
+        .start_turn(
+            TurnRequest::new(session.binding(), "one-turn").unwrap(),
+            "x",
+        )
+        .unwrap();
+    let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+    let decision = PendingPermission::new(req.clone())
+        .unwrap()
+        .decide(&req, PermissionDecision::AllowOnce)
+        .unwrap();
+    send.send(()).unwrap();
+    rx.recv_timeout(TIMEOUT).unwrap();
+    assert!(
+        session
+            .conn
+            .state
+            .0
+            .lock()
+            .unwrap()
+            .protocol_integrity_fence
+    );
+    let pending = session.pending_interactive_permissions();
+    let reply = session.respond(decision, Duration::from_millis(500));
+    let rec = server.recorder.clone();
+    drop(session);
+    server.join();
+    let frames = rec.permission_responses();
+    assert!(
+        frames.is_empty()
+            && pending.is_empty()
+            && matches!(reply, TurnDeliveryOutcome::Rejected { .. }),
+        "visible={} reply={reply:?} frames={frames:?}",
+        pending.len()
+    );
+}
+
+#[test]
+fn jarvis_rollover_last_retained() {
+    jarvis_rollover_case(4095);
+}
+
+#[test]
+fn jarvis_rollover_first_evicted() {
+    jarvis_rollover_case(4096);
+}
+
+fn jarvis_rollover_case(n: usize) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (mut transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        s.expect_method("session/prompt");
+        for i in 0..4096 {
+            let t = format!("tool-{i}");
+            s.send_permission_request(
+                json!(format!("req-{i}")),
+                TEST_SESSION_ID,
+                &t,
+                standard_permission_options(),
+            );
+            let reply = s.read_frame().expect("deny");
+            assert_eq!(reply["id"], format!("req-{i}"));
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({"sessionUpdate":"tool_call_update","toolCallId":t,"status":"completed"}),
+                None,
+            );
+        }
+        if n == 4096 {
+            // Leave this unrelated request outstanding if it is admitted.
+            s.send_permission_request(
+                json!("spill"),
+                TEST_SESSION_ID,
+                "spill",
+                standard_permission_options(),
+            );
+        }
+        s.send_permission_request(
+            json!("req-0"),
+            TEST_SESSION_ID,
+            "replacement",
+            standard_permission_options(),
+        );
+        if let Some(f) = s.read_frame() {
+            assert_eq!(f["id"], "req-0");
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({"sessionUpdate":"tool_call_update","toolCallId":"replacement","status":"completed"}),
+                None,
+            );
+        }
+        while s.read_frame().is_some() {}
+    });
+    transport.reader = Box::new(LineCountObserverBufRead {
+        inner: transport.reader,
+        target_newlines: 3 + 2 * 4096 + usize::from(n == 4096),
+        seen_newlines: 0,
+        notified: false,
+        on_next_fill_after_target: Some(tx),
+    });
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let _h = session
+        .start_turn(
+            TurnRequest::new(session.binding(), "one-turn").unwrap(),
+            "x",
+        )
+        .unwrap();
+    let mut stale = None;
+    for i in 0..4096 {
+        let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+        assert_eq!(req.request_id, format!("req-{i}"));
+        let make = |d| {
+            PendingPermission::new(req.clone())
+                .unwrap()
+                .decide(&req, d)
+                .unwrap()
+        };
+        if i == 0 {
+            stale = Some(make(PermissionDecision::AllowOnce));
+        }
+        let res = session.respond(make(PermissionDecision::Deny), TIMEOUT);
+        assert!(res.is_accepted(), "at {i}: {res:?}");
+    }
+    rx.recv_timeout(TIMEOUT).unwrap();
+    let pending = session.pending_interactive_permissions();
+    let next = pending
+        .iter()
+        .map(|p| p.tool_call_id.clone())
+        .collect::<Vec<_>>();
+    let stale_result = session.respond(stale.unwrap(), TIMEOUT);
+    let rec = server.recorder.clone();
+    drop(session);
+    server.join();
+    let frames = rec.permission_responses();
+    let count = frames.len();
+    let last = frames.last();
+    assert!(
+        count == 4096 && !stale_result.is_accepted() && !next.iter().any(|t| t == "replacement"),
+        "n={n} next={next:?} count={count} last={last:?} stale_result={stale_result:?}"
+    );
+}
+
+#[test]
+fn jarvis_post_cancel_third_same_id() {
+    use crate::session::test_hooks::arm_after_full_line_before_arm_gate;
+    use ferrohost_antigravity_acp_protocol::RpcId;
+    let (send, resume) = std::sync::mpsc::channel();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    let (mut transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let p = s.expect_method("session/prompt");
+        s.send_permission_request(
+            json!("same"),
+            TEST_SESSION_ID,
+            "A",
+            standard_permission_options(),
+        );
+        let reply = s.read_frame().unwrap();
+        assert_eq!(reply["id"], "same");
+        s.send_result(&p["id"], json!({"stopReason":"cancelled"}));
+        s.send_permission_request(
+            json!("same"),
+            TEST_SESSION_ID,
+            "B",
+            standard_permission_options(),
+        );
+        resume.recv_timeout(TIMEOUT).unwrap();
+        s.send_permission_request(
+            json!("same"),
+            TEST_SESSION_ID,
+            "C",
+            standard_permission_options(),
+        );
+        if let Some(f) = s.read_frame() {
+            assert_eq!(f["id"], "same");
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({"sessionUpdate":"tool_call_update","toolCallId":"C","status":"completed"}),
+                None,
+            );
+        }
+        while s.read_frame().is_some() {}
+    });
+    transport.reader = Box::new(LineCountObserverBufRead {
+        inner: transport.reader,
+        target_newlines: 5,
+        seen_newlines: 0,
+        notified: false,
+        on_next_fill_after_target: Some(tx),
+    });
+    transport.reader = Box::new(LineCountObserverBufRead {
+        inner: transport.reader,
+        target_newlines: 6,
+        seen_newlines: 0,
+        notified: false,
+        on_next_fill_after_target: Some(tx2),
+    });
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let _h = session
+        .start_turn(
+            TurnRequest::new(session.binding(), "one-turn").unwrap(),
+            "x",
+        )
+        .unwrap();
+    let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+    let decision = PendingPermission::new(req.clone())
+        .unwrap()
+        .decide(&req, PermissionDecision::Deny)
+        .unwrap();
+    let gate =
+        arm_after_full_line_before_arm_gate(session.conn.conn_id, RpcId::String("same".into()));
+    thread::scope(|scope| {
+        let reply = scope.spawn(|| session.respond(decision, TIMEOUT));
+        assert!(gate.wait_until_paused(TIMEOUT));
+        rx.recv_timeout(TIMEOUT).unwrap();
+        assert!(
+            session
+                .conn
+                .state
+                .0
+                .lock()
+                .unwrap()
+                .protocol_integrity_fence
+        );
+        assert!(session.pending_interactive_permissions().is_empty());
+        gate.release();
+        assert!(reply.join().unwrap().is_outcome_unknown());
+    });
+    send.send(()).unwrap();
+    rx2.recv_timeout(TIMEOUT).unwrap();
+    let pending = session.pending_interactive_permissions();
+    let next = pending.first().map(|p| p.tool_call_id.clone());
+    let outcome = pending.first().map(|p| {
+        let d = PendingPermission::new(p.request.clone())
+            .unwrap()
+            .decide(&p.request, PermissionDecision::AllowOnce)
+            .unwrap();
+        session.respond(d, Duration::from_millis(500))
+    });
+    let rec = server.recorder.clone();
+    drop(session);
+    server.join();
+    let frames = rec.permission_responses();
+    assert!(
+        frames.len() == 1 && pending.is_empty(),
+        "next={next:?} outcome={outcome:?} frames={frames:?}"
+    );
 }

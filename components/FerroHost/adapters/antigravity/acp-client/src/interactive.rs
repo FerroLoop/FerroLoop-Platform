@@ -478,6 +478,18 @@ impl PermissionResponder for AcpSession {
                 };
             };
 
+            let entry = &guard.tracked_permissions[pos];
+            if entry.ambiguous_collision
+                || guard.all_permission_tools_ambiguous
+                || guard
+                    .ambiguous_permission_tools
+                    .contains(&entry.tool_call_id)
+            {
+                return TurnDeliveryOutcome::Rejected {
+                    reason: "permission request is ambiguous after colliding or corrupt server permission request".to_owned(),
+                };
+            }
+
             if !self
                 .conn
                 .is_permission_entry_actionable(&guard, &guard.tracked_permissions[pos])
