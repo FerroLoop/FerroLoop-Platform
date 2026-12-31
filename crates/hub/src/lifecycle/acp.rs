@@ -661,6 +661,9 @@ pub(super) fn reconcile_exited_acp_drivers(
                 return Ok(());
             }
 
+            // The driver may still be consuming buffered turn evidence after child exit.
+            state.preflight_acp_queue_idle(&id)?;
+
             record.status = STATUS_STOPPED.into();
             record.stop_reason = Some("acp_driver_exited".into());
             record.launch_prerequisite_detail = None;

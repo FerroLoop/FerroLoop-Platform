@@ -88,7 +88,7 @@ struct FakeDriver {
     deliveries: Mutex<Vec<(String, String)>>,
     reconciliations: Mutex<Vec<String>>,
     closes: Mutex<usize>,
-    delivery_outcome: TurnDeliveryOutcome,
+    delivery_outcome: Mutex<TurnDeliveryOutcome>,
     reconciliation_outcome: Mutex<TurnDeliveryOutcome>,
     delivery_block: Mutex<Option<BlockedDriverCall>>,
     reconciliation_block: Mutex<Option<BlockedDriverCall>>,
@@ -102,7 +102,7 @@ impl FakeDriver {
             deliveries: Mutex::new(vec![]),
             reconciliations: Mutex::new(vec![]),
             closes: Mutex::new(0),
-            delivery_outcome,
+            delivery_outcome: Mutex::new(delivery_outcome),
             reconciliation_outcome: Mutex::new(unknown()),
             delivery_block: Mutex::new(None),
             reconciliation_block: Mutex::new(None),
@@ -146,7 +146,7 @@ impl TurnDelivery for FakeDriver {
         if let Some(block) = self.delivery_block.lock().unwrap().take() {
             block.wait();
         }
-        self.delivery_outcome.clone()
+        self.delivery_outcome.lock().unwrap().clone()
     }
 }
 
@@ -634,6 +634,66 @@ fn blocking_driver_calls_release_workspace_authority_and_fence_only_their_sessio
     let queue = hub.session_queue(HOSTED_ID);
     assert_eq!(queue[0].delivery_state, QueuedDeliveryState::Unconfirmed);
     assert_eq!(queue[1].delivery_state, QueuedDeliveryState::Pending);
+}
+
+#[test]
+fn exited_driver_stays_attached_until_in_flight_delivery_settles() {
+    let fixture = HostedQueueFixture::new();
+    let hub = &fixture.hub;
+    let driver = fixture.start();
+    *driver.delivery_outcome.lock().unwrap() = accepted();
+    fixture.enqueue(&driver, "head", None);
+    let request_id = hub.session_queue(HOSTED_ID)[0]
+        .acp_request_id
+        .clone()
+        .unwrap();
+    let record = || {
+        let store = hub.open_store().unwrap();
+        lifecycle::get_hosted_session_by_id(&*store, HOSTED_ID)
+            .unwrap()
+            .unwrap()
+    };
+
+    std::thread::scope(|scope| {
+        let (entered, entered_rx) = mpsc::channel();
+        let (release_tx, release) = mpsc::channel();
+        *driver.delivery_block.lock().unwrap() = Some(BlockedDriverCall { entered, release });
+        let claim = hub
+            .claim_acp_queue_head(HOSTED_ID, &driver.binding, false)
+            .unwrap();
+        let exact_driver: Arc<dyn InteractiveSessionDriver> = driver.clone();
+        let worker_driver = exact_driver.clone();
+        scope.spawn(move || claim.run_protected(worker_driver));
+        entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        // The child can exit before the response reader delivers its buffered result.
+        *driver.readiness.lock().unwrap() = AdapterReadiness::Exited;
+        lifecycle::reconcile_and_respawn_hosted_sessions_in_hub(hub).unwrap();
+        assert_eq!(record().status, STATUS_RUNNING);
+        assert!(
+            hub.acp_driver(HOSTED_ID)
+                .is_some_and(|current| Arc::ptr_eq(&current, &exact_driver))
+        );
+        assert_eq!(*driver.closes.lock().unwrap(), 0);
+        let queue = hub.session_queue(HOSTED_ID);
+        assert_eq!(queue[0].delivery_state, QueuedDeliveryState::Sending);
+        assert_eq!(queue[0].acp_request_id.as_ref(), Some(&request_id));
+
+        release_tx.send(()).unwrap();
+    });
+
+    assert!(hub.session_queue(HOSTED_ID).is_empty());
+    assert_eq!(
+        driver.deliveries.lock().unwrap().as_slice(),
+        &[(request_id, "head".into())]
+    );
+    assert!(driver.reconciliations.lock().unwrap().is_empty());
+    lifecycle::reconcile_and_respawn_hosted_sessions_in_hub(hub).unwrap();
+    let stopped = record();
+    assert_eq!(stopped.status, lifecycle::STATUS_STOPPED);
+    assert_eq!(stopped.stop_reason.as_deref(), Some("acp_driver_exited"));
+    assert!(hub.acp_driver(HOSTED_ID).is_none());
+    assert_eq!(*driver.closes.lock().unwrap(), 1);
 }
 
 #[test]
