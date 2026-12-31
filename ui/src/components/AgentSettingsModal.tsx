@@ -39,6 +39,7 @@ import {
   buildCanonicalPermissionPolicy,
   compileUniversalPermissions,
   computeWorktreeBootstrapPreview,
+  isPendingLiveCatalog,
   permissionModeRules,
   resolvePermissionChangeClass,
   resolveVendorPermissionPreview,
@@ -803,21 +804,26 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
     typeof apiClient?.getVendorCatalog === "function" &&
     typeof apiClient?.getBaseUrl === "function" &&
     typeof apiClient?.getPrincipalKey === "function";
+  const hasSessionOrPropModels =
+    Boolean(fetchedSession?.availableModels && fetchedSession.availableModels.length > 0) ||
+    Boolean(availableModels && availableModels.length > 0);
+  const shouldFetchAgyCatalog =
+    isOpen &&
+    isAgyVendor &&
+    hasVendorCatalogClient &&
+    Boolean(effectiveVendor) &&
+    !hasSessionOrPropModels;
   const agyVendorCatalog = useVendorCatalog(
-    isOpen && isAgyVendor && hasVendorCatalogClient && effectiveVendor ? effectiveVendor : null,
+    shouldFetchAgyCatalog ? effectiveVendor : null,
     hasVendorCatalogClient ? apiClient : undefined,
   );
-  const agyPendingLiveCatalog =
-    agyVendorCatalog.catalog !== null &&
-    agyVendorCatalog.catalog.stale &&
-    !agyVendorCatalog.catalog.error &&
-    agyVendorCatalog.catalog.models_source.source === "built_in";
+  const agyPendingLiveCatalog = isPendingLiveCatalog(agyVendorCatalog.catalog);
   const agyCatalogReloads = useRef<{ vendor: string; attempts: number }>({
     vendor: "",
     attempts: 0,
   });
   useEffect(() => {
-    if (!isOpen || !isAgyVendor || !hasVendorCatalogClient || !effectiveVendor) {
+    if (!shouldFetchAgyCatalog) {
       agyCatalogReloads.current = { vendor: "", attempts: 0 };
       return;
     }
@@ -831,6 +837,7 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
     if (
       agyVendorCatalog.loading ||
       agyVendorCatalog.refreshing ||
+      agyVendorCatalog.error ||
       agyCatalogReloads.current.attempts >= 4
     ) {
       return;
@@ -841,13 +848,12 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
     }, 1_500);
     return () => window.clearTimeout(timer);
   }, [
-    isOpen,
-    isAgyVendor,
-    hasVendorCatalogClient,
+    shouldFetchAgyCatalog,
     effectiveVendor,
     agyPendingLiveCatalog,
     agyVendorCatalog.loading,
     agyVendorCatalog.refreshing,
+    agyVendorCatalog.error,
     agyVendorCatalog.reload,
   ]);
   const liveAgyCatalogModels =

@@ -174,9 +174,14 @@ export function isPendingLiveCatalog(catalog: VendorCatalogResponse | null): boo
  * Where the catalog's model list came from (`models_source`), for the small note under the model
  * select, with the catalog's stale and error state.
  */
-export function catalogSourceNote(catalog: VendorCatalogResponse): string {
+export function catalogSourceNote(
+  catalog: VendorCatalogResponse,
+  options?: { coldReloadExhausted?: boolean },
+): string {
   if (isPendingLiveCatalog(catalog)) {
-    return "Models: refreshing live list from the vendor…";
+    return options?.coldReloadExhausted
+      ? "Models: live list still loading on the Hub · click Retry to check again"
+      : "Models: refreshing live list from the vendor…";
   }
   const source = catalog.models_source.source;
   const parts = [
@@ -1047,27 +1052,47 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
   const vendorCatalog = useVendorCatalog(isOpen && vendor ? vendor : null, apiClient);
   const modelCatalog = vendorCatalog.catalog;
   const pendingLiveCatalog = isPendingLiveCatalog(modelCatalog);
-  const coldCatalogReloads = useRef<{ vendor: string; attempts: number }>({
-    vendor: "",
-    attempts: 0,
-  });
+  const COLD_CATALOG_MAX_RELOADS = 4;
+  const [coldCatalogReload, setColdCatalogReload] = useState<{
+    vendor: string;
+    attempts: number;
+  }>({ vendor: "", attempts: 0 });
+  const coldReloadAttempts =
+    isOpen && vendor && coldCatalogReload.vendor === vendor
+      ? coldCatalogReload.attempts
+      : 0;
+  const coldReloadExhausted =
+    isOpen &&
+    Boolean(vendor) &&
+    pendingLiveCatalog &&
+    !vendorCatalog.loading &&
+    !vendorCatalog.refreshing &&
+    !vendorCatalog.error &&
+    coldReloadAttempts >= COLD_CATALOG_MAX_RELOADS;
   useEffect(() => {
-    if (!isOpen || !vendor) {
-      coldCatalogReloads.current = { vendor: "", attempts: 0 };
+    if (!isOpen || !vendor || !pendingLiveCatalog) {
+      if (coldCatalogReload.attempts !== 0) {
+        setColdCatalogReload({ vendor: "", attempts: 0 });
+      }
       return;
     }
-    if (coldCatalogReloads.current.vendor !== vendor) {
-      coldCatalogReloads.current = { vendor, attempts: 0 };
-    }
-    if (!pendingLiveCatalog) {
-      coldCatalogReloads.current.attempts = 0;
+    if (coldCatalogReload.vendor !== vendor && coldCatalogReload.attempts !== 0) {
+      setColdCatalogReload({ vendor: "", attempts: 0 });
       return;
     }
-    if (vendorCatalog.loading || vendorCatalog.refreshing || coldCatalogReloads.current.attempts >= 4) {
+    if (
+      vendorCatalog.loading ||
+      vendorCatalog.refreshing ||
+      vendorCatalog.error ||
+      coldReloadAttempts >= COLD_CATALOG_MAX_RELOADS
+    ) {
       return;
     }
     const timer = window.setTimeout(() => {
-      coldCatalogReloads.current.attempts += 1;
+      setColdCatalogReload((prev) => ({
+        vendor,
+        attempts: prev.vendor === vendor ? prev.attempts + 1 : 1,
+      }));
       void vendorCatalog.reload();
     }, 1_500);
     return () => window.clearTimeout(timer);
@@ -1075,10 +1100,20 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
     isOpen,
     vendor,
     pendingLiveCatalog,
+    coldCatalogReload.vendor,
+    coldCatalogReload.attempts,
+    coldReloadAttempts,
     vendorCatalog.loading,
     vendorCatalog.refreshing,
+    vendorCatalog.error,
     vendorCatalog.reload,
   ]);
+  const retryVendorCatalog = () => {
+    setColdCatalogReload((prev) =>
+      prev.attempts === 0 ? prev : { vendor: "", attempts: 0 },
+    );
+    void vendorCatalog.reload();
+  };
   // Never surface stale cold-startup built-in placeholders as selectable live models while
   // the Hub's background live probe is still finishing.
   const selectableModels = pendingLiveCatalog ? [] : (modelCatalog?.models ?? []);
@@ -1757,7 +1792,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                       ? "Loading models…"
                       : (
                         <span data-testid="spin-up-catalog-source">
-                          {catalogSourceNote(modelCatalog)}
+                          {catalogSourceNote(modelCatalog, { coldReloadExhausted })}
                         </span>
                       )}
             {vendorList.error && (
@@ -1774,20 +1809,22 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                 </button>
               </>
             )}
-            {!vendorList.error && vendorOptions.length > 0 && vendorCatalog.error && (
-              <>
-                {" "}
-                <button
-                  type="button"
-                  className="fd-btn"
-                  data-testid="spin-up-catalog-retry-btn"
-                  onClick={() => void vendorCatalog.reload()}
-                  style={{ fontSize: "11px", padding: "0 6px" }}
-                >
-                  Retry
-                </button>
-              </>
-            )}
+            {!vendorList.error &&
+              vendorOptions.length > 0 &&
+              (vendorCatalog.error || coldReloadExhausted) && (
+                <>
+                  {" "}
+                  <button
+                    type="button"
+                    className="fd-btn"
+                    data-testid="spin-up-catalog-retry-btn"
+                    onClick={retryVendorCatalog}
+                    style={{ fontSize: "11px", padding: "0 6px" }}
+                  >
+                    Retry
+                  </button>
+                </>
+              )}
           </div>
           {!vendorList.loading &&
             !vendorList.error &&

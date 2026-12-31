@@ -760,4 +760,118 @@ describe("Antigravity vendor settings never fabricate stale built-in models (ant
       timeout: 4_000,
     });
   });
+
+  it("does not call getVendorCatalog when availableModels is already provided", async () => {
+    const getSessions = vi.fn().mockResolvedValue({
+      sessions: [
+        session({
+          adapter: "antigravity",
+          model: "gemini-4-carbon",
+          thinking_level: "high",
+          available_models: ["gemini-4-carbon", "gemini-helium"],
+        }),
+      ],
+    });
+    const getVendorCatalog = vi.fn();
+    const apiClient = {
+      getSessions,
+      getVendorCatalog,
+      getBaseUrl: () => "http://hub-agy-prefilled.test",
+      getPrincipalKey: () => "owner-token",
+    } as unknown as HubApiClient;
+
+    render(
+      <AgentSettingsModal
+        {...modalProps({
+          adapter: "antigravity",
+          selectedModel: "gemini-4-carbon",
+          selectedThinkingLevel: "high",
+          availableModels: ["gemini-4-carbon", "gemini-helium"],
+          apiClient,
+        })}
+      />,
+    );
+
+    await waitFor(() => expect(getSessions).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(modelSelectOptions()).toEqual(["gemini-4-carbon", "gemini-helium"]);
+    expect(getVendorCatalog).not.toHaveBeenCalled();
+  });
+
+  it("stops cold-reload polling in AgentSettingsModal when getVendorCatalog fails with an HTTP error", async () => {
+    vi.useFakeTimers();
+    try {
+      const getSessions = vi.fn().mockResolvedValue({
+        sessions: [
+          session({
+            adapter: "antigravity",
+            model: null,
+            available_models: [],
+          }),
+        ],
+      });
+      const staleBuiltIn = {
+        vendor: "antigravity",
+        models: [
+          {
+            id: "gemini-4-argon",
+            label: "Gemini 4 Argon",
+            is_default: false,
+            efforts: [{ id: "medium", label: "Medium" }],
+            default_effort: "medium",
+            effort_required: false,
+            context_window: null,
+            selectable_windows: [],
+          },
+        ],
+        models_source: { source: "built_in", observed_at_ms: null, max_age_ms: null },
+        permission_modes: [],
+        permission_presets: [],
+        permission_source: { source: "built_in", observed_at_ms: null, max_age_ms: null },
+        stale: true,
+        error: null,
+      };
+      const getVendorCatalog = vi
+        .fn()
+        .mockResolvedValueOnce(staleBuiltIn)
+        .mockRejectedValueOnce(new Error("catalog unavailable"));
+      const apiClient = {
+        getSessions,
+        getVendorCatalog,
+        getBaseUrl: () => "http://hub-cold-agy-error.test",
+        getPrincipalKey: () => "owner-token",
+      } as unknown as HubApiClient;
+
+      render(
+        <AgentSettingsModal
+          {...modalProps({
+            adapter: "antigravity",
+            selectedModel: undefined,
+            availableModels: [],
+            apiClient,
+          })}
+        />,
+      );
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(getVendorCatalog).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_500);
+      });
+      expect(getVendorCatalog).toHaveBeenCalledTimes(2);
+
+      // No further auto-reloads after the HTTP error.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(getVendorCatalog).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
