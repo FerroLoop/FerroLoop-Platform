@@ -322,3 +322,178 @@ fn invalid_observed_turn_id_rejected_even_with_valid_request_echo_without_messag
         );
     }
 }
+
+#[test]
+fn scoped_live_conflict_then_partial_replay() {
+    for contradiction_after_loss in [false, true] {
+        let mut t = AcpTurnTracker::new(sid());
+        t.begin_prompt(3.into(), "A".into(), true).unwrap();
+        let a = chunk("M", Some("A"));
+        let b = chunk("M", Some("B"));
+        t.on_session_update(&a).unwrap();
+        if !contradiction_after_loss {
+            t.on_session_update(&b).unwrap();
+        }
+        t.on_transport_uncertainty("A".into(), "disconnect".into())
+            .unwrap();
+        if contradiction_after_loss {
+            t.on_session_update(&b).unwrap();
+        }
+        let obs = t.unconfirmed_fence().unwrap().observed_turn_id.as_deref();
+        let outcome = reconcile_replay(&sid(), "A", obs, &[a]);
+        let cleared = t.clear_unconfirmed_fence_on_reconciled("A", &outcome);
+        assert!(
+            !cleared && !t.can_accept_prompt(true),
+            "conflicting live evidence lost, after_loss={contradiction_after_loss}, replay={outcome:?}, cleared={cleared}"
+        );
+    }
+}
+
+#[test]
+fn scoped_permission_capacity() {
+    let mut t = AcpTurnTracker::new(sid());
+    t.begin_prompt(3.into(), "A".into(), true).unwrap();
+    for i in 0..=4096 {
+        let id = RpcId::String(format!("p{i}"));
+        let p = decode_permission_request(&json!({"sessionId":sid(),"toolCall":{"toolCallId":format!("T{i}"),"status":"pending"},"options":[{"optionId":"allow","kind":"allow_once","name":"Allow once"}]})).unwrap();
+        if t.on_permission_request(id.clone(), p).is_err() {
+            return;
+        }
+        t.on_permission_resolved(&id).unwrap();
+    }
+    let u = decode_session_update(&json!({"sessionId":sid(),"update":{"sessionUpdate":"tool_call_update","toolCallId":"T0","status":"in_progress"}})).unwrap();
+    if t.on_session_update(&u).is_err() {
+        return;
+    }
+    t.on_prompt_result(
+        &3.into(),
+        PromptResult {
+            stop_reason: AcpStopReason::EndTurn,
+            usage: None,
+        },
+    )
+    .unwrap();
+    assert!(
+        !t.can_accept_prompt(true),
+        "T0 is still running after its permission record was evicted"
+    );
+}
+
+#[test]
+fn scoped_replay_terminal_capacity() {
+    let mut t = AcpTurnTracker::new(sid());
+    let mut history = vec![tool("completed")];
+    for i in 0..4096 {
+        let mut u = tool("completed");
+        if let AcpSessionUpdateKind::ToolCall(c) = &mut u.kind {
+            c.tool_call_id = format!("other-{i}");
+        }
+        history.push(u);
+    }
+    history.push(tool("in_progress"));
+    t.seed_from_replay(&history);
+    assert!(
+        t.active_tools().is_empty(),
+        "terminal tool resurrected after eviction"
+    );
+}
+
+#[test]
+fn reconcile_fenced_replay_refuses_disputed_messages_and_accepts_clean_multimessage() {
+    // Both before-loss and after-loss contradictions must fail closed via reconcile_fenced_replay
+    // without clearing the fence, including across repeated transport uncertainty notifications.
+    for contradiction_after_loss in [false, true] {
+        let mut t = AcpTurnTracker::new(sid());
+        t.begin_prompt(1.into(), "A".into(), true).unwrap();
+        let a = chunk("M", Some("A"));
+        let b = chunk("M", Some("B"));
+        t.on_session_update(&a).unwrap();
+        if !contradiction_after_loss {
+            t.on_session_update(&b).unwrap();
+        }
+        t.on_transport_uncertainty("A".into(), "disconnect".into())
+            .unwrap();
+        if contradiction_after_loss {
+            t.on_session_update(&b).unwrap();
+        }
+        // Repeated uncertainty for the same request preserves conflicted attribution.
+        t.on_transport_uncertainty("A".into(), "eof".into())
+            .unwrap();
+
+        let outcome = t.reconcile_fenced_replay("A", &[a]);
+        assert!(
+            outcome.is_outcome_unknown(),
+            "reconcile_fenced_replay accepted disputed message (after_loss={contradiction_after_loss}): {outcome:?}"
+        );
+        assert!(t.unconfirmed_fence().is_some());
+        assert!(!t.can_accept_prompt(true));
+    }
+
+    // Clean multi-message delivery ((M1, A) + (M2, A) + (M3, B)) shares no message ID between
+    // A and B, so reconcile_fenced_replay accepts and clears the fence cleanly.
+    let mut clean = AcpTurnTracker::new(sid());
+    clean.begin_prompt(2.into(), "A".into(), true).unwrap();
+    let m1_a = chunk("M1", Some("A"));
+    let m2_a = chunk("M2", Some("A"));
+    let m3_b = chunk("M3", Some("B"));
+    clean.on_session_update(&m1_a).unwrap();
+    clean.on_session_update(&m2_a).unwrap();
+    clean.on_session_update(&m3_b).unwrap();
+    clean
+        .on_transport_uncertainty("A".into(), "disconnect".into())
+        .unwrap();
+
+    let outcome = clean.reconcile_fenced_replay("A", &[m1_a, m2_a, m3_b]);
+    assert_eq!(
+        outcome,
+        ferrohost_contracts::TurnDeliveryOutcome::Accepted {
+            turn_id: Some("M1".to_owned()),
+        }
+    );
+    assert!(clean.unconfirmed_fence().is_none());
+    assert!(clean.can_accept_prompt(true));
+}
+
+#[test]
+fn ordinary_long_session_sequential_permission_tool_cycles_progress_cleanly() {
+    let mut t = AcpTurnTracker::new(sid());
+    for i in 0..5_000 {
+        let perm_id = RpcId::String(format!("p{i}"));
+        let tool_id = format!("T{i}");
+        let perm = decode_permission_request(&json!({
+            "sessionId": sid(),
+            "toolCall": { "toolCallId": tool_id, "status": "pending" },
+            "options": [{ "optionId": "allow", "kind": "allow_once", "name": "Allow once" }]
+        }))
+        .unwrap();
+        t.on_permission_request(perm_id.clone(), perm).unwrap();
+        t.on_permission_resolved(&perm_id).unwrap();
+
+        let in_progress = decode_session_update(&json!({
+            "sessionId": sid(),
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": tool_id,
+                "status": "in_progress"
+            }
+        }))
+        .unwrap();
+        t.on_session_update(&in_progress).unwrap();
+        assert!(!t.can_accept_prompt(true));
+
+        let completed = decode_session_update(&json!({
+            "sessionId": sid(),
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": tool_id,
+                "status": "completed"
+            }
+        }))
+        .unwrap();
+        t.on_session_update(&completed).unwrap();
+        assert!(t.can_accept_prompt(true));
+    }
+    assert!(t.active_tools().is_empty());
+    assert!(t.pending_permissions().is_empty());
+    assert!(t.can_accept_prompt(true));
+}
