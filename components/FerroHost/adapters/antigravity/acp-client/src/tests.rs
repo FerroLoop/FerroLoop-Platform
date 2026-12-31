@@ -13604,6 +13604,7 @@ mod acp_receive_ordering_3b_tests {
 
 #[test]
 fn same_turn_permission_request_id_reuse_latches_protocol_integrity_fence() {
+    let (perm_a_done_tx, perm_a_done_rx) = std::sync::mpsc::channel();
     let (end_turn_tx, end_turn_rx) = std::sync::mpsc::channel();
     let (transport, server) = spawn_fake_server(move |s| {
         s.handle_standard_initialize();
@@ -13627,6 +13628,13 @@ fn same_turn_permission_request_id_reuse_latches_protocol_integrity_fence() {
             }),
             None,
         );
+
+        // Wait until `session.respond(resp_a, TIMEOUT)` returns and releases `perm-1` from
+        // `in_flight_permissions` + `active_permission_responders` so the reused `perm-1`
+        // deterministically exercises the same-turn `seen_turn_permission_ids` check.
+        perm_a_done_rx
+            .recv_timeout(TIMEOUT)
+            .expect("test thread must finish respond(tool-A) before duplicate perm-1");
 
         // Reuse the exact same `request_id` on the SAME turn for a different tool call.
         s.send_permission_request(
@@ -13678,6 +13686,7 @@ fn same_turn_permission_request_id_reuse_latches_protocol_integrity_fence() {
         session.respond(resp_a, TIMEOUT).is_accepted(),
         "tool-A permission must confirm cleanly"
     );
+    perm_a_done_tx.send(()).unwrap();
 
     // Wait until the reader has processed both the duplicate `perm-1` (`tool-B`) and the
     // subsequent `usage_update` marker on the same FIFO stdout stream.
