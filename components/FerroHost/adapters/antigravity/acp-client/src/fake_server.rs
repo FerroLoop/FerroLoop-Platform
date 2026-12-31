@@ -15,7 +15,10 @@ use ferrohost_contracts::interactive::PermissionDecision;
 use serde_json::{Value, json};
 
 use crate::error::AcpClientError;
-use crate::process::{AcpLaunchConfig, AcpProcessControl, AcpTransport, read_bounded_line};
+use crate::process::{
+    AcpLaunchConfig, AcpProcessControl, AcpReadWaiter, AcpTransport, NonBlockingAcpReader,
+    TryReadStatus, read_bounded_line,
+};
 use crate::session::{ReconcileReplayLoader, load_replay_over_transport};
 
 pub const TEST_SESSION_ID: &str = "550e8400-e29b-41d4-a716-446655440000";
@@ -30,6 +33,7 @@ struct PipeInner {
     writer_closed: bool,
     reader_closed: bool,
     fail_writes: bool,
+    wake_pending: bool,
 }
 
 #[derive(Clone)]
@@ -39,17 +43,22 @@ pub struct PipeReader {
     pipe: SharedPipe,
 }
 
+pub struct PipeReadWaiter {
+    pipe: SharedPipe,
+}
+
 pub struct PipeWriter {
     pipe: SharedPipe,
 }
 
-pub fn pipe_pair() -> (PipeReader, PipeWriter) {
+pub fn pipe_pair_with_waiter() -> (PipeReader, Arc<PipeReadWaiter>, PipeWriter) {
     let shared = SharedPipe(Arc::new((
         Mutex::new(PipeInner {
             buf: VecDeque::new(),
             writer_closed: false,
             reader_closed: false,
             fail_writes: false,
+            wake_pending: false,
         }),
         Condvar::new(),
     )));
@@ -57,8 +66,88 @@ pub fn pipe_pair() -> (PipeReader, PipeWriter) {
         PipeReader {
             pipe: shared.clone(),
         },
+        Arc::new(PipeReadWaiter {
+            pipe: shared.clone(),
+        }),
         PipeWriter { pipe: shared },
     )
+}
+
+pub fn pipe_pair() -> (PipeReader, PipeWriter) {
+    let (reader, _waiter, writer) = pipe_pair_with_waiter();
+    (reader, writer)
+}
+
+fn drain_deque_into(buf: &mut VecDeque<u8>, out: &mut [u8]) -> usize {
+    let n = out.len().min(buf.len());
+    if n == 0 {
+        return 0;
+    }
+    let (first, second) = buf.as_slices();
+    let take_first = n.min(first.len());
+    out[..take_first].copy_from_slice(&first[..take_first]);
+    let take_second = n - take_first;
+    if take_second > 0 {
+        out[take_first..n].copy_from_slice(&second[..take_second]);
+    }
+    buf.drain(..n);
+    n
+}
+
+impl NonBlockingAcpReader for PipeReader {
+    fn try_read(&mut self, out: &mut [u8]) -> io::Result<TryReadStatus> {
+        if out.is_empty() {
+            return Ok(TryReadStatus::Bytes(0));
+        }
+        let (lock, _) = &*self.pipe.0;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.buf.is_empty() {
+            let n = drain_deque_into(&mut guard.buf, out);
+            return Ok(TryReadStatus::Bytes(n));
+        }
+        if guard.writer_closed {
+            Ok(TryReadStatus::Eof)
+        } else {
+            Ok(TryReadStatus::WouldBlock)
+        }
+    }
+
+    fn is_readable_nonblocking(&self) -> io::Result<bool> {
+        let (lock, _) = &*self.pipe.0;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(!guard.buf.is_empty() || guard.writer_closed)
+    }
+}
+
+impl AcpReadWaiter for PipeReadWaiter {
+    fn wait_readable(&self) -> io::Result<()> {
+        let (lock, cvar) = &*self.pipe.0;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.buf.is_empty()
+            && !guard.writer_closed
+            && !guard.wake_pending
+            && !guard.reader_closed
+        {
+            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        guard.wake_pending = false;
+        Ok(())
+    }
+
+    fn wake(&self) {
+        let (lock, cvar) = &*self.pipe.0;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.wake_pending = true;
+        cvar.notify_all();
+    }
+
+    fn retire(&self) {
+        let (lock, cvar) = &*self.pipe.0;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.reader_closed = true;
+        guard.wake_pending = true;
+        cvar.notify_all();
+    }
 }
 
 impl Read for PipeReader {
@@ -71,11 +160,7 @@ impl Read for PipeReader {
         if guard.buf.is_empty() {
             return Ok(0);
         }
-        let n = out.len().min(guard.buf.len());
-        for slot in &mut out[..n] {
-            *slot = guard.buf.pop_front().unwrap();
-        }
-        Ok(n)
+        Ok(drain_deque_into(&mut guard.buf, out))
     }
 }
 
@@ -129,11 +214,19 @@ impl Drop for PipeWriter {
 // Fake process control + recorded traffic
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PublishWaitOutcome {
+    Published,
+    ShutDown,
+    TimedOut,
+}
+
 #[derive(Debug)]
 pub struct FakeProcessControl {
     alive: AtomicBool,
     shutdown_called: AtomicBool,
     stderr_tail: Mutex<String>,
+    published_permission_lines: Arc<(Mutex<(u64, bool)>, Condvar)>,
 }
 
 impl FakeProcessControl {
@@ -142,15 +235,40 @@ impl FakeProcessControl {
             alive: AtomicBool::new(true),
             shutdown_called: AtomicBool::new(false),
             stderr_tail: Mutex::new(String::new()),
+            published_permission_lines: Arc::new((Mutex::new((0, false)), Condvar::new())),
         }
     }
 
     pub fn mark_exited(&self) {
         self.alive.store(false, Ordering::Release);
+        let (lock, cvar) = &*self.published_permission_lines;
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        cvar.notify_all();
     }
 
     pub fn was_shutdown(&self) -> bool {
         self.shutdown_called.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn wait_for_permission_line_published(
+        &self,
+        target: u64,
+        timeout: Duration,
+    ) -> PublishWaitOutcome {
+        let (lock, cvar) = &*self.published_permission_lines;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = cvar
+            .wait_timeout_while(guard, timeout, |state| {
+                state.0 < target && !state.1 && self.is_alive()
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.0 >= target {
+            PublishWaitOutcome::Published
+        } else if guard.1 || !self.is_alive() {
+            PublishWaitOutcome::ShutDown
+        } else {
+            PublishWaitOutcome::TimedOut
+        }
     }
 }
 
@@ -166,9 +284,20 @@ impl AcpProcessControl for FakeProcessControl {
             .clone()
     }
 
+    fn on_permission_full_line_published(&self) {
+        let (lock, cvar) = &*self.published_permission_lines;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 = guard.0.saturating_add(1);
+        cvar.notify_all();
+    }
+
     fn shutdown(&self, _grace: Duration) {
         self.shutdown_called.store(true, Ordering::Release);
         self.alive.store(false, Ordering::Release);
+        let (lock, cvar) = &*self.published_permission_lines;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.1 = true;
+        cvar.notify_all();
     }
 }
 
@@ -227,9 +356,15 @@ pub struct ServerConn {
     recorder: TrafficRecorder,
     allow_option_ids: Vec<String>,
     deny_option_ids: Vec<String>,
+    sync_permission_publish: bool,
+    seen_selected_permission_responses: u64,
 }
 
 impl ServerConn {
+    pub fn disable_permission_publish_sync(&mut self) {
+        self.sync_permission_publish = false;
+    }
+
     pub fn read_frame(&mut self) -> Option<Value> {
         let line = match read_bounded_line(&mut self.reader, MAX_FRAME_BYTES) {
             Ok(Some(line)) => line,
@@ -263,6 +398,29 @@ impl ServerConn {
                 }
             }
         }
+        if self.sync_permission_publish
+            && value
+                .pointer("/result/outcome/outcome")
+                .and_then(Value::as_str)
+                == Some("selected")
+        {
+            self.seen_selected_permission_responses =
+                self.seen_selected_permission_responses.saturating_add(1);
+            match self.control.wait_for_permission_line_published(
+                self.seen_selected_permission_responses,
+                Duration::from_secs(2),
+            ) {
+                PublishWaitOutcome::Published | PublishWaitOutcome::ShutDown => {}
+                PublishWaitOutcome::TimedOut => {
+                    panic!(
+                        "fake ACP server timed out waiting for permission response #{} to be \
+                         published by WriterLease (call `disable_permission_publish_sync()` when \
+                         testing ungated transports or held outer Write::write returns)",
+                        self.seen_selected_permission_responses
+                    );
+                }
+            }
+        }
         Some(value)
     }
 
@@ -287,6 +445,13 @@ impl ServerConn {
         if let Some(writer) = self.writer.as_mut() {
             let _ = writer.write_all(raw.as_bytes());
             let _ = writer.write_all(b"\n");
+            let _ = writer.flush();
+        }
+    }
+
+    pub fn send_raw_bytes(&mut self, raw: &[u8]) {
+        if let Some(writer) = self.writer.as_mut() {
+            let _ = writer.write_all(raw);
             let _ = writer.flush();
         }
     }
@@ -559,7 +724,7 @@ pub fn spawn_fake_server_with_flush_gate(
     script: impl FnOnce(&mut ServerConn) + Send + 'static,
 ) -> (AcpTransport, FakeServerHandle, FlushGate) {
     let (c2s_reader, c2s_writer) = pipe_pair();
-    let (s2c_reader, s2c_writer) = pipe_pair();
+    let (s2c_reader, s2c_waiter, s2c_writer) = pipe_pair_with_waiter();
     let control = Arc::new(FakeProcessControl::new());
     let recorder = TrafficRecorder::new();
     let gate = FlushGate::new();
@@ -571,6 +736,8 @@ pub fn spawn_fake_server_with_flush_gate(
         recorder: recorder.clone(),
         allow_option_ids: Vec::new(),
         deny_option_ids: Vec::new(),
+        sync_permission_publish: true,
+        seen_selected_permission_responses: 0,
     };
 
     let join = thread::Builder::new()
@@ -581,14 +748,15 @@ pub fn spawn_fake_server_with_flush_gate(
         })
         .expect("spawn fake-acp-server");
 
-    let transport = AcpTransport {
-        reader: Box::new(BufReader::new(s2c_reader)),
-        writer: Box::new(GatedPipeWriter {
+    let transport = AcpTransport::new_nonblocking(
+        Box::new(s2c_reader),
+        s2c_waiter,
+        Box::new(GatedPipeWriter {
             inner: c2s_writer,
             gate: gate.clone(),
         }),
-        control: Arc::clone(&control) as Arc<dyn AcpProcessControl>,
-    };
+        Arc::clone(&control) as Arc<dyn AcpProcessControl>,
+    );
 
     let handle = FakeServerHandle {
         recorder,
@@ -597,6 +765,51 @@ pub fn spawn_fake_server_with_flush_gate(
     };
 
     (transport, handle, gate)
+}
+
+/// Spawn a deterministic scripted fake ACP server over an explicit blocking `BufRead` transport.
+///
+/// Strictly reserved for deliberate custom `BufRead` tests (`Visible`, `ChunkedTargetLineBufRead`).
+pub fn spawn_fake_server_blocking(
+    script: impl FnOnce(&mut ServerConn) + Send + 'static,
+) -> (AcpTransport, FakeServerHandle) {
+    let (c2s_reader, c2s_writer) = pipe_pair();
+    let (s2c_reader, s2c_writer) = pipe_pair();
+    let control = Arc::new(FakeProcessControl::new());
+    let recorder = TrafficRecorder::new();
+
+    let mut conn = ServerConn {
+        reader: BufReader::new(c2s_reader),
+        writer: Some(s2c_writer),
+        control: Arc::clone(&control),
+        recorder: recorder.clone(),
+        allow_option_ids: Vec::new(),
+        deny_option_ids: Vec::new(),
+        sync_permission_publish: true,
+        seen_selected_permission_responses: 0,
+    };
+
+    let join = thread::Builder::new()
+        .name("fake-acp-server-blocking".to_owned())
+        .spawn(move || {
+            script(&mut conn);
+            conn.close_stdout();
+        })
+        .expect("spawn fake-acp-server-blocking");
+
+    let transport = AcpTransport::from_blocking_reader(
+        Box::new(BufReader::new(s2c_reader)),
+        Box::new(c2s_writer),
+        Arc::clone(&control) as Arc<dyn AcpProcessControl>,
+    );
+
+    let handle = FakeServerHandle {
+        recorder,
+        control,
+        join: Some(join),
+    };
+
+    (transport, handle)
 }
 
 // ---------------------------------------------------------------------------
@@ -825,4 +1038,101 @@ pub fn always_only_permission_options() -> Value {
         { "optionId": "opt-allow-always", "name": "Allow always", "kind": "allow_always" },
         { "optionId": "opt-deny-always", "name": "Reject always", "kind": "reject_always" }
     ])
+}
+
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_for_permission_line_published_reports_published_shutdown_and_timeout() {
+        let published = FakeProcessControl::new();
+        published.on_permission_full_line_published();
+        assert_eq!(
+            published.wait_for_permission_line_published(1, Duration::from_millis(50)),
+            PublishWaitOutcome::Published
+        );
+
+        let timed_out = FakeProcessControl::new();
+        assert_eq!(
+            timed_out.wait_for_permission_line_published(1, Duration::ZERO),
+            PublishWaitOutcome::TimedOut
+        );
+
+        let shut_down = FakeProcessControl::new();
+        shut_down.shutdown(Duration::ZERO);
+        assert_eq!(
+            shut_down.wait_for_permission_line_published(1, Duration::from_millis(50)),
+            PublishWaitOutcome::ShutDown
+        );
+
+        let exited = FakeProcessControl::new();
+        exited.mark_exited();
+        assert_eq!(
+            exited.wait_for_permission_line_published(1, Duration::from_millis(50)),
+            PublishWaitOutcome::ShutDown
+        );
+    }
+
+    #[test]
+    fn pipe_read_waiter_latches_notify_before_wait_and_spawn_fake_server_is_nonblocking() {
+        let (mut reader, waiter, mut writer) = pipe_pair_with_waiter();
+        assert!(!reader.is_readable_nonblocking().unwrap());
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            reader.try_read(&mut buf).unwrap(),
+            TryReadStatus::WouldBlock
+        );
+
+        // Notify-before-wait MUST be latched via `wake_pending` so `wait_readable` returns
+        // immediately on an empty pipe without losing the wake.
+        waiter.wake();
+        waiter.wait_readable().unwrap();
+        assert_eq!(
+            reader.try_read(&mut buf).unwrap(),
+            TryReadStatus::WouldBlock
+        );
+
+        // Concurrent wake wakes a parked waiter cleanly.
+        let waiter_clone = Arc::clone(&waiter);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (woke_tx, woke_rx) = std::sync::mpsc::channel();
+        let t = thread::spawn(move || {
+            entered_tx.send(()).unwrap();
+            waiter_clone.wait_readable().unwrap();
+            woke_tx.send(()).unwrap();
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        waiter.wake();
+        woke_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        t.join().unwrap();
+
+        writer.write_all(b"ok\n").unwrap();
+        assert!(reader.is_readable_nonblocking().unwrap());
+        assert_eq!(reader.try_read(&mut buf).unwrap(), TryReadStatus::Bytes(3));
+        assert_eq!(&buf[..3], b"ok\n");
+        // Retiring the waiter marks the pipe reader closed immediately even while `PipeReader`
+        // hasn't been dropped yet, causing peer writes to return `BrokenPipe`.
+        waiter.retire();
+        let err = writer.write(b"x").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        drop(writer);
+        assert!(reader.is_readable_nonblocking().unwrap());
+        assert_eq!(reader.try_read(&mut buf).unwrap(), TryReadStatus::Eof);
+
+        let (transport, handle) = spawn_fake_server(|_s| {});
+        assert!(
+            transport.is_nonblocking(),
+            "spawn_fake_server must default to non-blocking transport"
+        );
+        drop(transport);
+        handle.join();
+
+        let (blocking_transport, blocking_handle) = spawn_fake_server_blocking(|_s| {});
+        assert!(
+            !blocking_transport.is_nonblocking(),
+            "spawn_fake_server_blocking must explicitly construct a blocking transport"
+        );
+        drop(blocking_transport);
+        blocking_handle.join();
+    }
 }

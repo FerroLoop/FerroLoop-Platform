@@ -434,8 +434,73 @@ pub trait AcpProcessControl: fmt::Debug + Send + Sync {
     /// Signal any in-progress non-blocking write on this transport to abort promptly.
     fn abort_writes(&self) {}
 
+    /// Test-only one-way notification fired after `WriterLease` publishes `full_line_written`
+    /// for a complete permission response line (strictly before `after_write`).
+    #[cfg(test)]
+    fn on_permission_full_line_published(&self) {}
+
     /// Gracefully shut down and reap the underlying process (idempotent).
     fn shutdown(&self, grace: Duration);
+}
+
+/// Non-blocking read outcome returned by [`NonBlockingAcpReader::try_read`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TryReadStatus {
+    /// Successfully read `n > 0` bytes into the caller's buffer without blocking.
+    Bytes(usize),
+    /// Reached clean end-of-stream (`0` bytes from underlying pipe/stream).
+    Eof,
+    /// No bytes are currently available without blocking (`EAGAIN` / `EWOULDBLOCK`).
+    WouldBlock,
+}
+
+/// Platform-independent non-blocking byte reader for an ACP stdout stream.
+pub trait NonBlockingAcpReader: Send {
+    /// Attempt to read currently available bytes into `buf` without blocking.
+    ///
+    /// Implementations must retry on `EINTR` and map `EAGAIN`/`EWOULDBLOCK` to
+    /// [`TryReadStatus::WouldBlock`].
+    fn try_read(&mut self, buf: &mut [u8]) -> io::Result<TryReadStatus>;
+
+    /// Non-blocking readiness check returning `true` when at least one byte, EOF, or a pipe error
+    /// is immediately readable without consuming any bytes.
+    fn is_readable_nonblocking(&self) -> io::Result<bool>;
+}
+
+/// Independent wakeup/readiness waiter paired with a [`NonBlockingAcpReader`].
+///
+/// Implementations MUST use a latched wake predicate so notify-before-wait is NEVER lost, and
+/// MUST NEVER acquire `io_epoch` or `SessionState`.
+pub trait AcpReadWaiter: Send + Sync {
+    /// Block until the paired reader becomes readable (bytes, EOF, or error) OR [`Self::wake`]
+    /// has been called since the previous wake consumption.
+    ///
+    /// Must latch pending wakes so notify-before-wait is never lost, and must never acquire
+    /// `io_epoch` or `SessionState`.
+    fn wait_readable(&self) -> io::Result<()>;
+
+    /// Idempotently, non-blockingly wake a thread currently parked in (or about to enter)
+    /// [`Self::wait_readable`]. Safe to call from `shutdown()` and after publication drains;
+    /// must never acquire `io_epoch` or `SessionState`.
+    fn wake(&self);
+
+    /// Idempotently release any underlying OS descriptors or wake handles once the paired reader
+    /// loop has exited permanently. Must never acquire `io_epoch` or `SessionState`.
+    fn retire(&self) {}
+}
+
+/// Single-owner typed reader backing an [`AcpTransport`].
+pub enum AcpTransportReader {
+    /// Non-blocking transport supporting atomic `io_epoch` receive-vs-publish ordering.
+    NonBlocking {
+        reader: Box<dyn NonBlockingAcpReader>,
+        waiter: Arc<dyn AcpReadWaiter>,
+    },
+    /// Deliberate blocking `BufRead` transport for custom `BufRead` test/compat coverage ONLY.
+    ///
+    /// Cannot enforce non-blocking receive-vs-publish ordering and is NEVER used as an implicit
+    /// live fallback.
+    Blocking(Box<dyn BufRead + Send>),
 }
 
 /// Bidirectional NDJSON transport paired with a process supervisor handle.
@@ -443,17 +508,512 @@ pub trait AcpProcessControl: fmt::Debug + Send + Sync {
 /// Works identically for real [`SupervisedStdioChild`] subprocesses and deterministic in-process
 /// pipes in tests.
 pub struct AcpTransport {
-    pub reader: Box<dyn BufRead + Send>,
+    reader: AcpTransportReader,
     pub writer: Box<dyn Write + Send>,
     pub control: Arc<dyn AcpProcessControl>,
+    #[cfg(test)]
+    handled_frame_observers: Vec<(usize, std::sync::mpsc::Sender<()>)>,
+    #[cfg(test)]
+    epoch_limits: Option<(usize, usize)>,
+}
+
+impl AcpTransport {
+    /// Construct a non-blocking [`AcpTransport`] supporting atomic `io_epoch` receive-vs-publish
+    /// ordering.
+    pub fn new_nonblocking(
+        reader: Box<dyn NonBlockingAcpReader>,
+        waiter: Arc<dyn AcpReadWaiter>,
+        writer: Box<dyn Write + Send>,
+        control: Arc<dyn AcpProcessControl>,
+    ) -> Self {
+        Self {
+            reader: AcpTransportReader::NonBlocking { reader, waiter },
+            writer,
+            control,
+            #[cfg(test)]
+            handled_frame_observers: Vec::new(),
+            #[cfg(test)]
+            epoch_limits: None,
+        }
+    }
+
+    /// Construct a blocking-`BufRead` [`AcpTransport`] strictly for deliberate custom `BufRead`
+    /// test/compat coverage.
+    ///
+    /// Blocking `BufRead` transports CANNOT enforce non-blocking receive-vs-publish ordering
+    /// (they are vulnerable to preemption between `fill_buf()` and sequence observation) and MUST
+    /// NEVER be used as an implicit live transport fallback.
+    pub fn from_blocking_reader(
+        reader: Box<dyn BufRead + Send>,
+        writer: Box<dyn Write + Send>,
+        control: Arc<dyn AcpProcessControl>,
+    ) -> Self {
+        Self {
+            reader: AcpTransportReader::Blocking(reader),
+            writer,
+            control,
+            #[cfg(test)]
+            handled_frame_observers: Vec::new(),
+            #[cfg(test)]
+            epoch_limits: None,
+        }
+    }
+
+    /// Returns `true` when this transport uses the non-blocking `io_epoch` reader architecture.
+    pub fn is_nonblocking(&self) -> bool {
+        matches!(self.reader, AcpTransportReader::NonBlocking { .. })
+    }
+
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        AcpTransportReader,
+        Box<dyn Write + Send>,
+        Arc<dyn AcpProcessControl>,
+    ) {
+        (self.reader, self.writer, self.control)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notify_after_handled_frames(
+        &mut self,
+        target_frames: usize,
+        tx: std::sync::mpsc::Sender<()>,
+    ) {
+        self.handled_frame_observers.push((target_frames, tx));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_handled_frame_observers(
+        &mut self,
+    ) -> Vec<(usize, std::sync::mpsc::Sender<()>)> {
+        std::mem::take(&mut self.handled_frame_observers)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_epoch_limits_for_test(
+        &mut self,
+        max_pre_publish_drain_bytes: usize,
+        max_epoch_queue_bytes: usize,
+    ) {
+        self.epoch_limits = Some((max_pre_publish_drain_bytes, max_epoch_queue_bytes));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_epoch_limits_for_test(&mut self) -> Option<(usize, usize)> {
+        self.epoch_limits.take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn map_blocking_reader(
+        &mut self,
+        f: impl FnOnce(Box<dyn BufRead + Send>) -> Box<dyn BufRead + Send>,
+    ) {
+        let placeholder: Box<dyn BufRead + Send> = Box::new(io::Cursor::new(Vec::<u8>::new()));
+        let current =
+            std::mem::replace(&mut self.reader, AcpTransportReader::Blocking(placeholder));
+        match current {
+            AcpTransportReader::Blocking(inner) => {
+                self.reader = AcpTransportReader::Blocking(f(inner));
+            }
+            nonblocking => {
+                self.reader = nonblocking;
+                panic!("map_blocking_reader called on a non-blocking AcpTransport");
+            }
+        }
+    }
 }
 
 impl fmt::Debug for AcpTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AcpTransport")
+            .field("nonblocking", &self.is_nonblocking())
             .field("control", &self.control)
             .finish_non_exhaustive()
     }
+}
+
+#[cfg(unix)]
+fn set_fd_nonblocking(fd: std::os::unix::io::RawFd, label: &str) -> Result<(), AcpClientError> {
+    // SAFETY: `fcntl(F_GETFL/F_SETFL)` on our own valid owned pipe FD enables `O_NONBLOCK`.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(AcpClientError::Transport(format!(
+            "failed reading {label} flags: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(AcpClientError::Transport(format!(
+            "failed setting O_NONBLOCK on {label}: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))
+))]
+fn unix_cloexec_spawn_lock() -> &'static std::sync::RwLock<()> {
+    static UNIX_CLOEXEC_SPAWN_LOCK: std::sync::OnceLock<std::sync::RwLock<()>> =
+        std::sync::OnceLock::new();
+    UNIX_CLOEXEC_SPAWN_LOCK.get_or_init(|| std::sync::RwLock::new(()))
+}
+
+#[cfg(unix)]
+fn create_cloexec_pipe(
+    nonblocking: bool,
+    label: &str,
+) -> Result<(std::os::unix::io::OwnedFd, std::os::unix::io::OwnedFd), AcpClientError> {
+    use std::os::unix::io::{FromRawFd, OwnedFd};
+
+    let mut fds = [-1 as libc::c_int; 2];
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        let flags = if nonblocking {
+            libc::O_CLOEXEC | libc::O_NONBLOCK
+        } else {
+            libc::O_CLOEXEC
+        };
+        // SAFETY: `fds` points to a 2-element `c_int` array for `libc::pipe2`, setting
+        // `O_CLOEXEC` (and optionally `O_NONBLOCK`) atomically so concurrent spawns cannot
+        // inherit the pipe FDs.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), flags) } != 0 {
+            return Err(AcpClientError::Transport(format!(
+                "failed creating {label}: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: `libc::pipe2` succeeded and returned two newly opened, unique FDs.
+        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        Ok((read_fd, write_fd))
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )))]
+    {
+        use std::os::unix::io::AsRawFd;
+
+        let (read_fd, write_fd) = {
+            // Serialize `pipe()` + `fcntl(FD_CLOEXEC)` against concurrent ACP `cmd.spawn()`
+            // calls on Unix targets without atomic `pipe2(O_CLOEXEC)`.
+            let _cloexec_guard = unix_cloexec_spawn_lock()
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            // SAFETY: `fds` points to a 2-element `c_int` array for `libc::pipe`.
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+                return Err(AcpClientError::Transport(format!(
+                    "failed creating {label}: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+            // Wrap immediately in `OwnedFd` for RAII drop so any `fcntl` error closes both FDs
+            // cleanly while still holding `_cloexec_guard`.
+            // SAFETY: `libc::pipe` succeeded and returned two newly opened, unique FDs.
+            let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+            let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+            set_fd_cloexec(read_fd.as_raw_fd(), label)?;
+            set_fd_cloexec(write_fd.as_raw_fd(), label)?;
+            (read_fd, write_fd)
+        };
+        if nonblocking {
+            set_fd_nonblocking(read_fd.as_raw_fd(), label)?;
+            set_fd_nonblocking(write_fd.as_raw_fd(), label)?;
+        }
+        Ok((read_fd, write_fd))
+    }
+}
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))
+))]
+fn set_fd_cloexec(fd: std::os::unix::io::RawFd, label: &str) -> Result<(), AcpClientError> {
+    // SAFETY: `fcntl(F_GETFD/F_SETFD)` on our own valid owned pipe FD sets `FD_CLOEXEC`.
+    let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if fd_flags < 0 {
+        return Err(AcpClientError::Transport(format!(
+            "failed reading {label} descriptor flags: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(AcpClientError::Transport(format!(
+            "failed setting FD_CLOEXEC on {label}: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn drain_nonblocking_fd(fd: std::os::unix::io::RawFd) {
+    let mut scratch = [0u8; 64];
+    loop {
+        // SAFETY: `fd` is our valid owned non-blocking self-wake read pipe FD.
+        let rc = unsafe { libc::read(fd, scratch.as_mut_ptr().cast(), scratch.len()) };
+        if rc > 0 {
+            continue;
+        }
+        if rc == 0 {
+            return;
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return;
+    }
+}
+
+#[cfg(unix)]
+pub(crate) struct UnixNonBlockingStdout {
+    stdout: Arc<std::os::unix::io::OwnedFd>,
+}
+
+#[cfg(unix)]
+impl NonBlockingAcpReader for UnixNonBlockingStdout {
+    fn try_read(&mut self, buf: &mut [u8]) -> io::Result<TryReadStatus> {
+        use std::os::unix::io::AsRawFd;
+
+        if buf.is_empty() {
+            return Ok(TryReadStatus::Bytes(0));
+        }
+        loop {
+            // SAFETY: `self.stdout` is a valid owned non-blocking FD and `buf` is valid writable
+            // memory for `buf.len()` bytes.
+            let rc =
+                unsafe { libc::read(self.stdout.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if rc > 0 {
+                return Ok(TryReadStatus::Bytes(rc as usize));
+            }
+            if rc == 0 {
+                return Ok(TryReadStatus::Eof);
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            if err.kind() == io::ErrorKind::WouldBlock
+                || err.raw_os_error() == Some(libc::EAGAIN)
+                || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+            {
+                return Ok(TryReadStatus::WouldBlock);
+            }
+            return Err(err);
+        }
+    }
+
+    fn is_readable_nonblocking(&self) -> io::Result<bool> {
+        use std::os::unix::io::AsRawFd;
+
+        loop {
+            let mut pfd = libc::pollfd {
+                fd: self.stdout.as_raw_fd(),
+                events: libc::POLLIN | libc::POLLHUP,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to one valid `pollfd` for our shared `Arc<OwnedFd>`.
+            let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(err);
+            }
+            if (pfd.revents & libc::POLLNVAL) != 0 {
+                return Err(io::Error::from_raw_os_error(libc::EBADF));
+            }
+            return Ok((pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0);
+        }
+    }
+}
+
+#[cfg(unix)]
+struct UnixWaiterFds {
+    stdout: Arc<std::os::unix::io::OwnedFd>,
+    wake_read: std::os::unix::io::OwnedFd,
+    wake_write: std::os::unix::io::OwnedFd,
+}
+
+#[cfg(unix)]
+pub(crate) struct UnixPipeReadWaiter {
+    fds: Mutex<Option<Arc<UnixWaiterFds>>>,
+}
+
+#[cfg(unix)]
+impl UnixPipeReadWaiter {
+    fn write_wake_byte(fds: &UnixWaiterFds) {
+        use std::os::unix::io::AsRawFd;
+
+        let byte = [1u8; 1];
+        loop {
+            // SAFETY: `fds.wake_write` is a valid owned non-blocking pipe FD for the lifetime of
+            // `fds`. The kernel pipe buffer inherently latches notify-before-wait;
+            // `EAGAIN`/`EWOULDBLOCK` means unread wake bytes are already queued.
+            let rc = unsafe {
+                libc::write(fds.wake_write.as_raw_fd(), byte.as_ptr().cast(), byte.len())
+            };
+            if rc >= 0 {
+                return;
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return;
+        }
+    }
+}
+
+#[cfg(unix)]
+impl AcpReadWaiter for UnixPipeReadWaiter {
+    fn wait_readable(&self) -> io::Result<()> {
+        use std::os::unix::io::AsRawFd;
+
+        let Some(fds) = self.fds.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
+        };
+
+        loop {
+            let mut pfds = [
+                libc::pollfd {
+                    fd: fds.stdout.as_raw_fd(),
+                    events: libc::POLLIN | libc::POLLHUP,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: fds.wake_read.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: `pfds` points to 2 valid `pollfd` entries whose FDs remain owned and open
+            // for the entire lifetime of `fds`. Never locks `self.fds`, `io_epoch`, or
+            // `SessionState` across `poll()`.
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(err);
+            }
+            if (pfds[1].revents & libc::POLLIN) != 0 {
+                drain_nonblocking_fd(fds.wake_read.as_raw_fd());
+            }
+            if (pfds[0].revents & libc::POLLNVAL) != 0
+                || (pfds[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+            {
+                return Err(io::Error::from_raw_os_error(libc::EBADF));
+            }
+            return Ok(());
+        }
+    }
+
+    fn wake(&self) {
+        let Some(fds) = self.fds.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return;
+        };
+        Self::write_wake_byte(&fds);
+    }
+
+    fn retire(&self) {
+        let taken = self.fds.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(fds) = taken {
+            Self::write_wake_byte(&fds);
+            drop(fds);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn unix_nonblocking_fd_reader_with_wake_pipe(
+    fd: std::os::unix::io::OwnedFd,
+    wake_read: std::os::unix::io::OwnedFd,
+    wake_write: std::os::unix::io::OwnedFd,
+) -> Result<(UnixNonBlockingStdout, Arc<UnixPipeReadWaiter>), AcpClientError> {
+    use std::os::unix::io::AsRawFd;
+
+    set_fd_nonblocking(fd.as_raw_fd(), "ACP stdout")?;
+
+    let stdout = Arc::new(fd);
+    let reader = UnixNonBlockingStdout {
+        stdout: Arc::clone(&stdout),
+    };
+    let waiter = Arc::new(UnixPipeReadWaiter {
+        fds: Mutex::new(Some(Arc::new(UnixWaiterFds {
+            stdout,
+            wake_read,
+            wake_write,
+        }))),
+    });
+    Ok((reader, waiter))
+}
+
+/// Wrap an owned Unix pipe/stdout FD in a non-blocking reader + self-wake `poll()` waiter.
+#[cfg(all(unix, test))]
+pub(crate) fn unix_nonblocking_fd_reader(
+    fd: std::os::unix::io::OwnedFd,
+) -> Result<(UnixNonBlockingStdout, Arc<UnixPipeReadWaiter>), AcpClientError> {
+    let (wake_read, wake_write) = create_cloexec_pipe(true, "ACP stdout wake pipe")?;
+    unix_nonblocking_fd_reader_with_wake_pipe(fd, wake_read, wake_write)
+}
+
+#[cfg(all(unix, test))]
+pub(crate) fn test_unix_cloexec_pipe() -> (std::os::unix::io::OwnedFd, std::os::unix::io::OwnedFd) {
+    create_cloexec_pipe(false, "test pipe").expect("create test cloexec pipe")
+}
+
+/// Test-only lock preventing concurrent subprocess `fork()..exec()` windows in sibling unit tests
+/// from transiently duplicating `O_CLOEXEC` pipe FDs across tests that assert immediate
+/// `BrokenPipe` / `POLLHUP` upon local FD close.
+#[cfg(all(unix, test))]
+fn unix_test_fork_lock() -> &'static std::sync::RwLock<()> {
+    static UNIX_TEST_FORK_LOCK: std::sync::OnceLock<std::sync::RwLock<()>> =
+        std::sync::OnceLock::new();
+    UNIX_TEST_FORK_LOCK.get_or_init(|| std::sync::RwLock::new(()))
+}
+
+/// Hold a shared read guard across Unix pipe-close tests so sibling tests' `Command::spawn()`
+/// (`fork()..exec()`) cannot transiently retain an `O_CLOEXEC` FD reference past local `close()`.
+#[cfg(all(unix, test))]
+pub(crate) fn test_unix_pipe_no_fork_guard() -> std::sync::RwLockReadGuard<'static, ()> {
+    unix_test_fork_lock()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(unix)]
@@ -627,12 +1187,15 @@ impl SupervisedStdioChild {
 
     #[cfg(unix)]
     fn spawn_unix(config: &AcpLaunchConfig) -> Result<AcpTransport, AcpClientError> {
-        use std::io::BufReader;
+        use std::os::unix::io::OwnedFd;
         use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
 
         let args = config.render_cli_args()?;
         let env = config.build_child_env(std::env::vars_os())?;
+        // Create the fallible self-wake pipe strictly BEFORE spawning the subprocess so FD
+        // exhaustion never spawns an orphan child.
+        let (wake_read, wake_write) = create_cloexec_pipe(true, "ACP stdout wake pipe")?;
 
         let mut cmd = Command::new(&config.binary);
         cmd.args(&args)
@@ -655,23 +1218,49 @@ impl SupervisedStdioChild {
             });
         }
 
-        let mut child = cmd.spawn().map_err(|err| {
-            AcpClientError::Transport(format!(
-                "failed to spawn ACP binary `{}`: {err}",
-                config.binary.display()
-            ))
-        })?;
+        let mut child = {
+            #[cfg(test)]
+            let _test_fork_guard = unix_test_fork_lock()
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd",
+                target_os = "dragonfly",
+                target_os = "netbsd",
+                target_os = "openbsd"
+            )))]
+            let _spawn_guard = unix_cloexec_spawn_lock()
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            cmd.spawn().map_err(|err| {
+                AcpClientError::Transport(format!(
+                    "failed to spawn ACP binary `{}`: {err}",
+                    config.binary.display()
+                ))
+            })?
+        };
 
         let pid = child.id();
-        let stdin = child.stdin.take().ok_or_else(|| {
-            AcpClientError::Transport("spawned ACP process did not expose stdin pipe".to_owned())
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            AcpClientError::Transport("spawned ACP process did not expose stdout pipe".to_owned())
-        })?;
-        let stderr = child.stderr.take().ok_or_else(|| {
-            AcpClientError::Transport("spawned ACP process did not expose stderr pipe".to_owned())
-        })?;
+        let Some(stdin) = child.stdin.take() else {
+            kill_unreaped_process_group_and_reap(&mut child);
+            return Err(AcpClientError::Transport(
+                "spawned ACP process did not expose stdin pipe".to_owned(),
+            ));
+        };
+        let Some(stdout) = child.stdout.take() else {
+            kill_unreaped_process_group_and_reap(&mut child);
+            return Err(AcpClientError::Transport(
+                "spawned ACP process did not expose stdout pipe".to_owned(),
+            ));
+        };
+        let Some(stderr) = child.stderr.take() else {
+            kill_unreaped_process_group_and_reap(&mut child);
+            return Err(AcpClientError::Transport(
+                "spawned ACP process did not expose stderr pipe".to_owned(),
+            ));
+        };
 
         let write_deadline = Arc::new(Mutex::new(None));
         let write_aborted = Arc::new(AtomicBool::new(false));
@@ -682,8 +1271,19 @@ impl SupervisedStdioChild {
         ) {
             Ok(w) => Box::new(w),
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_unreaped_process_group_and_reap(&mut child);
+                return Err(err);
+            }
+        };
+
+        let (stdout_reader, stdout_waiter) = match unix_nonblocking_fd_reader_with_wake_pipe(
+            OwnedFd::from(stdout),
+            wake_read,
+            wake_write,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                kill_unreaped_process_group_and_reap(&mut child);
                 return Err(err);
             }
         };
@@ -701,9 +1301,7 @@ impl SupervisedStdioChild {
                 drain_stderr_bounded(stderr, ring_clone, STDERR_RING_CAPACITY);
             })
             .map_err(|err| {
-                // Best-effort reap if spawning the helper thread fails.
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_unreaped_process_group_and_reap(&mut child);
                 AcpClientError::Transport(format!("failed to spawn stderr drainer thread: {err}"))
             })?;
 
@@ -720,11 +1318,12 @@ impl SupervisedStdioChild {
             stderr_done,
         });
 
-        Ok(AcpTransport {
-            reader: Box::new(BufReader::with_capacity(16 * 1024, stdout)),
+        Ok(AcpTransport::new_nonblocking(
+            Box::new(stdout_reader),
+            stdout_waiter,
             writer,
-            control: supervisor,
-        })
+            supervisor,
+        ))
     }
 
     fn poll_exit_locked(&self, child_slot: &mut Option<Child>) -> Option<ExitStatus> {
@@ -927,11 +1526,19 @@ fn signal_process_group(pid: u32, sig: libc::c_int) {
         && pgid > 0
     {
         // SAFETY: callers only invoke this while the process-group leader (`Child`) is held
-        // unreaped under `self.child`, so `pgid` cannot have been recycled by the OS.
+        // unreaped under `self.child` or owned exclusively, so `pgid` cannot have been recycled
+        // by the OS.
         unsafe {
             let _ = libc::kill(-pgid, sig);
         }
     }
+}
+
+#[cfg(unix)]
+fn kill_unreaped_process_group_and_reap(child: &mut Child) {
+    signal_process_group(child.id(), libc::SIGKILL);
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[cfg(unix)]
@@ -1327,5 +1934,335 @@ mod tests {
             let spawn_err = SupervisedStdioChild::spawn(&cfg).unwrap_err();
             assert_eq!(spawn_err, unsupported_live_stdio_error());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_nonblocking_stdout_and_waiter_latch_notify_before_wait_and_read_nonblockingly() {
+        let _no_fork = test_unix_pipe_no_fork_guard();
+        let (read_fd, write_fd) = test_unix_cloexec_pipe();
+        let mut writer = std::fs::File::from(write_fd);
+
+        let (mut reader, waiter) = unix_nonblocking_fd_reader(read_fd).unwrap();
+
+        // Empty pipe is non-blocking (`WouldBlock`) and not readable.
+        assert!(!reader.is_readable_nonblocking().unwrap());
+        let mut buf = [0u8; 32];
+        assert_eq!(
+            reader.try_read(&mut buf).unwrap(),
+            TryReadStatus::WouldBlock
+        );
+
+        // Notify-before-wait MUST be latched by the self-wake pipe (never lost).
+        waiter.wake();
+        waiter.wake();
+        waiter.wait_readable().unwrap();
+        assert!(!reader.is_readable_nonblocking().unwrap());
+
+        // Concurrent wake unblocks a thread parked inside `poll()`.
+        let waiter_for_thread = Arc::clone(&waiter);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (woke_tx, woke_rx) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
+            entered_tx.send(()).unwrap();
+            waiter_for_thread.wait_readable().unwrap();
+            woke_tx.send(()).unwrap();
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        waiter.wake();
+        woke_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        handle.join().unwrap();
+
+        // Writing bytes makes stdout readable and readable via `try_read`.
+        writer.write_all(b"hello\n").unwrap();
+        writer.flush().unwrap();
+        assert!(reader.is_readable_nonblocking().unwrap());
+        waiter.wait_readable().unwrap();
+        assert_eq!(reader.try_read(&mut buf).unwrap(), TryReadStatus::Bytes(6));
+        assert_eq!(&buf[..6], b"hello\n");
+        assert_eq!(
+            reader.try_read(&mut buf).unwrap(),
+            TryReadStatus::WouldBlock
+        );
+        assert!(!reader.is_readable_nonblocking().unwrap());
+
+        // Closing write end wakes `wait_readable()` via `POLLHUP` (even if a concurrent test's
+        // `fork()` briefly duplicated the `O_CLOEXEC` write FD prior to `exec()`), then reports
+        // `is_readable_nonblocking() == true` and `TryReadStatus::Eof`.
+        drop(writer);
+        waiter.wait_readable().unwrap();
+        assert!(reader.is_readable_nonblocking().unwrap());
+        assert_eq!(reader.try_read(&mut buf).unwrap(), TryReadStatus::Eof);
+
+        // Retiring the waiter drops its stdout and self-wake FDs idempotently, makes subsequent
+        // `wait_readable()` fail with `EBADF`, and keeps `wake()` a clean no-op.
+        waiter.retire();
+        waiter.retire();
+        waiter.wake();
+        let err = waiter.wait_readable().unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_unreaped_process_group_and_reap_kills_same_group_descendants() {
+        use std::os::unix::io::{AsRawFd, OwnedFd};
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        struct UnreapedChildGuard(Option<Child>);
+        impl Drop for UnreapedChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    kill_unreaped_process_group_and_reap(&mut child);
+                }
+            }
+        }
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "exec 3<&0; (printf 'ready\\n'; exec cat <&3) & exec >/dev/null; exec cat <&3",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates the spawned shell and its
+        // background worker in a fresh process group whose PGID equals `child.id()`.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let mut child = {
+            let _test_fork_guard = unix_test_fork_lock()
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            cmd.spawn().expect("spawn isolated process group")
+        };
+        let stdin_keepalive = child.stdin.take().expect("stdin pipe");
+        let stdout = child.stdout.take().expect("stdout pipe");
+        let mut child_guard = UnreapedChildGuard(Some(child));
+        let stdout_fd = OwnedFd::from(stdout);
+        set_fd_nonblocking(stdout_fd.as_raw_fd(), "test stdout")
+            .expect("set test stdout nonblocking");
+
+        // Wait with a bounded byte buffer and strict deadline for `"ready\n"`, proving the
+        // background same-group worker started and owns the stdout pipe write end.
+        let startup_deadline = Instant::now() + Duration::from_secs(2);
+        let mut ready_buf = [0u8; 64];
+        let mut ready_len = 0usize;
+        while &ready_buf[..ready_len] != b"ready\n" {
+            let now = Instant::now();
+            assert!(
+                now < startup_deadline,
+                "timed out waiting for background worker ready marker (read {:?})",
+                String::from_utf8_lossy(&ready_buf[..ready_len])
+            );
+            let remaining = startup_deadline - now;
+            let timeout_ms =
+                remaining.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd: stdout_fd.as_raw_fd(),
+                events: libc::POLLIN | libc::POLLHUP,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to one valid `pollfd` for our owned `stdout_fd`.
+            let poll_rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if poll_rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                panic!("poll waiting for worker ready marker failed: {err}");
+            }
+            if poll_rc == 0 {
+                continue;
+            }
+            assert_eq!(
+                pfd.revents & (libc::POLLERR | libc::POLLNVAL),
+                0,
+                "unexpected poll error revents={:#x} while waiting for worker startup",
+                pfd.revents
+            );
+            loop {
+                let dst = &mut ready_buf[ready_len..];
+                if dst.is_empty() {
+                    panic!(
+                        "worker startup output exceeded {} bytes: {:?}",
+                        ready_buf.len(),
+                        String::from_utf8_lossy(&ready_buf[..ready_len])
+                    );
+                }
+                // SAFETY: `stdout_fd` is a valid owned non-blocking FD and `dst` is valid
+                // writable memory.
+                let read_rc = unsafe {
+                    libc::read(stdout_fd.as_raw_fd(), dst.as_mut_ptr().cast(), dst.len())
+                };
+                if read_rc > 0 {
+                    ready_len += read_rc as usize;
+                    assert!(
+                        b"ready\n".starts_with(&ready_buf[..ready_len]),
+                        "unexpected worker startup output: {:?}",
+                        String::from_utf8_lossy(&ready_buf[..ready_len])
+                    );
+                    if ready_len == b"ready\n".len() {
+                        break;
+                    }
+                    continue;
+                }
+                if read_rc == 0 {
+                    panic!(
+                        "stdout reached unexpected EOF during worker startup after {:?}",
+                        String::from_utf8_lossy(&ready_buf[..ready_len])
+                    );
+                }
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock
+                    || err.raw_os_error() == Some(libc::EAGAIN)
+                    || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                {
+                    break;
+                }
+                panic!("non-blocking read during worker startup failed: {err}");
+            }
+        }
+        assert_eq!(&ready_buf[..ready_len], b"ready\n");
+
+        // Confirm stdout is not yet at EOF while the background worker is alive holding it open.
+        let mut probe = [0u8; 16];
+        loop {
+            // SAFETY: `stdout_fd` is a valid owned non-blocking FD and `probe` is valid writable
+            // memory.
+            let rc = unsafe {
+                libc::read(
+                    stdout_fd.as_raw_fd(),
+                    probe.as_mut_ptr().cast(),
+                    probe.len(),
+                )
+            };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                assert!(
+                    err.kind() == io::ErrorKind::WouldBlock
+                        || err.raw_os_error() == Some(libc::EAGAIN)
+                        || err.raw_os_error() == Some(libc::EWOULDBLOCK),
+                    "expected WouldBlock on live worker stdout, got {err}"
+                );
+                break;
+            }
+            panic!("expected worker stdout to remain open and idle before teardown, got rc={rc}");
+        }
+
+        // Disarm `UnreapedChildGuard` permanently BEFORE reaping so a subsequent assertion failure
+        // can never signal a recycled PID or PGID; any surviving worker exits via stdin EOF when
+        // `stdin_keepalive` drops on unwind.
+        let mut child = child_guard
+            .0
+            .take()
+            .expect("unreaped child must still be present before teardown");
+        kill_unreaped_process_group_and_reap(&mut child);
+
+        // Wait with a strict bounded deadline for stdout EOF while `stdin_keepalive` is STILL open.
+        // Because the leader closed stdout (`exec >/dev/null`) and is reaped, EOF proves the
+        // same-group worker exited and closed its FDs even under deferred PID 1 / subreaper
+        // zombie reaping.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut sink = [0u8; 64];
+        let mut saw_eof = false;
+        while !saw_eof {
+            let now = Instant::now();
+            assert!(
+                now < deadline,
+                "same-group descendant kept stdout open past deadline after kill_unreaped_process_group_and_reap"
+            );
+            let remaining = deadline - now;
+            let timeout_ms =
+                remaining.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd: stdout_fd.as_raw_fd(),
+                events: libc::POLLIN | libc::POLLHUP,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to one valid `pollfd` for our owned `stdout_fd`.
+            let poll_rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if poll_rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                panic!("poll waiting for worker stdout EOF failed: {err}");
+            }
+            if poll_rc == 0 {
+                continue;
+            }
+            assert_eq!(
+                pfd.revents & (libc::POLLERR | libc::POLLNVAL),
+                0,
+                "unexpected poll error revents={:#x} while waiting for worker stdout EOF",
+                pfd.revents
+            );
+            loop {
+                // SAFETY: `stdout_fd` is a valid owned non-blocking FD and `sink` is valid
+                // writable memory.
+                let read_rc = unsafe {
+                    libc::read(stdout_fd.as_raw_fd(), sink.as_mut_ptr().cast(), sink.len())
+                };
+                if read_rc == 0 {
+                    saw_eof = true;
+                    break;
+                }
+                if read_rc > 0 {
+                    panic!(
+                        "unexpected trailing bytes on worker stdout during teardown: {:?}",
+                        String::from_utf8_lossy(&sink[..read_rc as usize])
+                    );
+                }
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock
+                    || err.raw_os_error() == Some(libc::EAGAIN)
+                    || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                {
+                    break;
+                }
+                panic!("non-blocking read waiting for worker stdout EOF failed: {err}");
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "worker stdout EOF arrived after deadline"
+        );
+
+        drop(stdin_keepalive);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn supervised_stdio_child_spawn_constructs_nonblocking_transport() {
+        let mut cfg = AcpLaunchConfig::new("/tmp");
+        cfg.binary = ["/usr/bin/true", "/bin/true"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| p.exists())
+            .unwrap_or_else(|| PathBuf::from("true"));
+        let transport = SupervisedStdioChild::spawn(&cfg).unwrap();
+        assert!(
+            transport.is_nonblocking(),
+            "Unix SupervisedStdioChild::spawn must always return a non-blocking AcpTransport"
+        );
+        transport.control.shutdown(Duration::from_millis(50));
     }
 }

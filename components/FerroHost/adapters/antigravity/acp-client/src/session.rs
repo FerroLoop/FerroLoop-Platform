@@ -14,13 +14,14 @@ use ferrohost_antigravity_acp_protocol::{
     AcpProtocolError, AcpSessionConfig, AcpSessionId, AcpSessionUpdate, AcpSessionUpdateKind,
     AcpStopReason, AcpToolCallStatus, AcpTurnTracker, AcpTurnUsage, AcpUsageUpdate,
     ERR_AUTH_REQUIRED, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_SESSION_NOT_FOUND,
-    IncomingMessage, InitializeResult, PendingAcpPermission, PromptResult, RpcErrorObject, RpcId,
-    SessionListResult, decode_incoming_line, decode_permission_request, decode_prompt_result,
-    decode_session_list_result, decode_session_load_result, decode_session_new_result,
-    decode_session_resume_result, decode_session_update, decode_set_config_option_result,
-    encode_initialize, encode_session_close, encode_session_list, encode_session_load,
-    encode_session_new, encode_session_prompt, encode_session_resume, encode_set_config_option,
-    encode_set_mode, prompt_meta_with_request_id, verify_required_capabilities,
+    IncomingMessage, InitializeResult, MAX_FRAME_BYTES, PendingAcpPermission, PromptResult,
+    RpcErrorObject, RpcId, SessionListResult, decode_incoming_line, decode_permission_request,
+    decode_prompt_result, decode_session_list_result, decode_session_load_result,
+    decode_session_new_result, decode_session_resume_result, decode_session_update,
+    decode_set_config_option_result, encode_initialize, encode_session_close, encode_session_list,
+    encode_session_load, encode_session_new, encode_session_prompt, encode_session_resume,
+    encode_set_config_option, encode_set_mode, prompt_meta_with_request_id,
+    verify_required_capabilities,
 };
 use ferrohost_contracts::interactive::{
     InteractiveOperation, InteractivePendingPermission, InteractiveUsageSnapshot,
@@ -32,9 +33,9 @@ use serde_json::Value;
 
 use crate::error::AcpClientError;
 use crate::process::{
-    AcpLaunchConfig, AcpProcessControl, AcpTransport, DEFAULT_SHUTDOWN_GRACE,
-    PIPE_DRAIN_JOIN_GRACE, SupervisedStdioChild, ThreadDoneGuard, join_thread_bounded,
-    read_acp_frame_line,
+    AcpLaunchConfig, AcpProcessControl, AcpReadWaiter, AcpTransport, AcpTransportReader,
+    DEFAULT_SHUTDOWN_GRACE, NonBlockingAcpReader, PIPE_DRAIN_JOIN_GRACE, SupervisedStdioChild,
+    ThreadDoneGuard, TryReadStatus, join_thread_bounded, read_acp_frame_line,
 };
 
 /// Canonical FerroHost vendor identifier for Antigravity.
@@ -52,6 +53,8 @@ const MAX_PRE_BIND_UPDATES: usize = 1024;
 pub(crate) const MAX_RETAINED_COMPLETED_PERMISSION_TURNS: usize = 64;
 const MAX_PERMISSIONS_PER_TURN: usize = 4096;
 pub(crate) const MAX_SEEN_PUBLIC_PERMISSION_KEYS: usize = 4096;
+pub(crate) const MAX_PRE_PUBLISH_DRAIN_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_EPOCH_QUEUE_BYTES: usize = MAX_FRAME_BYTES + MAX_PRE_PUBLISH_DRAIN_BYTES;
 
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -235,6 +238,8 @@ struct WriterLockState {
     writer: Option<Box<dyn Write + Send>>,
     in_use: bool,
     closed: bool,
+    #[cfg(test)]
+    waiters: usize,
 }
 
 /// Deadline-bounded, non-blocking-shutdown-safe writer serializer.
@@ -245,6 +250,8 @@ struct WriterLockState {
 pub(crate) struct BoundedWriter {
     inner: Mutex<WriterLockState>,
     cvar: Condvar,
+    #[cfg(test)]
+    waiter_cvar: Condvar,
 }
 
 pub(crate) struct WriterLease<'a> {
@@ -260,8 +267,12 @@ impl BoundedWriter {
                 writer: Some(writer),
                 in_use: false,
                 closed: false,
+                #[cfg(test)]
+                waiters: 0,
             }),
             cvar: Condvar::new(),
+            #[cfg(test)]
+            waiter_cvar: Condvar::new(),
         }
     }
 
@@ -272,11 +283,21 @@ impl BoundedWriter {
     ) -> Result<WriterLease<'_>, AcpClientError> {
         let started = Instant::now();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        let mut counted_waiter = false;
         loop {
             if guard.closed {
+                #[cfg(test)]
+                if counted_waiter {
+                    guard.waiters = guard.waiters.saturating_sub(1);
+                }
                 return Err(AcpClientError::Exited("ACP stdin is closed".to_owned()));
             }
             if !guard.in_use {
+                #[cfg(test)]
+                if counted_waiter {
+                    guard.waiters = guard.waiters.saturating_sub(1);
+                }
                 let Some(writer) = guard.writer.take() else {
                     return Err(AcpClientError::Exited("ACP stdin is closed".to_owned()));
                 };
@@ -291,6 +312,10 @@ impl BoundedWriter {
                 Some(dl) => {
                     let now = Instant::now();
                     if now >= dl {
+                        #[cfg(test)]
+                        if counted_waiter {
+                            guard.waiters = guard.waiters.saturating_sub(1);
+                        }
                         let timeout_ms =
                             u64::try_from(now.saturating_duration_since(started).as_millis())
                                 .unwrap_or(u64::MAX);
@@ -299,6 +324,12 @@ impl BoundedWriter {
                             timeout_ms,
                         });
                     }
+                    #[cfg(test)]
+                    if !counted_waiter {
+                        guard.waiters += 1;
+                        counted_waiter = true;
+                        self.waiter_cvar.notify_all();
+                    }
                     let (new_guard, _) = self
                         .cvar
                         .wait_timeout(guard, dl - now)
@@ -306,10 +337,28 @@ impl BoundedWriter {
                     guard = new_guard;
                 }
                 None => {
+                    #[cfg(test)]
+                    if !counted_waiter {
+                        guard.waiters += 1;
+                        counted_waiter = true;
+                        self.waiter_cvar.notify_all();
+                    }
                     guard = self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_waiters(&self, target: usize, timeout: Duration) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = self
+            .waiter_cvar
+            .wait_timeout_while(guard, timeout, |state| {
+                state.waiters < target && !state.closed
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        guard.waiters >= target
     }
 
     /// Close stdin without ever blocking on a wedged writer: drops the writer immediately if idle,
@@ -319,10 +368,19 @@ impl BoundedWriter {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.closed = true;
             self.cvar.notify_all();
+            #[cfg(test)]
+            self.waiter_cvar.notify_all();
             guard.writer.take()
         };
         drop(taken);
     }
+}
+
+pub(crate) struct PermissionPublishTarget<'a> {
+    pub(crate) epoch_engine: Option<&'a EpochReadEngine>,
+    pub(crate) global_seq: &'a AtomicU64,
+    pub(crate) entry_seq: &'a AtomicU64,
+    pub(crate) unprovable_receive_order: &'a AtomicBool,
 }
 
 impl WriterLease<'_> {
@@ -333,7 +391,7 @@ impl WriterLease<'_> {
         stage: &'static str,
         deadline: Option<Instant>,
     ) -> Result<(), WriteFrameError> {
-        self.write_frame_until_with_after_write(frame, control, stage, deadline, || {})
+        self.write_frame_until_with_after_write(frame, control, stage, deadline, None, || {})
     }
 
     pub(crate) fn write_frame_until_with_after_write<F>(
@@ -342,19 +400,29 @@ impl WriterLease<'_> {
         control: &dyn AcpProcessControl,
         stage: &'static str,
         deadline: Option<Instant>,
+        permission_publish: Option<PermissionPublishTarget<'_>>,
         after_write: F,
     ) -> Result<(), WriteFrameError>
     where
         F: FnOnce(),
     {
         // Assemble the complete NDJSON line (`frame + "\n"`) and write every byte (including the
-        // trailing `'\n'` terminator) BEFORE invoking `after_write()` and strictly BEFORE calling
-        // `writer.flush()`. That guarantees zero-byte failures and stalls before `'\n'` never arm
-        // permission confirmation, while `after_write()` runs before any flush-time pause or error.
+        // trailing `'\n'` terminator) BEFORE publishing `permission_publish`, BEFORE invoking
+        // `after_write()`, and strictly BEFORE calling `writer.flush()`. That guarantees zero-byte
+        // failures and stalls before `'\n'` never arm permission confirmation, while
+        // `reader_loop` can safely promote the transmitting permission once the full line has been
+        // written and only for frames received at or after its monotonic publication sequence.
         let mut payload = Vec::with_capacity(frame.len().saturating_add(1));
         payload.extend_from_slice(frame.as_bytes());
         payload.push(b'\n');
-        self.write_payload_until_with_after_write(&payload, control, stage, deadline, after_write)
+        self.write_payload_until_with_after_write(
+            &payload,
+            control,
+            stage,
+            deadline,
+            permission_publish,
+            after_write,
+        )
     }
 
     pub(crate) fn write_frames_until(
@@ -370,7 +438,7 @@ impl WriterLease<'_> {
             payload.extend_from_slice(frame.as_bytes());
             payload.push(b'\n');
         }
-        self.write_payload_until_with_after_write(&payload, control, stage, deadline, || {})
+        self.write_payload_until_with_after_write(&payload, control, stage, deadline, None, || {})
     }
 
     fn retire_stream(&mut self) {
@@ -384,6 +452,7 @@ impl WriterLease<'_> {
         bytes: &[u8],
         stage: &'static str,
         started: Instant,
+        permission_publish: Option<&PermissionPublishTarget<'_>>,
     ) -> Result<bool, WriteFrameError> {
         let mut written = 0usize;
         while written < bytes.len() {
@@ -396,7 +465,36 @@ impl WriterLease<'_> {
                         partial_bytes_written: written > 0,
                     });
                 }
-                Ok(n) => written += n,
+                Ok(n) => {
+                    written += n;
+                    if written >= bytes.len()
+                        && let Some(target) = permission_publish
+                    {
+                        if let Some(engine) = target.epoch_engine {
+                            engine.publish_after_full_line(
+                                target.global_seq,
+                                target.entry_seq,
+                                target.unprovable_receive_order,
+                            );
+                        } else {
+                            let next_seq = target
+                                .global_seq
+                                .load(Ordering::Relaxed)
+                                .checked_add(1)
+                                .expect("ACP permission publish sequence overflowed u64::MAX");
+                            // Publish `unprovable_receive_order` FIRST, `entry_seq` SECOND, then
+                            // `global_seq` THIRD (all Release under the serialized `WriterLease`)
+                            // so any reader observing `global_seq >= next_seq` via Acquire is
+                            // guaranteed to observe `entry_seq == next_seq` and its unprovable
+                            // flag.
+                            target
+                                .unprovable_receive_order
+                                .store(false, Ordering::Release);
+                            target.entry_seq.store(next_seq, Ordering::Release);
+                            target.global_seq.store(next_seq, Ordering::Release);
+                        }
+                    }
+                }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) if err.kind() == io::ErrorKind::TimedOut => {
                     let timeout_ms =
@@ -428,6 +526,7 @@ impl WriterLease<'_> {
         control: &dyn AcpProcessControl,
         stage: &'static str,
         deadline: Option<Instant>,
+        permission_publish: Option<PermissionPublishTarget<'_>>,
         after_write: F,
     ) -> Result<(), WriteFrameError>
     where
@@ -464,6 +563,7 @@ impl WriterLease<'_> {
             payload,
             stage,
             started,
+            permission_publish.as_ref(),
         ) {
             Ok(any_written) => any_written,
             Err(err) => {
@@ -473,6 +573,11 @@ impl WriterLease<'_> {
                 return Err(err);
             }
         };
+
+        #[cfg(test)]
+        if permission_publish.is_some() {
+            control.on_permission_full_line_published();
+        }
 
         after_write();
 
@@ -559,8 +664,30 @@ pub(crate) struct TrackedPermission {
     pub(crate) prompt_rpc_id: Option<RpcId>,
     pub(crate) turn_scope: PermissionTurnScope,
     pub(crate) turn_cancelled_seq: u64,
+    pub(crate) ambiguous_collision: bool,
     pub(crate) contract_request: PermissionRequest,
     pub(crate) acp_request: AcpPermissionRequest,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ActivePermissionResponder {
+    pub(crate) token: Arc<AtomicU64>,
+    pub(crate) rpc_id: RpcId,
+    pub(crate) request_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TransmittingPermission {
+    pub(crate) rpc_id: RpcId,
+    pub(crate) tool_call_id: String,
+    pub(crate) prompt_rpc_id: Option<RpcId>,
+    pub(crate) turn_scope: PermissionTurnScope,
+    pub(crate) decision: PermissionDecision,
+    pub(crate) cancelled_seq_before: u64,
+    pub(crate) published_seq: Arc<AtomicU64>,
+    pub(crate) unprovable_receive_order: Arc<AtomicBool>,
+    pub(crate) settled_before_write: bool,
+    pub(crate) ambiguous_collision: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -569,7 +696,11 @@ pub(crate) struct InFlightPermissionResponse {
     pub(crate) prompt_rpc_id: Option<RpcId>,
     pub(crate) turn_scope: PermissionTurnScope,
     pub(crate) decision: PermissionDecision,
+    pub(crate) published_seq: u64,
+    pub(crate) unprovable_receive_order: bool,
     pub(crate) confirmed: bool,
+    pub(crate) settled_before_write: bool,
+    pub(crate) ambiguous_collision: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -672,11 +803,18 @@ pub(crate) struct SessionState {
     pub(crate) timed_out_prompt_rpcs: HashSet<RpcId>,
     last_prompt_request_id: Option<String>,
     pub(crate) tracked_permissions: Vec<TrackedPermission>,
+    pub(crate) transmitting_permission: Option<TransmittingPermission>,
     pub(crate) in_flight_permissions: HashMap<RpcId, InFlightPermissionResponse>,
+    pub(crate) active_permission_responders: Vec<ActivePermissionResponder>,
     pub(crate) unresolved_permission_scopes: HashMap<RpcId, PermissionTurnScope>,
     pub(crate) seen_turn_permission_ids: BTreeMap<PermissionTurnScope, BTreeSet<String>>,
     pub(crate) seen_turn_permission_order: VecDeque<PermissionTurnScope>,
     pub(crate) seen_public_permission_keys: BTreeSet<(String, String)>,
+    rejected_permission_request_ids: BTreeSet<String>,
+    all_permission_ids_fenced: bool,
+    pub(crate) ambiguous_permission_tools: HashSet<String>,
+    pub(crate) all_permission_tools_ambiguous: bool,
+    ambiguous_session_permissions: bool,
     pub(crate) turn_cancelled_seq: u64,
     pub(crate) cancel_in_progress: usize,
     pub(crate) active_prompt_saw_evidence: bool,
@@ -723,11 +861,18 @@ impl SessionState {
             timed_out_prompt_rpcs: HashSet::new(),
             last_prompt_request_id: None,
             tracked_permissions: Vec::new(),
+            transmitting_permission: None,
             in_flight_permissions: HashMap::new(),
+            active_permission_responders: Vec::new(),
             unresolved_permission_scopes: HashMap::new(),
             seen_turn_permission_ids: BTreeMap::new(),
             seen_turn_permission_order: VecDeque::new(),
             seen_public_permission_keys: BTreeSet::new(),
+            rejected_permission_request_ids: BTreeSet::new(),
+            all_permission_ids_fenced: false,
+            ambiguous_permission_tools: HashSet::new(),
+            all_permission_tools_ambiguous: false,
+            ambiguous_session_permissions: false,
             turn_cancelled_seq: 0,
             cancel_in_progress: 0,
             active_prompt_saw_evidence: false,
@@ -876,7 +1021,103 @@ impl SessionState {
         self.completed_prompts.insert(rpc_id, completion);
     }
 
-    fn record_server_settled_prompt(&mut self, rpc_id: RpcId) {
+    fn record_rejected_permission_id(&mut self, request_id: &str) {
+        if self.all_permission_ids_fenced
+            || self.rejected_permission_request_ids.contains(request_id)
+        {
+            return;
+        }
+        if self.rejected_permission_request_ids.len() >= MAX_SEEN_PUBLIC_PERMISSION_KEYS {
+            self.all_permission_ids_fenced = true;
+        } else {
+            self.rejected_permission_request_ids
+                .insert(request_id.to_owned());
+        }
+    }
+
+    fn mark_tool_ambiguous(&mut self, tool_call_id: &str) {
+        if !self.ambiguous_permission_tools.contains(tool_call_id) {
+            if self.ambiguous_permission_tools.len() >= MAX_SEEN_PUBLIC_PERMISSION_KEYS {
+                self.all_permission_tools_ambiguous = true;
+            } else {
+                self.ambiguous_permission_tools
+                    .insert(tool_call_id.to_owned());
+            }
+        }
+    }
+
+    fn record_rejected_permission_ambiguity(
+        &mut self,
+        rpc_id: &RpcId,
+        request_id: &str,
+        tool_call_id: &str,
+    ) {
+        self.record_rejected_permission_id(request_id);
+        self.mark_tool_ambiguous(tool_call_id);
+        self.ambiguous_session_permissions = true;
+        let mut collided_tools = Vec::new();
+        for entry in &mut self.tracked_permissions {
+            if entry.tool_call_id == tool_call_id
+                || entry.rpc_id == *rpc_id
+                || entry.contract_request.request_id == request_id
+            {
+                entry.ambiguous_collision = true;
+                collided_tools.push(entry.tool_call_id.clone());
+            }
+        }
+        if let Some(tx) = self.transmitting_permission.as_mut()
+            && (tx.tool_call_id == tool_call_id
+                || tx.rpc_id == *rpc_id
+                || tx.rpc_id.to_string() == request_id)
+        {
+            tx.ambiguous_collision = true;
+            collided_tools.push(tx.tool_call_id.clone());
+        }
+        for (k, in_flight) in &mut self.in_flight_permissions {
+            if !in_flight.confirmed
+                && (in_flight.tool_call_id == tool_call_id
+                    || *k == *rpc_id
+                    || k.to_string() == request_id)
+            {
+                in_flight.ambiguous_collision = true;
+                collided_tools.push(in_flight.tool_call_id.clone());
+            }
+        }
+        for collided_tool in collided_tools {
+            self.mark_tool_ambiguous(&collided_tool);
+        }
+    }
+
+    fn record_corrupt_permission_ambiguity(&mut self, rpc_id: &RpcId) {
+        self.record_rejected_permission_id(&rpc_id.to_string());
+        self.all_permission_tools_ambiguous = true;
+        self.ambiguous_session_permissions = true;
+        for entry in &mut self.tracked_permissions {
+            entry.ambiguous_collision = true;
+        }
+        if let Some(tx) = self.transmitting_permission.as_mut() {
+            tx.ambiguous_collision = true;
+        }
+        for in_flight in self.in_flight_permissions.values_mut() {
+            if !in_flight.confirmed {
+                in_flight.ambiguous_collision = true;
+            }
+        }
+    }
+
+    fn record_server_settled_prompt(&mut self, rpc_id: RpcId, received_at_publish_seq: u64) {
+        if let Some(tx) = self.transmitting_permission.as_mut()
+            && tx.prompt_rpc_id.as_ref() == Some(&rpc_id)
+        {
+            tx.settled_before_write = true;
+        }
+        for in_flight in self.in_flight_permissions.values_mut() {
+            if in_flight.prompt_rpc_id.as_ref() == Some(&rpc_id)
+                && received_at_publish_seq < in_flight.published_seq
+            {
+                in_flight.settled_before_write = true;
+            }
+        }
         if self.server_settled_prompt_rpcs.insert(rpc_id.clone()) {
             while self.server_settled_prompt_order.len() >= MAX_COMPLETED_PROMPTS {
                 if let Some(evicted) = self.server_settled_prompt_order.pop_front() {
@@ -887,14 +1128,67 @@ impl SessionState {
         }
     }
 
+    pub(crate) fn promote_transmitting_permission_if_written(
+        &mut self,
+        max_received_publish_seq: Option<u64>,
+    ) {
+        let Some(published_seq) = self
+            .transmitting_permission
+            .as_ref()
+            .map(|tx| tx.published_seq.load(Ordering::Acquire))
+            .filter(|&pub_seq| {
+                pub_seq > 0 && max_received_publish_seq.is_none_or(|seq| seq >= pub_seq)
+            })
+        else {
+            return;
+        };
+        let Some(tx) = self.transmitting_permission.take() else {
+            return;
+        };
+        if let Some(pos) = self
+            .tracked_permissions
+            .iter()
+            .position(|entry| entry.rpc_id == tx.rpc_id)
+        {
+            self.tracked_permissions.remove(pos);
+        }
+        let unprovable_receive_order = tx.unprovable_receive_order.load(Ordering::Acquire);
+        let settled_before_write = tx.settled_before_write
+            || tx
+                .prompt_rpc_id
+                .as_ref()
+                .is_some_and(|pid| self.server_settled_prompt_rpcs.contains(pid))
+            || self.turn_cancelled_seq != tx.cancelled_seq_before;
+        self.in_flight_permissions.insert(
+            tx.rpc_id,
+            InFlightPermissionResponse {
+                tool_call_id: tx.tool_call_id,
+                prompt_rpc_id: tx.prompt_rpc_id,
+                turn_scope: tx.turn_scope,
+                decision: tx.decision,
+                published_seq,
+                unprovable_receive_order,
+                confirmed: false,
+                settled_before_write,
+                ambiguous_collision: tx.ambiguous_collision,
+            },
+        );
+    }
+
     /// Retire any unanswered `tracked_permissions` bound to `prompt_rpc_id`, removing them from
     /// both `tracked_permissions` and `tracker.pending_permissions` so `pending_permissions()`
     /// never exposes unanswerable entries after the prompt's actual terminal response.
     ///
-    /// Already-answered permissions (already popped from `tracked_permissions` on transmission)
+    /// Already-answered permissions (already popped from `tracked_permissions` on transmission,
+    /// or currently in `transmitting_permission` with `published_seq > 0` awaiting `after_write`)
     /// are intentionally left untouched in `tracker.pending_permissions` so `OutcomeUnknown`
-    /// permission fences stay intact.
+    /// permission fences stay intact across both writer-wins-lock and reader-wins-lock schedules.
     fn retire_unanswered_permissions_for_prompt(&mut self, prompt_rpc_id: &RpcId) {
+        let published_tx_rpc_id = self
+            .transmitting_permission
+            .as_ref()
+            .filter(|tx| tx.published_seq.load(Ordering::Acquire) > 0)
+            .map(|tx| tx.rpc_id.clone());
         let mut retired_rpc_ids = Vec::new();
         self.tracked_permissions.retain(|entry| {
             if entry.prompt_rpc_id.as_ref() == Some(prompt_rpc_id) {
@@ -906,6 +1200,9 @@ impl SessionState {
         });
         if let Some(tracker) = self.tracker.as_mut() {
             for rpc_id in &retired_rpc_ids {
+                if published_tx_rpc_id.as_ref() == Some(rpc_id) {
+                    continue;
+                }
                 let _ = tracker.on_permission_resolved(rpc_id);
             }
         }
@@ -942,14 +1239,20 @@ impl SessionState {
     }
 
     /// Latch confirmation at event time for an in-flight permission whose `tool_call_id`
-    /// uniquely matches `tool_call_id` among unresolved permissions and whose decision accepts
-    /// `status` as progress (`AllowOnce` rejects `Pending` and `Cancelled`; `Deny` accepts only
-    /// terminal statuses).
+    /// uniquely matches `tool_call_id` among unresolved permissions, whose response was published
+    /// at or before `received_at_publish_seq`, and whose decision accepts `status` as progress
+    /// (`AllowOnce` rejects `Pending` and `Cancelled`; `Deny` accepts only terminal statuses).
     fn latch_tool_permission_confirmation(
         &mut self,
         tool_call_id: &str,
         status: AcpToolCallStatus,
+        received_at_publish_seq: u64,
     ) {
+        if self.all_permission_tools_ambiguous
+            || self.ambiguous_permission_tools.contains(tool_call_id)
+        {
+            return;
+        }
         let sole_rpc_id = {
             let Some(tracker) = self.tracker.as_ref() else {
                 return;
@@ -968,6 +1271,10 @@ impl SessionState {
             sole_rpc_id.clone()
         };
         if let Some(in_flight) = self.in_flight_permissions.get_mut(&sole_rpc_id)
+            && !in_flight.settled_before_write
+            && !in_flight.ambiguous_collision
+            && !in_flight.unprovable_receive_order
+            && received_at_publish_seq >= in_flight.published_seq
             && in_flight.tool_call_id == tool_call_id
             && status_confirms_permission_decision(in_flight.decision, status)
         {
@@ -978,11 +1285,16 @@ impl SessionState {
     /// Latch confirmation at event time for the sole unresolved permission on a session-level
     /// progress event (non-cancelled `PromptResult`, or post-deny assistant response chunk).
     ///
-    /// Strictly requires `tracked_permissions.is_empty()` and
-    /// `tracker.pending_permissions().len() == 1` matching that exact in-flight `rpc_id`
+    /// Strictly requires `!ambiguous_session_permissions`, `tracked_permissions.is_empty()`,
+    /// `!in_flight.unprovable_receive_order`, `received_at_publish_seq >= in_flight.published_seq`,
+    /// and `tracker.pending_permissions().len() == 1` matching that exact in-flight `rpc_id`
     /// (never `<= 1` or vacuously true `.all()`).
-    fn latch_sole_in_flight_permission_confirmation(&mut self, deny_only: bool) {
-        if !self.tracked_permissions.is_empty() {
+    fn latch_sole_in_flight_permission_confirmation(
+        &mut self,
+        deny_only: bool,
+        received_at_publish_seq: u64,
+    ) {
+        if self.ambiguous_session_permissions || !self.tracked_permissions.is_empty() {
             return;
         }
         let Some(tracker) = self.tracker.as_ref() else {
@@ -993,7 +1305,11 @@ impl SessionState {
             return;
         }
         for (rpc_id, in_flight) in &mut self.in_flight_permissions {
-            if pending.contains_key(rpc_id)
+            if !in_flight.settled_before_write
+                && !in_flight.ambiguous_collision
+                && !in_flight.unprovable_receive_order
+                && received_at_publish_seq >= in_flight.published_seq
+                && pending.contains_key(rpc_id)
                 && (!deny_only || in_flight.decision == PermissionDecision::Deny)
             {
                 in_flight.confirmed = true;
@@ -1143,13 +1459,19 @@ impl SessionState {
 /// Owned transport + reader thread + process supervisor with RAII cleanup on drop.
 ///
 /// Lock discipline (strict DAG, zero cycles):
-/// `config_mutation_lock` -> `writer` lease -> `state` (always held briefly for memory ops only;
-/// NEVER held across I/O or shutdown waits). `reader_loop` ONLY touches `state`, and `shutdown()`
-/// NEVER blocks on `writer` or `config_mutation_lock`.
+/// `config_mutation_lock` -> `writer` lease -> (`io_epoch` OR `state`) (both always held briefly
+/// for non-blocking / memory ops only; NEVER held across blocking I/O or shutdown waits).
+/// `reader_loop` acquires `io_epoch` (released before `wait_readable()` and before `state`) and
+/// `state`, NEVER holding both simultaneously. `waiter.wait_readable()` and `waiter.wake()` NEVER
+/// acquire `io_epoch` or `state`, and `shutdown()` NEVER blocks on `writer`, `io_epoch`, or
+/// `config_mutation_lock`.
 pub(crate) struct RawConnection {
     pub(crate) conn_id: u64,
     pub(crate) state: Arc<(Mutex<SessionState>, Condvar)>,
     pub(crate) writer: BoundedWriter,
+    pub(crate) epoch_engine: Option<Arc<EpochReadEngine>>,
+    reader_waiter: Option<Arc<dyn AcpReadWaiter>>,
+    pub(crate) permission_publish_seq: Arc<AtomicU64>,
     pub(crate) control: Arc<dyn AcpProcessControl>,
     pub(crate) shutting_down: Arc<AtomicBool>,
     pub(crate) shutdown_complete: Arc<AtomicBool>,
@@ -1160,22 +1482,73 @@ pub(crate) struct RawConnection {
 
 impl RawConnection {
     fn start(transport: AcpTransport) -> Result<Self, AcpClientError> {
+        #[cfg(test)]
+        let mut transport = transport;
         let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
         let state = Arc::new((Mutex::new(SessionState::new()), Condvar::new()));
         let reader_state = Arc::clone(&state);
+        let permission_publish_seq = Arc::new(AtomicU64::new(0));
+        let reader_publish_seq = Arc::clone(&permission_publish_seq);
         let shutting_down = Arc::new(AtomicBool::new(false));
         let reader_shutting_down = Arc::clone(&shutting_down);
         let reader_done = Arc::new((Mutex::new(false), Condvar::new()));
         let reader_done_clone = Arc::clone(&reader_done);
-        let mut reader = transport.reader;
-        let control = transport.control;
 
-        let writer = transport.writer;
+        #[cfg(test)]
+        let handled_frame_observers = transport.take_handled_frame_observers();
+        #[cfg(test)]
+        let test_epoch_limits = transport.take_epoch_limits_for_test();
+
+        let (reader_kind, writer, control) = transport.into_parts();
+        let (epoch_engine, reader_waiter, blocking_reader) = match reader_kind {
+            AcpTransportReader::NonBlocking { reader, waiter } => {
+                #[cfg(test)]
+                let engine = match test_epoch_limits {
+                    Some((drain_cap, queue_cap)) => Arc::new(EpochReadEngine::with_limits(
+                        conn_id,
+                        reader,
+                        Arc::clone(&waiter),
+                        drain_cap,
+                        queue_cap,
+                    )),
+                    None => Arc::new(EpochReadEngine::new(conn_id, reader, Arc::clone(&waiter))),
+                };
+                #[cfg(not(test))]
+                let engine = Arc::new(EpochReadEngine::new(reader, Arc::clone(&waiter)));
+                (Some(engine), Some(waiter), None)
+            }
+            AcpTransportReader::Blocking(reader) => (None, None, Some(reader)),
+        };
+
+        let thread_engine = epoch_engine.clone();
         let handle = match thread::Builder::new()
             .name("acp-stdout-reader".to_owned())
             .spawn(move || {
                 let _done_guard = ThreadDoneGuard::new(reader_done_clone);
-                reader_loop(&mut *reader, &reader_state, &reader_shutting_down);
+                match (thread_engine, blocking_reader) {
+                    (Some(engine), None) => {
+                        reader_loop_nonblocking(
+                            conn_id,
+                            engine,
+                            &reader_state,
+                            &reader_shutting_down,
+                            #[cfg(test)]
+                            handled_frame_observers,
+                        );
+                    }
+                    (None, Some(mut reader)) => {
+                        reader_loop_blocking(
+                            conn_id,
+                            &mut *reader,
+                            &reader_state,
+                            &reader_shutting_down,
+                            &reader_publish_seq,
+                            #[cfg(test)]
+                            handled_frame_observers,
+                        );
+                    }
+                    _ => unreachable!("AcpTransportReader is strictly NonBlocking or Blocking"),
+                }
             }) {
             Ok(handle) => handle,
             Err(err) => {
@@ -1191,6 +1564,9 @@ impl RawConnection {
             conn_id,
             state,
             writer: BoundedWriter::new(writer),
+            epoch_engine,
+            reader_waiter,
+            permission_publish_seq,
             control,
             shutting_down,
             shutdown_complete: Arc::new(AtomicBool::new(false)),
@@ -1223,6 +1599,11 @@ impl RawConnection {
         entry: &TrackedPermission,
     ) -> bool {
         self.is_alive(state)
+            && !entry.ambiguous_collision
+            && !state.all_permission_tools_ambiguous
+            && !state
+                .ambiguous_permission_tools
+                .contains(&entry.tool_call_id)
             && entry.turn_cancelled_seq == state.turn_cancelled_seq
             && match &entry.prompt_rpc_id {
                 Some(expected_prompt_rpc) => {
@@ -1580,14 +1961,23 @@ impl RawConnection {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_reader_done(&self) -> bool {
+        *self.reader_done.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub(crate) fn shutdown(&self) {
         self.shutdown_with_grace(DEFAULT_SHUTDOWN_GRACE);
     }
 
     pub(crate) fn shutdown_with_grace(&self, grace: Duration) {
-        // 1. Latch shutting_down and abort/close stdin immediately without blocking on any wedged
-        //    writer mutex so `observe()` returns Exiting/Exited in <1ms.
+        // 1. Latch shutting_down, wake any parked non-blocking reader, and abort/close stdin
+        //    immediately without blocking on any wedged writer mutex or `io_epoch` so `observe()`
+        //    returns Exiting/Exited in <1ms and `reader_loop` exits promptly.
         self.shutting_down.store(true, Ordering::Release);
+        if let Some(waiter) = &self.reader_waiter {
+            waiter.wake();
+        }
         self.control.abort_writes();
         self.writer.close();
 
@@ -1640,18 +2030,907 @@ impl Drop for SessionOpenGuard<'_> {
     }
 }
 
-fn reader_loop(
+/// Byte queue preserving the exact publication-epoch sequence (`u64`) of each byte run across
+/// split/partial reads, coalesced multi-line chunks, and unterminated trailing EOF frames.
+struct DatedLineQueue {
+    buf: VecDeque<u8>,
+    runs: VecDeque<(usize, u64)>,
+    max_frame_bytes: usize,
+    trailing_line_len: usize,
+    trailing_ends_cr: bool,
+    /// Effective length of the first `\n`-terminated line currently buffered in `buf` that exceeds
+    /// `max_frame_bytes`, maintained incrementally in O(data.len()) on `push`.
+    oversize_line_bytes: Option<usize>,
+}
+
+impl DatedLineQueue {
+    fn new() -> Self {
+        Self::with_max_frame_bytes(MAX_FRAME_BYTES)
+    }
+
+    fn with_max_frame_bytes(max_frame_bytes: usize) -> Self {
+        Self {
+            buf: VecDeque::new(),
+            runs: VecDeque::new(),
+            max_frame_bytes,
+            trailing_line_len: 0,
+            trailing_ends_cr: false,
+            oversize_line_bytes: None,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    fn clear(&mut self) {
+        self.buf.clear();
+        self.runs.clear();
+        self.trailing_line_len = 0;
+        self.trailing_ends_cr = false;
+        self.oversize_line_bytes = None;
+    }
+
+    fn scan_slice(
+        mut data: &[u8],
+        max_frame_bytes: usize,
+        trailing_line_len: &mut usize,
+        trailing_ends_cr: &mut bool,
+        oversize_line_bytes: &mut Option<usize>,
+    ) {
+        while let Some(nl_idx) = data.iter().position(|&b| b == b'\n') {
+            let raw_len = trailing_line_len.saturating_add(nl_idx);
+            let ends_with_cr = if nl_idx > 0 {
+                data[nl_idx - 1] == b'\r'
+            } else {
+                *trailing_ends_cr
+            };
+            let effective_len = raw_len.saturating_sub(usize::from(ends_with_cr));
+            if effective_len > max_frame_bytes && oversize_line_bytes.is_none() {
+                *oversize_line_bytes = Some(effective_len);
+            }
+            *trailing_line_len = 0;
+            *trailing_ends_cr = false;
+            data = &data[nl_idx + 1..];
+        }
+        if !data.is_empty() {
+            *trailing_line_len = trailing_line_len.saturating_add(data.len());
+            *trailing_ends_cr = data.last() == Some(&b'\r');
+        }
+    }
+
+    fn recompute_oversize_state(&mut self) {
+        let mut trailing_line_len = 0usize;
+        let mut trailing_ends_cr = false;
+        let mut oversize_line_bytes = None;
+        let (first, second) = self.buf.as_slices();
+        Self::scan_slice(
+            first,
+            self.max_frame_bytes,
+            &mut trailing_line_len,
+            &mut trailing_ends_cr,
+            &mut oversize_line_bytes,
+        );
+        Self::scan_slice(
+            second,
+            self.max_frame_bytes,
+            &mut trailing_line_len,
+            &mut trailing_ends_cr,
+            &mut oversize_line_bytes,
+        );
+        self.trailing_line_len = trailing_line_len;
+        self.trailing_ends_cr = trailing_ends_cr;
+        self.oversize_line_bytes = oversize_line_bytes;
+    }
+
+    fn push(&mut self, data: &[u8], seq: u64) {
+        if data.is_empty() {
+            return;
+        }
+        Self::scan_slice(
+            data,
+            self.max_frame_bytes,
+            &mut self.trailing_line_len,
+            &mut self.trailing_ends_cr,
+            &mut self.oversize_line_bytes,
+        );
+        self.buf.extend(data.iter().copied());
+        if let Some((last_len, last_seq)) = self.runs.back_mut()
+            && *last_seq == seq
+        {
+            *last_len += data.len();
+        } else {
+            self.runs.push_back((data.len(), seq));
+        }
+    }
+
+    fn consume_runs(&mut self, mut remaining: usize, fallback_seq: u64) -> u64 {
+        let mut first_seq = None;
+        while remaining > 0 {
+            let Some((run_len, run_seq)) = self.runs.front_mut() else {
+                break;
+            };
+            if first_seq.is_none() {
+                first_seq = Some(*run_seq);
+            }
+            if remaining < *run_len {
+                *run_len -= remaining;
+                remaining = 0;
+            } else {
+                remaining -= *run_len;
+                self.runs.pop_front();
+            }
+        }
+        first_seq.unwrap_or(fallback_seq)
+    }
+
+    fn drain_bytes(&mut self, count: usize, fallback_seq: u64) -> (Vec<u8>, u64) {
+        let mut bytes = Vec::with_capacity(count);
+        let (first, second) = self.buf.as_slices();
+        let take_first = count.min(first.len());
+        bytes.extend_from_slice(&first[..take_first]);
+        let take_second = count - take_first;
+        if take_second > 0 {
+            bytes.extend_from_slice(&second[..take_second]);
+        }
+        self.buf.drain(..count);
+        if self.buf.is_empty() {
+            self.trailing_line_len = 0;
+            self.trailing_ends_cr = false;
+            self.oversize_line_bytes = None;
+        }
+        let first_seq = self.consume_runs(count, fallback_seq);
+        (bytes, first_seq)
+    }
+
+    fn trailing_oversize_len(&self) -> Option<usize> {
+        let soft_limit = self.max_frame_bytes.saturating_add(1);
+        if self.trailing_line_len > soft_limit
+            || (self.trailing_line_len == soft_limit && !self.trailing_ends_cr)
+        {
+            Some(self.trailing_line_len)
+        } else {
+            None
+        }
+    }
+
+    fn oversize_line_len(&self) -> Option<usize> {
+        self.oversize_line_bytes
+            .or_else(|| self.trailing_oversize_len())
+    }
+
+    fn find_newline(&self) -> Option<usize> {
+        let (first, second) = self.buf.as_slices();
+        if let Some(pos) = first.iter().position(|&b| b == b'\n') {
+            return Some(pos);
+        }
+        second
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|pos| first.len() + pos)
+    }
+
+    fn try_pop_complete_line(
+        &mut self,
+        fallback_seq: u64,
+    ) -> Option<Result<(String, u64), AcpClientError>> {
+        if self.trailing_line_len < self.buf.len() {
+            let nl_pos = self.find_newline();
+            debug_assert!(
+                nl_pos.is_some(),
+                "DatedLineQueue invariant violated: trailing_line_len ({}) < buf.len() ({}) without newline",
+                self.trailing_line_len,
+                self.buf.len()
+            );
+            if let Some(nl_pos) = nl_pos {
+                let ends_with_cr = nl_pos > 0 && self.buf[nl_pos - 1] == b'\r';
+                let effective_len = nl_pos.saturating_sub(usize::from(ends_with_cr));
+                if effective_len > self.max_frame_bytes {
+                    self.buf.drain(..nl_pos + 1);
+                    let _ = self.consume_runs(nl_pos + 1, fallback_seq);
+                    self.recompute_oversize_state();
+                    return Some(Err(AcpClientError::Protocol(
+                        AcpProtocolError::FrameTooLarge {
+                            bytes: effective_len,
+                            max_bytes: self.max_frame_bytes,
+                        },
+                    )));
+                }
+                let (mut bytes, first_seq) = self.drain_bytes(nl_pos + 1, fallback_seq);
+                bytes.pop(); // trailing `\n`
+                if ends_with_cr {
+                    bytes.pop();
+                }
+                return Some(
+                    String::from_utf8(bytes)
+                        .map(|line| (line, first_seq))
+                        .map_err(|_| {
+                            AcpClientError::Protocol(AcpProtocolError::InvalidFrame(
+                                "ACP frame is not valid UTF-8".to_owned(),
+                            ))
+                        }),
+                );
+            }
+        }
+
+        if let Some(bytes) = self.trailing_oversize_len() {
+            self.clear();
+            return Some(Err(AcpClientError::Protocol(
+                AcpProtocolError::FrameTooLarge {
+                    bytes,
+                    max_bytes: self.max_frame_bytes,
+                },
+            )));
+        }
+
+        None
+    }
+
+    fn pop_trailing_on_eof(
+        &mut self,
+        fallback_seq: u64,
+    ) -> Option<Result<(String, u64), AcpClientError>> {
+        if self.buf.is_empty() {
+            return None;
+        }
+        let len = self.buf.len();
+        let (mut bytes, first_seq) = self.drain_bytes(len, fallback_seq);
+        if bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
+        if bytes.len() > self.max_frame_bytes {
+            return Some(Err(AcpClientError::Protocol(
+                AcpProtocolError::FrameTooLarge {
+                    bytes: bytes.len(),
+                    max_bytes: self.max_frame_bytes,
+                },
+            )));
+        }
+        Some(
+            String::from_utf8(bytes)
+                .map(|line| (line, first_seq))
+                .map_err(|_| {
+                    AcpClientError::Protocol(AcpProtocolError::InvalidFrame(
+                        "ACP frame is not valid UTF-8".to_owned(),
+                    ))
+                }),
+        )
+    }
+}
+
+#[derive(Debug)]
+enum EpochPopOutcome {
+    Line {
+        line: String,
+        received_at_publish_seq: u64,
+    },
+    WaitForReadable,
+    Eof,
+    Error(AcpClientError),
+}
+
+struct EpochReaderState {
+    reader: Option<Box<dyn NonBlockingAcpReader>>,
+    publish_seq: u64,
+    queue: DatedLineQueue,
+    eof: bool,
+    terminal_error: Option<AcpClientError>,
+    max_pre_publish_drain_bytes: usize,
+    max_epoch_queue_bytes: usize,
+}
+
+impl EpochReaderState {
+    fn finish_eof_locked(&mut self) -> EpochPopOutcome {
+        match self.queue.pop_trailing_on_eof(self.publish_seq) {
+            Some(Ok((line, received_at_publish_seq))) => EpochPopOutcome::Line {
+                line,
+                received_at_publish_seq,
+            },
+            Some(Err(err)) => {
+                self.terminal_error = Some(err.clone());
+                EpochPopOutcome::Error(err)
+            }
+            None => EpochPopOutcome::Eof,
+        }
+    }
+
+    fn pop_or_try_read_locked(&mut self, #[cfg(test)] conn_id: u64) -> EpochPopOutcome {
+        // 1. A latched read/frame error always takes precedence over any buffered bytes so a
+        //    failed drain or oversize frame can NEVER allow a buffered frame to confirm.
+        if let Some(err) = self.terminal_error.clone() {
+            return EpochPopOutcome::Error(err);
+        }
+
+        // 2. Pop any already-buffered complete line (or reject oversize unterminated frame).
+        if let Some(res) = self.queue.try_pop_complete_line(self.publish_seq) {
+            return match res {
+                Ok((line, received_at_publish_seq)) => EpochPopOutcome::Line {
+                    line,
+                    received_at_publish_seq,
+                },
+                Err(err) => {
+                    self.terminal_error = Some(err.clone());
+                    EpochPopOutcome::Error(err)
+                }
+            };
+        }
+
+        // 3. If EOF was already observed (including during `publish_after_full_line`) or the
+        //    reader has been retired, drain any trailing unterminated bytes at their original
+        //    epoch BEFORE returning `Eof`.
+        if self.eof || self.reader.is_none() {
+            self.eof = true;
+            return self.finish_eof_locked();
+        }
+
+        // 4–5. Non-blockingly read up to remaining queue capacity until we form a complete line,
+        //      hit EOF, observe `WouldBlock`, or encounter an error.
+        let mut chunk = [0u8; 8192];
+        loop {
+            let avail = self.max_epoch_queue_bytes.saturating_sub(self.queue.len());
+            if avail == 0 {
+                let err = if self.queue.len() > MAX_FRAME_BYTES {
+                    AcpClientError::Protocol(AcpProtocolError::FrameTooLarge {
+                        bytes: self.queue.len(),
+                        max_bytes: MAX_FRAME_BYTES,
+                    })
+                } else {
+                    AcpClientError::Transport(format!(
+                        "ACP receive epoch queue exceeded capacity ({} bytes) without newline terminator",
+                        self.max_epoch_queue_bytes
+                    ))
+                };
+                self.queue.clear();
+                self.terminal_error = Some(err.clone());
+                return EpochPopOutcome::Error(err);
+            }
+
+            let to_read = chunk.len().min(avail);
+            let read_res = match self.reader.as_mut() {
+                Some(reader) => reader.try_read(&mut chunk[..to_read]),
+                None => {
+                    self.eof = true;
+                    return self.finish_eof_locked();
+                }
+            };
+            match read_res {
+                Ok(TryReadStatus::Bytes(n)) if n == 0 || n > to_read => {
+                    let client_err = AcpClientError::Transport(format!(
+                        "invalid non-blocking read byte count {n} (buffer capacity {to_read})"
+                    ));
+                    self.terminal_error = Some(client_err.clone());
+                    return EpochPopOutcome::Error(client_err);
+                }
+                Ok(TryReadStatus::Bytes(n)) => {
+                    #[cfg(test)]
+                    test_hooks::maybe_pause_after_nonblocking_try_read(conn_id, &chunk[..n]);
+                    self.queue.push(&chunk[..n], self.publish_seq);
+                    if let Some(res) = self.queue.try_pop_complete_line(self.publish_seq) {
+                        return match res {
+                            Ok((line, received_at_publish_seq)) => EpochPopOutcome::Line {
+                                line,
+                                received_at_publish_seq,
+                            },
+                            Err(err) => {
+                                self.terminal_error = Some(err.clone());
+                                EpochPopOutcome::Error(err)
+                            }
+                        };
+                    }
+                }
+                Ok(TryReadStatus::Eof) => {
+                    self.eof = true;
+                    return self.finish_eof_locked();
+                }
+                Ok(TryReadStatus::WouldBlock) => {
+                    return EpochPopOutcome::WaitForReadable;
+                }
+                Err(err) => {
+                    let client_err =
+                        AcpClientError::Transport(format!("failed reading ACP frame: {err}"));
+                    self.terminal_error = Some(client_err.clone());
+                    return EpochPopOutcome::Error(client_err);
+                }
+            }
+        }
+    }
+}
+
+/// Atomic receive-vs-publish ordering engine shared between `reader_loop` and `WriterLease`.
+///
+/// # Local Ordering Point & Causality Boundary
+///
+/// The local ordering point for a permission response write `W` is the final empty observation
+/// (`TryReadStatus::WouldBlock` / `EAGAIN`) of stdout under `io_epoch` strictly AFTER `W` has
+/// finished writing the complete NDJSON line including `'\n'` (with `io_epoch` unlocked during
+/// `W`).
+///
+/// - Bytes already buffered or drained before that empty observation retain the pre-publication
+///   `publish_seq`, so overlapping / pre-cut evidence (`EWRP`, `EWPR`, `WERP`, `WEPR`) fails
+///   closed conservatively to `OutcomeUnknown` with zero blind replay.
+/// - Incomplete drains (hitting `max_pre_publish_drain_bytes` or `max_epoch_queue_bytes` while
+///   `is_readable_nonblocking()` is still `true`), oversize frames (`FrameTooLarge`), or read /
+///   poll errors latch `unprovable_receive_order = true` BEFORE storing `entry_seq`, forcing
+///   `OutcomeUnknown` with zero blind replay even if `reader_loop` wins the next `SessionState`
+///   lock.
+/// - Independent peer writes entering stdout AFTER that empty observation (including before
+///   `guard.publish_seq = next_seq`) belong to `S7` (async peer concurrency without an ACP
+///   permission-response receipt ID); local receive ordering is NOT causal proof of peer
+///   acknowledgment.
+pub(crate) struct EpochReadEngine {
+    #[cfg(test)]
+    conn_id: u64,
+    io_epoch: Mutex<EpochReaderState>,
+    waiter: Arc<dyn AcpReadWaiter>,
+}
+
+impl EpochReadEngine {
+    fn new(
+        #[cfg(test)] conn_id: u64,
+        reader: Box<dyn NonBlockingAcpReader>,
+        waiter: Arc<dyn AcpReadWaiter>,
+    ) -> Self {
+        Self::with_limits(
+            #[cfg(test)]
+            conn_id,
+            reader,
+            waiter,
+            MAX_PRE_PUBLISH_DRAIN_BYTES,
+            MAX_EPOCH_QUEUE_BYTES,
+        )
+    }
+
+    fn with_limits(
+        #[cfg(test)] conn_id: u64,
+        reader: Box<dyn NonBlockingAcpReader>,
+        waiter: Arc<dyn AcpReadWaiter>,
+        max_pre_publish_drain_bytes: usize,
+        max_epoch_queue_bytes: usize,
+    ) -> Self {
+        Self {
+            #[cfg(test)]
+            conn_id,
+            io_epoch: Mutex::new(EpochReaderState {
+                reader: Some(reader),
+                publish_seq: 0,
+                queue: DatedLineQueue::new(),
+                eof: false,
+                terminal_error: None,
+                max_pre_publish_drain_bytes,
+                max_epoch_queue_bytes,
+            }),
+            waiter,
+        }
+    }
+
+    fn pop_or_try_read(&self) -> EpochPopOutcome {
+        let mut guard = self.io_epoch.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pop_or_try_read_locked(
+            #[cfg(test)]
+            self.conn_id,
+        )
+    }
+
+    fn wait_readable(&self) -> io::Result<()> {
+        self.waiter.wait_readable()
+    }
+
+    /// Idempotently release the owned stdout reader and waiter descriptors when the reader loop
+    /// exits permanently, so peers immediately observe `BrokenPipe` even while `AcpSession` /
+    /// `RawConnection` remains alive. Never holds `io_epoch` while dropping the reader or retiring
+    /// the waiter.
+    pub(crate) fn retire_on_reader_exit(&self) {
+        let dropped_reader = {
+            let mut guard = self.io_epoch.lock().unwrap_or_else(|e| e.into_inner());
+            guard.eof = true;
+            guard.queue.clear();
+            guard.reader.take()
+        };
+        drop(dropped_reader);
+        self.waiter.retire();
+    }
+
+    /// Execute publication cut `P` under `io_epoch` strictly AFTER `W` wrote the complete
+    /// permission response line including `'\n'` unlocked.
+    pub(crate) fn publish_after_full_line(
+        &self,
+        global_publish_seq: &AtomicU64,
+        entry_seq: &AtomicU64,
+        unprovable_flag: &AtomicBool,
+    ) {
+        #[cfg(test)]
+        test_hooks::maybe_pause_before_publish_io_epoch(self.conn_id);
+
+        let should_wake = {
+            let mut guard = self.io_epoch.lock().unwrap_or_else(|e| e.into_inner());
+            let mut drained = 0usize;
+            let mut saw_eof_or_error = false;
+            let mut unprovable = false;
+            let mut chunk = [0u8; 8192];
+
+            loop {
+                if guard.terminal_error.is_some() {
+                    unprovable = true;
+                    saw_eof_or_error = true;
+                    break;
+                }
+                if guard.reader.is_none() {
+                    unprovable = true;
+                    saw_eof_or_error = true;
+                    break;
+                }
+                if guard.eof {
+                    break;
+                }
+
+                let drain_room = guard.max_pre_publish_drain_bytes.saturating_sub(drained);
+                let queue_room = guard
+                    .max_epoch_queue_bytes
+                    .saturating_sub(guard.queue.len());
+                let room = drain_room.min(queue_room);
+                if room == 0 {
+                    if let Some(bytes) = guard.queue.oversize_line_len() {
+                        guard.terminal_error =
+                            Some(AcpClientError::Protocol(AcpProtocolError::FrameTooLarge {
+                                bytes,
+                                max_bytes: MAX_FRAME_BYTES,
+                            }));
+                        unprovable = true;
+                        saw_eof_or_error = true;
+                        break;
+                    }
+                    let Some(reader) = guard.reader.as_ref() else {
+                        unprovable = true;
+                        saw_eof_or_error = true;
+                        break;
+                    };
+                    match reader.is_readable_nonblocking() {
+                        Ok(true) => {
+                            unprovable = true;
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            guard.terminal_error = Some(AcpClientError::Transport(format!(
+                                "failed polling ACP stdout during publication: {err}"
+                            )));
+                            unprovable = true;
+                            saw_eof_or_error = true;
+                        }
+                    }
+                    break;
+                }
+
+                let to_read = chunk.len().min(room);
+                let read_res = match guard.reader.as_mut() {
+                    Some(reader) => reader.try_read(&mut chunk[..to_read]),
+                    None => {
+                        unprovable = true;
+                        saw_eof_or_error = true;
+                        break;
+                    }
+                };
+                match read_res {
+                    Ok(TryReadStatus::Bytes(n)) if n == 0 || n > to_read => {
+                        guard.terminal_error = Some(AcpClientError::Transport(format!(
+                            "invalid non-blocking read byte count {n} (buffer capacity {to_read})"
+                        )));
+                        unprovable = true;
+                        saw_eof_or_error = true;
+                        break;
+                    }
+                    Ok(TryReadStatus::Bytes(n)) => {
+                        let old_seq = guard.publish_seq;
+                        guard.queue.push(&chunk[..n], old_seq);
+                        drained = drained.saturating_add(n);
+                        if let Some(bytes) = guard.queue.oversize_line_len() {
+                            guard.terminal_error =
+                                Some(AcpClientError::Protocol(AcpProtocolError::FrameTooLarge {
+                                    bytes,
+                                    max_bytes: MAX_FRAME_BYTES,
+                                }));
+                            unprovable = true;
+                            saw_eof_or_error = true;
+                            break;
+                        }
+                    }
+                    Ok(TryReadStatus::Eof) => {
+                        guard.eof = true;
+                        saw_eof_or_error = true;
+                        break;
+                    }
+                    Ok(TryReadStatus::WouldBlock) => {
+                        // Local ordering point: final empty observation under `io_epoch` after `W`.
+                        break;
+                    }
+                    Err(err) => {
+                        guard.terminal_error = Some(AcpClientError::Transport(format!(
+                            "failed reading ACP frame: {err}"
+                        )));
+                        unprovable = true;
+                        saw_eof_or_error = true;
+                        break;
+                    }
+                }
+            }
+
+            let next_seq = guard
+                .publish_seq
+                .checked_add(1)
+                .expect("ACP permission publish sequence overflowed u64::MAX");
+            // Store `unprovable_flag` BEFORE `entry_seq` (both Release) so any thread observing
+            // `entry_seq == next_seq` via Acquire observes `unprovable_flag` transitively.
+            unprovable_flag.store(unprovable, Ordering::Release);
+            entry_seq.store(next_seq, Ordering::Release);
+            guard.publish_seq = next_seq;
+            global_publish_seq.store(next_seq, Ordering::Release);
+
+            drained > 0 || saw_eof_or_error || unprovable
+        };
+
+        if should_wake {
+            self.waiter.wake();
+        }
+    }
+}
+
+/// Tracks the first observable post-`inner.fill_buf()` `permission_publish_seq` load for newly
+/// exposed bytes on explicit blocking `BufRead` transports (`AcpTransport::from_blocking_reader`).
+///
+/// NOTE: Blocking `std::io::BufRead` cannot enforce non-blocking receive-vs-publish ordering and
+/// is strictly reserved for deliberate custom `BufRead` test/compat fixtures. Live Unix stdio and
+/// standard fake-server transports use [`EpochReadEngine`] instead.
+struct PublishSeqReader<'a> {
+    inner: &'a mut dyn std::io::BufRead,
+    publish_seq: &'a AtomicU64,
+    buffered_runs: VecDeque<(usize, u64)>,
+    last_observed_seq: u64,
+    line_first_fill_seq: Option<u64>,
+}
+
+impl<'a> PublishSeqReader<'a> {
+    fn new(inner: &'a mut dyn std::io::BufRead, publish_seq: &'a AtomicU64) -> Self {
+        Self {
+            inner,
+            publish_seq,
+            buffered_runs: VecDeque::new(),
+            last_observed_seq: publish_seq.load(Ordering::Acquire),
+            line_first_fill_seq: None,
+        }
+    }
+
+    fn begin_line(&mut self) {
+        self.line_first_fill_seq = None;
+    }
+
+    fn finish_line_seq(&self) -> u64 {
+        self.line_first_fill_seq.unwrap_or(self.last_observed_seq)
+    }
+
+    fn drain_front(&mut self, mut amt: usize) -> (usize, Option<u64>) {
+        let mut drained = 0usize;
+        let mut first_seq = None;
+        while amt > 0 {
+            let Some((run_len, run_seq)) = self.buffered_runs.front_mut() else {
+                break;
+            };
+            if first_seq.is_none() {
+                first_seq = Some(*run_seq);
+            }
+            if amt < *run_len {
+                *run_len -= amt;
+                drained += amt;
+                amt = 0;
+            } else {
+                let taken = *run_len;
+                amt -= taken;
+                drained += taken;
+                self.buffered_runs.pop_front();
+            }
+        }
+        (drained, first_seq)
+    }
+}
+
+impl io::Read for PublishSeqReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            let (drained, first_drained_seq) = self.drain_front(n);
+            let line_seq = if drained < n {
+                let seq = self.publish_seq.load(Ordering::Acquire);
+                self.last_observed_seq = seq;
+                first_drained_seq.unwrap_or(seq)
+            } else {
+                first_drained_seq.unwrap_or(self.last_observed_seq)
+            };
+            self.line_first_fill_seq.get_or_insert(line_seq);
+        }
+        Ok(n)
+    }
+}
+
+impl io::BufRead for PublishSeqReader<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        let buf = self.inner.fill_buf()?;
+        if !buf.is_empty() {
+            let total_tracked: usize = self.buffered_runs.iter().map(|(len, _)| *len).sum();
+            if buf.len() > total_tracked {
+                let extra = buf.len() - total_tracked;
+                let seq = self.publish_seq.load(Ordering::Acquire);
+                self.last_observed_seq = seq;
+                if let Some((last_len, last_seq)) = self.buffered_runs.back_mut()
+                    && *last_seq == seq
+                {
+                    *last_len += extra;
+                } else {
+                    self.buffered_runs.push_back((extra, seq));
+                }
+            }
+            let front_seq = self
+                .buffered_runs
+                .front()
+                .map_or(self.last_observed_seq, |(_, seq)| *seq);
+            self.line_first_fill_seq.get_or_insert(front_seq);
+        }
+        Ok(buf)
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.drain_front(amt);
+        self.inner.consume(amt);
+    }
+}
+
+#[cfg(test)]
+fn fire_handled_frame_observers(
+    handled_frames: usize,
+    observers: &mut Vec<(usize, std::sync::mpsc::Sender<()>)>,
+) {
+    let mut i = 0;
+    while i < observers.len() {
+        if handled_frames >= observers[i].0 {
+            let (_, tx) = observers.swap_remove(i);
+            let _ = tx.send(());
+        } else {
+            i += 1;
+        }
+    }
+}
+
+struct EpochRetireGuard(Arc<EpochReadEngine>);
+
+impl Drop for EpochRetireGuard {
+    fn drop(&mut self) {
+        self.0.retire_on_reader_exit();
+    }
+}
+
+fn reader_loop_nonblocking(
+    conn_id: u64,
+    engine: Arc<EpochReadEngine>,
+    state_pair: &(Mutex<SessionState>, Condvar),
+    shutting_down: &AtomicBool,
+    #[cfg(test)] mut handled_frame_observers: Vec<(usize, std::sync::mpsc::Sender<()>)>,
+) {
+    #[cfg(not(test))]
+    let _ = conn_id;
+    let _retire_guard = EpochRetireGuard(Arc::clone(&engine));
+    let (lock, cvar) = state_pair;
+    #[cfg(test)]
+    let mut handled_frames = 0usize;
+
+    loop {
+        if shutting_down.load(Ordering::Acquire) {
+            engine.retire_on_reader_exit();
+            mark_reader_closed(lock, cvar, None);
+            return;
+        }
+        let (line, received_at_publish_seq) = match engine.pop_or_try_read() {
+            EpochPopOutcome::Line {
+                line,
+                received_at_publish_seq,
+            } => (line, received_at_publish_seq),
+            EpochPopOutcome::WaitForReadable => {
+                #[cfg(test)]
+                test_hooks::maybe_pause_reader_before_wait_readable(conn_id, handled_frames);
+                if shutting_down.load(Ordering::Acquire) {
+                    engine.retire_on_reader_exit();
+                    mark_reader_closed(lock, cvar, None);
+                    return;
+                }
+                if let Err(err) = engine.wait_readable() {
+                    engine.retire_on_reader_exit();
+                    if shutting_down.load(Ordering::Acquire) {
+                        mark_reader_closed(lock, cvar, None);
+                        return;
+                    }
+                    mark_reader_closed(
+                        lock,
+                        cvar,
+                        Some(AcpClientError::Transport(format!(
+                            "failed waiting for ACP stdout readability: {err}"
+                        ))),
+                    );
+                    return;
+                }
+                continue;
+            }
+            EpochPopOutcome::Eof => {
+                engine.retire_on_reader_exit();
+                mark_reader_closed(lock, cvar, None);
+                return;
+            }
+            EpochPopOutcome::Error(err) => {
+                engine.retire_on_reader_exit();
+                mark_reader_closed(lock, cvar, Some(err));
+                return;
+            }
+        };
+
+        if shutting_down.load(Ordering::Acquire) {
+            engine.retire_on_reader_exit();
+            mark_reader_closed(lock, cvar, None);
+            return;
+        }
+
+        let msg = match decode_incoming_line(&line) {
+            Ok(msg) => msg,
+            Err(proto_err) => {
+                engine.retire_on_reader_exit();
+                mark_reader_closed(lock, cvar, Some(AcpClientError::from(proto_err)));
+                return;
+            }
+        };
+
+        #[cfg(test)]
+        test_hooks::maybe_pause_reader_before_state_lock(conn_id);
+
+        let should_exit = {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.reader_closed || shutting_down.load(Ordering::Acquire) {
+                true
+            } else {
+                handle_incoming_message(&mut guard, msg, received_at_publish_seq);
+                cvar.notify_all();
+                false
+            }
+        };
+        if should_exit {
+            engine.retire_on_reader_exit();
+            mark_reader_closed(lock, cvar, None);
+            return;
+        }
+
+        #[cfg(test)]
+        {
+            handled_frames += 1;
+            fire_handled_frame_observers(handled_frames, &mut handled_frame_observers);
+        }
+    }
+}
+
+fn reader_loop_blocking(
+    conn_id: u64,
     reader: &mut dyn std::io::BufRead,
     state_pair: &(Mutex<SessionState>, Condvar),
     shutting_down: &AtomicBool,
+    permission_publish_seq: &AtomicU64,
+    #[cfg(test)] mut handled_frame_observers: Vec<(usize, std::sync::mpsc::Sender<()>)>,
 ) {
+    #[cfg(not(test))]
+    let _ = conn_id;
     let (lock, cvar) = state_pair;
+    let mut seq_reader = PublishSeqReader::new(reader, permission_publish_seq);
+    #[cfg(test)]
+    let mut handled_frames = 0usize;
+
     loop {
         if shutting_down.load(Ordering::Acquire) {
             mark_reader_closed(lock, cvar, None);
             return;
         }
-        let line = match read_acp_frame_line(reader) {
+        seq_reader.begin_line();
+        let line = match read_acp_frame_line(&mut seq_reader) {
             Ok(Some(line)) => line,
             Ok(None) => {
                 mark_reader_closed(lock, cvar, None);
@@ -1662,6 +2941,7 @@ fn reader_loop(
                 return;
             }
         };
+        let received_at_publish_seq = seq_reader.finish_line_seq();
 
         if shutting_down.load(Ordering::Acquire) {
             mark_reader_closed(lock, cvar, None);
@@ -1676,14 +2956,25 @@ fn reader_loop(
             }
         };
 
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.reader_closed || shutting_down.load(Ordering::Acquire) {
-            guard.reader_closed = true;
+        #[cfg(test)]
+        test_hooks::maybe_pause_reader_before_state_lock(conn_id);
+
+        {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.reader_closed || shutting_down.load(Ordering::Acquire) {
+                guard.reader_closed = true;
+                cvar.notify_all();
+                return;
+            }
+            handle_incoming_message(&mut guard, msg, received_at_publish_seq);
             cvar.notify_all();
-            return;
         }
-        handle_incoming_message(&mut guard, msg);
-        cvar.notify_all();
+
+        #[cfg(test)]
+        {
+            handled_frames += 1;
+            fire_handled_frame_observers(handled_frames, &mut handled_frame_observers);
+        }
     }
 }
 
@@ -2081,7 +3372,12 @@ fn is_params_relevant_to_bound_session(state: &SessionState, params: &Value) -> 
     true
 }
 
-fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
+fn handle_incoming_message(
+    state: &mut SessionState,
+    msg: IncomingMessage,
+    received_at_publish_seq: u64,
+) {
+    state.promote_transmitting_permission_if_written(Some(received_at_publish_seq));
     match msg {
         IncomingMessage::Response { id, result } => {
             if state.open_rpc_id.as_ref() == Some(&id) {
@@ -2107,7 +3403,7 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
 
             if let Some((request_id, observed_turn_id)) = active_match {
                 state.active_prompt_saw_evidence = false;
-                state.record_server_settled_prompt(id.clone());
+                state.record_server_settled_prompt(id.clone(), received_at_publish_seq);
                 match decode_prompt_result(&result) {
                     Ok(prompt_result) => {
                         let cancelled = prompt_result.stop_reason == AcpStopReason::Cancelled;
@@ -2123,7 +3419,10 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                             state.prune_unresolved_permission_scopes();
                             state.turn_cancelled_seq = state.turn_cancelled_seq.wrapping_add(1);
                         } else {
-                            state.latch_sole_in_flight_permission_confirmation(false);
+                            state.latch_sole_in_flight_permission_confirmation(
+                                false,
+                                received_at_publish_seq,
+                            );
                             state.retire_unanswered_permissions_for_prompt(&id);
                         }
                         state.record_completed_prompt(
@@ -2142,6 +3441,9 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                             );
                         }
                         state.retire_unanswered_permissions_for_prompt(&id);
+                        state.in_flight_permissions.retain(|_, inf| {
+                            inf.confirmed || inf.prompt_rpc_id.as_ref() != Some(&id)
+                        });
                         state.record_completed_prompt(
                             id,
                             PromptCompletion::OutcomeUnknown {
@@ -2157,7 +3459,7 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
             // Process terminal permission lifecycle on late replies to locally timed-out prompts
             // while strictly preserving the unconfirmed delivery fence separately.
             if state.timed_out_prompt_rpcs.remove(&id) {
-                state.record_server_settled_prompt(id.clone());
+                state.record_server_settled_prompt(id.clone(), received_at_publish_seq);
                 match decode_prompt_result(&result) {
                     Ok(prompt_result) => {
                         if let Some(usage) = prompt_result.usage.as_ref() {
@@ -2166,12 +3468,18 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                         if prompt_result.stop_reason == AcpStopReason::Cancelled {
                             state.cancel_permissions_for_prompt(&id);
                         } else {
-                            state.latch_sole_in_flight_permission_confirmation(false);
+                            state.latch_sole_in_flight_permission_confirmation(
+                                false,
+                                received_at_publish_seq,
+                            );
                             state.retire_unanswered_permissions_for_prompt(&id);
                         }
                     }
                     Err(_) => {
                         state.retire_unanswered_permissions_for_prompt(&id);
+                        state.in_flight_permissions.retain(|_, inf| {
+                            inf.confirmed || inf.prompt_rpc_id.as_ref() != Some(&id)
+                        });
                     }
                 }
             }
@@ -2197,7 +3505,7 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
             if let Some(request_id) = active_req_id {
                 let saw_evidence = state.active_prompt_saw_evidence;
                 state.active_prompt_saw_evidence = false;
-                state.record_server_settled_prompt(id.clone());
+                state.record_server_settled_prompt(id.clone(), received_at_publish_seq);
                 state.retire_unanswered_permissions_for_prompt(&id);
                 state
                     .in_flight_permissions
@@ -2242,7 +3550,7 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
             // Preserve the unconfirmed delivery fence separately while retiring unanswered
             // permissions and clearing unconfirmed in-flight permissions for the failed prompt.
             if state.timed_out_prompt_rpcs.remove(&id) {
-                state.record_server_settled_prompt(id.clone());
+                state.record_server_settled_prompt(id.clone(), received_at_publish_seq);
                 state.retire_unanswered_permissions_for_prompt(&id);
                 state
                     .in_flight_permissions
@@ -2302,16 +3610,27 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                             state.apply_config_update_notification(&update.kind);
                         }
                         AcpSessionUpdateKind::ToolCall(tc) => {
-                            state.latch_tool_permission_confirmation(&tc.tool_call_id, tc.status);
+                            state.latch_tool_permission_confirmation(
+                                &tc.tool_call_id,
+                                tc.status,
+                                received_at_publish_seq,
+                            );
                         }
                         AcpSessionUpdateKind::ToolCallUpdate(tcu) => {
                             if let Some(status) = tcu.status {
-                                state.latch_tool_permission_confirmation(&tcu.tool_call_id, status);
+                                state.latch_tool_permission_confirmation(
+                                    &tcu.tool_call_id,
+                                    status,
+                                    received_at_publish_seq,
+                                );
                             }
                         }
                         AcpSessionUpdateKind::AgentMessageChunk { .. }
                         | AcpSessionUpdateKind::AgentThoughtChunk { .. } => {
-                            state.latch_sole_in_flight_permission_confirmation(true);
+                            state.latch_sole_in_flight_permission_confirmation(
+                                true,
+                                received_at_publish_seq,
+                            );
                         }
                         AcpSessionUpdateKind::UsageUpdate(usage_update) => {
                             state.record_usage_update(usage_update);
@@ -2356,6 +3675,7 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                     if (state.open_sealed || state.replay_buffer.is_none())
                         && is_params_relevant_to_bound_session(state, &params)
                     {
+                        state.record_corrupt_permission_ambiguity(&id);
                         state.latch_protocol_integrity_fence(format!(
                             "corrupt session/request_permission on bound ACP session: {proto_err}"
                         ));
@@ -2369,6 +3689,7 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
             let timed_out_sole_rpc = (state.timed_out_prompt_rpcs.len() == 1)
                 .then(|| state.timed_out_prompt_rpcs.iter().next().cloned())
                 .flatten();
+            let request_id_str = id.to_string();
             let (
                 prompt_rpc_id,
                 has_active_prompt,
@@ -2423,24 +3744,43 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                     has_active_prompt,
                     turn_id,
                     turn_scope,
-                    pending.contains_key(&id),
+                    pending
+                        .keys()
+                        .any(|k| *k == id || k.to_string() == request_id_str),
                     pending.len(),
                 )
             };
-            let request_id_str = id.to_string();
+            let tool_call_id = perm_req.tool_call.tool_call_id.clone();
             if !is_valid_contract_id(&request_id_str)
+                || state.all_permission_ids_fenced
+                || state
+                    .rejected_permission_request_ids
+                    .contains(&request_id_str)
                 || state
                     .tracked_permissions
                     .iter()
                     .any(|p| p.rpc_id == id || p.contract_request.request_id == request_id_str)
-                || state.in_flight_permissions.contains_key(&id)
+                || state
+                    .transmitting_permission
+                    .as_ref()
+                    .is_some_and(|tx| tx.rpc_id == id || tx.rpc_id.to_string() == request_id_str)
+                || state
+                    .in_flight_permissions
+                    .keys()
+                    .any(|k| *k == id || k.to_string() == request_id_str)
+                || state
+                    .active_permission_responders
+                    .iter()
+                    .any(|r| r.rpc_id == id || r.request_id == request_id_str)
             {
+                state.record_rejected_permission_ambiguity(&id, &request_id_str, &tool_call_id);
                 state.latch_protocol_integrity_fence(format!(
                     "invalid or duplicate session/request_permission id `{request_id_str}`"
                 ));
                 return;
             }
             if !is_valid_contract_id(&turn_id) {
+                state.record_rejected_permission_ambiguity(&id, &request_id_str, &tool_call_id);
                 state.latch_protocol_integrity_fence(
                     "invalid turn_id derived for session/request_permission".to_owned(),
                 );
@@ -2451,6 +3791,7 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                 .get(&turn_scope)
                 .is_some_and(|set| set.contains(&request_id_str))
             {
+                state.record_rejected_permission_ambiguity(&id, &request_id_str, &tool_call_id);
                 state.latch_protocol_integrity_fence(format!(
                     "duplicate session/request_permission key ({turn_id}, {request_id_str}) within the same turn"
                 ));
@@ -2458,12 +3799,14 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
             }
             let public_key = (turn_id.clone(), request_id_str.clone());
             if state.seen_public_permission_keys.contains(&public_key) {
+                state.record_rejected_permission_ambiguity(&id, &request_id_str, &tool_call_id);
                 state.latch_protocol_integrity_fence(format!(
                     "duplicate public session/request_permission key ({turn_id}, {request_id_str}) on bound session"
                 ));
                 return;
             }
             if state.seen_public_permission_keys.len() >= MAX_SEEN_PUBLIC_PERMISSION_KEYS {
+                state.record_rejected_permission_ambiguity(&id, &request_id_str, &tool_call_id);
                 state.latch_protocol_integrity_fence(format!(
                     "per-binding public session/request_permission key capacity ({MAX_SEEN_PUBLIC_PERMISSION_KEYS}) exhausted without silent eviction"
                 ));
@@ -2474,35 +3817,39 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                 .get(&turn_scope)
                 .is_some_and(|set| set.len() >= MAX_PERMISSIONS_PER_TURN)
             {
+                state.record_rejected_permission_ambiguity(&id, &request_id_str, &tool_call_id);
                 state.latch_protocol_integrity_fence(format!(
                     "session/request_permission limit ({MAX_PERMISSIONS_PER_TURN}) exceeded for turn `{turn_id}`"
                 ));
                 return;
             }
             if pending_permission_has_id {
+                state.record_rejected_permission_ambiguity(&id, &request_id_str, &tool_call_id);
                 state.latch_protocol_integrity_fence(format!(
                     "duplicate pending session/request_permission id `{request_id_str}`"
                 ));
                 return;
             }
             if pending_permission_count >= MAX_PERMISSIONS_PER_TURN {
+                state.record_rejected_permission_ambiguity(&id, &request_id_str, &tool_call_id);
                 state.latch_protocol_integrity_fence(format!(
                     "unresolved session/request_permission limit ({MAX_PERMISSIONS_PER_TURN}) exceeded"
                 ));
                 return;
             }
             if !state.prepare_seen_turn_permission_capacity(&turn_scope) {
+                state.record_rejected_permission_ambiguity(&id, &request_id_str, &tool_call_id);
                 state.latch_protocol_integrity_fence(format!(
                     "live permission turn scope limit ({MAX_RETAINED_COMPLETED_PERMISSION_TURNS}) exceeded"
                 ));
                 return;
             }
-            let recorded_in_tracker = state.tracker.as_mut().is_some_and(|tracker| {
-                tracker
-                    .on_permission_request(id.clone(), perm_req.clone())
-                    .is_ok()
-            });
-            if recorded_in_tracker {
+            let record_result = state
+                .tracker
+                .as_mut()
+                .expect("checked tracker presence")
+                .on_permission_request(id.clone(), perm_req.clone());
+            if record_result.is_ok() {
                 state
                     .unresolved_permission_scopes
                     .insert(id.clone(), turn_scope.clone());
@@ -2511,7 +3858,6 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                 if has_active_prompt {
                     state.active_prompt_saw_evidence = true;
                 }
-                let tool_call_id = perm_req.tool_call.tool_call_id.clone();
                 let turn_cancelled_seq = state.turn_cancelled_seq;
                 state.tracked_permissions.push(TrackedPermission {
                     rpc_id: id,
@@ -2519,6 +3865,7 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                     prompt_rpc_id,
                     turn_scope,
                     turn_cancelled_seq,
+                    ambiguous_collision: false,
                     contract_request: PermissionRequest {
                         binding,
                         turn_id,
@@ -2527,6 +3874,7 @@ fn handle_incoming_message(state: &mut SessionState, msg: IncomingMessage) {
                     acp_request: perm_req,
                 });
             } else {
+                state.record_rejected_permission_ambiguity(&id, &request_id_str, &tool_call_id);
                 state.latch_protocol_integrity_fence(
                     "failed recording session/request_permission in tracker".to_owned(),
                 );
@@ -2577,6 +3925,13 @@ fn is_live_permission_scope(
         .tracked_permissions
         .iter()
         .any(|entry| &entry.turn_scope == scope)
+    {
+        return true;
+    }
+    if state
+        .transmitting_permission
+        .as_ref()
+        .is_some_and(|entry| &entry.turn_scope == scope)
     {
         return true;
     }
@@ -3821,4 +5176,1378 @@ fn normalize_timeout_err(err: AcpClientError, timeout: Duration) -> AcpClientErr
         },
         other => other,
     }
+}
+
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    use std::time::Duration;
+
+    use ferrohost_antigravity_acp_protocol::RpcId;
+
+    const MAX_PAUSE_WAIT: Duration = Duration::from_secs(5);
+
+    struct GateState {
+        paused: bool,
+        released: bool,
+    }
+
+    struct GateInner {
+        state: Mutex<GateState>,
+        cvar: Condvar,
+    }
+
+    type GateRegistry = Mutex<HashMap<(u64, RpcId), Arc<GateInner>>>;
+
+    fn registry() -> &'static GateRegistry {
+        static REGISTRY: OnceLock<GateRegistry> = OnceLock::new();
+        REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(crate) struct AfterFullLineBeforeArmGate {
+        key: (u64, RpcId),
+        inner: Arc<GateInner>,
+    }
+
+    impl AfterFullLineBeforeArmGate {
+        pub(crate) fn wait_until_paused(&self, timeout: Duration) -> bool {
+            let guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = self
+                .inner
+                .cvar
+                .wait_timeout_while(guard, timeout, |st| !st.paused && !st.released)
+                .unwrap_or_else(|e| e.into_inner());
+            guard.paused
+        }
+
+        pub(crate) fn release(&self) {
+            {
+                let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+                if reg
+                    .get(&self.key)
+                    .is_some_and(|existing| Arc::ptr_eq(existing, &self.inner))
+                {
+                    reg.remove(&self.key);
+                }
+            }
+            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.released = true;
+            self.inner.cvar.notify_all();
+        }
+    }
+
+    impl Drop for AfterFullLineBeforeArmGate {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    pub(crate) fn arm_after_full_line_before_arm_gate(
+        conn_id: u64,
+        rpc_id: RpcId,
+    ) -> AfterFullLineBeforeArmGate {
+        let inner = Arc::new(GateInner {
+            state: Mutex::new(GateState {
+                paused: false,
+                released: false,
+            }),
+            cvar: Condvar::new(),
+        });
+        let key = (conn_id, rpc_id);
+        registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), Arc::clone(&inner));
+        AfterFullLineBeforeArmGate { key, inner }
+    }
+
+    pub(crate) fn maybe_pause_after_full_line_before_arm(conn_id: u64, rpc_id: &RpcId) {
+        let gate = {
+            let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+            reg.remove(&(conn_id, rpc_id.clone()))
+        };
+        if let Some(gate) = gate {
+            let mut guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.paused = true;
+            gate.cvar.notify_all();
+            let _ = gate
+                .cvar
+                .wait_timeout_while(guard, MAX_PAUSE_WAIT, |st| !st.released);
+        }
+    }
+
+    fn after_promote_registry() -> &'static GateRegistry {
+        static REGISTRY: OnceLock<GateRegistry> = OnceLock::new();
+        REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(crate) struct AfterPromoteBeforeWaitGate {
+        key: (u64, RpcId),
+        inner: Arc<GateInner>,
+    }
+
+    impl AfterPromoteBeforeWaitGate {
+        pub(crate) fn wait_until_paused(&self, timeout: Duration) -> bool {
+            let guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = self
+                .inner
+                .cvar
+                .wait_timeout_while(guard, timeout, |st| !st.paused && !st.released)
+                .unwrap_or_else(|e| e.into_inner());
+            guard.paused
+        }
+
+        pub(crate) fn release(&self) {
+            {
+                let mut reg = after_promote_registry()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if reg
+                    .get(&self.key)
+                    .is_some_and(|existing| Arc::ptr_eq(existing, &self.inner))
+                {
+                    reg.remove(&self.key);
+                }
+            }
+            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.released = true;
+            self.inner.cvar.notify_all();
+        }
+    }
+
+    impl Drop for AfterPromoteBeforeWaitGate {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    pub(crate) fn arm_after_promote_before_wait_gate(
+        conn_id: u64,
+        rpc_id: RpcId,
+    ) -> AfterPromoteBeforeWaitGate {
+        let inner = Arc::new(GateInner {
+            state: Mutex::new(GateState {
+                paused: false,
+                released: false,
+            }),
+            cvar: Condvar::new(),
+        });
+        let key = (conn_id, rpc_id);
+        after_promote_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), Arc::clone(&inner));
+        AfterPromoteBeforeWaitGate { key, inner }
+    }
+
+    pub(crate) fn maybe_pause_after_promote_before_wait(conn_id: u64, rpc_id: &RpcId) {
+        let gate = {
+            let mut reg = after_promote_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            reg.remove(&(conn_id, rpc_id.clone()))
+        };
+        if let Some(gate) = gate {
+            let mut guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.paused = true;
+            gate.cvar.notify_all();
+            let _ = gate
+                .cvar
+                .wait_timeout_while(guard, MAX_PAUSE_WAIT, |st| !st.released);
+        }
+    }
+
+    type ReaderGateRegistry = Mutex<HashMap<u64, Arc<GateInner>>>;
+
+    fn reader_registry() -> &'static ReaderGateRegistry {
+        static REGISTRY: OnceLock<ReaderGateRegistry> = OnceLock::new();
+        REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(crate) struct ReaderBeforeStateLockGate {
+        conn_id: u64,
+        inner: Arc<GateInner>,
+    }
+
+    impl ReaderBeforeStateLockGate {
+        pub(crate) fn wait_until_paused(&self, timeout: Duration) -> bool {
+            let guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = self
+                .inner
+                .cvar
+                .wait_timeout_while(guard, timeout, |st| !st.paused && !st.released)
+                .unwrap_or_else(|e| e.into_inner());
+            guard.paused
+        }
+
+        pub(crate) fn release(&self) {
+            {
+                let mut reg = reader_registry().lock().unwrap_or_else(|e| e.into_inner());
+                if reg
+                    .get(&self.conn_id)
+                    .is_some_and(|existing| Arc::ptr_eq(existing, &self.inner))
+                {
+                    reg.remove(&self.conn_id);
+                }
+            }
+            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.released = true;
+            self.inner.cvar.notify_all();
+        }
+    }
+
+    impl Drop for ReaderBeforeStateLockGate {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    pub(crate) fn arm_reader_before_state_lock_gate(conn_id: u64) -> ReaderBeforeStateLockGate {
+        let inner = Arc::new(GateInner {
+            state: Mutex::new(GateState {
+                paused: false,
+                released: false,
+            }),
+            cvar: Condvar::new(),
+        });
+        reader_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(conn_id, Arc::clone(&inner));
+        ReaderBeforeStateLockGate { conn_id, inner }
+    }
+
+    pub(crate) fn maybe_pause_reader_before_state_lock(conn_id: u64) {
+        let gate = {
+            let mut reg = reader_registry().lock().unwrap_or_else(|e| e.into_inner());
+            reg.remove(&conn_id)
+        };
+        if let Some(gate) = gate {
+            let mut guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.paused = true;
+            gate.cvar.notify_all();
+            let _ = gate
+                .cvar
+                .wait_timeout_while(guard, MAX_PAUSE_WAIT, |st| !st.released);
+        }
+    }
+
+    struct TryReadGateEntry {
+        needle: Option<&'static str>,
+        inner: Arc<GateInner>,
+    }
+
+    type TryReadGateRegistry = Mutex<HashMap<u64, TryReadGateEntry>>;
+
+    fn try_read_registry() -> &'static TryReadGateRegistry {
+        static REGISTRY: OnceLock<TryReadGateRegistry> = OnceLock::new();
+        REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(crate) struct NonBlockingTryReadGate {
+        conn_id: u64,
+        inner: Arc<GateInner>,
+    }
+
+    impl NonBlockingTryReadGate {
+        pub(crate) fn wait_until_paused(&self, timeout: Duration) -> bool {
+            let guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = self
+                .inner
+                .cvar
+                .wait_timeout_while(guard, timeout, |st| !st.paused && !st.released)
+                .unwrap_or_else(|e| e.into_inner());
+            guard.paused
+        }
+
+        pub(crate) fn release(&self) {
+            {
+                let mut reg = try_read_registry()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if reg
+                    .get(&self.conn_id)
+                    .is_some_and(|existing| Arc::ptr_eq(&existing.inner, &self.inner))
+                {
+                    reg.remove(&self.conn_id);
+                }
+            }
+            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.released = true;
+            self.inner.cvar.notify_all();
+        }
+    }
+
+    impl Drop for NonBlockingTryReadGate {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    pub(crate) fn arm_after_nonblocking_try_read_gate(
+        conn_id: u64,
+        needle: Option<&'static str>,
+    ) -> NonBlockingTryReadGate {
+        let inner = Arc::new(GateInner {
+            state: Mutex::new(GateState {
+                paused: false,
+                released: false,
+            }),
+            cvar: Condvar::new(),
+        });
+        try_read_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                conn_id,
+                TryReadGateEntry {
+                    needle,
+                    inner: Arc::clone(&inner),
+                },
+            );
+        NonBlockingTryReadGate { conn_id, inner }
+    }
+
+    pub(crate) fn maybe_pause_after_nonblocking_try_read(conn_id: u64, chunk: &[u8]) {
+        let gate = {
+            let mut reg = try_read_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let matches = reg.get(&conn_id).is_some_and(|entry| {
+                entry.needle.is_none_or(|needle| {
+                    let nb = needle.as_bytes();
+                    !nb.is_empty() && chunk.windows(nb.len()).any(|w| w == nb)
+                })
+            });
+            if matches {
+                reg.remove(&conn_id).map(|entry| entry.inner)
+            } else {
+                None
+            }
+        };
+        if let Some(gate) = gate {
+            let mut guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.paused = true;
+            gate.cvar.notify_all();
+            let _ = gate
+                .cvar
+                .wait_timeout_while(guard, MAX_PAUSE_WAIT, |st| !st.released);
+        }
+    }
+
+    struct WaitReadableGateEntry {
+        min_handled_frames: usize,
+        inner: Arc<GateInner>,
+    }
+
+    type WaitReadableGateRegistry = Mutex<HashMap<u64, WaitReadableGateEntry>>;
+
+    fn wait_readable_registry() -> &'static WaitReadableGateRegistry {
+        static REGISTRY: OnceLock<WaitReadableGateRegistry> = OnceLock::new();
+        REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(crate) struct ReaderBeforeWaitReadableGate {
+        conn_id: u64,
+        inner: Arc<GateInner>,
+    }
+
+    impl ReaderBeforeWaitReadableGate {
+        pub(crate) fn wait_until_paused(&self, timeout: Duration) -> bool {
+            let guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = self
+                .inner
+                .cvar
+                .wait_timeout_while(guard, timeout, |st| !st.paused && !st.released)
+                .unwrap_or_else(|e| e.into_inner());
+            guard.paused
+        }
+
+        pub(crate) fn release(&self) {
+            {
+                let mut reg = wait_readable_registry()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if reg
+                    .get(&self.conn_id)
+                    .is_some_and(|existing| Arc::ptr_eq(&existing.inner, &self.inner))
+                {
+                    reg.remove(&self.conn_id);
+                }
+            }
+            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.released = true;
+            self.inner.cvar.notify_all();
+        }
+    }
+
+    impl Drop for ReaderBeforeWaitReadableGate {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    pub(crate) fn arm_reader_before_wait_readable_gate(
+        conn_id: u64,
+        min_handled_frames: usize,
+    ) -> ReaderBeforeWaitReadableGate {
+        let inner = Arc::new(GateInner {
+            state: Mutex::new(GateState {
+                paused: false,
+                released: false,
+            }),
+            cvar: Condvar::new(),
+        });
+        wait_readable_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                conn_id,
+                WaitReadableGateEntry {
+                    min_handled_frames,
+                    inner: Arc::clone(&inner),
+                },
+            );
+        ReaderBeforeWaitReadableGate { conn_id, inner }
+    }
+
+    pub(crate) fn maybe_pause_reader_before_wait_readable(conn_id: u64, handled_frames: usize) {
+        let gate = {
+            let mut reg = wait_readable_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let ready = reg
+                .get(&conn_id)
+                .is_some_and(|entry| handled_frames >= entry.min_handled_frames);
+            if ready {
+                reg.remove(&conn_id).map(|entry| entry.inner)
+            } else {
+                None
+            }
+        };
+        if let Some(gate) = gate {
+            let mut guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.paused = true;
+            gate.cvar.notify_all();
+            let _ = gate
+                .cvar
+                .wait_timeout_while(guard, MAX_PAUSE_WAIT, |st| !st.released);
+        }
+    }
+
+    fn publish_epoch_registry() -> &'static ReaderGateRegistry {
+        static REGISTRY: OnceLock<ReaderGateRegistry> = OnceLock::new();
+        REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(crate) struct BeforePublishIoEpochGate {
+        conn_id: u64,
+        inner: Arc<GateInner>,
+    }
+
+    impl BeforePublishIoEpochGate {
+        pub(crate) fn wait_until_paused(&self, timeout: Duration) -> bool {
+            let guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = self
+                .inner
+                .cvar
+                .wait_timeout_while(guard, timeout, |st| !st.paused && !st.released)
+                .unwrap_or_else(|e| e.into_inner());
+            guard.paused
+        }
+
+        pub(crate) fn release(&self) {
+            {
+                let mut reg = publish_epoch_registry()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if reg
+                    .get(&self.conn_id)
+                    .is_some_and(|existing| Arc::ptr_eq(existing, &self.inner))
+                {
+                    reg.remove(&self.conn_id);
+                }
+            }
+            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.released = true;
+            self.inner.cvar.notify_all();
+        }
+    }
+
+    impl Drop for BeforePublishIoEpochGate {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    pub(crate) fn arm_before_publish_io_epoch_gate(conn_id: u64) -> BeforePublishIoEpochGate {
+        let inner = Arc::new(GateInner {
+            state: Mutex::new(GateState {
+                paused: false,
+                released: false,
+            }),
+            cvar: Condvar::new(),
+        });
+        publish_epoch_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(conn_id, Arc::clone(&inner));
+        BeforePublishIoEpochGate { conn_id, inner }
+    }
+
+    pub(crate) fn maybe_pause_before_publish_io_epoch(conn_id: u64) {
+        let gate = {
+            let mut reg = publish_epoch_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            reg.remove(&conn_id)
+        };
+        if let Some(gate) = gate {
+            let mut guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.paused = true;
+            gate.cvar.notify_all();
+            let _ = gate
+                .cvar
+                .wait_timeout_while(guard, MAX_PAUSE_WAIT, |st| !st.released);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::io::{BufReader, Read};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+    use crate::fake_server::pipe_pair;
+
+    struct ScriptedChunkReader<'a> {
+        publish_seq: &'a AtomicU64,
+        steps: VecDeque<(Option<u64>, Vec<u8>)>,
+    }
+
+    impl Read for ScriptedChunkReader<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let Some((next_seq, chunk)) = self.steps.pop_front() else {
+                return Ok(0);
+            };
+            if let Some(seq) = next_seq {
+                self.publish_seq.store(seq, Ordering::Release);
+            }
+            if chunk.is_empty() {
+                return Ok(0);
+            }
+            let n = out.len().min(chunk.len());
+            out[..n].copy_from_slice(&chunk[..n]);
+            if n < chunk.len() {
+                self.steps.push_front((None, chunk[n..].to_vec()));
+            }
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn publish_seq_reader_preserves_seq_across_coalesced_lines_and_refreshes_on_refill() {
+        let (pipe_reader, mut pipe_writer) = pipe_pair();
+        let mut buffered = BufReader::new(pipe_reader);
+        let publish_seq = AtomicU64::new(0);
+        let mut seq_reader = PublishSeqReader::new(&mut buffered, &publish_seq);
+
+        // Two coalesced lines arrive while `publish_seq == 0`.
+        pipe_writer.write_all(b"line-1\nline-2\n").unwrap();
+        pipe_writer.flush().unwrap();
+
+        seq_reader.begin_line();
+        let line1 = read_acp_frame_line(&mut seq_reader).unwrap().unwrap();
+        assert_eq!(line1, "line-1");
+        assert_eq!(seq_reader.finish_line_seq(), 0);
+
+        // Even if `publish_seq` advances before reading line 2, line 2 was already buffered
+        // in the pre-publication fill and must keep `finish_line_seq() == 0`.
+        publish_seq.store(1, Ordering::Release);
+
+        seq_reader.begin_line();
+        let line2 = read_acp_frame_line(&mut seq_reader).unwrap().unwrap();
+        assert_eq!(line2, "line-2");
+        assert_eq!(seq_reader.finish_line_seq(), 0);
+
+        // Next line triggers an underlying refill and captures `publish_seq == 1`.
+        pipe_writer.write_all(b"line-3\n").unwrap();
+        pipe_writer.flush().unwrap();
+
+        seq_reader.begin_line();
+        let line3 = read_acp_frame_line(&mut seq_reader).unwrap().unwrap();
+        assert_eq!(line3, "line-3");
+        assert_eq!(seq_reader.finish_line_seq(), 1);
+
+        drop(pipe_writer);
+        seq_reader.begin_line();
+        assert!(read_acp_frame_line(&mut seq_reader).unwrap().is_none());
+    }
+
+    #[test]
+    fn publish_seq_reader_preserves_first_fill_seq_on_split_line_and_advances_coalesced_next_line()
+    {
+        let publish_seq = AtomicU64::new(0);
+        let scripted = ScriptedChunkReader {
+            publish_seq: &publish_seq,
+            steps: VecDeque::from([
+                // Fill 1: first half of line 1 arrives while `publish_seq == 0`.
+                (None, b"split-part-1-".to_vec()),
+                // Fill 2: `publish_seq` advances to 1 before fill 2 delivers line 1's tail plus
+                // a coalesced second line.
+                (Some(1), b"part-2\ncoalesced-line-2\n".to_vec()),
+            ]),
+        };
+        let mut buffered = BufReader::new(scripted);
+        let mut seq_reader = PublishSeqReader::new(&mut buffered, &publish_seq);
+
+        seq_reader.begin_line();
+        let line1 = read_acp_frame_line(&mut seq_reader).unwrap().unwrap();
+        assert_eq!(line1, "split-part-1-part-2");
+        assert_eq!(
+            seq_reader.finish_line_seq(),
+            0,
+            "multi-fill pre-LF line must retain its first-fill publish_seq (0)"
+        );
+
+        seq_reader.begin_line();
+        let line2 = read_acp_frame_line(&mut seq_reader).unwrap().unwrap();
+        assert_eq!(line2, "coalesced-line-2");
+        assert_eq!(
+            seq_reader.finish_line_seq(),
+            1,
+            "second line coalesced into fill 2 must observe fill 2's publish_seq (1)"
+        );
+
+        seq_reader.begin_line();
+        assert!(read_acp_frame_line(&mut seq_reader).unwrap().is_none());
+    }
+
+    #[test]
+    fn publish_seq_reader_does_not_overwrite_seq_on_eof_after_unterminated_pre_lf_line() {
+        let publish_seq = AtomicU64::new(0);
+        let scripted = ScriptedChunkReader {
+            publish_seq: &publish_seq,
+            steps: VecDeque::from([
+                // Fill 1: unterminated line arrives while `publish_seq == 0`.
+                (None, b"unterminated-pre-lf".to_vec()),
+                // Fill 2: `publish_seq` advances to 1 before EOF (`0` bytes).
+                (Some(1), Vec::new()),
+            ]),
+        };
+        let mut buffered = BufReader::new(scripted);
+        let mut seq_reader = PublishSeqReader::new(&mut buffered, &publish_seq);
+
+        seq_reader.begin_line();
+        let line = read_acp_frame_line(&mut seq_reader).unwrap().unwrap();
+        assert_eq!(line, "unterminated-pre-lf");
+        assert_eq!(
+            seq_reader.finish_line_seq(),
+            0,
+            "EOF refill after publish_seq increment must not overwrite pre-LF line seq"
+        );
+        assert_eq!(
+            seq_reader.last_observed_seq, 0,
+            "empty EOF fill_buf must not overwrite last_observed_seq"
+        );
+
+        // Also verify `Read::read` does not overwrite `last_observed_seq` on 0-byte EOF.
+        let mut scratch = [0u8; 8];
+        assert_eq!(seq_reader.read(&mut scratch).unwrap(), 0);
+        assert_eq!(seq_reader.last_observed_seq, 0);
+    }
+
+    #[test]
+    fn jarvis_fill_growing_prefix() {
+        struct Growing(usize);
+        impl io::Read for Growing {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                unreachable!()
+            }
+        }
+        impl io::BufRead for Growing {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                let len = if self.0 == 0 { 4 } else { 6 };
+                Ok(&b"a\nb\nc\n"[self.0..len])
+            }
+            fn consume(&mut self, n: usize) {
+                self.0 += n;
+            }
+        }
+        let seq = AtomicU64::new(0);
+        let mut inner = Growing(0);
+        let mut reader = PublishSeqReader::new(&mut inner, &seq);
+        reader.begin_line();
+        assert_eq!(
+            read_acp_frame_line(&mut reader).unwrap().as_deref(),
+            Some("a")
+        );
+        assert_eq!(reader.finish_line_seq(), 0);
+        seq.store(1, Ordering::Release);
+        reader.begin_line();
+        assert_eq!(
+            read_acp_frame_line(&mut reader).unwrap().as_deref(),
+            Some("b")
+        );
+        assert_eq!(reader.finish_line_seq(), 0, "b was already visible with a");
+        reader.begin_line();
+        assert_eq!(
+            read_acp_frame_line(&mut reader).unwrap().as_deref(),
+            Some("c")
+        );
+        assert_eq!(reader.finish_line_seq(), 1);
+    }
+
+    #[test]
+    fn jarvis_unread_run_visibility_changes() {
+        struct VarReader(usize);
+        impl io::Read for VarReader {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                unreachable!()
+            }
+        }
+        impl io::BufRead for VarReader {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                let end = if self.0 == 2 { 4 } else { 8 };
+                Ok(&b"a\nb\nc\nd\n"[self.0..end])
+            }
+            fn consume(&mut self, n: usize) {
+                self.0 += n;
+            }
+        }
+
+        let seq = AtomicU64::new(0);
+        let mut inner = VarReader(0);
+        let mut reader = PublishSeqReader::new(&mut inner, &seq);
+        let mut stamped = Vec::new();
+        for name in ["a", "b", "c", "d"] {
+            if name == "c" {
+                seq.store(1, Ordering::Release);
+            }
+            reader.begin_line();
+            assert_eq!(
+                read_acp_frame_line(&mut reader).unwrap().as_deref(),
+                Some(name)
+            );
+            stamped.push(reader.finish_line_seq());
+        }
+        assert_eq!(
+            stamped,
+            [0, 0, 0, 0],
+            "all bytes previously observed before publication"
+        );
+    }
+
+    #[test]
+    fn jarvis_rejected_capacity() {
+        let mut s = SessionState::new();
+        for i in 0..4096 {
+            s.record_rejected_permission_id(&format!("P{i}"));
+        }
+        assert!(!s.all_permission_ids_fenced);
+        s.record_rejected_permission_id("P0");
+        assert!(!s.all_permission_ids_fenced);
+        s.record_rejected_permission_id("P4096");
+        assert!(s.all_permission_ids_fenced);
+        assert_eq!(s.rejected_permission_request_ids.len(), 4096);
+        assert!(s.rejected_permission_request_ids.contains("P0"));
+    }
+
+    #[test]
+    fn dated_line_queue_preserves_prefix_split_fill_coalesced_crlf_and_unterminated_eof_epochs() {
+        let mut q = DatedLineQueue::with_max_frame_bytes(32);
+
+        // Split line across epochs 0 and 1, coalesced with a second line in epoch 1.
+        q.push(b"prefix-", 0);
+        assert!(q.try_pop_complete_line(0).is_none());
+        q.push(b"tail\rcoalesced", 1);
+        assert!(q.try_pop_complete_line(1).is_none());
+        q.clear();
+
+        // Real split across `\r\n` boundary + coalesced second line at newer epoch.
+        q.push(b"first-half-", 0);
+        q.push(b"second\r", 1);
+        assert!(q.try_pop_complete_line(1).is_none());
+        q.push(b"\nsecond-line\n", 1);
+        assert_eq!(
+            q.try_pop_complete_line(1).unwrap().unwrap(),
+            ("first-half-second".to_owned(), 0)
+        );
+        assert_eq!(
+            q.try_pop_complete_line(1).unwrap().unwrap(),
+            ("second-line".to_owned(), 1)
+        );
+        assert!(q.try_pop_complete_line(1).is_none());
+
+        // Exact `max_frame_bytes` payload followed by `\r` then `\n` in separate pushes succeeds.
+        let mut q16 = DatedLineQueue::with_max_frame_bytes(16);
+        q16.push(&[b'a'; 16], 2);
+        q16.push(b"\r", 3);
+        assert_eq!(q16.oversize_line_len(), None);
+        assert!(q16.try_pop_complete_line(3).is_none());
+        q16.push(b"\n", 4);
+        assert_eq!(q16.oversize_line_len(), None);
+        assert_eq!(
+            q16.try_pop_complete_line(4).unwrap().unwrap(),
+            ("a".repeat(16), 2)
+        );
+
+        // `max_frame_bytes + 1` not ending in `\r` fails immediately with `FrameTooLarge`.
+        q16.push(&[b'b'; 17], 5);
+        assert_eq!(q16.oversize_line_len(), Some(17));
+        assert!(matches!(
+            q16.try_pop_complete_line(5),
+            Some(Err(AcpClientError::Protocol(
+                AcpProtocolError::FrameTooLarge {
+                    bytes: 17,
+                    max_bytes: 16,
+                }
+            )))
+        ));
+        assert_eq!(q16.len(), 0);
+        assert_eq!(q16.oversize_line_len(), None);
+
+        // Invalid UTF-8 rejected cleanly.
+        q16.push(&[0xff, 0xfe, b'\n'], 6);
+        assert!(matches!(
+            q16.try_pop_complete_line(6),
+            Some(Err(AcpClientError::Protocol(
+                AcpProtocolError::InvalidFrame(_)
+            )))
+        ));
+
+        // Unterminated trailing bytes on EOF retain their original epoch (NOT overwritten by newer
+        // `fallback_seq`) and strip optional trailing `\r`.
+        q.push(b"unterminated-eof\r", 7);
+        assert!(q.try_pop_complete_line(9).is_none());
+        assert_eq!(
+            q.pop_trailing_on_eof(9).unwrap().unwrap(),
+            ("unterminated-eof".to_owned(), 7)
+        );
+        assert!(q.pop_trailing_on_eof(9).is_none());
+    }
+
+    #[test]
+    fn epoch_read_engine_eof_in_gap_delivers_all_lines_and_trailing_bytes_before_eof() {
+        let (reader, waiter, mut writer) = crate::fake_server::pipe_pair_with_waiter();
+        let engine = EpochReadEngine::new(0, Box::new(reader), waiter);
+
+        // Initial check sees WouldBlock (reader is now in the gap before `wait_readable`).
+        assert!(matches!(
+            engine.pop_or_try_read(),
+            EpochPopOutcome::WaitForReadable
+        ));
+
+        // Peer writes two complete lines plus an unterminated trailing line, then closes stdout.
+        writer
+            .write_all(b"line-one\nline-two\ntrailing-without-lf")
+            .unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+
+        // Publication `P` drains all bytes + EOF under `io_epoch` at old seq=0 and wakes waiter.
+        let global_seq = AtomicU64::new(0);
+        let entry_seq = AtomicU64::new(0);
+        let unprovable = AtomicBool::new(false);
+        engine.publish_after_full_line(&global_seq, &entry_seq, &unprovable);
+
+        assert_eq!(global_seq.load(Ordering::Acquire), 1);
+        assert_eq!(entry_seq.load(Ordering::Acquire), 1);
+        assert!(!unprovable.load(Ordering::Acquire));
+
+        // Reader enters `wait_readable()` AFTER `P` drained EOF — must return immediately!
+        engine.wait_readable().unwrap();
+
+        assert!(matches!(
+            engine.pop_or_try_read(),
+            EpochPopOutcome::Line { ref line, received_at_publish_seq: 0 } if line == "line-one"
+        ));
+        assert!(matches!(
+            engine.pop_or_try_read(),
+            EpochPopOutcome::Line { ref line, received_at_publish_seq: 0 } if line == "line-two"
+        ));
+        assert!(matches!(
+            engine.pop_or_try_read(),
+            EpochPopOutcome::Line { ref line, received_at_publish_seq: 0 } if line == "trailing-without-lf"
+        ));
+        assert!(matches!(engine.pop_or_try_read(), EpochPopOutcome::Eof));
+    }
+
+    #[test]
+    fn epoch_read_engine_terminal_error_and_caps_fail_closed_before_buffered_lines() {
+        struct ScriptedErrorReader {
+            reads: VecDeque<io::Result<TryReadStatus>>,
+            poll_result: io::Result<bool>,
+        }
+
+        impl NonBlockingAcpReader for ScriptedErrorReader {
+            fn try_read(&mut self, buf: &mut [u8]) -> io::Result<TryReadStatus> {
+                match self.reads.pop_front() {
+                    Some(Ok(TryReadStatus::Bytes(n))) => {
+                        let k = n.min(buf.len());
+                        buf[..k].fill(b'x');
+                        if k >= 2 {
+                            buf[k - 1] = b'\n';
+                        }
+                        Ok(TryReadStatus::Bytes(k))
+                    }
+                    Some(other) => other,
+                    None => Ok(TryReadStatus::WouldBlock),
+                }
+            }
+
+            fn is_readable_nonblocking(&self) -> io::Result<bool> {
+                match &self.poll_result {
+                    Ok(v) => Ok(*v),
+                    Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
+                }
+            }
+        }
+
+        struct CountingWaiter(AtomicU64);
+        impl AcpReadWaiter for CountingWaiter {
+            fn wait_readable(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn wake(&self) {
+                self.0.fetch_add(1, Ordering::Release);
+            }
+        }
+
+        // Case 1: `try_read` returns a complete line then an I/O error during `P`.
+        // `unprovable` must latch `true`, waiter must be woken, and `pop_or_try_read` MUST return
+        // `Error` immediately BEFORE yielding the buffered line.
+        let waiter = Arc::new(CountingWaiter(AtomicU64::new(0)));
+        let engine = EpochReadEngine::with_limits(
+            0,
+            Box::new(ScriptedErrorReader {
+                reads: VecDeque::from([
+                    Ok(TryReadStatus::Bytes(8)),
+                    Err(io::Error::other("injected read fault")),
+                ]),
+                poll_result: Ok(false),
+            }),
+            Arc::clone(&waiter) as Arc<dyn AcpReadWaiter>,
+            1024,
+            2048,
+        );
+        let global_seq = AtomicU64::new(0);
+        let entry_seq = AtomicU64::new(0);
+        let unprovable = AtomicBool::new(false);
+        engine.publish_after_full_line(&global_seq, &entry_seq, &unprovable);
+        assert!(unprovable.load(Ordering::Acquire));
+        assert_eq!(entry_seq.load(Ordering::Acquire), 1);
+        assert_eq!(waiter.0.load(Ordering::Acquire), 1);
+        assert!(matches!(
+            engine.pop_or_try_read(),
+            EpochPopOutcome::Error(AcpClientError::Transport(ref msg)) if msg.contains("injected read fault")
+        ));
+
+        // Case 2: `is_readable_nonblocking` returns an error at drain cap during `P`.
+        let waiter2 = Arc::new(CountingWaiter(AtomicU64::new(0)));
+        let engine2 = EpochReadEngine::with_limits(
+            0,
+            Box::new(ScriptedErrorReader {
+                reads: VecDeque::from([Ok(TryReadStatus::Bytes(16))]),
+                poll_result: Err(io::Error::other("injected poll fault")),
+            }),
+            Arc::clone(&waiter2) as Arc<dyn AcpReadWaiter>,
+            16,
+            64,
+        );
+        let unprovable2 = AtomicBool::new(false);
+        engine2.publish_after_full_line(&AtomicU64::new(0), &AtomicU64::new(0), &unprovable2);
+        assert!(unprovable2.load(Ordering::Acquire));
+        assert_eq!(waiter2.0.load(Ordering::Acquire), 1);
+        assert!(matches!(
+            engine2.pop_or_try_read(),
+            EpochPopOutcome::Error(AcpClientError::Transport(ref msg)) if msg.contains("injected poll fault")
+        ));
+    }
+
+    #[test]
+    fn dated_line_queue_oversize_line_len_scans_all_lines_and_trailing_segment() {
+        let mut q = DatedLineQueue::with_max_frame_bytes(16);
+
+        // Line 1 small valid, line 2 exact `max_frame_bytes` with LF and CRLF, plus empty lines.
+        q.push(b"ok\n", 0);
+        q.push(&[b'a'; 16], 0);
+        q.push(b"\n\n\r\n", 0);
+        q.push(&[b'b'; 16], 0);
+        q.push(b"\r\n", 0);
+        assert_eq!(q.oversize_line_len(), None);
+
+        // Trailing unterminated exact `max_frame_bytes + \r` is still allowed (preserves CRLF),
+        // and cross-chunk `\n` as byte 0 of the next chunk strips the prior `\r` and stays valid.
+        q.push(&[b'c'; 16], 0);
+        q.push(b"\r", 0);
+        assert_eq!(q.oversize_line_len(), None);
+        q.push(b"\n", 0);
+        assert_eq!(q.oversize_line_len(), None);
+
+        // Exact `MAX_FRAME_BYTES` default constructor with cross-chunk `\r` + `\n` stays valid.
+        let mut q_default = DatedLineQueue::new();
+        q_default.push(&vec![b'm'; MAX_FRAME_BYTES], 0);
+        q_default.push(b"\r", 0);
+        assert_eq!(q_default.oversize_line_len(), None);
+        q_default.push(b"\n", 0);
+        assert_eq!(q_default.oversize_line_len(), None);
+
+        // Line 1 small valid, line 2 terminated > `max_frame_bytes` (LF).
+        q.clear();
+        q.push(b"ok\n", 0);
+        q.push(&[b'd'; 17], 0);
+        q.push(b"\n", 0);
+        assert_eq!(q.oversize_line_len(), Some(17));
+        // Popping valid line 1 keeps line 2's oversize state intact.
+        assert_eq!(
+            q.try_pop_complete_line(0).unwrap().unwrap(),
+            ("ok".to_owned(), 0)
+        );
+        assert_eq!(q.oversize_line_len(), Some(17));
+        // Popping oversize line 2 rejects and resets oversize state once drained.
+        assert!(matches!(
+            q.try_pop_complete_line(0),
+            Some(Err(AcpClientError::Protocol(
+                AcpProtocolError::FrameTooLarge {
+                    bytes: 17,
+                    max_bytes: 16,
+                }
+            )))
+        ));
+        assert_eq!(q.oversize_line_len(), None);
+
+        // Line 1 small valid, line 2 terminated > `max_frame_bytes` (CRLF, including split `\r` + `\n`).
+        q.clear();
+        q.push(b"ok\n", 0);
+        q.push(&[b'e'; 17], 0);
+        assert_eq!(q.oversize_line_len(), Some(17));
+        q.push(b"\r", 0);
+        assert_eq!(q.oversize_line_len(), Some(18));
+        q.push(b"\n", 0);
+        assert_eq!(q.oversize_line_len(), Some(17));
+
+        // Line 1 small valid, line 2 unterminated > `max_frame_bytes` (not ending in `\r`).
+        q.clear();
+        q.push(b"ok\n", 0);
+        q.push(&[b'f'; 17], 0);
+        assert_eq!(q.oversize_line_len(), Some(17));
+
+        // Line 1 small valid, line 2 unterminated `max_frame_bytes + 2` ending in `\r`.
+        q.clear();
+        q.push(b"ok\n", 0);
+        q.push(&[b'g'; 17], 0);
+        q.push(b"\r", 0);
+        assert_eq!(q.oversize_line_len(), Some(18));
+
+        // Line 1 and line 2 valid, line 3 oversize.
+        q.clear();
+        q.push(b"ok1\nok2\n", 0);
+        q.push(&[b'h'; 19], 0);
+        q.push(b"\n", 0);
+        assert_eq!(q.oversize_line_len(), Some(19));
+
+        // Multiple oversize lines (including wraparound across `VecDeque::as_slices()`):
+        // popping oversize line 1 recomputes to oversize line 2, then trailing oversize line 3.
+        q.clear();
+        // Advance ring-buffer head so subsequent writes wrap around internal storage.
+        q.push(b"pad-pad-pad-pad\n", 0);
+        assert_eq!(
+            q.try_pop_complete_line(0).unwrap().unwrap(),
+            ("pad-pad-pad-pad".to_owned(), 0)
+        );
+        q.push(&[b'i'; 18], 0);
+        q.push(b"\n", 0);
+        q.push(&[b'j'; 16], 0);
+        q.push(b"\r\n", 0);
+        q.push(&[b'k'; 20], 0);
+        q.push(b"\r\n", 0);
+        q.push(&[b'l'; 19], 0);
+        assert_eq!(q.oversize_line_len(), Some(18));
+        assert!(matches!(
+            q.try_pop_complete_line(0),
+            Some(Err(AcpClientError::Protocol(
+                AcpProtocolError::FrameTooLarge {
+                    bytes: 18,
+                    max_bytes: 16,
+                }
+            )))
+        ));
+        // After recompute, valid line 2 (`16` + `\r\n`) is skipped and oversize line 3 (`20`) is reported.
+        assert_eq!(q.oversize_line_len(), Some(20));
+        assert_eq!(
+            q.try_pop_complete_line(0).unwrap().unwrap(),
+            ("j".repeat(16), 0)
+        );
+        assert_eq!(q.oversize_line_len(), Some(20));
+        assert!(matches!(
+            q.try_pop_complete_line(0),
+            Some(Err(AcpClientError::Protocol(
+                AcpProtocolError::FrameTooLarge {
+                    bytes: 20,
+                    max_bytes: 16,
+                }
+            )))
+        ));
+        // After popping line 3, trailing unterminated segment (`19`) is reported.
+        assert_eq!(q.oversize_line_len(), Some(19));
+    }
+
+    #[test]
+    fn epoch_read_engine_publish_rejects_oversize_second_line_and_room_zero_drain_cap() {
+        struct CountingWaiter(AtomicU64);
+        impl AcpReadWaiter for CountingWaiter {
+            fn wait_readable(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn wake(&self) {
+                self.0.fetch_add(1, Ordering::Release);
+            }
+        }
+
+        // Case A & B: line 1 is valid small JSON, line 2 exceeds MAX_FRAME_BYTES
+        // (both terminated and unterminated).
+        for terminated in [true, false] {
+            let (reader, _inner_waiter, mut writer) = crate::fake_server::pipe_pair_with_waiter();
+            let waiter = Arc::new(CountingWaiter(AtomicU64::new(0)));
+            let engine = EpochReadEngine::with_limits(
+                0,
+                Box::new(reader),
+                Arc::clone(&waiter) as Arc<dyn AcpReadWaiter>,
+                MAX_FRAME_BYTES + 1024,
+                MAX_FRAME_BYTES + 2048,
+            );
+            let mut payload = Vec::with_capacity(MAX_FRAME_BYTES + 32);
+            payload.extend_from_slice(b"{\"ok\":1}\n");
+            payload.resize(payload.len() + MAX_FRAME_BYTES + 1, b'x');
+            if terminated {
+                payload.push(b'\n');
+            }
+            writer.write_all(&payload).unwrap();
+            writer.flush().unwrap();
+
+            let global_seq = AtomicU64::new(0);
+            let entry_seq = AtomicU64::new(0);
+            let unprovable = AtomicBool::new(false);
+            engine.publish_after_full_line(&global_seq, &entry_seq, &unprovable);
+
+            assert!(
+                unprovable.load(Ordering::Acquire),
+                "oversize second line (terminated={terminated}) must latch unprovable"
+            );
+            assert_eq!(entry_seq.load(Ordering::Acquire), 1);
+            assert_eq!(waiter.0.load(Ordering::Acquire), 1);
+            assert!(matches!(
+                engine.pop_or_try_read(),
+                EpochPopOutcome::Error(AcpClientError::Protocol(
+                    AcpProtocolError::FrameTooLarge {
+                        bytes,
+                        max_bytes: MAX_FRAME_BYTES,
+                    }
+                )) if bytes == MAX_FRAME_BYTES + 1
+            ));
+        }
+
+        // Case C: `room == 0` due to `drain_room == 0` while `queue_room > 0` MUST still detect an
+        // oversize second line already buffered in `guard.queue`.
+        let (reader, _inner_waiter, _writer) = crate::fake_server::pipe_pair_with_waiter();
+        let waiter = Arc::new(CountingWaiter(AtomicU64::new(0)));
+        let engine = EpochReadEngine::with_limits(
+            0,
+            Box::new(reader),
+            Arc::clone(&waiter) as Arc<dyn AcpReadWaiter>,
+            0,
+            MAX_FRAME_BYTES + 4096,
+        );
+        {
+            let mut guard = engine.io_epoch.lock().unwrap();
+            guard.queue.push(b"{\"ok\":1}\n", 0);
+            let oversize = vec![b'z'; MAX_FRAME_BYTES + 1];
+            guard.queue.push(&oversize, 0);
+            guard.queue.push(b"\n", 0);
+        }
+        let unprovable = AtomicBool::new(false);
+        engine.publish_after_full_line(&AtomicU64::new(0), &AtomicU64::new(0), &unprovable);
+        assert!(unprovable.load(Ordering::Acquire));
+        assert_eq!(waiter.0.load(Ordering::Acquire), 1);
+        assert!(matches!(
+            engine.pop_or_try_read(),
+            EpochPopOutcome::Error(AcpClientError::Protocol(
+                AcpProtocolError::FrameTooLarge {
+                    bytes,
+                    max_bytes: MAX_FRAME_BYTES,
+                }
+            )) if bytes == MAX_FRAME_BYTES + 1
+        ));
+    }
+
+    #[test]
+    fn epoch_read_engine_rejects_zero_and_oversized_try_read_byte_counts() {
+        struct BadCountReader {
+            reads: VecDeque<io::Result<TryReadStatus>>,
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl NonBlockingAcpReader for BadCountReader {
+            fn try_read(&mut self, buf: &mut [u8]) -> io::Result<TryReadStatus> {
+                self.calls.fetch_add(1, Ordering::AcqRel);
+                match self.reads.pop_front() {
+                    Some(Ok(TryReadStatus::Bytes(usize::MAX))) => {
+                        Ok(TryReadStatus::Bytes(buf.len() + 1))
+                    }
+                    Some(Ok(TryReadStatus::Bytes(n))) if n > 0 && n <= buf.len() => {
+                        buf[..n].fill(b'a');
+                        if n >= 2 {
+                            buf[n - 1] = b'\n';
+                        }
+                        Ok(TryReadStatus::Bytes(n))
+                    }
+                    Some(other) => other,
+                    None => Ok(TryReadStatus::WouldBlock),
+                }
+            }
+
+            fn is_readable_nonblocking(&self) -> io::Result<bool> {
+                Ok(false)
+            }
+        }
+
+        struct CountingWaiter(AtomicU64);
+        impl AcpReadWaiter for CountingWaiter {
+            fn wait_readable(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn wake(&self) {
+                self.0.fetch_add(1, Ordering::Release);
+            }
+        }
+
+        for bad in [TryReadStatus::Bytes(0), TryReadStatus::Bytes(usize::MAX)] {
+            // 1. Direct `pop_or_try_read` path rejects invalid count, latches terminal error, no spin.
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let engine = EpochReadEngine::with_limits(
+                0,
+                Box::new(BadCountReader {
+                    reads: VecDeque::from([Ok(bad)]),
+                    calls: Arc::clone(&calls),
+                }),
+                Arc::new(CountingWaiter(AtomicU64::new(0))),
+                1024,
+                2048,
+            );
+            assert!(matches!(
+                engine.pop_or_try_read(),
+                EpochPopOutcome::Error(AcpClientError::Transport(ref msg))
+                    if msg.contains("invalid non-blocking read byte count")
+            ));
+            assert_eq!(calls.load(Ordering::Acquire), 1);
+            // Latched error returns immediately without invoking `try_read` again.
+            assert!(matches!(
+                engine.pop_or_try_read(),
+                EpochPopOutcome::Error(AcpClientError::Transport(ref msg))
+                    if msg.contains("invalid non-blocking read byte count")
+            ));
+            assert_eq!(calls.load(Ordering::Acquire), 1);
+
+            // 2. `publish_after_full_line` path rejects invalid count (even after a valid line),
+            //    latches unprovable + terminal_error, wakes waiter, and fails before buffered line.
+            let calls_p = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let waiter_p = Arc::new(CountingWaiter(AtomicU64::new(0)));
+            let engine_p = EpochReadEngine::with_limits(
+                0,
+                Box::new(BadCountReader {
+                    reads: VecDeque::from([Ok(TryReadStatus::Bytes(4)), Ok(bad)]),
+                    calls: Arc::clone(&calls_p),
+                }),
+                Arc::clone(&waiter_p) as Arc<dyn AcpReadWaiter>,
+                1024,
+                2048,
+            );
+            let global_seq = AtomicU64::new(0);
+            let entry_seq = AtomicU64::new(0);
+            let unprovable = AtomicBool::new(false);
+            engine_p.publish_after_full_line(&global_seq, &entry_seq, &unprovable);
+
+            assert!(unprovable.load(Ordering::Acquire));
+            assert_eq!(entry_seq.load(Ordering::Acquire), 1);
+            assert_eq!(waiter_p.0.load(Ordering::Acquire), 1);
+            assert_eq!(calls_p.load(Ordering::Acquire), 2);
+            assert!(matches!(
+                engine_p.pop_or_try_read(),
+                EpochPopOutcome::Error(AcpClientError::Transport(ref msg))
+                    if msg.contains("invalid non-blocking read byte count")
+            ));
+            assert_eq!(calls_p.load(Ordering::Acquire), 2);
+        }
+    }
+
+    #[test]
+    fn epoch_read_engine_retire_on_reader_exit_is_idempotent_and_marks_publish_unprovable() {
+        let (reader, waiter, mut writer) = crate::fake_server::pipe_pair_with_waiter();
+        let engine = EpochReadEngine::new(
+            0,
+            Box::new(reader),
+            Arc::clone(&waiter) as Arc<dyn AcpReadWaiter>,
+        );
+        writer.write_all(b"{\"queued\":1}\n").unwrap();
+        writer.flush().unwrap();
+
+        engine.retire_on_reader_exit();
+        engine.retire_on_reader_exit();
+
+        let err = writer.write(b"x").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+
+        // Publication racing against or arriving after reader retirement must mark
+        // `unprovable_receive_order = true`, advance `entry_seq`/`global_seq`, and never panic.
+        let global_seq = AtomicU64::new(0);
+        let entry_seq = AtomicU64::new(0);
+        let unprovable = AtomicBool::new(false);
+        engine.publish_after_full_line(&global_seq, &entry_seq, &unprovable);
+        assert!(unprovable.load(Ordering::Acquire));
+        assert_eq!(entry_seq.load(Ordering::Acquire), 1);
+        assert_eq!(global_seq.load(Ordering::Acquire), 1);
+        assert!(matches!(engine.pop_or_try_read(), EpochPopOutcome::Eof));
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn jarvis_779_retired_reader_releases_unix_pipes() {
+    let _no_fork = crate::process::test_unix_pipe_no_fork_guard();
+    use crate::fake_server::FakeProcessControl;
+    use crate::process::{test_unix_cloexec_pipe, unix_nonblocking_fd_reader};
+    use std::fs::File;
+    let mut failures = 0;
+    for fail_reader in [false, true] {
+        let (r, w) = test_unix_cloexec_pipe();
+        let mut peer = File::from(w);
+        let (reader, waiter) = unix_nonblocking_fd_reader(r).unwrap();
+        let control = Arc::new(FakeProcessControl::new());
+        let t =
+            AcpTransport::new_nonblocking(Box::new(reader), waiter, Box::new(io::sink()), control);
+        let c = RawConnection::start(t).unwrap();
+        if fail_reader {
+            peer.write_all(b"bad-frame\n").unwrap();
+            let (lock, cv) = &*c.reader_done;
+            let (done, _) = cv
+                .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(2), |done| !*done)
+                .unwrap();
+            assert!(*done);
+        } else {
+            c.shutdown();
+        }
+        let before = peer.write(b"x");
+        drop(c);
+        let after = peer.write(b"x");
+        eprintln!("fail_reader={fail_reader}: before Drop {before:?} after Drop {after:?}");
+        assert!(matches!(after, Err(ref e) if e.kind() == io::ErrorKind::BrokenPipe));
+        if !matches!(before, Err(ref e) if e.kind() == io::ErrorKind::BrokenPipe) {
+            failures += 1;
+        }
+    }
+    assert_eq!(failures, 0);
 }
