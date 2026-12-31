@@ -497,3 +497,126 @@ fn ordinary_long_session_sequential_permission_tool_cycles_progress_cleanly() {
     assert!(t.pending_permissions().is_empty());
     assert!(t.can_accept_prompt(true));
 }
+
+#[test]
+fn claimed_overflow_contradiction_blocks_reconciliation_live_and_replay() {
+    // Live contradiction of evicted M1 after M0..M4097 for A.
+    let mut live = AcpTurnTracker::new(sid());
+    live.begin_prompt(1.into(), "A".into(), true).unwrap();
+    for i in 0..=4097 {
+        live.on_session_update(&chunk(&format!("M{i}"), Some("A")))
+            .unwrap();
+    }
+    live.on_transport_uncertainty("A".into(), "disconnect".into())
+        .unwrap();
+    live.on_session_update(&chunk("M1", Some("B"))).unwrap();
+
+    let m0_a = chunk("M0", Some("A"));
+    let obs = live
+        .unconfirmed_fence()
+        .unwrap()
+        .observed_turn_id
+        .as_deref();
+    let outcome = reconcile_replay(&sid(), "A", obs, std::slice::from_ref(&m0_a));
+    assert!(!live.clear_unconfirmed_fence_on_reconciled("A", &outcome));
+    assert!(
+        live.reconcile_fenced_replay("A", std::slice::from_ref(&m0_a))
+            .is_outcome_unknown()
+    );
+    assert!(!live.can_accept_prompt(true));
+
+    // Replayed contradiction of evicted M1 after M0..M4097 for A.
+    let mut replayed = AcpTurnTracker::new(sid());
+    replayed.begin_prompt(2.into(), "A".into(), true).unwrap();
+    for i in 0..=4097 {
+        replayed
+            .on_session_update(&chunk(&format!("M{i}"), Some("A")))
+            .unwrap();
+    }
+    replayed
+        .on_transport_uncertainty("A".into(), "disconnect".into())
+        .unwrap();
+    assert!(
+        replayed
+            .reconcile_fenced_replay("A", &[m0_a.clone(), chunk("M1", Some("B"))])
+            .is_outcome_unknown()
+    );
+    assert!(!replayed.can_accept_prompt(true));
+}
+
+#[test]
+fn foreign_overflow_eviction_blocks_conflicting_live_and_replayed_claims() {
+    // Live (M, B) evicted by 4,096 foreign (F0..F4095, B) updates, then live (M, A).
+    let mut live = AcpTurnTracker::new(sid());
+    live.begin_prompt(1.into(), "A".into(), true).unwrap();
+    live.on_session_update(&chunk("M", Some("B"))).unwrap();
+    for i in 0..4096 {
+        live.on_session_update(&chunk(&format!("F{i}"), Some("B")))
+            .unwrap();
+    }
+    let m_a = chunk("M", Some("A"));
+    live.on_session_update(&m_a).unwrap();
+    live.on_transport_uncertainty("A".into(), "disconnect".into())
+        .unwrap();
+    let obs = live
+        .unconfirmed_fence()
+        .unwrap()
+        .observed_turn_id
+        .as_deref();
+    let outcome = reconcile_replay(&sid(), "A", obs, std::slice::from_ref(&m_a));
+    assert!(!live.clear_unconfirmed_fence_on_reconciled("A", &outcome));
+    assert!(
+        live.reconcile_fenced_replay("A", std::slice::from_ref(&m_a))
+            .is_outcome_unknown()
+    );
+    assert!(!live.can_accept_prompt(true));
+
+    // Live (M, B) evicted by 4,096 foreign (F0..F4095, B) updates, then replayed (M, A).
+    let mut replayed = AcpTurnTracker::new(sid());
+    replayed.begin_prompt(2.into(), "A".into(), true).unwrap();
+    replayed.on_session_update(&chunk("M", Some("B"))).unwrap();
+    for i in 0..4096 {
+        replayed
+            .on_session_update(&chunk(&format!("F{i}"), Some("B")))
+            .unwrap();
+    }
+    replayed
+        .on_transport_uncertainty("A".into(), "disconnect".into())
+        .unwrap();
+    let obs = replayed
+        .unconfirmed_fence()
+        .unwrap()
+        .observed_turn_id
+        .as_deref();
+    let outcome = reconcile_replay(&sid(), "A", obs, std::slice::from_ref(&m_a));
+    assert!(!replayed.clear_unconfirmed_fence_on_reconciled("A", &outcome));
+    assert!(
+        replayed
+            .reconcile_fenced_replay("A", std::slice::from_ref(&m_a))
+            .is_outcome_unknown()
+    );
+    assert!(!replayed.can_accept_prompt(true));
+}
+
+#[test]
+fn seed_from_replay_same_request_conflict_blocks_partial_replay_clearance() {
+    let mut t = AcpTurnTracker::new(sid());
+    t.begin_prompt(1.into(), "A".into(), true).unwrap();
+    let m1_a = chunk("M1", Some("A"));
+    let m2_a = chunk("M2", Some("A"));
+    let m2_b = chunk("M2", Some("B"));
+    t.on_session_update(&m1_a).unwrap();
+    t.on_transport_uncertainty("A".into(), "disconnect".into())
+        .unwrap();
+
+    t.seed_from_replay(&[m2_a, m2_b]);
+    let obs = t.unconfirmed_fence().unwrap().observed_turn_id.as_deref();
+    let outcome = reconcile_replay(&sid(), "A", obs, std::slice::from_ref(&m1_a));
+    assert!(!t.clear_unconfirmed_fence_on_reconciled("A", &outcome));
+    assert!(
+        t.reconcile_fenced_replay("A", std::slice::from_ref(&m1_a))
+            .is_outcome_unknown()
+    );
+    assert!(t.unconfirmed_fence().is_some());
+    assert!(!t.can_accept_prompt(true));
+}

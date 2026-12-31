@@ -161,6 +161,7 @@ struct TurnAttributionState {
     foreign_claimed_message_ids: BoundedIdSet,
     conflicted_message_ids: BoundedIdSet,
     claimed_overflowed: bool,
+    foreign_overflowed: bool,
     conflicted: bool,
 }
 
@@ -172,6 +173,7 @@ impl TurnAttributionState {
             foreign_claimed_message_ids: BoundedIdSet::new(MAX_PRIOR_MESSAGE_IDS),
             conflicted_message_ids: BoundedIdSet::new(MAX_PRIOR_MESSAGE_IDS),
             claimed_overflowed: false,
+            foreign_overflowed: false,
             conflicted: false,
         }
     }
@@ -179,7 +181,7 @@ impl TurnAttributionState {
     fn record_latched_claim(&mut self, msg_id: String) {
         if self.claimed_message_ids.insert(msg_id) {
             self.claimed_overflowed = true;
-            if !self.conflicted_message_ids.is_empty() {
+            if !self.conflicted_message_ids.is_empty() || self.foreign_overflowed {
                 self.conflicted = true;
             }
         }
@@ -189,6 +191,7 @@ impl TurnAttributionState {
         if externally_conflicted
             || self.foreign_claimed_message_ids.contains(msg_id)
             || self.conflicted_message_ids.contains(msg_id)
+            || (self.foreign_overflowed && !self.explicit_claimed_message_ids.contains(msg_id))
         {
             self.conflicted = true;
             let _ = self.conflicted_message_ids.insert(msg_id.to_owned());
@@ -205,16 +208,19 @@ impl TurnAttributionState {
     }
 
     fn record_foreign_claim(&mut self, msg_id: &str, observed_turn_id: &mut Option<String>) {
-        let _ = self.foreign_claimed_message_ids.insert(msg_id.to_owned());
+        if self.foreign_claimed_message_ids.insert(msg_id.to_owned()) {
+            self.foreign_overflowed = true;
+        }
         let was_observed = observed_turn_id.as_deref() == Some(msg_id);
         let was_claimed = self.claimed_message_ids.contains(msg_id);
         let was_explicit = self.explicit_claimed_message_ids.contains(msg_id);
-        if was_observed || was_claimed || was_explicit {
+        if self.claimed_overflowed {
             *observed_turn_id = None;
-            if self.conflicted_message_ids.insert(msg_id.to_owned()) || self.claimed_overflowed {
-                self.conflicted = true;
-            }
-            if was_explicit {
+            self.conflicted = true;
+            let _ = self.conflicted_message_ids.insert(msg_id.to_owned());
+        } else if was_observed || was_claimed || was_explicit {
+            *observed_turn_id = None;
+            if self.conflicted_message_ids.insert(msg_id.to_owned()) || was_explicit {
                 self.conflicted = true;
             }
         }
@@ -223,6 +229,7 @@ impl TurnAttributionState {
     fn merge_from(&mut self, other: Self) {
         self.conflicted |= other.conflicted;
         self.claimed_overflowed |= other.claimed_overflowed;
+        self.foreign_overflowed |= other.foreign_overflowed;
         for id in other.conflicted_message_ids.order {
             if self.conflicted_message_ids.insert(id) {
                 self.conflicted = true;
@@ -239,7 +246,9 @@ impl TurnAttributionState {
             }
         }
         for id in other.foreign_claimed_message_ids.order {
-            let _ = self.foreign_claimed_message_ids.insert(id);
+            if self.foreign_claimed_message_ids.insert(id) {
+                self.foreign_overflowed = true;
+            }
         }
         if self.claimed_overflowed && !self.conflicted_message_ids.is_empty() {
             self.conflicted = true;
@@ -254,8 +263,9 @@ impl TurnAttributionState {
             Some(id) => {
                 !self.conflicted_message_ids.contains(id)
                     && !self.foreign_claimed_message_ids.contains(id)
+                    && (!self.foreign_overflowed || self.explicit_claimed_message_ids.contains(id))
             }
-            None => self.conflicted_message_ids.is_empty(),
+            None => self.conflicted_message_ids.is_empty() && !self.foreign_overflowed,
         }
     }
 }
@@ -432,9 +442,13 @@ impl AcpTurnTracker {
                             fence
                                 .attribution
                                 .record_foreign_claim(msg_id, &mut fence.observed_turn_id);
-                        } else if externally_conflicted {
-                            fence.attribution.record_explicit_claim(msg_id, true);
-                            fence.observed_turn_id = None;
+                        } else {
+                            let conflicted = fence
+                                .attribution
+                                .record_explicit_claim(msg_id, externally_conflicted);
+                            if conflicted {
+                                fence.observed_turn_id = None;
+                            }
                         }
                     }
                 }
@@ -622,6 +636,7 @@ impl AcpTurnTracker {
                             }
                             if !self.prior_message_history_truncated
                                 && !active.attribution.conflicted
+                                && !active.attribution.foreign_overflowed
                                 && !active.attribution.conflicted_message_ids.contains(msg_id)
                                 && !active
                                     .attribution
@@ -947,6 +962,11 @@ impl AcpTurnTracker {
                             .attribution
                             .foreign_claimed_message_ids
                             .contains(msg_id)
+                        || (fence.attribution.foreign_overflowed
+                            && !fence
+                                .attribution
+                                .explicit_claimed_message_ids
+                                .contains(msg_id))
                         || self
                             .recorded_message_claims
                             .conflicts_with_request(msg_id, request_id)
@@ -958,7 +978,8 @@ impl AcpTurnTracker {
                                     .to_owned(),
                         };
                     }
-                } else if fence.observed_turn_id.as_deref() == Some(msg_id)
+                } else if fence.attribution.claimed_overflowed
+                    || fence.observed_turn_id.as_deref() == Some(msg_id)
                     || fence
                         .attribution
                         .explicit_claimed_message_ids
@@ -2626,5 +2647,270 @@ mod tests {
             MAX_TRACKED_HISTORICAL_IDS
         );
         assert!(replay_tracker.can_accept_prompt(true));
+    }
+
+    #[test]
+    fn claimed_overflow_fails_closed_on_live_and_replayed_foreign_claims_while_clean_turn_passes() {
+        // 1. Live contradiction of evicted M1 (both before and after transport uncertainty).
+        for after_loss in [false, true] {
+            let mut tracker = AcpTurnTracker::new(sid_a());
+            tracker
+                .begin_prompt(RpcId::Number(1), "req-a".into(), true)
+                .unwrap();
+            for i in 0..=(MAX_PRIOR_MESSAGE_IDS + 1) {
+                tracker
+                    .on_session_update(&agent_chunk(
+                        sid_a(),
+                        "chunk",
+                        Some(&format!("m{i}")),
+                        Some("req-a"),
+                    ))
+                    .unwrap();
+            }
+            assert!(
+                tracker
+                    .active_prompt()
+                    .unwrap()
+                    .attribution
+                    .claimed_overflowed
+            );
+            let m1_b = agent_chunk(sid_a(), "conflict", Some("m1"), Some("req-b"));
+            if !after_loss {
+                tracker.on_session_update(&m1_b).unwrap();
+                assert!(tracker.active_prompt().unwrap().attribution.conflicted);
+                assert_eq!(tracker.active_prompt().unwrap().observed_turn_id, None);
+            }
+            tracker
+                .on_transport_uncertainty("req-a".into(), "disconnect".into())
+                .unwrap();
+            if after_loss {
+                tracker.on_session_update(&m1_b).unwrap();
+            }
+            let fence = tracker.unconfirmed_fence().unwrap();
+            assert!(fence.attribution.claimed_overflowed);
+            assert!(fence.attribution.conflicted);
+            assert_eq!(fence.observed_turn_id, None);
+
+            let m0_a = agent_chunk(sid_a(), "chunk", Some("m0"), Some("req-a"));
+            assert!(
+                tracker
+                    .reconcile_fenced_replay("req-a", std::slice::from_ref(&m0_a))
+                    .is_outcome_unknown()
+            );
+            let raw = reconcile_replay(&sid_a(), "req-a", None, std::slice::from_ref(&m0_a));
+            assert!(!tracker.clear_unconfirmed_fence_on_reconciled("req-a", &raw));
+            assert!(!tracker.can_accept_prompt(true));
+        }
+
+        // 2. Replay-only foreign claim after claimed overflow must fail closed in reconcile_fenced_replay.
+        let mut replay_conflict = AcpTurnTracker::new(sid_a());
+        replay_conflict
+            .begin_prompt(RpcId::Number(2), "req-a".into(), true)
+            .unwrap();
+        for i in 0..=(MAX_PRIOR_MESSAGE_IDS + 1) {
+            replay_conflict
+                .on_session_update(&agent_chunk(
+                    sid_a(),
+                    "chunk",
+                    Some(&format!("m{i}")),
+                    Some("req-a"),
+                ))
+                .unwrap();
+        }
+        replay_conflict
+            .on_transport_uncertainty("req-a".into(), "disconnect".into())
+            .unwrap();
+        let m0_a = agent_chunk(sid_a(), "chunk", Some("m0"), Some("req-a"));
+        let m1_b = agent_chunk(sid_a(), "conflict", Some("m1"), Some("req-b"));
+        assert!(
+            replay_conflict
+                .reconcile_fenced_replay("req-a", &[m0_a.clone(), m1_b])
+                .is_outcome_unknown()
+        );
+        assert!(replay_conflict.unconfirmed_fence().is_some());
+
+        // 3. Clean control: claimed overflow with NO foreign claims still accepts and clears.
+        assert_eq!(
+            replay_conflict.reconcile_fenced_replay("req-a", &[m0_a]),
+            TurnDeliveryOutcome::Accepted {
+                turn_id: Some("m0".to_owned()),
+            }
+        );
+        assert!(replay_conflict.can_accept_prompt(true));
+    }
+
+    #[test]
+    fn foreign_overflow_fails_closed_for_unclaimed_ids_while_preserving_clean_turns() {
+        // 1. Live (M, B) evicted by 4,096 foreign (F0..F4095, B) followed by live (M, A).
+        for after_loss in [false, true] {
+            let mut tracker = AcpTurnTracker::new(sid_a());
+            tracker
+                .begin_prompt(RpcId::Number(1), "req-a".into(), true)
+                .unwrap();
+            tracker
+                .on_session_update(&agent_chunk(sid_a(), "foreign", Some("M"), Some("req-b")))
+                .unwrap();
+            for i in 0..MAX_PRIOR_MESSAGE_IDS {
+                tracker
+                    .on_session_update(&agent_chunk(
+                        sid_a(),
+                        "foreign",
+                        Some(&format!("F{i}")),
+                        Some("req-b"),
+                    ))
+                    .unwrap();
+            }
+            assert!(
+                tracker
+                    .active_prompt()
+                    .unwrap()
+                    .attribution
+                    .foreign_overflowed
+            );
+            let m_a = agent_chunk(sid_a(), "claim", Some("M"), Some("req-a"));
+            if !after_loss {
+                tracker.on_session_update(&m_a).unwrap();
+                assert!(tracker.active_prompt().unwrap().attribution.conflicted);
+                assert_eq!(tracker.active_prompt().unwrap().observed_turn_id, None);
+            }
+            tracker
+                .on_transport_uncertainty("req-a".into(), "disconnect".into())
+                .unwrap();
+            if after_loss {
+                tracker.on_session_update(&m_a).unwrap();
+            }
+            assert!(tracker.unconfirmed_fence().unwrap().attribution.conflicted);
+            assert!(
+                tracker
+                    .reconcile_fenced_replay("req-a", std::slice::from_ref(&m_a))
+                    .is_outcome_unknown()
+            );
+            let raw = reconcile_replay(&sid_a(), "req-a", None, std::slice::from_ref(&m_a));
+            assert!(!tracker.clear_unconfirmed_fence_on_reconciled("req-a", &raw));
+            assert!(!tracker.can_accept_prompt(true));
+        }
+
+        // 2. Replay-only (M, A) and message-less (None, A) after foreign overflow both fail closed.
+        let mut replay_only = AcpTurnTracker::new(sid_a());
+        replay_only
+            .begin_prompt(RpcId::Number(2), "req-a".into(), true)
+            .unwrap();
+        replay_only
+            .on_session_update(&agent_chunk(sid_a(), "foreign", Some("M"), Some("req-b")))
+            .unwrap();
+        for i in 0..MAX_PRIOR_MESSAGE_IDS {
+            replay_only
+                .on_session_update(&agent_chunk(
+                    sid_a(),
+                    "foreign",
+                    Some(&format!("F{i}")),
+                    Some("req-b"),
+                ))
+                .unwrap();
+        }
+        replay_only
+            .on_transport_uncertainty("req-a".into(), "disconnect".into())
+            .unwrap();
+        assert!(
+            replay_only
+                .unconfirmed_fence()
+                .unwrap()
+                .attribution
+                .foreign_overflowed
+        );
+        let m_a = agent_chunk(sid_a(), "claim", Some("M"), Some("req-a"));
+        assert!(
+            replay_only
+                .reconcile_fenced_replay("req-a", std::slice::from_ref(&m_a))
+                .is_outcome_unknown()
+        );
+        let raw_m = reconcile_replay(&sid_a(), "req-a", None, std::slice::from_ref(&m_a));
+        assert!(!replay_only.clear_unconfirmed_fence_on_reconciled("req-a", &raw_m));
+        let no_msg_a = agent_chunk(sid_a(), "claim", None, Some("req-a"));
+        assert!(
+            replay_only
+                .reconcile_fenced_replay("req-a", std::slice::from_ref(&no_msg_a))
+                .is_outcome_unknown()
+        );
+        assert!(!replay_only.clear_unconfirmed_fence_on_reconciled(
+            "req-a",
+            &TurnDeliveryOutcome::Accepted { turn_id: None },
+        ));
+        assert!(!replay_only.can_accept_prompt(true));
+
+        // 3. Clean control: message explicitly claimed BEFORE foreign overflow still reconciles.
+        let mut pre_claimed = AcpTurnTracker::new(sid_a());
+        pre_claimed
+            .begin_prompt(RpcId::Number(3), "req-a".into(), true)
+            .unwrap();
+        let m_clean = agent_chunk(sid_a(), "mine", Some("M-clean"), Some("req-a"));
+        pre_claimed.on_session_update(&m_clean).unwrap();
+        for i in 0..=MAX_PRIOR_MESSAGE_IDS {
+            pre_claimed
+                .on_session_update(&agent_chunk(
+                    sid_a(),
+                    "foreign",
+                    Some(&format!("F{i}")),
+                    Some("req-b"),
+                ))
+                .unwrap();
+        }
+        pre_claimed
+            .on_transport_uncertainty("req-a".into(), "disconnect".into())
+            .unwrap();
+        assert!(
+            pre_claimed
+                .unconfirmed_fence()
+                .unwrap()
+                .attribution
+                .foreign_overflowed
+        );
+        assert!(
+            !pre_claimed
+                .unconfirmed_fence()
+                .unwrap()
+                .attribution
+                .conflicted
+        );
+        assert_eq!(
+            pre_claimed.reconcile_fenced_replay("req-a", &[m_clean]),
+            TurnDeliveryOutcome::Accepted {
+                turn_id: Some("M-clean".to_owned()),
+            }
+        );
+        assert!(pre_claimed.can_accept_prompt(true));
+    }
+
+    #[test]
+    fn seed_from_replay_records_same_request_claims_so_subsequent_conflict_blocks_partial_replay() {
+        for saw_m1_live in [false, true] {
+            let mut tracker = AcpTurnTracker::new(sid_a());
+            tracker
+                .begin_prompt(RpcId::Number(1), "req-a".into(), true)
+                .unwrap();
+            let m1_a = agent_chunk(sid_a(), "p1", Some("m1"), Some("req-a"));
+            let m2_a = agent_chunk(sid_a(), "p2", Some("m2"), Some("req-a"));
+            let m2_b = agent_chunk(sid_a(), "p2", Some("m2"), Some("req-b"));
+            if saw_m1_live {
+                tracker.on_session_update(&m1_a).unwrap();
+            }
+            tracker
+                .on_transport_uncertainty("req-a".into(), "disconnect".into())
+                .unwrap();
+
+            tracker.seed_from_replay(&[m2_a, m2_b]);
+            let fence = tracker.unconfirmed_fence().unwrap();
+            assert!(fence.attribution.conflicted);
+            assert_eq!(fence.observed_turn_id, None);
+
+            let outcome = reconcile_replay(&sid_a(), "req-a", None, std::slice::from_ref(&m1_a));
+            assert!(!tracker.clear_unconfirmed_fence_on_reconciled("req-a", &outcome));
+            assert!(
+                tracker
+                    .reconcile_fenced_replay("req-a", std::slice::from_ref(&m1_a))
+                    .is_outcome_unknown()
+            );
+            assert!(!tracker.can_accept_prompt(true));
+        }
     }
 }
