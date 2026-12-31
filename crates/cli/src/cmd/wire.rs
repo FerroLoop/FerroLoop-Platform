@@ -1213,6 +1213,12 @@ fn remove_route_at(sock: &Path, paths: &[PathBuf], persona: &str) -> Result<(), 
         let _lock = RouteTable::lock_registration_file(path).map_err(|error| error.to_string())?;
         let mut routes =
             RouteTable::load_for_write(Some(path)).map_err(|error| error.to_string())?;
+        if routes
+            .get(persona)
+            .is_some_and(|entry| entry.route.is_hub_managed())
+        {
+            return Err(format!("route for `{persona}` is controlled by the Hub"));
+        }
         if routes.entries.remove(persona).is_some() {
             routes.save(Some(path)).map_err(|error| error.to_string())?;
         }
@@ -1265,6 +1271,7 @@ fn route_vendor_name(route: &VendorRoute) -> &'static str {
             "ollama" => "Ollama",
             _ => "HostCli",
         },
+        VendorRoute::HubManaged { .. } => "Hub-managed",
         VendorRoute::Webhook { .. } => "Webhook",
     }
 }
@@ -4396,6 +4403,11 @@ pub(crate) mod tests {
         let store = env.open_for_scope(Some(&StateScope::Workspace)).unwrap();
         let gen2 = "01b20000-0000-7000-8000-000000000002";
         let rec = fl_hub::lifecycle::HostedSessionRecord {
+            session_protocol: fl_core::SessionProtocolKind::Native,
+            acp_session_id: None,
+            acp_generation: None,
+            acp_profile_fingerprint: None,
+            acp_assignment: None,
             session_id: "claude:feira".into(),
             persona: "feira".into(),
             project: "ferroloop".into(),
@@ -5475,6 +5487,11 @@ pub(crate) mod tests {
                 })
                 .unwrap();
             let rec = fl_hub::lifecycle::HostedSessionRecord {
+                session_protocol: fl_core::SessionProtocolKind::Native,
+                acp_session_id: None,
+                acp_generation: None,
+                acp_profile_fingerprint: None,
+                acp_assignment: None,
                 session_id: "codex:feira".into(),
                 persona: "feira".into(),
                 project: "ferroloop".into(),
@@ -5706,6 +5723,11 @@ pub(crate) mod tests {
             use fl_core::StateStore;
             let store = env.open_for_scope(Some(&StateScope::Workspace)).unwrap();
             let kacey_decom = fl_hub::lifecycle::HostedSessionRecord {
+                session_protocol: fl_core::SessionProtocolKind::Native,
+                acp_session_id: None,
+                acp_generation: None,
+                acp_profile_fingerprint: None,
+                acp_assignment: None,
                 session_id: "claude:kacey".into(),
                 persona: "kacey".into(),
                 project: "ferroloop".into(),
@@ -6158,6 +6180,11 @@ pub(crate) mod tests {
                 })
                 .unwrap();
             let hosted_claude = fl_hub::lifecycle::HostedSessionRecord {
+                session_protocol: fl_core::SessionProtocolKind::Native,
+                acp_session_id: None,
+                acp_generation: None,
+                acp_profile_fingerprint: None,
+                acp_assignment: None,
                 session_id: "claude:feira".into(),
                 persona: "feira".into(),
                 project: "ferroloop".into(),
@@ -6566,6 +6593,11 @@ pub(crate) mod tests {
         {
             let store = env.open_for_scope(Some(&StateScope::Workspace)).unwrap();
             let hosted_agy = fl_hub::lifecycle::HostedSessionRecord {
+                session_protocol: fl_core::SessionProtocolKind::Native,
+                acp_session_id: None,
+                acp_generation: None,
+                acp_profile_fingerprint: None,
+                acp_assignment: None,
                 session_id: "antigravity:feira".into(),
                 persona: "feira".into(),
                 project: "ferroloop".into(),
@@ -6674,6 +6706,11 @@ pub(crate) mod tests {
         {
             let store = env.open_for_scope(Some(&StateScope::Workspace)).unwrap();
             let remodeled = fl_hub::lifecycle::HostedSessionRecord {
+                session_protocol: fl_core::SessionProtocolKind::Native,
+                acp_session_id: None,
+                acp_generation: None,
+                acp_profile_fingerprint: None,
+                acp_assignment: None,
                 session_id: "claude:feira".into(),
                 persona: "feira".into(),
                 project: "ferroloop".into(),
@@ -7018,6 +7055,11 @@ pub(crate) mod tests {
 
             let store = env.open_for_scope(Some(&StateScope::Workspace)).unwrap();
             let mut rec = fl_hub::lifecycle::HostedSessionRecord {
+                session_protocol: fl_core::SessionProtocolKind::Native,
+                acp_session_id: None,
+                acp_generation: None,
+                acp_profile_fingerprint: None,
+                acp_assignment: None,
                 session_id: format!("{vendor}:feira"),
                 persona: "feira".into(),
                 project: "ferroloop".into(),
@@ -7372,6 +7414,11 @@ pub(crate) mod tests {
         {
             let store = env.open_for_scope(Some(&StateScope::Workspace)).unwrap();
             let rec_no_pid = fl_hub::lifecycle::HostedSessionRecord {
+                session_protocol: fl_core::SessionProtocolKind::Native,
+                acp_session_id: None,
+                acp_generation: None,
+                acp_profile_fingerprint: None,
+                acp_assignment: None,
                 session_id: "claude:feira".into(),
                 persona: "feira".into(),
                 project: "ferroloop".into(),
@@ -7500,6 +7547,11 @@ pub(crate) mod tests {
         {
             let store = env.open_for_scope(Some(&StateScope::Workspace)).unwrap();
             let rec = fl_hub::lifecycle::HostedSessionRecord {
+                session_protocol: fl_core::SessionProtocolKind::Native,
+                acp_session_id: None,
+                acp_generation: None,
+                acp_profile_fingerprint: None,
+                acp_assignment: None,
                 session_id: "antigravity:feira".into(),
                 persona: "feira".into(),
                 project: "ferroloop".into(),
@@ -8324,6 +8376,11 @@ pub(crate) mod tests {
         // Non-empty store: a live hosted Muse session for kacey.
         let store = env.open_for_scope(Some(&StateScope::Workspace)).unwrap();
         let rec = fl_hub::lifecycle::HostedSessionRecord {
+            session_protocol: fl_core::SessionProtocolKind::Native,
+            acp_session_id: None,
+            acp_generation: None,
+            acp_profile_fingerprint: None,
+            acp_assignment: None,
             session_id: "muse:kacey".into(),
             persona: "kacey".into(),
             project: "ferroloop".into(),

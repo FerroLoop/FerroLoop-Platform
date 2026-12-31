@@ -2,6 +2,8 @@
 //! (`HubAuthority::Owner` vs. `HubAuthority::Peer`), host session/worktree/architecture
 //! discovery, static `FerroDeck` serving, and `/api/v1/*` REST API (spec §2–§4).
 
+mod acp_queue;
+mod acp_sessions;
 mod agents;
 pub mod api;
 mod artifact_dirs;
@@ -160,6 +162,15 @@ pub enum PromptAdmissionWaitReason {
     AwaitingConfirmedIdle,
 }
 
+/// The originating transport for a prompt in the Hub's durable FIFO.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptSource {
+    #[default]
+    Operator,
+    Wire,
+}
+
 /// A queued operator chat prompt waiting for a busy session to become idle (or for "Send Now").
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedOperatorPrompt {
@@ -170,6 +181,15 @@ pub struct QueuedOperatorPrompt {
     #[serde(skip)]
     recovery_aliases: BTreeSet<String>,
     pub session_id: String,
+    #[serde(default)]
+    pub source: PromptSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_request_id: Option<String>,
+    /// Persisted in the queue journal row.
+    #[serde(skip)]
+    acp_binding: Option<acp_queue::AcpQueueBinding>,
     /// Captured at admission; persona rediscovery must never retarget an explicit Codex send.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intended_codex_thread_id: Option<String>,
@@ -481,6 +501,7 @@ impl PreClaimHoldState {
 struct PromptQueueState {
     journal: workspace_journal::prompt_queue::QueueJournal,
     queues: BTreeMap<String, Vec<QueuedOperatorPrompt>>,
+    acp_wire_admissions: BTreeSet<acp_queue::AcpWireAdmission>,
     /// Owner-only recovery drafts, separate from the queue and its delivery fences.
     refused_claude_drafts: BTreeMap<String, (QueuedOperatorPrompt, Instant)>,
     in_flight: BTreeMap<String, InFlightPrompt>,
@@ -1104,6 +1125,10 @@ impl PromptQueueState {
             admission_seq,
             recovery_aliases,
             session_id: session_key.to_string(),
+            source: PromptSource::default(),
+            wire_message_id: None,
+            acp_request_id: None,
+            acp_binding: None,
             intended_codex_thread_id: input.intended_codex_thread_id,
             codex_registration: input.codex_registration,
             antigravity_target: input.queue_target,
@@ -1199,6 +1224,7 @@ pub struct HubState {
     path_locks: Arc<Mutex<HashMap<PathBuf, Arc<PathLock>>>>,
     prompt_queues: Arc<Mutex<PromptQueueState>>,
     pub(crate) queue_epoch: uuid::Uuid,
+    pub(crate) acp_sessions: Arc<acp_sessions::AcpSessions>,
     model_overrides: Arc<Mutex<BTreeMap<String, session_actions::ModelOverride>>>,
     /// Login throttling and passkey challenges, in memory only.
     login_guard: Arc<operators::LoginGuard>,
@@ -1443,6 +1469,7 @@ impl HubState {
             path_locks: Arc::new(Mutex::new(HashMap::new())),
             prompt_queues,
             queue_epoch: uuid::Uuid::now_v7(),
+            acp_sessions: Arc::default(),
             model_overrides: Arc::new(Mutex::new(BTreeMap::new())),
             login_guard: Arc::new(operators::LoginGuard::default()),
             probe_gate: Arc::new(runtime_matrix::ProbeGate::default()),
@@ -1917,10 +1944,11 @@ impl HubState {
         if !guard.queue_available()
             || keys.into_iter().flatten().any(|key| {
                 guard.active_queue_sends.contains(key)
-                    || guard
-                        .queues
-                        .get(key)
-                        .is_some_and(|queue| queue.iter().any(|item| item.is_recovered()))
+                    || guard.queues.get(key).is_some_and(|queue| {
+                        queue
+                            .iter()
+                            .any(|item| item.is_recovered() || item.acp_binding.is_some())
+                    })
                     || guard.antigravity_reset_holds.contains_key(key)
             })
         {
@@ -2228,7 +2256,7 @@ impl HubState {
         }
         // Recovery knows enough to refuse a retargeted alias, never enough to route it.
         if let Some(item) = guard.queues.values().flatten().find(|item| {
-            item.is_recovered()
+            (item.is_recovered() || item.acp_binding.is_some())
                 && (item
                     .recovery_aliases
                     .iter()
@@ -2898,6 +2926,9 @@ impl HubState {
         for &(key, _) in &originals {
             if let Some(queue) = guard.queues.get_mut(key) {
                 queue.retain_mut(|item| {
+                    if item.acp_binding.is_some() {
+                        return true;
+                    }
                     if item.claude_binding.is_some() {
                         if include_bound_claude && item.invalidate_claude_target() {
                             invalidated.push(item.id.clone());
@@ -2963,7 +2994,10 @@ impl HubState {
         }
         let queue = guard.queues.get_mut(session_key)?;
         let pos = queue.iter().position(|item| {
-            item.id == prompt_id && item.delivery_state != QueuedDeliveryState::Sending
+            item.id == prompt_id
+                && item.delivery_state != QueuedDeliveryState::Sending
+                && !(item.acp_binding.is_some()
+                    && item.delivery_state == QueuedDeliveryState::Unconfirmed)
         })?;
         let item = queue.remove(pos);
         let remaining = queue.clone();
@@ -3018,11 +3052,15 @@ impl HubState {
     ) -> Result<Option<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>)>, QueuedPromptTooLarge>
     {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        let active = guard.active_queue_sends.contains(session_key);
         let Some(queue) = guard.queues.get_mut(session_key) else {
             return Ok(None);
         };
         let Some(item) = queue.iter_mut().find(|item| {
-            item.id == prompt_id && item.delivery_state == QueuedDeliveryState::Pending
+            item.id == prompt_id
+                && item.delivery_state == QueuedDeliveryState::Pending
+                && item.source == PromptSource::Operator
+                && !(item.acp_binding.is_some() && active)
         }) else {
             return Ok(None);
         };
@@ -3066,7 +3104,8 @@ impl HubState {
         let queues = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         queues.queues.get(session_id).is_some_and(|queue| {
             queue.iter().any(|item| {
-                item.delivery_state == QueuedDeliveryState::Unconfirmed && item.is_recovered()
+                item.delivery_state == QueuedDeliveryState::Unconfirmed
+                    && (item.is_recovered() || item.acp_binding.is_some())
             })
         }) || queues.in_flight.get(session_id).is_some_and(|flight| {
             flight.require_observed_completion && flight.codex_completion.is_none()
