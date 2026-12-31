@@ -2300,6 +2300,7 @@ fn resume_and_load_enforce_launch_posture_downgrade_and_refuse_escalation() {
             let set_mode = s.expect_method("session/set_mode");
             assert_eq!(set_mode["params"]["modeId"], "plan");
             s.send_error(&set_mode["id"], ERR_INVALID_PARAMS, "cannot change mode");
+            assert!(s.read_frame().is_none());
         });
 
         let mut cfg = launch_cfg();
