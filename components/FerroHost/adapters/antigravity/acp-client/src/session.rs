@@ -636,6 +636,7 @@ pub(crate) struct SessionState {
     pub(crate) mode_version: u64,
     pub(crate) notification_mode_version: u64,
     pub(crate) async_mode_notification_version: u64,
+    last_valid_async_mode_notification_version: Option<u64>,
     next_config_rpc_seq: u64,
     last_applied_config_rpc_seq: u64,
     last_mode_uncertain_seq: u64,
@@ -678,6 +679,7 @@ impl SessionState {
             mode_version: 0,
             notification_mode_version: 0,
             async_mode_notification_version: 0,
+            last_valid_async_mode_notification_version: None,
             next_config_rpc_seq: 0,
             last_applied_config_rpc_seq: 0,
             last_mode_uncertain_seq: 0,
@@ -718,6 +720,7 @@ impl SessionState {
     fn latch_mode_uncertain(&mut self, seq: u64) {
         self.mode_uncertain = true;
         self.last_mode_uncertain_seq = self.last_mode_uncertain_seq.max(seq);
+        self.last_valid_async_mode_notification_version = None;
     }
 
     fn register_pending_config_rpc(&mut self, rpc_id: RpcId, kind: PendingConfigRpc) {
@@ -940,6 +943,8 @@ impl SessionState {
                     self.notification_mode_version = self.notification_mode_version.wrapping_add(1);
                     self.async_mode_notification_version =
                         self.async_mode_notification_version.wrapping_add(1);
+                    self.last_valid_async_mode_notification_version =
+                        Some(self.async_mode_notification_version);
                     if !self.has_pending_set_mode() {
                         self.mode_uncertain = false;
                     }
@@ -954,6 +959,8 @@ impl SessionState {
                     self.async_mode_notification_version.wrapping_add(1);
                 if self.config.apply_current_mode(mode_id).is_ok() {
                     self.config_version = self.config_version.wrapping_add(1);
+                    self.last_valid_async_mode_notification_version =
+                        Some(self.async_mode_notification_version);
                     if !self.has_pending_set_mode() {
                         self.mode_uncertain = false;
                     }
@@ -1308,6 +1315,7 @@ impl RawConnection {
         // response snapshot when it supplies dynamic axes.
         guard.config = AcpSessionConfig::default();
         guard.mode_uncertain = false;
+        guard.last_valid_async_mode_notification_version = None;
         if let Some(updates) = replayed {
             for update in updates {
                 if update.session_id == session_id {
@@ -1329,6 +1337,7 @@ impl RawConnection {
         guard.notification_mode_version = guard.notification_mode_version.wrapping_add(1);
         guard.async_mode_notification_version =
             guard.async_mode_notification_version.wrapping_add(1);
+        guard.last_valid_async_mode_notification_version = None;
 
         // Drain any `session/update` notifications that arrived after the open/resume/load
         // response and before `bind_session`, applying them in receive order so
@@ -1658,26 +1667,52 @@ fn apply_config_rpc_response_in_receive_order(
                         {
                             // A server notification arrived AFTER this `SetMode` was sent: do NOT
                             // overwrite the newer notification's mode with a potentially stale reply.
-                            state.last_applied_config_rpc_seq = config_rpc_seq;
-                            if effective_mode.is_none()
-                                || effective_mode != current_mode
-                                || state.has_pending_set_mode()
+                            // If this was the sole pending `SetMode`, the latest async notification
+                            // was valid, and its cached mode matches the reply's `effective_mode`,
+                            // clear `mode_uncertain` so recovery from `mode_uncertain == true`
+                            // succeeds when servers emit `current_mode_update` /
+                            // `config_option_update` immediately before replying.
+                            let cached_mode =
+                                state.config.mode.as_ref().map(|m| m.current_value.clone());
+                            if !state.has_pending_set_mode()
+                                && state.last_valid_async_mode_notification_version
+                                    == Some(state.async_mode_notification_version)
+                                && effective_mode.is_some()
+                                && effective_mode == cached_mode
                             {
-                                state.latch_mode_uncertain(config_rpc_seq);
-                            }
-                            if record_outcome {
-                                let reported = if state.mode_uncertain {
-                                    None
-                                } else {
-                                    current_mode
-                                };
-                                state.config_rpc_outcomes.insert(
-                                    id.clone(),
-                                    ConfigRpcApplied::Mode {
-                                        effective_mode: reported,
-                                        decode_error: None,
-                                    },
-                                );
+                                state.mode_uncertain = false;
+                                state.last_applied_config_rpc_seq = config_rpc_seq;
+                                if record_outcome {
+                                    state.config_rpc_outcomes.insert(
+                                        id.clone(),
+                                        ConfigRpcApplied::Mode {
+                                            effective_mode,
+                                            decode_error: None,
+                                        },
+                                    );
+                                }
+                            } else {
+                                state.last_applied_config_rpc_seq = config_rpc_seq;
+                                if effective_mode.is_none()
+                                    || effective_mode != current_mode
+                                    || state.has_pending_set_mode()
+                                {
+                                    state.latch_mode_uncertain(config_rpc_seq);
+                                }
+                                if record_outcome {
+                                    let reported = if state.mode_uncertain {
+                                        None
+                                    } else {
+                                        current_mode
+                                    };
+                                    state.config_rpc_outcomes.insert(
+                                        id.clone(),
+                                        ConfigRpcApplied::Mode {
+                                            effective_mode: reported,
+                                            decode_error: None,
+                                        },
+                                    );
+                                }
                             }
                         } else {
                             state.apply_config_preserving_tier(decoded.config);
@@ -1769,32 +1804,64 @@ fn apply_config_rpc_response_in_receive_order(
                 // `config_rpc_seq < last_mode_uncertain_seq`) OR an intervening server
                 // notification (`current_mode_update` / `config_option_update`) or explicit config
                 // snapshot arrived before this bare `{}` reply. Never overwrite a newer confirmed
-                // mode or clear a newer `mode_uncertain`; if the current authoritative effective
-                // mode does not match `requested_mode` or another `SetMode` is still pending, fail
-                // closed with `mode_uncertain = true`.
-                let effective_mode = if state.mode_uncertain {
-                    None
-                } else {
-                    state.config.mode.as_ref().map(|m| m.current_value.clone())
-                };
-                if effective_mode.as_deref() != Some(requested_mode.as_str())
-                    || state.has_pending_set_mode()
+                // mode or clear a newer `mode_uncertain`; however, if this was the sole pending
+                // `SetMode`, only valid async mode notifications intervened, and the latest cached
+                // mode matches `requested_mode`, clear `mode_uncertain` and confirm the mode.
+                // Otherwise, if the current authoritative effective mode does not match
+                // `requested_mode` or another `SetMode` is still pending, fail closed with
+                // `mode_uncertain = true`.
+                let cached_mode = state.config.mode.as_ref().map(|m| m.current_value.clone());
+                let only_async_notifications = state
+                    .notification_mode_version
+                    .wrapping_sub(notification_mode_version_at_send)
+                    == state
+                        .async_mode_notification_version
+                        .wrapping_sub(async_mode_notification_version_at_send);
+                if !is_stale
+                    && !state.has_pending_set_mode()
+                    && state.async_mode_notification_version
+                        != async_mode_notification_version_at_send
+                    && only_async_notifications
+                    && state.last_valid_async_mode_notification_version
+                        == Some(state.async_mode_notification_version)
+                    && cached_mode.as_deref() == Some(requested_mode.as_str())
                 {
-                    state.latch_mode_uncertain(config_rpc_seq);
-                }
-                if record_outcome {
-                    let reported = if state.mode_uncertain {
+                    state.mode_uncertain = false;
+                    state.last_applied_config_rpc_seq = config_rpc_seq;
+                    if record_outcome {
+                        state.config_rpc_outcomes.insert(
+                            id.clone(),
+                            ConfigRpcApplied::Mode {
+                                effective_mode: Some(requested_mode),
+                                decode_error: None,
+                            },
+                        );
+                    }
+                } else {
+                    let effective_mode = if state.mode_uncertain {
                         None
                     } else {
-                        effective_mode
+                        cached_mode
                     };
-                    state.config_rpc_outcomes.insert(
-                        id.clone(),
-                        ConfigRpcApplied::Mode {
-                            effective_mode: reported,
-                            decode_error: None,
-                        },
-                    );
+                    if effective_mode.as_deref() != Some(requested_mode.as_str())
+                        || state.has_pending_set_mode()
+                    {
+                        state.latch_mode_uncertain(config_rpc_seq);
+                    }
+                    if record_outcome {
+                        let reported = if state.mode_uncertain {
+                            None
+                        } else {
+                            effective_mode
+                        };
+                        state.config_rpc_outcomes.insert(
+                            id.clone(),
+                            ConfigRpcApplied::Mode {
+                                effective_mode: reported,
+                                decode_error: None,
+                            },
+                        );
+                    }
                 }
             }
         }

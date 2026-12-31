@@ -6673,3 +6673,233 @@ fn r4_772_progress_then_late_prompt_error() {
         "decision={result:?}, reconciled={reconciled:?}, state={state:?}, visible={visible}"
     );
 }
+
+#[test]
+fn set_mode_recovers_from_mode_uncertain_with_matching_async_notification_and_fails_closed_on_mismatch()
+ {
+    // Recovery subcases: after `mode_uncertain` is latched (with `pending_config_rpcs` empty via
+    // an earlier malformed `set_mode` reply), calling `set_mode("plan", true, TIMEOUT)` against a
+    // server that emits a matching `current_mode_update("plan")` or `config_option_update(plan)`
+    // immediately before `{}` OR `configOptions(mode="plan")` MUST succeed cleanly, clear
+    // `mode_uncertain`, and allow subsequent normal mode operations.
+    for (use_config_option_update, reply_with_config_options) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let (transport, server) = spawn_fake_server(move |s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+
+            // 1. Malformed `session/set_mode` reply latches `mode_uncertain` while removing the
+            //    pending RPC so `pending_config_rpcs` is empty.
+            let bad = s.expect_method("session/set_mode");
+            assert_eq!(bad["params"]["modeId"], "plan");
+            s.send_result(&bad["id"], json!("malformed-non-object"));
+
+            // 2. Recovery `session/set_mode("plan")`: server emits matching async notification
+            //    immediately before replying `{}` or `configOptions(mode="plan")`.
+            let recover = s.expect_method("session/set_mode");
+            assert_eq!(recover["params"]["modeId"], "plan");
+            let mut plan_opts = carbon_config_options();
+            plan_opts[2]["currentValue"] = json!("plan");
+            let notif_update = if use_config_option_update {
+                json!({
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": plan_opts.clone()
+                })
+            } else {
+                json!({
+                    "sessionUpdate": "current_mode_update",
+                    "currentModeId": "plan"
+                })
+            };
+            let reply_result = if reply_with_config_options {
+                json!({ "configOptions": plan_opts })
+            } else {
+                json!({})
+            };
+            s.send_burst(&[
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": TEST_SESSION_ID,
+                        "update": notif_update
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": recover["id"],
+                    "result": reply_result
+                }),
+            ]);
+
+            // 3. Subsequent normal mode operations prove `mode_uncertain` was cleared.
+            let stay_plan = s.expect_method("session/set_mode");
+            assert_eq!(stay_plan["params"]["modeId"], "plan");
+            s.send_result(&stay_plan["id"], json!({}));
+
+            let escalate = s.expect_method("session/set_mode");
+            assert_eq!(escalate["params"]["modeId"], "accept-edits");
+            s.send_result(&escalate["id"], json!({}));
+
+            let downgrade = s.expect_method("session/set_mode");
+            assert_eq!(downgrade["params"]["modeId"], "default");
+            s.send_result(&downgrade["id"], json!({}));
+
+            while s.read_frame().is_some() {}
+        });
+
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+
+        let bad_err = session.set_mode("plan", false, TIMEOUT).unwrap_err();
+        assert!(
+            matches!(bad_err, AcpClientError::Protocol(_)),
+            "malformed set_mode reply must fail with Protocol error, got {bad_err:?}"
+        );
+
+        let latched_err = session.set_mode("plan", false, TIMEOUT).unwrap_err();
+        assert!(
+            matches!(
+                latched_err,
+                AcpClientError::PrivilegeEscalationRefused { ref from, ref to }
+                    if from == "unknown" && to == "plan"
+            ),
+            "mode_uncertain must be latched after malformed reply, got {latched_err:?}"
+        );
+
+        let recovered = session
+            .set_mode("plan", true, TIMEOUT)
+            .unwrap_or_else(|err| {
+                panic!(
+                    "expected recovery from mode_uncertain (config_option_update={use_config_option_update}, reply_config_options={reply_with_config_options}), got {err:?}"
+                )
+            });
+        assert_eq!(
+            recovered.mode.as_ref().map(|m| m.current_value.as_str()),
+            Some("plan")
+        );
+        assert_eq!(
+            session
+                .config()
+                .mode
+                .as_ref()
+                .map(|m| m.current_value.as_str()),
+            Some("plan")
+        );
+
+        // Non-escalating `set_mode` would fail with `PrivilegeEscalationRefused { from: "unknown" }`
+        // if `mode_uncertain` had stayed latched.
+        let still_plan = session.set_mode("plan", false, TIMEOUT).unwrap();
+        assert_eq!(
+            still_plan.mode.as_ref().map(|m| m.current_value.as_str()),
+            Some("plan")
+        );
+
+        let escalated = session.set_mode("accept-edits", true, TIMEOUT).unwrap();
+        assert_eq!(
+            escalated.mode.as_ref().map(|m| m.current_value.as_str()),
+            Some("accept-edits")
+        );
+
+        let downgraded = session.set_mode("default", false, TIMEOUT).unwrap();
+        assert_eq!(
+            downgraded.mode.as_ref().map(|m| m.current_value.as_str()),
+            Some("default")
+        );
+
+        drop(session);
+        server.join();
+    }
+
+    // Fail-closed subcases: mismatching `current_mode_update("default")` before `{}` or
+    // `configOptions(mode="plan")` for `set_mode("plan", true)` while `mode_uncertain == true`
+    // MUST fail closed with `AcpClientError::Protocol` and keep `mode_uncertain` latched.
+    for reply_with_config_options in [false, true] {
+        let (transport, server) = spawn_fake_server(move |s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+
+            let bad = s.expect_method("session/set_mode");
+            assert_eq!(bad["params"]["modeId"], "plan");
+            s.send_result(&bad["id"], json!("malformed-non-object"));
+
+            let attempt = s.expect_method("session/set_mode");
+            assert_eq!(attempt["params"]["modeId"], "plan");
+            let reply_result = if reply_with_config_options {
+                let mut plan_opts = carbon_config_options();
+                plan_opts[2]["currentValue"] = json!("plan");
+                json!({ "configOptions": plan_opts })
+            } else {
+                json!({})
+            };
+            s.send_burst(&[
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": TEST_SESSION_ID,
+                        "update": {
+                            "sessionUpdate": "current_mode_update",
+                            "currentModeId": "default"
+                        }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": attempt["id"],
+                    "result": reply_result
+                }),
+            ]);
+
+            while s.read_frame().is_some() {}
+        });
+
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            session.set_mode("plan", false, TIMEOUT),
+            Err(AcpClientError::Protocol(_))
+        ));
+
+        let mismatch_err = session.set_mode("plan", true, TIMEOUT).unwrap_err();
+        assert!(
+            matches!(mismatch_err, AcpClientError::Protocol(_)),
+            "mismatching current_mode_update(\"default\") before reply (configOptions={reply_with_config_options}) must fail closed, got {mismatch_err:?}"
+        );
+
+        let follow_up_err = session.set_mode("default", false, TIMEOUT).unwrap_err();
+        assert!(
+            matches!(
+                follow_up_err,
+                AcpClientError::PrivilegeEscalationRefused { ref from, ref to }
+                    if from == "unknown" && to == "default"
+            ),
+            "mode_uncertain must remain latched after mismatching notification (configOptions={reply_with_config_options}), got {follow_up_err:?}"
+        );
+
+        drop(session);
+        let rec = server.recorder.clone();
+        server.join();
+        let sent_modes: Vec<_> = rec
+            .snapshot()
+            .frames
+            .iter()
+            .filter_map(|f| f["params"]["modeId"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(sent_modes, vec!["plan", "plan"]);
+    }
+}
