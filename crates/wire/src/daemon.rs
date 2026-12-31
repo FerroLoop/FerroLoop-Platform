@@ -25,7 +25,7 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use fl_core::agent::{AgentRecord, AgentRole, AgentStatus, RegistryEvent};
+use fl_core::agent::{AgentRecord, AgentRole, AgentStatus, RegistryEvent, RegistryEventKind};
 use fl_core::at::At;
 use fl_core::ferrowire::{
     DeliveryReceipt, DeliveryStatus, SendWireArgs, TreeWireImport, WireDeliveryClaim,
@@ -7233,6 +7233,29 @@ where
         Ok(())
     }
 
+    fn protect_peer_assignment_import(
+        &self,
+        events: &[RegistryEvent],
+    ) -> Result<Option<RegistryAuthorityGuard>, StoreError> {
+        let Some(registry) = self.workspace_registry.as_deref() else {
+            return Ok(None);
+        };
+        // In-memory registries have no physical workspace fence.
+        if registry.label() == "mem://"
+            || !events.iter().any(|event| {
+                matches!(
+                    event.kind,
+                    RegistryEventKind::AgentUpsert(_) | RegistryEventKind::AgentRetire { .. }
+                )
+            })
+        {
+            return Ok(None);
+        }
+        RegistryAuthorityGuard::acquire(registry, true)
+            .map(Some)
+            .map_err(|error| StoreError::InvalidState(error.to_string()))
+    }
+
     fn process_incoming_peer_frame(
         self: &Arc<Self>,
         from_peer_id: u64,
@@ -7246,6 +7269,8 @@ where
                 receipts,
                 direct_delivery_proofs,
             } => {
+                // A busy assignment fence must force reconnect before the peer cursor advances.
+                let assignments = self.protect_peer_assignment_import(&registry_events)?;
                 self.advance_peer_sync_cursors(from_peer_id, 0, 0, registry_events.len() as u64);
                 let mut first_holds = Vec::new();
                 let _order = lock(&self.enqueue_gate);
@@ -7257,6 +7282,7 @@ where
                         "SyncBatch from {peer}: registry import failed: {e}"
                     ));
                 }
+                drop(assignments);
                 let audience = PeerRecipientAudience::read(self.store.as_ref())?;
                 let imported = self.import_peer_deliveries(
                     &messages,
@@ -7509,12 +7535,12 @@ where
                 cleaned?;
             }
             PeerFrame::RegistryUpdate { event } => {
+                let events = std::slice::from_ref(&event);
+                let assignments = self.protect_peer_assignment_import(events)?;
                 self.advance_peer_sync_cursors(from_peer_id, 0, 0, 1);
-                if self
-                    .store
-                    .import_registry_events(std::slice::from_ref(&event))
-                    .is_ok()
-                {
+                let imported = self.store.import_registry_events(events);
+                drop(assignments);
+                if imported.is_ok() {
                     self.broadcast_to_peers(
                         Some(from_peer_id),
                         &PeerFrame::RegistryUpdate { event },
@@ -8343,6 +8369,88 @@ mod tests {
         sender: u64,
         observed: Receiver<PeerFrame>,
         source: RedbStore,
+    }
+
+    fn assert_peer_assignment_import_retries(incremental: bool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(fl_store::open_store(&tmp.path().join("registry.fls")).unwrap());
+        let original = store
+            .register_agent(RegisterAgentArgs {
+                display_name: "Leslie".into(),
+                email: None,
+                project: "sample".into(),
+                role: AgentRole::Assistant,
+                extra_areas: vec![],
+                create_area: true,
+                replace: false,
+                at: At::from_unix_millis(1),
+                by: "owner".into(),
+            })
+            .unwrap();
+        let mut successor = original.clone();
+        let kind = if incremental {
+            successor.status = AgentStatus::Retired;
+            RegistryEventKind::AgentRetire {
+                id: original.id.clone(),
+            }
+        } else {
+            successor.role = AgentRole::Lead;
+            RegistryEventKind::AgentUpsert(successor.clone())
+        };
+        let event = RegistryEvent {
+            event_id: Iri::parse("urn:registry-event:fenced-peer").unwrap(),
+            at: At::from_unix_millis(2),
+            by: "owner".into(),
+            kind,
+        };
+        let frame = if incremental {
+            PeerFrame::RegistryUpdate {
+                event: event.clone(),
+            }
+        } else {
+            PeerFrame::SyncBatch {
+                registry_events: vec![event.clone()],
+                messages: vec![],
+                receipts: vec![],
+                direct_delivery_proofs: None,
+            }
+        };
+
+        let mut inner = rig_inner(&tmp, Arc::clone(&store), hosted_reference, |_, _, _| {});
+        Arc::get_mut(&mut inner).unwrap().workspace_registry = Some(Arc::clone(&store));
+        let (tx, _rx) = mpsc::channel();
+        let peer = inner.register_peer("peer-a".into(), tx, 0);
+        let owner = RegistryAuthorityGuard::acquire(&store, true).unwrap();
+        let error = inner
+            .process_incoming_peer_frame(peer, frame.clone())
+            .expect_err("a busy assignment fence must trigger peer replay");
+        assert!(error.to_string().contains("operation is in progress"));
+        assert!(!lock(&inner.peer_sync_cursors).contains_key("peer-a"));
+        assert_eq!(store.agent_by_name("leslie").unwrap().unwrap(), original);
+
+        drop(owner);
+        inner.process_incoming_peer_frame(peer, frame).unwrap();
+        assert_eq!(lock(&inner.peer_sync_cursors)["peer-a"], (0, 0, 1));
+        let current = store.agent_by_name("leslie").unwrap().unwrap();
+        assert_eq!(current.status, successor.status);
+        assert_eq!(current.role, successor.role);
+        assert!(
+            store
+                .registry_events_after(0)
+                .unwrap()
+                .iter()
+                .any(|(_, recorded)| recorded == &event)
+        );
+    }
+
+    #[test]
+    fn peer_assignment_sync_batch_retries_without_advancing_the_registry_cursor() {
+        assert_peer_assignment_import_retries(false);
+    }
+
+    #[test]
+    fn peer_assignment_update_retries_without_advancing_the_registry_cursor() {
+        assert_peer_assignment_import_retries(true);
     }
 
     #[test]
