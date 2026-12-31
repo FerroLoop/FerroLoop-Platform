@@ -379,15 +379,20 @@ automatic draining of all queued follow-up prompts:
   `POST "$TARGET_HUB/api/v1/sessions/:id/permissions/:permission_id/respond"` with
   `{"decision": "allow_once"}` or `{"decision": "deny"}` only. Any persistent-grant decision
   (`allow_always`, `reject_always`) is refused with `400 permission_decision_refused`.
-- **Uncertain-decision fence (`"outcome": "outcome_unknown"`):** If the permission response returns
-  `"outcome": "outcome_unknown"`—including when a fast turn completion arrives before local
-  post-write publication can prove causality (for either `allow_once` or `deny`), or when stdout
-  closes/times out after writing—the permission decision **was written on the wire**. Do **not**
-  assume the tool was blocked and do **not** blindly retry:
-  - The session stays **fenced** (`is_busy: true`), `GET "$TARGET_HUB/api/v1/sessions/:id/permissions"`
-    returns `{"permissions": []}` (preventing blind retry), and any queued follow-up prompts stay
-    `pending` without auto-draining.
-  - **Explicit safe recovery procedure (Owner only):**
+- **Uncertain-decision handling (`"outcome": "outcome_unknown"`):** `"outcome": "outcome_unknown"`
+  covers two distinct cases—check `GET "$TARGET_HUB/api/v1/sessions/:id/permissions"` and the
+  response `detail` before acting:
+  - **Post-write `outcome_unknown`** (fast early turn completion before local post-write publication
+    proves causality for `allow_once` or `deny`, post-write stdout close, or post-write confirmation
+    timeout): the permission decision **was written on the wire**. Do **not** assume the tool was
+    blocked and do **not** blindly retry. `GET "$TARGET_HUB/api/v1/sessions/:id/permissions"`
+    returns `{"permissions": []}` (preventing blind retry), and the session stays **fenced**
+    (`is_busy: true`) with queued follow-up prompts held `pending` without auto-draining until
+    explicit recovery below.
+  - **Proved zero-byte stdin write failure:** 0 bytes hit the wire. If the prompt is still active,
+    the permission remains pending in `GET "$TARGET_HUB/api/v1/sessions/:id/permissions"` and
+    actionable; if the prompt already settled, the deferred fence clears cleanly.
+  - **Explicit safe recovery procedure for a fenced session (Owner only):**
     1. **Inspect state and side effects:** Check `GET "$TARGET_HUB/api/v1/sessions/:id/queue"`,
        `GET "$TARGET_HUB/api/v1/sessions/:id/permissions"`, and any tool side effects before taking
        action. Do not blindly retry the permission or prompt; note that

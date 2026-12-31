@@ -2211,14 +2211,26 @@ fn acp_qualification_pending_permissions_allow_once_deny_no_escalation() {
     assert_eq!(cancelled["status"], "cancelled");
     assert_eq!(cancelled["prompt_id"], followup_id);
 
-    let restarted = check(
-        fx.owner_request(
-            "POST",
-            &format!("/api/v1/hosted-sessions/{hosted_id}/restart"),
-            None,
-        ),
-        200,
+    let mut restarted = None;
+    wait_until(
+        Duration::from_secs(5),
+        "POST /restart succeeds once background queue drain claim releases",
+        || {
+            let resp = fx.owner_request(
+                "POST",
+                &format!("/api/v1/hosted-sessions/{hosted_id}/restart"),
+                None,
+            );
+            let body = resp.json_value().unwrap();
+            if resp.status == 409 && body["code"] == "acp_queue_busy" {
+                return false;
+            }
+            assert_eq!(resp.status, 200, "{body:?}");
+            restarted = Some(body);
+            true
+        },
     );
+    let restarted = restarted.expect("restart succeeded with 200 response");
     assert_eq!(restarted["runtime_live"], true);
     let post_restart_mock = fx.mock_state();
     assert_eq!(post_restart_mock["session_new_count"], 1);
