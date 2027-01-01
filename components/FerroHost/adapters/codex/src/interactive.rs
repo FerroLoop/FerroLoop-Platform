@@ -156,6 +156,9 @@ impl InteractiveSessionFactory for CodexInteractiveSessionFactory {
         timeout: Duration,
     ) -> Result<Arc<dyn InteractiveSessionDriver>, VendorAdapterError> {
         if request.binding.vendor_session_id.is_some()
+            || [&request.binding.agent_id, &request.binding.host_session]
+                .into_iter()
+                .any(|id| id.is_empty() || id.trim() != id || id.chars().any(char::is_control))
             || request.binary_override.is_some()
             || request.system_prompt_append.is_some()
             || !request.extra_env.is_empty()
@@ -186,6 +189,7 @@ impl InteractiveSessionFactory for CodexInteractiveSessionFactory {
                 .home_dir
                 .as_deref()
                 .is_some_and(|home| home != self.endpoint.config_home)
+            || attach.persona.is_some()
             || attach.model.is_some()
             || attach.thinking_effort.is_some()
             || attach.auto_approval.is_some()
@@ -367,27 +371,28 @@ fn history(
         if let Some(cursor) = &cursor {
             params["cursor"] = json!(cursor);
         }
+        let missing_page = if pages.is_empty() {
+            HistoryCoverage::Unavailable
+        } else {
+            HistoryCoverage::Incomplete
+        };
         let Ok(mut page) = bootstrap_rpc(conn, "thread/turns/list", params, deadline) else {
-            coverage = if pages.is_empty() {
-                HistoryCoverage::Unavailable
-            } else {
-                HistoryCoverage::Incomplete
-            };
+            coverage = missing_page;
             break;
         };
         if page
             .get("threadId")
             .is_some_and(|id| id.as_str() != Some(thread))
         {
-            coverage = HistoryCoverage::Incomplete;
+            coverage = missing_page;
             break;
         }
         let Some(rows) = page.get_mut("data").and_then(Value::as_array_mut) else {
-            coverage = HistoryCoverage::Incomplete;
+            coverage = missing_page;
             break;
         };
         if rows.len() > HISTORY_PAGE_SIZE {
-            coverage = HistoryCoverage::Incomplete;
+            coverage = missing_page;
             break;
         }
         pages.push(std::mem::take(rows));
@@ -433,7 +438,14 @@ impl std::fmt::Debug for CodexInteractiveSession {
 impl CodexInteractiveSession {
     fn snapshot_state(&self) -> Option<MutexGuard<'_, SessionState>> {
         let mut state = self.state.try_lock().ok()?;
-        state.poll_events(&self.binding, Instant::now() + SNAPSHOT_SLICE);
+        if !state.fenced {
+            let result = state.conn.poll_available(Instant::now() + SNAPSHOT_SLICE);
+            if matches!(result, Err(InteractiveReadError::Protocol(_))) {
+                state.fenced = true;
+                state.change();
+            }
+            state.drain_events(&self.binding);
+        }
         Some(state)
     }
 
@@ -836,7 +848,10 @@ impl TurnDelivery for CodexInteractiveSession {
 impl TurnReconciliation for CodexInteractiveSession {
     fn reconcile(&self, request: TurnRequest<'_>, timeout: Duration) -> TurnDeliveryOutcome {
         if request.binding() != &self.binding {
-            return rejected("reconciliation does not name the exact interactive session");
+            return unknown(
+                "turn/start",
+                "reconciliation does not name the exact interactive session",
+            );
         }
         let deadline = deadline(timeout, START_LIMIT);
         let Ok(state) = self.lock(deadline) else {
@@ -927,6 +942,7 @@ impl PermissionResponder for CodexInteractiveSession {
         if !state.flush_buffered_events(&self.binding, deadline)
             || state.fenced
             || state.revision != observed.revision
+            || !matches!(observed.readiness, AdapterReadiness::Busy)
             || !observed
                 .turn
                 .is_some_and(|turn| turn.active && turn.id == request.turn_id)
@@ -1019,12 +1035,19 @@ impl InteractiveSessionDriver for CodexInteractiveSession {
     }
 
     fn transcript_snapshot(&self) -> InteractiveTranscriptSnapshot {
-        let Ok(mut state) = self.state.try_lock() else {
+        let Some(state) = self.snapshot_state() else {
             return InteractiveTranscriptSnapshot::unavailable("unstable_or_unreadable")
                 .with_binding(self.binding.clone());
         };
-        let _ = state.conn.poll_available(Instant::now() + SNAPSHOT_SLICE);
-        state.drain_events(&self.binding);
+        if state.fenced {
+            let reason = if state.explicitly_closed {
+                "source_not_available"
+            } else {
+                "protocol_integrity_fenced"
+            };
+            return InteractiveTranscriptSnapshot::unavailable(reason)
+                .with_binding(self.binding.clone());
+        }
         state.transcript.snapshot().into()
     }
 
@@ -1037,6 +1060,7 @@ impl InteractiveSessionDriver for CodexInteractiveSession {
         let mut state = self.lock(deadline)?;
         state.conn.close(write_deadline(deadline));
         state.drain_events(&self.binding);
+        state.explicitly_closed = true;
         state.fenced = true;
         state.change();
         Ok(())

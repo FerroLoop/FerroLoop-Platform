@@ -11,7 +11,6 @@ const MAX_NATIVE_ID_BYTES: usize = 256;
 const MAX_PENDING_CONTROLS: usize = 64;
 const MAX_EVIDENCE_TURNS: usize = MAX_HISTORY_PAGES * HISTORY_PAGE_SIZE + MAX_TURN_REQUESTS;
 const MAX_EXPIRED_REPLIES: usize = 8;
-const SNAPSHOT_EVENT_LIMIT: usize = 8;
 
 pub(super) struct SessionState {
     pub conn: InteractiveConnection,
@@ -22,6 +21,7 @@ pub(super) struct SessionState {
     pub finished: BTreeSet<String>,
     pub interrupted: BTreeSet<String>,
     pub fenced: bool,
+    pub explicitly_closed: bool,
     pub usage: Option<InteractiveUsageSnapshot>,
     permission_nonce: [u8; 16],
     usage_turn: Option<String>,
@@ -103,6 +103,7 @@ impl SessionState {
             finished: BTreeSet::new(),
             interrupted: BTreeSet::new(),
             fenced: false,
+            explicitly_closed: false,
             usage: None,
             permission_nonce,
             usage_turn: None,
@@ -252,17 +253,6 @@ impl SessionState {
             self.fenced = true;
             self.change();
         }
-    }
-
-    pub(super) fn poll_events(&mut self, binding: &AdapterIdentityBinding, deadline: Instant) {
-        self.drain_events(binding);
-        for _ in 0..SNAPSHOT_EVENT_LIMIT {
-            let Ok(event) = self.conn.next_event(deadline) else {
-                break;
-            };
-            self.apply_event(binding, event);
-        }
-        self.drain_events(binding);
     }
 
     pub(super) fn flush_buffered_events(
@@ -659,7 +649,9 @@ fn item_evidence(item: &Value) -> Option<ItemEvidence> {
         "collabAgentToolCall" => Collaboration,
         "userMessage" | "hookPrompt" | "agentMessage" | "functionCallOutput" | "plan"
         | "reasoning" | "subAgentActivity" | "imageView" | "enteredReviewMode"
-        | "exitedReviewMode" | "contextCompaction" => return Some(ItemEvidence::Passive),
+        | "exitedReviewMode" | "contextCompaction" | "webSearch" | "imageGeneration" => {
+            return Some(ItemEvidence::Passive);
+        }
         _ => return None,
     };
     let status = match (kind, item["status"].as_str()?) {

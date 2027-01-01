@@ -497,3 +497,33 @@ fn identical_wire_ids_cannot_reuse_tokens_on_another_connection() {
     ));
     newer.join().unwrap();
 }
+
+#[test]
+fn invalid_string_server_request_ids_never_create_pending_approvals() {
+    for invalid in [" ", "\u{2003}", "with\ncontrol", "with\u{7f}control", ""] {
+        let (_home, endpoint, listener) = fixture();
+        let (published, await_publication) = mpsc::sync_channel(1);
+        let server = serve(Box::new(listener), move |conn| {
+            ready(conn);
+            conn.send_text(
+                &json!({"id":invalid,"method":"item/commandExecution/requestApproval","params":{}})
+                    .to_string(),
+            );
+            published.send(()).unwrap();
+            assert!(conn.read_client_frame().is_none());
+        });
+        let mut conn = InteractiveConnection::connect(&endpoint, deadline()).unwrap();
+        await_publication
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert!(matches!(
+            conn.poll_available(deadline()),
+            Err(InteractiveReadError::Protocol(
+                "invalid app-server server-request id"
+            ))
+        ));
+        assert!(conn.pop_event().is_none());
+        assert!(!conn.is_open());
+        server.join().unwrap();
+    }
+}

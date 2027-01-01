@@ -9,6 +9,8 @@ use std::os::unix::net::UnixListener;
 use std::sync::mpsc;
 use tempfile::TempDir;
 
+mod review_guards;
+
 const THREAD: &str = "01234567-89ab-cdef-0123-456789abcdef";
 const OTHER: &str = "01234567-89ab-cdef-0123-456789abcdea";
 const TEST_WAIT: Duration = Duration::from_secs(2);

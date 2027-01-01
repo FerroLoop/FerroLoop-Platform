@@ -408,6 +408,13 @@ impl InteractiveConnection {
         self.disconnect();
     }
 
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn limit_test_send_buffer(&self) -> io::Result<()> {
+        socket2::SockRef::from(&self.wire.as_ref().expect("connected fixture").stream)
+            .set_send_buffer_size(4096)
+    }
+
     fn disconnect(&mut self) {
         self.wire = None;
         self.fragment = None;
@@ -697,7 +704,11 @@ fn valid_method(method: &str) -> bool {
 
 fn parse_server_id(id: Value) -> Result<ServerRequestId, InteractiveReadError> {
     match id {
-        Value::String(id) if !id.is_empty() && id.len() <= MAX_SERVER_ID_BYTES => {
+        Value::String(id)
+            if !id.trim().is_empty()
+                && id.len() <= MAX_SERVER_ID_BYTES
+                && !id.chars().any(char::is_control) =>
+        {
             Ok(ServerRequestId::String(id))
         }
         Value::Number(id) if id.is_i64() => Ok(ServerRequestId::Integer(id.as_i64().unwrap())),
