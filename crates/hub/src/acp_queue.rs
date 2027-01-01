@@ -82,6 +82,11 @@ impl AcpQueueBinding {
         pin.is_valid().then_some(pin)
     }
 
+    #[cfg(test)]
+    pub(crate) fn capture_for_test(binding: &AdapterIdentityBinding) -> Option<Self> {
+        Self::capture(binding)
+    }
+
     pub(crate) fn is_valid(&self) -> bool {
         [&self.agent_id, &self.host_session, &self.vendor_session_id]
             .into_iter()
@@ -424,6 +429,66 @@ impl HubState {
                 Err(error)
             }
         }
+    }
+
+    /// Short-locked snapshot of the current conversation's actual first queue item
+    /// `(generation, acp_request_id)` ONLY when the queue is available and that head is
+    /// non-retired, has a valid `acp_binding`, and is currently `Sending`.
+    /// Never holds `prompt_queues` across blocking driver I/O.
+    pub(crate) fn acp_current_sending_head_request_id(
+        &self,
+        session_id: &str,
+        native_session_id: &str,
+    ) -> Option<(u64, String)> {
+        let queues = self.prompt_queues.lock().ok()?;
+        if !queues.queue_available() {
+            return None;
+        }
+        let head = queues
+            .queues
+            .get(session_id)?
+            .iter()
+            .find(|item| item.acp_same_conversation(session_id, native_session_id))?;
+        if head.retired_acp || head.delivery_state != QueuedDeliveryState::Sending {
+            return None;
+        }
+        let pin = head.acp_binding.as_ref().filter(|pin| pin.is_valid())?;
+        let req_id = head.acp_request_id.as_ref()?;
+        Some((pin.generation, req_id.clone()))
+    }
+
+    /// Short-locked check that the current conversation's active queue head is currently
+    /// `Sending` for the exact `binding` and `expected_request_id`.
+    /// Never hold `prompt_queues` across blocking driver I/O.
+    pub(crate) fn acp_sending_head_matches(
+        &self,
+        session_id: &str,
+        binding: &AdapterIdentityBinding,
+        expected_request_id: &str,
+    ) -> bool {
+        let Some(native_id) = binding.vendor_session_id.as_deref() else {
+            return false;
+        };
+        let Ok(queues) = self.prompt_queues.lock() else {
+            return false;
+        };
+        if !queues.queue_available() {
+            return false;
+        }
+        let Some(head) = queues.queues.get(session_id).and_then(|queue| {
+            queue
+                .iter()
+                .find(|item| item.acp_same_conversation(session_id, native_id))
+        }) else {
+            return false;
+        };
+        !head.retired_acp
+            && head
+                .acp_binding
+                .as_ref()
+                .is_some_and(|pin| pin.matches(binding))
+            && head.delivery_state == QueuedDeliveryState::Sending
+            && head.acp_request_id.as_deref() == Some(expected_request_id)
     }
 
     /// Export whether the native worker must leave the queue alone. The ACP worker owns

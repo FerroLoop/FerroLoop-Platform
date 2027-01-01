@@ -178,6 +178,48 @@ pub trait TurnReconciliation: Adapter {
     fn reconcile(&self, request: TurnRequest<'_>, timeout: Duration) -> TurnDeliveryOutcome;
 }
 
+/// Identifies the exact active turn or in-flight prompt attempt eligible for cancellation on
+/// a bound session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActiveInterruptTarget {
+    /// Confirmed server-assigned native turn ID, optionally pinned to the unique prompt
+    /// `request_id` of that exact attempt.
+    VendorTurnId {
+        turn_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+    },
+    /// Confirmed on-wire in-flight prompt attempt before any server-assigned turn ID has
+    /// been observed on that exact attempt.
+    InFlightRequestId(String),
+}
+
+impl ActiveInterruptTarget {
+    pub fn vendor_turn_id(&self) -> Option<&str> {
+        match self {
+            Self::VendorTurnId { turn_id, .. } => Some(turn_id.as_str()),
+            Self::InFlightRequestId(_) => None,
+        }
+    }
+
+    pub fn request_id(&self) -> Option<&str> {
+        match self {
+            Self::VendorTurnId { request_id, .. } => request_id.as_deref(),
+            Self::InFlightRequestId(request_id) => Some(request_id.as_str()),
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::VendorTurnId {
+                turn_id,
+                request_id,
+            } => valid_id(turn_id) && request_id.as_deref().is_none_or(valid_id),
+            Self::InFlightRequestId(request_id) => valid_id(request_id),
+        }
+    }
+}
+
 /// Interrupt only the specified active native turn. Reject a stale or missing
 /// turn ID before sending any input.
 pub trait TurnInterrupt: Adapter {
@@ -187,6 +229,40 @@ pub trait TurnInterrupt: Adapter {
         turn_id: &str,
         timeout: Duration,
     ) -> TurnDeliveryOutcome;
+
+    /// Interrupt an observed active turn or confirmed in-flight prompt attempt.
+    ///
+    /// Drivers that do not override this method only support unpinned
+    /// [`ActiveInterruptTarget::VendorTurnId`] (`request_id: None`); request-pinned targets
+    /// (`request_id: Some(_)`) and [`ActiveInterruptTarget::InFlightRequestId`] are rejected
+    /// without sending any transport input.
+    fn interrupt_target(
+        &self,
+        binding: &AdapterIdentityBinding,
+        target: &ActiveInterruptTarget,
+        timeout: Duration,
+    ) -> TurnDeliveryOutcome {
+        if !target.is_valid() {
+            return TurnDeliveryOutcome::Rejected {
+                reason: "invalid interrupt target identity".to_owned(),
+            };
+        }
+        match target {
+            ActiveInterruptTarget::VendorTurnId {
+                turn_id,
+                request_id: None,
+            } => self.interrupt(binding, turn_id, timeout),
+            ActiveInterruptTarget::VendorTurnId {
+                request_id: Some(_),
+                ..
+            } => TurnDeliveryOutcome::Rejected {
+                reason: "driver does not support request-pinned turn cancellation".to_owned(),
+            },
+            ActiveInterruptTarget::InFlightRequestId(_) => TurnDeliveryOutcome::Rejected {
+                reason: "driver requires an observed active native turn_id to interrupt".to_owned(),
+            },
+        }
+    }
 }
 
 /// A request observed on the bound session. Its vendor request ID is scoped to

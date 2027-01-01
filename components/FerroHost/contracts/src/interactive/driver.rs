@@ -11,8 +11,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::interactive::{
-    PermissionRequest, PermissionResponder, SessionObserver, TurnDelivery, TurnInterrupt,
-    TurnReconciliation,
+    ActiveInterruptTarget, PermissionRequest, PermissionResponder, SessionObserver, TurnDelivery,
+    TurnInterrupt, TurnReconciliation,
 };
 use crate::{Adapter, AdapterIdentityBinding, AttachOrResumeRequest, Posture, VendorAdapterError};
 
@@ -176,6 +176,16 @@ pub trait InteractiveSessionDriver:
     fn vendor_session_id(&self) -> String;
 
     fn active_turn_id(&self) -> Option<String>;
+
+    /// Non-blocking snapshot of the exact active turn or confirmed in-flight prompt attempt
+    /// currently eligible for cancellation, if any.
+    fn active_interrupt_target(&self) -> Option<ActiveInterruptTarget> {
+        self.active_turn_id()
+            .map(|turn_id| ActiveInterruptTarget::VendorTurnId {
+                turn_id,
+                request_id: None,
+            })
+    }
 
     fn config(&self) -> InteractiveSessionConfig;
 

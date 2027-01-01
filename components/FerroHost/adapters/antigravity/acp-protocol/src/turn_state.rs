@@ -530,6 +530,17 @@ impl AcpTurnTracker {
 
     /// Reduce one live `session/update` notification for the bound session.
     pub fn on_session_update(&mut self, update: &AcpSessionUpdate) -> Result<(), AcpProtocolError> {
+        self.on_session_update_with_attribution(update, true)
+    }
+
+    /// Reduce one live `session/update` notification for the bound session, optionally quarantining
+    /// untagged updates (`client_request_id == None`) when the active prompt has not yet written
+    /// its first byte to the transport.
+    pub fn on_session_update_with_attribution(
+        &mut self,
+        update: &AcpSessionUpdate,
+        allow_untagged_active_attribution: bool,
+    ) -> Result<(), AcpProtocolError> {
         if update.session_id != self.session_id {
             return Err(AcpProtocolError::InvalidSessionId(
                 "session/update does not match bound ACP session".to_owned(),
@@ -608,6 +619,12 @@ impl AcpTurnTracker {
                                 active.observed_turn_id = Some(msg_id.to_owned());
                             }
                         }
+                    }
+                    None if !allow_untagged_active_attribution => {
+                        // Untagged update arrived demonstrably before the first byte of the active
+                        // prompt was written to the transport: quarantine its `messageId` as prior
+                        // history so it can never hijack `observed_turn_id`.
+                        record_as_prior = true;
                     }
                     None => {
                         // Untagged chunk: freshness cannot be proved against evicted prior
