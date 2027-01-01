@@ -1227,10 +1227,11 @@ fn remove_route_protocol_fields(entry: &mut Value, versioned: bool) {
 /// original decoder. Validate identities before removing a row so quarantine cannot
 /// hide a duplicate alias or a mismatched embedded identity. On failure,
 /// return only the normalized reservations observed in the rejected snapshot.
-fn extract_unsupported_route_protocols(
+pub(crate) fn extract_unsupported_route_protocols(
     value: &mut Value,
     versioned: bool,
     read_projection: bool,
+    mut observe_blocked: impl FnMut(&Value),
 ) -> Result<BTreeSet<String>, BTreeSet<String>> {
     let wrapped = versioned
         || value
@@ -1269,9 +1270,16 @@ fn extract_unsupported_route_protocols(
             } else {
                 valid_quarantine = false;
             }
-            if versioned {
+            observe_blocked(route);
+            if versioned || wrapped || entry.get("route").is_some() {
                 remove_route_protocol_fields(entry, versioned);
-                valid_quarantine &= persisted::validate_quarantined_entry(entry).is_some();
+                valid_quarantine &= if versioned {
+                    persisted::validate_quarantined_entry(entry).is_some()
+                } else {
+                    entry.as_object().is_some_and(writer_entry_fields_known)
+                        && RouteEntryInput::<Value>::deserialize(&*entry)
+                            .is_ok_and(|metadata| metadata.route.is_object())
+                };
             }
         } else if read_projection && !managed {
             // Exact Native labels are redundant in a passive projection. Do
@@ -2997,13 +3005,10 @@ impl RouteTable {
 
     /// Select a checked read-only snapshot for delivery. A known route can still be
     /// used when a different persona's protocol is unavailable in this version.
-    pub(crate) fn load_for_dispatch(custom_path: Option<&Path>) -> io::Result<Self> {
+    pub fn load_for_dispatch(custom_path: Option<&Path>) -> io::Result<Self> {
         #[cfg(test)]
         refuse_default_route_path(custom_path, "load_for_dispatch");
-        Self::load_checked_snapshot(custom_path, |path| {
-            Self::read_checked_file(path, None, true, |_| ())
-                .map(|snapshot| snapshot.map(|(table, ())| table))
-        })
+        Self::load_checked_snapshot(custom_path, Self::read_dispatch_file)
     }
 
     fn load_checked_snapshot(
@@ -3044,16 +3049,29 @@ impl RouteTable {
         let legacy = Self::durable_fallback_path(&primary);
         #[cfg(test)]
         let legacy = legacy_override.map(Path::to_path_buf).or(legacy);
-        Self::lock_authoritative_snapshot(&primary, legacy.as_deref(), deadline)
+        Self::lock_dispatch_snapshot(&primary, legacy.as_deref(), deadline)
     }
 
     /// Hold the route writer locks that protect the selected snapshot.
+    /// A writer must validate every stored route, including its protocol.
     pub fn lock_authoritative_snapshot(
         primary: &Path,
         legacy: Option<&Path>,
         deadline: Instant,
     ) -> io::Result<(LockedRouteSnapshot, Self)> {
-        Self::lock_deferred_route_files(primary, legacy, |path| {
+        Self::lock_deferred_route_files(primary, legacy, Self::read_writer_file, |path| {
+            Self::lock_registration_file_until(path, deadline)
+        })
+    }
+
+    /// Hold the route writer locks through verification or admission of a known route.
+    /// The snapshot reserves unsupported entries and cannot be used to publish a change.
+    pub fn lock_dispatch_snapshot(
+        primary: &Path,
+        legacy: Option<&Path>,
+        deadline: Instant,
+    ) -> io::Result<(LockedRouteSnapshot, Self)> {
+        Self::lock_deferred_route_files(primary, legacy, Self::read_dispatch_file, |path| {
             Self::lock_registration_file_until(path, deadline)
         })
     }
@@ -3061,13 +3079,14 @@ impl RouteTable {
     fn lock_deferred_route_files(
         primary: &Path,
         legacy: Option<&Path>,
+        read: impl Fn(&Path) -> io::Result<Option<Self>>,
         mut lock: impl FnMut(&Path) -> io::Result<fs::File>,
     ) -> io::Result<(LockedRouteSnapshot, Self)> {
         let mut guards = LockedRouteSnapshot {
             _primary: lock(primary)?,
             _legacy: None,
         };
-        if let Some(table) = Self::read_writer_file(primary)? {
+        if let Some(table) = read(primary)? {
             return Ok((guards, table));
         }
         let Some(legacy) = legacy.filter(|path| *path != primary) else {
@@ -3083,15 +3102,22 @@ impl RouteTable {
                 _primary: lock(primary)?,
                 _legacy: Some(legacy_guard),
             };
-            if let Some(table) = Self::read_writer_file(primary)? {
+            if let Some(table) = read(primary)? {
                 guards._legacy = None;
                 return Ok((guards, table));
             }
         } else {
             guards._legacy = Some(lock(legacy)?);
         }
-        let table = Self::read_writer_file(legacy)?.unwrap_or_default();
+        let table = read(legacy)?.unwrap_or_default();
         Ok((guards, table))
+    }
+
+    /// Read this file for dispatch. Unsupported protocols reserve only their identities.
+    /// Missing files never select a fallback here.
+    pub fn read_dispatch_file(path: &Path) -> io::Result<Option<Self>> {
+        Self::read_checked_file(path, None, true, |_| ())
+            .map(|snapshot| snapshot.map(|(table, ())| table))
     }
 
     /// Read exactly this snapshot. Missing files never select a fallback here.
@@ -3170,6 +3196,7 @@ impl RouteTable {
                     &mut value,
                     versioned,
                     allow_unsupported_protocols,
+                    |_| (),
                 )
                 .ok()?;
                 if !allow_unsupported_protocols && !protocol_blocked.is_empty() {
@@ -3633,7 +3660,7 @@ impl RouteTable {
             Err(_) => return Err(()),
         };
         let (table, protocol_blocked) =
-            match extract_unsupported_route_protocols(&mut value, versioned, true) {
+            match extract_unsupported_route_protocols(&mut value, versioned, true, |_| ()) {
                 Ok(blocked) if versioned => {
                     (persisted::decode_versioned_route_snapshot(value), blocked)
                 }
@@ -4722,6 +4749,17 @@ impl RouteTable {
     /// A persisted binding for this persona is reserved by an unsupported protocol.
     pub fn is_protocol_blocked(&self, persona: &str) -> bool {
         normalize_persona(persona).is_some_and(|persona| self.protocol_blocked.contains(&persona))
+    }
+
+    /// Whether a checked read-only projection contains any protocol reservations.
+    pub fn has_protocol_blocks(&self) -> bool {
+        !self.protocol_blocked.is_empty()
+    }
+
+    pub(crate) fn with_protocol_blocks(mut self, blocked: BTreeSet<String>) -> Self {
+        self.protocol_blocked = blocked;
+        self.remove_protocol_blocked_routes();
+        self
     }
 
     pub(crate) fn refresh_protocol_blocks(&mut self, authoritative: &Self) {
@@ -7443,6 +7481,61 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn r1_protocol_quarantine_cannot_hide_malformed_legacy_row_metadata() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("routes.json");
+        let time = At::from_unix_millis(1);
+        let entries = serde_json::json!({
+            "ada": {"persona": "ada", "updated_at": time, "route": {
+                "kind": "claude", "pid": 0, "session_id": "blocked", "socket_path": "",
+                "session_protocol": "future_v2"
+            }},
+            "bea": {"persona": "bea", "updated_at": time, "route": {
+                "kind": "codex", "thread_id": "healthy"
+            }}
+        });
+        for wrapped in [false, true] {
+            for invalid in [
+                "unknown_field",
+                "updated_at",
+                "pid_start_time",
+                "route_shape",
+            ] {
+                let mut entries = entries.clone();
+                match invalid {
+                    "unknown_field" => entries["ada"]["unknown_field"] = serde_json::json!(null),
+                    "updated_at" => {
+                        entries["ada"].as_object_mut().unwrap().remove("updated_at");
+                    }
+                    "pid_start_time" => entries["ada"]["pid_start_time"] = serde_json::json!("bad"),
+                    // An outer protocol claim cannot shelter a nonobject typed route.
+                    _ => {
+                        entries["ada"]["session_protocol"] = serde_json::json!("future_v2");
+                        entries["ada"]["route"] = serde_json::json!(17);
+                    }
+                }
+                let snapshot = if wrapped {
+                    serde_json::json!({"entries": entries})
+                } else {
+                    entries
+                };
+                let bytes = serde_json::to_vec(&snapshot).unwrap();
+                fs::write(&path, &bytes).unwrap();
+                let error = RouteTable::load_for_dispatch(Some(&path)).unwrap_err();
+                assert_eq!(
+                    error.kind(),
+                    io::ErrorKind::InvalidData,
+                    "{wrapped}: {invalid}"
+                );
+                let diagnostic = RouteTable::load(Some(&path));
+                assert!(diagnostic.is_protocol_blocked("ada"));
+                assert!(diagnostic.get("bea").is_none());
+                assert_eq!(fs::read(&path).unwrap(), bytes);
+            }
+        }
+    }
+
+    #[test]
     fn unsupported_route_protocol_preserves_unrelated_routes_and_fences_legacy_and_discovery() {
         let tmp = TempDir::new().unwrap();
         let primary = tmp.path().join("routes.json");
@@ -8227,8 +8320,11 @@ mod tests {
             .unwrap();
             let mut hub_legacy = Some(RouteTable::lock_registration_file(&legacy).unwrap());
 
-            let (guards, table) =
-                RouteTable::lock_deferred_route_files(&primary, Some(&legacy), |path| {
+            let (guards, table) = RouteTable::lock_deferred_route_files(
+                &primary,
+                Some(&legacy),
+                RouteTable::read_writer_file,
+                |path| {
                     if path == legacy.as_path() {
                         // Reproduce Hub holding the first sorted lock. Wire must
                         // yield primary before it can wait for the held legacy lock.
@@ -8249,8 +8345,9 @@ mod tests {
                         drop(hub_legacy.take().unwrap());
                     }
                     RouteTable::lock_registration_file(path)
-                })
-                .unwrap();
+                },
+            )
+            .unwrap();
 
             assert!(hub_legacy.is_none());
             let expected = if publish_primary { "primary" } else { "legacy" };

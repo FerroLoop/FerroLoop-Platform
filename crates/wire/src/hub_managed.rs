@@ -9,13 +9,12 @@ use std::time::{Duration, Instant};
 
 use ferrohost_codex_route_evidence as codex_route;
 use fl_core::SessionProtocolKind;
-use fl_core::state::{
-    StateConcern, StatePayload, StateScope, hosted_respawn_state_slug, validate_slug,
-};
+use fl_core::state::{StateConcern, StatePayload, StateScope, hosted_respawn_state_slug};
 use fl_core::store::{StateStore, StoreError};
+use fl_core::vendor::VendorRegistry;
 
 use crate::identity::{
-    PERSONA_DERIVED_VENDORS, VendorRoute, canonical_vendor_id, normalize_persona,
+    PERSONA_DERIVED_VENDORS, VendorRoute, normalize_persona, parse_hosted_identity,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use socket2::{Domain, SockAddr, Socket, Type};
@@ -224,41 +223,72 @@ pub fn native_route_reserved(
     let Some(persona) = normalize_persona(persona) else {
         return Ok(false);
     };
-    let selected_vendor = route.canonical_vendor();
-    let other_vendors = PERSONA_DERIVED_VENDORS
-        .into_iter()
-        .filter(|vendor| *vendor != selected_vendor && *vendor == canonical_vendor_id(vendor));
-    for vendor in std::iter::once(selected_vendor).chain(other_vendors) {
-        // A long persona or a generic CLI vendor can yield a key no state row can use.
-        let Ok(slug) = validate_slug(&format!("hosted-session-{vendor}-{persona}")) else {
-            continue;
-        };
-        let Some(row) =
-            store.get_state_by_key(&StateScope::Workspace, StateConcern::Runtime, &slug)?
-        else {
+    for row in store.list_state(Some(&StateScope::Workspace), Some(StateConcern::Runtime))? {
+        let Some(stem) = row.slug.strip_prefix(HOSTED_SESSION_SLUG_PREFIX) else {
             continue;
         };
         let StatePayload::Runtime(runtime) = row.payload else {
             continue;
         };
         let value = runtime.value;
-        if value["session_id"].as_str() != Some(&format!("{vendor}:{persona}"))
-            || value["status"].as_str() == Some("decommissioned")
-        {
+        if value["status"].as_str() == Some(STATUS_DECOMMISSIONED) {
             continue;
         }
-        // A missing field is a legacy Native record. Every present value other than
-        // the exact supported labels reserves the persona even from a cached Hub route.
-        let Some(protocol) = value.get("session_protocol") else {
-            continue;
+        // Missing is legacy Native. Present null or malformed labels still reserve the seat.
+        let reserved = match value.get("session_protocol") {
+            None => false,
+            Some(protocol) => match protocol.as_str() {
+                Some("native") => false,
+                Some("acp_v1_stdio") => !route.is_hub_managed(),
+                _ => true,
+            },
         };
-        match protocol.as_str() {
-            Some("native") => {}
-            Some("acp_v1_stdio") if route.is_hub_managed() => {}
-            _ => return Ok(true),
+        if reserved && hosted_row_matches_persona(stem, &value, &persona, route.canonical_vendor())
+        {
+            return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn hosted_row_matches_persona(
+    stem: &str,
+    value: &serde_json::Value,
+    requested: &str,
+    selected_vendor: &str,
+) -> bool {
+    let persona = value["persona"].as_str();
+    let session = value["session_id"].as_str();
+    if persona.is_some() || session.is_some() {
+        return persona.and_then(normalize_persona).as_deref() == Some(requested)
+            || session.is_some_and(|id| {
+                if let Some((_, suffix)) = id.rsplit_once(':') {
+                    normalize_persona(suffix).as_deref() == Some(requested)
+                } else {
+                    parse_hosted_identity(id).is_ok_and(|(_, persona)| persona == requested)
+                }
+            });
+    }
+
+    // Shorter vendor prefixes must not mistake a hyphenated vendor for part of the persona.
+    let registry = VendorRegistry::global().list();
+    value["vendor"]
+        .as_str()
+        .into_iter()
+        .chain(std::iter::once(selected_vendor))
+        .chain(PERSONA_DERIVED_VENDORS)
+        .chain(registry.iter().map(|vendor| vendor.id.as_str()))
+        .filter_map(|vendor| {
+            let vendor = vendor.trim();
+            let (prefix, suffix) = stem.split_at_checked(vendor.len())?;
+            let suffix = suffix.strip_prefix('-')?;
+            (!vendor.is_empty() && prefix.eq_ignore_ascii_case(vendor))
+                .then_some((vendor.len(), suffix))
+        })
+        .max_by_key(|(prefix_len, _)| *prefix_len)
+        .and_then(|(_, suffix)| normalize_persona(suffix))
+        .as_deref()
+        == Some(requested)
 }
 
 pub(crate) type NativeRouteReservation<'a> =
@@ -553,6 +583,104 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn r1_protocol_reservation_matches_cross_vendor_aliases_and_longest_slug_prefix() {
+        use serde_json::json;
+
+        let native = VendorRoute::HostCli {
+            vendor: "CuStOm".into(),
+            session_id: "control".into(),
+            cwd: None,
+            tmux_target: None,
+            tmux_pane: None,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let managed = VendorRoute::HubManaged {
+            vendor: "antigravity".into(),
+            hosted_id: "antigravity:ada".into(),
+            session_protocol: SessionProtocolKind::AcpV1Stdio,
+            hub_socket_path: tmp.path().join("queue.sock"),
+            native_session_id: "acp-thread".into(),
+            generation: 1,
+        };
+        for (slug, field, wrong_persona) in [
+            (
+                "openai-api-ada",
+                json!({"session_id": " OPENAI-API:AdA "}),
+                "api-ada",
+            ),
+            (
+                "custom-tools-ada",
+                json!({"persona": " Ada ", "session_id": null}),
+                "tools-ada",
+            ),
+            (
+                "custom-tools-ada",
+                json!({"session_id": " Custom-Tools:AdA "}),
+                "tools-ada",
+            ),
+            (
+                "custom-tools-ada",
+                json!({"vendor": "CUSTOM-TOOLS", "persona": 17}),
+                "tools-ada",
+            ),
+            ("openai-api-ada", json!({"session_id": null}), "api-ada"),
+            ("claude-ada", json!({"session_id": "AdA.Claude"}), "bea"),
+        ] {
+            for (protocol, native_blocked, managed_blocked) in [
+                ("future_v2", true, true),
+                ("acp_v1_stdio", true, false),
+                ("native", false, false),
+            ] {
+                let store = MemStore::default();
+                let mut value = field.clone();
+                value["session_protocol"] = json!(protocol);
+                value["status"] = json!("stopped");
+                store
+                    .upsert_state(UpsertStateArgs {
+                        scope: StateScope::Workspace,
+                        slug: format!("hosted-session-{slug}"),
+                        sensitivity: SensitivityPatch::Inherit,
+                        payload: StatePayload::Runtime(RuntimeEntry {
+                            value,
+                            merge_mode: MergeMode::LastWriter,
+                        }),
+                        at: At::from_unix_millis(1),
+                        by: "fixture".into(),
+                    })
+                    .unwrap();
+                assert_eq!(
+                    native_route_reserved(&store, " ADA ", &native).unwrap(),
+                    native_blocked,
+                    "{slug} {field} {protocol}"
+                );
+                assert_eq!(
+                    native_route_reserved(&store, "ada", &managed).unwrap(),
+                    managed_blocked
+                );
+                assert!(!native_route_reserved(&store, wrong_persona, &native).unwrap());
+            }
+        }
+
+        // A real stored persona wins over a coincidental slug suffix.
+        let store = MemStore::default();
+        store
+            .upsert_state(UpsertStateArgs {
+                scope: StateScope::Workspace,
+                slug: "hosted-session-custom-ada".into(),
+                sensitivity: SensitivityPatch::Inherit,
+                payload: StatePayload::Runtime(RuntimeEntry {
+                    value: json!({"persona": "bea", "session_protocol": "future_v2"}),
+                    merge_mode: MergeMode::LastWriter,
+                }),
+                at: At::from_unix_millis(1),
+                by: "fixture".into(),
+            })
+            .unwrap();
+        assert!(!native_route_reserved(&store, "ada", &native).unwrap());
+        assert!(native_route_reserved(&store, "bea", &native).unwrap());
     }
 
     #[test]

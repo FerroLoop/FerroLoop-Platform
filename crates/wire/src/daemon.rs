@@ -2345,6 +2345,16 @@ where
                         .get(recipient)
                         .filter(|entry| entry.explicit)
                         .cloned();
+                    let explicit_entry = explicit_entry.filter(|entry| {
+                        matches!(
+                            (self.native_route_reserved)(
+                                self.store.as_ref(),
+                                recipient,
+                                &entry.route
+                            ),
+                            Ok(false)
+                        )
+                    });
                     let dead_explicit = explicit_entry.is_some_and(|entry| {
                         crate::identity::explicit_route_entry_is_dead(
                             &entry,
@@ -2407,12 +2417,22 @@ where
         };
         // Hub can publish a rebind between dispatches. Reflect the checked file
         // in this response without mutating routes or waking delivery workers.
-        if let Ok(latest) = RouteTable::load_for_dispatch(self.config.routes_path.as_deref()) {
-            live.refresh_protocol_blocks(&latest);
-            live.apply_persisted_delta(&previous_disk, &latest, |name| {
-                (self.hosted_codex_lookup)(self.store.as_ref(), name)
-            });
+        let path = self.config.routes_path.as_deref();
+        match RouteTable::load_for_dispatch(path) {
+            Ok(latest) => {
+                live.refresh_protocol_blocks(&latest);
+                live.apply_persisted_delta(&previous_disk, &latest, |name| {
+                    (self.hosted_codex_lookup)(self.store.as_ref(), name)
+                });
+            }
+            Err(_) => live.refresh_protocol_blocks(&RouteTable::load(path)),
         }
+        live.entries.retain(|name, entry| {
+            matches!(
+                (self.native_route_reserved)(self.store.as_ref(), name, &entry.route),
+                Ok(false)
+            )
+        });
         live
     }
 
@@ -2570,6 +2590,16 @@ where
             Instant::now() + REGISTER_ROUTE_DEADLINE,
         )
         .ok()?;
+        if !matches!(
+            (self.native_route_reserved)(
+                self.store.as_ref(),
+                &receipt.recipient_name,
+                &retry.route.route
+            ),
+            Ok(false)
+        ) {
+            return None;
+        }
         let live = self.apply_route_snapshot(latest);
         live.get(&receipt.recipient_name)
             .is_some_and(|live| retry.route.same_registration_identity(live))
@@ -5661,6 +5691,17 @@ where
             crate::identity::host_probes_allowed(self.config.home_override.as_deref());
         let deadline = Instant::now() + REGISTER_ROUTE_DEADLINE;
         for attempt in 0..MAX_REGISTER_ROUTE_ATTEMPTS {
+            let routes_path = self.config.routes_path.as_deref();
+            if RouteTable::load(routes_path).is_protocol_blocked(&norm)
+                || !matches!(
+                    (self.native_route_reserved)(self.store.as_ref(), &norm, &route),
+                    Ok(false)
+                )
+            {
+                return LocalResponse::Error {
+                    message: format!("route for `{norm}` is reserved by the Hub"),
+                };
+            }
             let current_incumbent = lock(&self.routes).get(&norm).cloned();
             let mut current_dead = None;
             if explicit
@@ -5675,7 +5716,12 @@ where
                     hosted_id.as_deref(),
                     hydration_generation.as_deref(),
                 );
-                if conflict.is_some() || inc.route.route_pid().is_some() {
+                if (conflict.is_some() || inc.route.route_pid().is_some())
+                    && matches!(
+                        (self.native_route_reserved)(self.store.as_ref(), &norm, &inc.route),
+                        Ok(false)
+                    )
+                {
                     // Run liveness / host probes completely outside all daemon locks.
                     current_dead = Some(crate::identity::explicit_route_entry_is_dead(
                         inc,
@@ -9496,6 +9542,152 @@ mod tests {
         let store = RedbStore::open(&tmp.path().join("fault.redb")).unwrap();
         let inner = fault_rig_with_store(&tmp, store);
         (tmp, inner)
+    }
+
+    #[test]
+    fn r1_protocol_status_omits_disk_and_workspace_reservations() {
+        let (tmp, mut inner) = fault_rig();
+        Arc::get_mut(&mut inner).unwrap().native_route_reserved =
+            |store, name, route| native_route_reserved(&store.inner, name, route);
+        let mut table = RouteTable::default();
+        for name in ["ada", "held", "bea"] {
+            table.upsert_explicit(
+                name,
+                VendorRoute::Webhook {
+                    socket_path: tmp.path().join(format!("{name}.sock")),
+                },
+                now_at(),
+            );
+        }
+        let primary = inner.config.routes_path.as_deref().unwrap();
+        table.save(Some(primary)).unwrap();
+        inner.refresh_routes_and_wake_hosted().unwrap();
+        let mut malformed = serde_json::to_value(&table).unwrap();
+        malformed["entries"]["ada"]["route"]["session_protocol"] = serde_json::json!("future_v2");
+        malformed["entries"]["bea"]["route"]["invalid_field"] = serde_json::json!(42);
+        let bytes = serde_json::to_vec(&malformed).unwrap();
+        fs::write(primary, &bytes).unwrap();
+        assert!(RouteTable::load_for_dispatch(Some(primary)).is_err());
+        put_recovery_runtime(
+            &inner,
+            "codex",
+            serde_json::json!({
+                "persona": "held", "status": "stopped", "session_protocol": "future_v2"
+            }),
+        );
+
+        let (LocalResponse::Status(status), _) = inner.handle_local_request(LocalRequest::Status {
+            include_codex_queues: true,
+        }) else {
+            panic!("expected status")
+        };
+        assert_eq!(
+            status
+                .routes
+                .iter()
+                .map(|entry| entry.persona.as_str())
+                .collect::<Vec<_>>(),
+            ["bea"]
+        );
+        assert_eq!(fs::read(primary).unwrap(), bytes);
+    }
+
+    #[test]
+    fn r1_protocol_queue_guard_allows_healthy_sibling_and_rechecks_target_reservation() {
+        let (tmp, mut inner) = fault_rig();
+        Arc::get_mut(&mut inner).unwrap().native_route_reserved =
+            |store, name, route| native_route_reserved(&store.inner, name, route);
+        let primary = inner.config.routes_path.as_deref().unwrap();
+        let mut table = RouteTable::default();
+        for name in ["ada", "held"] {
+            table.upsert_explicit(
+                name,
+                VendorRoute::Webhook {
+                    socket_path: tmp.path().join(format!("{name}.sock")),
+                },
+                now_at(),
+            );
+        }
+        table.save(Some(primary)).unwrap();
+        inner.refresh_routes_and_wake_hosted().unwrap();
+        let (_message, receipts) = inner.store.send_wire(mail("held", "deferred")).unwrap();
+        let head = receipts[0].clone();
+        let route = lock(&inner.routes).get("held").unwrap().clone();
+        let retry = QueueGuardRetry {
+            head: head.clone(),
+            route: route.clone(),
+            runtime: None,
+        };
+        let mut snapshot = serde_json::to_value(&table).unwrap();
+        snapshot["entries"]["ada"]["route"]["session_protocol"] = serde_json::json!("future_v2");
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        fs::write(primary, &bytes).unwrap();
+        let _order = lock(&inner.enqueue_gate);
+        let try_lock = || inner.lock_queue_guard_retry_route(&retry, &head, Some(&route), false);
+        assert!(try_lock().is_some(), "the healthy seat is still admissible");
+        assert!(!lock(&inner.routes).entries.contains_key("ada"));
+        put_recovery_runtime(
+            &inner,
+            "codex",
+            serde_json::json!({
+                "persona": "held", "status": "stopped", "session_protocol": "future_v2"
+            }),
+        );
+        assert!(
+            try_lock().is_none(),
+            "the retry must recheck the exact target"
+        );
+        assert_eq!(fs::read(primary).unwrap(), bytes);
+    }
+
+    #[test]
+    fn r1_protocol_registration_refuses_before_incumbent_probe_phase() {
+        for disk_blocked in [false, true] {
+            let (_tmp, mut inner) = fault_rig();
+            Arc::get_mut(&mut inner).unwrap().native_route_reserved =
+                |store, name, route| native_route_reserved(&store.inner, name, route);
+            let mut table = RouteTable::default();
+            table.upsert_explicit(
+                "held",
+                VendorRoute::codex("incumbent".into(), None),
+                now_at(),
+            );
+            let primary = inner.config.routes_path.as_deref().unwrap();
+            table.save(Some(primary)).unwrap();
+            inner.refresh_routes_and_wake_hosted().unwrap();
+            if disk_blocked {
+                let mut snapshot = serde_json::to_value(&table).unwrap();
+                snapshot["entries"]["held"]["route"]["session_protocol"] =
+                    serde_json::json!("future_v2");
+                fs::write(primary, snapshot.to_string()).unwrap();
+            } else {
+                put_recovery_runtime(
+                    &inner,
+                    "codex",
+                    serde_json::json!({
+                        "persona": "held", "status": "stopped", "session_protocol": "future_v2"
+                    }),
+                );
+            }
+            let original = fs::read(primary).unwrap();
+            *lock(&inner.registration_probe_hook) = Some(Box::new(|_| {
+                panic!("the registration crossed the unlocked probe phase");
+            }));
+            let (response, _) = inner.handle_local_request(LocalRequest::RegisterRoute {
+                persona: "held".into(),
+                route: VendorRoute::codex("incoming".into(), None),
+                explicit: true,
+                replace: true,
+                hosted_id: None,
+                hydration_generation: None,
+                hosted_session_verified: false,
+                unverified_process: false,
+            });
+            assert!(
+                matches!(response, LocalResponse::Error { message } if message.contains("reserved"))
+            );
+            assert_eq!(fs::read(primary).unwrap(), original);
+        }
     }
 
     #[test]

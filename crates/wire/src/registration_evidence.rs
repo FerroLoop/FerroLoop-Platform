@@ -2,32 +2,68 @@
 //!
 //! This deliberately does not use `RouteTable::load`: permissive legacy recovery and
 //! passive discovery cannot establish the provenance needed for terminal mutation.
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::identity::{
-    RouteEntry, RouteTable, normalize_persona, parse_hosted_identity, persisted,
-    route_entry_proven_live, validate_typed_route_entries,
+    RouteEntry, RouteTable, VendorRoute, extract_unsupported_route_protocols, normalize_persona,
+    parse_hosted_identity, persisted, route_entry_proven_live, validate_typed_route_entries,
 };
 
-fn strict_table(source: &Path) -> Result<RouteTable, &'static str> {
+const INVALID_SOURCE: &str = "invalid registration source; re-register and resubmit";
+const BLOCKED_REGISTRATION: &str = "registration uses an unsupported session protocol";
+
+struct RegistrationSource {
+    table: RouteTable,
+    blocked_native_ids: BTreeSet<String>,
+}
+
+fn strict_table(source: &Path) -> Result<RegistrationSource, &'static str> {
     let raw = std::fs::read(source)
         .map_err(|_| "registration source unavailable; re-register and resubmit")?;
-    let value = crate::unique_json::from_slice(&raw)
+    let mut value = crate::unique_json::from_slice(&raw)
         .map_err(|_| "invalid or ambiguous registration source; re-register and resubmit")?;
-    if persisted::is_versioned_route_snapshot(&value) {
-        return persisted::decode_versioned_route_snapshot(value)
-            .ok_or("invalid registration source; re-register and resubmit");
+    let versioned = persisted::is_versioned_route_snapshot(&value);
+    if !versioned {
+        let entries = value
+            .get("entries")
+            .and_then(Value::as_object)
+            .ok_or(INVALID_SOURCE)?;
+        validate_typed_route_entries(entries)?;
     }
-    let entries = value
-        .get("entries")
-        .and_then(Value::as_object)
-        .ok_or("invalid registration source; re-register and resubmit")?;
-    validate_typed_route_entries(entries)?;
-    serde_json::from_value(value)
-        .map_err(|_| "invalid registration source; re-register and resubmit")
+    // Keep the native ID for collision checks even though the route cannot
+    // participate in registration selection.
+    let mut blocked_native_ids = BTreeSet::new();
+    let blocked = extract_unsupported_route_protocols(&mut value, versioned, true, |route| {
+        if versioned {
+            if let Some(id) = route["native_id"].as_str() {
+                blocked_native_ids.insert(id.trim().to_owned());
+            }
+        } else if let Ok(route) = VendorRoute::deserialize(route)
+            && let Some((_, id)) = route.session_identity()
+        {
+            blocked_native_ids.insert(id.to_owned());
+        } else if route["kind"].as_str() == Some("hub_managed")
+            && let Some(id) = route["native_session_id"].as_str()
+        {
+            blocked_native_ids.insert(id.trim().to_owned());
+        }
+    })
+    .map_err(|_| INVALID_SOURCE)?;
+    let table = if versioned {
+        persisted::decode_versioned_route_snapshot(value).ok_or(INVALID_SOURCE)?
+    } else {
+        serde_json::from_value::<RouteTable>(value).map_err(|_| INVALID_SOURCE)?
+    }
+    .with_protocol_blocks(blocked);
+    Ok(RegistrationSource {
+        table,
+        blocked_native_ids,
+    })
 }
 
 /// A source failure is distinct from a source-backed identity refusal, so an
@@ -77,10 +113,21 @@ impl RegistrationBinding {
         policy: &crate::vendor_adapter::HostedPastePolicy,
     ) -> Result<Option<Self>, RegistrationError> {
         let adapter = policy.adapter();
-        let table = strict_table(&source).map_err(RegistrationError::Source)?;
+        let RegistrationSource {
+            table,
+            blocked_native_ids,
+        } = strict_table(&source).map_err(RegistrationError::Source)?;
         let intent = intent.trim();
         let canonical = parse_hosted_identity(intent).ok();
         let bare = normalize_persona(intent);
+        if blocked_native_ids.contains(intent)
+            || table.is_protocol_blocked(intent)
+            || canonical
+                .as_ref()
+                .is_some_and(|(_, persona)| table.is_protocol_blocked(persona))
+        {
+            return Err(BLOCKED_REGISTRATION.into());
+        }
         let mut found = Vec::new();
         for (key, entry) in &table.entries {
             let entry_persona = normalize_persona(&entry.persona);
@@ -159,7 +206,13 @@ impl RegistrationBinding {
         policy: &crate::vendor_adapter::HostedPastePolicy,
     ) -> Result<RouteEntry, RegistrationError> {
         let adapter = policy.adapter();
-        let table = strict_table(source).map_err(RegistrationError::Source)?;
+        let RegistrationSource {
+            table,
+            blocked_native_ids,
+        } = strict_table(source).map_err(RegistrationError::Source)?;
+        if table.is_protocol_blocked(persona) || blocked_native_ids.contains(native_id) {
+            return Err(BLOCKED_REGISTRATION.into());
+        }
         // Find every full-intent collision before checking vendor or invoking policy.
         let mut candidates = table.entries.into_iter().filter(|(key, entry)| {
             normalize_persona(key).as_deref() == Some(persona)
@@ -271,6 +324,78 @@ mod tests {
             "payload":{"pid":pid, "socket_path":socket_path, "key_path":key_path},
         });
         value
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn r1_protocol_quarantine_refuses_registration_and_native_id_collision() {
+        let (_dir, source, ada) = fixture();
+        let mut bea = ada.clone();
+        bea.persona = "bea".into();
+        bea.hosted_id = Some("claude:bea".into());
+        let VendorRoute::Claude { session_id, .. } = &mut bea.route else {
+            unreachable!()
+        };
+        *session_id = "b30e4502-e379-4d68-ad4e-a240bb24d0ac".into();
+        let bea_id = session_id.clone();
+        let (_, ada_id) = ada.route.session_identity().unwrap();
+        for versioned in [false, true] {
+            let mut blocked = if versioned {
+                envelope_entry(&ada)
+            } else {
+                serde_json::to_value(&ada).unwrap()
+            };
+            let healthy = if versioned {
+                envelope_entry(&bea)
+            } else {
+                serde_json::to_value(&bea).unwrap()
+            };
+            if versioned {
+                blocked["route"]["payload"]["session_protocol"] = serde_json::json!("future_v2");
+            } else {
+                blocked["route"]["session_protocol"] = serde_json::json!("future_v2");
+            }
+            let mut snapshot = serde_json::json!({"entries": {"ada": blocked, "bea": healthy}});
+            if versioned {
+                snapshot["route_format"] = serde_json::json!("ferrowire-route-envelope-v1");
+            }
+            std::fs::write(&source, snapshot.to_string()).unwrap();
+            for intent in ["ada", "claude:ada", ada_id] {
+                assert!(
+                    matches!(
+                        ClaudeRegistrationBinding::from_intent(source.clone(), intent),
+                        Err(RegistrationError::Refused(_))
+                    ),
+                    "{versioned} {intent}"
+                );
+            }
+            assert!(matches!(
+                ClaudeRegistrationBinding::acquire(source.clone(), ada_id, "ada"),
+                Err(RegistrationError::Refused(_))
+            ));
+            let healthy = ClaudeRegistrationBinding::from_intent(source.clone(), "claude:bea")
+                .unwrap()
+                .unwrap();
+            assert_eq!(healthy.native_session(), bea_id);
+            healthy.revalidate().unwrap();
+
+            let native_field = if versioned { "native_id" } else { "session_id" };
+            snapshot["entries"]["ada"]["route"][native_field] = serde_json::json!(bea_id);
+            std::fs::write(&source, snapshot.to_string()).unwrap();
+            for intent in ["bea", bea_id.as_str()] {
+                assert!(
+                    matches!(
+                        ClaudeRegistrationBinding::from_intent(source.clone(), intent),
+                        Err(RegistrationError::Refused(_))
+                    ),
+                    "{versioned} alias {intent}"
+                );
+            }
+            assert!(matches!(
+                healthy.revalidate(),
+                Err(RegistrationError::Refused(_))
+            ));
+        }
     }
 
     #[cfg(target_os = "linux")]
