@@ -687,6 +687,7 @@ fn stored_record(session_id: &str) -> HostedSessionRecord {
         acp_generation: None,
         acp_profile_fingerprint: None,
         acp_assignment: None,
+        acp_uncertain_permission_fences: Vec::new(),
         session_id: session_id.into(),
         persona: persona.into(),
         project: "FerroLoop".into(),

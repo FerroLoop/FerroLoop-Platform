@@ -967,23 +967,6 @@ fn persist_acp_model_with_authority(
     model_mutated: bool,
     by: &str,
 ) -> bool {
-    let Ok(store) = state.reopen_registry_store(authority) else {
-        return false;
-    };
-    let mut record = match crate::lifecycle::get_hosted_session_by_id(&*store, session_id) {
-        Ok(Some(record)) => record,
-        _ => return false,
-    };
-    if record.status != crate::lifecycle::STATUS_RUNNING
-        || !crate::lifecycle::is_live_hosted(&record)
-        || !crate::acp_sessions::record_matches_driver(&record, driver.as_ref())
-        || crate::lifecycle::ensure_acp_assignment(&*store, &record).is_err()
-        || !state
-            .acp_driver(session_id)
-            .is_some_and(|live| Arc::ptr_eq(&live, driver))
-    {
-        return false;
-    }
     let next_model = config
         .model
         .as_ref()
@@ -996,29 +979,27 @@ fn persist_acp_model_with_authority(
         .map(|axis| axis.current_value.trim())
         .filter(|value| !value.is_empty())
         .map(str::to_string);
-    let mut changed = false;
-    if let Some(model) = next_model
-        && record.model.as_deref() != Some(model.as_str())
-    {
-        record.model = Some(model);
-        changed = true;
-    }
-    if let Some(thinking) = next_thinking {
-        if record.thinking_level.as_deref() != Some(thinking.as_str()) {
-            record.thinking_level = Some(thinking);
-            changed = true;
-        }
-    } else if model_mutated && record.thinking_level.is_some() {
-        record.thinking_level = None;
-        changed = true;
-    }
-    if changed {
-        record.updated_at_ms = crate::stamp::now().unix_millis();
-        if crate::lifecycle::persist_hosted_session(&*store, &record, by).is_ok() {
-            state.discovery_snapshots.invalidate();
-        }
-    }
-    true
+    state
+        .mutate_live_acp_hosted_session_record(authority, session_id, driver, by, |record| {
+            let mut changed = false;
+            if let Some(model) = next_model.as_deref()
+                && record.model.as_deref() != Some(model)
+            {
+                record.model = Some(model.to_string());
+                changed = true;
+            }
+            if let Some(thinking) = next_thinking.as_deref() {
+                if record.thinking_level.as_deref() != Some(thinking) {
+                    record.thinking_level = Some(thinking.to_string());
+                    changed = true;
+                }
+            } else if model_mutated && record.thinking_level.is_some() {
+                record.thinking_level = None;
+                changed = true;
+            }
+            Ok((changed, ()))
+        })
+        .is_ok()
 }
 
 fn publish_config_updated<L: AcpDriverLookup + ?Sized>(

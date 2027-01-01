@@ -13,19 +13,57 @@ use fl_core::vendor_adapter::{
 use fl_core::{AcpOptInDecision, AcpProfileProofRecord, SessionProtocolKind, evaluate_acp_opt_in};
 
 use crate::HubState;
-use crate::lifecycle::{HostedSessionRecord, LifecycleError};
+use crate::lifecycle::{
+    AcpPermissionFenceKey, AcpUncertainPermissionFence, HostedSessionRecord, LifecycleError,
+    MAX_ACP_UNCERTAIN_PERMISSION_FENCES, sanitize_acp_permission_fence_detail,
+};
 
 pub(crate) const DRIVER_TIMEOUT: Duration = Duration::from_secs(20);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const EXIT_OBSERVATION_TIMEOUT: Duration = Duration::from_millis(250);
 
+/// Hub-owned live ACP driver map and per-session record-mutation locks.
+///
+/// # Strict Lock Ordering
+/// 1. Per-session `record_mutation_lock` (outermost — NEVER held across blocking `driver.*` I/O)
+/// 2. `fl-store` open / read / `persist_hosted_session` (strictly inside `record_mutation_lock`,
+///    dropped BEFORE acquiring `acp_sessions.drivers`, NEVER held across `driver.*` I/O)
+/// 3. `acp_sessions.drivers` (short critical section only — NEVER held across `driver.*` I/O
+///    or `fl-store` I/O)
 #[derive(Debug, Default)]
 pub(crate) struct AcpSessions {
     drivers: Mutex<BTreeMap<String, LiveDriver>>,
+    record_mutation_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     wire_socket: Mutex<Option<PathBuf>>,
     #[cfg(test)]
     pub(crate) registry: fl_core::vendor_adapter::InteractiveSessionRegistry,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // Variants consumed by Task 3 ACP permission-fence wiring.
+pub(crate) enum AcpFenceMutationError {
+    DriverUnavailable,
+    BindingMismatch,
+    CapacityExceeded,
+    DuplicateAttempt,
+    PersistFailed(String),
+}
+
+impl std::fmt::Display for AcpFenceMutationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DriverUnavailable => f.write_str("ACP driver is unavailable"),
+            Self::BindingMismatch => f.write_str("ACP session binding mismatch"),
+            Self::CapacityExceeded => {
+                f.write_str("ACP uncertain permission fence capacity exceeded")
+            }
+            Self::DuplicateAttempt => f.write_str("ACP permission fence attempt already latched"),
+            Self::PersistFailed(detail) => write!(f, "ACP record persistence failed: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for AcpFenceMutationError {}
 
 const MAX_RESOLVED_PERMISSIONS_HISTORY: usize = 256;
 
@@ -40,6 +78,7 @@ struct AnnouncedPermission {
 struct LiveDriver {
     driver: Arc<dyn InteractiveSessionDriver>,
     closing: bool,
+    uncertain_permission_fences: Vec<AcpUncertainPermissionFence>,
     announced_permissions: BTreeMap<String, AnnouncedPermission>,
     /// Exclusive per-`request_id` ownership for an active `driver.respond(...)` call.
     in_flight_permissions: BTreeMap<String, InteractivePendingPermission>,
@@ -55,10 +94,15 @@ struct LiveDriver {
 }
 
 impl LiveDriver {
-    fn new(driver: Arc<dyn InteractiveSessionDriver>, closing: bool) -> Self {
+    fn new(
+        driver: Arc<dyn InteractiveSessionDriver>,
+        closing: bool,
+        uncertain_permission_fences: Vec<AcpUncertainPermissionFence>,
+    ) -> Self {
         Self {
             driver,
             closing,
+            uncertain_permission_fences,
             announced_permissions: BTreeMap::new(),
             in_flight_permissions: BTreeMap::new(),
             resolved_permissions: VecDeque::new(),
@@ -468,6 +512,8 @@ pub(crate) mod test_hooks {
             const { RefCell::new(None) };
         static PRE_PERMISSION_LOOKUP_GATE: RefCell<Option<PauseGate>> =
             const { RefCell::new(None) };
+        static INSIDE_RECORD_MUTATION_GATE: RefCell<Option<PauseGate>> =
+            const { RefCell::new(None) };
     }
 
     pub(crate) struct PrePublishLockGateGuard(Option<PauseGate>);
@@ -542,6 +588,31 @@ pub(crate) mod test_hooks {
             let _ = release_rx.recv_timeout(Duration::from_secs(10));
         }
     }
+
+    pub(crate) struct InsideRecordMutationGateGuard(Option<PauseGate>);
+
+    impl Drop for InsideRecordMutationGateGuard {
+        fn drop(&mut self) {
+            INSIDE_RECORD_MUTATION_GATE.set(self.0.take());
+        }
+    }
+
+    pub(crate) fn arm_inside_record_mutation_gate(
+        entered_tx: Sender<()>,
+        release_rx: Receiver<()>,
+    ) -> InsideRecordMutationGateGuard {
+        InsideRecordMutationGateGuard(
+            INSIDE_RECORD_MUTATION_GATE.replace(Some((entered_tx, release_rx))),
+        )
+    }
+
+    pub(crate) fn maybe_pause_inside_record_mutation() {
+        let gate = INSIDE_RECORD_MUTATION_GATE.with(|slot| slot.borrow_mut().take());
+        if let Some((entered_tx, release_rx)) = gate {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        }
+    }
 }
 
 impl HubState {
@@ -611,12 +682,274 @@ impl HubState {
         crate::global_interactive_session_adapters()?.lookup(vendor)
     }
 
+    /// Return the per-session lock that serializes latest-record read/modify/write mutations to
+    /// `HostedSessionRecord` (config updates, permission fence latch/clear/detail refinement, and
+    /// lifecycle record transitions).
+    ///
+    /// # Strict Lock Ordering
+    /// 1. Per-session `record_mutation_lock` (outermost — NEVER held across blocking `driver.*` I/O)
+    /// 2. `fl-store` open / read / `persist_hosted_session` (dropped BEFORE acquiring `drivers`)
+    /// 3. `acp_sessions.drivers` (short critical section only — NEVER held across `driver.*` or `fl-store` I/O)
+    pub(crate) fn acp_record_mutation_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .acp_sessions
+            .record_mutation_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(
+            locks
+                .entry(session_id.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    /// Fast mirror check for whether the exact live `binding` has any uncertain ACP permission
+    /// fences latched.
+    #[allow(dead_code)] // Consumed by Task 3 ACP queue claim & pre-dispatch fencing.
+    pub(crate) fn has_acp_uncertain_permission_fence(
+        &self,
+        session_id: &str,
+        binding: &AdapterIdentityBinding,
+    ) -> bool {
+        self.acp_sessions
+            .drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(session_id)
+            .is_some_and(|entry| {
+                entry.driver.binding() == *binding
+                    && entry
+                        .uncertain_permission_fences
+                        .iter()
+                        .any(|fence| fence.key.matches_binding(binding))
+            })
+    }
+
+    /// Snapshot all uncertain ACP permission fences mirrored for the exact live `binding`.
+    #[allow(dead_code)] // Consumed by Task 3 ACP queue/sessions projections.
+    pub(crate) fn acp_uncertain_permission_fences_for_binding(
+        &self,
+        session_id: &str,
+        binding: &AdapterIdentityBinding,
+    ) -> Vec<AcpUncertainPermissionFence> {
+        self.acp_sessions
+            .drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(session_id)
+            .filter(|entry| entry.driver.binding() == *binding)
+            .map(|entry| {
+                entry
+                    .uncertain_permission_fences
+                    .iter()
+                    .filter(|fence| fence.key.matches_binding(binding))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Serialized latest-record read/modify/write helper for a live ACP `HostedSessionRecord`.
+    ///
+    /// Enforces lock ordering:
+    /// 1. `acp_record_mutation_lock(session_id)`
+    /// 2. `fl-store` open / reload / verify / `persist_hosted_session` (dropped before `drivers`)
+    /// 3. `acp_sessions.drivers` mirror sync (ONLY after durable persist succeeds)
+    pub(crate) fn mutate_live_acp_hosted_session_record<F, R>(
+        &self,
+        authority: &fl_store::registry_authority::RegistryAuthorityGuard,
+        session_id: &str,
+        driver: &Arc<dyn InteractiveSessionDriver>,
+        by: &str,
+        mutate: F,
+    ) -> Result<R, AcpFenceMutationError>
+    where
+        F: FnOnce(&mut HostedSessionRecord) -> Result<(bool, R), AcpFenceMutationError>,
+    {
+        let record_lock = self.acp_record_mutation_lock(session_id);
+        let _record_guard = record_lock.lock().unwrap_or_else(PoisonError::into_inner);
+
+        if !self
+            .acp_driver(session_id)
+            .is_some_and(|live| Arc::ptr_eq(&live, driver))
+        {
+            return Err(AcpFenceMutationError::DriverUnavailable);
+        }
+
+        #[cfg(test)]
+        test_hooks::maybe_pause_inside_record_mutation();
+
+        let (result, mutated, latest_fences) = {
+            let store = self
+                .reopen_registry_store(authority)
+                .map_err(|err| AcpFenceMutationError::PersistFailed(err.to_string()))?;
+            let mut record = crate::lifecycle::get_hosted_session_by_id(&*store, session_id)
+                .map_err(|err| AcpFenceMutationError::PersistFailed(err.to_string()))?
+                .ok_or(AcpFenceMutationError::DriverUnavailable)?;
+            if record.status != crate::lifecycle::STATUS_RUNNING
+                || !crate::lifecycle::is_live_hosted(&record)
+            {
+                return Err(AcpFenceMutationError::DriverUnavailable);
+            }
+            if !record_matches_driver(&record, driver.as_ref())
+                || crate::lifecycle::ensure_acp_assignment(&*store, &record).is_err()
+            {
+                return Err(AcpFenceMutationError::BindingMismatch);
+            }
+
+            let (mutated, output) = mutate(&mut record)?;
+            if mutated {
+                record.updated_at_ms = crate::stamp::now().unix_millis();
+                crate::lifecycle::persist_hosted_session(&*store, &record, by)
+                    .map_err(|err| AcpFenceMutationError::PersistFailed(err.to_string()))?;
+            }
+            (output, mutated, record.acp_uncertain_permission_fences)
+        };
+
+        if mutated {
+            self.discovery_snapshots.invalidate();
+        }
+
+        let mut drivers = self
+            .acp_sessions
+            .drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = drivers.get_mut(session_id)
+            && Arc::ptr_eq(&entry.driver, driver)
+        {
+            entry.uncertain_permission_fences = latest_fences;
+        }
+        Ok(result)
+    }
+
+    /// Durably latch a write-ahead uncertain ACP permission fence for an exact `(session, turn,
+    /// permission, attempt)` key before writing to the vendor transport, synchronizing the live
+    /// driver mirror only after durable persistence succeeds.
+    #[allow(dead_code, clippy::too_many_arguments)] // Consumed by Task 3 permission respond wiring.
+    pub(crate) fn latch_acp_uncertain_permission_fence(
+        &self,
+        authority: &fl_store::registry_authority::RegistryAuthorityGuard,
+        session_id: &str,
+        driver: &Arc<dyn InteractiveSessionDriver>,
+        key: AcpPermissionFenceKey,
+        decision: &str,
+        detail: &str,
+        by: &str,
+    ) -> Result<AcpUncertainPermissionFence, AcpFenceMutationError> {
+        let binding = driver.binding();
+        if !key.matches_binding(&binding)
+            || key.turn_id.trim().is_empty()
+            || key.permission_id.trim().is_empty()
+            || key.attempt_id.trim().is_empty()
+        {
+            return Err(AcpFenceMutationError::BindingMismatch);
+        }
+        let decision = decision.trim().to_string();
+        let detail = sanitize_acp_permission_fence_detail(detail);
+        self.mutate_live_acp_hosted_session_record(authority, session_id, driver, by, |record| {
+            if !key.matches_record_session(record) {
+                return Err(AcpFenceMutationError::BindingMismatch);
+            }
+            if record
+                .acp_uncertain_permission_fences
+                .iter()
+                .any(|existing| existing.key == key)
+            {
+                return Err(AcpFenceMutationError::DuplicateAttempt);
+            }
+            if record.acp_uncertain_permission_fences.len() >= MAX_ACP_UNCERTAIN_PERMISSION_FENCES {
+                return Err(AcpFenceMutationError::CapacityExceeded);
+            }
+            let fence = AcpUncertainPermissionFence {
+                key,
+                decision,
+                detail,
+                latched_at_ms: crate::stamp::now().unix_millis(),
+            };
+            record.acp_uncertain_permission_fences.push(fence.clone());
+            Ok((true, fence))
+        })
+    }
+
+    /// Clear ONLY the exact matching `fence_key` entry from the durable record and mirror.
+    /// Fails closed if persistence fails (neither store nor mirror clears the fence).
+    #[allow(dead_code)] // Consumed by Task 3 permission respond wiring.
+    pub(crate) fn clear_acp_uncertain_permission_fence(
+        &self,
+        authority: &fl_store::registry_authority::RegistryAuthorityGuard,
+        session_id: &str,
+        driver: &Arc<dyn InteractiveSessionDriver>,
+        fence_key: &AcpPermissionFenceKey,
+        by: &str,
+    ) -> Result<bool, AcpFenceMutationError> {
+        let binding = driver.binding();
+        if !fence_key.matches_binding(&binding) {
+            return Err(AcpFenceMutationError::BindingMismatch);
+        }
+        self.mutate_live_acp_hosted_session_record(authority, session_id, driver, by, |record| {
+            if !fence_key.matches_record_session(record) {
+                return Err(AcpFenceMutationError::BindingMismatch);
+            }
+            let before = record.acp_uncertain_permission_fences.len();
+            record
+                .acp_uncertain_permission_fences
+                .retain(|existing| existing.key != *fence_key);
+            let removed = record.acp_uncertain_permission_fences.len() != before;
+            Ok((removed, removed))
+        })
+    }
+
+    /// Best-effort refinement of the sanitized `detail` text on an already-latched fence key
+    /// while preserving the fence itself.
+    #[allow(dead_code)] // Consumed by Task 3 permission respond wiring.
+    pub(crate) fn update_acp_uncertain_permission_fence_detail(
+        &self,
+        authority: &fl_store::registry_authority::RegistryAuthorityGuard,
+        session_id: &str,
+        driver: &Arc<dyn InteractiveSessionDriver>,
+        fence_key: &AcpPermissionFenceKey,
+        detail: &str,
+        by: &str,
+    ) -> Result<bool, AcpFenceMutationError> {
+        let binding = driver.binding();
+        if !fence_key.matches_binding(&binding) {
+            return Err(AcpFenceMutationError::BindingMismatch);
+        }
+        let detail = sanitize_acp_permission_fence_detail(detail);
+        self.mutate_live_acp_hosted_session_record(authority, session_id, driver, by, |record| {
+            if !fence_key.matches_record_session(record) {
+                return Err(AcpFenceMutationError::BindingMismatch);
+            }
+            let Some(existing) = record
+                .acp_uncertain_permission_fences
+                .iter_mut()
+                .find(|existing| existing.key == *fence_key)
+            else {
+                return Ok((false, false));
+            };
+            if existing.detail == detail {
+                return Ok((false, true));
+            }
+            existing.detail = detail;
+            Ok((true, true))
+        })
+    }
+
     /// Install only after the corresponding record and route have been durably published.
+    /// Seeds `LiveDriver.uncertain_permission_fences` from `record.acp_uncertain_permission_fences`
+    /// BEFORE inserting into `acp_sessions.drivers` so no concurrent claim or read can observe an
+    /// unseeded driver.
     pub(crate) fn publish_acp_driver(
         &self,
         record: &HostedSessionRecord,
         driver: Arc<dyn InteractiveSessionDriver>,
     ) -> Result<(), LifecycleError> {
+        let live = LiveDriver::new(
+            driver,
+            false,
+            record.acp_uncertain_permission_fences.clone(),
+        );
         let mut drivers = self
             .acp_sessions
             .drivers
@@ -628,7 +961,7 @@ impl HubState {
                 "ACP driver is already installed",
             ));
         }
-        drivers.insert(record.session_id.clone(), LiveDriver::new(driver, false));
+        drivers.insert(record.session_id.clone(), live);
         Ok(())
     }
 
@@ -1183,7 +1516,13 @@ impl HubState {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .entry(record.session_id.clone())
-                    .or_insert_with(|| LiveDriver::new(driver, true));
+                    .or_insert_with(|| {
+                        LiveDriver::new(
+                            driver,
+                            true,
+                            record.acp_uncertain_permission_fences.clone(),
+                        )
+                    });
             }
             return Err(error);
         }
@@ -1424,19 +1763,26 @@ fn valid_session_id(id: &str) -> bool {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc::{Receiver, Sender};
 
     use fl_core::vendor_adapter::{
-        Adapter, AdapterReadiness, InteractiveOperationCapability, InteractiveOperationSupport,
-        InteractivePendingPermission, InteractiveSessionConfig, InteractiveUsageSnapshot,
-        PermissionResponder, PermissionResponse, SessionObserver, TurnDelivery,
-        TurnDeliveryOutcome, TurnInterrupt, TurnReconciliation, TurnRequest, VendorAdapterError,
+        Adapter, AdapterReadiness, InteractiveConfigAxis, InteractiveConfigOption,
+        InteractiveOperationCapability, InteractiveOperationSupport, InteractivePendingPermission,
+        InteractiveSessionConfig, InteractiveUsageSnapshot, PermissionResponder,
+        PermissionResponse, SessionObserver, TurnDelivery, TurnDeliveryOutcome, TurnInterrupt,
+        TurnReconciliation, TurnRequest, VendorAdapterError,
     };
     use fl_core::{AcpOperation, AcpProfileFingerprint, ConformanceState, OperationEvidence};
     use tempfile::TempDir;
 
     use super::*;
-    use crate::lifecycle::{self, Caller, STATUS_RUNNING, STATUS_STOPPED, SpinUpRequest};
+    use crate::lifecycle::{
+        self, AcpPermissionFenceKey, AcpUncertainPermissionFence, Caller,
+        MAX_ACP_PERMISSION_FENCE_DETAIL_BYTES, MAX_ACP_UNCERTAIN_PERMISSION_FENCES, STATUS_RUNNING,
+        STATUS_STOPPED, SpinUpRequest, TestHostedPersistFailure,
+        sanitize_acp_permission_fence_detail,
+    };
 
     const VENDOR: &str = "claude";
     const HOSTED_ID: &str = "claude:acp-test";
@@ -1487,15 +1833,21 @@ pub(crate) mod tests {
         assert!(!production_admitted(Some(&fingerprint), Some(&proof)));
     }
 
+    type PauseGateSlot = Arc<Mutex<Option<(Sender<()>, Receiver<()>)>>>;
+
     #[derive(Debug, Default)]
     pub(crate) struct FakeFactory {
         vendor: Option<&'static str>,
         pub(crate) launches: Mutex<Vec<InteractiveLaunchRequest>>,
         pub(crate) resumes: Mutex<Vec<InteractiveResumeRequest>>,
+        pub(crate) allow_resume: Arc<AtomicBool>,
+        pub(crate) fail_close: Arc<AtomicBool>,
         pub(crate) closes: Arc<AtomicUsize>,
         pub(crate) active_turn: Arc<Mutex<Option<String>>>,
         readiness: Arc<Mutex<Option<AdapterReadiness>>>,
         config_store: Option<PathBuf>,
+        config_state: Arc<Mutex<Option<InteractiveSessionConfig>>>,
+        set_model_gate: PauseGateSlot,
         pub(crate) interrupts: Arc<Mutex<Vec<String>>>,
         pub(crate) interrupt_registry_probe: Arc<Mutex<Option<(PathBuf, fl_store::BackendKind)>>>,
     }
@@ -1506,6 +1858,25 @@ pub(crate) mod tests {
                 vendor: Some(vendor),
                 ..Self::default()
             }
+        }
+
+        fn make_driver(
+            &self,
+            binding: AdapterIdentityBinding,
+        ) -> Arc<dyn InteractiveSessionDriver> {
+            Arc::new(FakeDriver {
+                vendor: self.vendor_id(),
+                binding,
+                fail_close: self.fail_close.clone(),
+                closes: self.closes.clone(),
+                active_turn: self.active_turn.clone(),
+                readiness: self.readiness.clone(),
+                config_store: self.config_store.clone(),
+                config_state: self.config_state.clone(),
+                set_model_gate: self.set_model_gate.clone(),
+                interrupts: self.interrupts.clone(),
+                interrupt_registry_probe: self.interrupt_registry_probe.clone(),
+            })
         }
     }
 
@@ -1522,16 +1893,7 @@ pub(crate) mod tests {
             _: Duration,
         ) -> Result<Arc<dyn InteractiveSessionDriver>, VendorAdapterError> {
             self.launches.lock().unwrap().push(request.clone());
-            Ok(Arc::new(FakeDriver {
-                vendor: self.vendor_id(),
-                binding: request.binding.clone().with_vendor_session_id(NATIVE_ID),
-                closes: self.closes.clone(),
-                active_turn: self.active_turn.clone(),
-                readiness: self.readiness.clone(),
-                config_store: self.config_store.clone(),
-                interrupts: self.interrupts.clone(),
-                interrupt_registry_probe: self.interrupt_registry_probe.clone(),
-            }))
+            Ok(self.make_driver(request.binding.clone().with_vendor_session_id(NATIVE_ID)))
         }
 
         fn resume(
@@ -1540,6 +1902,9 @@ pub(crate) mod tests {
             _: Duration,
         ) -> Result<Arc<dyn InteractiveSessionDriver>, VendorAdapterError> {
             self.resumes.lock().unwrap().push(request.clone());
+            if self.allow_resume.load(Ordering::SeqCst) {
+                return Ok(self.make_driver(request.request.binding.clone()));
+            }
             Err(VendorAdapterError::Transport {
                 vendor: self.vendor_id().into(),
                 reason: "synthetic resume refusal".into(),
@@ -1555,10 +1920,13 @@ pub(crate) mod tests {
     struct FakeDriver {
         vendor: &'static str,
         binding: AdapterIdentityBinding,
+        fail_close: Arc<AtomicBool>,
         closes: Arc<AtomicUsize>,
         active_turn: Arc<Mutex<Option<String>>>,
         readiness: Arc<Mutex<Option<AdapterReadiness>>>,
         config_store: Option<PathBuf>,
+        config_state: Arc<Mutex<Option<InteractiveSessionConfig>>>,
+        set_model_gate: PauseGateSlot,
         interrupts: Arc<Mutex<Vec<String>>>,
         interrupt_registry_probe: Arc<Mutex<Option<(PathBuf, fl_store::BackendKind)>>>,
     }
@@ -1648,7 +2016,11 @@ pub(crate) mod tests {
         }
 
         fn config(&self) -> InteractiveSessionConfig {
-            InteractiveSessionConfig::default()
+            self.config_state
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_default()
         }
 
         fn set_model(
@@ -1656,6 +2028,17 @@ pub(crate) mod tests {
             model: &str,
             _: Duration,
         ) -> Result<InteractiveSessionConfig, VendorAdapterError> {
+            let gate = self.set_model_gate.lock().unwrap().take();
+            if let Some((entered_tx, release_rx)) = gate {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            }
+            if let Some(cfg) = self.config_state.lock().unwrap().as_mut() {
+                if let Some(axis) = cfg.model.as_mut() {
+                    axis.current_value = model.into();
+                }
+                return Ok(cfg.clone());
+            }
             if let Some(path) = &self.config_store {
                 let store = fl_store::open_store(path).unwrap();
                 let saved = lifecycle::get_hosted_session_by_id(&store, &self.binding.host_session)
@@ -1667,7 +2050,7 @@ pub(crate) mod tests {
                 assert_eq!(saved.stop_reason.as_deref(), Some("acp_launch_pending"));
             }
             Ok(InteractiveSessionConfig {
-                model: Some(fl_core::vendor_adapter::InteractiveConfigAxis {
+                model: Some(InteractiveConfigAxis {
                     id: "model".into(),
                     name: "Model".into(),
                     current_value: model.into(),
@@ -1679,9 +2062,15 @@ pub(crate) mod tests {
 
         fn set_thought_level(
             &self,
-            _: &str,
+            level: &str,
             _: Duration,
         ) -> Result<InteractiveSessionConfig, VendorAdapterError> {
+            if let Some(cfg) = self.config_state.lock().unwrap().as_mut() {
+                if let Some(axis) = cfg.thought_level.as_mut() {
+                    axis.current_value = level.into();
+                }
+                return Ok(cfg.clone());
+            }
             Ok(self.config())
         }
 
@@ -1709,6 +2098,12 @@ pub(crate) mod tests {
         fn close_session(&self, timeout: Duration) -> Result<(), VendorAdapterError> {
             assert_eq!(timeout, CLOSE_TIMEOUT);
             self.closes.fetch_add(1, Ordering::Relaxed);
+            if self.fail_close.load(Ordering::SeqCst) {
+                return Err(VendorAdapterError::Transport {
+                    vendor: self.vendor.into(),
+                    reason: "synthetic close failure".into(),
+                });
+            }
             Ok(())
         }
     }
@@ -2037,5 +2432,895 @@ pub(crate) mod tests {
         assert!(fx.state.acp_driver(HOSTED_ID).is_none());
         assert_eq!(fx.factory.closes.load(Ordering::Relaxed), 1);
         assert!(fx.state.route_files().load().get("acp-test").is_none());
+    }
+
+    fn fence_key(
+        binding: &AdapterIdentityBinding,
+        turn_id: &str,
+        permission_id: &str,
+        attempt_id: &str,
+    ) -> AcpPermissionFenceKey {
+        AcpPermissionFenceKey {
+            hosted_session_id: binding.host_session.clone(),
+            vendor_session_id: binding.vendor_session_id.clone().unwrap(),
+            agent_id: binding.agent_id.clone(),
+            generation: binding.generation,
+            turn_id: turn_id.into(),
+            permission_id: permission_id.into(),
+            attempt_id: attempt_id.into(),
+        }
+    }
+
+    fn shared_authority(state: &HubState) -> fl_store::registry_authority::RegistryAuthorityGuard {
+        let store = state.open_store().unwrap();
+        fl_store::registry_authority::RegistryAuthorityGuard::acquire(&store, false).unwrap()
+    }
+
+    fn advertised_model_config() -> InteractiveSessionConfig {
+        InteractiveSessionConfig {
+            model: Some(InteractiveConfigAxis {
+                id: "model".into(),
+                name: "Model".into(),
+                current_value: "model-alpha".into(),
+                options: vec![
+                    InteractiveConfigOption {
+                        value: "model-alpha".into(),
+                        name: "Model Alpha".into(),
+                        description: None,
+                    },
+                    InteractiveConfigOption {
+                        value: "model-beta".into(),
+                        name: "Model Beta".into(),
+                        description: None,
+                    },
+                    InteractiveConfigOption {
+                        value: "model-gamma".into(),
+                        name: "Model Gamma".into(),
+                        description: None,
+                    },
+                ],
+            }),
+            thought_level: Some(InteractiveConfigAxis {
+                id: "thought_level".into(),
+                name: "Thought Level".into(),
+                current_value: "medium".into(),
+                options: vec![
+                    InteractiveConfigOption {
+                        value: "low".into(),
+                        name: "Low".into(),
+                        description: None,
+                    },
+                    InteractiveConfigOption {
+                        value: "medium".into(),
+                        name: "Medium".into(),
+                        description: None,
+                    },
+                    InteractiveConfigOption {
+                        value: "high".into(),
+                        name: "High".into(),
+                        description: None,
+                    },
+                ],
+            }),
+            mode: None,
+            tier_name: None,
+        }
+    }
+
+    #[test]
+    fn legacy_hosted_record_serde_and_fence_detail_sanitization() {
+        let legacy_json = serde_json::json!({
+            "session_id": "claude:legacy",
+            "persona": "legacy",
+            "project": "ferroloop",
+            "role": "assistant",
+            "vendor": "claude",
+            "model": null,
+            "node_id": "ai-lab-0",
+            "hosted": true,
+            "status": STATUS_RUNNING,
+            "restart_policy": "never",
+            "restart_count": 0,
+            "tmux_target": null,
+            "cwd": null,
+            "hydration_dispatched": false,
+            "created_at_ms": 1,
+            "updated_at_ms": 1,
+            "decommission_prepared_at_ms": null
+        });
+        let parsed: HostedSessionRecord = serde_json::from_value(legacy_json).unwrap();
+        assert!(parsed.acp_uncertain_permission_fences.is_empty());
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert!(
+            serialized.get("acp_uncertain_permission_fences").is_none(),
+            "empty fence list must be omitted for backwards compatibility"
+        );
+
+        let sanitized = sanitize_acp_permission_fence_detail(
+            "  \t\nhello\r\nworld\t\x00\x07\x1b[31m\x7f\u{0085}done  \r\n",
+        );
+        assert_eq!(sanitized, "hello  world [31mdone");
+        assert!(!sanitized.chars().any(char::is_control));
+
+        // UTF-8 multi-byte boundary truncation: 1 ASCII byte + 200 4-byte emoji = 801 bytes ->
+        // must truncate cleanly to 1 + 127*4 = 509 bytes without splitting a scalar value.
+        let mut multibyte = String::from("a");
+        multibyte.push_str(&"🦀".repeat(200));
+        let truncated = sanitize_acp_permission_fence_detail(&multibyte);
+        assert!(truncated.len() <= MAX_ACP_PERMISSION_FENCE_DETAIL_BYTES);
+        assert_eq!(truncated.len(), 509);
+        assert!(truncated.starts_with('a'));
+        assert_eq!(truncated.chars().count(), 128);
+
+        // Exact 512-byte multi-byte boundary (128 * 4 = 512 bytes).
+        let exact = sanitize_acp_permission_fence_detail(&"🦀".repeat(200));
+        assert_eq!(exact.len(), MAX_ACP_PERMISSION_FENCE_DETAIL_BYTES);
+        assert_eq!(exact.chars().count(), 128);
+
+        // Exact matching helpers reject any single-field mismatch or zero generation.
+        let binding = AdapterIdentityBinding::new("agent-1", 7, "claude:ada", None)
+            .with_vendor_session_id("vendor-1");
+        let valid_key = fence_key(&binding, "turn-1", "perm-1", "att-1");
+        assert!(valid_key.matches_binding(&binding));
+        assert!(
+            !AcpPermissionFenceKey {
+                hosted_session_id: "claude:other".into(),
+                ..valid_key.clone()
+            }
+            .matches_binding(&binding)
+        );
+        assert!(
+            !AcpPermissionFenceKey {
+                vendor_session_id: "vendor-2".into(),
+                ..valid_key.clone()
+            }
+            .matches_binding(&binding)
+        );
+        assert!(
+            !AcpPermissionFenceKey {
+                agent_id: "agent-2".into(),
+                ..valid_key.clone()
+            }
+            .matches_binding(&binding)
+        );
+        assert!(
+            !AcpPermissionFenceKey {
+                generation: 8,
+                ..valid_key.clone()
+            }
+            .matches_binding(&binding)
+        );
+        assert!(
+            !AcpPermissionFenceKey {
+                generation: 0,
+                ..valid_key.clone()
+            }
+            .matches_binding(
+                &AdapterIdentityBinding::new("agent-1", 0, "claude:ada", None)
+                    .with_vendor_session_id("vendor-1")
+            )
+        );
+        assert!(!valid_key.matches_record_session(&parsed));
+    }
+
+    #[test]
+    fn permission_fence_multi_attempt_isolation_and_capacity_cap() {
+        let fx = Fixture::new();
+        fx.opt_in();
+        fx.spin_up(VENDOR).unwrap();
+        let driver = fx.state.acp_driver(HOSTED_ID).unwrap();
+        let binding = driver.binding();
+        let auth = shared_authority(&fx.state);
+
+        assert!(
+            !fx.state
+                .has_acp_uncertain_permission_fence(HOSTED_ID, &binding)
+        );
+
+        // Two distinct attempts on the SAME permission_id + a reused permission_id on turn-2.
+        let key_a = fence_key(&binding, "turn-1", "perm-1", "att-1");
+        let key_b = fence_key(&binding, "turn-1", "perm-1", "att-2");
+        let key_turn2 = fence_key(&binding, "turn-2", "perm-1", "att-3");
+
+        let fence_a = fx
+            .state
+            .latch_acp_uncertain_permission_fence(
+                &auth,
+                HOSTED_ID,
+                &driver,
+                key_a.clone(),
+                "allow_once",
+                "write-ahead\n\x00detail-a",
+                "owner",
+            )
+            .unwrap();
+        assert_eq!(fence_a.detail, "write-ahead detail-a");
+
+        // Exact duplicate key is refused and never overwrites.
+        assert_eq!(
+            fx.state.latch_acp_uncertain_permission_fence(
+                &auth,
+                HOSTED_ID,
+                &driver,
+                key_a.clone(),
+                "deny",
+                "overwrite-attempt",
+                "owner",
+            ),
+            Err(AcpFenceMutationError::DuplicateAttempt)
+        );
+
+        // Distinct attempt_id and distinct turn_id for same permission_id both persist alongside key_a.
+        fx.state
+            .latch_acp_uncertain_permission_fence(
+                &auth,
+                HOSTED_ID,
+                &driver,
+                key_b.clone(),
+                "deny",
+                "detail-b",
+                "owner",
+            )
+            .unwrap();
+        fx.state
+            .latch_acp_uncertain_permission_fence(
+                &auth,
+                HOSTED_ID,
+                &driver,
+                key_turn2.clone(),
+                "allow_once",
+                "detail-turn2",
+                "owner",
+            )
+            .unwrap();
+
+        assert!(
+            fx.state
+                .has_acp_uncertain_permission_fence(HOSTED_ID, &binding)
+        );
+        assert_eq!(record(&fx.state).acp_uncertain_permission_fences.len(), 3);
+        assert_eq!(
+            fx.state
+                .acp_uncertain_permission_fences_for_binding(HOSTED_ID, &binding)
+                .len(),
+            3
+        );
+
+        // Detail refinement updates ONLY key_a.
+        assert_eq!(
+            fx.state.update_acp_uncertain_permission_fence_detail(
+                &auth,
+                HOSTED_ID,
+                &driver,
+                &key_a,
+                "post-write\t\x1boutcome_unknown",
+                "owner",
+            ),
+            Ok(true)
+        );
+        let stored_a = record(&fx.state)
+            .acp_uncertain_permission_fences
+            .into_iter()
+            .find(|f| f.key == key_a)
+            .unwrap();
+        assert_eq!(stored_a.detail, "post-write outcome_unknown");
+        assert_eq!(stored_a.decision, "allow_once");
+
+        // Clearing attempt B removes ONLY attempt B, leaving attempt A and turn-2 intact in store & mirror.
+        assert_eq!(
+            fx.state
+                .clear_acp_uncertain_permission_fence(&auth, HOSTED_ID, &driver, &key_b, "owner"),
+            Ok(true)
+        );
+        let remaining_keys: Vec<_> = record(&fx.state)
+            .acp_uncertain_permission_fences
+            .into_iter()
+            .map(|f| f.key)
+            .collect();
+        assert_eq!(remaining_keys, vec![key_a.clone(), key_turn2.clone()]);
+        let mirror_keys: Vec<_> = fx
+            .state
+            .acp_uncertain_permission_fences_for_binding(HOSTED_ID, &binding)
+            .into_iter()
+            .map(|f| f.key)
+            .collect();
+        assert_eq!(mirror_keys, vec![key_a, key_turn2]);
+
+        // Binding mismatch is rejected without mutating store or mirror.
+        let wrong_gen_key = AcpPermissionFenceKey {
+            generation: binding.generation + 1,
+            ..key_b
+        };
+        assert_eq!(
+            fx.state.latch_acp_uncertain_permission_fence(
+                &auth,
+                HOSTED_ID,
+                &driver,
+                wrong_gen_key,
+                "deny",
+                "wrong-gen",
+                "owner",
+            ),
+            Err(AcpFenceMutationError::BindingMismatch)
+        );
+
+        // Fill to exact MAX_ACP_UNCERTAIN_PERMISSION_FENCES (already have 2).
+        for idx in 2..MAX_ACP_UNCERTAIN_PERMISSION_FENCES {
+            let k = fence_key(&binding, "turn-cap", "perm-cap", &format!("att-{idx}"));
+            fx.state
+                .latch_acp_uncertain_permission_fence(
+                    &auth, HOSTED_ID, &driver, k, "deny", "cap-fill", "owner",
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            record(&fx.state).acp_uncertain_permission_fences.len(),
+            MAX_ACP_UNCERTAIN_PERMISSION_FENCES
+        );
+
+        // 65th distinct attempt fails closed with CapacityExceeded.
+        let overflow_key = fence_key(&binding, "turn-cap", "perm-cap", "att-overflow");
+        assert_eq!(
+            fx.state.latch_acp_uncertain_permission_fence(
+                &auth,
+                HOSTED_ID,
+                &driver,
+                overflow_key,
+                "allow_once",
+                "overflow",
+                "owner",
+            ),
+            Err(AcpFenceMutationError::CapacityExceeded)
+        );
+        assert_eq!(
+            record(&fx.state).acp_uncertain_permission_fences.len(),
+            MAX_ACP_UNCERTAIN_PERMISSION_FENCES
+        );
+        assert_eq!(
+            fx.state
+                .acp_uncertain_permission_fences_for_binding(HOSTED_ID, &binding)
+                .len(),
+            MAX_ACP_UNCERTAIN_PERMISSION_FENCES
+        );
+    }
+
+    #[test]
+    fn permission_fence_persist_failures_fail_closed_in_store_and_mirror() {
+        let fx = Fixture::new();
+        fx.opt_in();
+        fx.spin_up(VENDOR).unwrap();
+        let driver = fx.state.acp_driver(HOSTED_ID).unwrap();
+        let binding = driver.binding();
+        let auth = shared_authority(&fx.state);
+        let key = fence_key(&binding, "turn-1", "perm-1", "att-1");
+
+        // Pre-send latch persist failure leaves both store and mirror clean.
+        {
+            let _fail = TestHostedPersistFailure::fail_after(0);
+            let err = fx
+                .state
+                .latch_acp_uncertain_permission_fence(
+                    &auth,
+                    HOSTED_ID,
+                    &driver,
+                    key.clone(),
+                    "allow_once",
+                    "pre-send",
+                    "owner",
+                )
+                .unwrap_err();
+            assert!(matches!(err, AcpFenceMutationError::PersistFailed(_)));
+        }
+        assert!(record(&fx.state).acp_uncertain_permission_fences.is_empty());
+        assert!(
+            !fx.state
+                .has_acp_uncertain_permission_fence(HOSTED_ID, &binding)
+        );
+
+        // Latch cleanly now.
+        fx.state
+            .latch_acp_uncertain_permission_fence(
+                &auth,
+                HOSTED_ID,
+                &driver,
+                key.clone(),
+                "allow_once",
+                "latched",
+                "owner",
+            )
+            .unwrap();
+        assert!(
+            fx.state
+                .has_acp_uncertain_permission_fence(HOSTED_ID, &binding)
+        );
+
+        // Post-send clear persist failure returns PersistFailed and leaves BOTH store & mirror latched.
+        {
+            let _fail = TestHostedPersistFailure::fail_after(0);
+            let err = fx
+                .state
+                .clear_acp_uncertain_permission_fence(&auth, HOSTED_ID, &driver, &key, "owner")
+                .unwrap_err();
+            assert!(matches!(err, AcpFenceMutationError::PersistFailed(_)));
+        }
+        assert_eq!(record(&fx.state).acp_uncertain_permission_fences.len(), 1);
+        assert!(
+            fx.state
+                .has_acp_uncertain_permission_fence(HOSTED_ID, &binding)
+        );
+        assert_eq!(
+            fx.state
+                .acp_uncertain_permission_fences_for_binding(HOSTED_ID, &binding)[0]
+                .key,
+            key
+        );
+    }
+
+    #[test]
+    fn concurrent_model_update_and_permission_fence_rmw_serialize_without_losing_fields_or_holding_locks_across_driver_io()
+     {
+        let fx = Fixture::new();
+        fx.opt_in();
+        *fx.factory.config_state.lock().unwrap() = Some(advertised_model_config());
+        fx.spin_up(VENDOR).unwrap();
+        let driver = fx.state.acp_driver(HOSTED_ID).unwrap();
+        let binding = driver.binding();
+
+        // Phase 1: Pause POST /acp/model inside driver.set_model() and prove neither
+        // record_mutation_lock, fl-store, nor acp_sessions.drivers is held across driver I/O,
+        // while concurrent permission fence latch/clear completes cleanly.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *fx.factory.set_model_gate.lock().unwrap() = Some((entered_tx, release_rx));
+
+        let model_state = fx.state.clone();
+        let model_driver = driver.clone();
+        let model_thread = std::thread::spawn(move || {
+            let req =
+                crate::api::HttpRequest::new("POST", "/api/v1/sessions/claude:acp-test/acp/model")
+                    .with_json_body(&serde_json::json!({
+                        "model": "model-beta",
+                        "thinking_level": "high"
+                    }));
+            crate::acp_controls_api::handle_post_acp_model_for_driver(
+                &model_state,
+                &crate::auth::HubAuthority::Owner {
+                    login: "owner".into(),
+                },
+                HOSTED_ID,
+                &model_driver,
+                &req,
+            )
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("model update should enter driver.set_model");
+
+        // Verify zero record/store/driver locks are held while driver.set_model is blocked.
+        let record_lock = fx.state.acp_record_mutation_lock(HOSTED_ID);
+        drop(
+            record_lock
+                .try_lock()
+                .expect("record_mutation_lock must NOT be held across driver.set_model"),
+        );
+        assert!(
+            fx.state.acp_driver(HOSTED_ID).is_some(),
+            "acp_sessions.drivers must NOT be held across driver.set_model"
+        );
+        let auth = shared_authority(&fx.state);
+
+        let key_keep = fence_key(&binding, "turn-1", "perm-1", "att-keep");
+        let key_clear = fence_key(&binding, "turn-1", "perm-2", "att-clear");
+        fx.state
+            .latch_acp_uncertain_permission_fence(
+                &auth,
+                HOSTED_ID,
+                &driver,
+                key_keep.clone(),
+                "allow_once",
+                "kept-fence",
+                "owner",
+            )
+            .unwrap();
+        fx.state
+            .latch_acp_uncertain_permission_fence(
+                &auth,
+                HOSTED_ID,
+                &driver,
+                key_clear.clone(),
+                "deny",
+                "cleared-fence",
+                "owner",
+            )
+            .unwrap();
+        assert_eq!(
+            fx.state.clear_acp_uncertain_permission_fence(
+                &auth, HOSTED_ID, &driver, &key_clear, "owner"
+            ),
+            Ok(true)
+        );
+
+        release_tx.send(()).unwrap();
+        let resp = model_thread.join().unwrap();
+        assert_eq!(resp.status, 200);
+
+        let saved = record(&fx.state);
+        assert_eq!(saved.model.as_deref(), Some("model-beta"));
+        assert_eq!(saved.thinking_level.as_deref(), Some("high"));
+        assert_eq!(saved.acp_uncertain_permission_fences.len(), 1);
+        assert_eq!(saved.acp_uncertain_permission_fences[0].key, key_keep);
+        assert_eq!(
+            fx.state
+                .acp_uncertain_permission_fences_for_binding(HOSTED_ID, &binding)
+                .len(),
+            1
+        );
+
+        // Phase 2: Deterministic direct contention on record_mutation_lock between a model
+        // record RMW and a concurrent fence latch RMW — neither loses the other's write.
+        let (rmw_entered_tx, rmw_entered_rx) = std::sync::mpsc::channel();
+        let (rmw_release_tx, rmw_release_rx) = std::sync::mpsc::channel();
+
+        let state_a = fx.state.clone();
+        let driver_a = driver.clone();
+        let thread_a = std::thread::spawn(move || {
+            let _gate = test_hooks::arm_inside_record_mutation_gate(rmw_entered_tx, rmw_release_rx);
+            let req =
+                crate::api::HttpRequest::new("POST", "/api/v1/sessions/claude:acp-test/acp/model")
+                    .with_json_body(&serde_json::json!({
+                        "model": "model-gamma",
+                        "thinking_level": "low"
+                    }));
+            crate::acp_controls_api::handle_post_acp_model_for_driver(
+                &state_a,
+                &crate::auth::HubAuthority::Owner {
+                    login: "owner".into(),
+                },
+                HOSTED_ID,
+                &driver_a,
+                &req,
+            )
+        });
+
+        rmw_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("model persist should pause inside record_mutation_lock");
+        assert!(
+            record_lock.try_lock().is_err(),
+            "record_mutation_lock must be held during latest-record RMW"
+        );
+
+        let key_second = fence_key(&binding, "turn-2", "perm-3", "att-second");
+        let state_b = fx.state.clone();
+        let driver_b = driver.clone();
+        let key_second_clone = key_second.clone();
+        let (b_started_tx, b_started_rx) = std::sync::mpsc::channel();
+        let thread_b = std::thread::spawn(move || {
+            let auth_b = shared_authority(&state_b);
+            b_started_tx.send(()).unwrap();
+            state_b
+                .latch_acp_uncertain_permission_fence(
+                    &auth_b,
+                    HOSTED_ID,
+                    &driver_b,
+                    key_second_clone,
+                    "deny",
+                    "second-concurrent-fence",
+                    "owner",
+                )
+                .unwrap();
+        });
+        b_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("fence latch thread started");
+
+        rmw_release_tx.send(()).unwrap();
+        assert_eq!(thread_a.join().unwrap().status, 200);
+        thread_b.join().unwrap();
+
+        let final_saved = record(&fx.state);
+        assert_eq!(final_saved.model.as_deref(), Some("model-gamma"));
+        assert_eq!(final_saved.thinking_level.as_deref(), Some("low"));
+        let final_keys: Vec<_> = final_saved
+            .acp_uncertain_permission_fences
+            .iter()
+            .map(|f| f.key.clone())
+            .collect();
+        assert_eq!(final_keys, vec![key_keep.clone(), key_second.clone()]);
+        let mirror_keys: Vec<_> = fx
+            .state
+            .acp_uncertain_permission_fences_for_binding(HOSTED_ID, &binding)
+            .into_iter()
+            .map(|f| f.key)
+            .collect();
+        assert_eq!(mirror_keys, vec![key_keep, key_second]);
+    }
+
+    #[test]
+    fn boot_load_preserves_fences_and_seeds_mirror_before_visibility() {
+        let fx = Fixture::new();
+        fx.opt_in();
+        fx.spin_up(VENDOR).unwrap();
+        let driver = fx.state.acp_driver(HOSTED_ID).unwrap();
+        let binding = driver.binding();
+        let auth = shared_authority(&fx.state);
+        let key = fence_key(&binding, "turn-1", "perm-boot", "att-boot");
+        fx.state
+            .latch_acp_uncertain_permission_fence(
+                &auth,
+                HOSTED_ID,
+                &driver,
+                key.clone(),
+                "allow_once",
+                "s5-boot-fence",
+                "owner",
+            )
+            .unwrap();
+        drop(auth);
+
+        let before_reboot = record(&fx.state);
+        assert_eq!(before_reboot.acp_uncertain_permission_fences.len(), 1);
+
+        // Simulate Hub reboot with working session/load (InteractiveResumeMode::Load).
+        fx.factory.allow_resume.store(true, Ordering::SeqCst);
+        let cold = HubState::new(fx.state.config.clone());
+        cold.set_acp_wire_socket(Some(fx.home.path().join("reboot-hub-acp.sock")));
+        cold.acp_sessions.registry.register(fx.factory.clone());
+
+        lifecycle::reconcile_acp_sessions_at_boot(&cold, std::slice::from_ref(&before_reboot));
+
+        let resumes = fx.factory.resumes.lock().unwrap();
+        assert_eq!(resumes.len(), 1);
+        assert_eq!(resumes[0].mode, InteractiveResumeMode::Load);
+        drop(resumes);
+
+        // Durable fences MUST survive automatic boot Load and mirror MUST be seeded immediately.
+        let after_boot = record(&cold);
+        assert_eq!(after_boot.status, STATUS_RUNNING);
+        assert_eq!(after_boot.acp_uncertain_permission_fences.len(), 1);
+        assert_eq!(after_boot.acp_uncertain_permission_fences[0].key, key);
+        let live_driver = cold.acp_driver(HOSTED_ID).expect("boot loaded live driver");
+        let live_binding = live_driver.binding();
+        assert!(cold.has_acp_uncertain_permission_fence(HOSTED_ID, &live_binding));
+        let mirrored = cold.acp_uncertain_permission_fences_for_binding(HOSTED_ID, &live_binding);
+        assert_eq!(mirrored.len(), 1);
+        assert_eq!(mirrored[0].key, key);
+    }
+
+    #[test]
+    fn failed_restart_preserves_fences_and_successful_restart_clears_only_matching_fences() {
+        let fx = Fixture::new();
+        fx.opt_in();
+        fx.spin_up(VENDOR).unwrap();
+        let driver = fx.state.acp_driver(HOSTED_ID).unwrap();
+        let binding = driver.binding();
+        let matching_key = fence_key(&binding, "turn-1", "perm-match", "att-1");
+        let foreign_key = AcpPermissionFenceKey {
+            generation: binding.generation + 99,
+            ..fence_key(&binding, "turn-0", "perm-foreign", "att-foreign")
+        };
+        let foreign_fence = AcpUncertainPermissionFence {
+            key: foreign_key.clone(),
+            decision: "deny".into(),
+            detail: "foreign-generation-entry".into(),
+            latched_at_ms: 1,
+        };
+        {
+            let auth = shared_authority(&fx.state);
+            fx.state
+                .latch_acp_uncertain_permission_fence(
+                    &auth,
+                    HOSTED_ID,
+                    &driver,
+                    matching_key.clone(),
+                    "allow_once",
+                    "matching-fence",
+                    "owner",
+                )
+                .unwrap();
+            fx.state
+                .mutate_live_acp_hosted_session_record(&auth, HOSTED_ID, &driver, "owner", |rec| {
+                    rec.acp_uncertain_permission_fences
+                        .push(foreign_fence.clone());
+                    Ok((true, ()))
+                })
+                .unwrap();
+        }
+        let env = crate::api::lifecycle_env(&fx.state);
+
+        // 1. Failed restart at factory.resume leaves BOTH fences intact on disk.
+        fx.factory.allow_resume.store(false, Ordering::SeqCst);
+        let selected = record(&fx.state);
+        assert!(matches!(
+            lifecycle::restart_acp_http(&fx.state, &env, &selected, "owner"),
+            Err(LifecycleError::ProtocolConflict {
+                code: "acp_resume_failed",
+                ..
+            })
+        ));
+        let after_resume_fail = record(&fx.state);
+        assert_eq!(after_resume_fail.status, STATUS_STOPPED);
+        assert_eq!(after_resume_fail.acp_uncertain_permission_fences.len(), 2);
+
+        // 2. Failed restart at STATUS_RUNNING persist (call 0 fails) leaves BOTH fences intact.
+        fx.factory.allow_resume.store(true, Ordering::SeqCst);
+        {
+            let _fail = TestHostedPersistFailure::fail_after(0);
+            let err = lifecycle::restart_acp_http(&fx.state, &env, &after_resume_fail, "owner")
+                .unwrap_err();
+            assert!(matches!(err, LifecycleError::Store(_)));
+        }
+        let after_running_persist_fail = record(&fx.state);
+        assert_eq!(after_running_persist_fail.status, STATUS_STOPPED);
+        assert_eq!(
+            after_running_persist_fail
+                .acp_uncertain_permission_fences
+                .len(),
+            2
+        );
+        assert!(fx.state.acp_driver(HOSTED_ID).is_none());
+
+        // 3. Failed restart at fence-clearing persist (call 0 = STATUS_RUNNING succeeds,
+        //    call 1 = fence-clear persist fails, call 2 = record_acp_stop restores saved fences).
+        {
+            let _fail = TestHostedPersistFailure::fail_after(1);
+            let err =
+                lifecycle::restart_acp_http(&fx.state, &env, &after_running_persist_fail, "owner")
+                    .unwrap_err();
+            assert!(matches!(err, LifecycleError::Store(_)));
+        }
+        let after_clear_persist_fail = record(&fx.state);
+        assert_eq!(after_clear_persist_fail.status, STATUS_STOPPED);
+        assert_eq!(
+            after_clear_persist_fail
+                .acp_uncertain_permission_fences
+                .len(),
+            2
+        );
+        assert!(
+            after_clear_persist_fail
+                .acp_uncertain_permission_fences
+                .iter()
+                .any(|f| f.key == matching_key)
+        );
+        assert!(fx.state.acp_driver(HOSTED_ID).is_none());
+
+        // 4. Successful explicit restart (InteractiveResumeMode::Resume) clears ONLY matching
+        //    fences from disk & mirror, leaving foreign-generation entries intact.
+        let restarted =
+            lifecycle::restart_acp_http(&fx.state, &env, &after_clear_persist_fail, "owner")
+                .unwrap();
+        assert!(restarted.runtime_live);
+        assert_eq!(
+            fx.factory.resumes.lock().unwrap().last().unwrap().mode,
+            InteractiveResumeMode::Resume
+        );
+        let after_ok = record(&fx.state);
+        assert_eq!(after_ok.status, STATUS_RUNNING);
+        assert_eq!(
+            after_ok.acp_uncertain_permission_fences,
+            vec![foreign_fence]
+        );
+        let live_driver = fx.state.acp_driver(HOSTED_ID).unwrap();
+        let live_binding = live_driver.binding();
+        assert!(
+            !fx.state
+                .has_acp_uncertain_permission_fence(HOSTED_ID, &live_binding)
+        );
+        assert!(
+            fx.state
+                .acp_uncertain_permission_fences_for_binding(HOSTED_ID, &live_binding)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn exited_driver_and_decommission_prepare_preserve_fences_while_teardown_clears_on_final_persist()
+     {
+        let fx = Fixture::new();
+        fx.opt_in();
+        fx.spin_up(VENDOR).unwrap();
+        let driver = fx.state.acp_driver(HOSTED_ID).unwrap();
+        let binding = driver.binding();
+        let key = fence_key(&binding, "turn-1", "perm-decom", "att-1");
+        {
+            let auth = shared_authority(&fx.state);
+            fx.state
+                .latch_acp_uncertain_permission_fence(
+                    &auth,
+                    HOSTED_ID,
+                    &driver,
+                    key.clone(),
+                    "deny",
+                    "decom-fence",
+                    "owner",
+                )
+                .unwrap();
+        }
+        let env = crate::api::lifecycle_env(&fx.state);
+
+        // Prepare preserves durable fences intact.
+        let selected = record(&fx.state);
+        let prepared = lifecycle::decommission_acp_http(
+            &fx.state,
+            &env,
+            &selected,
+            lifecycle::DecommissionMode::Prepare,
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap();
+        assert_eq!(prepared.status, lifecycle::STATUS_DECOMMISSIONING);
+        let after_prepare = record(&fx.state);
+        assert_eq!(after_prepare.acp_uncertain_permission_fences.len(), 1);
+        assert_eq!(after_prepare.acp_uncertain_permission_fences[0].key, key);
+
+        // Failed Teardown during close_acp_driver preserves fences intact on disk.
+        fx.factory.fail_close.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            lifecycle::decommission_acp_http(
+                &fx.state,
+                &env,
+                &after_prepare,
+                lifecycle::DecommissionMode::Teardown,
+                "owner",
+                Caller::Owner,
+            ),
+            Err(LifecycleError::ProtocolConflict {
+                code: "acp_close_failed",
+                ..
+            })
+        ));
+        let after_failed_close = record(&fx.state);
+        assert_eq!(after_failed_close.status, STATUS_STOPPED);
+        assert_eq!(after_failed_close.acp_uncertain_permission_fences.len(), 1);
+        assert_eq!(
+            after_failed_close.acp_uncertain_permission_fences[0].key,
+            key
+        );
+
+        // Successful Teardown clears fences at final STATUS_DECOMMISSIONED persist.
+        fx.factory.fail_close.store(false, Ordering::SeqCst);
+        let torn_down = lifecycle::decommission_acp_http(
+            &fx.state,
+            &env,
+            &after_failed_close,
+            lifecycle::DecommissionMode::Teardown,
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap();
+        assert_eq!(torn_down.status, lifecycle::STATUS_DECOMMISSIONED);
+        assert!(record(&fx.state).acp_uncertain_permission_fences.is_empty());
+
+        // Also verify reconcile_exited_acp_drivers preserves fences intact on a fresh session.
+        let fx2 = Fixture::new();
+        fx2.opt_in();
+        fx2.spin_up(VENDOR).unwrap();
+        let driver2 = fx2.state.acp_driver(HOSTED_ID).unwrap();
+        let binding2 = driver2.binding();
+        let key2 = fence_key(&binding2, "turn-1", "perm-exit", "att-1");
+        {
+            let auth2 = shared_authority(&fx2.state);
+            fx2.state
+                .latch_acp_uncertain_permission_fence(
+                    &auth2,
+                    HOSTED_ID,
+                    &driver2,
+                    key2.clone(),
+                    "allow_once",
+                    "exit-fence",
+                    "owner",
+                )
+                .unwrap();
+        }
+        *fx2.factory.readiness.lock().unwrap() = Some(AdapterReadiness::Exited);
+        lifecycle::reconcile_and_respawn_hosted_sessions_in_hub(&fx2.state).unwrap();
+        let exited = record(&fx2.state);
+        assert_eq!(exited.status, STATUS_STOPPED);
+        assert_eq!(exited.stop_reason.as_deref(), Some("acp_driver_exited"));
+        assert_eq!(exited.acp_uncertain_permission_fences.len(), 1);
+        assert_eq!(exited.acp_uncertain_permission_fences[0].key, key2);
     }
 }

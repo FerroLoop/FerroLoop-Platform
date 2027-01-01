@@ -46,110 +46,122 @@ pub(crate) fn spin_up_acp_http(
     let persona = v.persona.clone();
     let session_id = format!("{}:{persona}", v.vendor);
     with_lifecycle_fence(env, &persona, "ACP spin-up", |env| {
-        let store = state.open_store()?;
-        let assignments = protect_hosted_launch(&store)?;
-        acp_sessions::check_opt_in(
-            req.session_protocol,
-            crate::artifact_dirs::current_settings(state).acp_opt_in,
-            None,
-        )?;
-        external_rebind::reject_pending_handback(&*store, &persona)?;
-        validate_catalog_role(&*store, &v.role)?;
-        check_slug_free(&*store, &session_id)?;
-        let previous = get_hosted_session_record(&*store, &session_id)?;
-        require_owner_for_unmanaged(
-            &*store,
-            caller,
-            &persona,
-            previous.as_ref(),
-            OwnerGate::SpinUp,
-        )?;
-        if list_hosted_sessions(&*store)?
-            .iter()
-            .any(|record| record.persona == persona && record.hosted && !is_decommissioned(record))
-        {
-            return Err(acp_sessions::conflict(
-                "acp_runtime_occupied",
-                "This persona already has a hosted session; restart or decommission the existing session",
-            ));
-        }
-        if env.spawn_runtime
-            && env
-                .runtime
-                .exists(env.runtime.unit(&hosted_tmux_target(&v.vendor, &persona)))
-        {
-            return Err(acp_sessions::conflict(
-                "acp_runtime_occupied",
-                "The persona's native runtime is occupied",
-            ));
-        }
-        let cwd = match v.cwd.take() {
-            Some(cwd) => PathBuf::from(cwd),
-            None => resolve_spin_up_cwd(&*store, &v.project, env)?
-                .map(PathBuf::from)
-                .unwrap_or_else(|| state.config.repo_root.clone()),
+        let (assignments, agent, mut record) = {
+            let record_lock = state.acp_record_mutation_lock(&session_id);
+            let _record_guard = record_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let store = state.open_store()?;
+            let assignments = protect_hosted_launch(&store)?;
+            acp_sessions::check_opt_in(
+                req.session_protocol,
+                crate::artifact_dirs::current_settings(state).acp_opt_in,
+                None,
+            )?;
+            external_rebind::reject_pending_handback(&*store, &persona)?;
+            validate_catalog_role(&*store, &v.role)?;
+            check_slug_free(&*store, &session_id)?;
+            let previous = get_hosted_session_record(&*store, &session_id)?;
+            require_owner_for_unmanaged(
+                &*store,
+                caller,
+                &persona,
+                previous.as_ref(),
+                OwnerGate::SpinUp,
+            )?;
+            if list_hosted_sessions(&*store)?.iter().any(|record| {
+                record.persona == persona && record.hosted && !is_decommissioned(record)
+            }) {
+                return Err(acp_sessions::conflict(
+                    "acp_runtime_occupied",
+                    "This persona already has a hosted session; restart or decommission the existing session",
+                ));
+            }
+            if env.spawn_runtime
+                && env
+                    .runtime
+                    .exists(env.runtime.unit(&hosted_tmux_target(&v.vendor, &persona)))
+            {
+                return Err(acp_sessions::conflict(
+                    "acp_runtime_occupied",
+                    "The persona's native runtime is occupied",
+                ));
+            }
+            let cwd = match v.cwd.take() {
+                Some(cwd) => PathBuf::from(cwd),
+                None => resolve_spin_up_cwd(&*store, &v.project, env)?
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| state.config.repo_root.clone()),
+            };
+            let cwd = acp_workspace_dir(&cwd)?;
+            check_acp_routes(env, &persona, &session_id, None, &socket)?;
+            let policy = caller.registry_policy();
+            let registration = check_registration(&*store, &v, OwnAgent::AsIs, policy)?;
+            let agent = register_spun_up_agent(&*store, &v, by, policy, registration)?;
+            let now = now_ms().max(1);
+            let generation = match previous.as_ref().and_then(|r| r.acp_generation) {
+                Some(old) => now.max(old.checked_add(1).ok_or_else(|| {
+                    acp_sessions::conflict(
+                        "acp_generation_exhausted",
+                        "ACP generation is exhausted",
+                    )
+                })?),
+                None => now,
+            };
+            let mut record = HostedSessionRecord {
+                session_protocol: SessionProtocolKind::AcpV1Stdio,
+                acp_session_id: None,
+                acp_generation: Some(generation),
+                acp_profile_fingerprint: None,
+                acp_assignment: None,
+                acp_uncertain_permission_fences: Vec::new(),
+                session_id: session_id.clone(),
+                persona: persona.clone(),
+                project: v.project,
+                role: v.role,
+                vendor: v.vendor,
+                model: v.model,
+                thinking_level: v.thinking_level,
+                node_id: v.node_id,
+                hosted: true,
+                status: STATUS_STOPPED.into(),
+                block: None,
+                stop_reason: Some(ACP_LAUNCH_PENDING.into()),
+                launch_prerequisite_detail: None,
+                restart_policy: "never".into(),
+                restart_count: 0,
+                tmux_target: None,
+                host_session_id: None,
+                cwd: Some(cwd),
+                context_window: None,
+                posture: v.posture,
+                launch_permission: Some(v.permission),
+                permission_preset: v.preset.as_ref().map(|preset| preset.id.clone()),
+                permission_preset_confirmed: v
+                    .preset
+                    .as_ref()
+                    .is_some_and(|preset| preset.confirmed),
+                confirmed_permission: v.preset.and_then(|preset| preset.confirmed_permission),
+                hydration_dispatched: false,
+                hydration_status: HydrationStatus::Unconfirmed,
+                hydration_generation: None,
+                runtime_spawned: false,
+                tombstone_ids: Vec::new(),
+                vendor_session_id: None,
+                pid: None,
+                runtime_leader_pid: None,
+                pid_start_time: None,
+                created_at_ms: now,
+                updated_at_ms: now,
+                supervisor_transfer: false,
+                decommission_prepared_at_ms: None,
+            };
+            record.acp_assignment = Some(HostedRegistryAssignment::capture(&*store, &record)?);
+            // Publish the ACP intent before launch so all readers keep this persona off native
+            // transports, including if the Hub exits before publishing its new route.
+            persist_hosted_session(&*store, &record, by)?;
+            (assignments, agent, record)
         };
-        let cwd = acp_workspace_dir(&cwd)?;
-        check_acp_routes(env, &persona, &session_id, None, &socket)?;
-        let policy = caller.registry_policy();
-        let registration = check_registration(&*store, &v, OwnAgent::AsIs, policy)?;
-        let agent = register_spun_up_agent(&*store, &v, by, policy, registration)?;
-        let now = now_ms().max(1);
-        let generation = match previous.as_ref().and_then(|r| r.acp_generation) {
-            Some(old) => now.max(old.checked_add(1).ok_or_else(|| {
-                acp_sessions::conflict("acp_generation_exhausted", "ACP generation is exhausted")
-            })?),
-            None => now,
-        };
-        let mut record = HostedSessionRecord {
-            session_protocol: SessionProtocolKind::AcpV1Stdio,
-            acp_session_id: None,
-            acp_generation: Some(generation),
-            acp_profile_fingerprint: None,
-            acp_assignment: None,
-            session_id: session_id.clone(),
-            persona: persona.clone(),
-            project: v.project,
-            role: v.role,
-            vendor: v.vendor,
-            model: v.model,
-            thinking_level: v.thinking_level,
-            node_id: v.node_id,
-            hosted: true,
-            status: STATUS_STOPPED.into(),
-            block: None,
-            stop_reason: Some(ACP_LAUNCH_PENDING.into()),
-            launch_prerequisite_detail: None,
-            restart_policy: "never".into(),
-            restart_count: 0,
-            tmux_target: None,
-            host_session_id: None,
-            cwd: Some(cwd),
-            context_window: None,
-            posture: v.posture,
-            launch_permission: Some(v.permission),
-            permission_preset: v.preset.as_ref().map(|preset| preset.id.clone()),
-            permission_preset_confirmed: v.preset.as_ref().is_some_and(|preset| preset.confirmed),
-            confirmed_permission: v.preset.and_then(|preset| preset.confirmed_permission),
-            hydration_dispatched: false,
-            hydration_status: HydrationStatus::Unconfirmed,
-            hydration_generation: None,
-            runtime_spawned: false,
-            tombstone_ids: Vec::new(),
-            vendor_session_id: None,
-            pid: None,
-            runtime_leader_pid: None,
-            pid_start_time: None,
-            created_at_ms: now,
-            updated_at_ms: now,
-            supervisor_transfer: false,
-            decommission_prepared_at_ms: None,
-        };
-        record.acp_assignment = Some(HostedRegistryAssignment::capture(&*store, &record)?);
-        // Publish the ACP intent before launch so all readers keep this persona off native
-        // transports, including if the Hub exits before publishing its new route.
-        persist_hosted_session(&*store, &record, by)?;
-        drop(store);
         let activation = acp_sessions::activate(
             factory.as_ref(),
             &record,
@@ -163,6 +175,7 @@ pub(crate) fn spin_up_acp_http(
             &socket,
             &mut record,
             activation,
+            false,
             by,
         )?;
         Ok(SpinUpResponse {
@@ -281,6 +294,10 @@ fn record_acp_stop(
     error: &LifecycleError,
     by: &str,
 ) -> Result<(), LifecycleError> {
+    let record_lock = state.acp_record_mutation_lock(&record.session_id);
+    let _record_guard = record_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let store = state.reopen_registry_store(assignments)?;
     let retained = get_hosted_session_record(&*store, &record.session_id)?.is_some_and(|current| {
         current.session_protocol == SessionProtocolKind::AcpV1Stdio
@@ -329,6 +346,7 @@ pub(crate) fn ensure_acp_assignment<S: AgentRegistry>(
     Ok(agent)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn complete_acp_activation(
     state: &crate::HubState,
     env: &LifecycleEnv<'_>,
@@ -336,6 +354,7 @@ fn complete_acp_activation(
     socket: &Path,
     record: &mut HostedSessionRecord,
     activation: Result<Arc<dyn InteractiveSessionDriver>, LifecycleError>,
+    clear_matching_permission_fences: bool,
     by: &str,
 ) -> Result<(), LifecycleError> {
     use crate::acp_sessions;
@@ -347,13 +366,20 @@ fn complete_acp_activation(
         }
     };
     let before_activation = record.clone();
+    let mut saved_fences = record.acp_uncertain_permission_fences.clone();
     let outcome = (|| {
         let native_id = driver.vendor_session_id();
         record.acp_session_id = Some(native_id.clone());
         record.vendor_session_id = Some(native_id.clone());
         {
+            let record_lock = state.acp_record_mutation_lock(&record.session_id);
+            let _record_guard = record_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let store = state.reopen_registry_store(assignments)?;
-            reload_acp_record(&*store, &before_activation)?;
+            let latest = reload_acp_record(&*store, &before_activation)?;
+            record.acp_uncertain_permission_fences = latest.acp_uncertain_permission_fences;
+            saved_fences = record.acp_uncertain_permission_fences.clone();
             verify_activation_binding(&*store, record, driver.as_ref())?;
             // The factory has returned an exact native identity. Record it while
             // still pending so a crash during profile changes can only load that
@@ -395,48 +421,71 @@ fn complete_acp_activation(
                 return Err(error());
             }
         }
-        let store = state.reopen_registry_store(assignments)?;
-        reload_acp_record(&*store, record)?;
-        verify_activation_binding(&*store, record, driver.as_ref())?;
-        check_acp_routes(
-            env,
-            &record.persona,
-            &record.session_id,
-            Some(record),
-            socket,
-        )?;
-        let route = VendorRoute::HubManaged {
-            vendor: record.vendor.clone(),
-            hosted_id: record.session_id.clone(),
-            session_protocol: record.session_protocol,
-            hub_socket_path: socket.to_path_buf(),
-            native_session_id: native_id,
-            generation: record.acp_generation.expect("activated generation"),
-        };
-        record.status = STATUS_RUNNING.into();
-        record.stop_reason = None;
-        record.launch_prerequisite_detail = None;
-        record.acp_profile_fingerprint = None;
-        record.updated_at_ms = now_ms();
-        persist_hosted_session(&*store, record, by)?;
-        edit_saved_routes(env.route_files(), |files| {
-            let Some(file) = files.first_mut() else {
-                return Err(LifecycleError::Store(
-                    "ACP route file is unavailable".into(),
-                ));
+        {
+            let record_lock = state.acp_record_mutation_lock(&record.session_id);
+            let _record_guard = record_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let store = state.reopen_registry_store(assignments)?;
+            let latest = reload_acp_record(&*store, record)?;
+            record.acp_uncertain_permission_fences = latest.acp_uncertain_permission_fences;
+            saved_fences = record.acp_uncertain_permission_fences.clone();
+            verify_activation_binding(&*store, record, driver.as_ref())?;
+            check_acp_routes(
+                env,
+                &record.persona,
+                &record.session_id,
+                Some(record),
+                socket,
+            )?;
+            let route = VendorRoute::HubManaged {
+                vendor: record.vendor.clone(),
+                hosted_id: record.session_id.clone(),
+                session_protocol: record.session_protocol,
+                hub_socket_path: socket.to_path_buf(),
+                native_session_id: native_id,
+                generation: record.acp_generation.expect("activated generation"),
             };
-            file.table
-                .install_hub_managed_route(&record.persona, route, stamp::now())
-                .map_err(|err| route_file_error("publish ACP", &file.path, err))?;
-            file.changed = true;
-            Ok(())
-        })?;
-        state.publish_acp_driver(record, driver.clone())?;
-        drop(store);
+            record.status = STATUS_RUNNING.into();
+            record.stop_reason = None;
+            record.launch_prerequisite_detail = None;
+            record.acp_profile_fingerprint = None;
+            record.updated_at_ms = now_ms();
+            persist_hosted_session(&*store, record, by)?;
+            edit_saved_routes(env.route_files(), |files| {
+                let Some(file) = files.first_mut() else {
+                    return Err(LifecycleError::Store(
+                        "ACP route file is unavailable".into(),
+                    ));
+                };
+                file.table
+                    .install_hub_managed_route(&record.persona, route, stamp::now())
+                    .map_err(|err| route_file_error("publish ACP", &file.path, err))?;
+                file.changed = true;
+                Ok(())
+            })?;
+            if clear_matching_permission_fences
+                && record
+                    .acp_uncertain_permission_fences
+                    .iter()
+                    .any(|fence| fence.key.matches_record_session(record))
+            {
+                let mut cleared = record.clone();
+                cleared
+                    .acp_uncertain_permission_fences
+                    .retain(|fence| !fence.key.matches_record_session(record));
+                cleared.updated_at_ms = now_ms();
+                persist_hosted_session(&*store, &cleared, by)?;
+                *record = cleared;
+            }
+            drop(store);
+            state.publish_acp_driver(record, driver.clone())?;
+        }
         crate::discovery::invalidate_route_discovery_cache();
         Ok(())
     })();
     if let Err(error) = outcome {
+        record.acp_uncertain_permission_fences = saved_fences;
         let error = match state.abort_acp_activation(record, driver) {
             Ok(()) => error,
             Err(close_error) => close_error,
@@ -584,6 +633,7 @@ fn resume_acp_fenced(
         &socket,
         &mut record,
         activation,
+        mode == fl_core::vendor_adapter::InteractiveResumeMode::Resume,
         by,
     )?;
     Ok(RestartResponse {
@@ -648,30 +698,38 @@ pub(super) fn reconcile_exited_acp_drivers(
         };
 
         with_background_lifecycle_fence(env, &candidate, "ACP exit reconciliation", |_| {
-            let store = state.open_store()?;
-            let _assignments = protect_hosted_launch(&store)?;
-            let mut record = reload_acp_record(&*store, &candidate)?;
-            ensure_acp_assignment(&*store, &record)?;
-            if driver.binding() != binding
-                || !record_matches_driver(&record, driver.as_ref())
-                || !state
+            let (removed, _assignments) = {
+                let record_lock = state.acp_record_mutation_lock(&id);
+                let _record_guard = record_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !state
                     .acp_driver(&id)
                     .is_some_and(|active| Arc::ptr_eq(&active, &driver))
-            {
-                return Ok(());
-            }
+                {
+                    return Ok(());
+                }
+                let store = state.open_store()?;
+                let assignments = protect_hosted_launch(&store)?;
+                let mut record = reload_acp_record(&*store, &candidate)?;
+                ensure_acp_assignment(&*store, &record)?;
+                if driver.binding() != binding || !record_matches_driver(&record, driver.as_ref()) {
+                    return Ok(());
+                }
 
-            // The driver may still be consuming buffered turn evidence after child exit.
-            state.preflight_acp_queue_idle(&id)?;
+                // The driver may still be consuming buffered turn evidence after child exit.
+                state.preflight_acp_queue_idle(&id)?;
 
-            record.status = STATUS_STOPPED.into();
-            record.stop_reason = Some("acp_driver_exited".into());
-            record.launch_prerequisite_detail = None;
-            record.acp_profile_fingerprint = None;
-            record.updated_at_ms = now_ms();
-            persist_hosted_session(&*store, &record, "hub")?;
-            let removed = state.remove_exited_acp_driver(&id, &driver);
-            drop(store);
+                record.status = STATUS_STOPPED.into();
+                record.stop_reason = Some("acp_driver_exited".into());
+                record.launch_prerequisite_detail = None;
+                record.acp_profile_fingerprint = None;
+                record.updated_at_ms = now_ms();
+                persist_hosted_session(&*store, &record, "hub")?;
+                drop(store);
+                let removed = state.remove_exited_acp_driver(&id, &driver);
+                (removed, assignments)
+            };
             if let Some(removed) = removed {
                 let _ = crate::acp_sessions::close(removed.as_ref());
             }
@@ -692,117 +750,133 @@ pub(crate) fn decommission_acp_http(
 ) -> Result<DecommissionResponse, LifecycleError> {
     use crate::acp_sessions;
     with_lifecycle_fence(env, &selected.persona, "ACP decommission", |env| {
-        let store = state.open_store()?;
-        let assignments = protect_hosted_launch(&store)?;
-        let mut record = reload_acp_record(&*store, selected)?;
-        require_owner_for_unmanaged(
-            &*store,
-            caller,
-            &record.persona,
-            Some(&record),
-            OwnerGate::Decommission,
-        )?;
-        external_rebind::reject_pending_handback(&*store, &record.persona)?;
         let mut unregistered = false;
         let mut runtime_stopped = false;
-        if is_decommissioned(&record) {
-            if mode == DecommissionMode::Prepare {
-                return Err(decommissioned_conflict(&record.session_id));
-            }
-        } else {
-            let agent = store.agent_by_name(&record.persona)?;
-            if let Some(agent) = agent
-                .as_ref()
-                .filter(|agent| agent.status == AgentStatus::Active)
-            {
-                ensure_acp_assignment(&*store, &record)?;
-                caller.registry_policy().check_retirement(agent)?;
-            }
-            state.preflight_acp_queue_idle(&record.session_id)?;
-            state.preflight_acp_queue_retirement(&record)?;
-            if mode == DecommissionMode::Prepare {
-                record.status = STATUS_DECOMMISSIONING.into();
-                record
-                    .decommission_prepared_at_ms
-                    .get_or_insert_with(now_ms);
-                record.updated_at_ms = now_ms();
-                persist_hosted_session(&*store, &record, by)?;
-            } else {
-                if env.spawn_runtime {
-                    let unit = hosted_tmux_target(&record.vendor, &record.persona);
-                    if env.runtime.exists(env.runtime.unit(&unit)) {
-                        return Err(acp_sessions::conflict(
-                            "acp_runtime_occupied",
-                            "The persona's native runtime is occupied",
-                        ));
-                    }
+        let (assignments, mut record, agent, needs_teardown) = {
+            let record_lock = state.acp_record_mutation_lock(&selected.session_id);
+            let _record_guard = record_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let store = state.open_store()?;
+            let assignments = protect_hosted_launch(&store)?;
+            let mut record = reload_acp_record(&*store, selected)?;
+            require_owner_for_unmanaged(
+                &*store,
+                caller,
+                &record.persona,
+                Some(&record),
+                OwnerGate::Decommission,
+            )?;
+            external_rebind::reject_pending_handback(&*store, &record.persona)?;
+            if is_decommissioned(&record) {
+                if mode == DecommissionMode::Prepare {
+                    return Err(decommissioned_conflict(&record.session_id));
                 }
-                // The endpoint may be absent in a Hub cleaning up a stopped session, but no
-                // foreign listener can own the old managed route.
-                let socket = state.acp_wire_socket().unwrap_or_default();
-                check_acp_routes(
-                    env,
-                    &record.persona,
-                    &record.session_id,
-                    Some(&record),
-                    &socket,
-                )?;
-                record.status = STATUS_DECOMMISSIONING.into();
-                record
-                    .decommission_prepared_at_ms
-                    .get_or_insert_with(now_ms);
-                persist_hosted_session(&*store, &record, by)?;
-                drop(store);
-                runtime_stopped = match state.close_acp_driver(&record) {
-                    Ok(stopped) => stopped,
-                    Err(error) => {
-                        record_acp_stop(state, &assignments, &mut record, &error, by)?;
-                        return Err(error);
-                    }
-                };
-                let store = state.reopen_registry_store(&assignments)?;
-                // Only routes which still name this exact hosted/native identity and
-                // generation may be removed. Keep unrelated or newly installed routes.
-                edit_saved_routes(env.route_files(), |files| {
-                    for file in files {
-                        let Some(entry) = file.table.get(&record.persona) else {
-                            continue;
-                        };
-                        if matching_acp_route(&entry.route, &record) {
-                            let expected = entry.route.clone();
-                            file.changed = file
-                                .table
-                                .remove_hub_managed_route(&record.persona, &expected);
-                        } else {
+                (assignments, record, None, false)
+            } else {
+                let agent = store.agent_by_name(&record.persona)?;
+                if let Some(agent) = agent
+                    .as_ref()
+                    .filter(|agent| agent.status == AgentStatus::Active)
+                {
+                    ensure_acp_assignment(&*store, &record)?;
+                    caller.registry_policy().check_retirement(agent)?;
+                }
+                state.preflight_acp_queue_idle(&record.session_id)?;
+                state.preflight_acp_queue_retirement(&record)?;
+                if mode == DecommissionMode::Prepare {
+                    record.status = STATUS_DECOMMISSIONING.into();
+                    record
+                        .decommission_prepared_at_ms
+                        .get_or_insert_with(now_ms);
+                    record.updated_at_ms = now_ms();
+                    persist_hosted_session(&*store, &record, by)?;
+                    (assignments, record, agent, false)
+                } else {
+                    if env.spawn_runtime {
+                        let unit = hosted_tmux_target(&record.vendor, &record.persona);
+                        if env.runtime.exists(env.runtime.unit(&unit)) {
                             return Err(acp_sessions::conflict(
-                                "acp_route_occupied",
-                                "The persona's Wire route changed during ACP teardown",
+                                "acp_runtime_occupied",
+                                "The persona's native runtime is occupied",
                             ));
                         }
                     }
-                    Ok(())
-                })?;
-                if let Some(agent) = agent.filter(|agent| agent.status == AgentStatus::Active) {
-                    store.retire_agent_with_policy(
-                        &agent.id,
-                        stamp::now(),
-                        by,
-                        caller.registry_policy(),
+                    // The endpoint may be absent in a Hub cleaning up a stopped session, but no
+                    // foreign listener can own the old managed route.
+                    let socket = state.acp_wire_socket().unwrap_or_default();
+                    check_acp_routes(
+                        env,
+                        &record.persona,
+                        &record.session_id,
+                        Some(&record),
+                        &socket,
                     )?;
-                    unregistered = true;
+                    record.status = STATUS_DECOMMISSIONING.into();
+                    record
+                        .decommission_prepared_at_ms
+                        .get_or_insert_with(now_ms);
+                    persist_hosted_session(&*store, &record, by)?;
+                    (assignments, record, agent, true)
                 }
-                state.retire_acp_queue(&record)?;
-                if let Some(id) = record.acp_session_id.clone() {
-                    push_tombstone(&mut record.tombstone_ids, &id);
-                }
-                record.status = STATUS_DECOMMISSIONED.into();
-                record.stop_reason = None;
-                record.launch_prerequisite_detail = None;
-                record.updated_at_ms = now_ms();
-                persist_hosted_session(&*store, &record, by)?;
-                refresh_decommission_tombstones(&*store, env.home_override);
-                crate::discovery::invalidate_route_discovery_cache();
             }
+        };
+        if needs_teardown {
+            runtime_stopped = match state.close_acp_driver(&record) {
+                Ok(stopped) => stopped,
+                Err(error) => {
+                    record_acp_stop(state, &assignments, &mut record, &error, by)?;
+                    return Err(error);
+                }
+            };
+            let record_lock = state.acp_record_mutation_lock(&record.session_id);
+            let _record_guard = record_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let store = state.reopen_registry_store(&assignments)?;
+            // Only routes which still name this exact hosted/native identity and
+            // generation may be removed. Keep unrelated or newly installed routes.
+            edit_saved_routes(env.route_files(), |files| {
+                for file in files {
+                    let Some(entry) = file.table.get(&record.persona) else {
+                        continue;
+                    };
+                    if matching_acp_route(&entry.route, &record) {
+                        let expected = entry.route.clone();
+                        file.changed = file
+                            .table
+                            .remove_hub_managed_route(&record.persona, &expected);
+                    } else {
+                        return Err(acp_sessions::conflict(
+                            "acp_route_occupied",
+                            "The persona's Wire route changed during ACP teardown",
+                        ));
+                    }
+                }
+                Ok(())
+            })?;
+            if let Some(agent) = agent.filter(|agent| agent.status == AgentStatus::Active) {
+                store.retire_agent_with_policy(
+                    &agent.id,
+                    stamp::now(),
+                    by,
+                    caller.registry_policy(),
+                )?;
+                unregistered = true;
+            }
+            state.retire_acp_queue(&record)?;
+            if let Some(id) = record.acp_session_id.clone() {
+                push_tombstone(&mut record.tombstone_ids, &id);
+            }
+            record.status = STATUS_DECOMMISSIONED.into();
+            record.stop_reason = None;
+            record.launch_prerequisite_detail = None;
+            record.acp_uncertain_permission_fences.clear();
+            record.updated_at_ms = now_ms();
+            persist_hosted_session(&*store, &record, by)?;
+            refresh_decommission_tombstones(&*store, env.home_override);
+            drop(store);
+            crate::discovery::invalidate_route_discovery_cache();
         }
         Ok(DecommissionResponse {
             session_id: record.session_id,

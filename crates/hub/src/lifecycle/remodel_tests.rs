@@ -2234,6 +2234,7 @@ fn a_failed_remodel_refreshes_tombstones_when_it_undoes_the_new_record() {
         acp_generation: None,
         acp_profile_fingerprint: None,
         acp_assignment: None,
+        acp_uncertain_permission_fences: Vec::new(),
         session_id: "grok:ada".into(),
         persona: "ada".into(),
         project: "FerroLoop".into(),
