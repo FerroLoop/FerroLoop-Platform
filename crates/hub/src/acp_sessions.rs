@@ -80,6 +80,7 @@ struct AnnouncedPermission {
 #[derive(Debug)]
 struct LiveDriver {
     driver: Arc<dyn InteractiveSessionDriver>,
+    transcript_epoch: String,
     closing: bool,
     uncertain_permission_fences: Vec<AcpUncertainPermissionFence>,
     announced_permissions: BTreeMap<String, AnnouncedPermission>,
@@ -105,6 +106,7 @@ impl LiveDriver {
     ) -> Self {
         Self {
             driver,
+            transcript_epoch: uuid::Uuid::now_v7().to_string(),
             closing,
             uncertain_permission_fences,
             announced_permissions: BTreeMap::new(),
@@ -670,6 +672,19 @@ impl HubState {
             .get(session_id)
             .filter(|entry| !entry.closing)
             .map(|entry| Arc::clone(&entry.driver))
+    }
+
+    pub(crate) fn acp_driver_with_epoch(
+        &self,
+        session_id: &str,
+    ) -> Option<(Arc<dyn InteractiveSessionDriver>, String)> {
+        self.acp_sessions
+            .drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(session_id)
+            .filter(|entry| !entry.closing)
+            .map(|entry| (Arc::clone(&entry.driver), entry.transcript_epoch.clone()))
     }
 
     pub(crate) fn active_acp_drivers(&self) -> Vec<(String, Arc<dyn InteractiveSessionDriver>)> {

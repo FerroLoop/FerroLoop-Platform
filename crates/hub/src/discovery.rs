@@ -170,6 +170,10 @@ pub struct TranscriptTurn {
     pub tool_calls: Vec<TranscriptToolCall>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streaming: Option<bool>,
 }
 
 /// How a session's context window (`max_tokens`) was found.
@@ -3348,6 +3352,8 @@ pub(crate) fn observe_transcript_from_sessions(
                 thinking: None,
                 tool_calls: Vec::new(),
                 created_at: attempt.created_at.clone(),
+                entry_key: None,
+                streaming: None,
             }]);
         }
     }
@@ -3452,6 +3458,8 @@ pub fn parse_jsonl_transcript(text: &str) -> Vec<TranscriptTurn> {
                     thinking: None,
                     tool_calls: Vec::new(),
                     created_at,
+                    entry_key: None,
+                    streaming: None,
                 });
                 continue;
             }
@@ -3633,6 +3641,8 @@ pub fn parse_jsonl_transcript(text: &str) -> Vec<TranscriptTurn> {
             thinking,
             tool_calls,
             created_at,
+            entry_key: None,
+            streaming: None,
         });
         remember_agy_step_zero(step_index, &mut step_zero_turn, &turns);
     }
@@ -3700,6 +3710,8 @@ fn handle_codex_rollout_line(
                 thinking,
                 tool_calls,
                 created_at,
+                entry_key: None,
+                streaming: None,
             });
         }
         RolloutRecord::Reasoning(thinking_parts) => {
@@ -3712,6 +3724,8 @@ fn handle_codex_rollout_line(
                     thinking: Some(thinking_parts.join("\n")),
                     tool_calls: Vec::new(),
                     created_at,
+                    entry_key: None,
+                    streaming: None,
                 });
             }
         }
@@ -3731,6 +3745,8 @@ fn handle_codex_rollout_line(
                     thinking: None,
                     tool_calls: vec![call],
                     created_at,
+                    entry_key: None,
+                    streaming: None,
                 });
             }
         }
@@ -3747,6 +3763,8 @@ fn handle_codex_rollout_line(
                     thinking: None,
                     tool_calls: Vec::new(),
                     created_at,
+                    entry_key: None,
+                    streaming: None,
                 });
             }
         }
@@ -4267,6 +4285,8 @@ fn muse_event_turn(
         thinking,
         tool_calls,
         created_at,
+        entry_key: None,
+        streaming: None,
     })
 }
 
@@ -10990,6 +11010,8 @@ not json
             thinking: None,
             tool_calls: Vec::new(),
             created_at: None,
+            entry_key: None,
+            streaming: None,
         };
         assert!(is_transcript_busy(std::slice::from_ref(&user_turn)));
 
@@ -11003,6 +11025,8 @@ not json
                 arguments: serde_json::json!({"cmd": "cargo test"}),
             }],
             created_at: None,
+            entry_key: None,
+            streaming: None,
         };
         assert!(is_transcript_busy(&[
             user_turn.clone(),
@@ -11016,6 +11040,8 @@ not json
             thinking: None,
             tool_calls: Vec::new(),
             created_at: None,
+            entry_key: None,
+            streaming: None,
         };
         assert!(is_transcript_busy(&[
             user_turn.clone(),
@@ -11030,6 +11056,8 @@ not json
             thinking: None,
             tool_calls: Vec::new(),
             created_at: None,
+            entry_key: None,
+            streaming: None,
         };
         let thinking_only_assistant = TranscriptTurn {
             index: 3,
@@ -11038,6 +11066,8 @@ not json
             thinking: Some("Reasoning in progress...".into()),
             tool_calls: Vec::new(),
             created_at: None,
+            entry_key: None,
+            streaming: None,
         };
         assert!(is_transcript_busy(&[
             user_turn.clone(),
@@ -16161,5 +16191,37 @@ not json
         let (by_saved, _) =
             lookup_one_saved_persona_route(&snap, files, "feira").expect("saved persona route");
         assert_eq!(by_saved.id, agy_native);
+    }
+
+    #[test]
+    fn native_transcript_turn_serde_omits_optional_acp_fields() {
+        let turn = TranscriptTurn {
+            index: 0,
+            role: "assistant".into(),
+            content: "hello native".into(),
+            thinking: None,
+            tool_calls: Vec::new(),
+            created_at: Some("2027-01-01T00:00:00Z".into()),
+            entry_key: None,
+            streaming: None,
+        };
+        let serialized = serde_json::to_value(&turn).unwrap();
+        let obj = serialized.as_object().unwrap();
+        assert!(obj.get("entry_key").is_none(), "{serialized}");
+        assert!(obj.get("streaming").is_none(), "{serialized}");
+        assert!(obj.get("thinking").is_none(), "{serialized}");
+        assert_eq!(
+            serialized,
+            serde_json::json!({
+                "index": 0,
+                "role": "assistant",
+                "content": "hello native",
+                "tool_calls": [],
+                "created_at": "2027-01-01T00:00:00Z",
+            })
+        );
+
+        let parsed: TranscriptTurn = serde_json::from_value(serialized).unwrap();
+        assert_eq!(parsed, turn);
     }
 }

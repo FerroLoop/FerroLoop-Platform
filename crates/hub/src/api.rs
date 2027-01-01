@@ -18297,6 +18297,8 @@ default_target = "session:{native}"
                 thinking: None,
                 tool_calls: Vec::new(),
                 created_at: None,
+                entry_key: None,
+                streaming: None,
             })
             .collect()
     }
@@ -21611,6 +21613,8 @@ mod claude_registration_binding_tests {
                 thinking: None,
                 tool_calls: Vec::new(),
                 created_at: None,
+                entry_key: None,
+                streaming: None,
             };
             assert!(state.is_session_busy_from_turns(&native, std::slice::from_ref(&pending)));
             let apparent_completion = [
@@ -21622,6 +21626,8 @@ mod claude_registration_binding_tests {
                     thinking: None,
                     tool_calls: Vec::new(),
                     created_at: None,
+                    entry_key: None,
+                    streaming: None,
                 },
             ];
             let observing = state.clone();

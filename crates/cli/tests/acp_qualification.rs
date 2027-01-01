@@ -5292,6 +5292,35 @@ fn acp_tool_first_pending_permission_interrupt_and_busy_teardown_recovery() {
 //              session/load Replay Zero Duplication, session/resume Partial & ?limit=
 // ===========================================================================
 
+fn assert_valid_opaque_acp_entry_key<'a>(value: &'a Value, label: &str) -> &'a str {
+    let key = value
+        .as_str()
+        .unwrap_or_else(|| panic!("{label}: expected string entry_key, got {value}"));
+    assert_eq!(
+        key.len(),
+        41,
+        "{label}: expected 41-char opaque ACP entry_key, got {key:?}"
+    );
+    let hex = key
+        .strip_prefix("acp-turn-")
+        .unwrap_or_else(|| panic!("{label}: missing acp-turn- prefix on {key:?}"));
+    assert!(
+        hex.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "{label}: expected 32 lowercase hex chars in {key:?}"
+    );
+    key
+}
+
+fn find_session_row<'a>(sessions: &'a Value, id: &str) -> &'a Value {
+    sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == id)
+        .unwrap_or_else(|| panic!("session row `{id}` missing in {sessions}"))
+}
+
 #[test]
 fn acp_transcript_streaming_private_thought_exclusion_load_replay_resume_partial_and_limit() {
     let session_uuid = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1";
@@ -5309,6 +5338,11 @@ fn acp_transcript_streaming_private_thought_exclusion_load_replay_resume_partial
 
     // 1. Freshly spun-up ACP seat returns verified empty 200 transcript.
     let initial = check(fx.owner_request("GET", &tx_path, None), 200);
+    let epoch_1 = initial["transcript_epoch"]
+        .as_str()
+        .expect("initial transcript_epoch")
+        .to_string();
+    assert!(!epoch_1.is_empty());
     assert_eq!(initial["session_id"], hosted_id);
     assert_eq!(initial["resolved_session_id"], hosted_id);
     assert_eq!(initial["acp_session_id"], session_uuid);
@@ -5319,10 +5353,17 @@ fn acp_transcript_streaming_private_thought_exclusion_load_replay_resume_partial
     assert_eq!(initial["transcript_availability"], "available");
     assert_eq!(initial["transcript_truncated"], false);
     assert_eq!(initial["is_busy"], false);
+    assert_eq!(initial["is_working"], false);
     assert_eq!(initial["in_flight_unconfirmed"], false);
     assert_eq!(initial["queue"], json!([]));
     assert_eq!(initial["uncertain_permission_fences"], json!([]));
     assert_eq!(initial["uncertain_permission_fences_count"], 0);
+    let sessions_initial = check(fx.owner_request("GET", SESSIONS, None), 200);
+    let row_initial = find_session_row(&sessions_initial, &hosted_id);
+    assert_eq!(row_initial["acp_transcript_epoch"], epoch_1);
+    assert_eq!(row_initial["is_busy"], false);
+    assert_eq!(row_initial["is_working"], false);
+    assert_eq!(row_initial["in_flight_unconfirmed"], false);
 
     // 2. Turn 1 held mid-stream after agent_thought_chunk + partial agent_message_chunk("part-1 ").
     check(
@@ -5355,17 +5396,33 @@ fn acp_transcript_streaming_private_thought_exclusion_load_replay_resume_partial
     );
     assert_eq!(mid_tx["resolved_session_id"], hosted_id);
     assert_eq!(mid_tx["acp_session_id"], session_uuid);
+    assert_eq!(mid_tx["transcript_epoch"], epoch_1);
     assert_eq!(mid_tx["transcript_availability"], "available");
     assert_eq!(mid_tx["is_busy"], true);
+    assert_eq!(mid_tx["is_working"], true);
     assert_eq!(mid_tx["total_turns"], 2);
     assert_eq!(mid_tx["turns"][0]["index"], 0);
     assert_eq!(mid_tx["turns"][0]["role"], "user");
     assert_eq!(mid_tx["turns"][0]["content"], "Operator turn 1 prompt");
+    assert_eq!(mid_tx["turns"][0]["streaming"], false);
     assert!(mid_tx["turns"][0].get("thinking").is_none());
+    let mid_key_0 =
+        assert_valid_opaque_acp_entry_key(&mid_tx["turns"][0]["entry_key"], "mid turn 0")
+            .to_string();
     assert_eq!(mid_tx["turns"][1]["index"], 1);
     assert_eq!(mid_tx["turns"][1]["role"], "assistant");
     assert_eq!(mid_tx["turns"][1]["content"], "part-1 ");
+    assert_eq!(mid_tx["turns"][1]["streaming"], true);
     assert!(mid_tx["turns"][1].get("thinking").is_none());
+    let mid_key_1 =
+        assert_valid_opaque_acp_entry_key(&mid_tx["turns"][1]["entry_key"], "mid turn 1")
+            .to_string();
+    assert_ne!(mid_key_0, mid_key_1);
+    let sessions_mid = check(fx.owner_request("GET", SESSIONS, None), 200);
+    let row_mid = find_session_row(&sessions_mid, &hosted_id);
+    assert_eq!(row_mid["acp_transcript_epoch"], epoch_1);
+    assert_eq!(row_mid["is_busy"], true);
+    assert_eq!(row_mid["is_working"], true);
     assert_eq!(
         mid_tx["context_usage"],
         json!({"used_tokens": 1234, "max_tokens": 200000, "source": "reported"})
@@ -5392,15 +5449,21 @@ fn acp_transcript_streaming_private_thought_exclusion_load_replay_resume_partial
     );
     for _ in 0..2 {
         let settled = check(fx.owner_request("GET", &tx_path, None), 200);
+        assert_eq!(settled["transcript_epoch"], epoch_1);
         assert_eq!(settled["transcript_availability"], "available");
         assert_eq!(settled["is_busy"], false);
+        assert_eq!(settled["is_working"], false);
         assert_eq!(settled["total_turns"], 2);
         let turns = settled["turns"].as_array().unwrap();
         assert_eq!(turns.len(), 2, "{settled}");
         assert_eq!(turns[0]["role"], "user");
         assert_eq!(turns[0]["content"], "Operator turn 1 prompt");
+        assert_eq!(turns[0]["entry_key"], mid_key_0);
+        assert_eq!(turns[0]["streaming"], false);
         assert_eq!(turns[1]["role"], "assistant");
         assert_eq!(turns[1]["content"], "part-1 part-2");
+        assert_eq!(turns[1]["entry_key"], mid_key_1);
+        assert_eq!(turns[1]["streaming"], false);
         assert!(turns[0].get("thinking").is_none());
         assert!(turns[1].get("thinking").is_none());
         assert!(
@@ -5420,20 +5483,42 @@ fn acp_transcript_streaming_private_thought_exclusion_load_replay_resume_partial
     assert_eq!(fx.mock_state()["session_load_ids"], json!([session_uuid]));
 
     let replayed = check(fx.owner_request("GET", &tx_path, None), 200);
+    let epoch_load = replayed["transcript_epoch"]
+        .as_str()
+        .expect("replayed transcript_epoch")
+        .to_string();
+    assert_ne!(
+        epoch_load, epoch_1,
+        "cold-boot session/load must mint a fresh transcript_epoch"
+    );
     assert_eq!(replayed["resolved_session_id"], hosted_id);
     assert_eq!(replayed["acp_session_id"], session_uuid);
     assert_eq!(replayed["transcript_availability"], "available");
     assert_eq!(replayed["is_busy"], false);
+    assert_eq!(replayed["is_working"], false);
     assert_eq!(replayed["total_turns"], 2);
     let replayed_turns = replayed["turns"].as_array().unwrap();
     assert_eq!(replayed_turns.len(), 2, "{replayed}");
     assert_eq!(replayed_turns[0]["role"], "user");
     assert_eq!(replayed_turns[0]["content"], "Operator turn 1 prompt");
+    let load_key_0 =
+        assert_valid_opaque_acp_entry_key(&replayed_turns[0]["entry_key"], "load turn 0");
+    assert_ne!(load_key_0, mid_key_0);
+    assert_eq!(replayed_turns[0]["streaming"], false);
     assert_eq!(replayed_turns[1]["role"], "assistant");
     assert_eq!(replayed_turns[1]["content"], "part-1 part-2");
+    let load_key_1 =
+        assert_valid_opaque_acp_entry_key(&replayed_turns[1]["entry_key"], "load turn 1");
+    assert_ne!(load_key_1, mid_key_1);
+    assert_eq!(replayed_turns[1]["streaming"], false);
     assert!(
         !replayed.to_string().contains("PRIVATE_REASONING"),
         "private reasoning leaked after session/load replay: {replayed}"
+    );
+    let sessions_load = check(fx.owner_request("GET", SESSIONS, None), 200);
+    assert_eq!(
+        find_session_row(&sessions_load, &hosted_id)["acp_transcript_epoch"],
+        epoch_load
     );
 
     // 5. Send Turn 2 and verify bounded `?limit=` tail slicing preserves `total_turns` & indices.
@@ -5460,6 +5545,7 @@ fn acp_transcript_streaming_private_thought_exclusion_load_replay_resume_partial
         fx.owner_request("GET", &format!("{tx_path}?limit=2"), None),
         200,
     );
+    assert_eq!(limited["transcript_epoch"], epoch_load);
     assert_eq!(limited["total_turns"], 4);
     let limited_turns = limited["turns"].as_array().unwrap();
     assert_eq!(limited_turns.len(), 2);
@@ -5476,6 +5562,14 @@ fn acp_transcript_streaming_private_thought_exclusion_load_replay_resume_partial
     );
     assert_eq!(all_tx["total_turns"], 4);
     assert_eq!(all_tx["turns"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        limited_turns[0]["entry_key"], all_tx["turns"][2]["entry_key"],
+        "?limit=2 must preserve opaque entry_key for turn 2"
+    );
+    assert_eq!(
+        limited_turns[1]["entry_key"], all_tx["turns"][3]["entry_key"],
+        "?limit=2 must preserve opaque entry_key for turn 3"
+    );
 
     // 6. Explicit POST /hosted-sessions/:id/restart (`session/resume`) honestly reports
     //    `transcript_availability == "partial"`, then cleanly displays a new turn.
@@ -5489,11 +5583,22 @@ fn acp_transcript_streaming_private_thought_exclusion_load_replay_resume_partial
     );
     assert_eq!(fx.mock_state()["session_resume_count"], 1);
     let post_resume = check(fx.owner_request("GET", &tx_path, None), 200);
+    let epoch_resume = post_resume["transcript_epoch"]
+        .as_str()
+        .expect("post-resume transcript_epoch")
+        .to_string();
+    assert_ne!(epoch_resume, epoch_load);
+    assert_ne!(epoch_resume, epoch_1);
     assert_eq!(post_resume["transcript_availability"], "partial");
     assert_eq!(post_resume["turns"], json!([]));
     assert_eq!(post_resume["total_turns"], 0);
     assert_eq!(post_resume["resolved_session_id"], hosted_id);
     assert_eq!(post_resume["acp_session_id"], session_uuid);
+    let sessions_resume = check(fx.owner_request("GET", SESSIONS, None), 200);
+    assert_eq!(
+        find_session_row(&sessions_resume, &hosted_id)["acp_transcript_epoch"],
+        epoch_resume
+    );
 
     check(
         fx.owner_request(
@@ -5515,18 +5620,30 @@ fn acp_transcript_streaming_private_thought_exclusion_load_replay_resume_partial
         },
     );
     let after_resume_turn = check(fx.owner_request("GET", &tx_path, None), 200);
+    assert_eq!(after_resume_turn["transcript_epoch"], epoch_resume);
     assert_eq!(after_resume_turn["transcript_availability"], "partial");
+    assert_eq!(after_resume_turn["is_working"], false);
     assert_eq!(after_resume_turn["total_turns"], 2);
     assert_eq!(after_resume_turn["turns"][0]["role"], "user");
     assert_eq!(
         after_resume_turn["turns"][0]["content"],
         "Post-resume turn 3"
     );
+    let resume_key_0 =
+        assert_valid_opaque_acp_entry_key(&after_resume_turn["turns"][0]["entry_key"], "resume 0");
+    assert_ne!(resume_key_0, load_key_0);
+    assert_ne!(resume_key_0, mid_key_0);
+    assert_eq!(after_resume_turn["turns"][0]["streaming"], false);
     assert_eq!(after_resume_turn["turns"][1]["role"], "assistant");
     assert_eq!(
         after_resume_turn["turns"][1]["content"],
         "Ack: Post-resume turn 3"
     );
+    let resume_key_1 =
+        assert_valid_opaque_acp_entry_key(&after_resume_turn["turns"][1]["entry_key"], "resume 1");
+    assert_ne!(resume_key_1, load_key_1);
+    assert_ne!(resume_key_1, mid_key_1);
+    assert_eq!(after_resume_turn["turns"][1]["streaming"], false);
 }
 
 // ===========================================================================
@@ -5832,6 +5949,10 @@ fn acp_transcript_tool_first_stop_isolation_uncertainty_parity_and_replacement_i
     // 200 transcript with visible reply text STILL preserves S5 fence & is_busy: true!
     let tx_s5_200 = check(fx.owner_request("GET", &tx_path, None), 200);
     let q_s5_200 = check(fx.owner_request("GET", &queue_path, None), 200);
+    let seat_1_epoch = tx_s5_200["transcript_epoch"]
+        .as_str()
+        .expect("seat 1 transcript_epoch")
+        .to_string();
     assert!(
         tx_s5_200["turns"]
             .as_array()
@@ -5841,13 +5962,21 @@ fn acp_transcript_tool_first_stop_isolation_uncertainty_parity_and_replacement_i
         "{tx_s5_200}"
     );
     assert_eq!(tx_s5_200["is_busy"], true);
+    assert_eq!(tx_s5_200["is_working"], false);
     assert_eq!(tx_s5_200["in_flight_unconfirmed"], false);
+    assert_eq!(q_s5_200["is_working"], false);
     assert_eq!(tx_s5_200["uncertain_permission_fences_count"], 1);
     assert_eq!(
         tx_s5_200["uncertain_permission_fences"],
         q_s5_200["uncertain_permission_fences"]
     );
     assert_eq!(tx_s5_200["queue"], q_s5_200["queue"]);
+    let sessions_s5 = check(fx.owner_request("GET", SESSIONS, None), 200);
+    let row_s5 = find_session_row(&sessions_s5, &hosted_id);
+    assert_eq!(row_s5["acp_transcript_epoch"], seat_1_epoch);
+    assert_eq!(row_s5["is_busy"], true);
+    assert_eq!(row_s5["is_working"], false);
+    assert_eq!(row_s5["in_flight_unconfirmed"], false);
 
     // Queue a follow-up prompt and trigger failed explicit restart -> stopped / 503 with fence parity.
     check(
@@ -5887,6 +6016,9 @@ fn acp_transcript_tool_first_stop_isolation_uncertainty_parity_and_replacement_i
     assert_eq!(tx_s5_503["code"], "transcript_unavailable");
     assert_eq!(tx_s5_503["reason"], "source_not_available");
     assert_eq!(tx_s5_503["is_busy"], true);
+    assert_eq!(tx_s5_503["is_working"], false);
+    assert_eq!(q_s5_503["is_working"], false);
+    assert!(tx_s5_503.get("transcript_epoch").is_none(), "{tx_s5_503}");
     assert_eq!(tx_s5_503["in_flight_unconfirmed"], false);
     assert_eq!(tx_s5_503["uncertain_permission_fences_count"], 1);
     assert_eq!(
@@ -5926,6 +6058,7 @@ fn acp_transcript_tool_first_stop_isolation_uncertainty_parity_and_replacement_i
         503,
     );
     assert_eq!(old_id_503["code"], "transcript_unavailable");
+    assert!(old_id_503.get("transcript_epoch").is_none(), "{old_id_503}");
 
     fx.update_control(json!({
         "session_id": session_uuid_2,
@@ -5944,9 +6077,18 @@ fn acp_transcript_tool_first_stop_isolation_uncertainty_parity_and_replacement_i
         503,
     );
     assert_eq!(old_id_still_503["code"], "transcript_unavailable");
+    assert!(
+        old_id_still_503.get("transcript_epoch").is_none(),
+        "{old_id_still_503}"
+    );
 
     // Replacement seat shows verified empty turns with zero retired history!
     let repl_empty = check(fx.owner_request("GET", &tx_path, None), 200);
+    let repl_epoch = repl_empty["transcript_epoch"]
+        .as_str()
+        .expect("replacement transcript_epoch")
+        .to_string();
+    assert_ne!(repl_epoch, seat_1_epoch);
     assert_eq!(repl_empty["resolved_session_id"], hosted_id);
     assert_eq!(repl_empty["acp_session_id"], session_uuid_2);
     assert_eq!(repl_empty["turns"], json!([]));
@@ -5954,6 +6096,7 @@ fn acp_transcript_tool_first_stop_isolation_uncertainty_parity_and_replacement_i
     assert_eq!(repl_empty["transcript_availability"], "available");
     assert_eq!(repl_empty["uncertain_permission_fences_count"], 0);
     assert_eq!(repl_empty["is_busy"], false);
+    assert_eq!(repl_empty["is_working"], false);
 
     // -----------------------------------------------------------------------
     // Part E: Unconfirmed EOF head parity on BOTH 503 (crashed child) AND
@@ -6000,12 +6143,18 @@ fn acp_transcript_tool_first_stop_isolation_uncertainty_parity_and_replacement_i
         },
     );
 
-    // Crashed child -> 503 transcript_unavailable WITH exact unconfirmed parity!
+    // Crashed child (pinned driver still installed returning live Unavailable) -> 503
+    // transcript_unavailable WITH exact unconfirmed parity and live identity/epoch scope!
     let tx_eof_503 = check(fx.owner_request("GET", &tx_path, None), 503);
     let q_eof_503 = check(fx.owner_request("GET", &queue_path, None), 200);
     assert_eq!(tx_eof_503["code"], "transcript_unavailable");
     assert_eq!(tx_eof_503["reason"], "source_not_available");
+    assert_eq!(tx_eof_503["resolved_session_id"], hosted_id);
+    assert_eq!(tx_eof_503["acp_session_id"], session_uuid_2);
+    assert_eq!(tx_eof_503["transcript_epoch"], repl_epoch);
     assert_eq!(tx_eof_503["is_busy"], true);
+    assert_eq!(tx_eof_503["is_working"], false);
+    assert_eq!(q_eof_503["is_working"], false);
     assert_eq!(tx_eof_503["in_flight_unconfirmed"], true);
     assert_eq!(tx_eof_503["queue"], q_eof_503["queue"]);
     assert_eq!(tx_eof_503["queue_epoch"], q_eof_503["queue_epoch"]);
@@ -6021,6 +6170,11 @@ fn acp_transcript_tool_first_stop_isolation_uncertainty_parity_and_replacement_i
 
     let tx_eof_200 = check(fx.owner_request("GET", &tx_path, None), 200);
     let q_eof_200 = check(fx.owner_request("GET", &queue_path, None), 200);
+    let eof_replay_epoch = tx_eof_200["transcript_epoch"]
+        .as_str()
+        .expect("eof replay transcript_epoch")
+        .to_string();
+    assert_ne!(eof_replay_epoch, repl_epoch);
     assert_eq!(tx_eof_200["resolved_session_id"], hosted_id);
     assert_eq!(tx_eof_200["acp_session_id"], session_uuid_2);
     assert_eq!(tx_eof_200["transcript_availability"], "available");
@@ -6033,7 +6187,15 @@ fn acp_transcript_tool_first_stop_isolation_uncertainty_parity_and_replacement_i
         "expected replayed visible assistant text: {tx_eof_200}"
     );
     assert_eq!(tx_eof_200["is_busy"], true);
+    assert_eq!(tx_eof_200["is_working"], false);
+    assert_eq!(q_eof_200["is_working"], false);
     assert_eq!(tx_eof_200["in_flight_unconfirmed"], true);
     assert_eq!(tx_eof_200["queue"], q_eof_200["queue"]);
     assert_eq!(tx_eof_200["queue_epoch"], q_eof_200["queue_epoch"]);
+    let sessions_eof = check(fx.owner_request("GET", SESSIONS, None), 200);
+    let row_eof = find_session_row(&sessions_eof, &hosted_id);
+    assert_eq!(row_eof["acp_transcript_epoch"], eof_replay_epoch);
+    assert_eq!(row_eof["is_busy"], true);
+    assert_eq!(row_eof["is_working"], false);
+    assert_eq!(row_eof["in_flight_unconfirmed"], true);
 }
