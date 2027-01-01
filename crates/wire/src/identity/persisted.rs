@@ -17,10 +17,11 @@ use super::{
 const FORMAT_KEY: &str = "route_format";
 const FORMAT_V1: &str = "ferrowire-route-envelope-v1";
 
-fn is_wrapped_entries(entries: &Value) -> bool {
+pub(super) fn is_wrapped_entries(entries: &Value) -> bool {
     // A flat legacy table can have a persona named entries. Use the existing
     // typed and legacy row readers to avoid reserving that person's sibling alias.
     entries.is_object()
+        && !(entries.get("persona").is_some_and(Value::is_string) && entries.get("route").is_some())
         && RouteEntry::deserialize(entries).is_err()
         && parse_legacy_route_item(entries).is_none()
 }
@@ -597,6 +598,49 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn versioned_diagnostic_quarantines_only_the_unsupported_protocol_row() {
+        let tmp = TempDir::new().unwrap();
+        let primary = tmp.path().join("routes.json");
+        let fallback = tmp.path().join("legacy.json");
+        let (versioned, legacy) = envelope_disk_fixture();
+        fs::write(&fallback, legacy.to_string()).unwrap();
+        for (field, protocol) in [
+            (
+                "/entries/cy/route/payload",
+                serde_json::json!("codex_app_server_v1"),
+            ),
+            (
+                "/entries/cy/route/payload",
+                serde_json::json!(" acp_v1_stdio "),
+            ),
+            ("/entries/cy/route/payload", Value::Null),
+            ("/entries/cy/route", serde_json::json!("future_v2")),
+        ] {
+            let mut candidate = versioned.clone();
+            candidate.pointer_mut(field).unwrap()["session_protocol"] = protocol;
+            let bytes = serde_json::to_vec(&candidate).unwrap();
+            fs::write(&primary, &bytes).unwrap();
+            for table in [
+                RouteTable::load(Some(&primary)),
+                RouteTable::load_with_legacy(&primary, Some(&fallback)),
+            ] {
+                assert_eq!(table.entries.len(), 6);
+                assert!(table.get("bea").is_some());
+                assert!(table.get("cy").is_none());
+                assert_eq!(
+                    table.save(Some(&primary)).unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+            }
+            assert_eq!(
+                RouteTable::read_writer_file(&primary).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(fs::read(&primary).unwrap(), bytes);
         }
     }
 

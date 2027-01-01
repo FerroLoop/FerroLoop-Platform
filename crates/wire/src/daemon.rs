@@ -2378,6 +2378,14 @@ where
         &self,
         deadline: Instant,
     ) -> io::Result<(fs::File, MutexGuard<'_, RouteTable>)> {
+        self.lock_route_snapshot(deadline, RouteTable::load_for_write)
+    }
+
+    fn lock_route_snapshot(
+        &self,
+        deadline: Instant,
+        read: impl FnOnce(Option<&Path>) -> io::Result<RouteTable>,
+    ) -> io::Result<(fs::File, MutexGuard<'_, RouteTable>)> {
         let routes_path = self.config.routes_path.as_deref();
         let path = crate::identity::resolve_routes_path(
             routes_path,
@@ -2385,13 +2393,14 @@ where
             None,
         );
         let writer = RouteTable::lock_registration_file_until(&path, deadline)?;
-        let latest = RouteTable::load_for_write(routes_path)?;
+        let latest = read(routes_path)?;
         Ok((writer, self.apply_route_snapshot(latest)))
     }
 
     fn apply_route_snapshot(&self, latest: RouteTable) -> MutexGuard<'_, RouteTable> {
         let mut live = lock(&self.routes);
         let mut previous_disk = lock(&self.routes_disk);
+        live.refresh_protocol_blocks(&latest);
         live.apply_persisted_delta(&previous_disk, &latest, |name| {
             (self.hosted_codex_lookup)(self.store.as_ref(), name)
         });
@@ -2406,7 +2415,8 @@ where
         };
         // Hub can publish a rebind between dispatches. Reflect the checked file
         // in this response without mutating routes or waking delivery workers.
-        if let Ok(latest) = RouteTable::load_for_write(self.config.routes_path.as_deref()) {
+        if let Ok(latest) = RouteTable::load_for_dispatch(self.config.routes_path.as_deref()) {
+            live.refresh_protocol_blocks(&latest);
             live.apply_persisted_delta(&previous_disk, &latest, |name| {
                 (self.hosted_codex_lookup)(self.store.as_ref(), name)
             });
@@ -2448,8 +2458,10 @@ where
     fn refresh_routes_and_wake_hosted(self: &Arc<Self>) -> io::Result<()> {
         let mut first_holds = Vec::new();
         {
-            let (_writer, routes) =
-                self.lock_route_writer(Instant::now() + REGISTER_ROUTE_DEADLINE)?;
+            let (_writer, routes) = self.lock_route_snapshot(
+                Instant::now() + REGISTER_ROUTE_DEADLINE,
+                RouteTable::load_for_dispatch,
+            )?;
             let mut queues = lock(&self.dispatch_queues);
             let ready: Vec<_> = queues
                 .iter_mut()
@@ -2722,8 +2734,10 @@ where
         } else {
             // An Owner can publish a route outside this process. Refresh before selecting
             // a transport, keeping the normal receipt/binding gates and replay policy.
-            let (_writer, live) =
-                self.lock_route_writer(Instant::now() + REGISTER_ROUTE_DEADLINE)?;
+            let (_writer, live) = self.lock_route_snapshot(
+                Instant::now() + REGISTER_ROUTE_DEADLINE,
+                RouteTable::load_for_dispatch,
+            )?;
             live.clone()
         };
         let mut working = base.clone();
@@ -9446,6 +9460,121 @@ mod tests {
         let store = RedbStore::open(&tmp.path().join("fault.redb")).unwrap();
         let inner = fault_rig_with_store(&tmp, store);
         (tmp, inner)
+    }
+
+    #[test]
+    fn dispatch_fences_cached_routes_with_unsupported_protocol_and_delivers_healthy_sibling() {
+        let (tmp, inner) = fault_rig();
+        let affected_path = tmp.path().join("affected.sock");
+        let healthy_path = tmp.path().join("healthy.sock");
+        let affected = crate::test_isolation::bind_unix_fixture(&affected_path).unwrap();
+        let healthy = crate::test_isolation::bind_unix_fixture(&healthy_path).unwrap();
+        affected.set_nonblocking(true).unwrap();
+        healthy.set_nonblocking(true).unwrap();
+
+        let path = inner.config.routes_path.as_deref().unwrap();
+        let mut table = RouteTable::default();
+        for (name, socket_path) in [("held", affected_path), ("bea", healthy_path)] {
+            table.upsert_explicit(name, VendorRoute::Webhook { socket_path }, now_at());
+        }
+        table.save(Some(path)).unwrap();
+        inner.refresh_routes_and_wake_hosted().unwrap();
+        assert!(lock(&inner.routes).get("held").is_some());
+
+        let mut disk = serde_json::to_value(&table).unwrap();
+        disk["entries"]["held"]["route"]["session_protocol"] = serde_json::json!("future_v2");
+        let bytes = serde_json::to_vec(&disk).unwrap();
+        fs::write(path, &bytes).unwrap();
+        let affected_message = run_fault_job(&inner, "held");
+        assert!(inner.store.list_wire_receipts(&affected_message).unwrap()[0].is_unattempted());
+        assert_eq!(
+            affected.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let status = inner.routes_for_status();
+        assert!(status.get("held").is_none());
+        assert!(status.get("bea").is_some());
+        assert!(lock(&inner.routes).get("held").is_none());
+
+        let healthy_message = run_fault_job(&inner, "bea");
+        assert!(
+            healthy.accept().is_ok(),
+            "healthy route did not receive its push"
+        );
+        assert_eq!(
+            inner.store.list_wire_receipts(&healthy_message).unwrap()[0].status,
+            DeliveryStatus::Acked
+        );
+        let (response, _) = inner.handle_local_request(LocalRequest::UnregisterRoute {
+            persona: "bea".into(),
+        });
+        assert!(
+            matches!(response, LocalResponse::Error { .. }),
+            "{response:?}"
+        );
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn dispatch_does_not_open_native_or_managed_socket_for_reserved_future_protocol() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for managed in [false, true] {
+            let (tmp, mut inner) = fault_rig();
+            Arc::get_mut(&mut inner).unwrap().native_route_reserved =
+                |store, name, route| native_route_reserved(&store.inner, name, route);
+            let dir = tmp.path().join("private");
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let path = dir.join("push.sock");
+            let listener = crate::test_isolation::bind_unix_fixture(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+
+            let mut table = RouteTable::default();
+            if managed {
+                table
+                    .install_hub_managed_route(
+                        "held",
+                        VendorRoute::HubManaged {
+                            vendor: "antigravity".into(),
+                            hosted_id: "antigravity:held".into(),
+                            session_protocol: fl_core::SessionProtocolKind::AcpV1Stdio,
+                            native_session_id: "old-conversation".into(),
+                            generation: 4,
+                            hub_socket_path: path,
+                        },
+                        now_at(),
+                    )
+                    .unwrap();
+            } else {
+                table.upsert_explicit("held", VendorRoute::Webhook { socket_path: path }, now_at());
+            }
+            let route_file = inner.config.routes_path.as_deref().unwrap();
+            table.save(Some(route_file)).unwrap();
+            let original = fs::read(route_file).unwrap();
+            put_recovery_runtime(
+                &inner,
+                "antigravity",
+                serde_json::json!({
+                    "session_id": "antigravity:held",
+                    "session_protocol": "future_v2",
+                    "status": "stopped",
+                }),
+            );
+
+            let message = run_fault_job(&inner, "held");
+            assert!(
+                inner.store.list_wire_receipts(&message).unwrap()[0].is_unattempted(),
+                "managed={managed}"
+            );
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock,
+                "managed={managed}"
+            );
+            assert_eq!(fs::read(route_file).unwrap(), original);
+        }
     }
 
     fn fault_rig_with_store<S>(tmp: &TempDir, store: S) -> Arc<DaemonInner<FaultStore<S>>>

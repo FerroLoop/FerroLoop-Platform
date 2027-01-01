@@ -221,9 +221,6 @@ pub fn native_route_reserved(
     persona: &str,
     route: &VendorRoute,
 ) -> Result<bool, StoreError> {
-    if route.is_hub_managed() {
-        return Ok(false);
-    }
     let Some(persona) = normalize_persona(persona) else {
         return Ok(false);
     };
@@ -245,11 +242,20 @@ pub fn native_route_reserved(
             continue;
         };
         let value = runtime.value;
-        if value["session_id"].as_str() == Some(&format!("{vendor}:{persona}"))
-            && value["session_protocol"].as_str() == Some("acp_v1_stdio")
-            && value["status"].as_str() != Some("decommissioned")
+        if value["session_id"].as_str() != Some(&format!("{vendor}:{persona}"))
+            || value["status"].as_str() == Some("decommissioned")
         {
-            return Ok(true);
+            continue;
+        }
+        // A missing field is a legacy Native record. Every present value other than
+        // the exact supported labels reserves the persona even from a cached Hub route.
+        let Some(protocol) = value.get("session_protocol") else {
+            continue;
+        };
+        match protocol.as_str() {
+            Some("native") => {}
+            Some("acp_v1_stdio") if route.is_hub_managed() => {}
+            _ => return Ok(true),
         }
     }
     Ok(false)
@@ -480,6 +486,74 @@ mod tests {
     use fl_core::state::{MergeMode, RuntimeEntry, SensitivityPatch, UpsertStateArgs};
 
     use super::*;
+
+    #[test]
+    fn native_reservation_distinguishes_absent_protocol_from_present_unsupported_values() {
+        use serde_json::{Value, json};
+
+        let store = MemStore::default();
+        let route = VendorRoute::codex("native-thread".into(), None);
+        let variants = [
+            (None, false),
+            (Some(json!("native")), false),
+            (Some(json!("acp_v1_stdio")), true),
+            (Some(json!("codex_app_server_v1")), true),
+            (Some(json!("future_v2")), true),
+            (Some(json!("")), true),
+            (Some(Value::Null), true),
+            (Some(json!(2)), true),
+            (Some(json!(true)), true),
+            (Some(json!(["native"])), true),
+            (Some(json!({"kind": "native"})), true),
+            (Some(json!(" native ")), true),
+            (Some(json!("Native")), true),
+        ];
+        let mut tick = 0;
+        for (protocol, reserves) in variants {
+            for status in [
+                None,
+                Some(Value::Null),
+                Some(json!("spinning_up")),
+                Some(json!("stopped")),
+                Some(json!("Decommissioned")),
+                Some(json!("decommissioned")),
+            ] {
+                let mut row = json!({"session_id": "antigravity:ada"});
+                if let Some(protocol) = &protocol {
+                    row["session_protocol"] = protocol.clone();
+                }
+                if let Some(status) = &status {
+                    row["status"] = status.clone();
+                }
+                let expected =
+                    reserves && status.as_ref().and_then(Value::as_str) != Some("decommissioned");
+                let context = format!("{row}");
+                tick += 1;
+                store
+                    .upsert_state(UpsertStateArgs {
+                        scope: StateScope::Workspace,
+                        slug: "hosted-session-antigravity-ada".into(),
+                        sensitivity: SensitivityPatch::Inherit,
+                        payload: StatePayload::Runtime(RuntimeEntry {
+                            value: row,
+                            merge_mode: MergeMode::LastWriter,
+                        }),
+                        at: At::from_unix_millis(tick),
+                        by: "fixture".into(),
+                    })
+                    .unwrap();
+                assert_eq!(
+                    native_route_reserved(&store, "ADA", &route).unwrap(),
+                    expected,
+                    "{context}"
+                );
+                assert!(
+                    !native_route_reserved(&store, "bea", &route).unwrap(),
+                    "{context}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn native_reservation_accepts_a_valid_persona_with_unrepresentable_hosted_keys() {

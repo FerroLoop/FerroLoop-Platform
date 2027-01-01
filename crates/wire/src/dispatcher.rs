@@ -8948,8 +8948,8 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                 }
             }
         }
-        if let Some(entry) = entry
-            && !permitted_route(&rcpt.recipient_name, &entry.route)
+        if routes.is_protocol_blocked(&rcpt.recipient_name)
+            || entry.is_some_and(|entry| !permitted_route(&rcpt.recipient_name, &entry.route))
         {
             report.waiting_for_hosted_registration = true;
             continue;

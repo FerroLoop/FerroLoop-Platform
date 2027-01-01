@@ -957,6 +957,10 @@ pub struct RouteTable {
     pub entries: BTreeMap<String, RouteEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub registration_diagnostics: Vec<RouteRegistrationDiagnostic>,
+    /// Identities whose persisted route uses an unrecognized or incompatible protocol.
+    /// Kept in memory so discovery and older snapshots cannot revive prior routes.
+    #[serde(skip)]
+    protocol_blocked: BTreeSet<String>,
     /// When [`RouteTable::discover_routes`] last scanned this host; `None` until it has. Kept in
     /// memory only (never in the routes file), so a fresh process starts due for a scan.
     #[serde(skip)]
@@ -1202,6 +1206,67 @@ pub(crate) fn validate_typed_route_entries(
         }
     }
     Ok(())
+}
+
+/// Quarantine raw rows before serde can either reject the entire table or ignore a
+/// protocol field on a Native route. The retained entries still go through their
+/// original decoder. Validate identities before removing a row so quarantine cannot
+/// hide a duplicate alias or a mismatched embedded identity.
+fn extract_unsupported_route_protocols(
+    value: &mut Value,
+    versioned: bool,
+) -> Result<BTreeSet<String>, ()> {
+    let wrapped = versioned
+        || value
+            .get("entries")
+            .is_some_and(persisted::is_wrapped_entries);
+    let entries = if wrapped {
+        value.get_mut("entries").and_then(Value::as_object_mut)
+    } else {
+        value.as_object_mut()
+    };
+    let Some(entries) = entries else {
+        return Ok(BTreeSet::new());
+    };
+    let mut blocked = BTreeSet::new();
+    for (key, entry) in entries.iter() {
+        let route = entry.get("route").unwrap_or(entry);
+        let protocol = |object: &Value, supported: &str| {
+            object
+                .get("session_protocol")
+                .is_some_and(|value| value.as_str() != Some(supported))
+        };
+        let managed =
+            !versioned && route.get("kind").and_then(Value::as_str) == Some("hub_managed");
+        let supported = if managed { "acp_v1_stdio" } else { "native" };
+        let unsupported = (managed && route.get("session_protocol").is_none())
+            || protocol(route, supported)
+            || (entry.get("route").is_some() && protocol(entry, supported))
+            || (versioned
+                && route
+                    .get("payload")
+                    .is_some_and(|payload| protocol(payload, supported)));
+        if unsupported {
+            blocked.insert(normalize_persona(key).ok_or(())?);
+        }
+    }
+    if blocked.is_empty() {
+        return Ok(blocked);
+    }
+    let mut seen = BTreeSet::new();
+    for (key, entry) in entries.iter() {
+        let name = normalize_persona(key).ok_or(())?;
+        if !seen.insert(name.clone()) {
+            return Err(());
+        }
+        if let Some(persona) = entry.get("persona")
+            && persona.as_str().and_then(normalize_persona).as_deref() != Some(&name)
+        {
+            return Err(());
+        }
+    }
+    entries.retain(|key, _| normalize_persona(key).is_none_or(|key| !blocked.contains(&key)));
+    Ok(blocked)
 }
 
 fn legacy_writer_route_fields_known(source: &Value, route: &VendorRoute) -> bool {
@@ -2893,18 +2958,36 @@ impl RouteTable {
     pub fn load_for_write(custom_path: Option<&Path>) -> io::Result<Self> {
         #[cfg(test)]
         refuse_default_route_path(custom_path, "load_for_write");
+        Self::load_checked_snapshot(custom_path, Self::read_writer_file)
+    }
+
+    /// Select a checked read-only snapshot for delivery. A known route can still be
+    /// used when a different persona's protocol is unavailable in this version.
+    pub(crate) fn load_for_dispatch(custom_path: Option<&Path>) -> io::Result<Self> {
+        #[cfg(test)]
+        refuse_default_route_path(custom_path, "load_for_dispatch");
+        Self::load_checked_snapshot(custom_path, |path| {
+            Self::read_checked_file(path, None, true, |_| ())
+                .map(|snapshot| snapshot.map(|(table, ())| table))
+        })
+    }
+
+    fn load_checked_snapshot(
+        custom_path: Option<&Path>,
+        read: impl Fn(&Path) -> io::Result<Option<Self>>,
+    ) -> io::Result<Self> {
         let primary = resolve_routes_path(
             custom_path,
             std::env::var_os("FL_WIRE_ROUTES").as_deref(),
             None,
         );
-        if let Some(table) = Self::read_writer_file(&primary)? {
+        if let Some(table) = read(&primary)? {
             return Ok(table);
         }
         let legacy = Self::durable_fallback_path(&primary);
         Ok(legacy
             .as_deref()
-            .map(Self::read_writer_file)
+            .map(read)
             .transpose()?
             .flatten()
             .unwrap_or_default())
@@ -2979,13 +3062,14 @@ impl RouteTable {
 
     /// Read exactly this snapshot. Missing files never select a fallback here.
     pub fn read_writer_file(path: &Path) -> io::Result<Option<Self>> {
-        Self::read_checked_file(path, None, |_| ())
+        Self::read_checked_file(path, None, false, |_| ())
             .map(|snapshot| snapshot.map(|(table, ())| table))
     }
 
     fn read_checked_file<T>(
         path: &Path,
         max_bytes: Option<u64>,
+        allow_unsupported_protocols: bool,
         observe: impl FnOnce(&Value) -> T,
     ) -> io::Result<Option<(Self, T)>> {
         let read_error = |error: io::Error| {
@@ -3045,13 +3129,20 @@ impl RouteTable {
         };
         let snapshot = crate::unique_json::from_slice(&raw)
             .ok()
-            .and_then(|value| {
+            .and_then(|mut value| {
                 let evidence = observe(&value);
-                let table = if persisted::is_versioned_route_snapshot(&value) {
+                let versioned = persisted::is_versioned_route_snapshot(&value);
+                let protocol_blocked =
+                    extract_unsupported_route_protocols(&mut value, versioned).ok()?;
+                if !allow_unsupported_protocols && !protocol_blocked.is_empty() {
+                    return None;
+                }
+                let mut table = if versioned {
                     persisted::decode_versioned_route_snapshot(value)
                 } else {
                     Self::decode_writer_table(&value)
                 }?;
+                table.protocol_blocked = protocol_blocked;
                 Some((table, evidence))
             })
             .ok_or_else(|| {
@@ -3160,6 +3251,10 @@ impl RouteTable {
     }
 
     pub fn merge_newer(&mut self, other: Self) {
+        if !other.protocol_blocked.is_empty() {
+            self.protocol_blocked.extend(other.protocol_blocked);
+            self.remove_protocol_blocked_routes();
+        }
         // Apply source revalidation before freshness comparisons. Matching the whole pre-scan
         // entry preserves concurrent registrations, changed valid routes, and newer disk reloads.
         for (key, result) in other.passive_agy_revalidation {
@@ -3183,10 +3278,11 @@ impl RouteTable {
                 .is_none_or(|result| result.normalize_or_reject(entry))
         });
         for (k, mut v) in other.entries {
-            if self
-                .entries
-                .get(&k)
-                .is_some_and(RouteEntry::is_external_rebind)
+            if self.is_protocol_blocked(&k)
+                || self
+                    .entries
+                    .get(&k)
+                    .is_some_and(RouteEntry::is_external_rebind)
                 || self
                     .entries
                     .iter()
@@ -3487,49 +3583,58 @@ impl RouteTable {
     }
 
     fn load_file(path: &Path) -> Result<Option<Self>, ()> {
-        let Ok(raw) = fs::read(path) else {
-            return Ok(None);
+        let raw = match fs::read(path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(()),
         };
-        if persisted::has_format_marker(&raw) {
-            let value = crate::unique_json::from_slice(&raw).map_err(|_| ())?;
-            return persisted::decode_versioned_route_snapshot(value)
-                .map(Some)
-                .ok_or(());
+        let versioned = persisted::has_format_marker(&raw);
+        let mut value = match crate::unique_json::from_slice(&raw) {
+            Ok(value) => value,
+            Err(error) if !versioned && (error.is_syntax() || error.is_eof()) => return Ok(None),
+            Err(_) => return Err(()),
+        };
+        let protocol_blocked = extract_unsupported_route_protocols(&mut value, versioned)?;
+        if versioned {
+            let mut table = persisted::decode_versioned_route_snapshot(value).ok_or(())?;
+            table.protocol_blocked = protocol_blocked;
+            return Ok(Some(table));
         }
-        Ok(std::str::from_utf8(&raw)
-            .ok()
-            .and_then(Self::decode_legacy_route_file))
+        let table = Self::decode_legacy_route_file(&value);
+        if protocol_blocked.is_empty() {
+            return Ok(table);
+        }
+        // Even if every legacy entry was blocked, this snapshot owns those identities.
+        // Falling through to a legacy file would otherwise restore older transports.
+        let mut table = table.unwrap_or_default();
+        table.protocol_blocked = protocol_blocked;
+        Ok(Some(table))
     }
 
-    fn decode_legacy_route_file(raw: &str) -> Option<Self> {
-        if let Ok(mut table) = serde_json::from_str::<RouteTable>(raw) {
+    fn decode_legacy_route_file(value: &Value) -> Option<Self> {
+        if let Ok(mut table) = Self::deserialize(value) {
             table.sanitize_loaded_diagnostics();
             return Some(table);
         }
-        // Also support flat map `{ "<persona>": RouteEntry }` or legacy agent-bus route map
-        if let Ok(entries) = serde_json::from_str::<BTreeMap<String, RouteEntry>>(raw) {
-            return Some(RouteTable {
+        // Also support flat map `{ "<persona>": RouteEntry }` or legacy agent-bus route map.
+        if let Ok(entries) = BTreeMap::<String, RouteEntry>::deserialize(value) {
+            return Some(Self {
                 entries,
-                registration_diagnostics: Vec::new(),
                 ..Self::default()
             });
         }
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw)
-            && let Some(obj) = val.as_object()
-        {
-            let entries: BTreeMap<_, _> = obj
-                .iter()
-                .filter_map(|(persona, item)| Self::legacy_entry(persona, item))
-                .collect();
-            if !entries.is_empty() {
-                return Some(RouteTable {
-                    entries,
-                    registration_diagnostics: Vec::new(),
-                    ..Self::default()
-                });
-            }
+        let entries: BTreeMap<_, _> = value
+            .as_object()?
+            .iter()
+            .filter_map(|(persona, item)| Self::legacy_entry(persona, item))
+            .collect();
+        if entries.is_empty() {
+            return None;
         }
-        None
+        Some(Self {
+            entries,
+            ..Self::default()
+        })
     }
 
     fn sanitize_loaded_diagnostics(&mut self) {
@@ -3623,6 +3728,11 @@ impl RouteTable {
         assignment_checked: bool,
     ) -> Result<bool, String> {
         let persona = normalize_persona(persona).ok_or_else(|| "invalid persona".to_owned())?;
+        if self.is_protocol_blocked(&persona) {
+            return Err(format!(
+                "route for `{persona}` has an unsupported session protocol"
+            ));
+        }
         if route.is_hub_managed()
             || self
                 .get(&persona)
@@ -3743,6 +3853,12 @@ impl RouteTable {
                 diagnostic: None,
             });
         };
+        if self.protocol_blocked.contains(&norm) {
+            return Err(RegisterRouteRefusal {
+                message: format!("route for `{norm}` has an unsupported session protocol"),
+                diagnostic: None,
+            });
+        }
         if matches!(args.route, VendorRoute::HubManaged { .. })
             || self
                 .get(&norm)
@@ -3955,7 +4071,8 @@ impl RouteTable {
             }
         }
         for (key, entry) in &after.entries {
-            if before.entries.get(key) == Some(entry)
+            if self.is_protocol_blocked(key)
+                || before.entries.get(key) == Some(entry)
                 || (entry.route.session_identity().is_some()
                     && self
                         .entries
@@ -4029,6 +4146,12 @@ impl RouteTable {
     }
 
     fn serialized(&self) -> io::Result<Vec<u8>> {
+        if !self.protocol_blocked.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cannot save a route snapshot with unsupported protocols",
+            ));
+        }
         serde_json::to_vec_pretty(self).map_err(io::Error::other)
     }
 
@@ -4116,6 +4239,12 @@ impl RouteTable {
         native_session_id: Option<&str>,
         local_socket_path: &Path,
     ) -> io::Result<()> {
+        if self.is_protocol_blocked(persona) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Hub attach conflicts with an unsupported session protocol",
+            ));
+        }
         let Some(incumbent) = self.get(persona).filter(|entry| entry.explicit) else {
             return Ok(());
         };
@@ -4169,6 +4298,12 @@ impl RouteTable {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid Hub route binding",
+            ));
+        }
+        if self.protocol_blocked.contains(&persona) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Hub route conflicts with an unsupported session protocol",
             ));
         }
         if let Some(incumbent) = self.entries.get(&persona) {
@@ -4294,6 +4429,9 @@ impl RouteTable {
             return;
         }
         if let Some(norm) = normalize_persona(persona) {
+            if self.protocol_blocked.contains(&norm) {
+                return;
+            }
             if !requested_explicit
                 && route.session_identity().is_some_and(|identity| {
                     self.entries.iter().any(|(name, entry)| {
@@ -4417,6 +4555,9 @@ impl RouteTable {
     }
 
     fn insert_route_entry(&mut self, key: String, entry: RouteEntry) {
+        if self.is_protocol_blocked(&key) {
+            return;
+        }
         if self.external_codex_registrations.contains_key(&key)
             && (entry.external_codex_thread_id().is_none()
                 || self
@@ -4534,8 +4675,29 @@ impl RouteTable {
         self.upsert_inner(&norm, route, cand_updated, cand_identity, false);
     }
 
+    /// A persisted binding for this persona is reserved by an unsupported protocol.
+    pub fn is_protocol_blocked(&self, persona: &str) -> bool {
+        normalize_persona(persona).is_some_and(|persona| self.protocol_blocked.contains(&persona))
+    }
+
+    pub(crate) fn refresh_protocol_blocks(&mut self, authoritative: &Self) {
+        self.protocol_blocked
+            .clone_from(&authoritative.protocol_blocked);
+        self.remove_protocol_blocked_routes();
+    }
+
+    fn remove_protocol_blocked_routes(&mut self) {
+        let blocked = &self.protocol_blocked;
+        self.entries
+            .retain(|key, _| normalize_persona(key).is_none_or(|key| !blocked.contains(&key)));
+        self.retain_current_external_codex_registrations();
+    }
+
     pub fn get(&self, persona: &str) -> Option<&RouteEntry> {
         let norm = normalize_persona(persona)?;
+        if self.protocol_blocked.contains(&norm) {
+            return None;
+        }
         self.entries.get(&norm)
     }
 
@@ -7184,6 +7346,167 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn unsupported_route_protocol_preserves_unrelated_routes_and_fences_legacy_and_discovery() {
+        let tmp = TempDir::new().unwrap();
+        let primary = tmp.path().join("routes.json");
+        let legacy = tmp.path().join("legacy.json");
+        let now = At::from_unix_millis(5);
+        let mut stale = RouteTable::default();
+        stale.upsert_explicit(
+            "ada",
+            VendorRoute::codex("old-thread".into(), None),
+            now.clone(),
+        );
+        stale.save(Some(&legacy)).unwrap();
+        assert!(
+            RouteTable::load_with_legacy(&primary, Some(&legacy))
+                .get("ada")
+                .is_some()
+        );
+
+        let fixtures = [
+            ("wrapped", "hub_managed"),
+            ("flat", "hub_managed"),
+            ("wrapped", "codex"),
+            ("flat", "codex"),
+            ("agent-bus", "codex"),
+        ];
+        let unsupported = [
+            serde_json::json!("codex_app_server_v1"),
+            serde_json::json!("future_v2"),
+            serde_json::json!(""),
+            Value::Null,
+            serde_json::json!(17),
+            serde_json::json!(true),
+            serde_json::json!(["acp_v1_stdio"]),
+            serde_json::json!({"kind": "acp_v1_stdio"}),
+            serde_json::json!(" acp_v1_stdio "),
+            serde_json::json!("NATIVE"),
+        ];
+        for (shape, kind) in fixtures {
+            for protocol in &unsupported {
+                let mut route = if kind == "hub_managed" {
+                    serde_json::json!({
+                        "kind": kind, "vendor": "antigravity", "hosted_id": "antigravity:ada",
+                        "native_session_id": "native-thread", "hub_socket_path": tmp.path().join("fixture.sock"),
+                        "generation": 3,
+                    })
+                } else {
+                    serde_json::json!({"kind": kind, "thread_id": "old-thread"})
+                };
+                route["session_protocol"] = protocol.clone();
+                let mut entries = serde_json::json!({
+                    "ada": {"persona": "ada", "explicit": true, "route": route, "updated_at": now},
+                    "bea": {"persona": "bea", "route": {"kind": "codex", "thread_id": "healthy"}, "updated_at": now},
+                });
+                let snapshot = match shape {
+                    "wrapped" => serde_json::json!({"entries": entries}),
+                    "agent-bus" => {
+                        entries["ada"] = route;
+                        entries["bea"] =
+                            serde_json::json!({"kind": "codex", "thread_id": "healthy"});
+                        entries
+                    }
+                    _ => entries,
+                };
+                let bytes = serde_json::to_vec(&snapshot).unwrap();
+                fs::write(&primary, &bytes).unwrap();
+
+                let context = format!("{shape} {kind} {protocol}");
+                let public = RouteTable::load(Some(&primary));
+                assert!(
+                    public.get("bea").is_some(),
+                    "{context}: unrelated route lost"
+                );
+                assert!(
+                    public.get("ada").is_none() && public.is_protocol_blocked(" ADA "),
+                    "{context}: unsupported route loaded"
+                );
+                let mut diagnostic = RouteTable::load_with_legacy(&primary, Some(&legacy));
+                assert!(
+                    diagnostic.get("bea").is_some(),
+                    "{context}: primary lost to fallback"
+                );
+                assert!(
+                    diagnostic.get("ada").is_none(),
+                    "{context}: legacy route resurrected"
+                );
+                assert_eq!(
+                    RouteTable::read_writer_file(&primary).unwrap_err().kind(),
+                    io::ErrorKind::InvalidData,
+                    "{context}"
+                );
+                assert_eq!(
+                    RouteTable::load_for_write(Some(&primary))
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::InvalidData,
+                    "{context}"
+                );
+
+                let mut cached = stale.clone();
+                cached.merge_newer(diagnostic.clone());
+                assert!(
+                    cached.get("ada").is_none(),
+                    "{context}: cached route resurrected"
+                );
+                diagnostic.merge_newer(stale.clone());
+                assert!(
+                    diagnostic.get("ada").is_none(),
+                    "{context}: merged route resurrected"
+                );
+                assert_eq!(
+                    diagnostic.save(Some(&primary)).unwrap_err().kind(),
+                    io::ErrorKind::InvalidData,
+                    "{context}"
+                );
+                assert_eq!(
+                    fs::read(&primary).unwrap(),
+                    bytes,
+                    "{context}: source changed"
+                );
+            }
+        }
+
+        let thread = "018fad03-5d92-73bd-a0e6-36125a5458fd";
+        codex_rollout_fixture(tmp.path(), thread, "ada", 1_700_000_000_001);
+        let mut clean = RouteTable::default();
+        clean.discover_routes(Some(tmp.path()), now.clone());
+        assert!(
+            clean.get("ada").is_some(),
+            "discovery fixture must be usable"
+        );
+        let mut blocked = RouteTable::load(Some(&primary));
+        blocked.discover_routes(Some(tmp.path()), now.clone());
+        assert!(blocked.get("ada").is_none(), "discovery resurrected ada");
+        assert!(blocked.get("bea").is_some());
+        assert!(
+            blocked
+                .register_route_checked(RegisterRouteCheckArgs {
+                    persona: "ada".into(),
+                    route: VendorRoute::codex(thread.into(), None),
+                    explicit: true,
+                    replace: true,
+                    hosted_id: None,
+                    hydration_generation: None,
+                    hosted_session_verified: false,
+                    unverified_process: false,
+                    allow_host_probes: false,
+                    incumbent_dead_override: None,
+                    at: now,
+                })
+                .is_err()
+        );
+
+        let mut native = serde_json::to_value(&stale).unwrap();
+        native["entries"]["ada"]["route"]["session_protocol"] = serde_json::json!("native");
+        fs::write(&primary, native.to_string()).unwrap();
+        let explicit_native = RouteTable::load(Some(&primary));
+        assert!(!explicit_native.is_protocol_blocked("ada"));
+        assert!(explicit_native.get("ada").is_some());
+    }
+
+    #[test]
     fn durable_fallback_follows_the_effective_primary_and_discovery_policy() {
         let default = Path::new("/runtime/fl-wire-routes.json");
         let legacy = PathBuf::from("/home/fixture/.cache/agent-bus/routes.json");
@@ -8012,7 +8335,8 @@ mod tests {
         });
         let bytes = valid.to_string();
         fs::write(&path, &bytes).unwrap();
-        let recovered = RouteTable::decode_legacy_route_file(&bytes).unwrap();
+        let recovered =
+            RouteTable::decode_legacy_route_file(&serde_json::from_str(&bytes).unwrap()).unwrap();
         let checked = RouteTable::read_writer_file(&path)
             .unwrap()
             .expect("the fixture wrote the route file");
@@ -8049,7 +8373,9 @@ mod tests {
             let mut malformed = valid.clone();
             malformed[persona][field] = value;
             let bytes = malformed.to_string();
-            let recovered = RouteTable::decode_legacy_route_file(&bytes).unwrap();
+            let recovered =
+                RouteTable::decode_legacy_route_file(&serde_json::from_str(&bytes).unwrap())
+                    .unwrap();
             if survives_recovery {
                 let route = &recovered.get(persona).unwrap().route;
                 assert_eq!(serde_json::to_value(route).unwrap(), expected[persona]);
