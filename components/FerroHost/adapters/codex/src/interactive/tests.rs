@@ -10,6 +10,8 @@ use std::sync::mpsc;
 use tempfile::TempDir;
 
 mod review_guards;
+#[cfg(target_os = "linux")]
+mod supervised;
 
 const THREAD: &str = "01234567-89ab-cdef-0123-456789abcdef";
 const OTHER: &str = "01234567-89ab-cdef-0123-456789abcdea";

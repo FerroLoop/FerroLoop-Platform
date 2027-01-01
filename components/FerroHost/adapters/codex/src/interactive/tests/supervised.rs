@@ -1,0 +1,452 @@
+use std::fs;
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
+use std::thread;
+
+use super::*;
+
+const FIXTURE_PID: &str = "fixture-pid";
+const FIXTURE_MODE: &str = "fixture-mode";
+const FIXTURE_CALLS: &str = "fixture-calls";
+const FAKE_EXEC_ENV: &str = "FERROHOST_CODEX_C1_FAKE_EXEC";
+
+struct PrivateFixture {
+    home: TempDir,
+    factory: CodexInteractiveSessionFactory,
+}
+
+impl PrivateFixture {
+    fn new(mode: &str) -> Self {
+        let home = tempfile::Builder::new().prefix("c1-").tempdir().unwrap();
+        fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let endpoint = home.path().join(crate::CODEX_CONTROL_SOCKET_REL);
+        let parent = endpoint.parent().unwrap();
+        fs::create_dir(parent).unwrap();
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(home.path().join(FIXTURE_MODE), mode).unwrap();
+        let executable = home.path().join("fake-app-server");
+        let test_executable = std::env::current_exe().unwrap();
+        let escaped = test_executable.to_str().unwrap().replace('\'', "'\"'\"'");
+        fs::write(
+            &executable,
+            format!(
+                "#!/bin/sh\n[ \"$#\" -eq 3 ] && [ \"$1\" = 'app-server' ] && [ \"$2\" = '--listen' ] && [ \"$3\" = 'unix://' ] || exit 97\n\
+                 {FAKE_EXEC_ENV}=1 exec '{escaped}' --exact interactive::tests::supervised::fake_exec_entry\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let factory = CodexInteractiveSessionFactory::with_supervised_endpoint(
+            executable,
+            home.path().into(),
+        );
+        Self { home, factory }
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.home.path().join(crate::CODEX_CONTROL_SOCKET_REL)
+    }
+
+    fn pid(&self) -> u32 {
+        let deadline = Instant::now() + TEST_WAIT;
+        loop {
+            if let Ok(pid) = fs::read_to_string(self.home.path().join(FIXTURE_PID))
+                && let Ok(pid) = pid.parse()
+            {
+                return pid;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "offline fake executable was never entered"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn assert_clean(&self) {
+        let pid = self.pid();
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "owned worker {pid} survived"
+        );
+        assert_eq!(
+            open_connections(pid),
+            0,
+            "owned worker {pid} connection was leaked"
+        );
+        assert!(
+            fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter_map(|entry| fs::read_link(entry.path()).ok())
+                .all(|target| target != self.home.path()),
+            "the private home lease was leaked",
+        );
+    }
+
+    fn open(&self) -> Result<CodexInteractiveSession, VendorAdapterError> {
+        self.factory.open(
+            &bind(),
+            self.home.path(),
+            interactive_permissions(Posture::Ask, true).unwrap(),
+            None,
+            TEST_WAIT,
+        )
+    }
+}
+
+fn socket_peer_pid(fd: RawFd) -> Option<u32> {
+    let mut credentials = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut size = std::mem::size_of_val(&credentials) as libc::socklen_t;
+    // SO_PEERCRED only inspects the kernel-owned socket; unrelated or closed FDs return an error.
+    let result = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::from_mut(&mut credentials).cast(),
+            &mut size,
+        )
+    };
+    (result == 0).then_some(credentials.pid as u32)
+}
+
+fn open_connections(pid: u32) -> usize {
+    fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .filter(|&fd| socket_peer_pid(fd) == Some(pid))
+        .count()
+}
+
+#[test]
+fn fake_exec_entry() {
+    if std::env::var_os(FAKE_EXEC_ENV).as_deref() != Some("1".as_ref()) {
+        return;
+    }
+    let home = PathBuf::from(std::env::var_os("CODEX_HOME").unwrap());
+    assert_eq!(std::env::var_os("HOME").as_deref(), Some(home.as_os_str()));
+    assert_eq!(std::env::current_dir().unwrap(), home);
+    for key in ["OPENAI_API_KEY", "AGENT_PERSONA", "PATH"] {
+        assert!(
+            std::env::var_os(key).is_none(),
+            "unexpected inherited {key}"
+        );
+    }
+    assert!(
+        fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|entry| fs::read_link(entry.path()).ok())
+            .all(|target| !target.ends_with("fixture-inheritable-fd")),
+        "the worker inherited a parent descriptor"
+    );
+    fs::write(home.join(FIXTURE_PID), std::process::id().to_string()).unwrap();
+    let mode = fs::read_to_string(home.join(FIXTURE_MODE)).unwrap();
+    if matches!(mode.as_str(), "no-listener" | "wrong-peer") {
+        thread::sleep(Duration::from_secs(15));
+        return;
+    }
+    let socket = home.join(crate::CODEX_CONTROL_SOCKET_REL);
+    if mode == "symlink" {
+        let target = socket.with_extension("real");
+        let _listener = UnixListener::bind(&target).unwrap();
+        symlink(target, socket).unwrap();
+        thread::sleep(Duration::from_secs(15));
+        return;
+    }
+    let listener = UnixListener::bind(&socket).unwrap();
+    let server = serve(Box::new(listener), move |conn| match mode.as_str() {
+        "replaced" => {
+            conn.handshake();
+            let initialize = rpc(conn, "initialize");
+            fs::rename(&socket, socket.with_extension("original")).unwrap();
+            fs::write(&socket, b"foreign replacement").unwrap();
+            reply(conn, &initialize, json!({"userAgent":"codex-cli/0.180.0"}));
+            assert!(conn.read_client_frame().is_none());
+        }
+        "resume-mismatch" => {
+            ready(conn);
+            let resume = conn.expect_json();
+            let method = resume["method"].as_str().unwrap();
+            fs::write(home.join(FIXTURE_CALLS), method).unwrap();
+            assert_eq!(method, "thread/resume");
+            assert_eq!(
+                resume["params"],
+                json!({"threadId":THREAD,"excludeTurns":true})
+            );
+            reply(conn, &resume, allocation(&home, OTHER));
+            if let Some(frame) = conn.read_client_frame()
+                && frame.opcode == OP_TEXT
+            {
+                fs::write(home.join(FIXTURE_CALLS), b"unexpected additional request").unwrap();
+            }
+        }
+        "stalled-attach" => {
+            conn.handshake();
+            rpc(conn, "initialize");
+            thread::sleep(Duration::from_secs(15));
+        }
+        "ready" => {
+            boot(conn, &home);
+            while let Some(frame) = conn.read_client_frame() {
+                if frame.opcode == OP_CLOSE {
+                    break;
+                }
+                let request = frame.json();
+                match request["method"].as_str() {
+                    Some("thread/read") => {
+                        reply(
+                            conn,
+                            &request,
+                            json!({"thread":thread(&home,THREAD,"idle")}),
+                        );
+                    }
+                    Some("thread/turns/list") => {
+                        reply(conn, &request, json!({"data":[],"nextCursor":null}));
+                    }
+                    _ => panic!("unexpected request: {request}"),
+                }
+            }
+        }
+        _ => panic!("unknown fixture mode"),
+    });
+    server.join().unwrap();
+    thread::sleep(Duration::from_secs(15));
+}
+
+#[test]
+fn two_sessions_close_and_drop_without_affecting_the_other() {
+    let first = PrivateFixture::new("ready");
+    let second = PrivateFixture::new("ready");
+    let first_session = first.open().unwrap();
+    let second_session = second.open().unwrap();
+    let first_pid = first.pid();
+    let second_pid = second.pid();
+    assert_ne!(first_pid, second_pid);
+    assert_eq!(open_connections(first_pid), 1);
+    assert_eq!(open_connections(second_pid), 1);
+    let socket = first.socket();
+    fs::rename(&socket, socket.with_extension("original")).unwrap();
+    let _foreign = UnixListener::bind(&socket).unwrap();
+    let foreign = VendorDaemonLaunchEvidence::socket_identity(&socket);
+    assert!(first.open().is_err());
+    first_session.close_session(TEST_WAIT).unwrap();
+    first_session.close_session(TEST_WAIT).unwrap();
+    first.assert_clean();
+    assert_eq!(
+        VendorDaemonLaunchEvidence::socket_identity(&socket),
+        foreign
+    );
+    assert_eq!(open_connections(second_pid), 1);
+    assert_eq!(
+        second_session
+            .observe(&second_session.binding(), TEST_WAIT)
+            .unwrap(),
+        AdapterReadiness::ReadyIdle
+    );
+    drop(second_session);
+    second.assert_clean();
+}
+
+#[test]
+fn foreign_endpoint_is_preserved_without_spawning() {
+    for kind in ["file", "dangling", "socket"] {
+        let fixture = PrivateFixture::new("ready");
+        let socket = fixture.socket();
+        let _listener = match kind {
+            "file" => {
+                fs::write(&socket, b"foreign").unwrap();
+                None
+            }
+            "dangling" => {
+                symlink(fixture.home.path().join("missing"), &socket).unwrap();
+                None
+            }
+            _ => Some(UnixListener::bind(&socket).unwrap()),
+        };
+        let before = fs::symlink_metadata(&socket).unwrap();
+        assert!(fixture.open().is_err());
+        assert!(!fixture.home.path().join(FIXTURE_PID).exists());
+        let after = fs::symlink_metadata(&socket).unwrap();
+        assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
+    }
+}
+
+#[test]
+fn rejects_wrong_peer_and_replacement_without_unlinking() {
+    let fixture = PrivateFixture::new("wrong-peer");
+    let socket = fixture.socket();
+    thread::scope(|scope| {
+        let attach = scope.spawn(|| fixture.open());
+        fixture.pid();
+        let _foreign = UnixListener::bind(&socket).unwrap();
+        assert!(attach.join().unwrap().is_err());
+        fixture.assert_clean();
+        assert!(
+            fs::symlink_metadata(&socket)
+                .unwrap()
+                .file_type()
+                .is_socket()
+        );
+    });
+    let fixture = PrivateFixture::new("replaced");
+    assert!(fixture.open().is_err());
+    fixture.assert_clean();
+    assert_eq!(fs::read(fixture.socket()).unwrap(), b"foreign replacement");
+}
+
+#[test]
+fn rejects_a_symlink_even_when_its_socket_belongs_to_the_owned_worker() {
+    let fixture = PrivateFixture::new("symlink");
+    assert!(fixture.open().is_err());
+    fixture.assert_clean();
+    assert_eq!(
+        fs::read_link(fixture.socket()).unwrap(),
+        fixture.socket().with_extension("real")
+    );
+}
+
+#[test]
+fn startup_and_attach_timeouts_reap_workers_and_connections() {
+    for mode in ["no-listener", "stalled-attach"] {
+        let fixture = PrivateFixture::new(mode);
+        let started = Instant::now();
+        assert!(
+            fixture
+                .factory
+                .launch(&launch_request(&fixture.home), Duration::from_millis(350))
+                .is_err()
+        );
+        assert!(
+            started.elapsed() < TEST_WAIT,
+            "timeout cleanup was unbounded"
+        );
+        fixture.assert_clean();
+    }
+}
+
+#[test]
+fn exact_resume_failure_never_allocates_another_thread_or_disturbs_a_separate_worker() {
+    let survivor = PrivateFixture::new("ready");
+    let survivor_session = survivor.open().unwrap();
+    let survivor_pid = survivor.pid();
+    let fixture = PrivateFixture::new("resume-mismatch");
+    let request = InteractiveResumeRequest {
+        request: AttachOrResumeRequest::new(bind().with_vendor_session_id(THREAD), THREAD),
+        cwd: fixture.home.path().to_owned(),
+        posture: Posture::Ask,
+        sandbox: true,
+        binary_override: None,
+        extra_env: Vec::new(),
+        mode: InteractiveResumeMode::Load,
+    };
+    assert!(fixture.factory.resume(&request, TEST_WAIT).is_err());
+    assert_eq!(
+        fs::read_to_string(fixture.home.path().join(FIXTURE_CALLS)).unwrap(),
+        "thread/resume"
+    );
+    fixture.assert_clean();
+    assert_eq!(open_connections(survivor_pid), 1);
+    assert_eq!(
+        survivor_session
+            .observe(&survivor_session.binding(), TEST_WAIT)
+            .unwrap(),
+        AdapterReadiness::ReadyIdle,
+    );
+    drop(survivor_session);
+    survivor.assert_clean();
+}
+
+#[test]
+fn concurrent_close_under_state_contention_reaps_child_and_closes_connection() {
+    let fixture = PrivateFixture::new("ready");
+    let session = fixture.open().unwrap();
+    let pid = fixture.pid();
+    let state = session.lock(Instant::now() + TEST_WAIT).unwrap();
+    thread::scope(|scope| {
+        let first = scope.spawn(|| session.close_session(Duration::from_millis(300)));
+        let second = scope.spawn(|| session.close_session(Duration::from_millis(300)));
+        let deadline = Instant::now() + TEST_WAIT;
+        while Path::new(&format!("/proc/{pid}")).exists() {
+            assert!(
+                Instant::now() < deadline,
+                "state contention delayed child cleanup"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        drop(state);
+        first.join().unwrap().unwrap();
+        second.join().unwrap().unwrap();
+    });
+    fixture.assert_clean();
+    assert!(session.lock(Instant::now() + TEST_WAIT).is_err());
+}
+
+#[test]
+fn expired_close_kills_eagerly_and_finishes_when_the_state_guard_releases() {
+    let fixture = PrivateFixture::new("ready");
+    let session = fixture.open().unwrap();
+    let pid = fixture.pid();
+    let state = session.lock(Instant::now() + TEST_WAIT).unwrap();
+    let started = Instant::now();
+    assert!(session.close_session(Duration::ZERO).is_err());
+    assert!(started.elapsed() < Duration::from_millis(200));
+    assert!(session.lock(Instant::now() + TEST_WAIT).is_err());
+    let deadline = Instant::now() + TEST_WAIT;
+    while Path::new(&format!("/proc/{pid}")).exists() {
+        assert!(Instant::now() < deadline, "the owned worker was not reaped");
+        thread::sleep(Duration::from_millis(1));
+    }
+    drop(state);
+    session.close_session(TEST_WAIT).unwrap();
+    fixture.assert_clean();
+}
+
+#[test]
+fn borrowed_close_and_drop_preserve_an_external_endpoint() {
+    let (tmp, factory, listener) = fixture();
+    let socket = tmp.path().join(crate::CODEX_CONTROL_SOCKET_REL);
+    let identity = VendorDaemonLaunchEvidence::socket_identity(&socket);
+    for close in [true, false] {
+        let cwd = tmp.path().to_owned();
+        let server = serve(Box::new(listener.try_clone().unwrap()), move |conn| {
+            boot(conn, &cwd);
+            if close {
+                assert_eq!(conn.read_client_frame().unwrap().opcode, OP_CLOSE);
+            } else {
+                assert!(conn.read_client_frame().is_none());
+            }
+        });
+        let session = factory.launch(&launch_request(&tmp), TEST_WAIT).unwrap();
+        if close {
+            session.close_session(TEST_WAIT).unwrap();
+        }
+        drop(session);
+        server.join().unwrap();
+        assert_eq!(
+            VendorDaemonLaunchEvidence::socket_identity(&socket),
+            identity
+        );
+    }
+}
+
+#[test]
+fn owned_worker_does_not_inherit_a_non_cloexec_descriptor() {
+    let fixture = PrivateFixture::new("ready");
+    let file = fs::File::create(fixture.home.path().join("fixture-inheritable-fd")).unwrap();
+    // Make a descriptor intentionally inheritable for this test. The parent retains its copy.
+    assert_eq!(
+        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) },
+        0
+    );
+    let session = fixture.open().unwrap();
+    assert!(file.metadata().is_ok());
+    drop(session);
+    fixture.assert_clean();
+}

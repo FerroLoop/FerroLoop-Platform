@@ -1,5 +1,7 @@
-//! Offline-only app-server factory for a caller-attested, isolated endpoint.
+//! Offline-only app-server factory for a borrowed or supervised isolated endpoint.
 
+#[cfg(target_os = "linux")]
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
@@ -29,6 +31,11 @@ use crate::thread_permissions::ThreadPermissions;
 mod state;
 use state::{SessionState, TurnAttempt, TurnRecord, valid_event_id};
 
+#[cfg(target_os = "linux")]
+mod supervision;
+#[cfg(target_os = "linux")]
+use supervision::{SupervisedLaunch, SupervisedWorker};
+
 #[cfg(test)]
 mod tests;
 
@@ -46,16 +53,51 @@ const MAX_HISTORY_PAGES: usize = 8;
 const HISTORY_PAGE_SIZE: usize = 32;
 const PROJECTION_EPOCH: u64 = 1;
 
-/// Factory for an isolated app-server supplied by the offline conformance caller.
-/// It owns no process and does not resolve an ambient Codex socket.
+/// Factory for an app-server supplied by the offline conformance caller.
 #[derive(Debug)]
 pub struct CodexInteractiveSessionFactory {
-    endpoint: VendorDaemonLaunchEvidence,
+    endpoint: FactoryEndpoint,
+}
+
+#[derive(Debug)]
+enum FactoryEndpoint {
+    Borrowed(VendorDaemonLaunchEvidence),
+    #[cfg(target_os = "linux")]
+    Supervised(SupervisedLaunch),
+}
+
+impl FactoryEndpoint {
+    fn config_home(&self) -> &Path {
+        match self {
+            Self::Borrowed(endpoint) => &endpoint.config_home,
+            #[cfg(target_os = "linux")]
+            Self::Supervised(launch) => &launch.config_home,
+        }
+    }
 }
 
 impl CodexInteractiveSessionFactory {
+    /// Borrow the supplied endpoint without assuming responsibility for its process or files.
     pub fn with_attested_endpoint(endpoint: VendorDaemonLaunchEvidence) -> Self {
-        Self { endpoint }
+        Self {
+            endpoint: FactoryEndpoint::Borrowed(endpoint),
+        }
+    }
+
+    /// Run an explicit foreground app-server executable for offline conformance on Linux.
+    ///
+    /// The caller supplies a trusted absolute executable and a canonical, current-user-owned
+    /// mode 0700 home with a mode 0700 control directory and an unused control socket pathname.
+    /// The caller owns the private home and all of its files, including the socket after close.
+    /// Each driver owns only its launched process and its connection.
+    #[cfg(target_os = "linux")]
+    pub fn with_supervised_endpoint(executable: PathBuf, config_home: PathBuf) -> Self {
+        Self {
+            endpoint: FactoryEndpoint::Supervised(SupervisedLaunch {
+                executable,
+                config_home,
+            }),
+        }
     }
 
     fn open(
@@ -76,8 +118,23 @@ impl CodexInteractiveSessionFactory {
         SystemRandom::new()
             .fill(&mut permission_nonce)
             .map_err(|_| protocol_error("could not establish the interactive permission epoch"))?;
-        let mut conn = InteractiveConnection::connect(&self.endpoint, deadline)
+        #[cfg(target_os = "linux")]
+        let mut supervised = None;
+        #[cfg(target_os = "linux")]
+        let endpoint = match &self.endpoint {
+            FactoryEndpoint::Borrowed(endpoint) => endpoint,
+            FactoryEndpoint::Supervised(launch) => {
+                &supervised.insert(launch.start(deadline)?).endpoint
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let FactoryEndpoint::Borrowed(endpoint) = &self.endpoint;
+        let mut conn = InteractiveConnection::connect(endpoint, deadline)
             .map_err(|_| protocol_error("app-server endpoint or profile was not verified"))?;
+        #[cfg(target_os = "linux")]
+        if let Some(supervised) = &supervised {
+            supervised.verify_endpoint()?;
+        }
         let (method, params) = if let Some(id) = existing {
             (
                 "thread/resume",
@@ -134,11 +191,17 @@ impl CodexInteractiveSessionFactory {
                 "interactive state was ambiguous during attach",
             ));
         }
+        #[cfg(target_os = "linux")]
+        if let Some(supervised) = &supervised {
+            supervised.verify_endpoint()?;
+        }
         Ok(CodexInteractiveSession {
             binding,
             thread_id: id.to_owned(),
             cwd: cwd.to_owned(),
             state: Mutex::new(state),
+            #[cfg(target_os = "linux")]
+            supervised: supervised.map(|worker| worker.worker),
         })
     }
 }
@@ -188,7 +251,7 @@ impl InteractiveSessionFactory for CodexInteractiveSessionFactory {
             || attach
                 .home_dir
                 .as_deref()
-                .is_some_and(|home| home != self.endpoint.config_home)
+                .is_some_and(|home| home != self.endpoint.config_home())
             || attach.persona.is_some()
             || attach.model.is_some()
             || attach.thinking_effort.is_some()
@@ -425,7 +488,53 @@ pub struct CodexInteractiveSession {
     thread_id: String,
     cwd: PathBuf,
     state: Mutex<SessionState>,
+    #[cfg(target_os = "linux")]
+    supervised: Option<SupervisedWorker>,
 }
+
+#[cfg(target_os = "linux")]
+struct StateGuard<'a> {
+    inner: Option<MutexGuard<'a, SessionState>>,
+    session: &'a CodexInteractiveSession,
+}
+
+#[cfg(target_os = "linux")]
+impl Deref for StateGuard<'_> {
+    type Target = SessionState;
+
+    fn deref(&self) -> &Self::Target {
+        self.inner.as_deref().expect("state guard has not dropped")
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.inner
+            .as_deref_mut()
+            .expect("state guard has not dropped")
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for StateGuard<'_> {
+    fn drop(&mut self) {
+        // Release the operation's guard before checking the close gate. A concurrent closer
+        // either acquires the mutex itself or leaves it for the final in-flight operation.
+        drop(self.inner.take());
+        if self.session.owned_close_started() {
+            let mut state = match self.session.state.try_lock() {
+                Ok(state) => state,
+                Err(TryLockError::Poisoned(error)) => error.into_inner(),
+                Err(TryLockError::WouldBlock) => return,
+            };
+            self.session.close_locked(&mut state, Instant::now());
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+type StateGuard<'a> = MutexGuard<'a, SessionState>;
 
 impl std::fmt::Debug for CodexInteractiveSession {
     fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -436,8 +545,12 @@ impl std::fmt::Debug for CodexInteractiveSession {
 }
 
 impl CodexInteractiveSession {
-    fn snapshot_state(&self) -> Option<MutexGuard<'_, SessionState>> {
-        let mut state = self.state.try_lock().ok()?;
+    fn snapshot_state(&self) -> Option<StateGuard<'_>> {
+        let mut state = self.state_guard(self.state.try_lock().ok()?);
+        #[cfg(target_os = "linux")]
+        if self.owned_close_started() {
+            self.close_locked(&mut state, Instant::now());
+        }
         if !state.fenced {
             let result = state.conn.poll_available(Instant::now() + SNAPSHOT_SLICE);
             state.fence_on_protocol_error(&result);
@@ -446,7 +559,42 @@ impl CodexInteractiveSession {
         Some(state)
     }
 
-    fn lock(&self, deadline: Instant) -> Result<MutexGuard<'_, SessionState>, VendorAdapterError> {
+    fn state_guard<'a>(&'a self, state: MutexGuard<'a, SessionState>) -> StateGuard<'a> {
+        #[cfg(target_os = "linux")]
+        {
+            StateGuard {
+                inner: Some(state),
+                session: self,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        state
+    }
+
+    #[cfg(target_os = "linux")]
+    fn owned_close_started(&self) -> bool {
+        self.supervised
+            .as_ref()
+            .is_some_and(SupervisedWorker::closing)
+    }
+
+    fn lock(&self, deadline: Instant) -> Result<StateGuard<'_>, VendorAdapterError> {
+        #[cfg(target_os = "linux")]
+        if self.owned_close_started() {
+            return Err(protocol_error("the supervised app-server is closing"));
+        }
+        let state = self.state_guard(self.lock_state(deadline)?);
+        #[cfg(target_os = "linux")]
+        if self.owned_close_started() {
+            return Err(protocol_error("the supervised app-server is closing"));
+        }
+        Ok(state)
+    }
+
+    fn lock_state(
+        &self,
+        deadline: Instant,
+    ) -> Result<MutexGuard<'_, SessionState>, VendorAdapterError> {
         loop {
             if Instant::now() >= deadline {
                 return Err(protocol_error("interactive operation deadline expired"));
@@ -463,6 +611,17 @@ impl CodexInteractiveSession {
                 }
             }
         }
+    }
+
+    fn close_locked(&self, state: &mut SessionState, deadline: Instant) {
+        if state.explicitly_closed && !state.conn.is_open() {
+            return;
+        }
+        state.conn.close(deadline);
+        state.drain_events(&self.binding);
+        state.explicitly_closed = true;
+        state.fenced = true;
+        state.change();
     }
 
     fn read_rpc(
@@ -1070,12 +1229,23 @@ impl InteractiveSessionDriver for CodexInteractiveSession {
 
     fn close_session(&self, timeout: Duration) -> Result<(), VendorAdapterError> {
         let deadline = deadline(timeout, CONTROL_LIMIT);
+        #[cfg(target_os = "linux")]
+        if let Some(worker) = &self.supervised {
+            // Terminate the exact worker even when an operation has the connection locked.
+            let stopped = worker.stop(deadline);
+            let state = match self.state.try_lock() {
+                Ok(state) => Ok(state),
+                Err(TryLockError::Poisoned(error)) => Ok(error.into_inner()),
+                Err(TryLockError::WouldBlock) => self.lock_state(deadline),
+            };
+            if let Ok(mut state) = state {
+                self.close_locked(&mut state, Instant::now());
+                return stopped;
+            }
+            return stopped.and(Err(protocol_error("the app-server connection is closing")));
+        }
         let mut state = self.lock(deadline)?;
-        state.conn.close(write_deadline(deadline));
-        state.drain_events(&self.binding);
-        state.explicitly_closed = true;
-        state.fenced = true;
-        state.change();
+        self.close_locked(&mut state, write_deadline(deadline));
         Ok(())
     }
 }
