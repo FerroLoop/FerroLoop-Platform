@@ -2595,6 +2595,130 @@ describe("ACP decommission WS invalidation, reconciliation, and 503 elimination"
     }
   });
 
+  it("default-mount (initialSelectedAgentName=undefined) sole non-ferris agent does not synthesize ghost Ferris or poll ferris/transcript when /agents returns [] while /sessions is pending or fails with 500", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let sessionsMode: "live" | "hold" | "fail-500" | "gone" = "live";
+    let releaseHeldSessions: ((res: Response) => void) | null = null;
+    const qualStopAgent = makeAgent("qual-stop", "Qual-stop");
+    const qualStopSession = makeAcpSession("qual-stop", "acp-pending-1", "epoch-pending-1");
+
+    const h = mountDecommissionHarness({
+      initialSelectedAgentName: undefined,
+      initialAgents: [qualStopAgent],
+      initialRoutes: [makeHubManagedRoute("qual-stop")],
+      initialLiveness: [makeLiveness("qual-stop")],
+      initialSessions: [qualStopSession],
+      onSessions: () => {
+        if (sessionsMode === "hold") {
+          sessionsMode = "fail-500";
+          return new Promise<Response>((resolve) => {
+            releaseHeldSessions = resolve;
+          });
+        }
+        if (sessionsMode === "fail-500") {
+          return jsonResponse({ error: "transient sessions 500" }, 500);
+        }
+        return jsonResponse({
+          sessions: sessionsMode === "live" ? [qualStopSession] : [],
+        });
+      },
+      onTranscript: (target) => {
+        if (target === qualStopSession.id && sessionsMode === "live") {
+          return jsonResponse({
+            session_id: qualStopSession.id,
+            resolved_session_id: qualStopSession.id,
+            acp_session_id: "acp-pending-1",
+            transcript_epoch: "epoch-pending-1",
+            transcript_availability: "available",
+            transcript_truncated: false,
+            transcript_revision: 1,
+            total_turns: 1,
+            turns: [acpTurn(0, "assistant", "Sole pending-guard turn", "acp-pend-0")],
+            is_busy: false,
+            is_working: false,
+            queue: [],
+          } satisfies SessionTranscriptResponse);
+        }
+        return jsonResponse(
+          { code: "transcript_unavailable", reason: "source_not_available" },
+          503,
+        );
+      },
+    });
+
+    try {
+      await screen.findByText("Sole pending-guard turn");
+      expect(screen.getByTitle("Active Agent Name")).toHaveTextContent("Qual-stop");
+
+      // Phase 1: WS session.decommission fires; /api/v1/agents immediately returns []
+      // while post-event /api/v1/sessions is STILL held in flight (store.pending non-empty, store.retired empty).
+      sessionsMode = "hold";
+      h.setAgents([]);
+      h.setRoutes([]);
+      h.setLiveness([]);
+      const callsBefore = h.transcriptCalls.length;
+      const agentsCallsBefore = h.getAgentsCallCount();
+
+      h.emitWs("sessions", "session.decommission", {
+        session_id: qualStopSession.id,
+        persona: "qual-stop",
+        mode: "teardown",
+        status: "decommissioned",
+      });
+
+      await waitFor(() => {
+        expect(h.getAgentsCallCount()).toBeGreaterThan(agentsCallsBefore);
+        expect(releaseHeldSessions).not.toBeNull();
+        expect(screen.getByTestId("tier-agent-name")).toHaveTextContent("No Agent Selected");
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
+      });
+
+      // Must NOT synthesize ghost Ferris, must NOT call GET /api/v1/sessions/ferris/transcript,
+      // and must NOT stick on Loading history…
+      expect(screen.queryByText("Ferris")).toBeNull();
+      expect(screen.getByTestId("tier-agent-name")).toHaveTextContent("No Agent Selected");
+      expect(screen.queryByTestId("chat-loading-state")).toBeNull();
+      expect(screen.queryByText("Loading history…")).toBeNull();
+      expect(h.transcriptCalls.slice(callsBefore)).toEqual([]);
+
+      // Phase 2: Held /api/v1/sessions rejects with HTTP 500 and subsequent polls also transiently 500.
+      const sessionsCallsBefore500 = h.getSessionsCallCount();
+      await act(async () => {
+        releaseHeldSessions!(jsonResponse({ error: "transient sessions 500" }, 500));
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(11_000);
+      });
+      expect(h.getSessionsCallCount()).toBeGreaterThan(sessionsCallsBefore500);
+      expect(screen.queryByText("Ferris")).toBeNull();
+      expect(screen.getByTestId("tier-agent-name")).toHaveTextContent("No Agent Selected");
+      expect(screen.queryByTestId("chat-loading-state")).toBeNull();
+      expect(screen.queryByText("Loading history…")).toBeNull();
+      expect(h.transcriptCalls.slice(callsBefore)).toEqual([]);
+
+      // Phase 3: Post-event /api/v1/sessions recovers and resolves [] -> settles cleanly on No Agent Selected.
+      sessionsMode = "gone";
+      const sessionsCallsBeforeRecovery = h.getSessionsCallCount();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(8_000);
+      });
+      await waitFor(() => {
+        expect(h.getSessionsCallCount()).toBeGreaterThan(sessionsCallsBeforeRecovery);
+        expect(screen.queryByTestId("agent-row-qual-stop")).toBeNull();
+        expect(screen.getByTestId("tier-agent-name")).toHaveTextContent("No Agent Selected");
+        expect(screen.getByTestId("chat-empty-state")).toBeInTheDocument();
+      });
+      expect(screen.queryByText("Ferris")).toBeNull();
+      expect(screen.queryByTestId("chat-loading-state")).toBeNull();
+      expect(screen.queryByText("Loading history…")).toBeNull();
+      expect(h.transcriptCalls.slice(callsBefore)).toEqual([]);
+    } finally {
+      h.unmount();
+    }
+  });
+
   it("does not wipe live ACP seen cursors or identities when discarding a protocol-less (null/null/null) Native PTY same-ID incarnation", async () => {
     let stage: "native" | "acp-1" | "acp-2" = "native";
     let resolveDecommission!: (res: Response) => void;

@@ -567,6 +567,21 @@ export function isTargetRetiredDecommission(
 }
 
 /**
+ * Returns `true` when at least one pending decommission target exists in `authEpoch`.
+ */
+export function hasPendingDecommissionInEpoch(
+  store: DecommissionReconcileStore,
+  authEpoch: number,
+): boolean {
+  for (const entry of store.pending.values()) {
+    if (entry.authEpoch === authEpoch) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Returns `true` when at least one retired decommission target exists in `authEpoch`.
  */
 export function hasRetiredDecommissionInEpoch(

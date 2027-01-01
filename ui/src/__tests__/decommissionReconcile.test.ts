@@ -5,6 +5,7 @@ import {
   createDecommissionReconcileStore,
   findMatchingSessionForTarget,
   hasAcpIdentity,
+  hasPendingDecommissionInEpoch,
   hasRetiredDecommissionInEpoch,
   isReplacementForCaptured,
   isSameIncarnationAsCaptured,
@@ -492,8 +493,9 @@ describe("decommissionReconcile pure state machine", () => {
     expect(isTargetPendingOrRetiredDecommission(store, 1, { personaKey: "qual-stop" })).toBe(false);
   });
 
-  it("enforces authEpoch isolation and reports hasRetiredDecommissionInEpoch accurately", () => {
+  it("enforces authEpoch isolation and reports hasPendingDecommissionInEpoch and hasRetiredDecommissionInEpoch accurately", () => {
     const store = createDecommissionReconcileStore();
+    expect(hasPendingDecommissionInEpoch(store, 1)).toBe(false);
     expect(hasRetiredDecommissionInEpoch(store, 1)).toBe(false);
 
     registerPendingDecommission(store, {
@@ -504,6 +506,8 @@ describe("decommissionReconcile pure state machine", () => {
       captured: makeCaptured(),
       capturedOwner: makeOwner(),
     });
+    expect(hasPendingDecommissionInEpoch(store, 1)).toBe(true);
+    expect(hasPendingDecommissionInEpoch(store, 2)).toBe(false);
     expect(isTargetPendingDecommission(store, 1, { personaKey: "qual-stop" })).toBe(true);
     expect(isTargetPendingDecommission(store, 2, { personaKey: "qual-stop" })).toBe(false);
     expect(hasRetiredDecommissionInEpoch(store, 1)).toBe(false);
@@ -514,10 +518,23 @@ describe("decommissionReconcile pure state machine", () => {
       sessionId: "synthetic:qual-stop",
       minSessionsSeq: 6,
     });
+    expect(hasPendingDecommissionInEpoch(store, 1)).toBe(false);
     expect(hasRetiredDecommissionInEpoch(store, 1)).toBe(true);
     expect(hasRetiredDecommissionInEpoch(store, 2)).toBe(false);
     expect(isTargetRetiredDecommission(store, 1, { personaKey: "qual-stop" })).toBe(true);
     expect(isTargetRetiredDecommission(store, 2, { personaKey: "qual-stop" })).toBe(false);
+
+    // Re-add a pending entry in authEpoch 1 so we verify pruning clears both pending and retired.
+    registerPendingDecommission(store, {
+      authEpoch: 1,
+      personaKey: "qual-alpha",
+      sessionId: "synthetic:qual-alpha",
+      minSessionsSeq: 7,
+      captured: makeCaptured({ personaKey: "qual-alpha", sessionId: "synthetic:qual-alpha" }),
+      capturedOwner: makeOwner({ agentKey: "qual-alpha", sessionId: "synthetic:qual-alpha" }),
+    });
+    expect(hasPendingDecommissionInEpoch(store, 1)).toBe(true);
+    expect(hasPendingDecommissionInEpoch(store, 2)).toBe(false);
 
     // Reconciling in authEpoch 2 prunes stale authEpoch 1 entries without emitting actions.
     const nextEpochReconcile = reconcileSessionsSnapshot(store, {
@@ -528,7 +545,34 @@ describe("decommissionReconcile pure state machine", () => {
     expect(nextEpochReconcile.changed).toBe(true);
     expect(nextEpochReconcile.actions).toEqual([]);
     expect(nextEpochReconcile.unretiredSessions).toEqual([]);
+    expect(hasPendingDecommissionInEpoch(store, 1)).toBe(false);
     expect(hasRetiredDecommissionInEpoch(store, 1)).toBe(false);
+
+    // Clearing markers or resetting store clears hasPendingDecommissionInEpoch.
+    registerPendingDecommission(store, {
+      authEpoch: 2,
+      personaKey: "qual-stop",
+      sessionId: "synthetic:qual-stop",
+      minSessionsSeq: 2,
+      captured: makeCaptured(),
+      capturedOwner: makeOwner(),
+    });
+    expect(hasPendingDecommissionInEpoch(store, 2)).toBe(true);
+    expect(hasPendingDecommissionInEpoch(store, 1)).toBe(false);
+    expect(clearDecommissionMarkersForTarget(store, 2, { personaKey: "qual-stop" })).toBe(true);
+    expect(hasPendingDecommissionInEpoch(store, 2)).toBe(false);
+
+    registerPendingDecommission(store, {
+      authEpoch: 2,
+      personaKey: "qual-stop",
+      sessionId: "synthetic:qual-stop",
+      minSessionsSeq: 3,
+      captured: makeCaptured(),
+      capturedOwner: makeOwner(),
+    });
+    expect(hasPendingDecommissionInEpoch(store, 2)).toBe(true);
+    resetDecommissionReconcileStore(store);
+    expect(hasPendingDecommissionInEpoch(store, 2)).toBe(false);
   });
 
   it("does not suppress an alternate session_id query on pending/retired markers while still clearing persona markers on spin-up", () => {

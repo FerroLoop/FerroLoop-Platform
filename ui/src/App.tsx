@@ -42,6 +42,7 @@ import {
   clearRetiredDecommissionMarkersForTarget,
   createDecommissionReconcileStore,
   hasAcpIdentity,
+  hasPendingDecommissionInEpoch,
   hasRetiredDecommissionInEpoch,
   isReplacementForCaptured,
   isSameIncarnationAsCaptured,
@@ -4051,6 +4052,10 @@ export const App: React.FC<AppProps> = ({
         decommissionReconcileRef.current,
         ownerRef.current.authEpoch,
         { personaKey: key, targetId: key },
+      ) ||
+      hasPendingDecommissionInEpoch(
+        decommissionReconcileRef.current,
+        ownerRef.current.authEpoch,
       ) ||
       hasRetiredDecommissionInEpoch(
         decommissionReconcileRef.current,
