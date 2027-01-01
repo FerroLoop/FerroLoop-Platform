@@ -1260,8 +1260,9 @@ fn quarantined_route_vendor(route: &Value, versioned: bool) -> Option<String> {
         }
         _ => return None,
     };
-    let vendor = canonical_vendor_id(vendor);
-    (!matches!(vendor, "" | "host_cli" | "hub_managed")).then(|| vendor.to_ascii_lowercase())
+    let vendor = canonical_vendor_id(vendor).to_ascii_lowercase();
+    (!matches!(vendor.as_str(), "host_cli" | "hub_managed") && is_known_hosted_vendor(&vendor))
+        .then_some(vendor)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -4850,15 +4851,20 @@ impl RouteTable {
             .is_some_and(|persona| self.blocked_protocols.personas.contains(&persona))
     }
 
+    /// Match a quarantined persona or hosted selector across all vendors.
+    pub(crate) fn is_protocol_blocked_persona_selector(&self, selector: &str) -> bool {
+        self.is_protocol_blocked(selector)
+            || parse_hosted_identity(selector)
+                .is_ok_and(|(_, persona)| self.is_protocol_blocked(&persona))
+    }
+
     /// Match a quarantined persona, hosted selector, or opaque native session ID.
     pub fn is_protocol_blocked_selector(&self, selector: &str) -> bool {
-        self.is_protocol_blocked(selector)
+        self.is_protocol_blocked_persona_selector(selector)
             || self
                 .blocked_protocols
                 .native_ids
                 .contains_key(selector.trim())
-            || parse_hosted_identity(selector)
-                .is_ok_and(|(_, persona)| self.is_protocol_blocked(&persona))
     }
 
     /// Check a native identity with its vendor known.

@@ -55,7 +55,7 @@ use crate::dispatch_diagnostics::{
     RouteRegistrationDiagnostic, SuppressionPhase,
 };
 use crate::dispatcher::{
-    DirectAdmission, RecoveryReadiness, RecoveryTarget, claim_direct_route,
+    DirectAdmission, RecoveryReadiness, RecoveryTarget, RouteReservationChecks, claim_direct_route,
     dispatch_message_for_recipient_on_recovery_target, dispatch_message_for_recipient_with_report,
     hosted_native_control_pending, permits_direct_hosted_route, probe_retained_fence_readiness,
     write_dispatch_receipt,
@@ -2787,6 +2787,10 @@ where
                 .cloned();
         }
         let admitted_recipient = std::cell::RefCell::new(None);
+        let latest_route_protocol_blocked = |persona: &str, route: &VendorRoute| {
+            let latest = RouteTable::load(self.config.routes_path.as_deref());
+            latest.is_protocol_blocked(persona) || latest.is_route_protocol_blocked(route)
+        };
         let (updated, attempted) = dispatch(
             Some(&|receipt| {
                 allows_daemon_dispatch(
@@ -2852,15 +2856,10 @@ where
                     }
                 }
                 if direct.guard_retry.is_none()
-                    && let Some(entry) = entry
+                    && entry
+                        .is_some_and(|entry| latest_route_protocol_blocked(recipient, &entry.route))
                 {
-                    // The selected route can outlive the snapshot, including on fan-out retries.
-                    let latest = RouteTable::load(self.config.routes_path.as_deref());
-                    if latest.is_protocol_blocked(recipient)
-                        || latest.is_route_protocol_blocked(&entry.route)
-                    {
-                        return DirectAdmission::Wait;
-                    }
+                    return DirectAdmission::Wait;
                 }
                 if !msg.to.is_direct() {
                     return DirectAdmission::Permit;
@@ -2875,8 +2874,11 @@ where
                 admission
             }),
             &|native| (self.lookup_native_control_hold)(self.store.as_ref(), native),
-            Some(&|persona, route| {
-                (self.native_route_reserved)(self.store.as_ref(), persona, route)
+            Some(RouteReservationChecks {
+                native: &|persona, route| {
+                    (self.native_route_reserved)(self.store.as_ref(), persona, route)
+                },
+                latest_protocol_blocked: Some(&latest_route_protocol_blocked),
             }),
         );
         // Discovery inside the dispatch also learns replaced sessions and prunes dead routes;
@@ -10197,7 +10199,7 @@ mod tests {
         write_receipt: Option<&crate::dispatcher::DispatchReceiptWriter<'_>>,
         admit_route: Option<&crate::dispatcher::RouteDispatchAdmission<'_>>,
         lookup_control_hold: &crate::dispatcher::NativeControlLookup<'_>,
-        native_route_reservation: Option<&crate::hub_managed::NativeRouteReservation<'_>>,
+        route_reservations: Option<RouteReservationChecks<'_>>,
     ) -> (Vec<DeliveryReceipt>, Option<bool>) {
         if TRANSPORT_RESULT.with(|cell| cell.borrow().is_some()) {
             crate::dispatcher::dispatch_message_for_recipient_with_test_dispatch(
@@ -10234,7 +10236,7 @@ mod tests {
                 write_receipt,
                 admit_route,
                 lookup_control_hold,
-                native_route_reservation,
+                route_reservations,
             )
         }
     }

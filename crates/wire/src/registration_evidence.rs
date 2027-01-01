@@ -173,7 +173,10 @@ impl RegistrationBinding {
     ) -> Result<RouteEntry, RegistrationError> {
         let adapter = policy.adapter();
         let table = strict_table(source).map_err(RegistrationError::Source)?;
-        if table.is_protocol_blocked(persona) || table.is_protocol_blocked_selector(native_id) {
+        if table.is_protocol_blocked(persona)
+            || table.is_protocol_blocked_persona_selector(native_id)
+            || table.is_native_session_protocol_blocked(adapter.vendor_id(), native_id)
+        {
             return Err(RegistrationError::UnknownSessionProtocol);
         }
         // Find every full-intent collision before checking vendor or invoking policy.
@@ -358,6 +361,80 @@ mod tests {
                 healthy.revalidate(),
                 Err(RegistrationError::UnknownSessionProtocol)
             ));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exact_registration_only_ignores_proven_different_vendor_quarantine() {
+        let (_dir, source, healthy) = fixture();
+        let (_, native_id) = healthy.route.session_identity().unwrap();
+        write_entry(&source, &healthy);
+        let binding = ClaudeRegistrationBinding::acquire(source.clone(), native_id, "ada").unwrap();
+
+        for (kind, declared_vendor, versioned, allowed) in [
+            (Some("codex"), None, true, true),
+            (Some("claude"), None, true, false),
+            (Some("host_cli"), Some("codex"), true, true),
+            (Some("host_cli"), None, true, false),
+            (Some("host_cli"), Some("future_vendor"), true, false),
+            (Some("codex"), Some("claude"), false, false),
+            (Some("future_kind"), None, false, false),
+            (None, None, false, false),
+        ] {
+            let mut blocked = serde_json::to_value(&healthy).unwrap();
+            blocked["persona"] = serde_json::json!("bea");
+            blocked["hosted_id"] = Value::Null;
+            let snapshot = if versioned {
+                blocked["route"] = serde_json::json!({
+                    "vendor": kind, "native_id": native_id,
+                    "payload": {"session_protocol": "future_v2"}
+                });
+                if let Some(declared_vendor) = declared_vendor {
+                    blocked["route"]["payload"]["vendor"] = serde_json::json!(declared_vendor);
+                }
+                serde_json::json!({
+                    "route_format": "ferrowire-route-envelope-v1",
+                    "entries": {"ada": envelope_entry(&healthy), "bea": blocked}
+                })
+            } else {
+                blocked["route"] = serde_json::json!({
+                    "native_session_id": native_id, "session_protocol": "future_v2"
+                });
+                if let Some(kind) = kind {
+                    blocked["route"]["kind"] = serde_json::json!(kind);
+                }
+                if let Some(declared_vendor) = declared_vendor {
+                    blocked["route"]["vendor"] = serde_json::json!(declared_vendor);
+                }
+                serde_json::json!({"entries": {"ada": healthy, "bea": blocked}})
+            };
+            std::fs::write(&source, snapshot.to_string()).unwrap();
+
+            assert!(matches!(
+                ClaudeRegistrationBinding::from_intent(source.clone(), native_id),
+                Err(RegistrationError::UnknownSessionProtocol)
+            ));
+            let exact = ClaudeRegistrationBinding::acquire(source.clone(), native_id, "ada");
+            let qualified = ClaudeRegistrationBinding::from_intent(source.clone(), "claude:ada");
+            if allowed {
+                assert_eq!(exact.unwrap().native_session(), native_id);
+                assert_eq!(qualified.unwrap().unwrap().native_session(), native_id);
+                binding.revalidate().unwrap();
+            } else {
+                assert!(matches!(
+                    exact,
+                    Err(RegistrationError::UnknownSessionProtocol)
+                ));
+                assert!(matches!(
+                    qualified,
+                    Err(RegistrationError::UnknownSessionProtocol)
+                ));
+                assert!(matches!(
+                    binding.revalidate(),
+                    Err(RegistrationError::UnknownSessionProtocol)
+                ));
+            }
         }
     }
 
