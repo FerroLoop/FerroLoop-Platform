@@ -1,12 +1,13 @@
 //! Bounded, user-visible projection of exact-thread app-server history and events.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use chrono::{DateTime, SecondsFormat};
 use ferrohost_contracts::AdapterIdentityBinding;
 use serde_json::Value;
 
 const MAX_ENTRIES: usize = 256;
+const MAX_SUPPRESSED_ITEMS: usize = 256;
 const MAX_ENTRY_BYTES: usize = 16 * 1024;
 const MAX_TEXT_BYTES: usize = 512 * 1024;
 const MAX_HISTORY_TURNS: usize = 8 * 32;
@@ -89,6 +90,7 @@ pub struct CodexTranscriptProjection {
     epoch: u64,
     revision: u64,
     projection: Projection,
+    suppression: Suppression,
 }
 
 impl CodexTranscriptProjection {
@@ -99,6 +101,7 @@ impl CodexTranscriptProjection {
             epoch,
             revision: 0,
             projection: Projection::default(),
+            suppression: Suppression::default(),
         })
     }
 
@@ -117,6 +120,9 @@ impl CodexTranscriptProjection {
     }
 
     fn mark_stream_gap(&mut self) {
+        if self.suppression.exhausted {
+            return;
+        }
         let issue_changed = self.projection.issue != Some(TranscriptCoverageReason::StreamGap);
         self.projection.issue = Some(TranscriptCoverageReason::StreamGap);
         let removed = self.projection.window.discard_provisional();
@@ -134,7 +140,7 @@ impl CodexTranscriptProjection {
         coverage: HistoryCoverage,
         operator_attested: impl Fn(&str, &str) -> bool,
     ) {
-        if self.epoch != epoch || &self.binding != binding {
+        if self.suppression.exhausted || self.epoch != epoch || &self.binding != binding {
             return;
         }
         let turns_truncated = turns.len() > MAX_HISTORY_TURNS;
@@ -167,6 +173,7 @@ impl CodexTranscriptProjection {
                 self.binding.vendor_session_id.as_deref(),
                 turn,
                 &operator_attested,
+                &mut self.suppression,
             );
         }
         // A history read may have captured an unfinished item before we saw its final event.
@@ -174,7 +181,7 @@ impl CodexTranscriptProjection {
         rebuilt
             .window
             .keep_authoritative_entries(&self.projection.window);
-        let changed = self.projection != rebuilt;
+        let changed = self.suppression.exhausted || self.projection != rebuilt;
         self.projection = rebuilt;
         self.bump_revision(changed);
     }
@@ -187,7 +194,8 @@ impl CodexTranscriptProjection {
         params: &Value,
         operator_attested: impl Fn(&str, &str) -> bool,
     ) {
-        if self.epoch != epoch
+        if self.suppression.exhausted
+            || self.epoch != epoch
             || !matches!(
                 method,
                 "item/started" | "item/completed" | "item/agentMessage/delta"
@@ -209,13 +217,17 @@ impl CodexTranscriptProjection {
         };
         let thread_id = params["threadId"].as_str();
         let changed = match method {
-            "item/agentMessage/delta" => self.projection.apply_delta(turn_id, params),
+            "item/agentMessage/delta" => {
+                self.projection
+                    .apply_delta(turn_id, params, &self.suppression)
+            }
             "item/started" => self.projection.apply_item(
                 thread_id,
                 turn_id,
                 &params["item"],
                 ItemStage::Started,
                 &operator_attested,
+                &mut self.suppression,
             ),
             _ => self.projection.apply_item(
                 thread_id,
@@ -223,12 +235,23 @@ impl CodexTranscriptProjection {
                 &params["item"],
                 ItemStage::Completed,
                 &operator_attested,
+                &mut self.suppression,
             ),
         };
         self.bump_revision(changed);
     }
 
     pub fn snapshot(&self) -> CodexTranscriptSnapshot {
+        if self.suppression.exhausted {
+            return CodexTranscriptSnapshot {
+                binding: self.binding.clone(),
+                availability: TranscriptAvailability::Unavailable,
+                coverage_reason: Some(TranscriptCoverageReason::UnverifiedVisibility),
+                entries: Vec::new(),
+                truncated: true,
+                revision: self.revision,
+            };
+        }
         let entries: Vec<_> = self
             .projection
             .window
@@ -239,12 +262,7 @@ impl CodexTranscriptProjection {
             .collect();
         let truncated =
             self.projection.window.truncated || self.projection.history == HistoryCoverage::Limited;
-        let withheld_reason = self
-            .projection
-            .window
-            .entries
-            .iter()
-            .any(|entry| entry.withheld)
+        let withheld_reason = (!self.suppression.keys.is_empty())
             .then_some(TranscriptCoverageReason::UnverifiedVisibility);
         let coverage_reason =
             self.projection
@@ -304,6 +322,7 @@ impl Projection {
         thread_id: Option<&str>,
         turn: &Value,
         operator_attested: &impl Fn(&str, &str) -> bool,
+        suppression: &mut Suppression,
     ) {
         let (Some(turn_id), Some(items), Some(status)) = (
             turn["id"].as_str().and_then(bounded_id),
@@ -330,7 +349,14 @@ impl Projection {
             } else {
                 ItemStage::Completed
             };
-            self.apply_item(thread_id, turn_id, item, stage, operator_attested);
+            self.apply_item(
+                thread_id,
+                turn_id,
+                item,
+                stage,
+                operator_attested,
+                suppression,
+            );
         }
     }
 
@@ -341,7 +367,11 @@ impl Projection {
         item: &Value,
         stage: ItemStage,
         operator_attested: &impl Fn(&str, &str) -> bool,
+        suppression: &mut Suppression,
     ) -> bool {
+        if suppression.exhausted {
+            return false;
+        }
         if item
             .get("threadId")
             .is_some_and(|id| id.as_str() != thread_id)
@@ -359,14 +389,23 @@ impl Projection {
             return self.note(TranscriptCoverageReason::MalformedItem);
         };
         let reference = ItemRef { turn_id, item_id };
+        if suppression.contains(reference) {
+            return self.note(TranscriptCoverageReason::UnverifiedVisibility);
+        }
         match kind {
-            Some("agentMessage") => self.apply_agent(reference, item, stage),
+            Some("agentMessage") => self.apply_agent(reference, item, stage, suppression),
             Some("userMessage") => self.apply_user(reference, item, operator_attested),
             _ => self.note(TranscriptCoverageReason::UnverifiedVisibility),
         }
     }
 
-    fn apply_agent(&mut self, reference: ItemRef<'_>, item: &Value, stage: ItemStage) -> bool {
+    fn apply_agent(
+        &mut self,
+        reference: ItemRef<'_>,
+        item: &Value,
+        stage: ItemStage,
+        suppression: &mut Suppression,
+    ) -> bool {
         let public_phase = item["phase"].is_null()
             || matches!(
                 item["phase"].as_str(),
@@ -375,8 +414,14 @@ impl Projection {
         // A moderation object can override or withhold the stored raw text. This projection
         // does not interpret display overrides or expose their metadata.
         if !public_phase || !item["moderation"].is_null() {
-            let withheld = self.window.withhold_agent(reference, stage);
-            return self.note(TranscriptCoverageReason::UnverifiedVisibility) || withheld;
+            suppression.withhold(reference);
+            if suppression.exhausted {
+                self.window = Window::default();
+            } else {
+                self.window.remove_item(reference);
+            }
+            self.note(TranscriptCoverageReason::UnverifiedVisibility);
+            return true;
         }
         let Some(text) = item["text"].as_str() else {
             return self.note(TranscriptCoverageReason::MalformedItem);
@@ -422,7 +467,7 @@ impl Projection {
         changed
     }
 
-    fn apply_delta(&mut self, turn_id: &str, params: &Value) -> bool {
+    fn apply_delta(&mut self, turn_id: &str, params: &Value, suppression: &Suppression) -> bool {
         let (Some(item_id), Some(delta)) = (
             params["itemId"].as_str().and_then(bounded_id),
             params["delta"].as_str(),
@@ -430,6 +475,9 @@ impl Projection {
             return self.note(TranscriptCoverageReason::MalformedItem);
         };
         let reference = ItemRef { turn_id, item_id };
+        if suppression.contains(reference) {
+            return self.note(TranscriptCoverageReason::UnverifiedVisibility);
+        }
         match self.window.append_delta(reference, delta) {
             Some(changed) => changed,
             None => {
@@ -445,6 +493,29 @@ impl Projection {
         }
         self.issue = Some(reason);
         true
+    }
+}
+
+/// Withholding decisions follow the binding across reconnects and display eviction.
+#[derive(Default)]
+struct Suppression {
+    keys: HashSet<String>,
+    exhausted: bool,
+}
+
+impl Suppression {
+    fn contains(&self, item: ItemRef<'_>) -> bool {
+        !self.keys.is_empty() && self.keys.contains(&item.key(0))
+    }
+
+    fn withhold(&mut self, item: ItemRef<'_>) {
+        if self.keys.len() == MAX_SUPPRESSED_ITEMS {
+            // Once an exact key cannot be remembered, no later replay can be published safely.
+            self.keys.clear();
+            self.exhausted = true;
+        } else {
+            self.keys.insert(item.key(0));
+        }
     }
 }
 
@@ -480,7 +551,6 @@ impl ItemRef<'_> {
         let content = bounded_prefix(text, MAX_ENTRY_BYTES);
         RetainedEntry {
             capped: content.len() < text.len(),
-            withheld: false,
             accepts_deltas: stage == ItemStage::Started,
             row: CodexTranscriptEntry {
                 role,
@@ -500,7 +570,6 @@ struct RetainedEntry {
     row: CodexTranscriptEntry,
     accepts_deltas: bool,
     capped: bool,
-    withheld: bool,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -517,8 +586,7 @@ impl Window {
             .iter_mut()
             .find(|row| row.row.entry_key == entry.row.entry_key)
         {
-            if existing.withheld
-                || *existing == entry
+            if *existing == entry
                 || (entry.row.streaming && (!existing.row.streaming || existing.accepts_deltas))
             {
                 return false;
@@ -563,11 +631,11 @@ impl Window {
 
     fn keep_authoritative_entries(&mut self, previous: &Self) {
         for entry in &mut self.entries {
-            if !entry.withheld
-                && let Some(previous) = previous.entries.iter().find(|old| {
-                    old.row.entry_key == entry.row.entry_key
-                        && (old.withheld || (entry.row.streaming && !old.row.streaming))
-                })
+            if entry.row.streaming
+                && let Some(previous) = previous
+                    .entries
+                    .iter()
+                    .find(|old| old.row.entry_key == entry.row.entry_key && !old.row.streaming)
             {
                 self.bytes -= entry.row.content.len();
                 self.bytes += previous.row.content.len();
@@ -576,20 +644,6 @@ impl Window {
             }
         }
         self.enforce_limits();
-    }
-
-    fn withhold_agent(&mut self, reference: ItemRef<'_>, stage: ItemStage) -> bool {
-        let mut entry =
-            reference.entry(0, TranscriptRole::Assistant, "", ItemStage::Completed, None);
-        if stage != ItemStage::Completed
-            && self.entries.iter().any(|existing| {
-                existing.row.entry_key == entry.row.entry_key && !existing.row.streaming
-            })
-        {
-            return false;
-        }
-        entry.withheld = true;
-        self.upsert(entry)
     }
 
     fn discard_provisional(&mut self) -> bool {
@@ -1003,6 +1057,127 @@ mod tests {
             snapshot.coverage_reason,
             Some(TranscriptCoverageReason::StreamGap)
         );
+    }
+
+    #[test]
+    fn withheld_items_survive_omitted_history_and_stale_reappearance() {
+        let mut projection = new();
+        event(&mut projection, 1, "item/completed", moderated_agent("a"));
+        projection.begin_epoch(2);
+        replay(
+            &mut projection,
+            2,
+            &[turn("turn-2", vec![agent("a", "different turn")])],
+            HistoryCoverage::Limited,
+        );
+        assert_eq!(projection.snapshot().entries[0].content, "different turn");
+
+        event(
+            &mut projection,
+            2,
+            "item/started",
+            agent("a", "stale draft"),
+        );
+        delta(&mut projection, 2, "a", "stale delta");
+        event(
+            &mut projection,
+            2,
+            "item/completed",
+            agent("a", "stale final"),
+        );
+        assert_eq!(projection.snapshot().entries.len(), 1);
+
+        replay(
+            &mut projection,
+            2,
+            &[turn("turn-1", vec![agent("a", "stale history")])],
+            HistoryCoverage::Complete,
+        );
+        let snapshot = projection.snapshot();
+        assert!(snapshot.entries.is_empty());
+        assert_eq!(snapshot.availability, TranscriptAvailability::Partial);
+    }
+
+    #[test]
+    fn moderated_start_after_reconnect_suppresses_retained_final() {
+        let mut projection = new();
+        replay(
+            &mut projection,
+            1,
+            &[turn("turn-1", vec![agent("a", "public until reviewed")])],
+            HistoryCoverage::Complete,
+        );
+        assert_eq!(projection.snapshot().entries.len(), 1);
+
+        projection.begin_epoch(2);
+        event(&mut projection, 2, "item/started", moderated_agent("a"));
+        assert!(projection.snapshot().entries.is_empty());
+
+        event(
+            &mut projection,
+            2,
+            "item/completed",
+            agent("a", "stale final"),
+        );
+        assert!(projection.snapshot().entries.is_empty());
+    }
+
+    #[test]
+    fn suppression_cap_keeps_snapshot_unavailable() {
+        let mut projection = new();
+        for index in 0..MAX_SUPPRESSED_ITEMS {
+            event(
+                &mut projection,
+                1,
+                "item/completed",
+                moderated_agent(&format!("withheld-{index}")),
+            );
+        }
+        event(
+            &mut projection,
+            1,
+            "item/completed",
+            agent("visible", "allowed"),
+        );
+        assert_eq!(projection.snapshot().entries.len(), 1);
+
+        event(
+            &mut projection,
+            1,
+            "item/completed",
+            moderated_agent("overflow"),
+        );
+        let exhausted = projection.snapshot();
+        assert!(exhausted.entries.is_empty());
+        assert_eq!(exhausted.availability, TranscriptAvailability::Unavailable);
+        assert_eq!(
+            exhausted.coverage_reason,
+            Some(TranscriptCoverageReason::UnverifiedVisibility)
+        );
+
+        projection.begin_epoch(2);
+        replay(
+            &mut projection,
+            2,
+            &[turn("turn-1", vec![agent("overflow", "stale history")])],
+            HistoryCoverage::Complete,
+        );
+        event(
+            &mut projection,
+            2,
+            "item/completed",
+            agent("overflow", "stale final"),
+        );
+        assert_eq!(projection.snapshot(), exhausted);
+    }
+
+    fn moderated_agent(id: &str) -> Value {
+        json!({
+            "id": id,
+            "type": "agentMessage",
+            "text": "PRIVATE_WITHHELD",
+            "moderation": {"type": "redacted"},
+        })
     }
 
     #[test]
