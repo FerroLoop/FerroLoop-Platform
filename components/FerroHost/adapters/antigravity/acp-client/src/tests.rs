@@ -20848,3 +20848,494 @@ fn immediate_before_write_return_untagged_evidence_fences_pre_execution_error() 
         assert_eq!(rec.prompt_count(), 1);
     }
 }
+
+#[test]
+fn jarvis_782r_decoded_before_byte_zero() {
+    jarvis_782r_reader_lag(false);
+}
+
+#[test]
+fn jarvis_782r_prefix_buffered_before_byte_zero() {
+    jarvis_782r_reader_lag(true);
+}
+
+fn jarvis_782r_reader_lag(split: bool) {
+    use crate::session::test_hooks::{
+        arm_after_nonblocking_try_read_gate, arm_reader_before_state_lock_gate,
+        arm_reader_before_wait_readable_gate,
+    };
+    use std::sync::mpsc::channel;
+    struct PausePrompt {
+        inner: Box<dyn std::io::Write + Send>,
+        ready: Option<std::sync::mpsc::Sender<()>>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+    impl std::io::Write for PausePrompt {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if String::from_utf8_lossy(buf).contains("\"session/prompt\"")
+                && let Some(ready) = self.ready.take()
+            {
+                ready.send(()).unwrap();
+                self.release.recv_timeout(TIMEOUT).unwrap();
+            }
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+    let (ready, entered) = channel();
+    let (allow, release) = channel();
+    let (sent, observed) = channel();
+    let (done, processed) = channel();
+    let (mut transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        entered.recv_timeout(TIMEOUT).unwrap();
+        let old = json!({"jsonrpc":"2.0","method":"session/update","params":{
+            "sessionId":TEST_SESSION_ID,"update":{"sessionUpdate":"agent_message_chunk",
+            "messageId":"OLD","content":{"type":"text","text":"delayed"}}}})
+        .to_string();
+        if split {
+            s.send_raw_bytes(&old.as_bytes()[..old.len() - 1]);
+        } else {
+            s.send_raw(&old);
+        }
+        sent.send(()).unwrap();
+        let a = s.expect_method("session/prompt");
+        if split {
+            s.send_raw(&old[old.len() - 1..]);
+        }
+        if let Some(c) = s.read_frame() {
+            assert_eq!(c["method"], "session/cancel");
+            s.send_result(&a["id"], json!({"stopReason":"cancelled"}));
+            assert!(s.read_frame().is_none());
+        }
+    });
+    assert!(transport.is_nonblocking());
+    transport.notify_after_handled_frames(3, done);
+    transport.writer = Box::new(PausePrompt {
+        inner: transport.writer,
+        ready: Some(ready),
+        release,
+    });
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let binding = session.binding().clone();
+    let conn = session.conn.conn_id;
+    let decoded = (!split).then(|| arm_reader_before_state_lock_gate(conn));
+    let reading = split.then(|| arm_after_nonblocking_try_read_gate(conn, Some("session/update")));
+    thread::scope(|s| {
+        let t = s.spawn(|| session.start_turn(TurnRequest::new(&binding, "new").unwrap(), "new"));
+        observed.recv_timeout(TIMEOUT).unwrap();
+        if let Some(g) = decoded.as_ref() {
+            assert!(g.wait_until_paused(TIMEOUT));
+        }
+        let parked = reading.as_ref().map(|g| {
+            assert!(g.wait_until_paused(TIMEOUT));
+            let parked = arm_reader_before_wait_readable_gate(conn, 2);
+            g.release();
+            assert!(parked.wait_until_paused(TIMEOUT));
+            parked
+        });
+        allow.send(()).unwrap();
+        t.join().unwrap().unwrap();
+        if let Some(g) = decoded.as_ref() {
+            g.release();
+        }
+        if let Some(g) = parked {
+            g.release();
+        }
+        processed.recv_timeout(TIMEOUT).unwrap();
+    });
+    let snapshot = session.active_interrupt_target();
+    let legacy = session.interrupt(&binding, "OLD", TIMEOUT);
+    drop(session);
+    let rec = server.recorder.clone();
+    server.join();
+    assert_eq!(
+        rec.cancel_count(),
+        0,
+        "stale interrupt sent: {legacy:?}, snapshot={snapshot:?}"
+    );
+    assert_eq!(
+        snapshot,
+        Some(ActiveInterruptTarget::InFlightRequestId("new".to_owned()))
+    );
+}
+
+#[test]
+fn pre_byte_zero_reader_lag_untagged_update_does_not_pollute_prompt_evidence() {
+    use crate::session::test_hooks::{
+        arm_after_nonblocking_try_read_gate, arm_reader_before_state_lock_gate,
+        arm_reader_before_wait_readable_gate,
+    };
+    use std::sync::mpsc::channel;
+
+    struct PausePrompt {
+        inner: Box<dyn std::io::Write + Send>,
+        ready: Option<std::sync::mpsc::Sender<()>>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+    impl std::io::Write for PausePrompt {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if String::from_utf8_lossy(buf).contains("\"session/prompt\"")
+                && let Some(ready) = self.ready.take()
+            {
+                ready.send(()).unwrap();
+                self.release.recv_timeout(TIMEOUT).unwrap();
+            }
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    for split in [false, true] {
+        let (ready, entered) = channel();
+        let (allow, release) = channel();
+        let (sent, observed) = channel();
+        let (mut transport, server) = spawn_fake_server(move |s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+            entered.recv_timeout(TIMEOUT).unwrap();
+            let old = json!({"jsonrpc":"2.0","method":"session/update","params":{
+                "sessionId":TEST_SESSION_ID,"update":{"sessionUpdate":"agent_message_chunk",
+                "messageId":"OLD","content":{"type":"text","text":"delayed"}}}})
+            .to_string();
+            if split {
+                s.send_raw_bytes(&old.as_bytes()[..old.len() - 1]);
+            } else {
+                s.send_raw(&old);
+            }
+            sent.send(()).unwrap();
+            let a = s.expect_method("session/prompt");
+            if split {
+                s.send_raw(&old[old.len() - 1..]);
+            }
+            s.send_error(
+                &a["id"],
+                ERR_INVALID_PARAMS,
+                "pre-execution invalid params after lagged pre-byte-zero straggler",
+            );
+            let b = s.expect_method("session/prompt");
+            s.send_result(&b["id"], json!({ "stopReason": "end_turn" }));
+            assert!(s.read_frame().is_none());
+        });
+        assert!(transport.is_nonblocking());
+        transport.writer = Box::new(PausePrompt {
+            inner: transport.writer,
+            ready: Some(ready),
+            release,
+        });
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+        let binding = session.binding().clone();
+        let conn = session.conn.conn_id;
+        let decoded = (!split).then(|| arm_reader_before_state_lock_gate(conn));
+        let reading =
+            split.then(|| arm_after_nonblocking_try_read_gate(conn, Some("session/update")));
+
+        let handle = thread::scope(|s| {
+            let t =
+                s.spawn(|| session.start_turn(TurnRequest::new(&binding, "new").unwrap(), "new"));
+            observed.recv_timeout(TIMEOUT).unwrap();
+            if let Some(g) = decoded.as_ref() {
+                assert!(g.wait_until_paused(TIMEOUT));
+            }
+            let parked = reading.as_ref().map(|g| {
+                assert!(g.wait_until_paused(TIMEOUT));
+                let parked = arm_reader_before_wait_readable_gate(conn, 2);
+                g.release();
+                assert!(parked.wait_until_paused(TIMEOUT));
+                parked
+            });
+            allow.send(()).unwrap();
+            let handle = t.join().unwrap().unwrap();
+            if let Some(g) = decoded.as_ref() {
+                g.release();
+            }
+            if let Some(g) = parked {
+                g.release();
+            }
+            handle
+        });
+
+        let outcome = session.wait_for_turn(&handle, TIMEOUT);
+        assert!(
+            matches!(outcome, TurnDeliveryOutcome::Rejected { .. }),
+            "split={split}: pre-byte-zero lagged OLD must not pollute active_prompt_saw_evidence; got {outcome:?}"
+        );
+        assert_eq!(
+            session.observe(&binding, TIMEOUT),
+            Ok(AdapterReadiness::ReadyIdle),
+            "split={split}: session must remain ReadyIdle (not fenced) after pre-execution error"
+        );
+
+        let followup = session
+            .start_turn(
+                TurnRequest::new(&binding, "followup").unwrap(),
+                "clean follow-up",
+            )
+            .unwrap();
+        assert_eq!(
+            session.wait_for_turn(&followup, TIMEOUT),
+            TurnDeliveryOutcome::Accepted { turn_id: None }
+        );
+
+        let rec = server.recorder.clone();
+        drop(session);
+        server.join();
+        assert_eq!(rec.prompt_count(), 2);
+        assert_eq!(rec.cancel_count(), 0);
+    }
+}
+
+#[test]
+fn prompt_pre_lf_drain_cap_overflow_fails_closed_on_attribution_and_pre_exec_error() {
+    use crate::session::test_hooks::arm_reader_before_wait_readable_gate;
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc::channel;
+
+    let (send_warmup_tx, send_warmup_rx) = channel();
+    let (send_backlog_tx, send_backlog_rx) = channel();
+    let (backlog_sent_tx, backlog_sent_rx) = channel();
+    let (send_error_tx, send_error_rx) = channel();
+    let (handled_tx, handled_rx) = channel();
+
+    let (mut transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        // Frame 3: warmup notification used to deterministically park reader before wait_readable.
+        send_warmup_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({ "sessionUpdate": "usage_update", "used": 1, "size": 1000 }),
+            None,
+        );
+
+        // Frame 4 (> 64 bytes drain cap) + Frame 5 (untagged agent_message_chunk beyond cap).
+        send_backlog_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 1234,
+                "size": 1000000
+            }),
+            None,
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "OVERFLOW-STALE",
+                "content": { "type": "text", "text": "beyond drain cap" }
+            }),
+            None,
+        );
+        backlog_sent_tx.send(()).unwrap();
+
+        let p = s.expect_method("session/prompt");
+        send_error_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_error(
+            &p["id"],
+            ERR_INVALID_PARAMS,
+            "invalid params after drain-cap overflow",
+        );
+        assert!(s.read_frame().is_none());
+    });
+    assert!(transport.is_nonblocking());
+    transport.set_epoch_limits_for_test(64, 4096);
+    transport.notify_after_handled_frames(5, handled_tx);
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let binding = session.binding().clone();
+    let wait_gate = arm_reader_before_wait_readable_gate(session.conn.conn_id, 3);
+    send_warmup_tx.send(()).unwrap();
+    assert!(wait_gate.wait_until_paused(TIMEOUT));
+
+    send_backlog_tx.send(()).unwrap();
+    backlog_sent_rx.recv_timeout(TIMEOUT).unwrap();
+
+    let handle = session
+        .start_turn(
+            TurnRequest::new(&binding, "req-overflow").unwrap(),
+            "overflow prompt",
+        )
+        .unwrap();
+
+    {
+        let guard = session.conn.state.0.lock().unwrap();
+        let cut = guard
+            .active_prompt_attribution_cut
+            .as_ref()
+            .expect("active_prompt_attribution_cut must remain armed through settlement");
+        assert_eq!(cut.cut_seq.load(Ordering::Acquire), 1);
+        assert!(
+            cut.unprovable_receive_order.load(Ordering::Acquire),
+            "drain-cap overflow must latch unprovable_receive_order = true"
+        );
+    }
+    assert_eq!(
+        session.conn.permission_publish_seq.load(Ordering::Acquire),
+        0,
+        "prompt cut must never increment permission_publish_seq"
+    );
+    assert_eq!(session.conn.prompt_cut_seq.load(Ordering::Acquire), 1);
+
+    wait_gate.release();
+    handled_rx.recv_timeout(TIMEOUT).unwrap();
+
+    // Direction 1 (fail-closed attribution): untagged frame past drain cap must NOT latch
+    // observed_turn_id, and legacy interrupt on that ID must be rejected with zero cancels.
+    assert_eq!(
+        session.active_interrupt_target(),
+        Some(ActiveInterruptTarget::InFlightRequestId(
+            "req-overflow".to_owned()
+        ))
+    );
+    let stale_int = session.interrupt(&binding, "OVERFLOW-STALE", TIMEOUT);
+    assert!(
+        stale_int.is_rejected(),
+        "stale interrupt after drain-cap overflow must reject: {stale_int:?}"
+    );
+    assert_eq!(server.recorder.cancel_count(), 0);
+
+    // Direction 2 (fail-closed evidence): subsequent pre-execution error must return
+    // OutcomeUnknown (NOT Rejected) and fence the session.
+    send_error_tx.send(()).unwrap();
+    let outcome = session.wait_for_turn(&handle, TIMEOUT);
+    assert!(
+        outcome.is_outcome_unknown(),
+        "pre-execution error after unprovable post-cap update must return OutcomeUnknown, got {outcome:?}"
+    );
+    assert_eq!(
+        session.observe(&binding, TIMEOUT),
+        Ok(AdapterReadiness::Busy)
+    );
+
+    let rec = server.recorder.clone();
+    drop(session);
+    server.join();
+    assert_eq!(rec.prompt_count(), 1);
+    assert_eq!(rec.cancel_count(), 0);
+}
+
+#[test]
+fn unread_pre_prompt_frame_drained_by_cut_is_quarantined_and_allows_post_cut_untagged_id() {
+    use crate::session::test_hooks::arm_reader_before_wait_readable_gate;
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc::channel;
+
+    let (send_warmup_tx, send_warmup_rx) = channel();
+    let (send_old_tx, send_old_rx) = channel();
+    let (old_sent_tx, old_sent_rx) = channel();
+    let (finish_tx, finish_rx) = channel();
+
+    let (transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        // Frame 3: warmup notification to park reader before wait_readable.
+        send_warmup_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({ "sessionUpdate": "usage_update", "used": 1, "size": 1000 }),
+            None,
+        );
+
+        // Frame 4: complete unread pre-prompt untagged `OLD\n` sitting in stdout pipe.
+        send_old_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "OLD",
+                "content": { "type": "text", "text": "unread pre-prompt straggler" }
+            }),
+            None,
+        );
+        old_sent_tx.send(()).unwrap();
+
+        // Real post-cut untagged `NEW\n` emitted in response to `session/prompt`.
+        let p = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "NEW",
+                "content": { "type": "text", "text": "real turn reply" }
+            }),
+            None,
+        );
+        finish_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_result(&p["id"], json!({ "stopReason": "end_turn" }));
+        assert!(s.read_frame().is_none());
+    });
+    assert!(transport.is_nonblocking());
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let binding = session.binding().clone();
+    let wait_gate = arm_reader_before_wait_readable_gate(session.conn.conn_id, 3);
+    send_warmup_tx.send(()).unwrap();
+    assert!(wait_gate.wait_until_paused(TIMEOUT));
+
+    send_old_tx.send(()).unwrap();
+    old_sent_rx.recv_timeout(TIMEOUT).unwrap();
+
+    // `cut_before_prompt_terminator` drains unread `OLD\n` at pre-cut epoch `prompt_seq == 0`
+    // and advances `prompt_seq` to `1` before writing `\n`.
+    let handle = session
+        .start_turn(TurnRequest::new(&binding, "new").unwrap(), "hello new")
+        .unwrap();
+    assert_eq!(
+        session.conn.permission_publish_seq.load(Ordering::Acquire),
+        0
+    );
+    assert_eq!(session.conn.prompt_cut_seq.load(Ordering::Acquire), 1);
+
+    wait_gate.release();
+
+    // `OLD\n` is quarantined and does NOT prevent real post-cut untagged `NEW\n` from latching.
+    assert_eq!(
+        session.wait_for_active_turn_id(TIMEOUT).as_deref(),
+        Some("NEW")
+    );
+    assert_eq!(
+        session.active_interrupt_target(),
+        Some(ActiveInterruptTarget::VendorTurnId {
+            turn_id: "NEW".to_owned(),
+            request_id: Some("new".to_owned()),
+        })
+    );
+    assert!(session.interrupt(&binding, "OLD", TIMEOUT).is_rejected());
+    assert_eq!(server.recorder.cancel_count(), 0);
+
+    finish_tx.send(()).unwrap();
+    assert_eq!(
+        session.wait_for_turn(&handle, TIMEOUT),
+        TurnDeliveryOutcome::Accepted {
+            turn_id: Some("NEW".to_owned()),
+        }
+    );
+
+    let rec = server.recorder.clone();
+    drop(session);
+    server.join();
+    assert_eq!(rec.prompt_count(), 1);
+    assert_eq!(rec.cancel_count(), 0);
+}

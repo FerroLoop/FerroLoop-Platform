@@ -389,6 +389,13 @@ pub(crate) struct PermissionPublishTarget<'a> {
     pub(crate) unprovable_receive_order: &'a AtomicBool,
 }
 
+pub(crate) struct PromptPublishTarget<'a> {
+    pub(crate) epoch_engine: Option<&'a EpochReadEngine>,
+    pub(crate) global_prompt_seq: &'a AtomicU64,
+    pub(crate) cut_seq: &'a AtomicU64,
+    pub(crate) unprovable_receive_order: &'a AtomicBool,
+}
+
 impl WriterLease<'_> {
     pub(crate) fn write_frame_until(
         &mut self,
@@ -400,13 +407,13 @@ impl WriterLease<'_> {
         self.write_frame_until_with_after_write(frame, control, stage, deadline, None, || {})
     }
 
-    pub(crate) fn write_frame_until_with_first_byte(
+    pub(crate) fn write_frame_until_with_prompt_cut(
         &mut self,
         frame: &str,
         control: &dyn AcpProcessControl,
         stage: &'static str,
         deadline: Option<Instant>,
-        first_byte_written: Option<&AtomicBool>,
+        prompt_cut: Option<PromptPublishTarget<'_>>,
     ) -> Result<(), WriteFrameError> {
         let mut payload = Vec::with_capacity(frame.len().saturating_add(1));
         payload.extend_from_slice(frame.as_bytes());
@@ -417,7 +424,7 @@ impl WriterLease<'_> {
             stage,
             deadline,
             None,
-            first_byte_written,
+            prompt_cut,
             || {},
         )
     }
@@ -490,16 +497,21 @@ impl WriterLease<'_> {
         stage: &'static str,
         started: Instant,
         permission_publish: Option<&PermissionPublishTarget<'_>>,
-        first_byte_written: Option<&AtomicBool>,
+        prompt_cut: Option<&PromptPublishTarget<'_>>,
     ) -> Result<bool, WriteFrameError> {
-        // When `first_byte_written` is tracked for a newline-terminated NDJSON frame, write the
-        // incomplete prefix strictly before the trailing `'\n'`, store `first_byte_written = true`
-        // with Release ordering once the prefix is written, and only then write the trailing `'\n'`.
-        // That establishes a strict happens-before edge between setting `first_byte_written` and
-        // any server reply decoded from the completed line, while leaving byte-0 stalls/failures
-        // with `first_byte_written == false` and `partial_bytes_written == false`.
+        // When `prompt_cut` is armed for a newline-terminated NDJSON `session/prompt` frame, write
+        // the incomplete prefix strictly before the trailing `'\n'`, run the pre-LF receive-epoch
+        // ordering cut once the prefix completes (draining any already-readable pre-prompt bytes
+        // into the old prompt epoch before advancing `prompt_seq`), and only then write the
+        // trailing `'\n'`. Byte-0 stalls/failures never run the cut and preserve
+        // `partial_bytes_written == false`.
+        //
+        // Irreducible inside-final-`write(b"\n")` ambiguity: because ACP `session/update` carries
+        // no causal receipt for a prompt write, an unrelated untagged frame emitted by the peer
+        // after the pre-LF empty stdout observation and during the final `write(b"\n")` has
+        // identical local evidence to an immediate untagged reply to that prompt.
         let split_trailing_newline =
-            first_byte_written.is_some() && bytes.len() >= 2 && bytes.ends_with(b"\n");
+            prompt_cut.is_some() && bytes.len() >= 2 && bytes.ends_with(b"\n");
         let prefix_len = if split_trailing_newline {
             bytes.len() - 1
         } else {
@@ -524,13 +536,36 @@ impl WriterLease<'_> {
                 Ok(n) => {
                     let prev_written = written;
                     written += n;
-                    if let Some(flag) = first_byte_written {
-                        if split_trailing_newline {
-                            if prev_written < prefix_len && written >= prefix_len {
-                                flag.store(true, Ordering::Release);
+                    if let Some(target) = prompt_cut {
+                        let should_cut = if split_trailing_newline {
+                            prev_written < prefix_len && written >= prefix_len
+                        } else {
+                            prev_written == 0
+                        };
+                        if should_cut {
+                            if let Some(engine) = target.epoch_engine {
+                                engine.cut_before_prompt_terminator(
+                                    target.global_prompt_seq,
+                                    target.cut_seq,
+                                    target.unprovable_receive_order,
+                                );
+                            } else {
+                                let next_seq = target
+                                    .global_prompt_seq
+                                    .load(Ordering::Relaxed)
+                                    .checked_add(1)
+                                    .expect("ACP prompt cut sequence overflowed u64::MAX");
+                                // Publish `unprovable_receive_order` FIRST, `cut_seq` SECOND, then
+                                // `global_prompt_seq` THIRD (all Release under the serialized
+                                // `WriterLease`) so any blocking reader observing
+                                // `global_prompt_seq >= next_seq` via Acquire is guaranteed to
+                                // observe `cut_seq == next_seq` and its unprovable flag.
+                                target
+                                    .unprovable_receive_order
+                                    .store(false, Ordering::Release);
+                                target.cut_seq.store(next_seq, Ordering::Release);
+                                target.global_prompt_seq.store(next_seq, Ordering::Release);
                             }
-                        } else if prev_written == 0 {
-                            flag.store(true, Ordering::Release);
                         }
                     }
                     if written >= bytes.len()
@@ -594,7 +629,7 @@ impl WriterLease<'_> {
         stage: &'static str,
         deadline: Option<Instant>,
         permission_publish: Option<PermissionPublishTarget<'_>>,
-        first_byte_written: Option<&AtomicBool>,
+        prompt_cut: Option<PromptPublishTarget<'_>>,
         after_write: F,
     ) -> Result<(), WriteFrameError>
     where
@@ -632,7 +667,7 @@ impl WriterLease<'_> {
             stage,
             started,
             permission_publish.as_ref(),
-            first_byte_written,
+            prompt_cut.as_ref(),
         ) {
             Ok(any_written) => any_written,
             Err(err) => {
@@ -773,6 +808,13 @@ pub(crate) struct InFlightPermissionResponse {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct ActivePromptAttributionCut {
+    pub(crate) rpc_id: RpcId,
+    pub(crate) cut_seq: Arc<AtomicU64>,
+    pub(crate) unprovable_receive_order: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct UnconfirmedPermissionExit {
     pub(crate) prompt_rpc_id: Option<RpcId>,
     pub(crate) published_seq: u64,
@@ -878,7 +920,7 @@ pub(crate) struct SessionState {
     server_settled_prompt_order: VecDeque<RpcId>,
     pub(crate) timed_out_prompt_rpcs: HashSet<RpcId>,
     pub(crate) confirmed_prompt_rpc: Option<RpcId>,
-    pub(crate) prompt_first_byte_written: Option<(RpcId, Arc<AtomicBool>)>,
+    pub(crate) active_prompt_attribution_cut: Option<ActivePromptAttributionCut>,
     pub(crate) used_prompt_request_ids: HashSet<String>,
     last_prompt_request_id: Option<String>,
     pub(crate) tracked_permissions: Vec<TrackedPermission>,
@@ -941,7 +983,7 @@ impl SessionState {
             server_settled_prompt_order: VecDeque::new(),
             timed_out_prompt_rpcs: HashSet::new(),
             confirmed_prompt_rpc: None,
-            prompt_first_byte_written: None,
+            active_prompt_attribution_cut: None,
             used_prompt_request_ids: HashSet::new(),
             last_prompt_request_id: None,
             tracked_permissions: Vec::new(),
@@ -1631,6 +1673,7 @@ pub(crate) struct RawConnection {
     pub(crate) epoch_engine: Option<Arc<EpochReadEngine>>,
     reader_waiter: Option<Arc<dyn AcpReadWaiter>>,
     pub(crate) permission_publish_seq: Arc<AtomicU64>,
+    pub(crate) prompt_cut_seq: Arc<AtomicU64>,
     pub(crate) control: Arc<dyn AcpProcessControl>,
     pub(crate) shutting_down: Arc<AtomicBool>,
     pub(crate) shutdown_complete: Arc<AtomicBool>,
@@ -1648,6 +1691,8 @@ impl RawConnection {
         let reader_state = Arc::clone(&state);
         let permission_publish_seq = Arc::new(AtomicU64::new(0));
         let reader_publish_seq = Arc::clone(&permission_publish_seq);
+        let prompt_cut_seq = Arc::new(AtomicU64::new(0));
+        let reader_prompt_cut_seq = Arc::clone(&prompt_cut_seq);
         let shutting_down = Arc::new(AtomicBool::new(false));
         let reader_shutting_down = Arc::clone(&shutting_down);
         let reader_done = Arc::new((Mutex::new(false), Condvar::new()));
@@ -1702,6 +1747,7 @@ impl RawConnection {
                             &reader_state,
                             &reader_shutting_down,
                             &reader_publish_seq,
+                            &reader_prompt_cut_seq,
                             #[cfg(test)]
                             handled_frame_observers,
                         );
@@ -1726,6 +1772,7 @@ impl RawConnection {
             epoch_engine,
             reader_waiter,
             permission_publish_seq,
+            prompt_cut_seq,
             control,
             shutting_down,
             shutdown_complete: Arc::new(AtomicBool::new(false)),
@@ -2159,7 +2206,7 @@ impl RawConnection {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             guard.reader_closed = true;
             guard.confirmed_prompt_rpc = None;
-            guard.prompt_first_byte_written = None;
+            guard.active_prompt_attribution_cut = None;
             cvar.notify_all();
         }
         self.shutdown_complete.store(true, Ordering::Release);
@@ -2191,11 +2238,23 @@ impl Drop for SessionOpenGuard<'_> {
     }
 }
 
-/// Byte queue preserving the exact publication-epoch sequence (`u64`) of each byte run across
-/// split/partial reads, coalesced multi-line chunks, and unterminated trailing EOF frames.
+/// Orthogonal receive-ordering epoch pair stamped on the first byte of every incoming ACP line.
+///
+/// `permission_seq` advances strictly on permission response publication (`publish_after_full_line`),
+/// while `prompt_seq` advances strictly on the pre-LF prompt ordering cut
+/// (`cut_before_prompt_terminator`). Keeping the two sequences independent guarantees prompt
+/// writes never perturb permission publication sequence numbers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ReceiveEpoch {
+    pub(crate) permission_seq: u64,
+    pub(crate) prompt_seq: u64,
+}
+
+/// Byte queue preserving the exact [`ReceiveEpoch`] of each byte run across split/partial reads,
+/// coalesced multi-line chunks, and unterminated trailing EOF frames.
 struct DatedLineQueue {
     buf: VecDeque<u8>,
-    runs: VecDeque<(usize, u64)>,
+    runs: VecDeque<(usize, ReceiveEpoch)>,
     max_frame_bytes: usize,
     trailing_line_len: usize,
     trailing_ends_cr: bool,
@@ -2284,7 +2343,7 @@ impl DatedLineQueue {
         self.oversize_line_bytes = oversize_line_bytes;
     }
 
-    fn push(&mut self, data: &[u8], seq: u64) {
+    fn push(&mut self, data: &[u8], epoch: ReceiveEpoch) {
         if data.is_empty() {
             return;
         }
@@ -2296,23 +2355,23 @@ impl DatedLineQueue {
             &mut self.oversize_line_bytes,
         );
         self.buf.extend(data.iter().copied());
-        if let Some((last_len, last_seq)) = self.runs.back_mut()
-            && *last_seq == seq
+        if let Some((last_len, last_epoch)) = self.runs.back_mut()
+            && *last_epoch == epoch
         {
             *last_len += data.len();
         } else {
-            self.runs.push_back((data.len(), seq));
+            self.runs.push_back((data.len(), epoch));
         }
     }
 
-    fn consume_runs(&mut self, mut remaining: usize, fallback_seq: u64) -> u64 {
-        let mut first_seq = None;
+    fn consume_runs(&mut self, mut remaining: usize, fallback_epoch: ReceiveEpoch) -> ReceiveEpoch {
+        let mut first_epoch = None;
         while remaining > 0 {
-            let Some((run_len, run_seq)) = self.runs.front_mut() else {
+            let Some((run_len, run_epoch)) = self.runs.front_mut() else {
                 break;
             };
-            if first_seq.is_none() {
-                first_seq = Some(*run_seq);
+            if first_epoch.is_none() {
+                first_epoch = Some(*run_epoch);
             }
             if remaining < *run_len {
                 *run_len -= remaining;
@@ -2322,10 +2381,14 @@ impl DatedLineQueue {
                 self.runs.pop_front();
             }
         }
-        first_seq.unwrap_or(fallback_seq)
+        first_epoch.unwrap_or(fallback_epoch)
     }
 
-    fn drain_bytes(&mut self, count: usize, fallback_seq: u64) -> (Vec<u8>, u64) {
+    fn drain_bytes(
+        &mut self,
+        count: usize,
+        fallback_epoch: ReceiveEpoch,
+    ) -> (Vec<u8>, ReceiveEpoch) {
         let mut bytes = Vec::with_capacity(count);
         let (first, second) = self.buf.as_slices();
         let take_first = count.min(first.len());
@@ -2340,8 +2403,8 @@ impl DatedLineQueue {
             self.trailing_ends_cr = false;
             self.oversize_line_bytes = None;
         }
-        let first_seq = self.consume_runs(count, fallback_seq);
-        (bytes, first_seq)
+        let first_epoch = self.consume_runs(count, fallback_epoch);
+        (bytes, first_epoch)
     }
 
     fn trailing_oversize_len(&self) -> Option<usize> {
@@ -2373,8 +2436,8 @@ impl DatedLineQueue {
 
     fn try_pop_complete_line(
         &mut self,
-        fallback_seq: u64,
-    ) -> Option<Result<(String, u64), AcpClientError>> {
+        fallback_epoch: ReceiveEpoch,
+    ) -> Option<Result<(String, ReceiveEpoch), AcpClientError>> {
         if self.trailing_line_len < self.buf.len() {
             let nl_pos = self.find_newline();
             debug_assert!(
@@ -2388,7 +2451,7 @@ impl DatedLineQueue {
                 let effective_len = nl_pos.saturating_sub(usize::from(ends_with_cr));
                 if effective_len > self.max_frame_bytes {
                     self.buf.drain(..nl_pos + 1);
-                    let _ = self.consume_runs(nl_pos + 1, fallback_seq);
+                    let _ = self.consume_runs(nl_pos + 1, fallback_epoch);
                     self.recompute_oversize_state();
                     return Some(Err(AcpClientError::Protocol(
                         AcpProtocolError::FrameTooLarge {
@@ -2397,14 +2460,14 @@ impl DatedLineQueue {
                         },
                     )));
                 }
-                let (mut bytes, first_seq) = self.drain_bytes(nl_pos + 1, fallback_seq);
+                let (mut bytes, first_epoch) = self.drain_bytes(nl_pos + 1, fallback_epoch);
                 bytes.pop(); // trailing `\n`
                 if ends_with_cr {
                     bytes.pop();
                 }
                 return Some(
                     String::from_utf8(bytes)
-                        .map(|line| (line, first_seq))
+                        .map(|line| (line, first_epoch))
                         .map_err(|_| {
                             AcpClientError::Protocol(AcpProtocolError::InvalidFrame(
                                 "ACP frame is not valid UTF-8".to_owned(),
@@ -2429,13 +2492,13 @@ impl DatedLineQueue {
 
     fn pop_trailing_on_eof(
         &mut self,
-        fallback_seq: u64,
-    ) -> Option<Result<(String, u64), AcpClientError>> {
+        fallback_epoch: ReceiveEpoch,
+    ) -> Option<Result<(String, ReceiveEpoch), AcpClientError>> {
         if self.buf.is_empty() {
             return None;
         }
         let len = self.buf.len();
-        let (mut bytes, first_seq) = self.drain_bytes(len, fallback_seq);
+        let (mut bytes, first_epoch) = self.drain_bytes(len, fallback_epoch);
         if bytes.last() == Some(&b'\r') {
             bytes.pop();
         }
@@ -2449,7 +2512,7 @@ impl DatedLineQueue {
         }
         Some(
             String::from_utf8(bytes)
-                .map(|line| (line, first_seq))
+                .map(|line| (line, first_epoch))
                 .map_err(|_| {
                     AcpClientError::Protocol(AcpProtocolError::InvalidFrame(
                         "ACP frame is not valid UTF-8".to_owned(),
@@ -2463,7 +2526,7 @@ impl DatedLineQueue {
 enum EpochPopOutcome {
     Line {
         line: String,
-        received_at_publish_seq: u64,
+        received_at_epoch: ReceiveEpoch,
     },
     WaitForReadable,
     Eof,
@@ -2472,7 +2535,7 @@ enum EpochPopOutcome {
 
 struct EpochReaderState {
     reader: Option<Box<dyn NonBlockingAcpReader>>,
-    publish_seq: u64,
+    epoch: ReceiveEpoch,
     queue: DatedLineQueue,
     eof: bool,
     terminal_error: Option<AcpClientError>,
@@ -2482,10 +2545,10 @@ struct EpochReaderState {
 
 impl EpochReaderState {
     fn finish_eof_locked(&mut self) -> EpochPopOutcome {
-        match self.queue.pop_trailing_on_eof(self.publish_seq) {
-            Some(Ok((line, received_at_publish_seq))) => EpochPopOutcome::Line {
+        match self.queue.pop_trailing_on_eof(self.epoch) {
+            Some(Ok((line, received_at_epoch))) => EpochPopOutcome::Line {
                 line,
-                received_at_publish_seq,
+                received_at_epoch,
             },
             Some(Err(err)) => {
                 self.terminal_error = Some(err.clone());
@@ -2503,11 +2566,11 @@ impl EpochReaderState {
         }
 
         // 2. Pop any already-buffered complete line (or reject oversize unterminated frame).
-        if let Some(res) = self.queue.try_pop_complete_line(self.publish_seq) {
+        if let Some(res) = self.queue.try_pop_complete_line(self.epoch) {
             return match res {
-                Ok((line, received_at_publish_seq)) => EpochPopOutcome::Line {
+                Ok((line, received_at_epoch)) => EpochPopOutcome::Line {
                     line,
-                    received_at_publish_seq,
+                    received_at_epoch,
                 },
                 Err(err) => {
                     self.terminal_error = Some(err.clone());
@@ -2516,9 +2579,9 @@ impl EpochReaderState {
             };
         }
 
-        // 3. If EOF was already observed (including during `publish_after_full_line`) or the
-        //    reader has been retired, drain any trailing unterminated bytes at their original
-        //    epoch BEFORE returning `Eof`.
+        // 3. If EOF was already observed (including during epoch cuts) or the reader has been
+        //    retired, drain any trailing unterminated bytes at their original epoch BEFORE
+        //    returning `Eof`.
         if self.eof || self.reader.is_none() {
             self.eof = true;
             return self.finish_eof_locked();
@@ -2565,12 +2628,12 @@ impl EpochReaderState {
                 Ok(TryReadStatus::Bytes(n)) => {
                     #[cfg(test)]
                     test_hooks::maybe_pause_after_nonblocking_try_read(conn_id, &chunk[..n]);
-                    self.queue.push(&chunk[..n], self.publish_seq);
-                    if let Some(res) = self.queue.try_pop_complete_line(self.publish_seq) {
+                    self.queue.push(&chunk[..n], self.epoch);
+                    if let Some(res) = self.queue.try_pop_complete_line(self.epoch) {
                         return match res {
-                            Ok((line, received_at_publish_seq)) => EpochPopOutcome::Line {
+                            Ok((line, received_at_epoch)) => EpochPopOutcome::Line {
                                 line,
-                                received_at_publish_seq,
+                                received_at_epoch,
                             },
                             Err(err) => {
                                 self.terminal_error = Some(err.clone());
@@ -2597,27 +2660,32 @@ impl EpochReaderState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EpochAdvanceKind {
+    Permission,
+    Prompt,
+}
+
 /// Atomic receive-vs-publish ordering engine shared between `reader_loop` and `WriterLease`.
 ///
-/// # Local Ordering Point & Causality Boundary
+/// # Local Ordering Points & Causality Boundary
 ///
-/// The local ordering point for a permission response write `W` is the final empty observation
-/// (`TryReadStatus::WouldBlock` / `EAGAIN`) of stdout under `io_epoch` strictly AFTER `W` has
-/// finished writing the complete NDJSON line including `'\n'` (with `io_epoch` unlocked during
-/// `W`).
-///
-/// - Bytes already buffered or drained before that empty observation retain the pre-publication
-///   `publish_seq`, so overlapping / pre-cut evidence (`EWRP`, `EWPR`, `WERP`, `WEPR`) fails
-///   closed conservatively to `OutcomeUnknown` with zero blind replay.
+/// - **Permission publication cut (`publish_after_full_line`):** executes strictly AFTER `W` has
+///   finished writing the complete permission response NDJSON line including `'\n'` (with
+///   `io_epoch` unlocked during `W`). Drains already-readable bytes into the pre-cut
+///   `permission_seq` and advances ONLY `epoch.permission_seq`.
+/// - **Pre-LF prompt ordering cut (`cut_before_prompt_terminator`):** executes strictly AFTER
+///   writing the incomplete `session/prompt` prefix and strictly BEFORE writing its trailing
+///   `'\n'`. Drains already-readable pre-prompt bytes into the pre-cut `prompt_seq` and advances
+///   ONLY `epoch.prompt_seq`.
 /// - Incomplete drains (hitting `max_pre_publish_drain_bytes` or `max_epoch_queue_bytes` while
 ///   `is_readable_nonblocking()` is still `true`), oversize frames (`FrameTooLarge`), or read /
-///   poll errors latch `unprovable_receive_order = true` BEFORE storing `entry_seq`, forcing
-///   `OutcomeUnknown` with zero blind replay even if `reader_loop` wins the next `SessionState`
-///   lock.
-/// - Independent peer writes entering stdout AFTER that empty observation (including before
-///   `guard.publish_seq = next_seq`) belong to `S7` (async peer concurrency without an ACP
-///   permission-response receipt ID); local receive ordering is NOT causal proof of peer
-///   acknowledgment.
+///   poll errors latch `unprovable_receive_order = true` BEFORE storing `entry_seq`/`cut_seq`,
+///   forcing fail-closed behavior even if `reader_loop` wins the next `SessionState` lock.
+/// - Independent peer writes entering stdout AFTER that empty observation belong to irreducible
+///   async peer concurrency (for permissions, `S7`; for prompts, an unrelated untagged frame
+///   emitted during the final `write(b"\n")` carries identical local evidence to an immediate
+///   untagged reply because ACP `session/update` carries no causal prompt-write receipt).
 pub(crate) struct EpochReadEngine {
     #[cfg(test)]
     conn_id: u64,
@@ -2653,7 +2721,7 @@ impl EpochReadEngine {
             conn_id,
             io_epoch: Mutex::new(EpochReaderState {
                 reader: Some(reader),
-                publish_seq: 0,
+                epoch: ReceiveEpoch::default(),
                 queue: DatedLineQueue::new(),
                 eof: false,
                 terminal_error: None,
@@ -2691,17 +2759,13 @@ impl EpochReadEngine {
         self.waiter.retire();
     }
 
-    /// Execute publication cut `P` under `io_epoch` strictly AFTER `W` wrote the complete
-    /// permission response line including `'\n'` unlocked.
-    pub(crate) fn publish_after_full_line(
+    fn drain_and_advance_epoch(
         &self,
-        global_publish_seq: &AtomicU64,
+        advance: EpochAdvanceKind,
         entry_seq: &AtomicU64,
         unprovable_flag: &AtomicBool,
+        global_seq: &AtomicU64,
     ) {
-        #[cfg(test)]
-        test_hooks::maybe_pause_before_publish_io_epoch(self.conn_id);
-
         let should_wake = {
             let mut guard = self.io_epoch.lock().unwrap_or_else(|e| e.into_inner());
             let mut drained = 0usize;
@@ -2780,8 +2844,8 @@ impl EpochReadEngine {
                         break;
                     }
                     Ok(TryReadStatus::Bytes(n)) => {
-                        let old_seq = guard.publish_seq;
-                        guard.queue.push(&chunk[..n], old_seq);
+                        let old_epoch = guard.epoch;
+                        guard.queue.push(&chunk[..n], old_epoch);
                         drained = drained.saturating_add(n);
                         if let Some(bytes) = guard.queue.oversize_line_len() {
                             guard.terminal_error =
@@ -2800,7 +2864,7 @@ impl EpochReadEngine {
                         break;
                     }
                     Ok(TryReadStatus::WouldBlock) => {
-                        // Local ordering point: final empty observation under `io_epoch` after `W`.
+                        // Local ordering point: final empty observation under `io_epoch`.
                         break;
                     }
                     Err(err) => {
@@ -2814,16 +2878,27 @@ impl EpochReadEngine {
                 }
             }
 
-            let next_seq = guard
-                .publish_seq
-                .checked_add(1)
-                .expect("ACP permission publish sequence overflowed u64::MAX");
+            let next_seq = match advance {
+                EpochAdvanceKind::Permission => guard
+                    .epoch
+                    .permission_seq
+                    .checked_add(1)
+                    .expect("ACP permission publish sequence overflowed u64::MAX"),
+                EpochAdvanceKind::Prompt => guard
+                    .epoch
+                    .prompt_seq
+                    .checked_add(1)
+                    .expect("ACP prompt cut sequence overflowed u64::MAX"),
+            };
             // Store `unprovable_flag` BEFORE `entry_seq` (both Release) so any thread observing
             // `entry_seq == next_seq` via Acquire observes `unprovable_flag` transitively.
             unprovable_flag.store(unprovable, Ordering::Release);
             entry_seq.store(next_seq, Ordering::Release);
-            guard.publish_seq = next_seq;
-            global_publish_seq.store(next_seq, Ordering::Release);
+            match advance {
+                EpochAdvanceKind::Permission => guard.epoch.permission_seq = next_seq,
+                EpochAdvanceKind::Prompt => guard.epoch.prompt_seq = next_seq,
+            }
+            global_seq.store(next_seq, Ordering::Release);
 
             drained > 0 || saw_eof_or_error || unprovable
         };
@@ -2832,10 +2907,45 @@ impl EpochReadEngine {
             self.waiter.wake();
         }
     }
+
+    /// Execute publication cut `P` under `io_epoch` strictly AFTER `W` wrote the complete
+    /// permission response line including `'\n'` unlocked.
+    pub(crate) fn publish_after_full_line(
+        &self,
+        global_publish_seq: &AtomicU64,
+        entry_seq: &AtomicU64,
+        unprovable_flag: &AtomicBool,
+    ) {
+        #[cfg(test)]
+        test_hooks::maybe_pause_before_publish_io_epoch(self.conn_id);
+
+        self.drain_and_advance_epoch(
+            EpochAdvanceKind::Permission,
+            entry_seq,
+            unprovable_flag,
+            global_publish_seq,
+        );
+    }
+
+    /// Execute the pre-LF prompt receive-ordering cut under `io_epoch` strictly AFTER writing the
+    /// incomplete `session/prompt` prefix and strictly BEFORE writing its trailing `'\n'`.
+    pub(crate) fn cut_before_prompt_terminator(
+        &self,
+        global_prompt_seq: &AtomicU64,
+        cut_seq: &AtomicU64,
+        unprovable_flag: &AtomicBool,
+    ) {
+        self.drain_and_advance_epoch(
+            EpochAdvanceKind::Prompt,
+            cut_seq,
+            unprovable_flag,
+            global_prompt_seq,
+        );
+    }
 }
 
-/// Tracks the first observable post-`inner.fill_buf()` `permission_publish_seq` load for newly
-/// exposed bytes on explicit blocking `BufRead` transports (`AcpTransport::from_blocking_reader`).
+/// Tracks the first observable post-`inner.fill_buf()` [`ReceiveEpoch`] load for newly exposed
+/// bytes on explicit blocking `BufRead` transports (`AcpTransport::from_blocking_reader`).
 ///
 /// NOTE: Blocking `std::io::BufRead` cannot enforce non-blocking receive-vs-publish ordering and
 /// is strictly reserved for deliberate custom `BufRead` test/compat fixtures. Live Unix stdio and
@@ -2843,39 +2953,67 @@ impl EpochReadEngine {
 struct PublishSeqReader<'a> {
     inner: &'a mut dyn std::io::BufRead,
     publish_seq: &'a AtomicU64,
-    buffered_runs: VecDeque<(usize, u64)>,
-    last_observed_seq: u64,
-    line_first_fill_seq: Option<u64>,
+    prompt_seq: Option<&'a AtomicU64>,
+    buffered_runs: VecDeque<(usize, ReceiveEpoch)>,
+    last_observed_epoch: ReceiveEpoch,
+    line_first_fill_epoch: Option<ReceiveEpoch>,
 }
 
 impl<'a> PublishSeqReader<'a> {
+    #[cfg(test)]
     fn new(inner: &'a mut dyn std::io::BufRead, publish_seq: &'a AtomicU64) -> Self {
+        Self::with_prompt_seq(inner, publish_seq, None)
+    }
+
+    fn with_prompt_seq(
+        inner: &'a mut dyn std::io::BufRead,
+        publish_seq: &'a AtomicU64,
+        prompt_seq: Option<&'a AtomicU64>,
+    ) -> Self {
+        let last_observed_epoch = ReceiveEpoch {
+            permission_seq: publish_seq.load(Ordering::Acquire),
+            prompt_seq: prompt_seq.map_or(0, |seq| seq.load(Ordering::Acquire)),
+        };
         Self {
             inner,
             publish_seq,
+            prompt_seq,
             buffered_runs: VecDeque::new(),
-            last_observed_seq: publish_seq.load(Ordering::Acquire),
-            line_first_fill_seq: None,
+            last_observed_epoch,
+            line_first_fill_epoch: None,
+        }
+    }
+
+    fn load_epoch_from(publish_seq: &AtomicU64, prompt_seq: Option<&AtomicU64>) -> ReceiveEpoch {
+        ReceiveEpoch {
+            permission_seq: publish_seq.load(Ordering::Acquire),
+            prompt_seq: prompt_seq.map_or(0, |seq| seq.load(Ordering::Acquire)),
         }
     }
 
     fn begin_line(&mut self) {
-        self.line_first_fill_seq = None;
+        self.line_first_fill_epoch = None;
     }
 
+    fn finish_line_epoch(&self) -> ReceiveEpoch {
+        self.line_first_fill_epoch
+            .unwrap_or(self.last_observed_epoch)
+    }
+
+    #[cfg(test)]
     fn finish_line_seq(&self) -> u64 {
-        self.line_first_fill_seq.unwrap_or(self.last_observed_seq)
+        self.finish_line_epoch().permission_seq
     }
 
-    fn drain_front(&mut self, mut amt: usize) -> (usize, Option<u64>) {
+    fn drain_front(&mut self, mut amt: usize) -> (usize, Option<ReceiveEpoch>) {
         let mut drained = 0usize;
-        let mut first_seq = None;
+        let mut first_epoch = None;
         while amt > 0 {
-            let Some((run_len, run_seq)) = self.buffered_runs.front_mut() else {
+            let Some((run_len, run_epoch)) = self.buffered_runs.front_mut() else {
                 break;
             };
-            if first_seq.is_none() {
-                first_seq = Some(*run_seq);
+            if first_epoch.is_none() {
+                first_epoch = Some(*run_epoch);
             }
             if amt < *run_len {
                 *run_len -= amt;
@@ -2888,7 +3026,7 @@ impl<'a> PublishSeqReader<'a> {
                 self.buffered_runs.pop_front();
             }
         }
-        (drained, first_seq)
+        (drained, first_epoch)
     }
 }
 
@@ -2896,15 +3034,15 @@ impl io::Read for PublishSeqReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
         if n > 0 {
-            let (drained, first_drained_seq) = self.drain_front(n);
-            let line_seq = if drained < n {
-                let seq = self.publish_seq.load(Ordering::Acquire);
-                self.last_observed_seq = seq;
-                first_drained_seq.unwrap_or(seq)
+            let (drained, first_drained_epoch) = self.drain_front(n);
+            let line_epoch = if drained < n {
+                let epoch = Self::load_epoch_from(self.publish_seq, self.prompt_seq);
+                self.last_observed_epoch = epoch;
+                first_drained_epoch.unwrap_or(epoch)
             } else {
-                first_drained_seq.unwrap_or(self.last_observed_seq)
+                first_drained_epoch.unwrap_or(self.last_observed_epoch)
             };
-            self.line_first_fill_seq.get_or_insert(line_seq);
+            self.line_first_fill_epoch.get_or_insert(line_epoch);
         }
         Ok(n)
     }
@@ -2917,21 +3055,21 @@ impl io::BufRead for PublishSeqReader<'_> {
             let total_tracked: usize = self.buffered_runs.iter().map(|(len, _)| *len).sum();
             if buf.len() > total_tracked {
                 let extra = buf.len() - total_tracked;
-                let seq = self.publish_seq.load(Ordering::Acquire);
-                self.last_observed_seq = seq;
-                if let Some((last_len, last_seq)) = self.buffered_runs.back_mut()
-                    && *last_seq == seq
+                let epoch = Self::load_epoch_from(self.publish_seq, self.prompt_seq);
+                self.last_observed_epoch = epoch;
+                if let Some((last_len, last_epoch)) = self.buffered_runs.back_mut()
+                    && *last_epoch == epoch
                 {
                     *last_len += extra;
                 } else {
-                    self.buffered_runs.push_back((extra, seq));
+                    self.buffered_runs.push_back((extra, epoch));
                 }
             }
-            let front_seq = self
+            let front_epoch = self
                 .buffered_runs
                 .front()
-                .map_or(self.last_observed_seq, |(_, seq)| *seq);
-            self.line_first_fill_seq.get_or_insert(front_seq);
+                .map_or(self.last_observed_epoch, |(_, epoch)| *epoch);
+            self.line_first_fill_epoch.get_or_insert(front_epoch);
         }
         Ok(buf)
     }
@@ -2986,11 +3124,11 @@ fn reader_loop_nonblocking(
             mark_reader_closed(lock, cvar, None);
             return;
         }
-        let (line, received_at_publish_seq) = match engine.pop_or_try_read() {
+        let (line, received_at_epoch) = match engine.pop_or_try_read() {
             EpochPopOutcome::Line {
                 line,
-                received_at_publish_seq,
-            } => (line, received_at_publish_seq),
+                received_at_epoch,
+            } => (line, received_at_epoch),
             EpochPopOutcome::WaitForReadable => {
                 #[cfg(test)]
                 test_hooks::maybe_pause_reader_before_wait_readable(conn_id, handled_frames);
@@ -3051,7 +3189,7 @@ fn reader_loop_nonblocking(
             if guard.reader_closed || shutting_down.load(Ordering::Acquire) {
                 true
             } else {
-                handle_incoming_message(&mut guard, msg, received_at_publish_seq);
+                handle_incoming_message(&mut guard, msg, received_at_epoch);
                 cvar.notify_all();
                 false
             }
@@ -3076,12 +3214,14 @@ fn reader_loop_blocking(
     state_pair: &(Mutex<SessionState>, Condvar),
     shutting_down: &AtomicBool,
     permission_publish_seq: &AtomicU64,
+    prompt_cut_seq: &AtomicU64,
     #[cfg(test)] mut handled_frame_observers: Vec<(usize, std::sync::mpsc::Sender<()>)>,
 ) {
     #[cfg(not(test))]
     let _ = conn_id;
     let (lock, cvar) = state_pair;
-    let mut seq_reader = PublishSeqReader::new(reader, permission_publish_seq);
+    let mut seq_reader =
+        PublishSeqReader::with_prompt_seq(reader, permission_publish_seq, Some(prompt_cut_seq));
     #[cfg(test)]
     let mut handled_frames = 0usize;
 
@@ -3102,7 +3242,7 @@ fn reader_loop_blocking(
                 return;
             }
         };
-        let received_at_publish_seq = seq_reader.finish_line_seq();
+        let received_at_epoch = seq_reader.finish_line_epoch();
 
         if shutting_down.load(Ordering::Acquire) {
             mark_reader_closed(lock, cvar, None);
@@ -3125,11 +3265,11 @@ fn reader_loop_blocking(
             if guard.reader_closed || shutting_down.load(Ordering::Acquire) {
                 guard.reader_closed = true;
                 guard.confirmed_prompt_rpc = None;
-                guard.prompt_first_byte_written = None;
+                guard.active_prompt_attribution_cut = None;
                 cvar.notify_all();
                 return;
             }
-            handle_incoming_message(&mut guard, msg, received_at_publish_seq);
+            handle_incoming_message(&mut guard, msg, received_at_epoch);
             cvar.notify_all();
         }
 
@@ -3145,7 +3285,7 @@ fn mark_reader_closed(lock: &Mutex<SessionState>, cvar: &Condvar, error: Option<
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     guard.reader_closed = true;
     guard.confirmed_prompt_rpc = None;
-    guard.prompt_first_byte_written = None;
+    guard.active_prompt_attribution_cut = None;
     if guard.reader_error.is_none() {
         guard.reader_error = error.clone();
     }
@@ -3540,8 +3680,9 @@ fn is_params_relevant_to_bound_session(state: &SessionState, params: &Value) -> 
 fn handle_incoming_message(
     state: &mut SessionState,
     msg: IncomingMessage,
-    received_at_publish_seq: u64,
+    received_at_epoch: ReceiveEpoch,
 ) {
+    let received_at_publish_seq = received_at_epoch.permission_seq;
     state.promote_transmitting_permission_if_written(Some(received_at_publish_seq));
     match msg {
         IncomingMessage::Response { id, result } => {
@@ -3571,11 +3712,11 @@ fn handle_incoming_message(
                     state.confirmed_prompt_rpc = None;
                 }
                 if state
-                    .prompt_first_byte_written
+                    .active_prompt_attribution_cut
                     .as_ref()
-                    .is_some_and(|(rpc, _)| *rpc == id)
+                    .is_some_and(|cut| cut.rpc_id == id)
                 {
-                    state.prompt_first_byte_written = None;
+                    state.active_prompt_attribution_cut = None;
                 }
                 state.active_prompt_saw_evidence = false;
                 state.record_server_settled_prompt(id.clone(), received_at_publish_seq);
@@ -3643,11 +3784,11 @@ fn handle_incoming_message(
                     state.confirmed_prompt_rpc = None;
                 }
                 if state
-                    .prompt_first_byte_written
+                    .active_prompt_attribution_cut
                     .as_ref()
-                    .is_some_and(|(rpc, _)| *rpc == id)
+                    .is_some_and(|cut| cut.rpc_id == id)
                 {
-                    state.prompt_first_byte_written = None;
+                    state.active_prompt_attribution_cut = None;
                 }
                 state.record_server_settled_prompt(id.clone(), received_at_publish_seq);
                 match decode_prompt_result(&result) {
@@ -3701,11 +3842,11 @@ fn handle_incoming_message(
                     state.confirmed_prompt_rpc = None;
                 }
                 if state
-                    .prompt_first_byte_written
+                    .active_prompt_attribution_cut
                     .as_ref()
-                    .is_some_and(|(rpc, _)| *rpc == id)
+                    .is_some_and(|cut| cut.rpc_id == id)
                 {
-                    state.prompt_first_byte_written = None;
+                    state.active_prompt_attribution_cut = None;
                 }
                 let saw_evidence = state.active_prompt_saw_evidence;
                 state.active_prompt_saw_evidence = false;
@@ -3758,11 +3899,11 @@ fn handle_incoming_message(
                     state.confirmed_prompt_rpc = None;
                 }
                 if state
-                    .prompt_first_byte_written
+                    .active_prompt_attribution_cut
                     .as_ref()
-                    .is_some_and(|(rpc, _)| *rpc == id)
+                    .is_some_and(|cut| cut.rpc_id == id)
                 {
-                    state.prompt_first_byte_written = None;
+                    state.active_prompt_attribution_cut = None;
                 }
                 state.record_server_settled_prompt(id.clone(), received_at_publish_seq);
                 state.retire_unanswered_permissions_for_prompt(&id);
@@ -3797,26 +3938,38 @@ fn handle_incoming_message(
                         return;
                     }
 
-                    let pre_first_byte = state
+                    let (demonstrably_pre_prompt, unprovable_prompt_order) = state
                         .tracker
                         .as_ref()
                         .and_then(|t| t.active_prompt())
-                        .is_some_and(|active| {
+                        .and_then(|active| {
                             state
-                                .prompt_first_byte_written
+                                .active_prompt_attribution_cut
                                 .as_ref()
-                                .is_some_and(|(rpc, flag)| {
-                                    *rpc == active.rpc_id && !flag.load(Ordering::Acquire)
-                                })
+                                .filter(|cut| cut.rpc_id == active.rpc_id)
+                        })
+                        .map_or((false, false), |cut| {
+                            // Load `cut_seq` with Acquire FIRST; only read
+                            // `unprovable_receive_order` when `cut_seq > 0` and
+                            // `received_at_epoch.prompt_seq >= cut_seq` (which happens-after
+                            // `cut_before_prompt_terminator` stored `unprovable_receive_order`
+                            // before `cut_seq`).
+                            let cut_seq = cut.cut_seq.load(Ordering::Acquire);
+                            if cut_seq == 0 || received_at_epoch.prompt_seq < cut_seq {
+                                (true, false)
+                            } else {
+                                (false, cut.unprovable_receive_order.load(Ordering::Acquire))
+                            }
                         });
-                    let allow_untagged_active_attribution = !pre_first_byte;
+                    let allow_untagged_active_attribution =
+                        !demonstrably_pre_prompt && !unprovable_prompt_order;
 
                     if state
                         .tracker
                         .as_ref()
                         .and_then(|t| t.active_prompt())
                         .is_some()
-                        && !(pre_first_byte && update.client_request_id.is_none())
+                        && !(demonstrably_pre_prompt && update.client_request_id.is_none())
                         && matches!(
                             update.kind,
                             AcpSessionUpdateKind::UserMessageChunk { .. }
@@ -4928,7 +5081,8 @@ impl AcpSession {
         let (
             rpc_id,
             frame,
-            first_byte_flag,
+            prompt_cut_seq,
+            prompt_unprovable_receive_order,
             prior_last_prompt_request_id,
             prior_turn_usage,
             prior_streaming_turn_usage,
@@ -5015,30 +5169,41 @@ impl AcpSession {
                     reason: err.to_string(),
                 });
             }
-            let first_byte_flag = Arc::new(AtomicBool::new(false));
+            let prompt_cut_seq = Arc::new(AtomicU64::new(0));
+            let prompt_unprovable_receive_order = Arc::new(AtomicBool::new(false));
             let prior_last_prompt_request_id = guard
                 .last_prompt_request_id
                 .replace(request.request_id().to_owned());
             let (prior_turn_usage, prior_streaming_turn_usage) = guard.begin_turn_usage();
             guard.confirmed_prompt_rpc = None;
-            guard.prompt_first_byte_written = Some((rpc_id.clone(), Arc::clone(&first_byte_flag)));
+            guard.active_prompt_attribution_cut = Some(ActivePromptAttributionCut {
+                rpc_id: rpc_id.clone(),
+                cut_seq: Arc::clone(&prompt_cut_seq),
+                unprovable_receive_order: Arc::clone(&prompt_unprovable_receive_order),
+            });
             guard.active_prompt_saw_evidence = false;
             (
                 rpc_id,
                 frame,
-                first_byte_flag,
+                prompt_cut_seq,
+                prompt_unprovable_receive_order,
                 prior_last_prompt_request_id,
                 prior_turn_usage,
                 prior_streaming_turn_usage,
             )
         };
 
-        let write_result = lease.write_frame_until_with_first_byte(
+        let write_result = lease.write_frame_until_with_prompt_cut(
             &frame,
             &*self.conn.control,
             "session/prompt",
             deadline,
-            Some(&first_byte_flag),
+            Some(PromptPublishTarget {
+                epoch_engine: self.conn.epoch_engine.as_deref(),
+                global_prompt_seq: &self.conn.prompt_cut_seq,
+                cut_seq: &prompt_cut_seq,
+                unprovable_receive_order: &prompt_unprovable_receive_order,
+            }),
         );
 
         match write_result {
@@ -5046,13 +5211,10 @@ impl AcpSession {
                 {
                     let (lock, cvar) = &*self.conn.state;
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard
-                        .prompt_first_byte_written
-                        .as_ref()
-                        .is_some_and(|(rpc, _)| *rpc == rpc_id)
-                    {
-                        guard.prompt_first_byte_written = None;
-                    }
+                    // Intentionally retain `active_prompt_attribution_cut` through prompt
+                    // settlement so pre-cut frames lagging behind the reader thread (already
+                    // decoded or prefix-buffered in `DatedLineQueue` before prompt byte 0) are
+                    // still quarantined when `handle_incoming_message` runs after prompt flush.
                     guard
                         .used_prompt_request_ids
                         .insert(request.request_id().to_owned());
@@ -5086,11 +5248,11 @@ impl AcpSession {
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                     guard.confirmed_prompt_rpc = None;
                     if guard
-                        .prompt_first_byte_written
+                        .active_prompt_attribution_cut
                         .as_ref()
-                        .is_some_and(|(rpc, _)| *rpc == rpc_id)
+                        .is_some_and(|cut| cut.rpc_id == rpc_id)
                     {
-                        guard.prompt_first_byte_written = None;
+                        guard.active_prompt_attribution_cut = None;
                     }
                     guard.active_prompt_saw_evidence = false;
                     if let Some(tracker) = guard.tracker.as_mut() {
@@ -5111,11 +5273,11 @@ impl AcpSession {
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                     guard.confirmed_prompt_rpc = None;
                     if guard
-                        .prompt_first_byte_written
+                        .active_prompt_attribution_cut
                         .as_ref()
-                        .is_some_and(|(rpc, _)| *rpc == rpc_id)
+                        .is_some_and(|cut| cut.rpc_id == rpc_id)
                     {
-                        guard.prompt_first_byte_written = None;
+                        guard.active_prompt_attribution_cut = None;
                     }
                     guard
                         .used_prompt_request_ids
@@ -5218,11 +5380,11 @@ impl AcpSession {
                     guard.confirmed_prompt_rpc = None;
                 }
                 if guard
-                    .prompt_first_byte_written
+                    .active_prompt_attribution_cut
                     .as_ref()
-                    .is_some_and(|(rpc, _)| *rpc == handle.rpc_id)
+                    .is_some_and(|cut| cut.rpc_id == handle.rpc_id)
                 {
-                    guard.prompt_first_byte_written = None;
+                    guard.active_prompt_attribution_cut = None;
                 }
                 guard.active_prompt_saw_evidence = false;
                 if let Some(tracker) = guard.tracker.as_mut() {
@@ -5251,11 +5413,11 @@ impl AcpSession {
                     guard.confirmed_prompt_rpc = None;
                 }
                 if guard
-                    .prompt_first_byte_written
+                    .active_prompt_attribution_cut
                     .as_ref()
-                    .is_some_and(|(rpc, _)| *rpc == handle.rpc_id)
+                    .is_some_and(|cut| cut.rpc_id == handle.rpc_id)
                 {
-                    guard.prompt_first_byte_written = None;
+                    guard.active_prompt_attribution_cut = None;
                 }
                 guard.timed_out_prompt_rpcs.insert(handle.rpc_id.clone());
                 guard.active_prompt_saw_evidence = false;
@@ -6268,14 +6430,15 @@ mod tests {
             "EOF refill after publish_seq increment must not overwrite pre-LF line seq"
         );
         assert_eq!(
-            seq_reader.last_observed_seq, 0,
-            "empty EOF fill_buf must not overwrite last_observed_seq"
+            seq_reader.last_observed_epoch,
+            ReceiveEpoch::default(),
+            "empty EOF fill_buf must not overwrite last_observed_epoch"
         );
 
-        // Also verify `Read::read` does not overwrite `last_observed_seq` on 0-byte EOF.
+        // Also verify `Read::read` does not overwrite `last_observed_epoch` on 0-byte EOF.
         let mut scratch = [0u8; 8];
         assert_eq!(seq_reader.read(&mut scratch).unwrap(), 0);
-        assert_eq!(seq_reader.last_observed_seq, 0);
+        assert_eq!(seq_reader.last_observed_epoch, ReceiveEpoch::default());
     }
 
     #[test]
@@ -6376,48 +6539,52 @@ mod tests {
 
     #[test]
     fn dated_line_queue_preserves_prefix_split_fill_coalesced_crlf_and_unterminated_eof_epochs() {
+        let ep = |permission_seq: u64, prompt_seq: u64| ReceiveEpoch {
+            permission_seq,
+            prompt_seq,
+        };
         let mut q = DatedLineQueue::with_max_frame_bytes(32);
 
-        // Split line across epochs 0 and 1, coalesced with a second line in epoch 1.
-        q.push(b"prefix-", 0);
-        assert!(q.try_pop_complete_line(0).is_none());
-        q.push(b"tail\rcoalesced", 1);
-        assert!(q.try_pop_complete_line(1).is_none());
+        // Split line across epochs (0, 0) and (1, 0), coalesced with a second line in (1, 0).
+        q.push(b"prefix-", ep(0, 0));
+        assert!(q.try_pop_complete_line(ep(0, 0)).is_none());
+        q.push(b"tail\rcoalesced", ep(1, 0));
+        assert!(q.try_pop_complete_line(ep(1, 0)).is_none());
         q.clear();
 
         // Real split across `\r\n` boundary + coalesced second line at newer epoch.
-        q.push(b"first-half-", 0);
-        q.push(b"second\r", 1);
-        assert!(q.try_pop_complete_line(1).is_none());
-        q.push(b"\nsecond-line\n", 1);
+        q.push(b"first-half-", ep(0, 2));
+        q.push(b"second\r", ep(1, 3));
+        assert!(q.try_pop_complete_line(ep(1, 3)).is_none());
+        q.push(b"\nsecond-line\n", ep(1, 3));
         assert_eq!(
-            q.try_pop_complete_line(1).unwrap().unwrap(),
-            ("first-half-second".to_owned(), 0)
+            q.try_pop_complete_line(ep(1, 3)).unwrap().unwrap(),
+            ("first-half-second".to_owned(), ep(0, 2))
         );
         assert_eq!(
-            q.try_pop_complete_line(1).unwrap().unwrap(),
-            ("second-line".to_owned(), 1)
+            q.try_pop_complete_line(ep(1, 3)).unwrap().unwrap(),
+            ("second-line".to_owned(), ep(1, 3))
         );
-        assert!(q.try_pop_complete_line(1).is_none());
+        assert!(q.try_pop_complete_line(ep(1, 3)).is_none());
 
         // Exact `max_frame_bytes` payload followed by `\r` then `\n` in separate pushes succeeds.
         let mut q16 = DatedLineQueue::with_max_frame_bytes(16);
-        q16.push(&[b'a'; 16], 2);
-        q16.push(b"\r", 3);
+        q16.push(&[b'a'; 16], ep(2, 1));
+        q16.push(b"\r", ep(3, 1));
         assert_eq!(q16.oversize_line_len(), None);
-        assert!(q16.try_pop_complete_line(3).is_none());
-        q16.push(b"\n", 4);
+        assert!(q16.try_pop_complete_line(ep(3, 1)).is_none());
+        q16.push(b"\n", ep(4, 2));
         assert_eq!(q16.oversize_line_len(), None);
         assert_eq!(
-            q16.try_pop_complete_line(4).unwrap().unwrap(),
-            ("a".repeat(16), 2)
+            q16.try_pop_complete_line(ep(4, 2)).unwrap().unwrap(),
+            ("a".repeat(16), ep(2, 1))
         );
 
         // `max_frame_bytes + 1` not ending in `\r` fails immediately with `FrameTooLarge`.
-        q16.push(&[b'b'; 17], 5);
+        q16.push(&[b'b'; 17], ep(5, 0));
         assert_eq!(q16.oversize_line_len(), Some(17));
         assert!(matches!(
-            q16.try_pop_complete_line(5),
+            q16.try_pop_complete_line(ep(5, 0)),
             Some(Err(AcpClientError::Protocol(
                 AcpProtocolError::FrameTooLarge {
                     bytes: 17,
@@ -6429,23 +6596,23 @@ mod tests {
         assert_eq!(q16.oversize_line_len(), None);
 
         // Invalid UTF-8 rejected cleanly.
-        q16.push(&[0xff, 0xfe, b'\n'], 6);
+        q16.push(&[0xff, 0xfe, b'\n'], ep(6, 0));
         assert!(matches!(
-            q16.try_pop_complete_line(6),
+            q16.try_pop_complete_line(ep(6, 0)),
             Some(Err(AcpClientError::Protocol(
                 AcpProtocolError::InvalidFrame(_)
             )))
         ));
 
         // Unterminated trailing bytes on EOF retain their original epoch (NOT overwritten by newer
-        // `fallback_seq`) and strip optional trailing `\r`.
-        q.push(b"unterminated-eof\r", 7);
-        assert!(q.try_pop_complete_line(9).is_none());
+        // `fallback_epoch`) and strip optional trailing `\r`.
+        q.push(b"unterminated-eof\r", ep(7, 4));
+        assert!(q.try_pop_complete_line(ep(9, 5)).is_none());
         assert_eq!(
-            q.pop_trailing_on_eof(9).unwrap().unwrap(),
-            ("unterminated-eof".to_owned(), 7)
+            q.pop_trailing_on_eof(ep(9, 5)).unwrap().unwrap(),
+            ("unterminated-eof".to_owned(), ep(7, 4))
         );
-        assert!(q.pop_trailing_on_eof(9).is_none());
+        assert!(q.pop_trailing_on_eof(ep(9, 5)).is_none());
     }
 
     #[test]
@@ -6466,7 +6633,7 @@ mod tests {
         writer.flush().unwrap();
         drop(writer);
 
-        // Publication `P` drains all bytes + EOF under `io_epoch` at old seq=0 and wakes waiter.
+        // Publication `P` drains all bytes + EOF under `io_epoch` at old epoch=(0, 0) and wakes waiter.
         let global_seq = AtomicU64::new(0);
         let entry_seq = AtomicU64::new(0);
         let unprovable = AtomicBool::new(false);
@@ -6481,15 +6648,33 @@ mod tests {
 
         assert!(matches!(
             engine.pop_or_try_read(),
-            EpochPopOutcome::Line { ref line, received_at_publish_seq: 0 } if line == "line-one"
+            EpochPopOutcome::Line {
+                ref line,
+                received_at_epoch: ReceiveEpoch {
+                    permission_seq: 0,
+                    prompt_seq: 0,
+                }
+            } if line == "line-one"
         ));
         assert!(matches!(
             engine.pop_or_try_read(),
-            EpochPopOutcome::Line { ref line, received_at_publish_seq: 0 } if line == "line-two"
+            EpochPopOutcome::Line {
+                ref line,
+                received_at_epoch: ReceiveEpoch {
+                    permission_seq: 0,
+                    prompt_seq: 0,
+                }
+            } if line == "line-two"
         ));
         assert!(matches!(
             engine.pop_or_try_read(),
-            EpochPopOutcome::Line { ref line, received_at_publish_seq: 0 } if line == "trailing-without-lf"
+            EpochPopOutcome::Line {
+                ref line,
+                received_at_epoch: ReceiveEpoch {
+                    permission_seq: 0,
+                    prompt_seq: 0,
+                }
+            } if line == "trailing-without-lf"
         ));
         assert!(matches!(engine.pop_or_try_read(), EpochPopOutcome::Eof));
     }
@@ -6588,47 +6773,48 @@ mod tests {
 
     #[test]
     fn dated_line_queue_oversize_line_len_scans_all_lines_and_trailing_segment() {
+        let ep0 = ReceiveEpoch::default();
         let mut q = DatedLineQueue::with_max_frame_bytes(16);
 
         // Line 1 small valid, line 2 exact `max_frame_bytes` with LF and CRLF, plus empty lines.
-        q.push(b"ok\n", 0);
-        q.push(&[b'a'; 16], 0);
-        q.push(b"\n\n\r\n", 0);
-        q.push(&[b'b'; 16], 0);
-        q.push(b"\r\n", 0);
+        q.push(b"ok\n", ep0);
+        q.push(&[b'a'; 16], ep0);
+        q.push(b"\n\n\r\n", ep0);
+        q.push(&[b'b'; 16], ep0);
+        q.push(b"\r\n", ep0);
         assert_eq!(q.oversize_line_len(), None);
 
         // Trailing unterminated exact `max_frame_bytes + \r` is still allowed (preserves CRLF),
         // and cross-chunk `\n` as byte 0 of the next chunk strips the prior `\r` and stays valid.
-        q.push(&[b'c'; 16], 0);
-        q.push(b"\r", 0);
+        q.push(&[b'c'; 16], ep0);
+        q.push(b"\r", ep0);
         assert_eq!(q.oversize_line_len(), None);
-        q.push(b"\n", 0);
+        q.push(b"\n", ep0);
         assert_eq!(q.oversize_line_len(), None);
 
         // Exact `MAX_FRAME_BYTES` default constructor with cross-chunk `\r` + `\n` stays valid.
         let mut q_default = DatedLineQueue::new();
-        q_default.push(&vec![b'm'; MAX_FRAME_BYTES], 0);
-        q_default.push(b"\r", 0);
+        q_default.push(&vec![b'm'; MAX_FRAME_BYTES], ep0);
+        q_default.push(b"\r", ep0);
         assert_eq!(q_default.oversize_line_len(), None);
-        q_default.push(b"\n", 0);
+        q_default.push(b"\n", ep0);
         assert_eq!(q_default.oversize_line_len(), None);
 
         // Line 1 small valid, line 2 terminated > `max_frame_bytes` (LF).
         q.clear();
-        q.push(b"ok\n", 0);
-        q.push(&[b'd'; 17], 0);
-        q.push(b"\n", 0);
+        q.push(b"ok\n", ep0);
+        q.push(&[b'd'; 17], ep0);
+        q.push(b"\n", ep0);
         assert_eq!(q.oversize_line_len(), Some(17));
         // Popping valid line 1 keeps line 2's oversize state intact.
         assert_eq!(
-            q.try_pop_complete_line(0).unwrap().unwrap(),
-            ("ok".to_owned(), 0)
+            q.try_pop_complete_line(ep0).unwrap().unwrap(),
+            ("ok".to_owned(), ep0)
         );
         assert_eq!(q.oversize_line_len(), Some(17));
         // Popping oversize line 2 rejects and resets oversize state once drained.
         assert!(matches!(
-            q.try_pop_complete_line(0),
+            q.try_pop_complete_line(ep0),
             Some(Err(AcpClientError::Protocol(
                 AcpProtocolError::FrameTooLarge {
                     bytes: 17,
@@ -6640,53 +6826,53 @@ mod tests {
 
         // Line 1 small valid, line 2 terminated > `max_frame_bytes` (CRLF, including split `\r` + `\n`).
         q.clear();
-        q.push(b"ok\n", 0);
-        q.push(&[b'e'; 17], 0);
+        q.push(b"ok\n", ep0);
+        q.push(&[b'e'; 17], ep0);
         assert_eq!(q.oversize_line_len(), Some(17));
-        q.push(b"\r", 0);
+        q.push(b"\r", ep0);
         assert_eq!(q.oversize_line_len(), Some(18));
-        q.push(b"\n", 0);
+        q.push(b"\n", ep0);
         assert_eq!(q.oversize_line_len(), Some(17));
 
         // Line 1 small valid, line 2 unterminated > `max_frame_bytes` (not ending in `\r`).
         q.clear();
-        q.push(b"ok\n", 0);
-        q.push(&[b'f'; 17], 0);
+        q.push(b"ok\n", ep0);
+        q.push(&[b'f'; 17], ep0);
         assert_eq!(q.oversize_line_len(), Some(17));
 
         // Line 1 small valid, line 2 unterminated `max_frame_bytes + 2` ending in `\r`.
         q.clear();
-        q.push(b"ok\n", 0);
-        q.push(&[b'g'; 17], 0);
-        q.push(b"\r", 0);
+        q.push(b"ok\n", ep0);
+        q.push(&[b'g'; 17], ep0);
+        q.push(b"\r", ep0);
         assert_eq!(q.oversize_line_len(), Some(18));
 
         // Line 1 and line 2 valid, line 3 oversize.
         q.clear();
-        q.push(b"ok1\nok2\n", 0);
-        q.push(&[b'h'; 19], 0);
-        q.push(b"\n", 0);
+        q.push(b"ok1\nok2\n", ep0);
+        q.push(&[b'h'; 19], ep0);
+        q.push(b"\n", ep0);
         assert_eq!(q.oversize_line_len(), Some(19));
 
         // Multiple oversize lines (including wraparound across `VecDeque::as_slices()`):
         // popping oversize line 1 recomputes to oversize line 2, then trailing oversize line 3.
         q.clear();
         // Advance ring-buffer head so subsequent writes wrap around internal storage.
-        q.push(b"pad-pad-pad-pad\n", 0);
+        q.push(b"pad-pad-pad-pad\n", ep0);
         assert_eq!(
-            q.try_pop_complete_line(0).unwrap().unwrap(),
-            ("pad-pad-pad-pad".to_owned(), 0)
+            q.try_pop_complete_line(ep0).unwrap().unwrap(),
+            ("pad-pad-pad-pad".to_owned(), ep0)
         );
-        q.push(&[b'i'; 18], 0);
-        q.push(b"\n", 0);
-        q.push(&[b'j'; 16], 0);
-        q.push(b"\r\n", 0);
-        q.push(&[b'k'; 20], 0);
-        q.push(b"\r\n", 0);
-        q.push(&[b'l'; 19], 0);
+        q.push(&[b'i'; 18], ep0);
+        q.push(b"\n", ep0);
+        q.push(&[b'j'; 16], ep0);
+        q.push(b"\r\n", ep0);
+        q.push(&[b'k'; 20], ep0);
+        q.push(b"\r\n", ep0);
+        q.push(&[b'l'; 19], ep0);
         assert_eq!(q.oversize_line_len(), Some(18));
         assert!(matches!(
-            q.try_pop_complete_line(0),
+            q.try_pop_complete_line(ep0),
             Some(Err(AcpClientError::Protocol(
                 AcpProtocolError::FrameTooLarge {
                     bytes: 18,
@@ -6697,12 +6883,12 @@ mod tests {
         // After recompute, valid line 2 (`16` + `\r\n`) is skipped and oversize line 3 (`20`) is reported.
         assert_eq!(q.oversize_line_len(), Some(20));
         assert_eq!(
-            q.try_pop_complete_line(0).unwrap().unwrap(),
-            ("j".repeat(16), 0)
+            q.try_pop_complete_line(ep0).unwrap().unwrap(),
+            ("j".repeat(16), ep0)
         );
         assert_eq!(q.oversize_line_len(), Some(20));
         assert!(matches!(
-            q.try_pop_complete_line(0),
+            q.try_pop_complete_line(ep0),
             Some(Err(AcpClientError::Protocol(
                 AcpProtocolError::FrameTooLarge {
                     bytes: 20,
@@ -6782,10 +6968,11 @@ mod tests {
         );
         {
             let mut guard = engine.io_epoch.lock().unwrap();
-            guard.queue.push(b"{\"ok\":1}\n", 0);
+            let ep0 = ReceiveEpoch::default();
+            guard.queue.push(b"{\"ok\":1}\n", ep0);
             let oversize = vec![b'z'; MAX_FRAME_BYTES + 1];
-            guard.queue.push(&oversize, 0);
-            guard.queue.push(b"\n", 0);
+            guard.queue.push(&oversize, ep0);
+            guard.queue.push(b"\n", ep0);
         }
         let unprovable = AtomicBool::new(false);
         engine.publish_after_full_line(&AtomicU64::new(0), &AtomicU64::new(0), &unprovable);
