@@ -9,6 +9,7 @@ use std::os::unix::net::UnixListener;
 use std::sync::mpsc;
 use tempfile::TempDir;
 
+mod activity;
 mod review_guards;
 #[cfg(target_os = "linux")]
 mod supervised;

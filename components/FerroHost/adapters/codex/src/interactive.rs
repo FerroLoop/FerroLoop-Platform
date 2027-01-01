@@ -10,12 +10,12 @@ use ferrohost_codex_app_server_client::interactive::{
     InteractiveConnection, InteractiveReadError, RpcReply, RpcRequestId, WriteDisposition,
 };
 use ferrohost_contracts::interactive::{
-    ActiveInterruptTarget, InteractiveLaunchRequest, InteractiveOperationCapability,
-    InteractiveOperationSupport, InteractivePendingPermission, InteractiveResumeRequest,
-    InteractiveSessionConfig, InteractiveSessionDriver, InteractiveSessionFactory,
-    InteractiveTranscriptSnapshot, InteractiveUsageSnapshot, PermissionRespondResult,
-    PermissionResponder, PermissionResponse, PermissionWriteDisposition, SessionObserver,
-    TurnDelivery, TurnInterrupt, TurnReconciliation, TurnRequest, exact_resume_id,
+    ActiveInterruptTarget, InteractiveActivitySnapshot, InteractiveLaunchRequest,
+    InteractiveOperationCapability, InteractiveOperationSupport, InteractivePendingPermission,
+    InteractiveResumeRequest, InteractiveSessionConfig, InteractiveSessionDriver,
+    InteractiveSessionFactory, InteractiveTranscriptSnapshot, InteractiveUsageSnapshot,
+    PermissionRespondResult, PermissionResponder, PermissionResponse, PermissionWriteDisposition,
+    SessionObserver, TurnDelivery, TurnInterrupt, TurnReconciliation, TurnRequest, exact_resume_id,
 };
 use ferrohost_contracts::{
     Adapter, AdapterIdentityBinding, AdapterReadiness, Posture, TurnDeliveryOutcome,
@@ -918,7 +918,7 @@ impl SessionObserver for CodexInteractiveSession {
         if !state.flush_buffered_events(&self.binding, deadline) {
             return Ok(AdapterReadiness::Unknown);
         }
-        Ok(state.apply_observation(observation, None))
+        Ok(state.apply_session_observation(observation))
     }
 }
 
@@ -1155,6 +1155,25 @@ impl InteractiveSessionDriver for CodexInteractiveSession {
             turn_id,
             request_id,
         })
+    }
+
+    fn observe_activity(
+        &self,
+        binding: &AdapterIdentityBinding,
+        _timeout: Duration,
+    ) -> Result<InteractiveActivitySnapshot, VendorAdapterError> {
+        if binding != &self.binding {
+            return Err(config_error(
+                "observer does not name the exact interactive session",
+            ));
+        }
+        let Some(state) = self.snapshot_state() else {
+            return Ok(InteractiveActivitySnapshot {
+                readiness: AdapterReadiness::Unknown,
+                active_work: None,
+            });
+        };
+        Ok(state.display_activity())
     }
 
     fn config(&self) -> InteractiveSessionConfig {

@@ -23,6 +23,7 @@ pub(super) struct SessionState {
     pub fenced: bool,
     pub explicitly_closed: bool,
     pub usage: Option<InteractiveUsageSnapshot>,
+    display_readiness: Option<(u64, AdapterReadiness)>,
     permission_nonce: [u8; 16],
     usage_turn: Option<String>,
     tools: BTreeMap<(String, String), ToolKind>,
@@ -105,6 +106,7 @@ impl SessionState {
             fenced: false,
             explicitly_closed: false,
             usage: None,
+            display_readiness: None,
             permission_nonce,
             usage_turn: None,
             tools: BTreeMap::new(),
@@ -167,6 +169,56 @@ impl SessionState {
         self.turns
             .iter()
             .any(|(key, record)| Some(key.as_str()) != except && record.attempt.blocks_new_turn())
+    }
+
+    pub(super) fn apply_session_observation(
+        &mut self,
+        observation: Observation,
+    ) -> AdapterReadiness {
+        let current = observation.revision == self.revision;
+        let observed_readiness = observation.readiness;
+        let readiness = self.apply_observation(observation, None);
+        if current {
+            // Preserve the exact idle observation under any local hold. Activity
+            // reads the hold again because a preparing attempt can expire.
+            let display_readiness = match (readiness, observed_readiness) {
+                (AdapterReadiness::Busy, AdapterReadiness::ReadyIdle) => {
+                    AdapterReadiness::ReadyIdle
+                }
+                _ => readiness,
+            };
+            self.display_readiness = Some((self.revision, display_readiness));
+        }
+        readiness
+    }
+
+    pub(super) fn display_activity(&self) -> InteractiveActivitySnapshot {
+        use AdapterReadiness::{Busy, Exited, ReadyIdle, Starting, Unknown};
+
+        let (readiness, active_work) = if self.explicitly_closed {
+            (Exited, Some(false))
+        } else if self.fenced {
+            (Unknown, None)
+        } else if !self.conn.is_open() {
+            (Exited, Some(false))
+        } else {
+            let observed = self
+                .display_readiness
+                .filter(|(revision, _)| *revision == self.revision)
+                .map(|(_, readiness)| readiness);
+            match observed {
+                _ if self.active_turn.is_some() || !self.tools.is_empty() => (Busy, Some(true)),
+                _ if self.has_unresolved_turn(None) || !self.permissions.is_empty() => {
+                    (Busy, Some(false))
+                }
+                Some(readiness @ (ReadyIdle | Starting | Exited)) => (readiness, Some(false)),
+                _ => (Unknown, None),
+            }
+        };
+        InteractiveActivitySnapshot {
+            readiness,
+            active_work,
+        }
     }
 
     pub(super) fn apply_observation(
