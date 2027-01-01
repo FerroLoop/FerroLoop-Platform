@@ -214,15 +214,6 @@ fn assert_http_mutations(paths: &[(&str, Value)]) {
             "owner".into(),
             Vec::new(),
         );
-        #[cfg(unix)]
-        let listener = {
-            let listener = std::os::unix::net::UnixListener::bind(
-                fx.home.path().join("test-lifecycle-host.sock"),
-            )
-            .unwrap();
-            listener.set_nonblocking(true).unwrap();
-            listener
-        };
         let response =
             handle_http_request(&fx.state, &owner_request("POST", path).with_json_body(body));
         assert_http_conflict(response);
@@ -241,11 +232,6 @@ fn assert_http_mutations(paths: &[(&str, Value)]) {
         assert_eq!(fx.factory.launches.lock().unwrap().len(), 1);
         assert!(fx.factory.resumes.lock().unwrap().is_empty());
         assert_eq!(fx.factory.closes.load(Ordering::SeqCst), 0);
-        #[cfg(unix)]
-        assert_eq!(
-            listener.accept().unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock
-        );
     }
 }
 
@@ -604,4 +590,157 @@ fn decommissioned_known_acp_can_be_replaced_by_native() {
     assert_eq!(fx.factory.launches.lock().unwrap().len(), 1);
     assert!(fx.factory.resumes.lock().unwrap().is_empty());
     assert_eq!(fx.factory.closes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn exit_reconciliation_skips_observation_when_another_vendor_reserves_the_persona() {
+    let fx = private_fixture();
+    fx.opt_in();
+    fx.spin_up(VENDOR).unwrap();
+    lifecycle::reconcile_and_respawn_hosted_sessions_in_hub(&fx.state).unwrap();
+    let observed = fx.factory.observations.load(Ordering::SeqCst);
+    assert!(observed > 0, "an unreserved driver must be observed");
+    let row = unknown_row(&fx, FOREIGN_ID, json!("future_v2"), Some(json!("stopped")));
+
+    lifecycle::reconcile_and_respawn_hosted_sessions_in_hub(&fx.state).unwrap();
+
+    let discovery = response_json(
+        handle_http_request(&fx.state, &owner_request("GET", "/api/v1/sessions")),
+        200,
+    );
+    assert!(
+        !discovery["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["persona"] == PERSONA)
+    );
+    assert_eq!(fx.factory.observations.load(Ordering::SeqCst), observed);
+    assert_eq!(record(&fx.state).status, STATUS_RUNNING);
+    assert_eq!(fx.factory.closes.load(Ordering::SeqCst), 0);
+    assert_unchanged(&fx, row, 1);
+}
+
+#[test]
+fn warm_discovery_cache_rechecks_protocol_reservations_without_route_file_changes() {
+    let fx = private_fixture();
+    let route_path = fx.state.route_files().primary();
+    let mut routes = RouteTable::default();
+    for (persona, id) in [
+        (PERSONA, "stale-native-thread"),
+        ("bea", "healthy-native-thread"),
+    ] {
+        routes.upsert_explicit(
+            persona,
+            VendorRoute::codex(id.into(), None),
+            fl_exec::stamp::now(),
+        );
+    }
+    routes.save(Some(&route_path)).unwrap();
+    let route_bytes = std::fs::read(&route_path).unwrap();
+    let discover = || {
+        response_json(
+            handle_http_request(&fx.state, &owner_request("GET", "/api/v1/sessions")),
+            200,
+        )
+    };
+    let visible = |body: &Value, id: &str| {
+        body["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == id)
+    };
+    let warm = discover();
+    assert!(visible(&warm, "stale-native-thread"));
+    assert!(visible(&warm, "healthy-native-thread"));
+
+    let row = unknown_row(&fx, FOREIGN_ID, json!("future_v2"), Some(json!("stopped")));
+    let current = discover();
+    assert!(visible(&current, "healthy-native-thread"), "{current}");
+    assert!(!visible(&current, "stale-native-thread"), "{current}");
+    assert_eq!(std::fs::read(&route_path).unwrap(), route_bytes);
+    assert_unchanged(&fx, row, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn operator_prompt_refuses_unknown_protocol_before_connecting_to_saved_native_route() {
+    use std::os::unix::net::UnixListener;
+
+    let fx = private_fixture();
+    let socket_path = fx.home.path().join("prompt.sock");
+    let listener = UnixListener::bind(&socket_path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut routes = RouteTable::default();
+    routes.upsert_explicit(
+        PERSONA,
+        VendorRoute::Webhook { socket_path },
+        fl_exec::stamp::now(),
+    );
+    routes
+        .save(Some(&fx.state.route_files().primary()))
+        .unwrap();
+    let row = unknown_row(&fx, FOREIGN_ID, json!("future_v2"), Some(json!("stopped")));
+    let queue_before = fx.state.queued_session_keys();
+    for id in [PERSONA, "codex%3Aacp-test"] {
+        let response = handle_http_request(
+            &fx.state,
+            &owner_request("POST", &format!("/api/v1/sessions/{id}/prompt")).with_json_body(
+                &json!({
+                    "prompt": "this must not reach the saved route",
+                    "send_now": true,
+                    "attachments": [{"name": "notes.txt", "data_base64": "aGVsbG8="}],
+                }),
+            ),
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(!crate::attachments::attachments_dir(&fx.state).exists());
+        assert_eq!(fx.state.queued_session_keys(), queue_before);
+        assert_http_conflict(response);
+    }
+    assert_unchanged(&fx, row, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn operator_prompt_rechecks_reservation_at_dispatch_after_admission() {
+    use std::os::unix::net::UnixListener;
+
+    let fx = private_fixture();
+    let socket_path = fx.home.path().join("late-prompt.sock");
+    let listener = UnixListener::bind(&socket_path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut routes = RouteTable::default();
+    routes.upsert_explicit(
+        PERSONA,
+        VendorRoute::Webhook { socket_path },
+        fl_exec::stamp::now(),
+    );
+    routes
+        .save(Some(&fx.state.route_files().primary()))
+        .unwrap();
+    let state = fx.state.clone();
+    crate::api::before_next_prompt_dispatch(move || {
+        let mut raw = hosted_value(FOREIGN_ID);
+        raw["session_protocol"] = json!("future_v2");
+        let store = state.open_store().unwrap();
+        put_row(&*store, &lifecycle::hosted_session_slug(FOREIGN_ID), raw);
+    });
+    let response = handle_http_request(
+        &fx.state,
+        &owner_request("POST", "/api/v1/sessions/acp-test/prompt").with_json_body(&json!({
+            "prompt": "this must not reach the saved route",
+            "send_now": true,
+        })),
+    );
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(fx.state.queued_session_keys().is_empty());
+    assert_http_conflict(response);
 }

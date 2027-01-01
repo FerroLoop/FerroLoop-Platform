@@ -6897,6 +6897,8 @@ fn require_intended_vendor(
 enum OperatorPromptError {
     #[error("{0}")]
     Push(PushError),
+    #[error("{0}")]
+    Lifecycle(LifecycleError),
     #[error("resolved route does not match the requested vendor")]
     VendorMismatch,
     #[error("resolved route does not serve the requested session")]
@@ -7171,6 +7173,52 @@ fn capture_codex_prompt_registration(
     }
 }
 
+fn ensure_known_prompt_protocol(
+    store: &impl fl_core::store::StateStore,
+    routes: &RouteTable,
+    id: &str,
+    persona: Option<&str>,
+    selected: Option<&fl_wire::identity::VendorRoute>,
+) -> Result<(), LifecycleError> {
+    let id = id.trim();
+    let selector = persona.unwrap_or_else(|| id.rsplit(':').next().unwrap_or(id));
+    let check_persona = |persona: &str| {
+        if routes.is_protocol_blocked(persona) {
+            return Err(LifecycleError::ProtocolConflict {
+                code: "unknown_session_protocol",
+                detail: format!(
+                    "The route for `{persona}` uses an unsupported or invalid session protocol"
+                ),
+            });
+        }
+        Ok(())
+    };
+    check_persona(selector)?;
+    lifecycle::ensure_known_hosted_protocol(store, &[id], selector)?;
+    // A native identifier may resolve to a hosted persona even when the reader
+    // filters that persona out of the discovery results.
+    for (name, entry) in &routes.entries {
+        if !name.eq_ignore_ascii_case(selector)
+            && (entry.route.matches_session_id(id)
+                || selected.is_some_and(|route| route == &entry.route))
+        {
+            check_persona(name)?;
+            lifecycle::ensure_known_hosted_protocol(store, &[], name)?;
+        }
+    }
+    Ok(())
+}
+
+fn recheck_prompt_protocol(
+    state: &HubState,
+    id: &str,
+    persona: Option<&str>,
+    selected: Option<&fl_wire::identity::VendorRoute>,
+) -> Result<(), LifecycleError> {
+    let store = state.open_store()?;
+    ensure_known_prompt_protocol(&*store, &state.route_files().load(), id, persona, selected)
+}
+
 fn dispatch_operator_prompt_route<T>(
     state: &HubState,
     query: lifecycle::RouteQuery<'_>,
@@ -7274,6 +7322,8 @@ fn dispatch_operator_prompt_with_intent_for_session(
         let binding = claude_binding.ok_or_else(|| {
             OperatorPromptError::ClaudeRefused("Claude registration is unbound".into())
         })?;
+        recheck_prompt_protocol(state, session_id, Some(binding.persona_name()), None)
+            .map_err(OperatorPromptError::Lifecycle)?;
         if let Some(claim) = claim {
             claim.begin_claude_dispatch();
         }
@@ -7359,6 +7409,15 @@ fn dispatch_operator_prompt_with_intent_for_session(
         |route| {
             // A second attempt reports its own route and transport evidence.
             deferred_vendor_mismatch = false;
+            if antigravity_target.is_none()
+                && let Err(conflict) =
+                    recheck_prompt_protocol(state, session_id, persona, Some(route))
+            {
+                let error = OperatorPromptError::Lifecycle(conflict);
+                let message = error.to_string();
+                terminal_error = Some(error);
+                return Err(PushError::Failed(message));
+            }
             if route.canonical_vendor() == ANTIGRAVITY_VENDOR && antigravity_target.is_none() {
                 let error = antigravity_prompt_target_refused();
                 let message = error.to_string();
@@ -7740,6 +7799,7 @@ fn with_operator_delivery(
                 | OperatorPromptError::ClaudeRefused(_)
                 | OperatorPromptError::ClaudePeerRefused(_)
                 | OperatorPromptError::VendorMismatch
+                | OperatorPromptError::Lifecycle(_)
                 | OperatorPromptError::SessionReplaced
                 | OperatorPromptError::CodexJournal(_)
                 | OperatorPromptError::AntigravityResetRefused { .. } => "refused",
@@ -7796,6 +7856,11 @@ fn with_operator_delivery(
                 }
                 OperatorPromptError::CodexJournal(refusal) => {
                     fields["refusal_reason"] = json!(refusal.code());
+                }
+                OperatorPromptError::Lifecycle(LifecycleError::ProtocolConflict {
+                    code, ..
+                }) => {
+                    fields["refusal_reason"] = json!(code);
                 }
                 OperatorPromptError::AntigravityResetRefused { code, .. } => {
                     fields["refusal_reason"] = json!(code);
@@ -7956,6 +8021,10 @@ fn complete_operator_queue_item(
     match result {
         Err(OperatorPromptError::Held { reason, stream }) => (
             state.finish_bound_claude_hold(key, id, reason.clone(), stream.clone()),
+            true,
+        ),
+        Err(OperatorPromptError::Lifecycle(LifecycleError::ProtocolConflict { code, detail })) => (
+            state.hold_refused_queued_prompt(key, id, detail.clone(), Some(code), None, None),
             true,
         ),
         Err(error @ OperatorPromptError::SessionReplaced) => (
@@ -8475,6 +8544,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                     Err(OperatorPromptError::ClaudeRefused(_)
                         | OperatorPromptError::ClaudePeerRefused(_)
                         | OperatorPromptError::VendorMismatch
+                        | OperatorPromptError::Lifecycle(_)
                         | OperatorPromptError::SessionReplaced
                         | OperatorPromptError::CodexJournal(_)
                         | OperatorPromptError::AntigravityResetRefused { .. }
@@ -8664,6 +8734,11 @@ fn handle_post_queued_prompt_send_now(
             }
         }
     };
+    if let Err(error) =
+        recheck_prompt_protocol(state, &canonical_id, target_persona.as_deref(), None)
+    {
+        return lifecycle_error_response(&error);
+    }
     let address_legacy = codex_legacy.as_deref().filter(|legacy| {
         is_exact_codex_queue_request(&canonical_id, legacy, raw_session_id)
             || is_codex_hosted_queue_request(raw_session_id)
@@ -8774,6 +8849,7 @@ fn handle_post_queued_prompt_send_now(
             Err(OperatorPromptError::ClaudeRefused(_)
                 | OperatorPromptError::ClaudePeerRefused(_)
                 | OperatorPromptError::VendorMismatch
+                | OperatorPromptError::Lifecycle(_)
                 | OperatorPromptError::SessionReplaced
                 | OperatorPromptError::CodexJournal(_)
                 | OperatorPromptError::AntigravityResetRefused { .. }
@@ -9324,6 +9400,23 @@ fn handle_post_session_prompt(
         .map(|(_, persona)| persona.as_str());
     let intended_vendor = hosted_identity.as_ref().map(|(vendor, _)| vendor.clone());
     let files = state.route_files();
+    let names = {
+        let Ok(store) = state.open_store() else {
+            return store_open_failure();
+        };
+        if let Err(error) = ensure_known_prompt_protocol(
+            &*store,
+            &files.load(),
+            session_id,
+            hosted_identity
+                .as_ref()
+                .map(|(_, persona)| persona.as_str()),
+            None,
+        ) {
+            return lifecycle_error_response(&error);
+        }
+        snapshot_discovery_names(&store)
+    };
     let source = files.primary();
     let managed_route = acp::is_managed_route(state, session_id);
     use fl_wire::vendor_adapter::{ClaudeRegistrationBinding, ClaudeRegistrationError};
@@ -9376,10 +9469,6 @@ fn handle_post_session_prompt(
         .map(|_| codex_route::VENDOR_ID.to_owned())
         .or(intended_vendor);
 
-    let names = state
-        .open_store()
-        .map(|store| snapshot_discovery_names(&store))
-        .unwrap_or_default();
     let acp_record = acp::target(&names.acp_records, session_id);
     let acp_binding = if let Some(record) = acp_record {
         if payload.send_now {
@@ -9812,6 +9901,15 @@ fn handle_post_session_prompt(
     if let Some(hook) = BEFORE_PROMPT_ADMISSION.with(|hook| hook.borrow_mut().take()) {
         hook();
     }
+    if let Err(error) = recheck_prompt_protocol(
+        state,
+        &canonical_session_id,
+        target_persona.as_deref(),
+        None,
+    ) {
+        cleanup_undelivered_attachments();
+        return lifecycle_error_response(&error);
+    }
     let admit = |activity| {
         state.admit_direct_prompt_with_codex_alias(
             &canonical_session_id,
@@ -9900,6 +9998,11 @@ fn handle_post_session_prompt(
             false,
         )
     });
+    if let Err(OperatorPromptError::Lifecycle(error)) = &delivery_res {
+        claim.finish();
+        cleanup_undelivered_attachments();
+        return lifecycle_error_response(error);
+    }
     if let Err(OperatorPromptError::CodexClaimDeferred { thread }) = &delivery_res {
         if payload.send_now {
             claim.finish();
@@ -10565,6 +10668,7 @@ fn antigravity_hosted_error_response(
         OperatorPromptError::AntigravityResetRefused { code, .. } => {
             operator_prompt_refusal(session_id.trim(), 409, code, &error.to_string())
         }
+        OperatorPromptError::Lifecycle(error) => lifecycle_error_response(error),
         _ => antigravity_hosted_prompt_refusal(session_id),
     }
 }
@@ -10840,6 +10944,8 @@ fn with_current_antigravity_prompt_route<T>(
                 LifecycleError::Conflict(_) => busy(),
                 _ => refuse(),
             })?;
+            lifecycle::ensure_known_hosted_protocol(&*store, &[native], &observed.persona)
+                .map_err(OperatorPromptError::Lifecycle)?;
             let has_running_hosted_launch =
                 has_running_hosted_antigravity_record(&*store, &observed.persona);
             if !antigravity_lifecycle_authorizes(&*store, observed, native).map_err(|_| refuse())? {

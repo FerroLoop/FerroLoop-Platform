@@ -696,24 +696,40 @@ pub(super) fn reconcile_exited_acp_drivers(
         let Some(candidate) = candidate else {
             continue;
         };
-        let binding = driver.binding();
-        if !matches!(
-            driver.observe(&binding, EXIT_OBSERVATION_TIMEOUT),
-            Ok(AdapterReadiness::Exited)
-        ) {
-            continue;
-        }
-
         with_background_lifecycle_fence(env, &candidate, "ACP exit reconciliation", |_| {
-            let (removed, _assignments) = {
-                let record_lock = state.acp_record_mutation_lock(&id);
+            let binding = driver.binding();
+            let record_lock = state.acp_record_mutation_lock(&id);
+            let current_driver = || {
+                state
+                    .acp_driver(&id)
+                    .is_some_and(|active| Arc::ptr_eq(&active, &driver))
+            };
+            {
                 let _record_guard = record_lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !state
-                    .acp_driver(&id)
-                    .is_some_and(|active| Arc::ptr_eq(&active, &driver))
-                {
+                if !current_driver() {
+                    return Ok(());
+                }
+                let store = state.open_store()?;
+                let _assignments = protect_hosted_launch(&store)?;
+                let record = reload_acp_record(&*store, &candidate)?;
+                verify_activation_binding(&*store, &record, driver.as_ref())?;
+            }
+            // This is a bounded observation, with the persona fence still held and
+            // no workspace-wide lock held across the driver call.
+            if !matches!(
+                driver.observe(&binding, EXIT_OBSERVATION_TIMEOUT),
+                Ok(AdapterReadiness::Exited)
+            ) {
+                return Ok(());
+            }
+
+            let (removed, _assignments) = {
+                let _record_guard = record_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !current_driver() {
                     return Ok(());
                 }
                 let store = state.open_store()?;

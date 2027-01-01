@@ -3827,6 +3827,7 @@ pub(crate) struct FakeRuntime {
     hosted_exit_lookups: std::cell::RefCell<Vec<(fl_host_proto::StreamId, String)>>,
     hosted_exit_pending_epoch: std::cell::Cell<Option<fl_host_proto::SessionEpoch>>,
     writable_stream: std::cell::RefCell<Option<(fl_host_proto::StreamId, String)>>,
+    writable_stream_checks: std::cell::Cell<u32>,
     lose_spawn_reply: std::cell::Cell<bool>,
     /// The [`HOSTED_MARK`] of each window of the shared session that has one, by `muse:<window>`.
     /// A window opened by anyone but a spawn has none. Whatever removes a window removes its
@@ -4150,6 +4151,8 @@ impl SessionRuntime for FakeRuntime {
     }
 
     fn owns_writable_host_stream(&self, stream: &fl_host_proto::StreamId, hosted_id: &str) -> bool {
+        self.writable_stream_checks
+            .set(self.writable_stream_checks.get() + 1);
         self.writable_stream
             .borrow()
             .as_ref()
@@ -13351,41 +13354,52 @@ fn confirm_codex_startup<S: StateStore + AgentRegistry, G: std::ops::Deref<Targe
     {
         return;
     }
-    let Some(candidate) = reopen()
-        .ok()
-        .and_then(|store| codex_startup_candidate(&*store, env, record))
-    else {
-        return;
-    };
-    let (_, binding) = &candidate;
-    let (Some(endpoint), Some(generation), Some(adapter)) = (
-        binding.daemon.current_endpoint(),
-        record.hydration_generation.as_deref(),
-        env.host_vendor_adapter(&record.vendor),
-    ) else {
-        return;
-    };
-    let role = reforge_role_label(&binding.role);
-    let observed = adapter.confirms_startup(&fl_core::vendor_adapter::HostedStartupClaim {
-        endpoint,
-        vendor_session_id: &binding.thread,
-        cwd: &binding.cwd,
-        persona: &record.persona,
-        project: &record.project,
-        role: &role,
-        generation,
-        prompt_digest: &binding.prompt_digest,
-    });
-    if !observed {
-        return;
-    }
     with_background_lifecycle_fence(env, record, "codex-startup-confirmation", |env| {
+        let Some((fresh, candidate)) = ({
+            let store = reopen()?;
+            let _assignment = protect.map(|lock| lock(&*store)).transpose()?;
+            reload_background_session(&*store, env, &record.session_id)?
+                .filter(|current| {
+                    current.session_protocol == SessionProtocolKind::Native
+                        && current.hydration_generation == record.hydration_generation
+                })
+                .and_then(|current| {
+                    let candidate = codex_startup_candidate(&*store, env, &current)?;
+                    Some((current, candidate))
+                })
+        }) else {
+            return Ok(());
+        };
+        let (_, binding) = &candidate;
+        let (Some(endpoint), Some(generation), Some(adapter)) = (
+            binding.daemon.current_endpoint(),
+            fresh.hydration_generation.as_deref(),
+            env.host_vendor_adapter(&fresh.vendor),
+        ) else {
+            return Ok(());
+        };
+        let role = reforge_role_label(&binding.role);
+        // Keep this persona fenced, releasing the store and registry lock for the RPC.
+        if !adapter.confirms_startup(&fl_core::vendor_adapter::HostedStartupClaim {
+            endpoint,
+            vendor_session_id: &binding.thread,
+            cwd: &binding.cwd,
+            persona: &fresh.persona,
+            project: &fresh.project,
+            role: &role,
+            generation,
+            prompt_digest: &binding.prompt_digest,
+        }) {
+            return Ok(());
+        }
+
         let store = reopen()?;
         let _assignment = protect.map(|lock| lock(&*store)).transpose()?;
         let Some(fresh) = reload_background_session(&*store, env, &record.session_id)? else {
             return Ok(());
         };
-        if fresh.hydration_generation == record.hydration_generation
+        if fresh.session_protocol == SessionProtocolKind::Native
+            && fresh.hydration_generation.as_deref() == Some(generation)
             && codex_startup_candidate(&*store, env, &fresh).as_ref() == Some(&candidate)
         {
             record_hydration_ack(

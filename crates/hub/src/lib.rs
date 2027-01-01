@@ -1565,11 +1565,15 @@ impl HubState {
     pub fn cached_discovery_snapshot(
         &self,
     ) -> Result<discovery::DiscoveryStoreSnapshot, StoreError> {
-        self.discovery_snapshots
-            .get_or_load(self.config.store_path.clone(), Instant::now, || {
-                self.open_store()
-                    .map(|store| discovery::snapshot_discovery_store(&store))
-            })
+        let store = self.open_store()?;
+        let mut snapshot = self.discovery_snapshots.get_or_load(
+            self.config.store_path.clone(),
+            Instant::now,
+            || Ok::<_, StoreError>(discovery::snapshot_discovery_store(&store)),
+        )?;
+        // A writer outside Hub can reserve a slot while discovery data is cached.
+        snapshot.refresh_protocol_reservations(&store)?;
+        Ok(snapshot)
     }
 
     /// Remember the model an operator chose. `key` is the discovered session id when discovery

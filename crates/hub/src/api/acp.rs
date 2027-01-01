@@ -1566,6 +1566,7 @@ fn verify_owned_live_session(
 )> {
     let store = state.open_store().ok()?;
     let authority = RegistryAuthorityGuard::acquire(&store, false).ok()?;
+    lifecycle::ensure_known_hosted_selector(&*store, session_id).ok()?;
     let record = lifecycle::get_hosted_session_by_id(&*store, session_id).ok()??;
     if record.status != STATUS_RUNNING || !lifecycle::is_live_hosted(&record) {
         return None;

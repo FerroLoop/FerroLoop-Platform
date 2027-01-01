@@ -297,6 +297,19 @@ pub struct DiscoveryStoreSnapshot {
 }
 
 impl DiscoveryStoreSnapshot {
+    pub(crate) fn refresh_protocol_reservations(
+        &mut self,
+        store: &AnyStore,
+    ) -> Result<(), fl_core::store::StoreError> {
+        self.unknown_protocol_personas = crate::lifecycle::unknown_protocol_personas(store)?;
+        self.acp_records.retain(|record| {
+            !self
+                .unknown_protocol_personas
+                .contains(&record.persona.to_ascii_lowercase())
+        });
+        Ok(())
+    }
+
     pub(crate) fn protocol_reserves_persona(&self, persona: &str) -> bool {
         self.unknown_protocol_personas
             .contains(&persona.to_ascii_lowercase())
@@ -575,55 +588,19 @@ const ROUTE_DISCOVERY_TTL: Duration = Duration::from_millis(2500);
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RouteScanKey {
     primary: PathBuf,
-    primary_revision: RouteInputRevision,
-    legacy: Option<(PathBuf, RouteInputRevision)>,
+    legacy: Option<PathBuf>,
     host_discovery_disabled: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum RouteInputRevision {
-    Missing,
-    #[cfg(unix)]
-    Present(FileStamp),
-    #[cfg(not(unix))]
-    Present(Vec<u8>),
-}
-
-impl RouteInputRevision {
-    fn read(path: &Path) -> Option<Self> {
-        #[cfg(unix)]
-        let revision = FileStamp::read(path);
-        // Without a stable identity for atomic file replacement, compare the source
-        // bytes. This still reuses the expensive host scan for an unchanged file.
-        #[cfg(not(unix))]
-        let revision = fs::read(path);
-        match revision {
-            Ok(revision) => Some(Self::Present(revision)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Self::Missing),
-            Err(_) => None,
-        }
-    }
-}
-
 impl RouteScanKey {
-    fn current(files: RouteFiles<'_>) -> Option<Self> {
+    fn current(files: RouteFiles<'_>) -> Self {
         let primary = files.primary();
-        let primary_revision = RouteInputRevision::read(&primary)?;
-        let legacy = if matches!(primary_revision, RouteInputRevision::Missing)
-            && let Some(path) = files.durable_fallback(&primary)
-        {
-            let revision = RouteInputRevision::read(&path)?;
-            Some((path, revision))
-        } else {
-            None
-        };
-        Some(Self {
+        Self {
+            legacy: files.durable_fallback(&primary),
             primary,
-            primary_revision,
-            legacy,
             host_discovery_disabled: std::env::var("FL_WIRE_DISABLE_HOST_DISCOVERY").as_deref()
                 == Ok("1"),
-        })
+        }
     }
 }
 
@@ -645,18 +622,15 @@ fn cached_route_table(
     files: RouteFiles<'_>,
     scan: impl Fn() -> RouteTable,
 ) -> RouteTable {
-    let Some(key) = RouteScanKey::current(files) else {
-        return scan();
-    };
-    let Ok(table) = cache.get_or_load(key.clone(), Instant::now, || {
+    let Ok(mut table) = cache.get_or_load(RouteScanKey::current(files), Instant::now, || {
         Ok::<_, std::convert::Infallible>(scan())
     });
-    // A publication that overtook a cached lookup must be read before serving the scan.
-    if RouteScanKey::current(files).as_ref() == Some(&key) {
-        table
-    } else {
-        scan()
-    }
+    // Honor newly published quarantines as soon as they are on disk. Positive
+    // registrations keep the ordinary shared discovery TTL.
+    let mut authoritative = files.load();
+    authoritative.entries.clear();
+    table.merge_newer(authoritative);
+    table
 }
 
 /// Forget the shared route scan, so the next discovery reads the host again. Called when the hub
@@ -10570,7 +10544,7 @@ not json
     }
 
     #[test]
-    fn route_cache_reloads_immediately_when_primary_publishes_an_unknown_protocol() {
+    fn route_cache_applies_published_protocol_blocks_without_rescanning() {
         let home = TempDir::new().unwrap();
         let primary = home.path().join("routes.json");
         let files = RouteFiles {
@@ -10620,9 +10594,9 @@ not json
         assert!(current.is_protocol_blocked("ada"));
         assert!(current.get("ada").is_none());
         assert_eq!(current.get("bea"), routes.get("bea"));
-        assert_eq!(scans.get(), 2);
+        assert_eq!(scans.get(), 1);
         assert!(load().is_protocol_blocked("ada"));
-        assert_eq!(scans.get(), 2);
+        assert_eq!(scans.get(), 1);
     }
 
     #[test]
