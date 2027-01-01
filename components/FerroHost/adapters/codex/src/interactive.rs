@@ -668,14 +668,14 @@ impl CodexInteractiveSession {
     }
 
     fn inspect(&self, deadline: Instant) -> Result<Observation, VendorAdapterError> {
-        let revision = {
+        let (revision, display_status_revision) = {
             let state = self.lock(deadline)?;
             if state.fenced || !state.conn.is_open() {
                 return Err(protocol_error(
                     "interactive transport or observed state is unavailable",
                 ));
             }
-            state.revision
+            (state.revision, state.display_status_revision)
         };
         let result = self.read_rpc("thread/read", read_params(&self.thread_id), deadline)?;
         let thread = verify_metadata(&result, &self.thread_id, &self.cwd)?;
@@ -719,6 +719,7 @@ impl CodexInteractiveSession {
         };
         Ok(Observation {
             revision,
+            display_status_revision,
             readiness,
             turn,
         })
@@ -865,6 +866,7 @@ impl CodexInteractiveSession {
 
 struct Observation {
     revision: u64,
+    display_status_revision: Option<u64>,
     readiness: AdapterReadiness,
     turn: Option<TurnState>,
 }

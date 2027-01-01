@@ -187,6 +187,69 @@ fn stale_readiness_revision_is_never_reused_as_idle_evidence() {
     );
 }
 
+fn announce_active_status(c: &mut ServerConn, thread_id: &str) {
+    notice(
+        c,
+        "thread/status/changed",
+        json!({"threadId":thread_id,"status":{"type":"active","activeFlags":[]}}),
+    );
+}
+
+#[test]
+fn only_exact_thread_status_invalidates_cached_display_readiness() {
+    let (publish, await_publish) = mpsc::sync_channel(1);
+    let (published, await_publication) = mpsc::sync_channel(1);
+    run_activity_test(
+        move |c, cwd| {
+            attest_idle(c, cwd);
+            for thread_id in [OTHER, THREAD] {
+                await_publish.recv_timeout(TEST_WAIT).unwrap();
+                announce_active_status(c, thread_id);
+                published.send(()).unwrap();
+            }
+        },
+        |session| {
+            let binding = session.binding();
+            assert_eq!(
+                session.observe(&binding, TEST_WAIT).unwrap(),
+                AdapterReadiness::ReadyIdle,
+            );
+            publish.send(()).unwrap();
+            await_publication.recv_timeout(TEST_WAIT).unwrap();
+            assert_activity(session, AdapterReadiness::ReadyIdle, Some(false));
+            publish.send(()).unwrap();
+            await_publication.recv_timeout(TEST_WAIT).unwrap();
+            assert_activity(session, AdapterReadiness::Unknown, None);
+        },
+    );
+}
+
+#[test]
+fn observation_spanning_exact_status_change_cannot_republish_display_readiness() {
+    run_activity_test(
+        |c, cwd| {
+            read_thread(c, cwd, "idle");
+            announce_active_status(c, THREAD);
+            turns(c, false, json!([]));
+            attest_idle(c, cwd);
+        },
+        |session| {
+            let binding = session.binding();
+            assert_eq!(
+                session.observe(&binding, TEST_WAIT).unwrap(),
+                AdapterReadiness::ReadyIdle,
+            );
+            assert_activity(session, AdapterReadiness::Unknown, None);
+
+            assert_eq!(
+                session.observe(&binding, TEST_WAIT).unwrap(),
+                AdapterReadiness::ReadyIdle,
+            );
+            assert_activity(session, AdapterReadiness::ReadyIdle, Some(false));
+        },
+    );
+}
+
 #[test]
 fn closed_driver_reports_exited_without_active_work() {
     run_activity_test(

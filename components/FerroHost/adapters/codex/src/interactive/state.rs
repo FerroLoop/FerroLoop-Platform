@@ -23,6 +23,7 @@ pub(super) struct SessionState {
     pub fenced: bool,
     pub explicitly_closed: bool,
     pub usage: Option<InteractiveUsageSnapshot>,
+    pub display_status_revision: Option<u64>,
     display_readiness: Option<(u64, AdapterReadiness)>,
     permission_nonce: [u8; 16],
     usage_turn: Option<String>,
@@ -106,6 +107,7 @@ impl SessionState {
             fenced: false,
             explicitly_closed: false,
             usage: None,
+            display_status_revision: Some(0),
             display_readiness: None,
             permission_nonce,
             usage_turn: None,
@@ -175,10 +177,12 @@ impl SessionState {
         &mut self,
         observation: Observation,
     ) -> AdapterReadiness {
-        let current = observation.revision == self.revision;
+        let display_current = observation.revision == self.revision
+            && self.display_status_revision.is_some()
+            && observation.display_status_revision == self.display_status_revision;
         let observed_readiness = observation.readiness;
         let readiness = self.apply_observation(observation, None);
-        if current {
+        if display_current {
             // Preserve the exact idle observation under any local hold. Activity
             // reads the hold again because a preparing attempt can expire.
             let display_readiness = match (readiness, observed_readiness) {
@@ -368,6 +372,14 @@ impl SessionState {
             return;
         }
         match method {
+            "thread/status/changed" => {
+                // A status update supersedes cached display readiness and any in-flight
+                // display observation. Execution still needs its own turn and tool evidence.
+                self.display_status_revision = self
+                    .display_status_revision
+                    .and_then(|revision| revision.checked_add(1));
+                self.display_readiness = None;
+            }
             "turn/started" | "turn/completed" => {
                 let Some(turn) = TurnState::parse(&params["turn"], thread) else {
                     self.fenced = true;
