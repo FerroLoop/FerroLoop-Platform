@@ -554,7 +554,7 @@ impl std::fmt::Debug for CodexInteractiveSession {
 
 impl CodexInteractiveSession {
     fn snapshot_state(&self) -> Option<StateGuard<'_>> {
-        let mut state = self.state_guard(self.state.try_lock().ok()?);
+        let mut state = self.try_state_guard()?;
         #[cfg(target_os = "linux")]
         if self.owned_close_started() {
             self.close_locked(&mut state, Instant::now());
@@ -567,16 +567,27 @@ impl CodexInteractiveSession {
         Some(state)
     }
 
-    fn state_guard<'a>(&'a self, state: MutexGuard<'a, SessionState>) -> StateGuard<'a> {
-        #[cfg(target_os = "linux")]
-        {
-            StateGuard {
-                inner: Some(state),
-                session: self,
-            }
+    fn try_state_guard(&self) -> Option<StateGuard<'_>> {
+        match self.state.try_lock() {
+            Ok(state) => self.state_guard(Ok(state)),
+            Err(TryLockError::Poisoned(error)) => self.state_guard(Err(error)),
+            Err(TryLockError::WouldBlock) => None,
         }
-        #[cfg(not(target_os = "linux"))]
-        state
+    }
+
+    fn state_guard<'a>(
+        &'a self,
+        state: LockResult<MutexGuard<'a, SessionState>>,
+    ) -> Option<StateGuard<'a>> {
+        let poisoned = state.is_err();
+        let state = state.unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(target_os = "linux")]
+        let state = StateGuard {
+            inner: Some(state),
+            session: self,
+        };
+        // Even a refused poisoned guard must release state through the close handoff.
+        (!poisoned).then_some(state)
     }
 
     #[cfg(target_os = "linux")]
@@ -592,9 +603,8 @@ impl CodexInteractiveSession {
             return Err(protocol_error("the supervised app-server is closing"));
         }
         let state = self
-            .lock_state(deadline)?
-            .map_err(|_| protocol_error("interactive state is unavailable"))?;
-        let state = self.state_guard(state);
+            .state_guard(self.lock_state(deadline)?)
+            .ok_or_else(|| protocol_error("interactive state is unavailable"))?;
         #[cfg(target_os = "linux")]
         if self.owned_close_started() {
             return Err(protocol_error("the supervised app-server is closing"));
@@ -680,8 +690,8 @@ impl CodexInteractiveSession {
         // An expired or contended operation can invalidate display evidence
         // without waiting beyond its deadline to acquire the session state.
         self.display_invalidation_pending.store(true, Release);
-        if let Ok(state) = self.state.try_lock() {
-            self.apply_pending_display_invalidation(&mut self.state_guard(state));
+        if let Some(mut state) = self.try_state_guard() {
+            self.apply_pending_display_invalidation(&mut state);
         }
     }
 

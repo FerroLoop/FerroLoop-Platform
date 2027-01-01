@@ -604,6 +604,33 @@ fn contended_close_recovers_a_poisoned_state_without_retry() {
 }
 
 #[test]
+fn poisoned_snapshot_releases_connection_after_the_close_gate() {
+    let fixture = PrivateFixture::new("ready");
+    let session = fixture.open().unwrap();
+    let pid = fixture.pid();
+    let poison = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _state = session.state.lock().unwrap();
+        panic!("poison the snapshot state");
+    }));
+    assert!(poison.is_err());
+
+    // Arrange the deferred close without letting close_session acquire the state.
+    session
+        .supervised
+        .as_ref()
+        .unwrap()
+        .stop(Instant::now() + TEST_WAIT)
+        .unwrap();
+    assert_eq!(open_connections(pid), 1);
+    assert_eq!(
+        session.transcript_snapshot().unavailable_reason.as_deref(),
+        Some("unstable_or_unreadable"),
+    );
+    assert!(session.state.is_poisoned());
+    fixture.assert_clean();
+}
+
+#[test]
 fn borrowed_close_and_drop_preserve_an_external_endpoint() {
     let (tmp, factory, listener) = fixture();
     let socket = tmp.path().join(crate::CODEX_CONTROL_SOCKET_REL);
