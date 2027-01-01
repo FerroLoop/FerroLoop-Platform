@@ -12576,8 +12576,12 @@ mod tests {
         });
         let q_resp = check(super::queue_view(&state, record), 503);
         assert_eq!(q_resp["refusal_reason"], "queue_unavailable");
-        assert!(q_resp.get("queue").is_none(), "{q_resp}");
-        assert!(q_resp.get("is_busy").is_none(), "{q_resp}");
+        for omitted in ["queue", "is_busy", "is_working", "transcript_epoch"] {
+            assert!(
+                q_resp.get(omitted).is_none(),
+                "store error during queue observe must omit `{omitted}`: {q_resp}"
+            );
+        }
         atomic_replace_from(&backup_path, &fls_path, "restore-queue");
 
         // 2. Store becomes unreadable mid-observe during transcript_view -> 503 + queue_unavailable.
@@ -12595,6 +12599,8 @@ mod tests {
             "queue",
             "queue_epoch",
             "is_busy",
+            "is_working",
+            "transcript_epoch",
             "in_flight_unconfirmed",
             "uncertain_permission_fences",
             "uncertain_permission_fences_count",
@@ -12632,6 +12638,8 @@ mod tests {
             "queue",
             "queue_epoch",
             "is_busy",
+            "is_working",
+            "transcript_epoch",
             "in_flight_unconfirmed",
             "uncertain_permission_fences",
             "uncertain_permission_fences_count",
@@ -13390,7 +13398,8 @@ mod tests {
             }
         }
 
-        // 4. StoreUnavailable -> minimal fail-closed 503 omitting identity, epoch, and is_working.
+        // 4. StoreUnavailable -> minimal fail-closed 503 omitting identity, epoch, and is_working
+        //    on both queue_view and transcript_view.
         let snap = state.cached_discovery_snapshot().unwrap();
         let record = super::target_for_transcript(&snap.acp_records, &[], &native_id)
             .unwrap()
@@ -13399,11 +13408,19 @@ mod tests {
         let dir = home.path().join("store-unavailable-dir");
         std::fs::create_dir(&dir).unwrap();
         state.config.store_path = dir;
+        let store_q_err = check(super::queue_view(&state, &record), 503);
         let store_err = check(
             super::transcript_view(&state, &record, &native_id, None),
             503,
         );
         state.config.store_path = prev_store;
+        assert_eq!(store_q_err["refusal_reason"], "queue_unavailable");
+        for omitted in ["queue", "is_busy", "is_working", "transcript_epoch"] {
+            assert!(
+                store_q_err.get(omitted).is_none(),
+                "StoreUnavailable queue_view 503 must omit `{omitted}`: {store_q_err}"
+            );
+        }
         assert_eq!(store_err["code"], "transcript_unavailable");
         assert_eq!(store_err["reason"], "unstable_or_unreadable");
         assert_eq!(store_err["queue_unavailable"], true);
@@ -13423,7 +13440,7 @@ mod tests {
         // 5. DriverChangedOrStopped (D1 -> D2 mid-snapshot) -> minimal 503 omitting epoch & identity.
         *driver.transcript_snapshot_override.lock().unwrap() = Some(
             InteractiveTranscriptSnapshot::unavailable("protocol_integrity_fenced")
-                .with_binding(binding),
+                .with_binding(binding.clone()),
         );
         let (tx, rx) = std::sync::mpsc::channel();
         let (go, wait) = std::sync::mpsc::channel();
@@ -13462,7 +13479,69 @@ mod tests {
             );
         }
 
-        // 6. RetiredOrReplaced -> omits identity, transcript_epoch, is_working, is_busy.
+        // 5b. DriverChangedOrStopped mid-observe during live Unavailable("protocol_integrity_fenced"):
+        //     `live_unavailable_response` already staged identity/epoch before `attach_live_queue`
+        //     calls `observe()`, so a same-binding driver restart (`d2 -> d3`) inside `on_observe`
+        //     must discard all staged identity, epoch, and live queue fields cleanly.
+        let d2 = factory.latest_driver();
+        assert!(!Arc::ptr_eq(&driver, &d2));
+        assert_eq!(d2.binding(), binding);
+        let (_, d2_epoch) = state.acp_driver_with_epoch(&hosted_id).unwrap();
+        assert_ne!(d2_epoch, live_epoch);
+        *d2.readiness.lock().unwrap() = AdapterReadiness::Busy;
+        *d2.transcript_snapshot_override.lock().unwrap() = Some(
+            InteractiveTranscriptSnapshot::unavailable("protocol_integrity_fenced")
+                .with_binding(d2.binding()),
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel();
+        d2.on_observe.arm(move || {
+            tx.send(()).unwrap();
+            wait.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+        });
+        let path_clone = path.clone();
+        let state_clone = state.clone();
+        let reader = std::thread::spawn(move || request(&state_clone, "GET", &path_clone, None));
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        check(
+            request(
+                &state,
+                "POST",
+                &format!("/api/v1/hosted-sessions/{hosted_id}/restart"),
+                None,
+            ),
+            200,
+        );
+        let d3 = factory.latest_driver();
+        assert!(!Arc::ptr_eq(&d2, &d3));
+        assert_eq!(d2.binding(), d3.binding());
+        let (_, d3_epoch) = state.acp_driver_with_epoch(&hosted_id).unwrap();
+        assert_ne!(d3_epoch, d2_epoch);
+        go.send(()).unwrap();
+        let changed_observe = check(reader.join().unwrap(), 503);
+        assert_eq!(changed_observe["code"], "transcript_unavailable");
+        assert_eq!(changed_observe["reason"], "unstable_or_unreadable");
+        for omitted in [
+            "resolved_session_id",
+            "acp_session_id",
+            "transcript_epoch",
+            "is_working",
+            "is_busy",
+        ] {
+            assert!(
+                changed_observe.get(omitted).is_none(),
+                "mid-observe DriverChangedOrStopped 503 must omit `{omitted}`: {changed_observe}"
+            );
+        }
+        let changed_observe_body = changed_observe.to_string();
+        assert!(
+            !changed_observe_body.contains(&d2_epoch) && !changed_observe_body.contains(&d3_epoch),
+            "mid-observe restart 503 must not leak pre- or post-restart epoch: {changed_observe}"
+        );
+
+        // 6. RetiredOrReplaced (HistoryOnly) -> omits identity, transcript_epoch, is_working,
+        //    and is_busy on both queue_view and transcript_view.
         check(
             request(
                 &state,
@@ -13472,6 +13551,13 @@ mod tests {
             ),
             200,
         );
+        let retired_q = check(super::queue_view(&state, &record), 200);
+        for omitted in ["is_busy", "is_working", "transcript_epoch"] {
+            assert!(
+                retired_q.get(omitted).is_none(),
+                "RetiredOrReplaced queue_view must omit `{omitted}`: {retired_q}"
+            );
+        }
         let retired = check(
             super::transcript_view(&state, &record, &native_id, None),
             503,
