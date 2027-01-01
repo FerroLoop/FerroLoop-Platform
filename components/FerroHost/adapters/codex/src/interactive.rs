@@ -789,6 +789,10 @@ impl CodexInteractiveSession {
             return unknown("turn/start", "no exact local attempt receipt exists");
         };
         match &record.attempt {
+            // The state lock still shows preflight, and the close gate bars submission.
+            TurnAttempt::Preparing(_) if self.owned_close_started() => {
+                rejected("turn preflight aborted by close")
+            }
             TurnAttempt::Waiting { .. } if self.owned_close_started() => unknown(
                 "turn/start",
                 "app-server write has no exact turn acknowledgement",

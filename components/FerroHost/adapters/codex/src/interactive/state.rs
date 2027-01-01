@@ -220,6 +220,13 @@ impl SessionState {
                 execution_revision: self.revision,
                 readiness: display_readiness,
             });
+        } else if observation_sequence
+            .is_none_or(|sequence| sequence > self.display_settled_sequence)
+        {
+            // A newer read from a superseded execution revision invalidates the cache,
+            // while a later pending read can still publish.
+            self.display_settled_sequence = observation_sequence.unwrap_or(u64::MAX);
+            self.display_readiness = None;
         } else if let Some(cached) = &mut self.display_readiness
             && cached.execution_revision == execution_revision
             && observation_sequence.is_some_and(|older| older < self.display_settled_sequence)

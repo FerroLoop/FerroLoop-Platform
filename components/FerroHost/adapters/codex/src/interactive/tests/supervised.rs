@@ -258,6 +258,14 @@ fn fake_exec_entry() {
         "accepted-receipt" | "rejected-receipt" | "unknown-receipt" | "waiting-receipt" => {
             serve_receipt(conn, &home, &mode);
         }
+        "pending-turn-preflight" => {
+            boot(conn, &home);
+            rpc(conn, "thread/read");
+            fs::write(home.join(FIXTURE_RECEIVED), b"thread/read").unwrap();
+            if let Some(frame) = conn.read_client_frame() {
+                assert_eq!(frame.opcode, OP_CLOSE, "no turn write was expected");
+            }
+        }
         "ready" | "bound-before-listen" => {
             boot(conn, &home);
             while let Some(frame) = conn.read_client_frame() {
@@ -771,6 +779,35 @@ fn supervised_close_preserves_rejected_and_unknown_turn_receipts() {
         assert_eq!(session.deliver(turn(), "hello", TEST_WAIT), expected);
         assert_eq!(session.reconcile(turn(), TEST_WAIT), expected);
     }
+}
+
+#[test]
+fn supervised_close_during_turn_preflight_proves_rejection() {
+    let fixture = PrivateFixture::new("pending-turn-preflight");
+    let session = fixture.open().unwrap();
+    let binding = session.binding();
+    let turn = || TurnRequest::new(&binding, "one-attempt").unwrap();
+    thread::scope(|scope| {
+        let sender = scope.spawn(|| session.deliver(turn(), "hello", TEST_WAIT));
+        fixture.wait_for_received(b"thread/read");
+        let state = session.lock(Instant::now() + TEST_WAIT).unwrap();
+        assert!(matches!(
+            state.turns[turn().request_id()].attempt,
+            TurnAttempt::Preparing(_)
+        ));
+        assert!(session.close_session(Duration::ZERO).is_err());
+        drop(state);
+        assert!(matches!(
+            sender.join().unwrap(),
+            TurnDeliveryOutcome::Rejected { .. }
+        ));
+    });
+    fixture.wait_for_reap();
+    fixture.assert_clean();
+
+    let outcome = rejected("turn preflight aborted by close");
+    assert_eq!(session.reconcile(turn(), TEST_WAIT), outcome);
+    assert_eq!(session.deliver(turn(), "hello", TEST_WAIT), outcome);
 }
 
 #[test]

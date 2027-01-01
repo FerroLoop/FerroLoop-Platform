@@ -744,6 +744,80 @@ fn completed_exited_observation_supersedes_idle_while_newer_read_is_pending() {
 }
 
 #[test]
+fn newer_observation_from_a_superseded_revision_clears_terminal_display() {
+    let (older_started, await_older) = mpsc::sync_channel(1);
+    let (finish_latest, await_finish) = mpsc::sync_channel(1);
+    run_activity_test(
+        move |c, cwd| {
+            read_thread(c, cwd, "active");
+            turns(c, false, json!([exact_turn("one", "inProgress")]));
+
+            read_thread(c, cwd, "idle");
+            let older = rpc(c, "thread/turns/list");
+            older_started.send(()).unwrap();
+
+            read_thread(c, cwd, "systemError");
+            turns(c, false, json!([]));
+
+            read_thread(c, cwd, "idle");
+            let stale = rpc(c, "thread/turns/list");
+            reply(
+                c,
+                &older,
+                json!({"data":[exact_turn("one", "completed")],"nextCursor":null}),
+            );
+
+            let latest = rpc(c, "thread/read");
+            reply(c, &stale, json!({"data":[],"nextCursor":null}));
+            await_finish.recv_timeout(TEST_WAIT).unwrap();
+            reply(c, &latest, json!({"thread":thread(cwd, THREAD, "idle")}));
+            turns(c, false, json!([]));
+        },
+        |session| {
+            let binding = session.binding();
+            assert_eq!(
+                session.observe(&binding, TEST_WAIT).unwrap(),
+                AdapterReadiness::Busy,
+            );
+            let (terminal, cleared) = std::thread::scope(|scope| {
+                let older = scope.spawn(|| session.observe(&binding, TEST_WAIT));
+                await_older.recv_timeout(TEST_WAIT).unwrap();
+                assert_eq!(
+                    session.observe(&binding, TEST_WAIT).unwrap(),
+                    AdapterReadiness::Exited,
+                );
+                let stale = scope.spawn(|| session.observe(&binding, TEST_WAIT));
+                assert_eq!(older.join().unwrap().unwrap(), AdapterReadiness::ReadyIdle);
+
+                // Pending reads may briefly hold the lock while polling their RPCs.
+                let terminal = session.state.lock().unwrap().display_activity();
+                let latest = scope.spawn(|| session.observe(&binding, TEST_WAIT));
+                assert_eq!(stale.join().unwrap().unwrap(), AdapterReadiness::Unknown);
+                let cleared = session.state.lock().unwrap().display_activity();
+                finish_latest.send(()).unwrap();
+                assert_eq!(latest.join().unwrap().unwrap(), AdapterReadiness::ReadyIdle);
+                (terminal, cleared)
+            });
+            assert_eq!(
+                terminal,
+                InteractiveActivitySnapshot {
+                    readiness: AdapterReadiness::Exited,
+                    active_work: Some(false),
+                },
+            );
+            assert_eq!(
+                cleared,
+                InteractiveActivitySnapshot {
+                    readiness: AdapterReadiness::Unknown,
+                    active_work: None,
+                },
+            );
+            assert_activity(session, AdapterReadiness::ReadyIdle, Some(false));
+        },
+    );
+}
+
+#[test]
 fn activity_reports_uncertainty_while_exact_status_is_still_buffered() {
     let (publish, await_publish) = mpsc::sync_channel(1);
     let (published, await_publication) = mpsc::sync_channel(1);
