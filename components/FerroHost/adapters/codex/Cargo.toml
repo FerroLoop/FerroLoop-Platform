@@ -32,3 +32,6 @@ socket2 = "0.6"
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+ferrohost-codex-app-server-client = { path = "app-server-client", features = ["test-support"] }

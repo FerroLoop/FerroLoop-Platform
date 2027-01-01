@@ -4,6 +4,8 @@ mod app_server;
 mod catalog;
 mod doctor;
 mod hosted_launch;
+#[cfg(target_os = "linux")]
+mod interactive;
 pub mod interactive_transcript;
 mod mcp;
 mod startup;
@@ -24,6 +26,8 @@ pub use hosted_launch::{
     HostedCodexAdapter, build_hosted_argv, prepare_hosted_launch, resolve_hosted_binary,
     validate_hosted_config, validate_hosted_config_spec,
 };
+#[cfg(target_os = "linux")]
+pub use interactive::{CodexInteractiveSession, CodexInteractiveSessionFactory};
 pub use mcp::CodexMcpAdapter;
 
 /// Linux CLI version represented by the registry's help fixtures. This is syntax evidence only.
