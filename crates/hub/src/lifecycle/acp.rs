@@ -251,7 +251,7 @@ fn check_acp_routes(
 }
 
 /// Verify blocked identities before inspecting bindings. Reuse the exact
-/// effective route on resume when an opaque sibling prevents a strict write.
+/// primary route on resume when an opaque sibling prevents a strict write.
 fn check_locked_acp_routes(
     paths: &[PathBuf],
     persona: &str,
@@ -261,13 +261,20 @@ fn check_locked_acp_routes(
     allow_reuse: bool,
 ) -> Result<bool, LifecycleError> {
     let snapshots = read_locked_acp_routes(paths, persona)?;
-    let reuse_required = snapshots.iter().any(RouteTable::has_protocol_blocks);
+    let reuse_required = snapshots
+        .iter()
+        .flatten()
+        .any(RouteTable::has_protocol_blocks);
     if reuse_required {
-        let exact_route = snapshots.first().and_then(|table| table.get(persona)).is_some_and(|entry| {
-            entry.explicit
-                && record.is_some_and(|record| matching_acp_route(&entry.route, record))
-                && matches!(&entry.route, VendorRoute::HubManaged { hub_socket_path, .. } if hub_socket_path == socket)
-        });
+        let exact_route = snapshots
+            .first()
+            .and_then(Option::as_ref)
+            .and_then(|table| table.get(persona))
+            .is_some_and(|entry| {
+                entry.explicit
+                    && record.is_some_and(|record| matching_acp_route(&entry.route, record))
+                    && matches!(&entry.route, VendorRoute::HubManaged { hub_socket_path, .. } if hub_socket_path == socket)
+            });
         if !allow_reuse || !exact_route {
             return Err(acp_snapshot_unsupported());
         }
@@ -277,7 +284,7 @@ fn check_locked_acp_routes(
                 .map_err(|error| route_file_error("read", path, error))?;
         }
     }
-    for table in &snapshots {
+    for table in snapshots.iter().flatten() {
         if let (Some(record), Some(entry)) = (record, table.get(persona))
             && !matching_acp_route(&entry.route, record)
         {
@@ -298,16 +305,16 @@ fn check_locked_acp_routes(
 fn read_locked_acp_routes(
     paths: &[PathBuf],
     persona: &str,
-) -> Result<Vec<RouteTable>, LifecycleError> {
+) -> Result<Vec<Option<RouteTable>>, LifecycleError> {
     let mut snapshots = Vec::new();
     let mut error = None;
     for path in paths {
         match RouteTable::read_dispatch_file(path) {
             Ok(Some(table)) => {
                 session_protocol_compat::ensure_known_saved_route_protocol(&table, persona)?;
-                snapshots.push(table);
+                snapshots.push(Some(table));
             }
-            Ok(None) => {}
+            Ok(None) => snapshots.push(None),
             Err(read_error) => {
                 let mut classified = route_file_error("read", path, read_error);
                 // Diagnostics can still identify an opaque reservation when a checked
@@ -1084,6 +1091,29 @@ mod tests {
         let mut raw = serde_json::to_value(table).unwrap();
         raw["entries"]["ada"]["route"]["session_protocol"] = serde_json::json!("future_v2");
         let bytes = serde_json::to_vec(&raw).unwrap();
+        let legacy = home.path().join("legacy-routes.json");
+        std::fs::write(&legacy, &bytes).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let legacy_only = check_locked_acp_routes(
+            &[path.clone(), legacy.clone()],
+            &selected.persona,
+            &selected.session_id,
+            Some(&selected),
+            &socket,
+            true,
+        );
+        assert!(
+            matches!(
+                legacy_only,
+                Err(LifecycleError::ProtocolConflict {
+                    code: "acp_route_occupied",
+                    ..
+                })
+            ),
+            "the missing primary must not reuse the legacy route: {legacy_only:?}"
+        );
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
         std::fs::write(&path, &bytes).unwrap();
         drop(state);
 

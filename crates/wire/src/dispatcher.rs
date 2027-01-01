@@ -9107,7 +9107,7 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                             != Some(&entry.route)
                     }
                     && let Some(fresh) = routes.get(&rcpt.recipient_name).cloned()
-                    && permitted_route(&rcpt.recipient_name, &fresh.route)
+                    && permits_retry_probe(&rcpt.recipient_name, &fresh.route)
                     && check_assignment.is_none_or(|check| matches!(check(&rcpt), Ok(true)))
                     && admit_route.is_none_or(|admit| {
                         admit(&rcpt, Some(&fresh), may_have_sent_keys) == DirectAdmission::Permit
@@ -15718,8 +15718,8 @@ mod tests {
     }
 
     #[test]
-    fn direct_route_rediscovery_only_retries_after_a_proven_no_submit() {
-        for no_submit in [true, false] {
+    fn direct_route_rediscovery_only_retries_an_unreserved_route_after_a_proven_no_submit() {
+        for (no_submit, quarantine_fresh) in [(true, false), (false, false), (true, true)] {
             let store = MemStore::default();
             let tmp = TempDir::new().unwrap();
             let codex_home = tmp.path().join(".codex");
@@ -15746,7 +15746,13 @@ mod tests {
                 None,
                 Some(&|_, _, _| DirectAdmission::Permit),
                 None,
-                None,
+                Some(RouteReservationChecks {
+                    native: &|_, _| Ok(false),
+                    latest_protocol_blocked: Some(&|_, route| {
+                        quarantine_fresh
+                            && route.session_identity() == Some(("codex", "discovered-thread"))
+                    }),
+                }),
                 |route, _, _, _, _| {
                     let (_, thread) = route.session_identity().unwrap();
                     targets.push(thread.to_string());
@@ -15774,7 +15780,7 @@ mod tests {
             );
             assert_eq!(attempted, Some(true));
             assert_eq!(updated[0].attempts, 1);
-            if no_submit {
+            if no_submit && !quarantine_fresh {
                 assert_eq!(targets, ["old-thread", "discovered-thread"]);
                 assert_eq!(updated[0].status, DeliveryStatus::Delivered);
                 assert_eq!(report.route_dispatch_calls, 2);

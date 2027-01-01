@@ -5740,14 +5740,20 @@ where
                     // A permitted incoming Hub route can have a reserved Native incumbent.
                     // Run liveness / host probes completely outside all daemon locks.
                     current_dead = Some(
-                        matches!(
-                            (self.native_route_reserved)(self.store.as_ref(), &norm, &inc.route),
-                            Ok(false)
-                        ) && crate::identity::explicit_route_entry_is_dead(
-                            inc,
-                            Some(&norm),
-                            allow_probes,
-                        ),
+                        !latest.is_route_protocol_blocked(&inc.route)
+                            && matches!(
+                                (self.native_route_reserved)(
+                                    self.store.as_ref(),
+                                    &norm,
+                                    &inc.route
+                                ),
+                                Ok(false)
+                            )
+                            && crate::identity::explicit_route_entry_is_dead(
+                                inc,
+                                Some(&norm),
+                                allow_probes,
+                            ),
                     );
                 }
             }
@@ -9775,6 +9781,58 @@ mod tests {
             );
             assert_eq!(fs::read(primary).unwrap(), original);
         }
+    }
+
+    #[test]
+    fn registration_does_not_probe_a_cached_incumbent_with_a_quarantined_native_id() {
+        let (tmp, mut inner) = fault_rig();
+        Arc::get_mut(&mut inner).unwrap().native_route_reserved = |store, _, route| {
+            if route.session_identity() == Some(("codex", "quarantined-incumbent")) {
+                lock(&store.calls).push("incumbent probe admission");
+            }
+            Ok(false)
+        };
+        let incumbent = VendorRoute::codex("quarantined-incumbent".into(), None);
+        let mut table = RouteTable::default();
+        table.upsert_explicit("held", incumbent.clone(), now_at());
+        let primary = inner.config.routes_path.as_deref().unwrap();
+        table.save(Some(primary)).unwrap();
+        inner.refresh_routes_and_wake_hosted().unwrap();
+        assert_eq!(lock(&inner.routes).get("held").unwrap().route, incumbent);
+
+        let mut raw = serde_json::to_value(table).unwrap();
+        let mut quarantined = raw["entries"]
+            .as_object_mut()
+            .unwrap()
+            .remove("held")
+            .unwrap();
+        quarantined["persona"] = serde_json::json!("other");
+        quarantined["route"]["session_protocol"] = serde_json::json!("future_v2");
+        raw["entries"]["other"] = quarantined;
+        let bytes = serde_json::to_vec(&raw).unwrap();
+        fs::write(primary, &bytes).unwrap();
+        let latest = RouteTable::load(Some(primary));
+        assert!(!latest.is_protocol_blocked("held"));
+        assert!(latest.is_route_protocol_blocked(&incumbent));
+
+        let (response, _) = inner.handle_local_request(LocalRequest::RegisterRoute {
+            persona: "held".into(),
+            route: VendorRoute::Webhook {
+                socket_path: tmp.path().join("incoming.sock"),
+            },
+            explicit: true,
+            replace: true,
+            hosted_id: None,
+            hydration_generation: None,
+            hosted_session_verified: false,
+            unverified_process: false,
+        });
+        assert!(
+            matches!(response, LocalResponse::Error { .. }),
+            "{response:?}"
+        );
+        assert!(!lock(&inner.store.calls).contains(&"incumbent probe admission"));
+        assert_eq!(fs::read(primary).unwrap(), bytes);
     }
 
     #[test]
