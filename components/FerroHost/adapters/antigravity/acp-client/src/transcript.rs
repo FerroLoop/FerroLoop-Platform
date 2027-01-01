@@ -22,6 +22,7 @@ use ferrohost_contracts::AdapterIdentityBinding;
 use ferrohost_contracts::interactive::{
     InteractiveTranscriptEntry, InteractiveTranscriptRole, InteractiveTranscriptSnapshot,
 };
+use sha2::{Digest, Sha256};
 
 /// Default maximum number of committed transcript entries retained in memory.
 pub const MAX_TRANSCRIPT_ENTRIES: usize = 512;
@@ -110,10 +111,89 @@ enum LocalPromptEchoState {
     Diverged,
 }
 
+/// Bounded internal representation of a transcript metadata identifier (`message_id` or
+/// `client_request_id`) keeping raw identifiers (`len <= MAX_TRANSCRIPT_METADATA_ID_BYTES`,
+/// `hashed: false`) strictly distinct from SHA-256 shortened oversized identifiers
+/// (`len > MAX_TRANSCRIPT_METADATA_ID_BYTES`, `hashed: true`) even when a raw identifier's literal
+/// text equals a shortened `"sha256:<hex>"` display label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BoundedMetadataId {
+    value: String,
+    hashed: bool,
+}
+
+impl BoundedMetadataId {
+    fn as_ref(&self) -> BoundedMetadataIdRef<'_> {
+        BoundedMetadataIdRef {
+            value: self.value.as_str(),
+            hashed: self.hashed,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.value.len()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BoundedMetadataIdRef<'a> {
+    value: &'a str,
+    hashed: bool,
+}
+
+impl<'a> BoundedMetadataIdRef<'a> {
+    fn to_owned_id(self) -> BoundedMetadataId {
+        BoundedMetadataId {
+            value: self.value.to_owned(),
+            hashed: self.hashed,
+        }
+    }
+
+    fn as_str(self) -> &'a str {
+        self.value
+    }
+}
+
+#[derive(Debug, Clone)]
+struct NormalizedMetadataId<'a> {
+    value: Cow<'a, str>,
+    hashed: bool,
+}
+
+impl<'a> NormalizedMetadataId<'a> {
+    fn from_raw(raw: &'a str) -> Self {
+        if raw.len() <= MAX_TRANSCRIPT_METADATA_ID_BYTES {
+            Self {
+                value: Cow::Borrowed(raw),
+                hashed: false,
+            }
+        } else {
+            Self {
+                value: Cow::Owned(hash_metadata_id(raw)),
+                hashed: true,
+            }
+        }
+    }
+
+    fn as_ref(&self) -> BoundedMetadataIdRef<'_> {
+        BoundedMetadataIdRef {
+            value: self.value.as_ref(),
+            hashed: self.hashed,
+        }
+    }
+
+    fn into_owned(self) -> BoundedMetadataId {
+        BoundedMetadataId {
+            value: self.value.into_owned(),
+            hashed: self.hashed,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct NormalizedActivePrompt<'a> {
     rpc_id: &'a RpcId,
-    request_id: &'a str,
+    request_id: BoundedMetadataIdRef<'a>,
     observed_turn_id: Option<&'a str>,
 }
 
@@ -131,8 +211,8 @@ struct TranscriptEntryState {
     streaming: bool,
     entry_key: String,
     turn_id: Option<String>,
-    message_id: Option<String>,
-    client_request_id: Option<String>,
+    message_id: Option<BoundedMetadataId>,
+    client_request_id: Option<BoundedMetadataId>,
     created_at: Option<String>,
     /// Uncommitted local prompt slots remain invisible in snapshots and exempt from retention
     /// eviction until flushed (`Ok(())`) or confirmed by a post-cut server message.
@@ -146,9 +226,23 @@ struct TranscriptEntryState {
     prompt_rpc_id: Option<RpcId>,
     /// `true` once this entry's text has been clipped at `max_entry_bytes` or `max_total_bytes`.
     clipped: bool,
+    /// `true` when this untagged entry was created or updated under `unprovable_prompt_order`
+    /// (e.g., pre-LF drain cap overflow). Such entries MUST NEVER be retroactively promoted into
+    /// an explicit `client_request_id`.
+    unprovable_order: bool,
 }
 
 impl TranscriptEntryState {
+    fn message_id_ref(&self) -> Option<BoundedMetadataIdRef<'_>> {
+        self.message_id.as_ref().map(BoundedMetadataId::as_ref)
+    }
+
+    fn client_request_id_ref(&self) -> Option<BoundedMetadataIdRef<'_>> {
+        self.client_request_id
+            .as_ref()
+            .map(BoundedMetadataId::as_ref)
+    }
+
     fn to_contract(&self) -> InteractiveTranscriptEntry {
         InteractiveTranscriptEntry {
             role: self.role,
@@ -156,17 +250,20 @@ impl TranscriptEntryState {
             streaming: self.streaming,
             entry_key: Some(self.entry_key.clone()),
             turn_id: self.turn_id.clone(),
-            message_id: self.message_id.clone(),
-            client_request_id: self.client_request_id.clone(),
+            message_id: self.message_id.as_ref().map(|id| id.value.clone()),
+            client_request_id: self.client_request_id.as_ref().map(|id| id.value.clone()),
             created_at: self.created_at.clone(),
         }
     }
 
     fn metadata_bytes(&self) -> usize {
         self.entry_key.len()
-            + self.message_id.as_ref().map_or(0, String::len)
+            + self.message_id.as_ref().map_or(0, BoundedMetadataId::len)
             + self.turn_id.as_ref().map_or(0, String::len)
-            + self.client_request_id.as_ref().map_or(0, String::len)
+            + self
+                .client_request_id
+                .as_ref()
+                .map_or(0, BoundedMetadataId::len)
             + self.created_at.as_ref().map_or(0, String::len)
     }
 }
@@ -269,8 +366,8 @@ impl TranscriptBuffer {
         if text.is_empty() {
             return;
         }
-        let norm_req = normalize_metadata_id(&request_id).into_owned();
-        let entry_key = self.alloc_prompt_entry_key(&norm_req);
+        let norm_req = NormalizedMetadataId::from_raw(&request_id).into_owned();
+        let entry_key = self.alloc_prompt_entry_key(norm_req.as_ref());
         let (clipped_slice, clipped_now) = clip_str_utf8(text, self.limits.max_entry_bytes);
         self.entries.push(TranscriptEntryState {
             role: InteractiveTranscriptRole::User,
@@ -286,6 +383,7 @@ impl TranscriptBuffer {
             echo_state: Some(LocalPromptEchoState::MatchingPrefix { matched_bytes: 0 }),
             prompt_rpc_id: Some(rpc_id),
             clipped: clipped_now,
+            unprovable_order: false,
         });
     }
 
@@ -404,30 +502,34 @@ impl TranscriptBuffer {
             return;
         };
 
-        let update_mid = update.message_id.as_deref().map(normalize_metadata_id);
+        let update_mid = update
+            .message_id
+            .as_deref()
+            .map(NormalizedMetadataId::from_raw);
         let update_req = update
             .client_request_id
             .as_deref()
-            .map(normalize_metadata_id);
+            .map(NormalizedMetadataId::from_raw);
+        let update_mid_ref = update_mid.as_ref().map(NormalizedMetadataId::as_ref);
+        let update_req_ref = update_req.as_ref().map(NormalizedMetadataId::as_ref);
 
         // 1. Existing committed entry with request-aware `(role, Some(message_id))` match.
-        if let Some(mid) = update_mid.as_deref() {
+        if let Some(mid) = update_mid_ref {
             match self.lookup_committed_by_role_and_message_id(
                 role,
                 mid,
-                update_req.as_deref(),
+                update_req_ref,
                 None,
-                false,
                 false,
             ) {
                 MessageIdLookup::Matched(idx) => {
-                    self.append_to_committed_entry(idx, text, update_req.as_deref(), None);
+                    self.append_to_committed_entry(idx, text, update_req_ref, None, false);
                     return;
                 }
                 MessageIdLookup::Ambiguous => {
                     self.history_partial = true;
-                    let turn_id =
-                        (role == InteractiveTranscriptRole::Assistant).then(|| mid.to_owned());
+                    let turn_id = (role == InteractiveTranscriptRole::Assistant)
+                        .then(|| mid.as_str().to_owned());
                     let entry_key = self.alloc_message_entry_key(role, mid);
                     self.insert_committed_entry(
                         self.entries.len(),
@@ -436,9 +538,10 @@ impl TranscriptBuffer {
                         false,
                         entry_key,
                         turn_id,
-                        Some(mid.to_owned()),
+                        Some(mid.to_owned_id()),
                         None,
                         None,
+                        false,
                     );
                     return;
                 }
@@ -449,7 +552,7 @@ impl TranscriptBuffer {
         // 2. Request-aware turn placement: if `client_request_id` matches an existing `User`
         //    entry from an earlier turn, place/coalesce inside that request's turn strictly
         //    before subsequent turns.
-        if let Some(req_id) = update_req.as_deref()
+        if let Some(req_id) = update_req_ref
             && let Some(user_idx) = self.find_earlier_prompt_user_entry(req_id, None)
         {
             self.project_into_earlier_prompt_turn(
@@ -457,7 +560,7 @@ impl TranscriptBuffer {
                 req_id,
                 role,
                 text,
-                update_mid.as_deref(),
+                update_mid_ref,
                 false,
             );
             return;
@@ -465,23 +568,22 @@ impl TranscriptBuffer {
 
         // 3. Contiguous committed tail entry with same role and both `message_id == None`
         //    (and compatible `client_request_id`) -> coalesce in place.
-        if update_mid.is_none()
+        if update_mid_ref.is_none()
             && let Some(last_idx) = self.entries.len().checked_sub(1)
             && self.entries[last_idx].committed
             && self.entries[last_idx].role == role
             && self.entries[last_idx].message_id.is_none()
-            && self.entries[last_idx].client_request_id.as_deref() == update_req.as_deref()
+            && self.entries[last_idx].client_request_id_ref() == update_req_ref
         {
-            self.append_to_committed_entry(last_idx, text, update_req.as_deref(), None);
+            self.append_to_committed_entry(last_idx, text, update_req_ref, None, false);
             return;
         }
 
         // 4. Append new non-streaming replayed entry.
         let turn_id = (role == InteractiveTranscriptRole::Assistant)
-            .then(|| update_mid.as_deref().map(str::to_owned))
+            .then(|| update_mid_ref.map(|mid| mid.as_str().to_owned()))
             .flatten();
-        let entry_key = update_mid
-            .as_deref()
+        let entry_key = update_mid_ref
             .map(|mid| self.alloc_message_entry_key(role, mid))
             .unwrap_or_else(|| self.alloc_entry_key());
         self.insert_committed_entry(
@@ -491,9 +593,10 @@ impl TranscriptBuffer {
             false,
             entry_key,
             turn_id,
-            update_mid.as_deref().map(str::to_owned),
-            update_req.as_deref().map(str::to_owned),
+            update_mid_ref.map(BoundedMetadataIdRef::to_owned_id),
+            update_req_ref.map(BoundedMetadataIdRef::to_owned_id),
             None,
+            false,
         );
     }
 
@@ -523,18 +626,23 @@ impl TranscriptBuffer {
             return;
         };
 
-        let update_mid = update.message_id.as_deref().map(normalize_metadata_id);
+        let update_mid = update
+            .message_id
+            .as_deref()
+            .map(NormalizedMetadataId::from_raw);
         let update_req = update
             .client_request_id
             .as_deref()
-            .map(normalize_metadata_id);
-        let active_req = active.map(|a| normalize_metadata_id(a.request_id));
+            .map(NormalizedMetadataId::from_raw);
+        let update_mid_ref = update_mid.as_ref().map(NormalizedMetadataId::as_ref);
+        let update_req_ref = update_req.as_ref().map(NormalizedMetadataId::as_ref);
+        let active_req = active.map(|a| NormalizedMetadataId::from_raw(a.request_id));
         let active_turn_id = active
             .and_then(|a| a.observed_turn_id)
             .map(normalize_metadata_id);
         let norm_active = active.map(|a| NormalizedActivePrompt {
             rpc_id: a.rpc_id,
-            request_id: active_req.as_deref().expect("active_req present"),
+            request_id: active_req.as_ref().expect("active_req present").as_ref(),
             observed_turn_id: active_turn_id.as_deref(),
         });
 
@@ -548,14 +656,13 @@ impl TranscriptBuffer {
         // same role appends/folds IN PLACE regardless of whether a newer prompt is active
         // (preserving Turn 1's split `M1` strictly before Turn 2's `User` slot while never
         // splicing across conflicting `client_request_id`s).
-        if let Some(mid) = update_mid.as_deref() {
+        if let Some(mid) = update_mid_ref {
             match self.lookup_committed_by_role_and_message_id(
                 role,
                 mid,
-                update_req.as_deref(),
+                update_req_ref,
                 norm_active,
                 demonstrably_pre_prompt,
-                unprovable_prompt_order,
             ) {
                 MessageIdLookup::Matched(idx) => {
                     if role == InteractiveTranscriptRole::User
@@ -565,7 +672,7 @@ impl TranscriptBuffer {
                             idx,
                             text,
                             Some(mid),
-                            update_req.as_deref(),
+                            update_req_ref,
                             latched_partial,
                         );
                         return;
@@ -582,8 +689,9 @@ impl TranscriptBuffer {
                     let mutated = self.append_to_committed_entry(
                         idx,
                         text,
-                        update_req.as_deref(),
+                        update_req_ref,
                         turn_id_hint,
+                        unprovable_prompt_order,
                     );
                     if !mutated && latched_partial {
                         self.bump_revision();
@@ -592,14 +700,19 @@ impl TranscriptBuffer {
                 }
                 MessageIdLookup::Ambiguous => {
                     self.history_partial = true;
-                    let insert_idx =
-                        if demonstrably_pre_prompt && let Some(active_ctx) = norm_active {
+                    let insert_idx = if demonstrably_pre_prompt {
+                        if let Some(active_ctx) = norm_active {
                             self.find_active_turn_start(active_ctx.rpc_id)
+                        } else if let Some(timed_out_start) = self.find_timed_out_turn_start() {
+                            timed_out_start
                         } else {
                             self.entries.len()
-                        };
-                    let turn_id =
-                        (role == InteractiveTranscriptRole::Assistant).then(|| mid.to_owned());
+                        }
+                    } else {
+                        self.entries.len()
+                    };
+                    let turn_id = (role == InteractiveTranscriptRole::Assistant)
+                        .then(|| mid.as_str().to_owned());
                     let entry_key = self.alloc_message_entry_key(role, mid);
                     self.insert_committed_entry(
                         insert_idx,
@@ -608,9 +721,10 @@ impl TranscriptBuffer {
                         false,
                         entry_key,
                         turn_id,
-                        Some(mid.to_owned()),
+                        Some(mid.to_owned_id()),
                         None,
                         None,
+                        unprovable_prompt_order,
                     );
                     return;
                 }
@@ -621,7 +735,7 @@ impl TranscriptBuffer {
         // Tier 2: Explicit `Some(client_request_id)` matching an EARLIER prompt's `User` entry
         // (not the current active prompt) inserts/coalesces right after that earlier prompt's
         // turn, strictly before the next turn's `User` slot.
-        if let Some(req_id) = update_req.as_deref()
+        if let Some(req_id) = update_req_ref
             && norm_active.is_none_or(|a| a.request_id != req_id)
             && let Some(user_idx) = self.find_earlier_prompt_user_entry(req_id, norm_active)
         {
@@ -630,7 +744,7 @@ impl TranscriptBuffer {
                 req_id,
                 role,
                 text,
-                update_mid.as_deref(),
+                update_mid_ref,
                 latched_partial,
             );
             return;
@@ -639,9 +753,8 @@ impl TranscriptBuffer {
         // Tier 3: `demonstrably_pre_prompt` (or an explicit foreign `client_request_id` whose
         // earlier `User` slot is no longer in the bounded buffer) inserts/coalesces STRICTLY
         // BEFORE the active prompt's `User` slot without committing an uncommitted active slot.
-        let explicit_foreign_request = update_req
-            .as_deref()
-            .is_some_and(|req| norm_active.is_some_and(|a| a.request_id != req));
+        let explicit_foreign_request =
+            update_req_ref.is_some_and(|req| norm_active.is_some_and(|a| a.request_id != req));
         if (demonstrably_pre_prompt || explicit_foreign_request)
             && let Some(active_ctx) = norm_active
         {
@@ -650,8 +763,9 @@ impl TranscriptBuffer {
                 active_start,
                 role,
                 text,
-                update_mid.as_deref(),
-                update_req.as_deref(),
+                update_mid_ref,
+                update_req_ref,
+                unprovable_prompt_order,
                 latched_partial,
             );
             return;
@@ -662,8 +776,9 @@ impl TranscriptBuffer {
             self.project_idle_update(
                 role,
                 text,
-                update_mid.as_deref(),
-                update_req.as_deref(),
+                update_mid_ref,
+                update_req_ref,
+                demonstrably_pre_prompt,
                 unprovable_prompt_order,
                 latched_partial,
             );
@@ -673,12 +788,13 @@ impl TranscriptBuffer {
         // Pre-LF drain cap overflow (`unprovable_prompt_order == true`) with an untagged update:
         // NEVER bind to or overwrite the active prompt's `User` slot or falsely claim
         // `active_ctx.request_id` / `active_ctx.rpc_id`.
-        if unprovable_prompt_order && update_req.is_none() {
+        if unprovable_prompt_order && update_req_ref.is_none() {
             self.project_unattributed_update(
                 role,
                 text,
-                update_mid.as_deref(),
+                update_mid_ref,
                 None,
+                true,
                 latched_partial,
             );
             return;
@@ -689,8 +805,8 @@ impl TranscriptBuffer {
                 self.project_active_user_echo(
                     active_ctx,
                     text,
-                    update_mid.as_deref(),
-                    update_req.as_deref(),
+                    update_mid_ref,
+                    update_req_ref,
                     latched_partial,
                 );
             }
@@ -701,16 +817,13 @@ impl TranscriptBuffer {
                 let turn_id = active_ctx
                     .observed_turn_id
                     .map(str::to_owned)
-                    .or_else(|| update_mid.as_deref().map(str::to_owned));
-                let client_request_id = update_req
-                    .as_deref()
-                    .map(str::to_owned)
-                    .or_else(|| Some(active_ctx.request_id.to_owned()));
+                    .or_else(|| update_mid_ref.map(|mid| mid.as_str().to_owned()));
+                let client_request_id = update_req_ref.or(Some(active_ctx.request_id));
 
                 // Coalesce into the contiguous streaming `message_id == None` Assistant entry for
                 // this active turn when `update_mid` is also `None`. Different `Some(message_id)`
                 // values NEVER merge.
-                if update_mid.is_none()
+                if update_mid_ref.is_none()
                     && let Some(last_idx) = self.entries.len().checked_sub(1)
                     && self.entries[last_idx].committed
                     && self.entries[last_idx].streaming
@@ -721,8 +834,9 @@ impl TranscriptBuffer {
                     let mutated = self.append_to_committed_entry(
                         last_idx,
                         text,
-                        client_request_id.as_deref(),
+                        client_request_id,
                         turn_id.as_deref(),
+                        false,
                     );
                     if !mutated && latched_partial {
                         self.bump_revision();
@@ -730,8 +844,7 @@ impl TranscriptBuffer {
                     return;
                 }
 
-                let entry_key = update_mid
-                    .as_deref()
+                let entry_key = update_mid_ref
                     .map(|mid| {
                         self.alloc_message_entry_key(InteractiveTranscriptRole::Assistant, mid)
                     })
@@ -743,9 +856,10 @@ impl TranscriptBuffer {
                     true,
                     entry_key,
                     turn_id,
-                    update_mid.as_deref().map(str::to_owned),
-                    client_request_id,
+                    update_mid_ref.map(BoundedMetadataIdRef::to_owned_id),
+                    client_request_id.map(BoundedMetadataIdRef::to_owned_id),
                     Some(active_ctx.rpc_id.clone()),
+                    false,
                 );
             }
         }
@@ -763,8 +877,8 @@ impl TranscriptBuffer {
         &mut self,
         idx: usize,
         text: &str,
-        update_message_id: Option<&str>,
-        update_client_request_id: Option<&str>,
+        update_message_id: Option<BoundedMetadataIdRef<'_>>,
+        update_client_request_id: Option<BoundedMetadataIdRef<'_>>,
         latched_partial: bool,
     ) {
         let was_committed = self.entries[idx].committed;
@@ -798,7 +912,7 @@ impl TranscriptBuffer {
             let new_key = (!was_committed)
                 .then(|| self.alloc_message_entry_key(InteractiveTranscriptRole::User, mid));
             let entry = &mut self.entries[idx];
-            entry.message_id = Some(mid.to_owned());
+            entry.message_id = Some(mid.to_owned_id());
             if let Some(key) = new_key {
                 entry.entry_key = key;
             }
@@ -813,7 +927,7 @@ impl TranscriptBuffer {
             && let Some(req) = update_client_request_id
         {
             let prev_meta = self.entries[idx].metadata_bytes();
-            self.entries[idx].client_request_id = Some(req.to_owned());
+            self.entries[idx].client_request_id = Some(req.to_owned_id());
             let next_meta = self.entries[idx].metadata_bytes();
             self.committed_metadata_bytes = self
                 .committed_metadata_bytes
@@ -866,8 +980,13 @@ impl TranscriptBuffer {
                 }
             }
             Some(LocalPromptEchoState::Diverged) | None => {
-                let mutated =
-                    self.append_to_committed_entry(idx, text, update_client_request_id, None);
+                let mutated = self.append_to_committed_entry(
+                    idx,
+                    text,
+                    update_client_request_id,
+                    None,
+                    false,
+                );
                 if !mutated && (!was_committed || metadata_updated || latched_partial) {
                     self.bump_revision();
                 }
@@ -895,12 +1014,12 @@ impl TranscriptBuffer {
         &mut self,
         active_ctx: NormalizedActivePrompt<'_>,
         text: &str,
-        update_mid: Option<&str>,
-        update_req: Option<&str>,
+        update_mid: Option<BoundedMetadataIdRef<'_>>,
+        update_req: Option<BoundedMetadataIdRef<'_>>,
         latched_partial: bool,
     ) {
         if let Some(user_idx) = self.find_active_prompt_user_slot(active_ctx.rpc_id) {
-            let existing_mid = self.entries[user_idx].message_id.as_deref();
+            let existing_mid = self.entries[user_idx].message_id_ref();
             let can_fold = match (existing_mid, update_mid) {
                 (None, None) | (None, Some(_)) | (Some(_), None) => true,
                 (Some(a), Some(b)) => a == b,
@@ -921,7 +1040,7 @@ impl TranscriptBuffer {
                     && let Some(mid) = update_mid
                 {
                     let prev_meta = self.entries[user_idx].metadata_bytes();
-                    self.entries[user_idx].message_id = Some(mid.to_owned());
+                    self.entries[user_idx].message_id = Some(mid.to_owned_id());
                     let next_meta = self.entries[user_idx].metadata_bytes();
                     self.committed_metadata_bytes = self
                         .committed_metadata_bytes
@@ -929,7 +1048,8 @@ impl TranscriptBuffer {
                         .saturating_add(next_meta);
                     metadata_changed = true;
                 }
-                let mutated = self.append_to_committed_entry(user_idx, text, update_req, None);
+                let mutated =
+                    self.append_to_committed_entry(user_idx, text, update_req, None, false);
                 if !mutated && (metadata_changed || latched_partial) {
                     self.bump_revision();
                 }
@@ -949,11 +1069,10 @@ impl TranscriptBuffer {
                 false,
                 entry_key,
                 None,
-                update_mid.map(str::to_owned),
-                update_req
-                    .map(str::to_owned)
-                    .or_else(|| Some(active_ctx.request_id.to_owned())),
+                update_mid.map(BoundedMetadataIdRef::to_owned_id),
+                Some(update_req.unwrap_or(active_ctx.request_id).to_owned_id()),
                 Some(active_ctx.rpc_id.clone()),
+                false,
             );
             return;
         }
@@ -971,28 +1090,27 @@ impl TranscriptBuffer {
             false,
             entry_key,
             None,
-            update_mid.map(str::to_owned),
-            update_req
-                .map(str::to_owned)
-                .or_else(|| Some(active_ctx.request_id.to_owned())),
+            update_mid.map(BoundedMetadataIdRef::to_owned_id),
+            Some(update_req.unwrap_or(active_ctx.request_id).to_owned_id()),
             Some(active_ctx.rpc_id.clone()),
+            false,
         );
     }
 
     fn project_into_earlier_prompt_turn(
         &mut self,
         user_idx: usize,
-        req_id: &str,
+        req_id: BoundedMetadataIdRef<'_>,
         role: InteractiveTranscriptRole,
         text: &str,
-        update_mid: Option<&str>,
+        update_mid: Option<BoundedMetadataIdRef<'_>>,
         latched_partial: bool,
     ) {
         let earlier_rpc = self.entries[user_idx].prompt_rpc_id.clone();
 
         if role == InteractiveTranscriptRole::User {
             let mid_compatible = self.entries[user_idx].message_id.is_none()
-                || self.entries[user_idx].message_id.as_deref() == update_mid
+                || self.entries[user_idx].message_id_ref() == update_mid
                 || (update_mid.is_none()
                     && matches!(
                         self.entries[user_idx].echo_state,
@@ -1014,7 +1132,7 @@ impl TranscriptBuffer {
                     && let Some(mid) = update_mid
                 {
                     let prev_meta = self.entries[user_idx].metadata_bytes();
-                    self.entries[user_idx].message_id = Some(mid.to_owned());
+                    self.entries[user_idx].message_id = Some(mid.to_owned_id());
                     let next_meta = self.entries[user_idx].metadata_bytes();
                     self.committed_metadata_bytes = self
                         .committed_metadata_bytes
@@ -1022,7 +1140,8 @@ impl TranscriptBuffer {
                         .saturating_add(next_meta);
                     metadata_changed = true;
                 }
-                let mutated = self.append_to_committed_entry(user_idx, text, Some(req_id), None);
+                let mutated =
+                    self.append_to_committed_entry(user_idx, text, Some(req_id), None, false);
                 if !mutated && (metadata_changed || latched_partial) {
                     self.bump_revision();
                 }
@@ -1031,7 +1150,7 @@ impl TranscriptBuffer {
             let mut insert_idx = user_idx + 1;
             while insert_idx < self.entries.len()
                 && self.entries[insert_idx].role == InteractiveTranscriptRole::User
-                && self.entries[insert_idx].client_request_id.as_deref() == Some(req_id)
+                && self.entries[insert_idx].client_request_id_ref() == Some(req_id)
             {
                 insert_idx += 1;
             }
@@ -1045,9 +1164,10 @@ impl TranscriptBuffer {
                 false,
                 entry_key,
                 None,
-                update_mid.map(str::to_owned),
-                Some(req_id.to_owned()),
+                update_mid.map(BoundedMetadataIdRef::to_owned_id),
+                Some(req_id.to_owned_id()),
                 earlier_rpc,
+                false,
             );
             return;
         }
@@ -1061,8 +1181,7 @@ impl TranscriptBuffer {
                 break;
             }
             if entry
-                .client_request_id
-                .as_deref()
+                .client_request_id_ref()
                 .is_some_and(|other| other != req_id)
             {
                 break;
@@ -1083,7 +1202,8 @@ impl TranscriptBuffer {
             && self.entries[insert_idx - 1].role == InteractiveTranscriptRole::Assistant
             && self.entries[insert_idx - 1].message_id.is_none()
         {
-            let mutated = self.append_to_committed_entry(insert_idx - 1, text, Some(req_id), None);
+            let mutated =
+                self.append_to_committed_entry(insert_idx - 1, text, Some(req_id), None, false);
             if !mutated && latched_partial {
                 self.bump_revision();
             }
@@ -1099,54 +1219,78 @@ impl TranscriptBuffer {
             text,
             false,
             entry_key,
-            update_mid.map(str::to_owned),
-            update_mid.map(str::to_owned),
-            Some(req_id.to_owned()),
+            update_mid.map(|mid| mid.as_str().to_owned()),
+            update_mid.map(BoundedMetadataIdRef::to_owned_id),
+            Some(req_id.to_owned_id()),
             earlier_rpc,
+            false,
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn project_strictly_before_index(
         &mut self,
         insert_idx: usize,
         role: InteractiveTranscriptRole,
         text: &str,
-        update_mid: Option<&str>,
-        update_req: Option<&str>,
+        update_mid: Option<BoundedMetadataIdRef<'_>>,
+        update_req: Option<BoundedMetadataIdRef<'_>>,
+        unprovable_order: bool,
         latched_partial: bool,
     ) {
         if insert_idx > 0 {
             let prev_idx = insert_idx - 1;
             let prev = &self.entries[prev_idx];
             if prev.committed && prev.role == role {
-                let compatible_request =
-                    update_req.is_none() || update_req == prev.client_request_id.as_deref();
-                if role == InteractiveTranscriptRole::User
-                    && prev.echo_state.is_some()
-                    && compatible_request
-                    && (prev.message_id.is_none()
-                        || prev.message_id.as_deref() == update_mid
-                        || (update_mid.is_none()
-                            && matches!(
-                                prev.echo_state,
-                                Some(LocalPromptEchoState::MatchingPrefix { .. })
-                            )))
-                {
-                    self.fold_local_prompt_echo(
-                        prev_idx,
-                        text,
-                        update_mid,
-                        update_req,
-                        latched_partial,
-                    );
-                    return;
-                }
-                if prev.echo_state.is_none()
+                if role == InteractiveTranscriptRole::User && prev.echo_state.is_some() {
+                    let can_fold = match update_req {
+                        None => {
+                            let mid_ok =
+                                prev.message_id.is_none() || prev.message_id_ref() == update_mid;
+                            let incomplete_prefix_match = match prev.echo_state {
+                                Some(LocalPromptEchoState::MatchingPrefix { matched_bytes }) => {
+                                    let remaining = &prev.content[matched_bytes..];
+                                    matched_bytes < prev.content.len()
+                                        && (remaining.starts_with(text)
+                                            || (prev.clipped && text.starts_with(remaining)))
+                                }
+                                _ => false,
+                            };
+                            mid_ok && incomplete_prefix_match
+                        }
+                        Some(req) => {
+                            prev.client_request_id_ref() == Some(req)
+                                && (prev.message_id.is_none()
+                                    || prev.message_id_ref() == update_mid
+                                    || (update_mid.is_none()
+                                        && matches!(
+                                            prev.echo_state,
+                                            Some(LocalPromptEchoState::MatchingPrefix { .. })
+                                        )))
+                        }
+                    };
+                    if can_fold {
+                        self.fold_local_prompt_echo(
+                            prev_idx,
+                            text,
+                            update_mid,
+                            update_req,
+                            latched_partial,
+                        );
+                        return;
+                    }
+                } else if prev.echo_state.is_none()
                     && prev.message_id.is_none()
                     && update_mid.is_none()
-                    && compatible_request
+                    && (update_req.is_none() || update_req == prev.client_request_id_ref())
                 {
-                    let mutated = self.append_to_committed_entry(prev_idx, text, update_req, None);
+                    let mutated = self.append_to_committed_entry(
+                        prev_idx,
+                        text,
+                        update_req,
+                        None,
+                        unprovable_order,
+                    );
                     if !mutated && latched_partial {
                         self.bump_revision();
                     }
@@ -1156,7 +1300,7 @@ impl TranscriptBuffer {
         }
 
         let turn_id = (role == InteractiveTranscriptRole::Assistant)
-            .then(|| update_mid.map(str::to_owned))
+            .then(|| update_mid.map(|mid| mid.as_str().to_owned()))
             .flatten();
         let entry_key = update_mid
             .map(|mid| self.alloc_message_entry_key(role, mid))
@@ -1168,25 +1312,45 @@ impl TranscriptBuffer {
             false,
             entry_key,
             turn_id,
-            update_mid.map(str::to_owned),
-            update_req.map(str::to_owned),
+            update_mid.map(BoundedMetadataIdRef::to_owned_id),
+            update_req.map(BoundedMetadataIdRef::to_owned_id),
             None,
+            unprovable_order && update_req.is_none(),
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn project_idle_update(
         &mut self,
         role: InteractiveTranscriptRole,
         text: &str,
-        update_mid: Option<&str>,
-        update_req: Option<&str>,
+        update_mid: Option<BoundedMetadataIdRef<'_>>,
+        update_req: Option<BoundedMetadataIdRef<'_>>,
+        demonstrably_pre_prompt: bool,
         unprovable_prompt_order: bool,
         latched_partial: bool,
     ) {
-        // When a locally timed-out prompt is still awaiting server settlement and an untagged
-        // `UserMessageChunk` arrives before any newer prompt, fold/deduplicate into that timed-out
-        // prompt's `User` slot if `message_id` and echo prefix/content match.
-        if !unprovable_prompt_order
+        // Demonstrably pre-prompt notification arriving after the prompt timed out locally:
+        // NEVER fold into the timed-out prompt; place strictly before the timed-out prompt's turn
+        // start.
+        if demonstrably_pre_prompt && let Some(timed_out_start) = self.find_timed_out_turn_start() {
+            self.project_strictly_before_index(
+                timed_out_start,
+                role,
+                text,
+                update_mid,
+                update_req,
+                unprovable_prompt_order,
+                latched_partial,
+            );
+            return;
+        }
+
+        // When a locally timed-out prompt is still awaiting server settlement and a provably
+        // post-cut, untagged `UserMessageChunk` arrives before any newer prompt, fold/deduplicate
+        // into that timed-out prompt's `User` slot if `message_id` and echo prefix/content match.
+        if !demonstrably_pre_prompt
+            && !unprovable_prompt_order
             && role == InteractiveTranscriptRole::User
             && update_req.is_none()
             && !self.timed_out_unsettled_prompts.is_empty()
@@ -1200,14 +1364,14 @@ impl TranscriptBuffer {
                 .is_some_and(|rpc| self.timed_out_unsettled_prompts.contains(rpc))
             && (self.entries[user_idx].message_id.is_none()
                 || update_mid.is_none()
-                || self.entries[user_idx].message_id.as_deref() == update_mid)
+                || self.entries[user_idx].message_id_ref() == update_mid)
         {
             let matches_echo = match self.entries[user_idx].echo_state {
                 Some(LocalPromptEchoState::MatchingPrefix { matched_bytes }) => {
                     let remaining = &self.entries[user_idx].content[matched_bytes..];
-                    remaining.starts_with(text)
-                        || (self.entries[user_idx].clipped
-                            && (remaining.is_empty() || text.starts_with(remaining)))
+                    matched_bytes < self.entries[user_idx].content.len()
+                        && (remaining.starts_with(text)
+                            || (self.entries[user_idx].clipped && text.starts_with(remaining)))
                 }
                 _ => false,
             };
@@ -1217,15 +1381,23 @@ impl TranscriptBuffer {
             }
         }
 
-        self.project_unattributed_update(role, text, update_mid, update_req, latched_partial);
+        self.project_unattributed_update(
+            role,
+            text,
+            update_mid,
+            update_req,
+            unprovable_prompt_order && update_req.is_none(),
+            latched_partial,
+        );
     }
 
     fn project_unattributed_update(
         &mut self,
         role: InteractiveTranscriptRole,
         text: &str,
-        update_mid: Option<&str>,
-        update_req: Option<&str>,
+        update_mid: Option<BoundedMetadataIdRef<'_>>,
+        update_req: Option<BoundedMetadataIdRef<'_>>,
+        unprovable_order: bool,
         latched_partial: bool,
     ) {
         // Coalesce contiguous pre-bind, idle, or unprovable `message_id == None` chunks ONLY when
@@ -1238,9 +1410,10 @@ impl TranscriptBuffer {
             && self.entries[last_idx].role == role
             && self.entries[last_idx].message_id.is_none()
             && self.entries[last_idx].prompt_rpc_id.is_none()
-            && self.entries[last_idx].client_request_id.as_deref() == update_req
+            && self.entries[last_idx].client_request_id_ref() == update_req
         {
-            let mutated = self.append_to_committed_entry(last_idx, text, update_req, None);
+            let mutated =
+                self.append_to_committed_entry(last_idx, text, update_req, None, unprovable_order);
             if !mutated && latched_partial {
                 self.bump_revision();
             }
@@ -1248,7 +1421,7 @@ impl TranscriptBuffer {
         }
 
         let turn_id = (role == InteractiveTranscriptRole::Assistant)
-            .then(|| update_mid.map(str::to_owned))
+            .then(|| update_mid.map(|mid| mid.as_str().to_owned()))
             .flatten();
         let entry_key = update_mid
             .map(|mid| self.alloc_message_entry_key(role, mid))
@@ -1260,57 +1433,71 @@ impl TranscriptBuffer {
             false,
             entry_key,
             turn_id,
-            update_mid.map(str::to_owned),
-            update_req.map(str::to_owned),
+            update_mid.map(BoundedMetadataIdRef::to_owned_id),
+            update_req.map(BoundedMetadataIdRef::to_owned_id),
             None,
+            unprovable_order && update_req.is_none(),
         );
     }
 
     fn lookup_committed_by_role_and_message_id(
         &self,
         role: InteractiveTranscriptRole,
-        message_id: &str,
-        update_req: Option<&str>,
+        message_id: BoundedMetadataIdRef<'_>,
+        update_req: Option<BoundedMetadataIdRef<'_>>,
         active: Option<NormalizedActivePrompt<'_>>,
         demonstrably_pre_prompt: bool,
-        unprovable_prompt_order: bool,
     ) -> MessageIdLookup {
-        let excluded_active_rpc = demonstrably_pre_prompt
-            .then(|| active.map(|a| a.rpc_id))
-            .flatten();
+        let is_excluded_rpc = |entry_rpc: Option<&RpcId>| -> bool {
+            if !demonstrably_pre_prompt {
+                return false;
+            }
+            if let Some(active_ctx) = active {
+                entry_rpc == Some(active_ctx.rpc_id)
+            } else {
+                entry_rpc.is_some_and(|rpc| self.timed_out_unsettled_prompts.contains(rpc))
+            }
+        };
 
         if let Some(req) = update_req {
-            // 1. Exact `(role, message_id, Some(req))` match.
+            // 1. Exact `(role, message_id, Some(req))` match (comparing both `hashed` and
+            //    `value`).
             if let Some(idx) = self.entries.iter().rposition(|entry| {
                 entry.committed
                     && entry.role == role
-                    && entry.message_id.as_deref() == Some(message_id)
-                    && entry.client_request_id.as_deref() == Some(req)
-                    && excluded_active_rpc
-                        .is_none_or(|rpc| entry.prompt_rpc_id.as_ref() != Some(rpc))
+                    && entry.message_id_ref() == Some(message_id)
+                    && entry.client_request_id_ref() == Some(req)
+                    && !is_excluded_rpc(entry.prompt_rpc_id.as_ref())
             }) {
                 return MessageIdLookup::Matched(idx);
             }
 
             // 2. Compatible untagged (`client_request_id == None`) entry for the same `(role,
-            //    message_id)` that is not strictly before `req`'s `User` slot and not owned by a
-            //    different prompt RPC.
-            let req_user_pos = self.entries.iter().rposition(|entry| {
-                entry.committed
-                    && entry.role == InteractiveTranscriptRole::User
-                    && entry.client_request_id.as_deref() == Some(req)
-            });
+            //    message_id)` that was NOT created/updated under `unprovable_prompt_order`, is
+            //    not strictly before `req`'s `User` slot (committed OR reserved/uncommitted), and
+            //    is not owned by a different prompt RPC.
+            //    For `User`, NEVER match an untagged entry when `req` already has a `User` slot
+            //    (committed or reserved/uncommitted).
             let active_rpc_for_req = active.filter(|a| a.request_id == req).map(|a| a.rpc_id);
+            let req_user_pos = self.entries.iter().rposition(|entry| {
+                entry.role == InteractiveTranscriptRole::User
+                    && (entry.client_request_id_ref() == Some(req)
+                        || active_rpc_for_req
+                            .is_some_and(|a_rpc| entry.prompt_rpc_id.as_ref() == Some(a_rpc)))
+            });
+            if role == InteractiveTranscriptRole::User && req_user_pos.is_some() {
+                return MessageIdLookup::NotFound;
+            }
             let mut untagged_matches = self.entries.iter().enumerate().filter(|(idx, entry)| {
                 if !entry.committed
+                    || entry.unprovable_order
                     || entry.role != role
-                    || entry.message_id.as_deref() != Some(message_id)
+                    || entry.message_id_ref() != Some(message_id)
                     || entry.client_request_id.is_some()
                 {
                     return false;
                 }
-                if excluded_active_rpc.is_some_and(|rpc| entry.prompt_rpc_id.as_ref() == Some(rpc))
-                {
+                if is_excluded_rpc(entry.prompt_rpc_id.as_ref()) {
                     return false;
                 }
                 if let Some(a_rpc) = active_rpc_for_req
@@ -1325,7 +1512,7 @@ impl TranscriptBuffer {
                     if *idx > u_pos
                         && self.entries[u_pos + 1..=*idx].iter().any(|between| {
                             between.role == InteractiveTranscriptRole::User
-                                && between.client_request_id.as_deref() != Some(req)
+                                && between.client_request_id_ref() != Some(req)
                         })
                     {
                         return false;
@@ -1342,7 +1529,8 @@ impl TranscriptBuffer {
             return MessageIdLookup::NotFound;
         }
 
-        // Untagged incoming delta (`update_req == None`).
+        // Untagged incoming delta (`update_req == None`): ALWAYS return `Ambiguous` when multiple
+        // `(role, message_id)` owners exist so Live and `Load` replay stay strictly identical.
         let candidates: Vec<usize> = self
             .entries
             .iter()
@@ -1350,9 +1538,8 @@ impl TranscriptBuffer {
             .filter_map(|(idx, entry)| {
                 (entry.committed
                     && entry.role == role
-                    && entry.message_id.as_deref() == Some(message_id)
-                    && excluded_active_rpc
-                        .is_none_or(|rpc| entry.prompt_rpc_id.as_ref() != Some(rpc)))
+                    && entry.message_id_ref() == Some(message_id)
+                    && !is_excluded_rpc(entry.prompt_rpc_id.as_ref()))
                 .then_some(idx)
             })
             .collect();
@@ -1360,36 +1547,19 @@ impl TranscriptBuffer {
         match candidates.as_slice() {
             [] => MessageIdLookup::NotFound,
             [only] => MessageIdLookup::Matched(*only),
-            _ => {
-                if let Some(active_ctx) = active
-                    && !demonstrably_pre_prompt
-                    && !unprovable_prompt_order
-                {
-                    let mut active_matches = candidates.iter().copied().filter(|&idx| {
-                        let entry = &self.entries[idx];
-                        entry.client_request_id.as_deref() == Some(active_ctx.request_id)
-                            || entry.prompt_rpc_id.as_ref() == Some(active_ctx.rpc_id)
-                    });
-                    if let Some(only_active) = active_matches.next()
-                        && active_matches.next().is_none()
-                    {
-                        return MessageIdLookup::Matched(only_active);
-                    }
-                }
-                MessageIdLookup::Ambiguous
-            }
+            _ => MessageIdLookup::Ambiguous,
         }
     }
 
     fn find_earlier_prompt_user_entry(
         &self,
-        request_id: &str,
+        request_id: BoundedMetadataIdRef<'_>,
         active: Option<NormalizedActivePrompt<'_>>,
     ) -> Option<usize> {
         self.entries.iter().rposition(|entry| {
             entry.committed
                 && entry.role == InteractiveTranscriptRole::User
-                && entry.client_request_id.as_deref() == Some(request_id)
+                && entry.client_request_id_ref() == Some(request_id)
                 && active.is_none_or(|a| entry.prompt_rpc_id.as_ref() != Some(a.rpc_id))
         })
     }
@@ -1406,6 +1576,18 @@ impl TranscriptBuffer {
             .iter()
             .position(|entry| entry.prompt_rpc_id.as_ref() == Some(rpc_id))
             .unwrap_or(self.entries.len())
+    }
+
+    fn find_timed_out_turn_start(&self) -> Option<usize> {
+        if self.timed_out_unsettled_prompts.is_empty() {
+            return None;
+        }
+        self.entries.iter().position(|entry| {
+            entry
+                .prompt_rpc_id
+                .as_ref()
+                .is_some_and(|rpc| self.timed_out_unsettled_prompts.contains(rpc))
+        })
     }
 
     fn disambiguate_entry_key(&mut self, base: String) -> String {
@@ -1429,14 +1611,18 @@ impl TranscriptBuffer {
     fn alloc_message_entry_key(
         &mut self,
         role: InteractiveTranscriptRole,
-        message_id: &str,
+        message_id: BoundedMetadataIdRef<'_>,
     ) -> String {
         let base = message_entry_key(role, message_id);
         self.disambiguate_entry_key(base)
     }
 
-    fn alloc_prompt_entry_key(&mut self, request_id: &str) -> String {
-        let base = format!("prompt:{request_id}");
+    fn alloc_prompt_entry_key(&mut self, request_id: BoundedMetadataIdRef<'_>) -> String {
+        let base = if request_id.hashed {
+            format!("prompt:hash:{}", request_id.value)
+        } else {
+            format!("prompt:{}", request_id.value)
+        };
         self.disambiguate_entry_key(base)
     }
 
@@ -1464,9 +1650,10 @@ impl TranscriptBuffer {
         streaming: bool,
         entry_key: String,
         turn_id: Option<String>,
-        message_id: Option<String>,
-        client_request_id: Option<String>,
+        message_id: Option<BoundedMetadataId>,
+        client_request_id: Option<BoundedMetadataId>,
         prompt_rpc_id: Option<RpcId>,
+        unprovable_order: bool,
     ) {
         let (clipped_slice, clipped_now) = clip_str_utf8(text, self.limits.max_entry_bytes);
         let content = clipped_slice.to_owned();
@@ -1485,6 +1672,7 @@ impl TranscriptBuffer {
             echo_state: None,
             prompt_rpc_id,
             clipped: clipped_now,
+            unprovable_order,
         };
         let meta_bytes = entry.metadata_bytes();
         self.entries.insert(insert_idx, entry);
@@ -1505,8 +1693,9 @@ impl TranscriptBuffer {
         &mut self,
         idx: usize,
         delta: &str,
-        client_request_id: Option<&str>,
+        client_request_id: Option<BoundedMetadataIdRef<'_>>,
         turn_id: Option<&str>,
+        unprovable_order: bool,
     ) -> bool {
         let old_truncated = self.truncated;
         let entry = &mut self.entries[idx];
@@ -1517,8 +1706,11 @@ impl TranscriptBuffer {
         if entry.client_request_id.is_none()
             && let Some(req) = client_request_id
         {
-            entry.client_request_id = Some(req.to_owned());
+            entry.client_request_id = Some(req.to_owned_id());
             changed = true;
+        }
+        if unprovable_order && entry.client_request_id.is_none() {
+            entry.unprovable_order = true;
         }
         if entry.turn_id.is_none()
             && let Some(tid) = turn_id
@@ -1624,16 +1816,13 @@ impl TranscriptBuffer {
             }
         }
         while self.committed_metadata_bytes > self.limits.max_total_metadata_bytes {
-            if self.committed_count > 1 || self.limits.max_total_metadata_bytes == 0 {
-                if !self.evict_oldest_committed() {
-                    break;
-                }
-                self.truncated = true;
-                changed = true;
-            } else {
+            if !self.evict_oldest_committed() {
                 break;
             }
+            self.truncated = true;
+            changed = true;
         }
+        debug_assert!(self.committed_metadata_bytes <= self.limits.max_total_metadata_bytes);
         debug_assert_eq!(
             self.committed_count,
             self.entries.iter().filter(|e| e.committed).count()
@@ -1662,18 +1851,24 @@ impl TranscriptBuffer {
     }
 }
 
-fn message_entry_key(role: InteractiveTranscriptRole, message_id: &str) -> String {
-    match role {
-        InteractiveTranscriptRole::User => format!("msg:user:{message_id}"),
-        InteractiveTranscriptRole::Assistant => format!("msg:assistant:{message_id}"),
+fn message_entry_key(
+    role: InteractiveTranscriptRole,
+    message_id: BoundedMetadataIdRef<'_>,
+) -> String {
+    match (role, message_id.hashed) {
+        (InteractiveTranscriptRole::User, false) => format!("msg:user:{}", message_id.value),
+        (InteractiveTranscriptRole::User, true) => format!("msg:user:hash:{}", message_id.value),
+        (InteractiveTranscriptRole::Assistant, false) => {
+            format!("msg:assistant:{}", message_id.value)
+        }
+        (InteractiveTranscriptRole::Assistant, true) => {
+            format!("msg:assistant:hash:{}", message_id.value)
+        }
     }
 }
 
-fn normalize_metadata_id(raw: &str) -> Cow<'_, str> {
-    if raw.len() <= MAX_TRANSCRIPT_METADATA_ID_BYTES {
-        return Cow::Borrowed(raw);
-    }
-    let digest = sha256(raw.as_bytes());
+fn hash_metadata_id(raw: &str) -> String {
+    let digest = Sha256::digest(raw.as_bytes());
     let mut out = String::with_capacity(7 + 64);
     out.push_str("sha256:");
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -1681,101 +1876,11 @@ fn normalize_metadata_id(raw: &str) -> Cow<'_, str> {
         out.push(HEX[(byte >> 4) as usize] as char);
         out.push(HEX[(byte & 0x0f) as usize] as char);
     }
-    Cow::Owned(out)
+    out
 }
 
-/// Zero-dependency FIPS 180-4 SHA-256 digest used strictly to bound oversized transcript metadata
-/// identifiers (`message_id`, `turn_id`, `client_request_id`) without prefix collisions.
-fn sha256(data: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-
-    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes(*chunk);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(h);
-    }
-
-    let mut state: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-
-    let (blocks, rem) = data.as_chunks::<64>();
-    for block in blocks {
-        compress(&mut state, block);
-    }
-
-    let mut tail = [0u8; 128];
-    tail[..rem.len()].copy_from_slice(rem);
-    tail[rem.len()] = 0x80;
-    let total_tail_len = if rem.len() < 56 { 64 } else { 128 };
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    tail[total_tail_len - 8..total_tail_len].copy_from_slice(&bit_len.to_be_bytes());
-
-    let first_tail: &[u8; 64] = tail[..64].try_into().expect("64-byte block");
-    compress(&mut state, first_tail);
-    if total_tail_len == 128 {
-        let second_tail: &[u8; 64] = tail[64..128].try_into().expect("64-byte block");
-        compress(&mut state, second_tail);
-    }
-
-    let mut out = [0u8; 32];
-    for (i, word) in state.iter().enumerate() {
-        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
+fn normalize_metadata_id(raw: &str) -> Cow<'_, str> {
+    NormalizedMetadataId::from_raw(raw).value
 }
 
 fn is_visible_text_content_type(content_type: Option<&str>) -> bool {
@@ -2521,20 +2626,22 @@ mod tests {
 
     #[test]
     fn sha256_vectors_and_oversized_metadata_id_normalization_avoid_prefix_collisions() {
-        let hex =
-            |bytes: [u8; 32]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+        let hex = |data: &[u8]| -> String {
+            Sha256::digest(data)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        };
         assert_eq!(
-            hex(sha256(b"")),
+            hex(b""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
         assert_eq!(
-            hex(sha256(b"abc")),
+            hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!(
-            hex(sha256(
-                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
-            )),
+            hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
 
@@ -2697,20 +2804,39 @@ mod tests {
             false,
         );
 
-        // Unambiguous untagged continuation during active `B` (`!unprovable_prompt_order`)
-        // appends cleanly to `B`'s `"M"` entry without touching `A`.
+        // Positive control: a single-owner unique `message_id` still appends untagged deltas
+        // cleanly to its owner without latching `Partial`.
         b.project_live_update(
-            &agent_chunk(Some("-more"), Some("M"), None),
+            &agent_chunk(Some("unique"), Some("M-unique"), Some("B")),
+            Some(jarvis_783_ctx(&rpc2, "B")),
+            false,
+            false,
+        );
+        b.project_live_update(
+            &agent_chunk(Some("-more"), Some("M-unique"), None),
+            Some(jarvis_783_ctx(&rpc2, "B")),
+            false,
+            false,
+        );
+        assert_eq!(
+            b.snapshot(test_binding()).availability,
+            InteractiveTranscriptAvailability::Available
+        );
+
+        // Ambiguous untagged continuation on reused `"M"` even while `B` is active MUST latch
+        // `Partial` and remain unassigned (`client_request_id: None`) to preserve Live/`Load`
+        // parity without touching `A` or `B`.
+        b.project_live_update(
+            &agent_chunk(Some("-ambig-active"), Some("M"), None),
             Some(jarvis_783_ctx(&rpc2, "B")),
             false,
             false,
         );
         b.finish_streaming_for_prompt(&rpc2);
 
-        // Ambiguous untagged delta while idle MUST latch `Partial` and MUST NOT splice into `A`
-        // or `B`.
+        // Ambiguous untagged delta while idle also stays unassigned and preserves `A` and `B`.
         b.project_live_update(
-            &agent_chunk(Some("ambig"), Some("M"), None),
+            &agent_chunk(Some("ambig-idle"), Some("M"), None),
             None,
             false,
             false,
@@ -2727,8 +2853,10 @@ mod tests {
                 ("A", Some("A")),
                 ("first", Some("A")),
                 ("B", Some("B")),
-                ("second-more", Some("B")),
-                ("ambig", None),
+                ("second", Some("B")),
+                ("unique-more", Some("B")),
+                ("-ambig-active", None),
+                ("ambig-idle", None),
             ]
         );
         let keys: std::collections::HashSet<&str> = s
@@ -2736,7 +2864,7 @@ mod tests {
             .iter()
             .filter_map(|e| e.entry_key.as_deref())
             .collect();
-        assert_eq!(keys.len(), 5);
+        assert_eq!(keys.len(), 7);
     }
 
     #[test]
@@ -2837,5 +2965,266 @@ mod tests {
         assert_eq!(st.entries[0].message_id.as_deref(), Some("U-T"));
         assert_eq!(st.entries[1].content, "split question");
         assert_eq!(st.entries[1].client_request_id, None);
+    }
+
+    #[test]
+    fn tiny_positive_metadata_budget_evicts_even_sole_entry_and_latches_truncated() {
+        let mut b = TranscriptBuffer::new(TranscriptLimits {
+            max_entries: 512,
+            max_entry_bytes: 64 * 1024,
+            max_total_bytes: 2 * 1024 * 1024,
+            max_total_metadata_bytes: 8,
+        });
+        b.project_replayed_update(&agent_chunk(Some("hello"), Some("msg-1"), Some("req-1")));
+        let s = b.snapshot(test_binding());
+        assert!(s.truncated);
+        assert!(
+            s.entries.is_empty(),
+            "sole entry exceeding tiny positive metadata budget 8 must be evicted: {s:?}"
+        );
+        assert_eq!(b.committed_metadata_bytes, 0);
+    }
+
+    #[test]
+    fn demonstrably_pre_prompt_after_local_timeout_does_not_fold_into_timed_out_prompt() {
+        let mut b = TranscriptBuffer::default();
+        let rpc = RpcId::Number(1);
+        b.reserve_local_prompt(rpc.clone(), "req-t".into(), "overflow prompt");
+        assert!(b.commit_local_prompt(&rpc));
+        b.mark_prompt_locally_timed_out(&rpc);
+
+        // Demonstrably pre-prompt user chunk whose text is a prefix of the timed-out prompt MUST
+        // NOT fold into the timed-out prompt; it must be placed strictly before it, unattributed.
+        b.project_live_update(
+            &user_chunk(Some("overflow"), Some("PRE-U"), None),
+            None,
+            true,
+            false,
+        );
+        let s = b.snapshot(test_binding());
+        assert_eq!(
+            s.entries
+                .iter()
+                .map(|e| (
+                    e.content.as_str(),
+                    e.client_request_id.as_deref(),
+                    e.message_id.as_deref(),
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("overflow", None, Some("PRE-U")),
+                ("overflow prompt", Some("req-t"), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn distinct_raw_and_hashed_request_and_message_ids_never_collide_in_live_or_load() {
+        let oversized_req = "r".repeat(400);
+        let literal_req = normalize_metadata_id(&oversized_req).into_owned();
+        assert_ne!(literal_req, oversized_req);
+
+        let oversized_mid = "m".repeat(400);
+        let literal_mid = normalize_metadata_id(&oversized_mid).into_owned();
+        assert_ne!(literal_mid, oversized_mid);
+
+        // Live: two prompts whose request IDs are oversized vs literal display label, sharing
+        // `message_id` `"M"`, must stay strictly separate and preserve coalescing per raw/hashed
+        // identity.
+        let mut live = TranscriptBuffer::default();
+        let rpc1 = RpcId::Number(1);
+        live.reserve_local_prompt(rpc1.clone(), oversized_req.clone(), "prompt-large");
+        assert!(live.commit_local_prompt(&rpc1));
+        live.project_live_update(
+            &agent_chunk(
+                Some("reply-large-1"),
+                Some(&oversized_mid),
+                Some(&oversized_req),
+            ),
+            Some(jarvis_783_ctx(&rpc1, &oversized_req)),
+            false,
+            false,
+        );
+        live.project_live_update(
+            &agent_chunk(Some("-2"), Some(&oversized_mid), Some(&oversized_req)),
+            Some(jarvis_783_ctx(&rpc1, &oversized_req)),
+            false,
+            false,
+        );
+        live.finish_streaming_for_prompt(&rpc1);
+
+        let rpc2 = RpcId::Number(2);
+        live.reserve_local_prompt(rpc2.clone(), literal_req.clone(), "prompt-literal");
+        assert!(live.commit_local_prompt(&rpc2));
+        live.project_live_update(
+            &agent_chunk(Some("reply-lit-1"), Some(&literal_mid), Some(&literal_req)),
+            Some(jarvis_783_ctx(&rpc2, &literal_req)),
+            false,
+            false,
+        );
+        live.project_live_update(
+            &agent_chunk(Some("-2"), Some(&literal_mid), Some(&literal_req)),
+            Some(jarvis_783_ctx(&rpc2, &literal_req)),
+            false,
+            false,
+        );
+        // Late tagged reply for the first (oversized) request must route to turn 1, NOT turn 2.
+        live.project_live_update(
+            &agent_chunk(Some("-late"), Some(&oversized_mid), Some(&oversized_req)),
+            Some(jarvis_783_ctx(&rpc2, &literal_req)),
+            false,
+            false,
+        );
+        live.finish_streaming_for_prompt(&rpc2);
+
+        let s = live.snapshot(test_binding());
+        assert_eq!(
+            s.entries
+                .iter()
+                .map(|e| e.content.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "prompt-large",
+                "reply-large-1-2-late",
+                "prompt-literal",
+                "reply-lit-1-2",
+            ]
+        );
+        let keys: std::collections::HashSet<&str> = s
+            .entries
+            .iter()
+            .filter_map(|e| e.entry_key.as_deref())
+            .collect();
+        assert_eq!(keys.len(), 4);
+    }
+
+    #[test]
+    fn jarvis_783r_ambiguous_active_and_load_parity() {
+        let mut b = TranscriptBuffer::default();
+        let mut load = TranscriptBuffer::default();
+        load.reset_for_open(SessionOpenKind::Load);
+        for (n, req, text) in [(1, "A", "first"), (2, "B", "second")] {
+            let rpc = RpcId::Number(n);
+            let ctx = Some(jarvis_783_ctx(&rpc, req));
+            b.reserve_local_prompt(rpc.clone(), req.into(), req);
+            assert!(b.commit_local_prompt(&rpc));
+            load.project_replayed_update(&user_chunk(Some(req), None, Some(req)));
+            let assistant = agent_chunk(Some(text), Some("M"), Some(req));
+            b.project_live_update(&assistant, ctx, false, false);
+            load.project_replayed_update(&assistant);
+            if n == 2 {
+                let delta = agent_chunk(Some("-unspecified"), Some("M"), None);
+                b.project_live_update(&delta, ctx, false, false);
+                load.project_replayed_update(&delta);
+            }
+            b.finish_streaming_for_prompt(&rpc);
+        }
+        let view = |t: &TranscriptBuffer| {
+            t.snapshot(test_binding())
+                .entries
+                .into_iter()
+                .map(|e| (e.content, e.client_request_id))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(view(&b), view(&load));
+        assert_eq!(
+            b.snapshot(test_binding()).availability,
+            InteractiveTranscriptAvailability::Partial
+        );
+        assert!(
+            !view(&b)
+                .iter()
+                .any(|(c, id)| c.contains("unspecified") && id.is_some())
+        );
+    }
+
+    #[test]
+    fn jarvis_783r_distinct_opaque_ids() {
+        let mut b = TranscriptBuffer::default();
+        let oversized = "m".repeat(400);
+        let display_label = normalize_metadata_id(&oversized).into_owned();
+        assert_ne!(display_label, oversized);
+        b.project_replayed_update(&agent_chunk(Some("large"), Some(&oversized), Some("A")));
+        b.project_replayed_update(&agent_chunk(
+            Some("literal"),
+            Some(&display_label),
+            Some("A"),
+        ));
+        let s = b.snapshot(test_binding());
+        assert_eq!(
+            s.entries
+                .iter()
+                .map(|e| e.content.as_str())
+                .collect::<Vec<_>>(),
+            ["large", "literal"]
+        );
+        assert_ne!(s.entries[0].entry_key, s.entries[1].entry_key);
+    }
+
+    #[test]
+    fn jarvis_783r_pre_b_unrelated_after_complete_echo() {
+        let mut b = TranscriptBuffer::default();
+        let rpc = RpcId::Number(1);
+        let rpc2 = RpcId::Number(2);
+        b.reserve_local_prompt(rpc.clone(), "A".into(), "hello");
+        b.commit_local_prompt(&rpc);
+        b.project_live_update(
+            &user_chunk(Some("hello"), Some("U"), Some("A")),
+            Some(jarvis_783_ctx(&rpc, "A")),
+            false,
+            false,
+        );
+        b.finish_streaming_for_prompt(&rpc);
+        b.mark_prompt_server_settled(&rpc);
+        b.reserve_local_prompt(rpc2.clone(), "B".into(), "next");
+        b.project_live_update(
+            &user_chunk(Some("other"), None, None),
+            Some(jarvis_783_ctx(&rpc2, "B")),
+            true,
+            false,
+        );
+        b.commit_local_prompt(&rpc2);
+        let s = b.snapshot(test_binding());
+        assert_eq!(s.entries[0].content, "hello");
+        assert!(
+            s.entries
+                .iter()
+                .any(|e| e.content == "other" && e.client_request_id.is_none())
+        );
+    }
+
+    #[test]
+    fn jarvis_783r_old_overflow_id_before_commit() {
+        let mut b = TranscriptBuffer::default();
+        let rpc = RpcId::Number(1);
+        b.reserve_local_prompt(rpc.clone(), "B".into(), "operator");
+        let ctx = Some(jarvis_783_ctx(&rpc, "B"));
+        b.project_live_update(
+            &user_chunk(Some("previous"), Some("U"), None),
+            ctx,
+            false,
+            true,
+        );
+        b.project_live_update(
+            &user_chunk(Some("operator"), Some("U"), Some("B")),
+            ctx,
+            false,
+            true,
+        );
+        b.commit_local_prompt(&rpc);
+        let s = b.snapshot(test_binding());
+        assert_eq!(
+            s.entries
+                .iter()
+                .filter(|e| e.client_request_id.as_deref() == Some("B"))
+                .map(|e| e.content.as_str())
+                .collect::<Vec<_>>(),
+            ["operator"]
+        );
+        assert!(
+            s.entries
+                .iter()
+                .any(|e| e.content == "previous" && e.client_request_id.is_none())
+        );
     }
 }

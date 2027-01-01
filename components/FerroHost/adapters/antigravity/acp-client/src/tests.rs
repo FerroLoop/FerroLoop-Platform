@@ -23394,3 +23394,107 @@ fn jarvis_783_unattributed_old_user_on_cap() {
                 && e.client_request_id.as_deref() == Some("req-ov-partial"))
     );
 }
+
+#[test]
+fn jarvis_783r_unattributed_old_user_on_cap_and_timeout() {
+    use crate::session::test_hooks::arm_reader_before_wait_readable_gate;
+    use std::sync::mpsc::channel;
+    let (send_warmup_tx, send_warmup_rx) = channel();
+    let (send_backlog_tx, send_backlog_rx) = channel();
+    let (backlog_sent_tx, backlog_sent_rx) = channel();
+    let (handled_tx, handled_rx) = channel();
+    let (finish_tx, finish_rx) = channel();
+
+    let (mut transport_ov, server_ov) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        send_warmup_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({ "sessionUpdate": "usage_update", "used": 1, "size": 1000 }),
+            None,
+        );
+
+        send_backlog_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({ "sessionUpdate": "usage_update", "used": 1234, "size": 1000000 }),
+            None,
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "user_message_chunk",
+                "messageId": "OVERFLOW-CHUNK",
+                "content": { "type": "text", "text": "overflow" }
+            }),
+            None,
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "user_message_chunk",
+                "messageId": "OVERFLOW-CHUNK",
+                "content": { "type": "text", "text": "-old" }
+            }),
+            None,
+        );
+        backlog_sent_tx.send(()).unwrap();
+
+        let p = s.expect_method("session/prompt");
+        finish_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_result(&p["id"], json!({ "stopReason": "end_turn" }));
+        assert!(s.read_frame().is_none());
+    });
+    transport_ov.set_epoch_limits_for_test(64, 4096);
+    transport_ov.notify_after_handled_frames(7, handled_tx);
+
+    let session_ov = AcpSession::launch_with_transport(
+        launch_cfg(),
+        binding_seed(),
+        transport_ov,
+        None,
+        TIMEOUT,
+    )
+    .unwrap();
+    let binding_ov = session_ov.binding().clone();
+    let wait_gate = arm_reader_before_wait_readable_gate(session_ov.conn.conn_id, 3);
+    send_warmup_tx.send(()).unwrap();
+    assert!(wait_gate.wait_until_paused(TIMEOUT));
+
+    send_backlog_tx.send(()).unwrap();
+    backlog_sent_rx.recv_timeout(TIMEOUT).unwrap();
+
+    let h = session_ov
+        .start_turn(
+            TurnRequest::new(&binding_ov, "req-ov-partial").unwrap(),
+            "overflow prompt",
+        )
+        .unwrap();
+    assert!(
+        session_ov
+            .wait_for_turn(&h, Duration::ZERO)
+            .is_outcome_unknown()
+    );
+    wait_gate.release();
+    finish_tx.send(()).unwrap();
+    handled_rx.recv_timeout(TIMEOUT).unwrap();
+
+    let snap_ov = session_ov.transcript_snapshot();
+    drop(session_ov);
+    server_ov.join();
+    assert!(
+        snap_ov
+            .entries
+            .iter()
+            .any(|e| e.content == "overflow prompt"
+                && e.client_request_id.as_deref() == Some("req-ov-partial")
+                && e.message_id.as_deref() != Some("OVERFLOW-CHUNK")),
+        "{snap_ov:?}"
+    );
+    assert_eq!(
+        snap_ov.availability,
+        InteractiveTranscriptAvailability::Partial
+    );
+}

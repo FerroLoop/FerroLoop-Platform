@@ -924,6 +924,11 @@ pub(crate) struct SessionState {
     pub(crate) timed_out_prompt_rpcs: HashSet<RpcId>,
     pub(crate) confirmed_prompt_rpc: Option<RpcId>,
     pub(crate) active_prompt_attribution_cut: Option<ActivePromptAttributionCut>,
+    /// Strictly display-only copy of locally timed-out prompt attribution cuts, retained until
+    /// server settlement (`Response` / `ErrorResponse`) or session reset/EOF so unread pre-prompt
+    /// or drain-cap-overflow notifications arriving after `wait_for_turn_until` timeout remain
+    /// quarantined for `TranscriptBuffer` without ever feeding back into tracker/readiness/fences.
+    pub(crate) timed_out_transcript_attribution_cuts: VecDeque<Arc<ActivePromptAttributionCut>>,
     pub(crate) used_prompt_request_ids: HashSet<String>,
     last_prompt_request_id: Option<String>,
     pub(crate) tracked_permissions: Vec<TrackedPermission>,
@@ -993,6 +998,7 @@ impl SessionState {
             timed_out_prompt_rpcs: HashSet::new(),
             confirmed_prompt_rpc: None,
             active_prompt_attribution_cut: None,
+            timed_out_transcript_attribution_cuts: VecDeque::new(),
             used_prompt_request_ids: HashSet::new(),
             last_prompt_request_id: None,
             tracked_permissions: Vec::new(),
@@ -1181,6 +1187,21 @@ impl SessionState {
             self.completed_prompt_order.push_back(rpc_id.clone());
         }
         self.completed_prompts.insert(rpc_id, completion);
+    }
+
+    fn record_timed_out_transcript_attribution_cut(&mut self, cut: ActivePromptAttributionCut) {
+        self.timed_out_transcript_attribution_cuts
+            .retain(|existing| existing.rpc_id != cut.rpc_id);
+        while self.timed_out_transcript_attribution_cuts.len() >= MAX_COMPLETED_PROMPTS {
+            self.timed_out_transcript_attribution_cuts.pop_front();
+        }
+        self.timed_out_transcript_attribution_cuts
+            .push_back(Arc::new(cut));
+    }
+
+    fn clear_timed_out_transcript_attribution_cut(&mut self, rpc_id: &RpcId) {
+        self.timed_out_transcript_attribution_cuts
+            .retain(|cut| cut.rpc_id != *rpc_id);
     }
 
     fn record_rejected_permission_id(&mut self, request_id: &str) {
@@ -2134,6 +2155,7 @@ impl RawConnection {
         let mut tracker = AcpTurnTracker::new(session_id.clone());
         guard.last_context_usage = None;
         guard.clear_turn_usage();
+        guard.timed_out_transcript_attribution_cuts.clear();
         guard.transcript.reset_for_open(open_kind);
         if let Some(updates) = replayed {
             tracker.seed_from_replay(updates);
@@ -2265,6 +2287,7 @@ impl RawConnection {
             guard.reader_closed = true;
             guard.confirmed_prompt_rpc = None;
             guard.active_prompt_attribution_cut = None;
+            guard.timed_out_transcript_attribution_cuts.clear();
             cvar.notify_all();
         }
         self.shutdown_complete.store(true, Ordering::Release);
@@ -3324,6 +3347,7 @@ fn reader_loop_blocking(
                 guard.reader_closed = true;
                 guard.confirmed_prompt_rpc = None;
                 guard.active_prompt_attribution_cut = None;
+                guard.timed_out_transcript_attribution_cuts.clear();
                 cvar.notify_all();
                 return;
             }
@@ -3344,6 +3368,7 @@ fn mark_reader_closed(lock: &Mutex<SessionState>, cvar: &Condvar, error: Option<
     guard.reader_closed = true;
     guard.confirmed_prompt_rpc = None;
     guard.active_prompt_attribution_cut = None;
+    guard.timed_out_transcript_attribution_cuts.clear();
     guard.transcript.finish_all_streaming();
     if guard.reader_error.is_none() {
         guard.reader_error = error.clone();
@@ -3736,6 +3761,18 @@ fn is_params_relevant_to_bound_session(state: &SessionState, params: &Value) -> 
     true
 }
 
+fn eval_prompt_attribution_cut(cut: &ActivePromptAttributionCut, prompt_seq: u64) -> (bool, bool) {
+    // Load `cut_seq` with Acquire FIRST; only read `unprovable_receive_order` when `cut_seq > 0`
+    // and `prompt_seq >= cut_seq` (which happens-after `cut_before_prompt_terminator` stored
+    // `unprovable_receive_order` before `cut_seq`).
+    let cut_seq = cut.cut_seq.load(Ordering::Acquire);
+    if cut_seq == 0 || prompt_seq < cut_seq {
+        (true, false)
+    } else {
+        (false, cut.unprovable_receive_order.load(Ordering::Acquire))
+    }
+}
+
 fn handle_incoming_message(
     state: &mut SessionState,
     msg: IncomingMessage,
@@ -3791,6 +3828,7 @@ fn handle_incoming_message(
                         state.transcript.commit_local_prompt(&id);
                         state.transcript.finish_streaming_for_prompt(&id);
                         state.transcript.mark_prompt_server_settled(&id);
+                        state.clear_timed_out_transcript_attribution_cut(&id);
                         if cancelled {
                             state.retain_uncertain_s5_permissions_on_cancel(
                                 &id,
@@ -3825,6 +3863,7 @@ fn handle_incoming_message(
                         }
                         state.transcript.finish_streaming_for_prompt(&id);
                         state.transcript.mark_prompt_server_settled(&id);
+                        state.clear_timed_out_transcript_attribution_cut(&id);
                         state.retire_unanswered_permissions_for_prompt(&id);
                         state.in_flight_permissions.retain(|_, inf| {
                             inf.confirmed || inf.prompt_rpc_id.as_ref() != Some(&id)
@@ -3856,6 +3895,7 @@ fn handle_incoming_message(
                 }
                 state.transcript.finish_streaming_for_prompt(&id);
                 state.transcript.mark_prompt_server_settled(&id);
+                state.clear_timed_out_transcript_attribution_cut(&id);
                 state.record_server_settled_prompt(id.clone(), received_at_publish_seq);
                 match decode_prompt_result(&result) {
                     Ok(prompt_result) => {
@@ -3931,6 +3971,7 @@ fn handle_incoming_message(
                     state.transcript.drop_rejected_local_prompt(&id);
                     state.transcript.finish_streaming_for_prompt(&id);
                     state.transcript.mark_prompt_server_settled(&id);
+                    state.clear_timed_out_transcript_attribution_cut(&id);
                     state.record_completed_prompt(
                         id,
                         PromptCompletion::Rejected {
@@ -3949,6 +3990,7 @@ fn handle_incoming_message(
                     }
                     state.transcript.finish_streaming_for_prompt(&id);
                     state.transcript.mark_prompt_server_settled(&id);
+                    state.clear_timed_out_transcript_attribution_cut(&id);
                     state.record_completed_prompt(
                         id,
                         PromptCompletion::OutcomeUnknown {
@@ -3978,6 +4020,7 @@ fn handle_incoming_message(
                 }
                 state.transcript.finish_streaming_for_prompt(&id);
                 state.transcript.mark_prompt_server_settled(&id);
+                state.clear_timed_out_transcript_attribution_cut(&id);
                 state.record_server_settled_prompt(id.clone(), received_at_publish_seq);
                 state.retire_unanswered_permissions_for_prompt(&id);
                 state
@@ -4022,17 +4065,7 @@ fn handle_incoming_message(
                                 .filter(|cut| cut.rpc_id == active.rpc_id)
                         })
                         .map_or((false, false), |cut| {
-                            // Load `cut_seq` with Acquire FIRST; only read
-                            // `unprovable_receive_order` when `cut_seq > 0` and
-                            // `received_at_epoch.prompt_seq >= cut_seq` (which happens-after
-                            // `cut_before_prompt_terminator` stored `unprovable_receive_order`
-                            // before `cut_seq`).
-                            let cut_seq = cut.cut_seq.load(Ordering::Acquire);
-                            if cut_seq == 0 || received_at_epoch.prompt_seq < cut_seq {
-                                (true, false)
-                            } else {
-                                (false, cut.unprovable_receive_order.load(Ordering::Acquire))
-                            }
+                            eval_prompt_attribution_cut(cut, received_at_epoch.prompt_seq)
                         });
                     let allow_untagged_active_attribution =
                         !demonstrably_pre_prompt && !unprovable_prompt_order;
@@ -4074,11 +4107,20 @@ fn handle_incoming_message(
                                 request_id: active.request_id.as_str(),
                                 observed_turn_id: active.observed_turn_id.as_deref(),
                             });
+                    let (transcript_demonstrably_pre_prompt, transcript_unprovable_prompt_order) =
+                        if active_ctx.is_some() {
+                            (demonstrably_pre_prompt, unprovable_prompt_order)
+                        } else if let Some(cut) = state.timed_out_transcript_attribution_cuts.back()
+                        {
+                            eval_prompt_attribution_cut(cut, received_at_epoch.prompt_seq)
+                        } else {
+                            (false, false)
+                        };
                     state.transcript.project_live_update(
                         &update,
                         active_ctx,
-                        demonstrably_pre_prompt,
-                        unprovable_prompt_order,
+                        transcript_demonstrably_pre_prompt,
+                        transcript_unprovable_prompt_order,
                     );
 
                     match &update.kind {
@@ -5493,6 +5535,7 @@ impl AcpSession {
                 {
                     guard.active_prompt_attribution_cut = None;
                 }
+                guard.timed_out_transcript_attribution_cuts.clear();
                 guard.active_prompt_saw_evidence = false;
                 guard.transcript.finish_all_streaming();
                 if let Some(tracker) = guard.tracker.as_mut() {
@@ -5520,12 +5563,11 @@ impl AcpSession {
                 if guard.confirmed_prompt_rpc.as_ref() == Some(&handle.rpc_id) {
                     guard.confirmed_prompt_rpc = None;
                 }
-                if guard
+                if let Some(cut) = guard
                     .active_prompt_attribution_cut
-                    .as_ref()
-                    .is_some_and(|cut| cut.rpc_id == handle.rpc_id)
+                    .take_if(|cut| cut.rpc_id == handle.rpc_id)
                 {
-                    guard.active_prompt_attribution_cut = None;
+                    guard.record_timed_out_transcript_attribution_cut(cut);
                 }
                 guard.timed_out_prompt_rpcs.insert(handle.rpc_id.clone());
                 guard.active_prompt_saw_evidence = false;
