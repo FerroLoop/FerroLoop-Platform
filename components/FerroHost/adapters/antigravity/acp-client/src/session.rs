@@ -1733,11 +1733,13 @@ impl RawConnection {
         let initial_state = SessionState::new();
         #[cfg(test)]
         if let Some((max_entries, max_entry_bytes, max_total_bytes)) = test_transcript_limits {
-            initial_state.transcript.set_limits(TranscriptLimits {
-                max_entries,
-                max_entry_bytes,
-                max_total_bytes,
-            });
+            initial_state
+                .transcript
+                .set_limits(TranscriptLimits::with_content_limits(
+                    max_entries,
+                    max_entry_bytes,
+                    max_total_bytes,
+                ));
         }
         let state = Arc::new((Mutex::new(initial_state), Condvar::new()));
         let reader_state = Arc::clone(&state);
@@ -3788,6 +3790,7 @@ fn handle_incoming_message(
                         }
                         state.transcript.commit_local_prompt(&id);
                         state.transcript.finish_streaming_for_prompt(&id);
+                        state.transcript.mark_prompt_server_settled(&id);
                         if cancelled {
                             state.retain_uncertain_s5_permissions_on_cancel(
                                 &id,
@@ -3821,6 +3824,7 @@ fn handle_incoming_message(
                             );
                         }
                         state.transcript.finish_streaming_for_prompt(&id);
+                        state.transcript.mark_prompt_server_settled(&id);
                         state.retire_unanswered_permissions_for_prompt(&id);
                         state.in_flight_permissions.retain(|_, inf| {
                             inf.confirmed || inf.prompt_rpc_id.as_ref() != Some(&id)
@@ -3851,6 +3855,7 @@ fn handle_incoming_message(
                     state.active_prompt_attribution_cut = None;
                 }
                 state.transcript.finish_streaming_for_prompt(&id);
+                state.transcript.mark_prompt_server_settled(&id);
                 state.record_server_settled_prompt(id.clone(), received_at_publish_seq);
                 match decode_prompt_result(&result) {
                     Ok(prompt_result) => {
@@ -3925,6 +3930,7 @@ fn handle_incoming_message(
                     }
                     state.transcript.drop_rejected_local_prompt(&id);
                     state.transcript.finish_streaming_for_prompt(&id);
+                    state.transcript.mark_prompt_server_settled(&id);
                     state.record_completed_prompt(
                         id,
                         PromptCompletion::Rejected {
@@ -3942,6 +3948,7 @@ fn handle_incoming_message(
                         );
                     }
                     state.transcript.finish_streaming_for_prompt(&id);
+                    state.transcript.mark_prompt_server_settled(&id);
                     state.record_completed_prompt(
                         id,
                         PromptCompletion::OutcomeUnknown {
@@ -3970,6 +3977,7 @@ fn handle_incoming_message(
                     state.active_prompt_attribution_cut = None;
                 }
                 state.transcript.finish_streaming_for_prompt(&id);
+                state.transcript.mark_prompt_server_settled(&id);
                 state.record_server_settled_prompt(id.clone(), received_at_publish_seq);
                 state.retire_unanswered_permissions_for_prompt(&id);
                 state
@@ -5522,6 +5530,9 @@ impl AcpSession {
                 guard.timed_out_prompt_rpcs.insert(handle.rpc_id.clone());
                 guard.active_prompt_saw_evidence = false;
                 guard.transcript.finish_streaming_for_prompt(&handle.rpc_id);
+                guard
+                    .transcript
+                    .mark_prompt_locally_timed_out(&handle.rpc_id);
                 if let Some(tracker) = guard.tracker.as_mut() {
                     let _ = tracker.on_transport_uncertainty(
                         handle.request_id.clone(),

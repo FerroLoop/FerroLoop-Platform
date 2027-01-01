@@ -23243,3 +23243,154 @@ fn transcript_visible_assistant_text_never_clears_outcome_unknown_or_s5_permissi
     drop(sess_s5);
     s_s5.join();
 }
+
+#[test]
+fn jarvis_783_timeout_then_untagged_echo() {
+    let (go_tx, go_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let (mut t, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let p = s.expect_method("session/prompt");
+        go_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"the question"}}),
+            None,
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"the answer"}}),
+            None,
+        );
+        s.send_result(&p["id"], json!({"stopReason":"end_turn"}));
+        assert!(s.read_frame().is_none());
+    });
+    t.notify_after_handled_frames(5, done_tx);
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), t, None, TIMEOUT).unwrap();
+    let h = session
+        .start_turn(
+            TurnRequest::new(session.binding(), "req-late").unwrap(),
+            "the question",
+        )
+        .unwrap();
+    assert!(
+        session
+            .wait_for_turn(&h, Duration::ZERO)
+            .is_outcome_unknown()
+    );
+    go_tx.send(()).unwrap();
+    done_rx.recv_timeout(TIMEOUT).unwrap();
+    let snap = session.transcript_snapshot();
+    let readiness = session.observe(session.binding(), TIMEOUT);
+    drop(session);
+    server.join();
+    assert_eq!(readiness, Ok(AdapterReadiness::Busy));
+    assert_eq!(
+        snap.entries
+            .iter()
+            .map(|e| e.content.as_str())
+            .collect::<Vec<_>>(),
+        ["the question", "the answer"]
+    );
+}
+
+#[test]
+fn jarvis_783_unattributed_old_user_on_cap() {
+    use crate::session::test_hooks::arm_reader_before_wait_readable_gate;
+    use std::sync::mpsc::channel;
+    let (send_warmup_tx, send_warmup_rx) = channel();
+    let (send_backlog_tx, send_backlog_rx) = channel();
+    let (backlog_sent_tx, backlog_sent_rx) = channel();
+    let (handled_tx, handled_rx) = channel();
+    let (finish_tx, finish_rx) = channel();
+
+    let (mut transport_ov, server_ov) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        send_warmup_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({ "sessionUpdate": "usage_update", "used": 1, "size": 1000 }),
+            None,
+        );
+
+        send_backlog_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({ "sessionUpdate": "usage_update", "used": 1234, "size": 1000000 }),
+            None,
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "user_message_chunk",
+                "messageId": "OVERFLOW-CHUNK",
+                "content": { "type": "text", "text": "beyond drain cap" }
+            }),
+            None,
+        );
+        backlog_sent_tx.send(()).unwrap();
+
+        let p = s.expect_method("session/prompt");
+        finish_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_result(&p["id"], json!({ "stopReason": "end_turn" }));
+        assert!(s.read_frame().is_none());
+    });
+    transport_ov.set_epoch_limits_for_test(64, 4096);
+    transport_ov.notify_after_handled_frames(5, handled_tx);
+
+    let session_ov = AcpSession::launch_with_transport(
+        launch_cfg(),
+        binding_seed(),
+        transport_ov,
+        None,
+        TIMEOUT,
+    )
+    .unwrap();
+    let binding_ov = session_ov.binding().clone();
+    let wait_gate = arm_reader_before_wait_readable_gate(session_ov.conn.conn_id, 3);
+    send_warmup_tx.send(()).unwrap();
+    assert!(wait_gate.wait_until_paused(TIMEOUT));
+
+    send_backlog_tx.send(()).unwrap();
+    backlog_sent_rx.recv_timeout(TIMEOUT).unwrap();
+
+    let h = session_ov
+        .start_turn(
+            TurnRequest::new(&binding_ov, "req-ov-partial").unwrap(),
+            "overflow prompt",
+        )
+        .unwrap();
+    wait_gate.release();
+    handled_rx.recv_timeout(TIMEOUT).unwrap();
+
+    let snap_ov = session_ov.transcript_snapshot();
+    assert_eq!(
+        snap_ov.availability,
+        InteractiveTranscriptAvailability::Partial,
+        "overflowed pre-LF drain cap must honestly report Partial availability"
+    );
+
+    finish_tx.send(()).unwrap();
+    assert!(session_ov.wait_for_turn(&h, TIMEOUT).is_accepted());
+    drop(session_ov);
+    server_ov.join();
+    assert!(
+        snap_ov
+            .entries
+            .iter()
+            .any(|e| e.content == "overflow prompt"),
+        "{:?}",
+        snap_ov
+    );
+    assert!(
+        !snap_ov
+            .entries
+            .iter()
+            .any(|e| e.content == "beyond drain cap"
+                && e.client_request_id.as_deref() == Some("req-ov-partial"))
+    );
+}
