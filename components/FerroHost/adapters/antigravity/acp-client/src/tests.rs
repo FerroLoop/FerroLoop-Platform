@@ -10957,7 +10957,8 @@ mod acp_receive_ordering_3b_tests {
 
     use ferrohost_antigravity_acp_protocol::{AcpProtocolError, MAX_FRAME_BYTES, RpcId};
     use ferrohost_contracts::interactive::{
-        PendingPermission, PermissionDecision, PermissionResponder, SessionObserver, TurnRequest,
+        PendingPermission, PermissionDecision, PermissionRespondResult, PermissionResponder,
+        PermissionWriteDisposition, SessionObserver, TurnRequest,
     };
     use ferrohost_contracts::{AdapterReadiness, TurnDeliveryOutcome};
     use serde_json::json;
@@ -15630,6 +15631,655 @@ mod acp_receive_ordering_3b_tests {
                 "split pre-LF tool_call_update (buffered={prefix_already_buffered_by_reader}) must fail closed, got {outcome:?}"
             );
         }
+    }
+
+    #[test]
+    fn permission_write_disposition_preflight_rejected_is_proved_zero_bytes_written() {
+        let (transport, server) = spawn_fake_server(|s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+            let _p = s.expect_method("session/prompt");
+            s.send_permission_request(
+                json!("P-preflight"),
+                TEST_SESSION_ID,
+                "T-preflight",
+                standard_permission_options(),
+            );
+            while s.read_frame().is_some() {}
+        });
+
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+        let _h = session
+            .start_turn(
+                TurnRequest::new(session.binding(), "R-preflight").unwrap(),
+                "preflight",
+            )
+            .unwrap();
+        let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+
+        // (a) Zero timeout -> pre-flight Rejected + ProvedZeroBytesWritten.
+        let resp_zero_timeout = PendingPermission::new(req.clone())
+            .unwrap()
+            .decide(&req, PermissionDecision::AllowOnce)
+            .unwrap();
+        let zero_timeout_res = session.respond_with_disposition(resp_zero_timeout, Duration::ZERO);
+        assert!(zero_timeout_res.outcome.is_rejected());
+        assert_eq!(
+            zero_timeout_res.write_disposition,
+            PermissionWriteDisposition::ProvedZeroBytesWritten
+        );
+
+        // (b) Binding mismatch -> pre-flight Rejected + ProvedZeroBytesWritten.
+        let mut bad_binding_req = req.clone();
+        bad_binding_req.binding.generation += 1;
+        let resp_bad_binding = PendingPermission::new(bad_binding_req.clone())
+            .unwrap()
+            .decide(&bad_binding_req, PermissionDecision::Deny)
+            .unwrap();
+        let bad_binding_res = session.respond_with_disposition(resp_bad_binding, TIMEOUT);
+        assert!(bad_binding_res.outcome.is_rejected());
+        assert_eq!(
+            bad_binding_res.write_disposition,
+            PermissionWriteDisposition::ProvedZeroBytesWritten
+        );
+
+        // (c) Unknown/stale request_id -> pre-flight Rejected + ProvedZeroBytesWritten.
+        let mut stale_req = req.clone();
+        stale_req.request_id = "P-unknown".to_owned();
+        let resp_stale = PendingPermission::new(stale_req.clone())
+            .unwrap()
+            .decide(&stale_req, PermissionDecision::AllowOnce)
+            .unwrap();
+        let stale_res = session.respond_with_disposition(resp_stale, TIMEOUT);
+        assert!(stale_res.outcome.is_rejected());
+        assert_eq!(
+            stale_res.write_disposition,
+            PermissionWriteDisposition::ProvedZeroBytesWritten
+        );
+
+        let rec = server.recorder.clone();
+        drop(session);
+        server.join();
+        assert_eq!(
+            rec.permission_responses().len(),
+            0,
+            "pre-flight rejections must write zero permission replies"
+        );
+    }
+
+    #[test]
+    fn permission_write_disposition_zero_byte_write_failure_is_proved_zero_bytes_written() {
+        let (mut transport, server) = spawn_fake_server(|s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+            let p = s.expect_method("session/prompt");
+            s.send_permission_request(
+                json!("P-zero-disp"),
+                TEST_SESSION_ID,
+                "T-zero-disp",
+                standard_permission_options(),
+            );
+            let reply = s.read_frame().expect("retry permission reply");
+            assert_eq!(reply["id"], json!("P-zero-disp"));
+            assert_eq!(reply["result"]["outcome"]["optionId"], "opt-allow-once");
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "T-zero-disp",
+                    "status": "completed"
+                }),
+                None,
+            );
+            s.send_result(&p["id"], json!({ "stopReason": "end_turn" }));
+            while s.read_frame().is_some() {}
+        });
+        transport.writer = Box::new(super::ZeroByteFailOnceWrite {
+            inner: transport.writer,
+            needle: "opt-allow-once",
+            failed_once: false,
+        });
+
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+        let h = session
+            .start_turn(
+                TurnRequest::new(session.binding(), "R-zero-disp").unwrap(),
+                "zero byte disposition",
+            )
+            .unwrap();
+        let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+        let first_resp = PendingPermission::new(req.clone())
+            .unwrap()
+            .decide(&req, PermissionDecision::AllowOnce)
+            .unwrap();
+
+        let first_res = session.respond_with_disposition(first_resp, TIMEOUT);
+        assert!(
+            first_res.outcome.is_outcome_unknown(),
+            "zero-byte write error must return OutcomeUnknown, got {first_res:?}"
+        );
+        assert_eq!(
+            first_res.write_disposition,
+            PermissionWriteDisposition::ProvedZeroBytesWritten
+        );
+        assert_eq!(
+            session.conn.permission_publish_seq.load(Ordering::Acquire),
+            0
+        );
+        assert_eq!(server.recorder.permission_responses().len(), 0);
+        assert_eq!(session.pending_permissions(), vec![req.clone()]);
+
+        // Retry writes cleanly and returns Accepted + WrittenOrUnknown.
+        let retry_resp = PendingPermission::new(req.clone())
+            .unwrap()
+            .decide(&req, PermissionDecision::AllowOnce)
+            .unwrap();
+        let retry_res = session.respond_with_disposition(retry_resp, TIMEOUT);
+        assert_eq!(
+            retry_res,
+            PermissionRespondResult {
+                outcome: TurnDeliveryOutcome::Accepted {
+                    turn_id: Some("R-zero-disp".to_owned()),
+                },
+                write_disposition: PermissionWriteDisposition::WrittenOrUnknown,
+            }
+        );
+        assert!(session.wait_for_turn(&h, TIMEOUT).is_accepted());
+
+        let rec = server.recorder.clone();
+        drop(session);
+        server.join();
+        assert_eq!(rec.permission_responses().len(), 1);
+    }
+
+    #[test]
+    fn permission_write_disposition_partial_and_flush_failures_are_written_or_unknown() {
+        // (a) Partial-byte write failure (!published_seq, partial_bytes_written == true) -> WrittenOrUnknown.
+        {
+            struct PartialFailPermissionWriter {
+                inner: Box<dyn io::Write + Send>,
+                failed: bool,
+            }
+            impl io::Write for PartialFailPermissionWriter {
+                fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                    if self.failed {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "simulated partial permission write failure",
+                        ));
+                    }
+                    if String::from_utf8_lossy(buf).contains("optionId") && buf.len() > 8 {
+                        self.failed = true;
+                        return self.inner.write(&buf[..8]);
+                    }
+                    self.inner.write(buf)
+                }
+                fn flush(&mut self) -> io::Result<()> {
+                    self.inner.flush()
+                }
+            }
+
+            let (c2s_reader, c2s_writer) = crate::fake_server::pipe_pair();
+            let (s2c_reader, s2c_waiter, mut s2c_writer) = pipe_pair_with_waiter();
+            let control = Arc::new(FakeProcessControl::new());
+            let server_thread = thread::spawn(move || {
+                use std::io::{BufReader, Read, Write};
+                let mut reader = BufReader::new(c2s_reader);
+                let send = |w: &mut crate::fake_server::PipeWriter, val: &serde_json::Value| {
+                    let mut line = val.to_string();
+                    line.push('\n');
+                    let _ = w.write_all(line.as_bytes());
+                    let _ = w.flush();
+                };
+                let read = |r: &mut BufReader<PipeReader>| -> serde_json::Value {
+                    let line = crate::process::read_acp_frame_line(r).unwrap().unwrap();
+                    serde_json::from_str(&line).unwrap()
+                };
+                let init = read(&mut reader);
+                send(
+                    &mut s2c_writer,
+                    &json!({ "jsonrpc": "2.0", "id": init["id"], "result": standard_initialize_result() }),
+                );
+                let new_req = read(&mut reader);
+                send(
+                    &mut s2c_writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": new_req["id"],
+                        "result": { "sessionId": TEST_SESSION_ID, "configOptions": carbon_config_options() }
+                    }),
+                );
+                let _p = read(&mut reader);
+                send(
+                    &mut s2c_writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": "P-partial",
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": TEST_SESSION_ID,
+                            "toolCall": { "toolCallId": "T-partial", "title": "Run", "kind": "execute", "status": "pending" },
+                            "options": standard_permission_options(),
+                        }
+                    }),
+                );
+                let mut sink = [0u8; 256];
+                while let Ok(n) = reader.read(&mut sink) {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            });
+
+            let transport = AcpTransport::new_nonblocking(
+                Box::new(s2c_reader),
+                s2c_waiter,
+                Box::new(PartialFailPermissionWriter {
+                    inner: Box::new(c2s_writer),
+                    failed: false,
+                }),
+                Arc::clone(&control) as Arc<dyn AcpProcessControl>,
+            );
+            let session = AcpSession::launch_with_transport(
+                launch_cfg(),
+                binding_seed(),
+                transport,
+                None,
+                TIMEOUT,
+            )
+            .unwrap();
+            let _h = session
+                .start_turn(
+                    TurnRequest::new(session.binding(), "R-partial").unwrap(),
+                    "partial",
+                )
+                .unwrap();
+            let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+            let resp = PendingPermission::new(req.clone())
+                .unwrap()
+                .decide(&req, PermissionDecision::AllowOnce)
+                .unwrap();
+
+            let res = session.respond_with_disposition(resp, TIMEOUT);
+            assert!(res.outcome.is_outcome_unknown(), "got {res:?}");
+            assert_eq!(
+                res.write_disposition,
+                PermissionWriteDisposition::WrittenOrUnknown
+            );
+            assert!(control.was_shutdown());
+            assert_eq!(
+                session.conn.permission_publish_seq.load(Ordering::Acquire),
+                0
+            );
+            drop(session);
+            server_thread.join().unwrap();
+        }
+
+        // (b) Flush failure after full permission frame written (`published_seq != 0`) -> WrittenOrUnknown.
+        {
+            struct FailFlushAfterPermissionWrite {
+                inner: Box<dyn io::Write + Send>,
+                fail_next_flush: bool,
+            }
+            impl io::Write for FailFlushAfterPermissionWrite {
+                fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                    if String::from_utf8_lossy(buf).contains("optionId") {
+                        self.fail_next_flush = true;
+                    }
+                    self.inner.write(buf)
+                }
+                fn flush(&mut self) -> io::Result<()> {
+                    if self.fail_next_flush {
+                        self.fail_next_flush = false;
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "simulated flush failure after full permission line write",
+                        ));
+                    }
+                    self.inner.flush()
+                }
+            }
+
+            let (mut transport, server) = spawn_fake_server(|s| {
+                s.handle_standard_initialize();
+                s.handle_standard_session_new(TEST_SESSION_ID);
+                let _p = s.expect_method("session/prompt");
+                s.send_permission_request(
+                    json!("P-flush-fail"),
+                    TEST_SESSION_ID,
+                    "T-flush-fail",
+                    standard_permission_options(),
+                );
+                let reply = s
+                    .read_frame()
+                    .expect("permission reply written before flush");
+                assert_eq!(reply["id"], json!("P-flush-fail"));
+                while s.read_frame().is_some() {}
+            });
+            transport.writer = Box::new(FailFlushAfterPermissionWrite {
+                inner: transport.writer,
+                fail_next_flush: false,
+            });
+
+            let session = AcpSession::launch_with_transport(
+                launch_cfg(),
+                binding_seed(),
+                transport,
+                None,
+                TIMEOUT,
+            )
+            .unwrap();
+            let _h = session
+                .start_turn(
+                    TurnRequest::new(session.binding(), "R-flush-fail").unwrap(),
+                    "flush fail",
+                )
+                .unwrap();
+            let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+            let resp = PendingPermission::new(req.clone())
+                .unwrap()
+                .decide(&req, PermissionDecision::Deny)
+                .unwrap();
+
+            let res = session.respond_with_disposition(resp, TIMEOUT);
+            assert!(res.outcome.is_outcome_unknown(), "got {res:?}");
+            assert_eq!(
+                res.write_disposition,
+                PermissionWriteDisposition::WrittenOrUnknown
+            );
+            assert_eq!(
+                session.conn.permission_publish_seq.load(Ordering::Acquire),
+                1
+            );
+            let rec = server.recorder.clone();
+            drop(session);
+            server.join();
+            assert_eq!(rec.permission_responses().len(), 1);
+        }
+    }
+
+    #[test]
+    fn permission_write_disposition_post_p_confirmed_cancel_with_ready_idle_is_written_or_unknown()
+    {
+        use ferrohost_antigravity_acp_protocol::AcpStopReason;
+        use ferrohost_contracts::interactive::TurnInterrupt;
+
+        let (perm_written_tx, perm_written_rx) = std::sync::mpsc::channel();
+        let (transport, server) = spawn_fake_server(move |s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+            let p1 = s.expect_method("session/prompt");
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "user_message_chunk",
+                    "messageId": "turn-post-p-cancel",
+                    "content": { "type": "text", "text": "post-P cancel test" }
+                }),
+                None,
+            );
+            s.send_permission_request(
+                json!("P-post-p-cancel"),
+                TEST_SESSION_ID,
+                "T-post-p-cancel",
+                standard_permission_options(),
+            );
+            // Default `sync_permission_publish = true` guarantees local publication `P` finished
+            // before `read_frame()` returns.
+            let reply = s.read_frame().expect("permission reply P-post-p-cancel");
+            assert_eq!(reply["id"], json!("P-post-p-cancel"));
+            perm_written_tx.send(()).unwrap();
+
+            let cancel = s.expect_method("session/cancel");
+            assert_eq!(cancel["params"]["sessionId"], TEST_SESSION_ID);
+            s.send_result(&p1["id"], json!({ "stopReason": "cancelled" }));
+            assert!(s.read_frame().is_none());
+        });
+
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+        let binding = session.binding().clone();
+        let h1 = session
+            .start_turn(
+                TurnRequest::new(&binding, "R-post-p-cancel").unwrap(),
+                "post-P cancel test",
+            )
+            .unwrap();
+        let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+        let response = PendingPermission::new(req.clone())
+            .unwrap()
+            .decide(&req, PermissionDecision::AllowOnce)
+            .unwrap();
+
+        let (perm_res, interrupt_outcome) = thread::scope(|scope| {
+            let replied = scope.spawn(|| session.respond_with_disposition(response, TIMEOUT));
+            perm_written_rx.recv_timeout(TIMEOUT).unwrap();
+            let int_res = session.interrupt(&binding, "turn-post-p-cancel", TIMEOUT);
+            (replied.join().unwrap(), int_res)
+        });
+
+        assert_eq!(
+            interrupt_outcome,
+            TurnDeliveryOutcome::Accepted {
+                turn_id: Some("turn-post-p-cancel".to_owned()),
+            }
+        );
+        assert!(
+            perm_res.outcome.is_outcome_unknown(),
+            "post-P cancel must return OutcomeUnknown, got {perm_res:?}"
+        );
+        assert_eq!(
+            perm_res.write_disposition,
+            PermissionWriteDisposition::WrittenOrUnknown,
+            "post-P confirmed cancel transmitted 1 reply and MUST report WrittenOrUnknown even when ReadyIdle with empty pending_permissions"
+        );
+        assert!(session.wait_for_turn(&h1, TIMEOUT).is_accepted());
+        assert_eq!(session.last_stop_reason(), Some(AcpStopReason::Cancelled));
+        // Explicitly prove ReadyIdle + empty pending_permissions NEVER implies ProvedZeroBytesWritten.
+        assert_eq!(
+            session.observe(&binding, TIMEOUT),
+            Ok(AdapterReadiness::ReadyIdle)
+        );
+        assert!(session.pending_permissions().is_empty());
+        assert!(session.pending_interactive_permissions().is_empty());
+
+        let rec = server.recorder.clone();
+        drop(session);
+        server.join();
+        assert_eq!(rec.permission_responses().len(), 1);
+    }
+
+    #[test]
+    fn permission_write_disposition_s5_end_turn_and_unrequested_cancelled_are_written_or_unknown() {
+        for stop_reason in ["end_turn", "cancelled"] {
+            for is_wepr in [false, true] {
+                let (e_sent_tx, e_sent_rx) = std::sync::mpsc::channel();
+                let (handled_tx, handled_rx) = std::sync::mpsc::channel();
+
+                let (mut transport, server) = spawn_fake_server(move |s| {
+                    s.disable_permission_publish_sync();
+                    s.handle_standard_initialize();
+                    s.handle_standard_session_new(TEST_SESSION_ID);
+                    let p = s.expect_method("session/prompt");
+                    s.send_permission_request(
+                        json!("P-s5-disp"),
+                        TEST_SESSION_ID,
+                        "T-s5-disp",
+                        standard_permission_options(),
+                    );
+                    let reply = s.read_frame().expect("permission reply P-s5-disp");
+                    assert_eq!(reply["id"], json!("P-s5-disp"));
+                    s.send_result(&p["id"], json!({ "stopReason": stop_reason }));
+                    e_sent_tx.send(()).unwrap();
+                    while s.read_frame().is_some() {}
+                });
+                assert!(transport.is_nonblocking());
+                transport.notify_after_handled_frames(4, handled_tx);
+
+                let session = AcpSession::launch_with_transport(
+                    launch_cfg(),
+                    binding_seed(),
+                    transport,
+                    None,
+                    TIMEOUT,
+                )
+                .unwrap();
+                let wait_gate =
+                    is_wepr.then(|| arm_reader_before_wait_readable_gate(session.conn.conn_id, 3));
+                let h = session
+                    .start_turn(
+                        TurnRequest::new(session.binding(), "R-s5-disp").unwrap(),
+                        "s5 disposition",
+                    )
+                    .unwrap();
+                let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+                if let Some(gate) = &wait_gate {
+                    assert!(gate.wait_until_paused(TIMEOUT));
+                }
+
+                let response = PendingPermission::new(req.clone())
+                    .unwrap()
+                    .decide(&req, PermissionDecision::AllowOnce)
+                    .unwrap();
+                let rpc_id = RpcId::String("P-s5-disp".to_owned());
+                let publish_gate = arm_before_publish_io_epoch_gate(session.conn.conn_id);
+                let writer_gate = is_wepr.then(|| {
+                    arm_after_full_line_before_arm_gate(session.conn.conn_id, rpc_id.clone())
+                });
+
+                let res = thread::scope(|scope| {
+                    let replied =
+                        scope.spawn(|| session.respond_with_disposition(response, TIMEOUT));
+                    assert!(publish_gate.wait_until_paused(TIMEOUT));
+                    e_sent_rx.recv_timeout(TIMEOUT).unwrap();
+                    if is_wepr {
+                        publish_gate.release();
+                        assert!(writer_gate.as_ref().unwrap().wait_until_paused(TIMEOUT));
+                        writer_gate.as_ref().unwrap().release();
+                        wait_gate.as_ref().unwrap().release();
+                        handled_rx.recv_timeout(TIMEOUT).unwrap();
+                    } else {
+                        handled_rx.recv_timeout(TIMEOUT).unwrap();
+                        publish_gate.release();
+                    }
+                    replied.join().unwrap()
+                });
+
+                assert!(session.wait_for_turn(&h, TIMEOUT).is_accepted());
+                assert!(
+                    res.outcome.is_outcome_unknown(),
+                    "S5 ({stop_reason}, is_wepr={is_wepr}) must return OutcomeUnknown, got {res:?}"
+                );
+                assert_eq!(
+                    res.write_disposition,
+                    PermissionWriteDisposition::WrittenOrUnknown,
+                    "S5 ({stop_reason}, is_wepr={is_wepr}) must report WrittenOrUnknown"
+                );
+                assert_eq!(
+                    session.observe(session.binding(), TIMEOUT),
+                    Ok(AdapterReadiness::Busy)
+                );
+
+                let rec = server.recorder.clone();
+                drop(session);
+                server.join();
+                assert_eq!(rec.permission_responses().len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn permission_write_disposition_clean_s6_wper_is_accepted_and_written_or_unknown() {
+        let (handled_tx, handled_rx) = std::sync::mpsc::channel();
+        let (mut transport, server) = spawn_fake_server(move |s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+            let p = s.expect_method("session/prompt");
+            s.send_permission_request(
+                json!("P-s6-disp"),
+                TEST_SESSION_ID,
+                "T-s6-disp",
+                standard_permission_options(),
+            );
+            // Default `sync_permission_publish = true` guarantees post-P ordering (WPER).
+            let reply = s.read_frame().expect("permission reply P-s6-disp");
+            assert_eq!(reply["id"], json!("P-s6-disp"));
+            OrderingEvent::Tool.send(s, &p["id"]);
+            s.send_result(&p["id"], json!({ "stopReason": "end_turn" }));
+            while s.read_frame().is_some() {}
+        });
+        assert!(transport.is_nonblocking());
+        transport.notify_after_handled_frames(4, handled_tx);
+
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+        let h = session
+            .start_turn(
+                TurnRequest::new(session.binding(), "R-s6-disp").unwrap(),
+                "s6 disposition",
+            )
+            .unwrap();
+        let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+        let response = PendingPermission::new(req.clone())
+            .unwrap()
+            .decide(&req, PermissionDecision::AllowOnce)
+            .unwrap();
+
+        let rpc_id = RpcId::String("P-s6-disp".to_owned());
+        let reader_gate = arm_reader_before_state_lock_gate(session.conn.conn_id);
+        let writer_gate = arm_after_full_line_before_arm_gate(session.conn.conn_id, rpc_id.clone());
+
+        let res = thread::scope(|scope| {
+            let replied = scope.spawn(|| session.respond_with_disposition(response, TIMEOUT));
+            assert!(writer_gate.wait_until_paused(TIMEOUT));
+            assert!(reader_gate.wait_until_paused(TIMEOUT));
+            reader_gate.release();
+            handled_rx.recv_timeout(TIMEOUT).unwrap();
+            writer_gate.release();
+            replied.join().unwrap()
+        });
+
+        assert_eq!(
+            res,
+            PermissionRespondResult {
+                outcome: TurnDeliveryOutcome::Accepted {
+                    turn_id: Some("R-s6-disp".to_owned()),
+                },
+                write_disposition: PermissionWriteDisposition::WrittenOrUnknown,
+            }
+        );
+        assert!(session.wait_for_turn(&h, TIMEOUT).is_accepted());
+
+        let rec = server.recorder.clone();
+        drop(session);
+        server.join();
+        assert_eq!(rec.permission_responses().len(), 1);
     }
 }
 

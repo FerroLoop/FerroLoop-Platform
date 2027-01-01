@@ -14,9 +14,9 @@ use fl_core::vendor_adapter::{
     InteractiveConfigOption, InteractiveLaunchRequest, InteractiveOperationCapability,
     InteractiveOperationSupport, InteractivePendingPermission, InteractiveResumeMode,
     InteractiveResumeRequest, InteractiveSessionConfig, InteractiveSessionDriver,
-    InteractiveSessionFactory, InteractiveUsageSnapshot, PermissionResponder, PermissionResponse,
-    SessionObserver, TurnDelivery, TurnDeliveryOutcome, TurnInterrupt, TurnReconciliation,
-    TurnRequest, VendorAdapterError,
+    InteractiveSessionFactory, InteractiveUsageSnapshot, PermissionRespondResult,
+    PermissionResponder, PermissionResponse, SessionObserver, TurnDelivery, TurnDeliveryOutcome,
+    TurnInterrupt, TurnReconciliation, TurnRequest, VendorAdapterError,
 };
 
 /// Map a FerroLoop permission [`Posture`] to an [`AcpLaunchPosture`] with ZERO silent privilege
@@ -180,6 +180,14 @@ impl PermissionResponder for AntigravityAcpSessionDriver {
     fn respond(&self, response: PermissionResponse, timeout: Duration) -> TurnDeliveryOutcome {
         self.session.respond(response, timeout)
     }
+
+    fn respond_with_disposition(
+        &self,
+        response: PermissionResponse,
+        timeout: Duration,
+    ) -> PermissionRespondResult {
+        self.session.respond_with_disposition(response, timeout)
+    }
 }
 
 impl InteractiveSessionDriver for AntigravityAcpSessionDriver {
@@ -324,7 +332,8 @@ mod tests {
         AcpProcessControl, AcpReadWaiter, AcpTransport, NonBlockingAcpReader, TryReadStatus,
     };
     use fl_core::vendor_adapter::{
-        AttachOrResumeRequest, PendingPermission, PermissionDecision, TurnRequest,
+        AttachOrResumeRequest, PendingPermission, PermissionDecision, PermissionWriteDisposition,
+        TurnRequest,
     };
     use serde_json::{Value, json};
 
@@ -1372,6 +1381,376 @@ mod tests {
             assert!(
                 respond_outcome.is_accepted(),
                 "live permission after local wait timeout must be accepted, got {respond_outcome:?}"
+            );
+            assert!(driver.pending_permissions().is_empty());
+
+            drop(driver);
+            drop(session);
+            server_thread.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn driver_trait_forwards_respond_with_disposition_faithfully() {
+        // (a) Pre-flight rejection and proved zero-byte write failure both forward
+        // `ProvedZeroBytesWritten` through `&dyn InteractiveSessionDriver`, whereas retry
+        // acceptance forwards `Accepted` + `WrittenOrUnknown`.
+        {
+            struct FailFirstPermissionWriteZeroBytes {
+                inner: MemWriter,
+                failed_once: bool,
+            }
+
+            impl Write for FailFirstPermissionWriteZeroBytes {
+                fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                    if !self.failed_once && String::from_utf8_lossy(data).contains("allow-once") {
+                        self.failed_once = true;
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "simulated zero-byte write timeout",
+                        ));
+                    }
+                    self.inner.write(data)
+                }
+
+                fn flush(&mut self) -> io::Result<()> {
+                    self.inner.flush()
+                }
+            }
+
+            let (c2s_reader, c2s_writer) = mem_pipe();
+            let (s2c_reader, s2c_waiter, mut s2c_writer) = mem_pipe_with_waiter();
+            let control = Arc::new(MockControl::new());
+
+            let server_thread = thread::spawn(move || {
+                let mut reader = BufReader::new(c2s_reader);
+
+                let init_req = read_json(&mut reader).expect("initialize");
+                send_json(
+                    &mut s2c_writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": sample_initialize_result(true)
+                    }),
+                );
+
+                let new_req = read_json(&mut reader).expect("session/new");
+                send_json(
+                    &mut s2c_writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": new_req["id"],
+                        "result": {
+                            "sessionId": TEST_SESSION_ID,
+                            "configOptions": sample_config_options("gemini-4-carbon", "medium", "default")
+                        }
+                    }),
+                );
+
+                let prompt = read_json(&mut reader).expect("prompt");
+                send_json(
+                    &mut s2c_writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 910,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": TEST_SESSION_ID,
+                            "toolCall": {
+                                "toolCallId": "tc-zero-fwd",
+                                "title": "Run check",
+                                "kind": "execute",
+                                "status": "pending"
+                            },
+                            "options": [
+                                { "optionId": "allow-once", "name": "Allow once", "kind": "allow_once" },
+                                { "optionId": "deny-once", "name": "Reject once", "kind": "reject_once" }
+                            ]
+                        }
+                    }),
+                );
+
+                let perm_reply = read_json(&mut reader).expect("retry permission reply");
+                assert_eq!(perm_reply["id"], 910);
+                assert_eq!(perm_reply["result"]["outcome"]["optionId"], "allow-once");
+
+                send_json(
+                    &mut s2c_writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": TEST_SESSION_ID,
+                            "update": {
+                                "sessionUpdate": "tool_call_update",
+                                "toolCallId": "tc-zero-fwd",
+                                "status": "completed"
+                            }
+                        }
+                    }),
+                );
+                send_json(
+                    &mut s2c_writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn" }
+                    }),
+                );
+                while read_json(&mut reader).is_some() {}
+            });
+
+            let transport = AcpTransport::new_nonblocking(
+                Box::new(s2c_reader),
+                s2c_waiter,
+                Box::new(FailFirstPermissionWriteZeroBytes {
+                    inner: c2s_writer,
+                    failed_once: false,
+                }),
+                control,
+            );
+            let seed =
+                AdapterIdentityBinding::new("test:ferris", 10, "Ferris.test", Some((45, 102)));
+            let session = Arc::new(
+                AcpSession::launch_with_transport(
+                    AcpLaunchConfig::new(test_abs_path("workspace")),
+                    seed,
+                    transport,
+                    None,
+                    Duration::from_secs(5),
+                )
+                .unwrap(),
+            );
+            let concrete = AntigravityAcpSessionDriver::new(Arc::clone(&session));
+            let driver: &dyn InteractiveSessionDriver = &concrete;
+            let bound = driver.binding();
+
+            let handle = session
+                .start_turn(
+                    TurnRequest::new(&bound, "req-zero-fwd").unwrap(),
+                    "run check",
+                )
+                .unwrap();
+            let req = session
+                .wait_for_pending_permission(Duration::from_secs(5))
+                .expect("pending permission");
+
+            // Pre-flight zero-timeout rejection -> Rejected + ProvedZeroBytesWritten.
+            let zero_timeout_resp = PendingPermission::new(req.clone())
+                .unwrap()
+                .decide(&req, PermissionDecision::AllowOnce)
+                .unwrap();
+            let preflight_res = driver.respond_with_disposition(zero_timeout_resp, Duration::ZERO);
+            assert!(preflight_res.outcome.is_rejected());
+            assert_eq!(
+                preflight_res.write_disposition,
+                PermissionWriteDisposition::ProvedZeroBytesWritten
+            );
+
+            // Proved zero-byte write failure -> OutcomeUnknown + ProvedZeroBytesWritten
+            // (MUST NOT be collapsed to WrittenOrUnknown by the trait default!).
+            let first_resp = PendingPermission::new(req.clone())
+                .unwrap()
+                .decide(&req, PermissionDecision::AllowOnce)
+                .unwrap();
+            let zero_byte_res = driver.respond_with_disposition(first_resp, Duration::from_secs(5));
+            assert!(
+                zero_byte_res.outcome.is_outcome_unknown(),
+                "expected OutcomeUnknown on zero-byte write error, got {zero_byte_res:?}"
+            );
+            assert_eq!(
+                zero_byte_res.write_disposition,
+                PermissionWriteDisposition::ProvedZeroBytesWritten,
+                "&dyn InteractiveSessionDriver must forward ProvedZeroBytesWritten without collapsing to trait default"
+            );
+
+            // Retry succeeds cleanly -> Accepted + WrittenOrUnknown.
+            let retry_resp = PendingPermission::new(req.clone())
+                .unwrap()
+                .decide(&req, PermissionDecision::AllowOnce)
+                .unwrap();
+            let retry_res = driver.respond_with_disposition(retry_resp, Duration::from_secs(5));
+            assert_eq!(
+                retry_res,
+                PermissionRespondResult {
+                    outcome: TurnDeliveryOutcome::Accepted {
+                        turn_id: Some("req-zero-fwd".to_owned()),
+                    },
+                    write_disposition: PermissionWriteDisposition::WrittenOrUnknown,
+                }
+            );
+            assert!(
+                session
+                    .wait_for_turn(&handle, Duration::from_secs(5))
+                    .is_accepted()
+            );
+
+            drop(concrete);
+            drop(session);
+            server_thread.join().unwrap();
+        }
+
+        // (b) Post-write confirmed cancel -> OutcomeUnknown + WrittenOrUnknown even when
+        // `observe() == ReadyIdle` and `pending_permissions() == []`.
+        {
+            let (c2s_reader, c2s_writer) = mem_pipe();
+            let (s2c_reader, s2c_waiter, mut s2c_writer) = mem_pipe_with_waiter();
+            let control = Arc::new(MockControl::new());
+            let (perm_written_tx, perm_written_rx) = std::sync::mpsc::channel();
+
+            let server_thread = thread::spawn(move || {
+                let mut reader = BufReader::new(c2s_reader);
+
+                let init_req = read_json(&mut reader).expect("initialize");
+                send_json(
+                    &mut s2c_writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": sample_initialize_result(true)
+                    }),
+                );
+
+                let new_req = read_json(&mut reader).expect("session/new");
+                send_json(
+                    &mut s2c_writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": new_req["id"],
+                        "result": {
+                            "sessionId": TEST_SESSION_ID,
+                            "configOptions": sample_config_options("gemini-4-carbon", "medium", "default")
+                        }
+                    }),
+                );
+
+                let prompt = read_json(&mut reader).expect("prompt");
+                send_json(
+                    &mut s2c_writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": TEST_SESSION_ID,
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "messageId": "msg-turn-cancel-fwd",
+                                "content": { "type": "text", "text": "Waiting for approval..." }
+                            }
+                        }
+                    }),
+                );
+                send_json(
+                    &mut s2c_writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 911,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": TEST_SESSION_ID,
+                            "toolCall": {
+                                "toolCallId": "tc-cancel-fwd",
+                                "title": "Run command",
+                                "kind": "execute",
+                                "status": "pending"
+                            },
+                            "options": [
+                                { "optionId": "allow-once", "name": "Allow once", "kind": "allow_once" },
+                                { "optionId": "deny-once", "name": "Reject once", "kind": "reject_once" }
+                            ]
+                        }
+                    }),
+                );
+
+                let perm_reply = read_json(&mut reader).expect("permission reply");
+                assert_eq!(perm_reply["id"], 911);
+                perm_written_tx.send(()).unwrap();
+
+                let cancel_note = read_json(&mut reader).expect("session/cancel");
+                assert_eq!(cancel_note["method"], "session/cancel");
+                send_json(
+                    &mut s2c_writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "cancelled" }
+                    }),
+                );
+                while read_json(&mut reader).is_some() {}
+            });
+
+            let transport = AcpTransport::new_nonblocking(
+                Box::new(s2c_reader),
+                s2c_waiter,
+                Box::new(c2s_writer),
+                control,
+            );
+            let seed =
+                AdapterIdentityBinding::new("test:ferris", 11, "Ferris.test", Some((46, 103)));
+            let session = Arc::new(
+                AcpSession::launch_with_transport(
+                    AcpLaunchConfig::new(test_abs_path("workspace")),
+                    seed,
+                    transport,
+                    None,
+                    Duration::from_secs(5),
+                )
+                .unwrap(),
+            );
+            let driver: Arc<dyn InteractiveSessionDriver> =
+                Arc::new(AntigravityAcpSessionDriver::new(Arc::clone(&session)));
+            let bound = driver.binding();
+
+            let handle = session
+                .start_turn(
+                    TurnRequest::new(&bound, "req-cancel-fwd").unwrap(),
+                    "run command",
+                )
+                .unwrap();
+            let req = session
+                .wait_for_pending_permission(Duration::from_secs(5))
+                .expect("pending permission");
+            let response = PendingPermission::new(req.clone())
+                .unwrap()
+                .decide(&req, PermissionDecision::AllowOnce)
+                .unwrap();
+
+            let (perm_res, interrupt_outcome) = thread::scope(|scope| {
+                let d_resp = Arc::clone(&driver);
+                let replied = scope.spawn(move || {
+                    d_resp.respond_with_disposition(response, Duration::from_secs(5))
+                });
+                perm_written_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                let int_res =
+                    driver.interrupt(&bound, "msg-turn-cancel-fwd", Duration::from_secs(5));
+                (replied.join().unwrap(), int_res)
+            });
+
+            assert_eq!(
+                interrupt_outcome,
+                TurnDeliveryOutcome::Accepted {
+                    turn_id: Some("msg-turn-cancel-fwd".to_owned()),
+                }
+            );
+            assert!(
+                perm_res.outcome.is_outcome_unknown(),
+                "expected OutcomeUnknown on post-write cancel, got {perm_res:?}"
+            );
+            assert_eq!(
+                perm_res.write_disposition,
+                PermissionWriteDisposition::WrittenOrUnknown
+            );
+            assert!(
+                session
+                    .wait_for_turn(&handle, Duration::from_secs(5))
+                    .is_accepted()
+            );
+            assert_eq!(
+                driver.observe(&bound, Duration::from_secs(1)).unwrap(),
+                AdapterReadiness::ReadyIdle
             );
             assert!(driver.pending_permissions().is_empty());
 

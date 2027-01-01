@@ -601,3 +601,88 @@ fn interactive_usage_snapshot_round_trips_none_vs_zero_context_and_cached_write_
         measured_zero_context
     );
 }
+
+#[test]
+fn permission_write_disposition_defaults_to_written_or_unknown() {
+    assert_eq!(
+        PermissionWriteDisposition::default(),
+        PermissionWriteDisposition::WrittenOrUnknown
+    );
+}
+
+#[test]
+fn permission_responder_default_respond_with_disposition_fails_closed() {
+    #[derive(Debug)]
+    struct FixedOutcomeResponder(TurnDeliveryOutcome);
+
+    impl Adapter for FixedOutcomeResponder {
+        fn vendor_id(&self) -> &'static str {
+            "fixed"
+        }
+    }
+
+    impl PermissionResponder for FixedOutcomeResponder {
+        fn respond(
+            &self,
+            _response: PermissionResponse,
+            _timeout: Duration,
+        ) -> TurnDeliveryOutcome {
+            self.0.clone()
+        }
+    }
+
+    let make_response = || {
+        let req = permission_request();
+        PendingPermission::new(req.clone())
+            .unwrap()
+            .decide(&req, PermissionDecision::AllowOnce)
+            .unwrap()
+    };
+
+    let cases = [
+        (accepted(), PermissionWriteDisposition::WrittenOrUnknown),
+        (unknown(), PermissionWriteDisposition::WrittenOrUnknown),
+        (
+            refused(),
+            PermissionWriteDisposition::ProvedZeroBytesWritten,
+        ),
+    ];
+
+    for (expected_outcome, expected_disposition) in cases {
+        let responder = FixedOutcomeResponder(expected_outcome.clone());
+        let dyn_responder: &dyn PermissionResponder = &responder;
+        let result =
+            dyn_responder.respond_with_disposition(make_response(), Duration::from_secs(1));
+        assert_eq!(
+            result,
+            PermissionRespondResult {
+                outcome: expected_outcome,
+                write_disposition: expected_disposition,
+            }
+        );
+    }
+
+    // Also verify object-safe dispatch through `&dyn InteractiveSessionDriver`.
+    let synthetic = Synthetic::default();
+    let driver: &dyn InteractiveSessionDriver = &synthetic;
+
+    let mut stale_req = permission_request();
+    stale_req.request_id = "stale-id".into();
+    let stale_resp = PendingPermission::new(stale_req.clone())
+        .unwrap()
+        .decide(&stale_req, PermissionDecision::Deny)
+        .unwrap();
+    let stale_result = driver.respond_with_disposition(stale_resp, Duration::from_secs(1));
+    assert!(stale_result.outcome.is_rejected());
+    assert_eq!(
+        stale_result.write_disposition,
+        PermissionWriteDisposition::ProvedZeroBytesWritten
+    );
+
+    let live_result = driver.respond_with_disposition(make_response(), Duration::from_secs(1));
+    assert!(live_result.outcome.is_outcome_unknown());
+    assert_eq!(
+        live_result.write_disposition,
+        PermissionWriteDisposition::WrittenOrUnknown
+    );
+}
