@@ -7933,15 +7933,14 @@ pub(crate) enum Undeliverable {
     PaneGone,
 }
 
-/// The pre-delivery check of [`dispatch_with_rediscovery`]: `Some` when `route` would refuse a
-/// delivery before receiving anything. `None` does not promise the delivery works; it means
-/// only that no cheap check proves it cannot.
+/// The pre-delivery check of [`dispatch_with_route_scan_checked`]: `Some` when `route` would
+/// refuse a delivery before receiving anything. `None` only means no cheap check proves it cannot.
 ///
 /// - Claude: the route's pid (when it names one) has no `/proc` entry.
 /// - Webhook: the socket file does not exist. The check never connects: fl-wire's webhook
 ///   contract is one connection per JSON line, so a probe connection would reach the receiver
 ///   as a delivery. A socket that exists but refuses is found by the real push instead (see
-///   [`dispatch_with_rediscovery`]).
+///   [`dispatch_with_route_scan_checked`]).
 /// - Muse, Grok: the route names tmux targets and none of them exists. fl-wire would then run
 ///   the vendor's headless CLI on the old session id instead.
 /// - Antigravity, Codex: no check; a stale route is bounded by [`lookup_route`] instead.
