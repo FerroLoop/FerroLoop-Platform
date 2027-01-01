@@ -80,9 +80,11 @@ fn matching_uncertain_permission_fences(
     state: &HubState,
     record: &HostedSessionRecord,
 ) -> Vec<lifecycle::AcpUncertainPermissionFence> {
-    if let Some(driver) = active_driver(state, record) {
-        return state
-            .acp_uncertain_permission_fences_for_binding(&record.session_id, &driver.binding());
+    if let Some(driver) = active_driver(state, record)
+        && let Some(fences) =
+            state.acp_uncertain_permission_fences_for_binding(&record.session_id, &driver.binding())
+    {
+        return fences;
     }
     record
         .acp_uncertain_permission_fences
@@ -292,13 +294,13 @@ pub(super) fn cancel_pending_prompt(state: &HubState, id: &str, prompt_id: &str)
                 .iter()
                 .any(|item| item.delivery_state == QueuedDeliveryState::Sending)
             || state.acp_driver(id).is_none_or(|driver| {
+                let binding = driver.binding();
                 !matches!(
-                    driver.observe(&driver.binding(), Duration::from_millis(250)),
+                    driver.observe(&binding, Duration::from_millis(250)),
                     Ok(AdapterReadiness::ReadyIdle)
-                )
-            })
-            || state.acp_driver(id).is_some_and(|driver| {
-                state.has_acp_uncertain_permission_fence(id, &driver.binding())
+                ) || state
+                    .acp_uncertain_permission_fences_for_binding(id, &binding)
+                    .is_none_or(|fences| !fences.is_empty())
             });
         update["is_busy"] = json!(is_busy);
         update["in_flight_unconfirmed"] = json!(in_flight_unconfirmed);
@@ -1648,6 +1650,65 @@ mod tests {
     }
 
     type SyncGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+    type OneShotAction = Box<dyn FnOnce() + Send>;
+
+    #[derive(Default)]
+    struct OneShotHook(std::sync::Mutex<Option<OneShotAction>>);
+
+    impl std::fmt::Debug for OneShotHook {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("OneShotHook")
+                .field("armed", &self.0.lock().unwrap().is_some())
+                .finish()
+        }
+    }
+
+    impl OneShotHook {
+        fn arm(&self, hook: impl FnOnce() + Send + 'static) {
+            *self.0.lock().unwrap() = Some(Box::new(hook));
+        }
+
+        fn fire(&self) {
+            if let Some(hook) = self.0.lock().unwrap().take() {
+                hook();
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct NthBindingHook(std::sync::Mutex<Option<(usize, OneShotAction)>>);
+
+    impl std::fmt::Debug for NthBindingHook {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let remaining = self.0.lock().unwrap().as_ref().map(|(n, _)| *n);
+            f.debug_struct("NthBindingHook")
+                .field("remaining", &remaining)
+                .finish()
+        }
+    }
+
+    impl NthBindingHook {
+        fn arm(&self, remaining_before_fire: usize, hook: impl FnOnce() + Send + 'static) {
+            *self.0.lock().unwrap() = Some((remaining_before_fire, Box::new(hook)));
+        }
+
+        fn tick(&self) {
+            let fire = {
+                let mut guard = self.0.lock().unwrap();
+                match guard.as_mut() {
+                    Some((0, _)) => guard.take().map(|(_, hook)| hook),
+                    Some((remaining, _)) => {
+                        *remaining -= 1;
+                        None
+                    }
+                    None => None,
+                }
+            };
+            if let Some(hook) = fire {
+                hook();
+            }
+        }
+    }
 
     #[derive(Debug)]
     struct InteractiveControlDriver {
@@ -1690,6 +1751,8 @@ mod tests {
         reconcile_calls: std::sync::atomic::AtomicUsize,
         close_calls: std::sync::atomic::AtomicUsize,
         observe_calls: std::sync::atomic::AtomicUsize,
+        on_observe: OneShotHook,
+        on_binding: NthBindingHook,
         fenced_on_unknown_permission: std::sync::atomic::AtomicBool,
         clear_pending_on_unknown: std::sync::atomic::AtomicBool,
     }
@@ -1829,6 +1892,8 @@ mod tests {
                 reconcile_calls: std::sync::atomic::AtomicUsize::new(0),
                 close_calls: std::sync::atomic::AtomicUsize::new(0),
                 observe_calls: std::sync::atomic::AtomicUsize::new(0),
+                on_observe: OneShotHook::default(),
+                on_binding: NthBindingHook::default(),
                 fenced_on_unknown_permission: std::sync::atomic::AtomicBool::new(false),
                 clear_pending_on_unknown: std::sync::atomic::AtomicBool::new(false),
             })
@@ -1867,7 +1932,9 @@ mod tests {
             assert_eq!(binding, &self.binding);
             self.observe_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(*self.readiness.lock().unwrap())
+            let readiness = *self.readiness.lock().unwrap();
+            self.on_observe.fire();
+            Ok(readiness)
         }
     }
 
@@ -2055,6 +2122,7 @@ mod tests {
 
     impl fl_core::vendor_adapter::InteractiveSessionDriver for InteractiveControlDriver {
         fn binding(&self) -> fl_core::vendor_adapter::AdapterIdentityBinding {
+            self.on_binding.tick();
             self.binding.clone()
         }
 
@@ -7822,5 +7890,185 @@ mod tests {
         assert_eq!(resumed_row["acp_permission_fenced"], false);
         assert_eq!(resumed_row["uncertain_permission_fences_count"], 0);
         assert_eq!(resumed_row["is_busy"], true);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn matching_uncertain_permission_fences_falls_back_to_record_when_driver_missing_or_closing()
+     {
+        let (home, state, factory) = interactive_fixture(true, false);
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let hosted_id = format!("{}:acp-test", factory.vendor_id());
+        let driver = factory.latest_driver();
+        let binding = driver.binding();
+
+        // Latch one matching fence on the live session.
+        let matching_key = lifecycle::AcpPermissionFenceKey {
+            hosted_session_id: hosted_id.clone(),
+            vendor_session_id: binding.vendor_session_id.clone().unwrap(),
+            agent_id: binding.agent_id.clone(),
+            generation: binding.generation,
+            turn_id: "turn-1".into(),
+            permission_id: "perm-fallback".into(),
+            attempt_id: "att-fallback".into(),
+        };
+        let foreign_fence = lifecycle::AcpUncertainPermissionFence {
+            key: lifecycle::AcpPermissionFenceKey {
+                generation: binding.generation + 7,
+                permission_id: "perm-foreign".into(),
+                attempt_id: "att-foreign".into(),
+                ..matching_key.clone()
+            },
+            decision: "deny".into(),
+            detail: "foreign-generation-fence".into(),
+            latched_at_ms: 1,
+        };
+        {
+            let store = state.open_store().unwrap();
+            let auth = fl_store::registry_authority::RegistryAuthorityGuard::acquire(&store, false)
+                .unwrap();
+            drop(store);
+            let dyn_driver: Arc<dyn InteractiveSessionDriver> = driver.clone();
+            state
+                .latch_acp_uncertain_permission_fence(
+                    &auth,
+                    &hosted_id,
+                    &dyn_driver,
+                    matching_key.clone(),
+                    "allow_once",
+                    "record-fallback-fence",
+                    "owner",
+                )
+                .unwrap();
+            state
+                .mutate_live_acp_hosted_session_record(
+                    &auth,
+                    &hosted_id,
+                    &dyn_driver,
+                    "owner",
+                    |rec| {
+                        rec.acp_uncertain_permission_fences
+                            .push(foreign_fence.clone());
+                        Ok((true, ()))
+                    },
+                )
+                .unwrap();
+        }
+        let rec = {
+            let store = state.open_store().unwrap();
+            lifecycle::get_hosted_session_by_id(&*store, &hosted_id)
+                .unwrap()
+                .unwrap()
+        };
+
+        // 1. Concurrent close between `active_driver` (binding call #0) and
+        //    `acp_uncertain_permission_fences_for_binding` (binding call #1): must fall back to
+        //    filtering `record.acp_uncertain_permission_fences` (returning only matching_key).
+        let state_for_close = state.clone();
+        let id_for_close = hosted_id.clone();
+        driver.on_binding.arm(1, move || {
+            state_for_close.set_acp_driver_closing_for_test(&id_for_close, true);
+        });
+        let closing_race_fences = super::matching_uncertain_permission_fences(&state, &rec);
+        assert_eq!(closing_race_fences.len(), 1);
+        assert_eq!(closing_race_fences[0].key, matching_key);
+
+        // 2. Driver already marked closing before lookup: falls back to record fences.
+        let already_closing_fences = super::matching_uncertain_permission_fences(&state, &rec);
+        assert_eq!(already_closing_fences.len(), 1);
+        assert_eq!(already_closing_fences[0].key, matching_key);
+
+        // 3. Concurrent driver removal between `active_driver` (binding call #0) and
+        //    `acp_uncertain_permission_fences_for_binding` (binding call #1): falls back to record.
+        state.set_acp_driver_closing_for_test(&hosted_id, false);
+        let state_for_remove = state.clone();
+        let id_for_remove = hosted_id.clone();
+        let dyn_for_remove: Arc<dyn InteractiveSessionDriver> = driver.clone();
+        driver.on_binding.arm(1, move || {
+            assert!(
+                state_for_remove
+                    .remove_exited_acp_driver(&id_for_remove, &dyn_for_remove)
+                    .is_some()
+            );
+        });
+        let remove_race_fences = super::matching_uncertain_permission_fences(&state, &rec);
+        assert_eq!(remove_race_fences.len(), 1);
+        assert_eq!(remove_race_fences[0].key, matching_key);
+
+        // 4. Driver absent from `acp_sessions.drivers`: falls back to record fences.
+        let missing_driver_fences = super::matching_uncertain_permission_fences(&state, &rec);
+        assert_eq!(missing_driver_fences.len(), 1);
+        assert_eq!(missing_driver_fences[0].key, matching_key);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_pending_prompt_fails_closed_busy_when_driver_closes_after_ready_idle_observe() {
+        let (home, state, factory) = interactive_fixture(false, false);
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let hosted_id = format!("{}:acp-test", factory.vendor_id());
+        let driver = factory.latest_driver();
+        let binding = driver.binding();
+
+        // Enqueue a Pending prompt without draining so we can cancel it.
+        let (queued, _) = state
+            .enqueue_acp_prompt(
+                &hosted_id,
+                &binding,
+                crate::DirectPromptInput {
+                    persona: Some("acp-test".into()),
+                    intended_vendor: Some(factory.vendor_id().into()),
+                    queue_target: None,
+                    claude_terminal: false,
+                    claude_binding: None,
+                    intended_codex_thread_id: None,
+                    codex_registration: None,
+                    prompt: "cancel-while-closing".into(),
+                    effective_body: "cancel-while-closing".into(),
+                    by: "owner".into(),
+                    attachments: Vec::new(),
+                },
+                None,
+            )
+            .ok()
+            .flatten()
+            .expect("prompt admitted");
+
+        // Driver reports ReadyIdle in `observe()`, then marks closing before the mirror check.
+        *driver.readiness.lock().unwrap() = fl_core::vendor_adapter::AdapterReadiness::ReadyIdle;
+        let state_for_close = state.clone();
+        let id_for_close = hosted_id.clone();
+        driver.on_observe.arm(move || {
+            state_for_close.set_acp_driver_closing_for_test(&id_for_close, true);
+        });
+
+        let resp = check(
+            request(
+                &state,
+                "DELETE",
+                &format!("{SESSIONS}/{hosted_id}/queue/{}", queued.id),
+                None,
+            ),
+            200,
+        );
+        assert_eq!(resp["status"], "cancelled");
+        assert_eq!(
+            resp["is_busy"], true,
+            "driver closing after ReadyIdle observe must fail closed to is_busy: true"
+        );
     }
 }

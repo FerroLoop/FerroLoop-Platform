@@ -724,17 +724,19 @@ impl HubState {
     }
 
     /// Snapshot all uncertain ACP permission fences mirrored for the exact live `binding`.
+    /// Returns `Some(matching)` when a live non-closing driver entry matches `binding`, or `None`
+    /// when the driver entry is absent, closing, or bound to a different session identity.
     pub(crate) fn acp_uncertain_permission_fences_for_binding(
         &self,
         session_id: &str,
         binding: &AdapterIdentityBinding,
-    ) -> Vec<AcpUncertainPermissionFence> {
+    ) -> Option<Vec<AcpUncertainPermissionFence>> {
         self.acp_sessions
             .drivers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(session_id)
-            .filter(|entry| entry.driver.binding() == *binding)
+            .filter(|entry| !entry.closing && entry.driver.binding() == *binding)
             .map(|entry| {
                 entry
                     .uncertain_permission_fences
@@ -743,7 +745,6 @@ impl HubState {
                     .cloned()
                     .collect()
             })
-            .unwrap_or_default()
     }
 
     /// Serialized latest-record read/modify/write helper for a live ACP `HostedSessionRecord`.
@@ -2677,6 +2678,7 @@ pub(crate) mod tests {
         assert_eq!(
             fx.state
                 .acp_uncertain_permission_fences_for_binding(HOSTED_ID, &binding)
+                .unwrap()
                 .len(),
             3
         );
@@ -2716,6 +2718,7 @@ pub(crate) mod tests {
         let mirror_keys: Vec<_> = fx
             .state
             .acp_uncertain_permission_fences_for_binding(HOSTED_ID, &binding)
+            .unwrap()
             .into_iter()
             .map(|f| f.key)
             .collect();
@@ -2774,6 +2777,7 @@ pub(crate) mod tests {
         assert_eq!(
             fx.state
                 .acp_uncertain_permission_fences_for_binding(HOSTED_ID, &binding)
+                .unwrap()
                 .len(),
             MAX_ACP_UNCERTAIN_PERMISSION_FENCES
         );
@@ -2845,7 +2849,8 @@ pub(crate) mod tests {
         );
         assert_eq!(
             fx.state
-                .acp_uncertain_permission_fences_for_binding(HOSTED_ID, &binding)[0]
+                .acp_uncertain_permission_fences_for_binding(HOSTED_ID, &binding)
+                .unwrap()[0]
                 .key,
             key
         );
@@ -2948,6 +2953,7 @@ pub(crate) mod tests {
         assert_eq!(
             fx.state
                 .acp_uncertain_permission_fences_for_binding(HOSTED_ID, &binding)
+                .unwrap()
                 .len(),
             1
         );
@@ -3026,6 +3032,7 @@ pub(crate) mod tests {
         let mirror_keys: Vec<_> = fx
             .state
             .acp_uncertain_permission_fences_for_binding(HOSTED_ID, &binding)
+            .unwrap()
             .into_iter()
             .map(|f| f.key)
             .collect();
@@ -3078,7 +3085,9 @@ pub(crate) mod tests {
         let live_driver = cold.acp_driver(HOSTED_ID).expect("boot loaded live driver");
         let live_binding = live_driver.binding();
         assert!(cold.has_acp_uncertain_permission_fence(HOSTED_ID, &live_binding));
-        let mirrored = cold.acp_uncertain_permission_fences_for_binding(HOSTED_ID, &live_binding);
+        let mirrored = cold
+            .acp_uncertain_permission_fences_for_binding(HOSTED_ID, &live_binding)
+            .unwrap();
         assert_eq!(mirrored.len(), 1);
         assert_eq!(mirrored[0].key, key);
     }
@@ -3206,6 +3215,7 @@ pub(crate) mod tests {
         assert!(
             fx.state
                 .acp_uncertain_permission_fences_for_binding(HOSTED_ID, &live_binding)
+                .unwrap()
                 .is_empty()
         );
     }
@@ -3317,5 +3327,75 @@ pub(crate) mod tests {
         assert_eq!(exited.stop_reason.as_deref(), Some("acp_driver_exited"));
         assert_eq!(exited.acp_uncertain_permission_fences.len(), 1);
         assert_eq!(exited.acp_uncertain_permission_fences[0].key, key2);
+    }
+
+    #[test]
+    fn acp_uncertain_permission_fences_for_binding_returns_none_when_missing_closing_or_mismatched()
+    {
+        let fx = Fixture::new();
+        fx.opt_in();
+        fx.spin_up(VENDOR).unwrap();
+        let driver = fx.state.acp_driver(HOSTED_ID).unwrap();
+        let binding = driver.binding();
+        let key = fence_key(&binding, "turn-1", "perm-opt", "att-opt");
+        {
+            let auth = shared_authority(&fx.state);
+            fx.state
+                .latch_acp_uncertain_permission_fence(
+                    &auth,
+                    HOSTED_ID,
+                    &driver,
+                    key.clone(),
+                    "allow_once",
+                    "mirror-present",
+                    "owner",
+                )
+                .unwrap();
+        }
+
+        // Live non-closing driver matching binding returns Some(matching).
+        let live_fences = fx
+            .state
+            .acp_uncertain_permission_fences_for_binding(HOSTED_ID, &binding)
+            .expect("live non-closing driver should return Some");
+        assert_eq!(live_fences.len(), 1);
+        assert_eq!(live_fences[0].key, key);
+
+        // Mismatched binding returns None.
+        let mut other_binding = binding.clone();
+        other_binding.generation += 1;
+        assert_eq!(
+            fx.state
+                .acp_uncertain_permission_fences_for_binding(HOSTED_ID, &other_binding),
+            None
+        );
+
+        // Closing driver returns None.
+        fx.state.set_acp_driver_closing_for_test(HOSTED_ID, true);
+        assert_eq!(
+            fx.state
+                .acp_uncertain_permission_fences_for_binding(HOSTED_ID, &binding),
+            None
+        );
+
+        // Unmarking closing restores Some, and removing driver returns None.
+        fx.state.set_acp_driver_closing_for_test(HOSTED_ID, false);
+        assert_eq!(
+            fx.state
+                .acp_uncertain_permission_fences_for_binding(HOSTED_ID, &binding)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            fx.state
+                .remove_exited_acp_driver(HOSTED_ID, &driver)
+                .is_some()
+        );
+        assert_eq!(
+            fx.state
+                .acp_uncertain_permission_fences_for_binding(HOSTED_ID, &binding),
+            None
+        );
     }
 }

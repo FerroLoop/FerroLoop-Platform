@@ -702,7 +702,7 @@ fn handle_post_permission_respond<L: AcpDriverLookup + ?Sized>(
             ));
         };
         let fence_key = AcpPermissionFenceKey {
-            hosted_session_id: canonical_id.clone(),
+            hosted_session_id: matched.request.binding.host_session.clone(),
             vendor_session_id,
             agent_id: matched.request.binding.agent_id.clone(),
             generation: matched.request.binding.generation,
@@ -3072,7 +3072,45 @@ mod tests {
         assert_eq!(
             fx.state
                 .acp_uncertain_permission_fences_for_binding(&fx.hosted_id, &binding),
-            after_reuse
+            Some(after_reuse)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_permission_respond_mismatched_host_session_refused_fail_closed_with_zero_driver_calls()
+     {
+        let fx = LiveFenceFixture::start();
+        let binding = fx.driver.binding();
+        let mut wrong_host_binding = binding.clone();
+        wrong_host_binding.host_session = "claude:mismatched-session".into();
+        *fx.driver.permissions.lock().unwrap() = vec![LiveFenceDriver::make_permission(
+            &wrong_host_binding,
+            "turn-1",
+            "perm-wrong-host",
+            "tc-wrong-host",
+        )];
+
+        let (status, body) = send(
+            &fx.state,
+            "POST",
+            &fx.respond_path("perm-wrong-host"),
+            OWNER_TOKEN,
+            Some(json!({ "decision": "allow_once" })),
+        );
+        assert_eq!(status, 503, "{body:?}");
+        assert_eq!(body["code"], "permission_fence_unavailable");
+        assert_eq!(
+            fx.driver
+                .respond_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "mismatched host_session must fail closed before invoking driver.respond_with_disposition()"
+        );
+        assert!(fx.record().acp_uncertain_permission_fences.is_empty());
+        assert!(
+            !fx.state
+                .has_acp_uncertain_permission_fence(&fx.hosted_id, &binding)
+        );
+        assert_eq!(fx.driver.pending_permissions().len(), 1);
     }
 }
