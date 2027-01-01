@@ -8334,6 +8334,19 @@ fn with_locked_saved_route_paths<T>(
     })
 }
 
+/// A checked read may keep healthy entries alongside entries in an unknown protocol.
+fn read_known_saved_route(
+    path: &Path,
+    persona: &str,
+) -> Result<Option<RouteTable>, LifecycleError> {
+    let snapshot = RouteTable::read_dispatch_file(path)
+        .map_err(|error| route_file_error("read", path, error))?;
+    if let Some(table) = &snapshot {
+        session_protocol_compat::ensure_known_saved_route_protocol(table, persona)?;
+    }
+    Ok(snapshot)
+}
+
 /// Validate every file before publishing any route changes.
 fn edit_locked_saved_routes<T>(
     paths: &[PathBuf],
@@ -11294,6 +11307,13 @@ pub(crate) fn authorize_teardown<S: AgentRegistry + StateStore>(
 ) -> Result<(), LifecycleError> {
     authorize_unmanaged_teardown(store, target, caller)?;
     external_rebind::reject_pending_handback(store, &target.persona)?;
+    // Release the sidecars before runtime authorization can probe Host. Prepare
+    // must refuse a quarantined target before preserving history or changing its generation.
+    with_locked_saved_route_paths(env.route_files(), |paths| {
+        paths
+            .iter()
+            .try_for_each(|path| read_known_saved_route(path, &target.persona).map(|_| ()))
+    })?;
     if let Some(record) = target.hosted.as_ref().filter(|r| r.supervisor_transfer) {
         return supervisor_transfer::authorize(store, env, record, caller);
     }
@@ -17262,6 +17282,76 @@ mod tests {
             AgentStatus::Active
         );
         assert!(RouteTable::load(Some(&routes)).get("felicity").is_some());
+    }
+
+    #[test]
+    fn round_one_protocol_prepare_preserves_quarantined_generation_and_healthy_sibling() {
+        let store = MemStore::default();
+        let home = TempDir::new().unwrap();
+        let env = env(&home);
+        let generation = next_hydration_generation();
+        for persona in ["ada", "bea"] {
+            let mut record = hosted_record("claude", persona, STATUS_RUNNING, false);
+            record.hydration_generation = Some(generation.clone());
+            record.vendor_session_id = Some(format!("fixture-thread-{persona}"));
+            persist_hosted_session(&store, &record, "fixture").unwrap();
+        }
+
+        let path = webhook_route_file(home.path(), "bea");
+        let mut routes = RouteTable::read_writer_file(&path).unwrap().unwrap();
+        routes.upsert_explicit(
+            "ada",
+            VendorRoute::codex("fixture-quarantined-thread".into(), None),
+            stamp::now(),
+        );
+        let mut raw = serde_json::to_value(routes).unwrap();
+        raw["entries"]["ada"]["route"]["session_protocol"] = serde_json::json!("future_v2");
+        let bytes = serde_json::to_vec(&raw).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let runtime_rows = || {
+            store
+                .list_state(Some(&StateScope::Workspace), Some(StateConcern::Runtime))
+                .unwrap()
+        };
+        let before = runtime_rows();
+        let prepare = |id| {
+            let target = SessionTarget::resolve(&store, id, None).unwrap();
+            prepare_decommission(&store, &env, &target, "owner", Caller::Owner)
+        };
+        let result = prepare("claude:ada");
+        assert_eq!(
+            runtime_rows(),
+            before,
+            "prepare changed hosted or history state"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(
+            matches!(
+                result,
+                Err(LifecycleError::ProtocolConflict {
+                    code: "unknown_session_protocol",
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+
+        let out = prepare("claude:bea").unwrap();
+        assert_eq!(out.status, STATUS_DECOMMISSIONING);
+        let bea = get_hosted_session_by_id(&store, "claude:bea")
+            .unwrap()
+            .unwrap();
+        assert!(bea.hydration_generation.is_none());
+        let ada = get_hosted_session_by_id(&store, "claude:ada")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ada.status, STATUS_RUNNING);
+        assert_eq!(
+            ada.hydration_generation.as_deref(),
+            Some(generation.as_str())
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 
     #[test]

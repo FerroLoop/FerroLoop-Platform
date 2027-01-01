@@ -77,6 +77,9 @@ pub(crate) fn spin_up_acp_http(
                     "This persona already has a hosted session; restart or decommission the existing session",
                 ));
             }
+            // Check the route under registry authority before reaching the native Host.
+            // The sidecars are released by the check before any runtime call.
+            check_acp_routes(env, &persona, &session_id, None, &socket)?;
             if env.spawn_runtime
                 && env
                     .runtime
@@ -94,7 +97,6 @@ pub(crate) fn spin_up_acp_http(
                     .unwrap_or_else(|| state.config.repo_root.clone()),
             };
             let cwd = acp_workspace_dir(&cwd)?;
-            check_acp_routes(env, &persona, &session_id, None, &socket)?;
             let policy = caller.registry_policy();
             let registration = check_registration(&*store, &v, OwnAgent::AsIs, policy)?;
             let agent = register_spun_up_agent(&*store, &v, by, policy, registration)?;
@@ -1118,6 +1120,81 @@ mod tests {
         assert_eq!(factory.resumes.lock().unwrap().len(), 1);
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         assert!(RouteTable::read_writer_file(&path).is_err());
+    }
+
+    #[test]
+    fn round_one_protocol_acp_launch_refuses_quarantined_route_before_runtime_check() {
+        let home = tempfile::tempdir().unwrap();
+        let state = crate::HubState::new(crate::HubServerConfig {
+            store_path: home.path().join("fixture.fls"),
+            home_override: Some(home.path().into()),
+            repo_root: home.path().into(),
+            ..Default::default()
+        });
+        state.set_acp_wire_socket(Some(home.path().join("hub-acp.sock")));
+        let factory = Arc::new(FakeFactory::default());
+        state
+            .acp_sessions
+            .registry
+            .register(InteractiveSessionProtocol::AcpV1Stdio, factory.clone());
+        crate::settings::update(
+            home.path(),
+            serde_json::from_value(serde_json::json!({"acp_opt_in":true})).unwrap(),
+        )
+        .unwrap();
+
+        let path = state.route_files().primary();
+        let mut table = RouteTable::default();
+        table.upsert_explicit(
+            "ada",
+            VendorRoute::codex("fixture-quarantined-thread".into(), None),
+            stamp::now(),
+        );
+        table.save(Some(&path)).unwrap();
+        let mut raw = serde_json::to_value(table).unwrap();
+        raw["entries"]["ada"]["route"]["session_protocol"] = serde_json::json!("future_v2");
+        let bytes = serde_json::to_vec(&raw).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let runtime = FakeRuntime::running(&["Ada:claude"]);
+        let env = LifecycleEnv {
+            spawn_runtime: true,
+            runtime: &runtime,
+            ..crate::api::lifecycle_env(&state)
+        };
+        let result = spin_up_acp_http(
+            &state,
+            &env,
+            &SpinUpRequest {
+                session_protocol: SessionProtocolKind::AcpV1Stdio,
+                persona: "ada".into(),
+                vendor: "claude".into(),
+                project: "test-project".into(),
+                role: "assistant".into(),
+                cwd: Some(home.path().canonicalize().unwrap().to_str().unwrap().into()),
+                posture: fl_core::permissions::Posture::Auto,
+                ..Default::default()
+            },
+            "owner",
+            Caller::Owner,
+        );
+        assert_eq!(runtime.exists_calls.get(), 0, "native Host was queried");
+        assert!(
+            matches!(
+                result,
+                Err(LifecycleError::ProtocolConflict {
+                    code: "unknown_session_protocol",
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        assert!(factory.launches.lock().unwrap().is_empty());
+        assert!(factory.resumes.lock().unwrap().is_empty());
+        let store = state.open_store().unwrap();
+        assert!(store.list_agents(None, true).unwrap().is_empty());
+        assert!(list_hosted_sessions(&*store).unwrap().is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 
     #[test]

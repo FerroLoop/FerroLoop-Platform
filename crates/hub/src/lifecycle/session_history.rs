@@ -200,23 +200,21 @@ pub(super) fn preserve_outgoing<S: StateStore>(
     record: &HostedSessionRecord,
     files: RouteFiles<'_>,
 ) -> Result<(), LifecycleError> {
-    preserve_recorded(store, record)?;
-    if registration_generation(record).is_none() {
-        return Ok(());
+    let mut registrations = Vec::new();
+    if registration_generation(record).is_some() {
+        // Check each saved snapshot, including legacy registrations that never made
+        // it into the primary, before writing any history for the outgoing record.
+        for path in files.cleanup_paths() {
+            if let Some(entry) = read_known_saved_route(&path, &record.persona)?
+                .and_then(|routes| routes.get(&record.persona).cloned())
+            {
+                registrations.push(entry);
+            }
+        }
     }
-    for path in files.cleanup_paths() {
-        // Read each snapshot where it was actually saved, including legacy
-        // registrations that never made it into the primary.
-        match path.symlink_metadata() {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(route_file_error("read", &path, error)),
-        }
-        let routes = RouteTable::load_for_write(Some(&path))
-            .map_err(|error| LifecycleError::Store(error.to_string()))?;
-        if let Some(entry) = routes.get(&record.persona) {
-            preserve_route_owner(store, [record], entry)?;
-        }
+    preserve_recorded(store, record)?;
+    for entry in &registrations {
+        preserve_route_owner(store, [record], entry)?;
     }
     Ok(())
 }
