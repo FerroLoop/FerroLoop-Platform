@@ -307,7 +307,7 @@ pub(super) fn provision_hosted_thread(
 }
 
 #[cfg(unix)]
-fn provisioned_thread_id(response: &Value) -> Result<&str, &'static str> {
+pub(super) fn provisioned_thread_id(response: &Value) -> Result<&str, &'static str> {
     response["thread"]["id"]
         .as_str()
         .filter(|id| crate::startup::valid_thread_id(id))
@@ -315,7 +315,10 @@ fn provisioned_thread_id(response: &Value) -> Result<&str, &'static str> {
 }
 
 #[cfg(unix)]
-fn verify_provisioned_thread_metadata(response: &Value, cwd: &Path) -> Result<(), &'static str> {
+pub(super) fn verify_provisioned_thread_metadata(
+    response: &Value,
+    cwd: &Path,
+) -> Result<(), &'static str> {
     let thread = &response["thread"];
     if thread["historyMode"] != "paginated" {
         return Err("managed Codex daemon did not return paginated history");

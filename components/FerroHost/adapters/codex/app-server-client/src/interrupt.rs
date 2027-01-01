@@ -42,7 +42,7 @@ impl Adapter for PreparedInterrupt {
 // The app-server belongs to this user. Keep the connected descriptor for
 // preflight and submission, and also recheck the path at the mutation boundary.
 #[cfg(target_os = "linux")]
-fn local_peer(stream: &UnixStream) -> bool {
+pub(super) fn local_peer_pid(stream: &UnixStream) -> Option<u32> {
     use std::os::fd::AsRawFd;
     let mut credentials = std::mem::MaybeUninit::<libc::ucred>::uninit();
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
@@ -58,16 +58,19 @@ fn local_peer(stream: &UnixStream) -> bool {
         ) != 0
             || len as usize != std::mem::size_of::<libc::ucred>()
         {
-            return false;
+            return None;
         }
         let peer = credentials.assume_init();
-        peer.pid > 0 && peer.uid == libc::geteuid()
+        if peer.pid <= 0 || peer.uid != libc::geteuid() {
+            return None;
+        }
+        u32::try_from(peer.pid).ok()
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn local_peer(_: &UnixStream) -> bool {
-    false
+pub(super) fn local_peer_pid(_: &UnixStream) -> Option<u32> {
+    None
 }
 
 impl PreparedInterrupt {
@@ -104,7 +107,7 @@ impl PreparedInterrupt {
             .ok_or("interrupt socket unavailable")?;
         let stream = connect_for_steering(socket, deadline, check_socket)
             .map_err(|_| "cannot connect to interrupt socket")?;
-        if !local_peer(&stream)
+        if local_peer_pid(&stream).is_none()
             || VendorDaemonLaunchEvidence::socket_identity(socket) != Some(identity)
         {
             return Err("cannot confirm local interrupt peer".into());

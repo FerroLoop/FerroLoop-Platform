@@ -72,22 +72,22 @@ impl ServerConn {
 
     /// Send one unmasked server frame (the length form follows the payload size).
     pub fn send_frame(&mut self, fin: bool, opcode: u8, payload: &[u8]) {
-        let mut out = vec![if fin { 0x80 } else { 0 } | opcode];
-        if payload.len() < 126 {
-            out.push(payload.len() as u8);
-        } else if let Ok(n) = u16::try_from(payload.len()) {
-            out.push(126);
-            out.extend_from_slice(&n.to_be_bytes());
-        } else {
-            out.push(127);
-            out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
-        }
-        out.extend_from_slice(payload);
+        let mut out = Vec::new();
+        append_server_frame(&mut out, fin, opcode, payload);
         self.write_raw(&out);
     }
 
     pub fn send_text(&mut self, text: &str) {
         self.send_frame(true, OP_TEXT, text.as_bytes());
+    }
+
+    /// Coalesce multiple complete text frames into one write.
+    pub fn send_text_batch(&mut self, messages: &[&str]) {
+        let mut out = Vec::new();
+        for message in messages {
+            append_server_frame(&mut out, true, OP_TEXT, message.as_bytes());
+        }
+        self.write_raw(&out);
     }
 
     /// Read one client frame (independent of the production encoder) and log it.
@@ -117,6 +117,20 @@ impl ServerConn {
     pub fn drain_until_eof(&mut self) {
         while self.read_client_frame().is_some() {}
     }
+}
+
+fn append_server_frame(out: &mut Vec<u8>, fin: bool, opcode: u8, payload: &[u8]) {
+    out.push(if fin { 0x80 } else { 0 } | opcode);
+    if payload.len() < 126 {
+        out.push(payload.len() as u8);
+    } else if let Ok(n) = u16::try_from(payload.len()) {
+        out.push(126);
+        out.extend_from_slice(&n.to_be_bytes());
+    } else {
+        out.push(127);
+        out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
+    out.extend_from_slice(payload);
 }
 
 fn parse_client_frame(buf: &[u8]) -> Option<(Received, usize)> {

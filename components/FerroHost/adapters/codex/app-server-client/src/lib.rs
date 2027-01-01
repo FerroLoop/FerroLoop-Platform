@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 mod exact_prompt;
+pub mod interactive;
 mod interrupt;
 pub use interrupt::PreparedInterrupt;
 mod unique_json;
@@ -994,10 +995,30 @@ fn connect_for_steering(
 /// past the operation deadline. Nonblocking sends plus poll bound both partial progress and
 /// readiness waits. This connection is exclusively owned; restore blocking mode on every exit
 /// so its existing deadline readers retain their behavior. No worker thread outlives a call.
-fn write_with_deadline(stream: &UnixStream, mut bytes: &[u8], deadline: Instant) -> io::Result<()> {
+fn write_with_deadline(stream: &UnixStream, bytes: &[u8], deadline: Instant) -> io::Result<()> {
+    write_with_progress(stream, bytes, deadline).map_err(|error| error.source)
+}
+
+#[derive(Debug)]
+struct SocketWriteError {
+    source: io::Error,
+    wrote: bool,
+}
+
+fn write_with_progress(
+    stream: &UnixStream,
+    mut bytes: &[u8],
+    deadline: Instant,
+) -> Result<(), SocketWriteError> {
     use std::os::fd::AsRawFd;
     let socket = socket2::SockRef::from(stream);
-    socket.set_nonblocking(true)?;
+    socket
+        .set_nonblocking(true)
+        .map_err(|source| SocketWriteError {
+            source,
+            wrote: false,
+        })?;
+    let initial_len = bytes.len();
     let result = (|| {
         let mut writer = stream;
         while !bytes.is_empty() {
@@ -1039,7 +1060,10 @@ fn write_with_deadline(stream: &UnixStream, mut bytes: &[u8], deadline: Instant)
         Ok(())
     })();
     let restored = socket.set_nonblocking(false);
-    result.and(restored)
+    result.and(restored).map_err(|source| SocketWriteError {
+        source,
+        wrote: bytes.len() != initial_len,
+    })
 }
 
 fn read_with_timeout(
@@ -1051,30 +1075,36 @@ fn read_with_timeout(
         Ok(()) => stream.read(buf),
         #[cfg(target_vendor = "apple")]
         Err(timeout_error) if timeout_error.raw_os_error() == Some(libc::EINVAL) => {
-            use std::os::fd::AsRawFd;
-
             // Darwin rejects SO_RCVTIMEO after the peer disconnects, even when the receive
             // queue still holds data. A nonblocking receive can drain it or observe EOF.
-            // SAFETY: the stream owns a live socket and buf is writable for its full length.
-            let received = unsafe {
-                libc::recv(
-                    stream.as_raw_fd(),
-                    buf.as_mut_ptr().cast(),
-                    buf.len(),
-                    libc::MSG_DONTWAIT,
-                )
-            };
-            if received >= 0 {
-                return Ok(received as usize);
-            }
-            let read_error = io::Error::last_os_error();
-            if read_error.kind() == io::ErrorKind::WouldBlock {
-                Err(timeout_error)
-            } else {
-                Err(read_error)
-            }
+            read_available(stream, buf).map_err(|read_error| {
+                if read_error.kind() == io::ErrorKind::WouldBlock {
+                    timeout_error
+                } else {
+                    read_error
+                }
+            })
         }
         Err(error) => Err(error),
+    }
+}
+
+fn read_available(stream: &UnixStream, buf: &mut [u8]) -> io::Result<usize> {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: the stream owns a live socket and buf is writable for its full length.
+    let received = unsafe {
+        libc::recv(
+            stream.as_raw_fd(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            libc::MSG_DONTWAIT,
+        )
+    };
+    if received >= 0 {
+        Ok(received as usize)
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
