@@ -5835,9 +5835,9 @@ impl AcpSession {
     /// and `agent_message_chunk` updates (never private reasoning / `agent_thought_chunk`, tool
     /// payloads, or vendor database scraping), and NEVER acts as delivery or execution proof.
     pub fn transcript_snapshot(&self) -> InteractiveTranscriptSnapshot {
-        let shutting_down = self.conn.shutting_down.load(Ordering::Acquire);
         let (lock, _) = &*self.conn.state;
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let shutting_down = self.conn.shutting_down.load(Ordering::Acquire);
         let control_alive = if shutting_down || guard.reader_closed {
             false
         } else {

@@ -21471,7 +21471,10 @@ fn transcript_fresh_session_empty_available_projects_visible_text_and_excludes_t
     assert_eq!(snap.entries[1].role, InteractiveTranscriptRole::Assistant);
     assert_eq!(snap.entries[1].content, "main.rs boots the CLI.");
     assert!(!snap.entries[1].streaming);
-    assert_eq!(snap.entries[1].entry_key.as_deref(), Some("msg-visible-1"));
+    assert_eq!(
+        snap.entries[1].entry_key.as_deref(),
+        Some("msg:assistant:msg-visible-1")
+    );
     assert_eq!(snap.entries[1].message_id.as_deref(), Some("msg-visible-1"));
     assert_eq!(snap.entries[1].turn_id.as_deref(), Some("msg-visible-1"));
     assert_eq!(
@@ -21696,7 +21699,14 @@ fn transcript_live_user_echo_deduplicates_and_non_echoing_server_retains_prompt(
         ]
     );
     assert_eq!(snap.entries[0].message_id.as_deref(), Some("usr-echo-1"));
-    assert_eq!(snap.entries[0].entry_key.as_deref(), Some("usr-echo-1"));
+    assert!(
+        matches!(
+            snap.entries[0].entry_key.as_deref(),
+            Some("prompt:req-echo-1" | "msg:user:usr-echo-1")
+        ),
+        "expected stable prompt key or role-scoped message key, got {:?}",
+        snap.entries[0].entry_key
+    );
     assert_eq!(
         snap.entries[2].entry_key.as_deref(),
         Some("prompt:req-echo-2")

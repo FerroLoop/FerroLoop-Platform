@@ -336,7 +336,8 @@ impl TranscriptBuffer {
             .flatten();
         let entry_key = update
             .message_id
-            .clone()
+            .as_deref()
+            .map(|mid| message_entry_key(role, mid))
             .unwrap_or_else(|| self.alloc_entry_key());
         self.insert_committed_entry(
             self.entries.len(),
@@ -477,7 +478,8 @@ impl TranscriptBuffer {
 
                 let entry_key = update
                     .message_id
-                    .clone()
+                    .as_deref()
+                    .map(|mid| message_entry_key(InteractiveTranscriptRole::Assistant, mid))
                     .unwrap_or_else(|| self.alloc_entry_key());
                 self.insert_committed_entry(
                     self.entries.len(),
@@ -504,12 +506,12 @@ impl TranscriptBuffer {
         if let Some(user_idx) = self.find_active_prompt_user_slot(active_ctx.rpc_id) {
             if self.entries[user_idx].local_prompt_echo {
                 // First live server echo for the active prompt: replace local echo text in place,
-                // commit if not yet committed, and attach `message_id` if present.
+                // commit if not yet committed, and attach `message_id` if present. Keep
+                // `entry_key` immutable once an entry has been committed.
                 let was_committed = self.entries[user_idx].committed;
                 let old_content = self.entries[user_idx].content.clone();
                 let old_len = old_content.len();
                 let old_mid = self.entries[user_idx].message_id.clone();
-                let old_key = self.entries[user_idx].entry_key.clone();
                 let old_truncated = self.truncated;
 
                 let (clipped_slice, clipped_now) = clip_str_utf8(text, self.limits.max_entry_bytes);
@@ -523,7 +525,9 @@ impl TranscriptBuffer {
                 entry.clipped = clipped_now;
                 if let Some(mid) = update.message_id.as_ref() {
                     entry.message_id = Some(mid.clone());
-                    entry.entry_key = mid.clone();
+                    if !was_committed {
+                        entry.entry_key = message_entry_key(InteractiveTranscriptRole::User, mid);
+                    }
                 }
 
                 if was_committed {
@@ -544,11 +548,10 @@ impl TranscriptBuffer {
                     || bounds_changed
                     || latched_partial
                     || self.truncated != old_truncated
-                    || self.entries.get(user_idx).is_some_and(|e| {
-                        e.content != old_content
-                            || e.message_id != old_mid
-                            || e.entry_key != old_key
-                    });
+                    || self
+                        .entries
+                        .get(user_idx)
+                        .is_some_and(|e| e.content != old_content || e.message_id != old_mid);
                 if visible_changed {
                     self.bump_revision();
                 }
@@ -568,7 +571,6 @@ impl TranscriptBuffer {
                     && let Some(mid) = update.message_id.as_ref()
                 {
                     self.entries[user_idx].message_id = Some(mid.clone());
-                    self.entries[user_idx].entry_key = mid.clone();
                     metadata_changed = true;
                 }
                 let mutated = self.append_to_committed_entry(
@@ -588,7 +590,8 @@ impl TranscriptBuffer {
             let insert_idx = user_idx + 1;
             let entry_key = update
                 .message_id
-                .clone()
+                .as_deref()
+                .map(|mid| message_entry_key(InteractiveTranscriptRole::User, mid))
                 .unwrap_or_else(|| self.alloc_entry_key());
             self.insert_committed_entry(
                 insert_idx,
@@ -612,7 +615,8 @@ impl TranscriptBuffer {
         let insert_idx = self.find_active_turn_start(active_ctx.rpc_id);
         let entry_key = update
             .message_id
-            .clone()
+            .as_deref()
+            .map(|mid| message_entry_key(InteractiveTranscriptRole::User, mid))
             .unwrap_or_else(|| format!("prompt:{}", active_ctx.request_id));
         self.insert_committed_entry(
             insert_idx,
@@ -645,7 +649,6 @@ impl TranscriptBuffer {
                 let old_content = self.entries[user_idx].content.clone();
                 let old_len = old_content.len();
                 let old_mid = self.entries[user_idx].message_id.clone();
-                let old_key = self.entries[user_idx].entry_key.clone();
                 let old_truncated = self.truncated;
 
                 let (clipped_slice, clipped_now) = clip_str_utf8(text, self.limits.max_entry_bytes);
@@ -658,7 +661,6 @@ impl TranscriptBuffer {
                 entry.clipped = clipped_now;
                 if let Some(mid) = update.message_id.as_ref() {
                     entry.message_id = Some(mid.clone());
-                    entry.entry_key = mid.clone();
                 }
 
                 self.committed_total_bytes = self
@@ -671,11 +673,10 @@ impl TranscriptBuffer {
                 let bounds_changed = self.enforce_bounds();
                 let visible_changed = bounds_changed
                     || self.truncated != old_truncated
-                    || self.entries.get(user_idx).is_some_and(|e| {
-                        e.content != old_content
-                            || e.message_id != old_mid
-                            || e.entry_key != old_key
-                    });
+                    || self
+                        .entries
+                        .get(user_idx)
+                        .is_some_and(|e| e.content != old_content || e.message_id != old_mid);
                 if visible_changed {
                     self.bump_revision();
                 }
@@ -694,7 +695,8 @@ impl TranscriptBuffer {
             }
             let entry_key = update
                 .message_id
-                .clone()
+                .as_deref()
+                .map(|mid| message_entry_key(InteractiveTranscriptRole::User, mid))
                 .unwrap_or_else(|| self.alloc_entry_key());
             self.insert_committed_entry(
                 insert_idx,
@@ -747,7 +749,8 @@ impl TranscriptBuffer {
 
         let entry_key = update
             .message_id
-            .clone()
+            .as_deref()
+            .map(|mid| message_entry_key(InteractiveTranscriptRole::Assistant, mid))
             .unwrap_or_else(|| self.alloc_entry_key());
         self.insert_committed_entry(
             insert_idx,
@@ -774,7 +777,6 @@ impl TranscriptBuffer {
             let prev = &self.entries[prev_idx];
             if prev.committed && prev.role == role {
                 let compatible_request = update.client_request_id.is_none()
-                    || prev.client_request_id.is_none()
                     || update.client_request_id == prev.client_request_id;
                 if role == InteractiveTranscriptRole::User
                     && prev.local_prompt_echo
@@ -783,7 +785,6 @@ impl TranscriptBuffer {
                     let old_content = prev.content.clone();
                     let old_len = old_content.len();
                     let old_mid = prev.message_id.clone();
-                    let old_key = prev.entry_key.clone();
                     let old_truncated = self.truncated;
 
                     let (clipped_slice, clipped_now) =
@@ -797,12 +798,6 @@ impl TranscriptBuffer {
                     entry.clipped = clipped_now;
                     if let Some(mid) = update.message_id.as_ref() {
                         entry.message_id = Some(mid.clone());
-                        entry.entry_key = mid.clone();
-                    }
-                    if entry.client_request_id.is_none()
-                        && let Some(req) = update.client_request_id.as_ref()
-                    {
-                        entry.client_request_id = Some(req.clone());
                     }
 
                     self.committed_total_bytes = self
@@ -815,11 +810,10 @@ impl TranscriptBuffer {
                     let bounds_changed = self.enforce_bounds();
                     let visible_changed = bounds_changed
                         || self.truncated != old_truncated
-                        || self.entries.get(prev_idx).is_some_and(|e| {
-                            e.content != old_content
-                                || e.message_id != old_mid
-                                || e.entry_key != old_key
-                        });
+                        || self
+                            .entries
+                            .get(prev_idx)
+                            .is_some_and(|e| e.content != old_content || e.message_id != old_mid);
                     if visible_changed {
                         self.bump_revision();
                     }
@@ -846,7 +840,8 @@ impl TranscriptBuffer {
             .flatten();
         let entry_key = update
             .message_id
-            .clone()
+            .as_deref()
+            .map(|mid| message_entry_key(role, mid))
             .unwrap_or_else(|| self.alloc_entry_key());
         self.insert_committed_entry(
             insert_idx,
@@ -893,7 +888,8 @@ impl TranscriptBuffer {
             .flatten();
         let entry_key = update
             .message_id
-            .clone()
+            .as_deref()
+            .map(|mid| message_entry_key(role, mid))
             .unwrap_or_else(|| self.alloc_entry_key());
         self.insert_committed_entry(
             self.entries.len(),
@@ -1023,7 +1019,9 @@ impl TranscriptBuffer {
 
         let old_len = entry.content.len();
         let remaining = self.limits.max_entry_bytes.saturating_sub(old_len);
-        let overflowed = if remaining == 0 {
+        let overflowed = if entry.clipped {
+            true
+        } else if remaining == 0 {
             entry.clipped = true;
             true
         } else if delta.len() <= remaining {
@@ -1116,6 +1114,13 @@ impl TranscriptBuffer {
 
     fn bump_revision(&mut self) {
         self.revision = self.revision.saturating_add(1);
+    }
+}
+
+fn message_entry_key(role: InteractiveTranscriptRole, message_id: &str) -> String {
+    match role {
+        InteractiveTranscriptRole::User => format!("msg:user:{message_id}"),
+        InteractiveTranscriptRole::Assistant => format!("msg:assistant:{message_id}"),
     }
 }
 
@@ -1351,5 +1356,339 @@ mod tests {
         assert_eq!(snap.entries[2].content, "part2");
         assert_eq!(snap.entries[2].message_id.as_deref(), Some("m2"));
         assert!(!snap.entries[2].streaming);
+    }
+
+    #[test]
+    fn clipped_entry_ignores_trailing_ascii_after_multibyte_utf8_clip() {
+        let mut buf = TranscriptBuffer::new(TranscriptLimits {
+            max_entries: 16,
+            max_entry_bytes: 5,
+            max_total_bytes: 64,
+        });
+        buf.reset_for_open(SessionOpenKind::New);
+
+        // Case 1: Initial insert clips a 4-byte UTF-8 char straddling `max_entry_bytes = 5`,
+        // leaving 3 unused bytes (`"ab".len() == 2 < 5`).
+        buf.project_replayed_update(&agent_chunk(Some("ab🦀"), Some("m1"), None));
+        let snap1 = buf.snapshot(test_binding());
+        assert_eq!(snap1.entries.len(), 1);
+        assert_eq!(snap1.entries[0].content, "ab");
+        assert!(snap1.truncated);
+
+        // A subsequent short ASCII delta MUST NOT splice onto the truncated prefix or bump rev.
+        buf.project_replayed_update(&agent_chunk(Some("!"), Some("m1"), None));
+        let snap2 = buf.snapshot(test_binding());
+        assert_eq!(snap2.entries[0].content, "ab");
+        assert!(snap2.truncated);
+        assert_eq!(snap2.revision, snap1.revision);
+
+        // Case 2: Multi-byte UTF-8 clip occurring on append rather than initial insert.
+        buf.project_replayed_update(&agent_chunk(Some("xy"), Some("m2"), None));
+        buf.project_replayed_update(&agent_chunk(Some("🦀"), Some("m2"), None));
+        let snap3 = buf.snapshot(test_binding());
+        assert_eq!(snap3.entries[1].content, "xy");
+        assert!(snap3.truncated);
+
+        buf.project_replayed_update(&agent_chunk(Some("z"), Some("m2"), None));
+        let snap4 = buf.snapshot(test_binding());
+        assert_eq!(snap4.entries[1].content, "xy");
+        assert_eq!(snap4.revision, snap3.revision);
+    }
+
+    #[test]
+    fn clipped_entry_ignores_trailing_ascii_after_max_total_bytes_clip() {
+        // Case 1: ASCII sole entry clipped by `enforce_bounds()` to `max_total_bytes < max_entry_bytes`.
+        let mut buf = TranscriptBuffer::new(TranscriptLimits {
+            max_entries: 16,
+            max_entry_bytes: 64,
+            max_total_bytes: 5,
+        });
+        buf.reset_for_open(SessionOpenKind::New);
+
+        buf.project_replayed_update(&agent_chunk(Some("abcdefg"), Some("m-tot"), None));
+        let snap1 = buf.snapshot(test_binding());
+        assert_eq!(snap1.entries.len(), 1);
+        assert_eq!(snap1.entries[0].content, "abcde");
+        assert!(snap1.truncated);
+
+        buf.project_replayed_update(&agent_chunk(Some("!"), Some("m-tot"), None));
+        let snap2 = buf.snapshot(test_binding());
+        assert_eq!(snap2.entries[0].content, "abcde");
+        assert!(snap2.truncated);
+        assert_eq!(snap2.revision, snap1.revision);
+
+        // Case 2: Multi-byte UTF-8 sole entry clipped to `max_total_bytes < max_entry_bytes`
+        // leaving spare bytes even under `max_total_bytes`.
+        let mut buf_utf8 = TranscriptBuffer::new(TranscriptLimits {
+            max_entries: 16,
+            max_entry_bytes: 64,
+            max_total_bytes: 5,
+        });
+        buf_utf8.reset_for_open(SessionOpenKind::New);
+
+        buf_utf8.project_replayed_update(&agent_chunk(Some("ab🦀"), Some("m-utf8"), None));
+        let snap_u1 = buf_utf8.snapshot(test_binding());
+        assert_eq!(snap_u1.entries.len(), 1);
+        assert_eq!(snap_u1.entries[0].content, "ab");
+        assert!(snap_u1.truncated);
+
+        buf_utf8.project_replayed_update(&agent_chunk(Some("!"), Some("m-utf8"), None));
+        let snap_u2 = buf_utf8.snapshot(test_binding());
+        assert_eq!(snap_u2.entries[0].content, "ab");
+        assert!(snap_u2.truncated);
+        assert_eq!(snap_u2.revision, snap_u1.revision);
+    }
+
+    #[test]
+    fn foreign_client_request_id_does_not_merge_into_untagged_replayed_or_idle_entry() {
+        // Subcase A: Untagged replayed `Assistant` entry must not absorb an explicit foreign
+        // `client_request_id` whose `User` slot is absent/evicted.
+        let mut buf = TranscriptBuffer::default();
+        buf.reset_for_open(SessionOpenKind::Load);
+        buf.project_replayed_update(&agent_chunk(Some("replayed reply"), None, None));
+
+        let rpc2 = RpcId::Number(2);
+        buf.reserve_local_prompt(rpc2.clone(), "req-2".to_owned(), "turn two");
+        buf.commit_local_prompt(&rpc2);
+        let ctx2 = ActivePromptContext {
+            rpc_id: &rpc2,
+            request_id: "req-2",
+            observed_turn_id: None,
+        };
+
+        buf.project_live_update(
+            &agent_chunk(Some("late foreign"), None, Some("req-old")),
+            Some(ctx2),
+            false,
+            false,
+        );
+        // A second chunk for the same foreign request coalesces into the newly inserted entry.
+        buf.project_live_update(
+            &agent_chunk(Some(" reply"), None, Some("req-old")),
+            Some(ctx2),
+            false,
+            false,
+        );
+
+        let snap = buf.snapshot(test_binding());
+        assert_eq!(snap.entries.len(), 3);
+        assert_eq!(snap.entries[0].role, InteractiveTranscriptRole::Assistant);
+        assert_eq!(snap.entries[0].content, "replayed reply");
+        assert_eq!(snap.entries[0].client_request_id, None);
+        assert_eq!(snap.entries[1].role, InteractiveTranscriptRole::Assistant);
+        assert_eq!(snap.entries[1].content, "late foreign reply");
+        assert_eq!(
+            snap.entries[1].client_request_id.as_deref(),
+            Some("req-old")
+        );
+        assert!(!snap.entries[1].streaming);
+        assert_eq!(snap.entries[2].role, InteractiveTranscriptRole::User);
+        assert_eq!(snap.entries[2].content, "turn two");
+
+        // Subcase B: Untagged idle `User` entry must not absorb an explicit foreign
+        // `client_request_id` `User` update either.
+        let mut buf_user = TranscriptBuffer::default();
+        buf_user.reset_for_open(SessionOpenKind::New);
+        buf_user.project_live_update(
+            &user_chunk(Some("idle user"), None, None),
+            None,
+            false,
+            false,
+        );
+
+        buf_user.reserve_local_prompt(rpc2.clone(), "req-2".to_owned(), "active turn");
+        buf_user.commit_local_prompt(&rpc2);
+        buf_user.project_live_update(
+            &user_chunk(Some("foreign user"), None, Some("req-old")),
+            Some(ctx2),
+            false,
+            false,
+        );
+
+        let snap_u = buf_user.snapshot(test_binding());
+        assert_eq!(snap_u.entries.len(), 3);
+        assert_eq!(snap_u.entries[0].content, "idle user");
+        assert_eq!(snap_u.entries[0].client_request_id, None);
+        assert_eq!(snap_u.entries[1].content, "foreign user");
+        assert_eq!(
+            snap_u.entries[1].client_request_id.as_deref(),
+            Some("req-old")
+        );
+        assert_eq!(snap_u.entries[2].content, "active turn");
+    }
+
+    #[test]
+    fn committed_entry_key_is_immutable_and_message_keys_are_role_scoped() {
+        // 1. Committed local prompt keeps its `entry_key` when a live `UserMessageChunk` echo
+        //    later supplies `message_id` (both first echo and follow-up chunk).
+        let mut buf = TranscriptBuffer::default();
+        buf.reset_for_open(SessionOpenKind::New);
+
+        let rpc1 = RpcId::Number(1);
+        buf.reserve_local_prompt(rpc1.clone(), "req-1".to_owned(), "hello");
+        assert!(buf.commit_local_prompt(&rpc1));
+        let before_echo = buf.snapshot(test_binding());
+        assert_eq!(
+            before_echo.entries[0].entry_key.as_deref(),
+            Some("prompt:req-1")
+        );
+        assert_eq!(before_echo.entries[0].message_id, None);
+
+        let ctx1 = ActivePromptContext {
+            rpc_id: &rpc1,
+            request_id: "req-1",
+            observed_turn_id: None,
+        };
+        buf.project_live_update(
+            &user_chunk(Some("hello"), Some("usr-1"), None),
+            Some(ctx1),
+            false,
+            false,
+        );
+        let after_echo = buf.snapshot(test_binding());
+        assert_eq!(after_echo.entries.len(), 1);
+        assert_eq!(
+            after_echo.entries[0].entry_key,
+            before_echo.entries[0].entry_key
+        );
+        assert_eq!(after_echo.entries[0].message_id.as_deref(), Some("usr-1"));
+        assert!(after_echo.revision > before_echo.revision);
+
+        // Two-step echo where `message_id` arrives only on the second chunk also keeps `entry_key`.
+        let rpc2 = RpcId::Number(2);
+        buf.reserve_local_prompt(rpc2.clone(), "req-2".to_owned(), "part1 part2");
+        assert!(buf.commit_local_prompt(&rpc2));
+        let ctx2 = ActivePromptContext {
+            rpc_id: &rpc2,
+            request_id: "req-2",
+            observed_turn_id: None,
+        };
+        buf.project_live_update(
+            &user_chunk(Some("part1 "), None, None),
+            Some(ctx2),
+            false,
+            false,
+        );
+        buf.project_live_update(
+            &user_chunk(Some("part2"), Some("usr-2"), None),
+            Some(ctx2),
+            false,
+            false,
+        );
+        let after_two_step = buf.snapshot(test_binding());
+        assert_eq!(after_two_step.entries[1].content, "part1 part2");
+        assert_eq!(
+            after_two_step.entries[1].entry_key.as_deref(),
+            Some("prompt:req-2")
+        );
+        assert_eq!(
+            after_two_step.entries[1].message_id.as_deref(),
+            Some("usr-2")
+        );
+
+        // 2. Uncommitted local prompt echoed before `commit_local_prompt` gets role-scoped key
+        //    on commit, and stays distinct from an Assistant entry sharing the same `message_id`.
+        let rpc3 = RpcId::Number(3);
+        buf.reserve_local_prompt(rpc3.clone(), "req-3".to_owned(), "shared prompt");
+        let ctx3 = ActivePromptContext {
+            rpc_id: &rpc3,
+            request_id: "req-3",
+            observed_turn_id: Some("shared-id"),
+        };
+        buf.project_live_update(
+            &user_chunk(Some("shared prompt"), Some("shared-id"), None),
+            Some(ctx3),
+            false,
+            false,
+        );
+        assert!(!buf.commit_local_prompt(&rpc3));
+        buf.project_live_update(
+            &agent_chunk(Some("shared reply"), Some("shared-id"), None),
+            Some(ctx3),
+            false,
+            false,
+        );
+        let after_shared = buf.snapshot(test_binding());
+        assert_eq!(
+            after_shared.entries[2].entry_key.as_deref(),
+            Some("msg:user:shared-id")
+        );
+        assert_eq!(
+            after_shared.entries[3].entry_key.as_deref(),
+            Some("msg:assistant:shared-id")
+        );
+        assert_ne!(
+            after_shared.entries[2].entry_key,
+            after_shared.entries[3].entry_key
+        );
+
+        // 3. Replayed `User` and `Assistant` sharing the same `message_id` also get distinct
+        //    role-scoped `entry_key`s and append independently.
+        let mut replay_buf = TranscriptBuffer::default();
+        replay_buf.reset_for_open(SessionOpenKind::Load);
+        replay_buf.project_replayed_update(&user_chunk(Some("u1"), Some("dup"), None));
+        replay_buf.project_replayed_update(&agent_chunk(Some("a1"), Some("dup"), None));
+        replay_buf.project_replayed_update(&user_chunk(Some("+u2"), Some("dup"), None));
+        replay_buf.project_replayed_update(&agent_chunk(Some("+a2"), Some("dup"), None));
+
+        let replay_snap = replay_buf.snapshot(test_binding());
+        assert_eq!(replay_snap.entries.len(), 2);
+        assert_eq!(replay_snap.entries[0].content, "u1+u2");
+        assert_eq!(
+            replay_snap.entries[0].entry_key.as_deref(),
+            Some("msg:user:dup")
+        );
+        assert_eq!(replay_snap.entries[1].content, "a1+a2");
+        assert_eq!(
+            replay_snap.entries[1].entry_key.as_deref(),
+            Some("msg:assistant:dup")
+        );
+
+        // 4. Late Tier 2 (earlier-turn) and Tier 3 (pre-prompt) `UserMessageChunk` echoes on
+        //    already-committed local prompts populate `message_id` without mutating `entry_key`.
+        let mut t2_buf = TranscriptBuffer::default();
+        t2_buf.reset_for_open(SessionOpenKind::New);
+        let p1 = RpcId::Number(10);
+        let p2 = RpcId::Number(11);
+        t2_buf.reserve_local_prompt(p1.clone(), "req-p1".to_owned(), "p1 text");
+        t2_buf.commit_local_prompt(&p1);
+        t2_buf.reserve_local_prompt(p2.clone(), "req-p2".to_owned(), "p2 text");
+        t2_buf.commit_local_prompt(&p2);
+        let ctx_p2 = ActivePromptContext {
+            rpc_id: &p2,
+            request_id: "req-p2",
+            observed_turn_id: None,
+        };
+        t2_buf.project_live_update(
+            &user_chunk(Some("p1 text"), Some("late-t2"), Some("req-p1")),
+            Some(ctx_p2),
+            false,
+            false,
+        );
+        let t2_snap = t2_buf.snapshot(test_binding());
+        assert_eq!(
+            t2_snap.entries[0].entry_key.as_deref(),
+            Some("prompt:req-p1")
+        );
+        assert_eq!(t2_snap.entries[0].message_id.as_deref(), Some("late-t2"));
+
+        let mut t3_buf = TranscriptBuffer::default();
+        t3_buf.reset_for_open(SessionOpenKind::New);
+        t3_buf.reserve_local_prompt(p1.clone(), "req-p1".to_owned(), "p1 text");
+        t3_buf.commit_local_prompt(&p1);
+        t3_buf.reserve_local_prompt(p2.clone(), "req-p2".to_owned(), "p2 text");
+        t3_buf.commit_local_prompt(&p2);
+        t3_buf.project_live_update(
+            &user_chunk(Some("p1 text"), Some("late-t3"), None),
+            Some(ctx_p2),
+            true,
+            false,
+        );
+        let t3_snap = t3_buf.snapshot(test_binding());
+        assert_eq!(
+            t3_snap.entries[0].entry_key.as_deref(),
+            Some("prompt:req-p1")
+        );
+        assert_eq!(t3_snap.entries[0].message_id.as_deref(), Some("late-t3"));
     }
 }
