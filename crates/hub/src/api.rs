@@ -22630,6 +22630,44 @@ mod claude_registration_binding_tests {
     }
 
     #[test]
+    fn r1_queue_drainer_uses_retained_claude_binding_for_protocol_reservation() {
+        let (_tmp, state, native, stream) = parking_fixture();
+        let _dispatch = stub_claude_dispatch(move |_, _| Err(busy_hold(&stream)));
+        let parked = owner_post(&state, "pending").json_value().unwrap();
+        assert_eq!(parked["hold_reason"], "session_busy");
+        {
+            let mut queues = state.prompt_queues.lock().unwrap();
+            let item = &mut queues.queues.get_mut(&native).unwrap()[0];
+            assert_eq!(item.claude_binding.as_ref().unwrap().persona_name(), "ada");
+            item.persona = None;
+        }
+        std::fs::remove_file(state.route_files().primary()).unwrap();
+        state
+            .open_store()
+            .unwrap()
+            .upsert_state(UpsertStateArgs {
+                scope: StateScope::Workspace,
+                slug: lifecycle::hosted_session_slug("codex:ada"),
+                sensitivity: SensitivityPatch::Inherit,
+                payload: StatePayload::Runtime(RuntimeEntry {
+                    value: json!({
+                        "session_id": "codex:ada", "persona": "ada", "vendor": "codex",
+                        "status": "stopped", "session_protocol": "future_v2"
+                    }),
+                    merge_mode: fl_core::state::MergeMode::LastWriter,
+                }),
+                at: stamp::now(),
+                by: "fixture".into(),
+            })
+            .unwrap();
+        let before = state.session_queue(&native);
+        let _probe = stub_composer_probes(vec![Some(true)]);
+        drain_ready_session_queues_at(&state, stamp::now().unix_millis() as i64 + 120_000);
+        assert_eq!(composer_probe_calls(), 0);
+        assert_eq!(state.session_queue(&native), before);
+    }
+
+    #[test]
     fn composer_hold_observation_changes_keep_separate_retry_budgets() {
         const OCCUPIED: &str =
             "composer_occupied_by_non_wire_input: occupied; holding delivery without sending keys";
