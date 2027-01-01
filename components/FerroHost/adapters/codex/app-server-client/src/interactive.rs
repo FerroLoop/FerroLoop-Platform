@@ -1,0 +1,618 @@
+//! Bounded bidirectional RPC connection for an attested local app-server.
+//!
+//! The caller owns session, thread, and operation policy. This connection owns the one
+//! reader and writer, and preserves exact RPC replies while callers process server events.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use ferrohost_contracts::VendorDaemonLaunchEvidence;
+
+use super::{
+    BoundedWriter, Conn, Frame, MAX_MESSAGE, OP_BINARY, OP_CLOSE, OP_PING, OP_PONG, OP_TEXT,
+    SecureRandom, Serialize, SystemRandom, Value, connect_for_steering, decode_server_frame,
+    encode_client_frame, extract_codex_server_version, json, read_with_timeout, unique_json,
+    write_with_progress,
+};
+
+const CONTROL_SOCKET_REL: &str = "app-server-control/app-server-control.sock";
+const QUALIFIED_VERSION: &str = "0.180.0";
+const MAX_METHOD_BYTES: usize = 128;
+const MAX_SERVER_ID_BYTES: usize = 256;
+const MAX_PENDING_REPLIES: usize = 16;
+const MAX_BUFFERED_EVENTS: usize = 64;
+const MAX_SERVER_REQUESTS: usize = 64;
+const MAX_BUFFERED_BYTES: usize = 2 * MAX_MESSAGE;
+static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// A client RPC id valid only on the connection that issued it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RpcRequestId {
+    epoch: u64,
+    wire: i64,
+}
+
+/// Server request ids occupy a different namespace from client RPC ids.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(untagged)]
+pub enum ServerRequestId {
+    Integer(i64),
+    String(String),
+}
+
+/// Authority to attempt one reply to the exact server request on this connection.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServerRequestToken {
+    epoch: u64,
+    id: ServerRequestId,
+}
+
+impl ServerRequestToken {
+    pub fn id(&self) -> &ServerRequestId {
+        &self.id
+    }
+}
+
+pub enum RpcReply {
+    Success(Value),
+    Error { code: i64, data: Option<Value> },
+}
+
+pub enum ServerEvent {
+    Notification {
+        method: String,
+        params: Value,
+    },
+    Request {
+        token: ServerRequestToken,
+        method: String,
+        params: Value,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InteractiveReadError {
+    /// A wait slice ended. Existing bytes and pending requests remain intact.
+    Timeout,
+    Closed,
+    ForeignOrConsumedRequest,
+    Protocol(&'static str),
+}
+
+impl std::fmt::Display for InteractiveReadError {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reason = match self {
+            Self::Timeout => "app-server read deadline expired",
+            Self::Closed => "app-server connection closed",
+            Self::ForeignOrConsumedRequest => "app-server RPC id is foreign or already consumed",
+            Self::Protocol(reason) => reason,
+        };
+        output.write_str(reason)
+    }
+}
+
+impl std::error::Error for InteractiveReadError {}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WriteDisposition {
+    ProvedZeroBytesWritten,
+    WrittenOrUnknown,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InteractiveWriteError {
+    pub disposition: WriteDisposition,
+    pub reason: &'static str,
+}
+
+impl InteractiveWriteError {
+    fn zero(reason: &'static str) -> Self {
+        Self {
+            disposition: WriteDisposition::ProvedZeroBytesWritten,
+            reason,
+        }
+    }
+}
+
+impl std::fmt::Display for InteractiveWriteError {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str(self.reason)
+    }
+}
+
+impl std::error::Error for InteractiveWriteError {}
+
+struct Buffered<T> {
+    value: T,
+    bytes: usize,
+}
+
+pub struct InteractiveConnection {
+    endpoint: VendorDaemonLaunchEvidence,
+    wire: Option<Conn>,
+    epoch: u64,
+    next_id: i64,
+    fragment: Option<Vec<u8>>,
+    pending_pong: Option<Vec<u8>>,
+    buffered_bytes: usize,
+    replies: BTreeMap<i64, Option<Buffered<RpcReply>>>,
+    events: VecDeque<Buffered<ServerEvent>>,
+    // Keep completed ids too. A repeated server id in this epoch cannot mint a new token.
+    server_requests: BTreeMap<ServerRequestId, bool>,
+}
+
+impl InteractiveConnection {
+    pub fn connect(
+        endpoint: &VendorDaemonLaunchEvidence,
+        deadline: Instant,
+    ) -> Result<Self, InteractiveReadError> {
+        use InteractiveReadError::Protocol;
+        let invalid = Protocol("app-server endpoint evidence is missing or no longer matches");
+        if !endpoint.config_home.is_absolute()
+            || endpoint.socket != endpoint.config_home.join(CONTROL_SOCKET_REL)
+            || !path_matches(endpoint, &endpoint.socket)
+        {
+            return Err(invalid);
+        }
+        let stream = connect_for_steering(&endpoint.socket, deadline, |path| {
+            if path_matches(endpoint, path) {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::PermissionDenied.into())
+            }
+        })
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::TimedOut => InteractiveReadError::Timeout,
+            _ => Protocol("app-server endpoint connection failed"),
+        })?;
+        if super::interrupt::local_peer_pid(&stream) != endpoint.peer_pid
+            || endpoint.peer_pid.is_none()
+            || !path_matches(endpoint, &endpoint.socket)
+        {
+            return Err(invalid);
+        }
+        let mut wire = Conn {
+            stream,
+            rbuf: Vec::new(),
+            rng: SystemRandom::new(),
+            deadline,
+        };
+        wire.handshake()
+            .map_err(|_| Protocol("app-server WebSocket upgrade failed"))?;
+        let epoch = NEXT_EPOCH
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| Protocol("app-server connection identity exhausted"))?;
+        let mut conn = Self {
+            endpoint: endpoint.clone(),
+            wire: Some(wire),
+            epoch,
+            next_id: 1,
+            fragment: None,
+            pending_pong: None,
+            buffered_bytes: 0,
+            replies: BTreeMap::new(),
+            events: VecDeque::new(),
+            server_requests: BTreeMap::new(),
+        };
+        let id = conn
+            .begin_request(
+                "initialize",
+                json!({
+                    "clientInfo":{"name":"ferroloop","version":"0.1.0"},
+                    "capabilities":{"experimentalApi":true}
+                }),
+                deadline,
+            )
+            .map_err(|error| Protocol(error.reason))?;
+        let RpcReply::Success(result) = conn.wait_reply(id, deadline)? else {
+            return Err(Protocol("app-server initialize was rejected"));
+        };
+        if !conn.events.is_empty()
+            || extract_codex_server_version(&result) != Some(QUALIFIED_VERSION)
+            || result
+                .get("serverInfo")
+                .and_then(|info| info.get("version"))
+                .is_some_and(|version| version.as_str() != Some(QUALIFIED_VERSION))
+        {
+            return Err(Protocol("app-server profile could not be qualified"));
+        }
+        conn.write_frame(OP_TEXT, br#"{"method":"initialized"}"#, deadline)
+            .map_err(|error| Protocol(error.reason))?;
+        Ok(conn)
+    }
+
+    /// The exact app-server version verified during initialization.
+    pub fn version(&self) -> &'static str {
+        QUALIFIED_VERSION
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.wire.is_some()
+    }
+
+    pub fn begin_request(
+        &mut self,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<RpcRequestId, InteractiveWriteError> {
+        #[derive(Serialize)]
+        struct Request<'a> {
+            id: i64,
+            method: &'a str,
+            params: &'a Value,
+        }
+        if !valid_method(method) || !params.is_object() {
+            return Err(InteractiveWriteError::zero("invalid app-server request"));
+        }
+        if self.replies.len() >= MAX_PENDING_REPLIES {
+            return Err(InteractiveWriteError::zero(
+                "app-server pending RPC limit reached",
+            ));
+        }
+        let next = self
+            .next_id
+            .checked_add(1)
+            .ok_or_else(|| InteractiveWriteError::zero("app-server RPC id space exhausted"))?;
+        let wire_id = self.next_id;
+        let payload = encode(&Request {
+            id: wire_id,
+            method,
+            params: &params,
+        })?;
+        self.write_frame(OP_TEXT, &payload, deadline)?;
+        self.next_id = next;
+        self.replies.insert(wire_id, None);
+        Ok(RpcRequestId {
+            epoch: self.epoch,
+            wire: wire_id,
+        })
+    }
+
+    /// Wait for an exact reply, retaining events and other pending replies in bounded buffers.
+    pub fn wait_reply(
+        &mut self,
+        id: RpcRequestId,
+        deadline: Instant,
+    ) -> Result<RpcReply, InteractiveReadError> {
+        if id.epoch != self.epoch {
+            return Err(InteractiveReadError::ForeignOrConsumedRequest);
+        }
+        loop {
+            check_read_deadline(deadline)?;
+            let slot = self
+                .replies
+                .get_mut(&id.wire)
+                .ok_or(InteractiveReadError::ForeignOrConsumedRequest)?;
+            if let Some(reply) = slot.take() {
+                self.replies.remove(&id.wire);
+                self.buffered_bytes -= reply.bytes;
+                return Ok(reply.value);
+            }
+            self.receive_one(deadline)?;
+        }
+    }
+
+    pub fn pop_event(&mut self) -> Option<ServerEvent> {
+        self.events.pop_front().map(|event| {
+            self.buffered_bytes -= event.bytes;
+            event.value
+        })
+    }
+
+    /// Receive an event while keeping replies available for their exact request id.
+    pub fn next_event(&mut self, deadline: Instant) -> Result<ServerEvent, InteractiveReadError> {
+        loop {
+            check_read_deadline(deadline)?;
+            if let Some(event) = self.pop_event() {
+                return Ok(event);
+            }
+            self.receive_one(deadline)?;
+        }
+    }
+
+    /// Write one response for a server request. A completed write does not confirm its effect.
+    pub fn respond(
+        &mut self,
+        token: &ServerRequestToken,
+        result: Value,
+        deadline: Instant,
+    ) -> Result<(), InteractiveWriteError> {
+        #[derive(Serialize)]
+        struct Response<'a> {
+            id: &'a ServerRequestId,
+            result: &'a Value,
+        }
+        if token.epoch != self.epoch || self.server_requests.get(&token.id) != Some(&false) {
+            return Err(InteractiveWriteError::zero(
+                "app-server request is stale or already answered",
+            ));
+        }
+        let payload = encode(&Response {
+            id: &token.id,
+            result: &result,
+        })?;
+        let write = self.write_frame(OP_TEXT, &payload, deadline);
+        if !matches!(
+            write,
+            Err(InteractiveWriteError {
+                disposition: WriteDisposition::ProvedZeroBytesWritten,
+                ..
+            })
+        ) {
+            self.server_requests.insert(token.id.clone(), true);
+        }
+        write
+    }
+
+    /// Close the pinned descriptor. No thread mutation is sent.
+    pub fn close(&mut self, deadline: Instant) {
+        let _ = self.write_frame(OP_CLOSE, &1000u16.to_be_bytes(), deadline);
+        self.disconnect();
+    }
+
+    fn disconnect(&mut self) {
+        self.wire = None;
+        self.fragment = None;
+        self.pending_pong = None;
+    }
+
+    fn write_frame(
+        &mut self,
+        opcode: u8,
+        payload: &[u8],
+        deadline: Instant,
+    ) -> Result<(), InteractiveWriteError> {
+        if Instant::now() >= deadline {
+            return Err(InteractiveWriteError::zero(
+                "app-server write deadline expired",
+            ));
+        }
+        let wire = self
+            .wire
+            .as_mut()
+            .ok_or_else(|| InteractiveWriteError::zero("app-server connection closed"))?;
+        if !path_matches(&self.endpoint, &self.endpoint.socket) {
+            self.disconnect();
+            return Err(InteractiveWriteError::zero(
+                "app-server socket identity changed",
+            ));
+        }
+        let mut mask = [0; 4];
+        wire.rng
+            .fill(&mut mask)
+            .map_err(|_| InteractiveWriteError::zero("app-server frame mask unavailable"))?;
+        let frame = encode_client_frame(opcode, payload, mask);
+        if let Err(error) = write_with_progress(&wire.stream, &frame, deadline) {
+            self.disconnect();
+            return Err(InteractiveWriteError {
+                disposition: if error.wrote {
+                    WriteDisposition::WrittenOrUnknown
+                } else {
+                    WriteDisposition::ProvedZeroBytesWritten
+                },
+                reason: "app-server write failed",
+            });
+        }
+        Ok(())
+    }
+
+    fn receive_one(&mut self, deadline: Instant) -> Result<(), InteractiveReadError> {
+        let result = self
+            .read_message(deadline)
+            .and_then(|bytes| self.route(bytes));
+        if matches!(
+            result,
+            Err(InteractiveReadError::Closed | InteractiveReadError::Protocol(_))
+        ) {
+            self.disconnect();
+        }
+        result
+    }
+
+    fn read_message(&mut self, deadline: Instant) -> Result<Vec<u8>, InteractiveReadError> {
+        use InteractiveReadError::{Closed, Protocol};
+        loop {
+            check_read_deadline(deadline)?;
+            if let Some(payload) = self.pending_pong.take()
+                && self.write_frame(OP_PONG, &payload, deadline).is_err()
+            {
+                if self.is_open() && Instant::now() >= deadline {
+                    self.pending_pong = Some(payload);
+                    return Err(InteractiveReadError::Timeout);
+                }
+                return Err(Closed);
+            }
+            let wire = self.wire.as_mut().ok_or(Closed)?;
+            let frame = read_frame(wire, deadline)?;
+            match frame.opcode {
+                OP_PING => self.pending_pong = Some(frame.payload),
+                OP_PONG => {}
+                OP_CLOSE => return Err(Closed),
+                OP_BINARY => return Err(Protocol("unexpected app-server binary frame")),
+                OP_TEXT if self.fragment.is_some() => {
+                    return Err(Protocol("app-server fragmented message was interrupted"));
+                }
+                OP_TEXT if frame.fin => return Ok(frame.payload),
+                OP_TEXT => self.fragment = Some(frame.payload),
+                _ => {
+                    let partial = self
+                        .fragment
+                        .as_mut()
+                        .ok_or(Protocol("unexpected app-server continuation frame"))?;
+                    if partial.len() + frame.payload.len() > MAX_MESSAGE {
+                        return Err(Protocol("app-server fragmented message exceeds its limit"));
+                    }
+                    partial.extend_from_slice(&frame.payload);
+                    if frame.fin {
+                        let payload = std::mem::take(partial);
+                        self.fragment = None;
+                        return Ok(payload);
+                    }
+                }
+            }
+        }
+    }
+
+    fn route(&mut self, bytes: Vec<u8>) -> Result<(), InteractiveReadError> {
+        use InteractiveReadError::Protocol;
+        let parsed = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|raw| unique_json::from_str(raw).ok())
+            .ok_or(Protocol("app-server message is not unique-key JSON"))?;
+        let Value::Object(mut fields) = parsed else {
+            return Err(Protocol("invalid app-server RPC envelope"));
+        };
+        let id = fields.remove("id");
+        let method = fields.remove("method");
+        let params = fields.remove("params");
+        let result = fields.remove("result");
+        let error = fields.remove("error");
+        if !fields.is_empty() {
+            return Err(Protocol("unknown app-server RPC envelope fields"));
+        }
+        let size = bytes.len();
+        if self.buffered_bytes + size > MAX_BUFFERED_BYTES {
+            return Err(Protocol("app-server receive buffer exceeds its limit"));
+        }
+        match (method, id, params, result, error) {
+            (Some(Value::String(method)), id, params, None, None) if valid_method(&method) => {
+                let params = params.unwrap_or(Value::Null);
+                if !params.is_null() && !params.is_object() {
+                    return Err(Protocol("invalid app-server event params"));
+                }
+                if self.events.len() >= MAX_BUFFERED_EVENTS {
+                    return Err(Protocol("app-server event queue exceeds its limit"));
+                }
+                let value = if let Some(id) = id {
+                    let id = parse_server_id(id)?;
+                    if self.server_requests.len() >= MAX_SERVER_REQUESTS
+                        || self.server_requests.contains_key(&id)
+                    {
+                        return Err(Protocol("app-server server-request id is unavailable"));
+                    }
+                    self.server_requests.insert(id.clone(), false);
+                    ServerEvent::Request {
+                        token: ServerRequestToken {
+                            epoch: self.epoch,
+                            id,
+                        },
+                        method,
+                        params,
+                    }
+                } else {
+                    ServerEvent::Notification { method, params }
+                };
+                self.events.push_back(Buffered { value, bytes: size });
+            }
+            (None, Some(Value::Number(id)), None, result, error) => {
+                let slot = id
+                    .as_i64()
+                    .and_then(|id| self.replies.get_mut(&id))
+                    .filter(|slot| slot.is_none())
+                    .ok_or(Protocol("unmatched or repeated app-server reply id"))?;
+                let value = match (result, error) {
+                    (Some(result), None) => RpcReply::Success(result),
+                    (None, Some(Value::Object(mut error))) => {
+                        let code = error
+                            .remove("code")
+                            .and_then(|code| code.as_i64())
+                            .ok_or(Protocol("invalid app-server RPC error code"))?;
+                        if !matches!(error.remove("message"), Some(Value::String(_))) {
+                            return Err(Protocol("invalid app-server RPC error message"));
+                        }
+                        let data = error.remove("data");
+                        if !error.is_empty() {
+                            return Err(Protocol("invalid app-server RPC error fields"));
+                        }
+                        RpcReply::Error { code, data }
+                    }
+                    _ => return Err(Protocol("ambiguous app-server RPC reply")),
+                };
+                *slot = Some(Buffered { value, bytes: size });
+            }
+            _ => return Err(Protocol("invalid app-server RPC envelope")),
+        }
+        self.buffered_bytes += size;
+        Ok(())
+    }
+}
+
+fn path_matches(endpoint: &VendorDaemonLaunchEvidence, path: &Path) -> bool {
+    endpoint.socket_identity.is_some()
+        && endpoint.socket_identity == VendorDaemonLaunchEvidence::socket_identity(path)
+}
+
+fn valid_method(method: &str) -> bool {
+    !method.is_empty()
+        && method.len() <= MAX_METHOD_BYTES
+        && method.bytes().all(|ch| ch.is_ascii_graphic())
+}
+
+fn parse_server_id(id: Value) -> Result<ServerRequestId, InteractiveReadError> {
+    match id {
+        Value::String(id) if !id.is_empty() && id.len() <= MAX_SERVER_ID_BYTES => {
+            Ok(ServerRequestId::String(id))
+        }
+        Value::Number(id) if id.is_i64() => Ok(ServerRequestId::Integer(id.as_i64().unwrap())),
+        _ => Err(InteractiveReadError::Protocol(
+            "invalid app-server server-request id",
+        )),
+    }
+}
+
+fn encode(value: &impl Serialize) -> Result<Vec<u8>, InteractiveWriteError> {
+    let mut bytes = Vec::new();
+    serde_json::to_writer(
+        BoundedWriter {
+            inner: &mut bytes,
+            left: MAX_MESSAGE,
+        },
+        value,
+    )
+    .map_err(|_| InteractiveWriteError::zero("app-server RPC encoding exceeds its limit"))?;
+    Ok(bytes)
+}
+
+fn check_read_deadline(deadline: Instant) -> Result<(), InteractiveReadError> {
+    if Instant::now() >= deadline {
+        return Err(InteractiveReadError::Timeout);
+    }
+    Ok(())
+}
+
+fn read_frame(wire: &mut Conn, deadline: Instant) -> Result<Frame, InteractiveReadError> {
+    use InteractiveReadError::{Closed, Protocol};
+    wire.deadline = deadline;
+    loop {
+        check_read_deadline(deadline)?;
+        if let Some((frame, used)) = decode_server_frame(&wire.rbuf)
+            .map_err(|_| Protocol("invalid app-server WebSocket frame"))?
+        {
+            wire.rbuf.drain(..used);
+            return Ok(frame);
+        }
+        let mut chunk = [0; 8192];
+        let budget = wire
+            .io_budget()
+            .map_err(|_| InteractiveReadError::Timeout)?;
+        match read_with_timeout(&wire.stream, &mut chunk, budget) {
+            Ok(0) => return Err(Closed),
+            Ok(n) => wire.rbuf.extend_from_slice(&chunk[..n]),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::WouldBlock
+                ) => {}
+            Err(_) => return Err(Closed),
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;
