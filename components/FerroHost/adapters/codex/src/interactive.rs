@@ -3,6 +3,10 @@
 #[cfg(target_os = "linux")]
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{
+    AtomicBool,
+    Ordering::{AcqRel, Release},
+};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{Ordering, fence};
 use std::sync::{Arc, LockResult, Mutex, MutexGuard, TryLockError};
@@ -198,6 +202,7 @@ impl CodexInteractiveSessionFactory {
             thread_id: id.to_owned(),
             cwd: cwd.to_owned(),
             state: Mutex::new(state),
+            display_invalidation_pending: AtomicBool::new(false),
             #[cfg(target_os = "linux")]
             supervised: supervised.map(|worker| worker.worker),
         })
@@ -486,6 +491,7 @@ pub struct CodexInteractiveSession {
     thread_id: String,
     cwd: PathBuf,
     state: Mutex<SessionState>,
+    display_invalidation_pending: AtomicBool,
     #[cfg(target_os = "linux")]
     supervised: Option<SupervisedWorker>,
 }
@@ -670,15 +676,31 @@ impl CodexInteractiveSession {
         Err(InteractiveReadError::Timeout)
     }
 
+    fn invalidate_display_readiness(&self) {
+        // An expired or contended operation can invalidate display evidence
+        // without waiting beyond its deadline to acquire the session state.
+        self.display_invalidation_pending.store(true, Release);
+        if let Ok(state) = self.state.try_lock() {
+            self.apply_pending_display_invalidation(&mut self.state_guard(state));
+        }
+    }
+
+    fn apply_pending_display_invalidation(&self, state: &mut SessionState) {
+        if self.display_invalidation_pending.swap(false, AcqRel) {
+            state.invalidate_display_readiness();
+        }
+    }
+
     fn inspect(&self, deadline: Instant) -> Result<Observation, VendorAdapterError> {
-        let (revision, display_status_revision) = {
-            let state = self.lock(deadline)?;
+        let (revision, display_revision) = {
+            let mut state = self.lock(deadline)?;
+            self.apply_pending_display_invalidation(&mut state);
             if state.fenced || !state.conn.is_open() {
                 return Err(protocol_error(
                     "interactive transport or observed state is unavailable",
                 ));
             }
-            (state.revision, state.display_status_revision)
+            (state.revision, state.display_revision)
         };
         let result = self.read_rpc("thread/read", read_params(&self.thread_id), deadline)?;
         let thread = verify_metadata(&result, &self.thread_id, &self.cwd)?;
@@ -722,7 +744,7 @@ impl CodexInteractiveSession {
         };
         Ok(Observation {
             revision,
-            display_status_revision,
+            display_revision,
             readiness,
             turn,
         })
@@ -869,7 +891,7 @@ impl CodexInteractiveSession {
 
 struct Observation {
     revision: u64,
-    display_status_revision: Option<u64>,
+    display_revision: Option<u64>,
     readiness: AdapterReadiness,
     turn: Option<TurnState>,
 }
@@ -918,11 +940,17 @@ impl SessionObserver for CodexInteractiveSession {
             ));
         }
         let deadline = deadline(timeout, OBSERVE_LIMIT);
-        let observation = self.inspect(deadline)?;
-        let mut state = self.lock(deadline)?;
+        let observation = self.inspect(deadline).inspect_err(|_| {
+            self.invalidate_display_readiness();
+        })?;
+        let mut state = self.lock(deadline).inspect_err(|_| {
+            self.invalidate_display_readiness();
+        })?;
         if !state.flush_buffered_events(&self.binding, deadline) {
+            state.invalidate_display_readiness();
             return Ok(AdapterReadiness::Unknown);
         }
+        self.apply_pending_display_invalidation(&mut state);
         Ok(state.apply_session_observation(observation))
     }
 }
@@ -975,6 +1003,7 @@ impl TurnDelivery for CodexInteractiveSession {
         // the same reservation and the observed revision before writing.
         let observation = self.inspect(deadline);
         let Ok(mut state) = self.lock(deadline) else {
+            self.invalidate_display_readiness();
             return rejected("turn preflight did not finish before its deadline");
         };
         let idle = state.flush_buffered_events(&self.binding, deadline)
@@ -982,6 +1011,7 @@ impl TurnDelivery for CodexInteractiveSession {
                 state.apply_observation(observed, Some(key)) == AdapterReadiness::ReadyIdle
             });
         if !idle || Instant::now() >= deadline {
+            state.invalidate_display_readiness();
             state.turns.get_mut(key).expect("record retained").attempt =
                 TurnAttempt::Rejected("exact interactive thread is not ready");
             return rejected("exact interactive thread is not ready");
@@ -1172,12 +1202,13 @@ impl InteractiveSessionDriver for CodexInteractiveSession {
                 "observer does not name the exact interactive session",
             ));
         }
-        let Some(state) = self.snapshot_state() else {
+        let Some(mut state) = self.snapshot_state() else {
             return Ok(InteractiveActivitySnapshot {
                 readiness: AdapterReadiness::Unknown,
                 active_work: None,
             });
         };
+        self.apply_pending_display_invalidation(&mut state);
         Ok(state.display_activity())
     }
 

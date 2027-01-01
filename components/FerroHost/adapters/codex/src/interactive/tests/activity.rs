@@ -97,17 +97,7 @@ fn tool_execution_remains_active_after_its_turn_completes() {
 #[test]
 fn unresolved_delivery_is_busy_without_confirmed_active_work() {
     run_activity_test(attest_idle, |session| {
-        {
-            let mut state = session.state.lock().unwrap();
-            state.turns.insert(
-                "held-request".into(),
-                TurnRecord {
-                    digest: [0; 32],
-                    attempt: TurnAttempt::Unknown,
-                },
-            );
-            state.change();
-        }
+        install_delivery_hold(session, TurnAttempt::Unknown);
         assert_eq!(
             session.observe(&session.binding(), TEST_WAIT).unwrap(),
             AdapterReadiness::Busy,
@@ -257,6 +247,365 @@ fn closed_driver_reports_exited_without_active_work() {
         |session| {
             session.close_session(TEST_WAIT).unwrap();
             assert_activity(session, AdapterReadiness::Exited, Some(false));
+        },
+    );
+}
+
+fn install_delivery_hold(session: &CodexInteractiveSession, attempt: TurnAttempt) {
+    let mut state = session.state.lock().unwrap();
+    state.turns.insert(
+        "held-request".into(),
+        TurnRecord {
+            digest: [0; 32],
+            attempt,
+        },
+    );
+    state.change();
+}
+
+#[test]
+fn unobserved_unconfirmed_delivery_holds_do_not_establish_readiness() {
+    run_activity_test(
+        |c, _| {
+            rpc(c, "turn/start");
+        },
+        |session| {
+            install_delivery_hold(session, TurnAttempt::Unknown);
+            assert_activity(session, AdapterReadiness::Unknown, None);
+            let waiting = {
+                let mut state = session.state.lock().unwrap();
+                let id = state
+                    .conn
+                    .begin_request("turn/start", json!({}), Instant::now() + TEST_WAIT)
+                    .unwrap();
+                TurnAttempt::Waiting {
+                    id,
+                    submitted_revision: state.revision,
+                }
+            };
+            install_delivery_hold(session, waiting);
+            assert_activity(session, AdapterReadiness::Unknown, None);
+        },
+    );
+}
+
+#[test]
+fn exact_status_change_supersedes_idle_evidence_under_a_delivery_hold() {
+    let (publish, await_publish) = mpsc::sync_channel(1);
+    let (published, await_publication) = mpsc::sync_channel(1);
+    run_activity_test(
+        move |c, cwd| {
+            attest_idle(c, cwd);
+            await_publish.recv_timeout(TEST_WAIT).unwrap();
+            announce_active_status(c, THREAD);
+            published.send(()).unwrap();
+        },
+        |session| {
+            install_delivery_hold(session, TurnAttempt::Unknown);
+            assert_eq!(
+                session.observe(&session.binding(), TEST_WAIT).unwrap(),
+                AdapterReadiness::Busy,
+            );
+            assert_activity(session, AdapterReadiness::Busy, Some(false));
+            publish.send(()).unwrap();
+            await_publication.recv_timeout(TEST_WAIT).unwrap();
+            assert_activity(session, AdapterReadiness::Unknown, None);
+        },
+    );
+}
+
+#[test]
+fn observed_starting_exited_and_unknown_override_unconfirmed_holds() {
+    run_activity_test(
+        |c, cwd| {
+            for status in ["active", "systemError", "notLoaded"] {
+                read_thread(c, cwd, status);
+                turns(c, false, json!([]));
+            }
+        },
+        |session| {
+            install_delivery_hold(session, TurnAttempt::Unknown);
+            for (readiness, work) in [
+                (AdapterReadiness::Unknown, None),
+                (AdapterReadiness::Exited, Some(false)),
+                (AdapterReadiness::Starting, Some(false)),
+            ] {
+                assert_eq!(
+                    session.observe(&session.binding(), TEST_WAIT).unwrap(),
+                    readiness
+                );
+                assert_activity(session, readiness, work);
+            }
+        },
+    );
+}
+
+#[test]
+fn observed_starting_and_exited_override_passive_active_work() {
+    let (published, await_publication) = mpsc::sync_channel(1);
+    run_activity_test(
+        move |c, cwd| {
+            notice(
+                c,
+                "turn/started",
+                json!({"threadId":THREAD,"turn":exact_turn("working","inProgress")}),
+            );
+            published.send(()).unwrap();
+            for status in ["notLoaded", "systemError"] {
+                read_thread(c, cwd, status);
+                turns(c, false, json!([exact_turn("working", "inProgress")]));
+            }
+        },
+        |session| {
+            await_publication.recv_timeout(TEST_WAIT).unwrap();
+            assert_activity(session, AdapterReadiness::Busy, Some(true));
+            for readiness in [AdapterReadiness::Starting, AdapterReadiness::Exited] {
+                assert_eq!(
+                    session.observe(&session.binding(), TEST_WAIT).unwrap(),
+                    readiness
+                );
+                assert_activity(session, readiness, Some(false));
+            }
+        },
+    );
+}
+
+#[test]
+fn permission_only_hold_requires_observed_idle_before_displaying_busy() {
+    let (published, await_publication) = mpsc::sync_channel(1);
+    run_activity_test(
+        move |c, cwd| {
+            c.send_text(
+                &json!({"id":7,"method":"item/commandExecution/requestApproval",
+                    "params":{"threadId":THREAD,"turnId":"one","itemId":"tool",
+                        "availableDecisions":["accept","decline"]}})
+                .to_string(),
+            );
+            published.send(()).unwrap();
+            attest_idle(c, cwd);
+        },
+        |session| {
+            await_publication.recv_timeout(TEST_WAIT).unwrap();
+            assert_eq!(session.active_turn_id(), None);
+            assert_activity(session, AdapterReadiness::Unknown, None);
+            assert_eq!(
+                session.observe(&session.binding(), TEST_WAIT).unwrap(),
+                AdapterReadiness::Busy,
+            );
+            assert_activity(session, AdapterReadiness::Busy, Some(false));
+        },
+    );
+}
+
+#[test]
+fn failed_exact_inspect_invalidates_idle_at_the_same_execution_revision() {
+    run_activity_test(
+        |c, cwd| {
+            attest_idle(c, cwd);
+            let rejected = rpc(c, "thread/read");
+            reply(c, &rejected, json!({"thread":thread(cwd,OTHER,"idle")}));
+            attest_idle(c, cwd);
+        },
+        |session| {
+            let binding = session.binding();
+            assert_eq!(
+                session.observe(&binding, TEST_WAIT).unwrap(),
+                AdapterReadiness::ReadyIdle,
+            );
+            let revision = session.state.lock().unwrap().revision;
+            assert!(session.observe(&binding, TEST_WAIT).is_err());
+            assert_eq!(session.state.lock().unwrap().revision, revision);
+            assert_activity(session, AdapterReadiness::Unknown, None);
+            assert_eq!(
+                session.observe(&binding, TEST_WAIT).unwrap(),
+                AdapterReadiness::ReadyIdle,
+            );
+            assert_activity(session, AdapterReadiness::ReadyIdle, Some(false));
+        },
+    );
+}
+
+#[test]
+fn expired_exact_observe_invalidates_idle_after_contention_releases() {
+    run_activity_test(attest_idle, |session| {
+        let binding = session.binding();
+        assert_eq!(
+            session.observe(&binding, TEST_WAIT).unwrap(),
+            AdapterReadiness::ReadyIdle,
+        );
+        assert!(
+            session
+                .observe(
+                    &binding.clone().with_vendor_session_id(OTHER),
+                    Duration::ZERO
+                )
+                .is_err()
+        );
+        assert_activity(session, AdapterReadiness::ReadyIdle, Some(false));
+        let state = session.state.lock().unwrap();
+        let revision = state.revision;
+        assert!(session.observe(&binding, Duration::ZERO).is_err());
+        drop(state);
+        assert_eq!(session.state.lock().unwrap().revision, revision);
+        assert_activity(session, AdapterReadiness::Unknown, None);
+    });
+}
+
+#[test]
+fn incomplete_buffered_frame_invalidates_idle_after_exact_inspect() {
+    let (finish, await_finish) = mpsc::sync_channel(1);
+    let (finished, await_finished) = mpsc::sync_channel(1);
+    run_activity_test(
+        move |c, cwd| {
+            attest_idle(c, cwd);
+            read_thread(c, cwd, "idle");
+            let latest = rpc(c, "thread/turns/list");
+            let response =
+                json!({"id":latest["id"],"result":{"data":[],"nextCursor":null}}).to_string();
+            let mut frames = vec![0x80 | OP_TEXT, u8::try_from(response.len()).unwrap()];
+            frames.extend_from_slice(response.as_bytes());
+            frames.push(0x80 | OP_TEXT);
+            c.write_raw(&frames);
+            await_finish.recv_timeout(TEST_WAIT).unwrap();
+            let marker = br#"{"method":"marker","params":{}}"#;
+            let mut remainder = vec![u8::try_from(marker.len()).unwrap()];
+            remainder.extend_from_slice(marker);
+            c.write_raw(&remainder);
+            finished.send(()).unwrap();
+        },
+        |session| {
+            let binding = session.binding();
+            assert_eq!(
+                session.observe(&binding, TEST_WAIT).unwrap(),
+                AdapterReadiness::ReadyIdle,
+            );
+            let revision = session.state.lock().unwrap().revision;
+            assert_eq!(
+                session.observe(&binding, TEST_WAIT).unwrap(),
+                AdapterReadiness::Unknown,
+            );
+            finish.send(()).unwrap();
+            await_finished.recv_timeout(TEST_WAIT).unwrap();
+            assert_eq!(session.state.lock().unwrap().revision, revision);
+            assert_activity(session, AdapterReadiness::Unknown, None);
+        },
+    );
+}
+
+#[test]
+fn observation_spanning_a_failed_read_cannot_restore_stale_idle() {
+    let (older_started, await_older) = mpsc::sync_channel(1);
+    let (finish_older, await_finish) = mpsc::sync_channel(1);
+    run_activity_test(
+        move |c, cwd| {
+            attest_idle(c, cwd);
+            read_thread(c, cwd, "idle");
+            let older = rpc(c, "thread/turns/list");
+            older_started.send(()).unwrap();
+            let newer = rpc(c, "thread/read");
+            reply(c, &newer, json!({"thread":thread(cwd,OTHER,"idle")}));
+            await_finish.recv_timeout(TEST_WAIT).unwrap();
+            reply(c, &older, json!({"data":[],"nextCursor":null}));
+        },
+        |session| {
+            let binding = session.binding();
+            assert_eq!(
+                session.observe(&binding, TEST_WAIT).unwrap(),
+                AdapterReadiness::ReadyIdle,
+            );
+            std::thread::scope(|scope| {
+                let older = scope.spawn(|| session.observe(&binding, TEST_WAIT));
+                await_older.recv_timeout(TEST_WAIT).unwrap();
+                assert!(session.observe(&binding, TEST_WAIT).is_err());
+                finish_older.send(()).unwrap();
+                assert_eq!(older.join().unwrap().unwrap(), AdapterReadiness::ReadyIdle);
+            });
+            assert_activity(session, AdapterReadiness::Unknown, None);
+        },
+    );
+}
+
+#[test]
+fn rejected_delivery_discards_idle_observed_during_its_reservation() {
+    let (delivery_started, await_delivery) = mpsc::sync_channel(1);
+    let (finish_delivery, await_finish) = mpsc::sync_channel(1);
+    run_activity_test(
+        move |c, cwd| {
+            let delivery = rpc(c, "thread/read");
+            delivery_started.send(()).unwrap();
+            attest_idle(c, cwd);
+            await_finish.recv_timeout(TEST_WAIT).unwrap();
+            reply(
+                c,
+                &delivery,
+                json!({"thread":thread(cwd,THREAD,"notLoaded")}),
+            );
+            turns(c, false, json!([]));
+        },
+        |session| {
+            let binding = session.binding();
+            let revision = std::thread::scope(|scope| {
+                let delivery = scope.spawn(|| {
+                    session.deliver(
+                        TurnRequest::new(&binding, "rejected-delivery").unwrap(),
+                        "prompt",
+                        TEST_WAIT,
+                    )
+                });
+                await_delivery.recv_timeout(TEST_WAIT).unwrap();
+                assert_eq!(
+                    session.observe(&binding, TEST_WAIT).unwrap(),
+                    AdapterReadiness::Busy,
+                );
+                assert_activity(session, AdapterReadiness::Busy, Some(false));
+                let revision = session.state.lock().unwrap().revision;
+                finish_delivery.send(()).unwrap();
+                assert!(matches!(
+                    delivery.join().unwrap(),
+                    TurnDeliveryOutcome::Rejected { .. }
+                ));
+                revision
+            });
+            assert_eq!(session.state.lock().unwrap().revision, revision);
+            assert_activity(session, AdapterReadiness::Unknown, None);
+        },
+    );
+}
+
+#[test]
+fn expired_delivery_discards_idle_observed_during_its_reservation() {
+    let (delivery_started, await_delivery) = mpsc::sync_channel(1);
+    run_activity_test(
+        move |c, cwd| {
+            rpc(c, "thread/read");
+            delivery_started.send(()).unwrap();
+            attest_idle(c, cwd);
+        },
+        |session| {
+            let binding = session.binding();
+            let revision = std::thread::scope(|scope| {
+                let delivery = scope.spawn(|| {
+                    session.deliver(
+                        TurnRequest::new(&binding, "expired-delivery").unwrap(),
+                        "prompt",
+                        TEST_WAIT / 2,
+                    )
+                });
+                await_delivery.recv_timeout(TEST_WAIT).unwrap();
+                assert_eq!(
+                    session.observe(&binding, TEST_WAIT).unwrap(),
+                    AdapterReadiness::Busy,
+                );
+                assert_activity(session, AdapterReadiness::Busy, Some(false));
+                let revision = session.state.lock().unwrap().revision;
+                assert!(matches!(
+                    delivery.join().unwrap(),
+                    TurnDeliveryOutcome::Rejected { .. }
+                ));
+                revision
+            });
+            assert_eq!(session.state.lock().unwrap().revision, revision);
+            assert_activity(session, AdapterReadiness::Unknown, None);
         },
     );
 }

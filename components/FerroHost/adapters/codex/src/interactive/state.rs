@@ -23,7 +23,7 @@ pub(super) struct SessionState {
     pub fenced: bool,
     pub explicitly_closed: bool,
     pub usage: Option<InteractiveUsageSnapshot>,
-    pub display_status_revision: Option<u64>,
+    pub display_revision: Option<u64>,
     display_readiness: Option<(u64, AdapterReadiness)>,
     permission_nonce: [u8; 16],
     usage_turn: Option<String>,
@@ -107,7 +107,7 @@ impl SessionState {
             fenced: false,
             explicitly_closed: false,
             usage: None,
-            display_status_revision: Some(0),
+            display_revision: Some(0),
             display_readiness: None,
             permission_nonce,
             usage_turn: None,
@@ -173,13 +173,21 @@ impl SessionState {
             .any(|(key, record)| Some(key.as_str()) != except && record.attempt.blocks_new_turn())
     }
 
+    pub(super) fn invalidate_display_readiness(&mut self) {
+        self.display_readiness = None;
+        // In-flight reads must not republish a superseded display snapshot.
+        self.display_revision = self
+            .display_revision
+            .and_then(|revision| revision.checked_add(1));
+    }
+
     pub(super) fn apply_session_observation(
         &mut self,
         observation: Observation,
     ) -> AdapterReadiness {
         let display_current = observation.revision == self.revision
-            && self.display_status_revision.is_some()
-            && observation.display_status_revision == self.display_status_revision;
+            && self.display_revision.is_some()
+            && observation.display_revision == self.display_revision;
         let observed_readiness = observation.readiness;
         let readiness = self.apply_observation(observation, None);
         if display_current {
@@ -211,11 +219,14 @@ impl SessionState {
                 .filter(|(revision, _)| *revision == self.revision)
                 .map(|(_, readiness)| readiness);
             match observed {
+                Some(readiness @ (Starting | Exited)) => (readiness, Some(false)),
                 _ if self.active_turn.is_some() || !self.tools.is_empty() => (Busy, Some(true)),
-                _ if self.has_unresolved_turn(None) || !self.permissions.is_empty() => {
+                Some(ReadyIdle)
+                    if self.has_unresolved_turn(None) || !self.permissions.is_empty() =>
+                {
                     (Busy, Some(false))
                 }
-                Some(readiness @ (ReadyIdle | Starting | Exited)) => (readiness, Some(false)),
+                Some(ReadyIdle) => (ReadyIdle, Some(false)),
                 _ => (Unknown, None),
             }
         };
@@ -375,10 +386,7 @@ impl SessionState {
             "thread/status/changed" => {
                 // A status update supersedes cached display readiness and any in-flight
                 // display observation. Execution still needs its own turn and tool evidence.
-                self.display_status_revision = self
-                    .display_status_revision
-                    .and_then(|revision| revision.checked_add(1));
-                self.display_readiness = None;
+                self.invalidate_display_readiness();
             }
             "turn/started" | "turn/completed" => {
                 let Some(turn) = TurnState::parse(&params["turn"], thread) else {
