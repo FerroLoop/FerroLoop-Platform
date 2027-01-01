@@ -148,7 +148,18 @@ struct WebhookPayload {
     socket_path: PathBuf,
 }
 
-fn decode_route(value: Value) -> Option<VendorRoute> {
+/// Validate the common envelope and registration metadata even when the
+/// protocol-specific payload cannot be decoded by this reader.
+pub(super) fn validate_quarantined_entry(entry: &Value) -> Option<()> {
+    if !super::writer_entry_fields_known(entry.as_object()?) {
+        return None;
+    }
+    let entry = RouteEntryInput::<Value>::deserialize(entry).ok()?;
+    decode_envelope(entry.route)?;
+    Some(())
+}
+
+fn decode_envelope(value: Value) -> Option<RouteEnvelope<Value>> {
     let fields = value.as_object()?;
     if fields
         .keys()
@@ -157,17 +168,28 @@ fn decode_route(value: Value) -> Option<VendorRoute> {
         return None;
     }
     let has_native_id = fields.contains_key("native_id");
+    let envelope = RouteEnvelope::<Value>::deserialize(value).ok()?;
+    envelope.payload.as_object()?;
+    let valid_identity = match envelope.vendor.as_str() {
+        "webhook" => !has_native_id,
+        claude_route::VENDOR_ID
+        | antigravity_route::VENDOR_ID
+        | codex_route::VENDOR_ID
+        | muse_route::VENDOR_ID
+        | grok_route::VENDOR_ID
+        | "host_cli" => envelope.native_id.is_some(),
+        _ => false,
+    };
+    valid_identity.then_some(envelope)
+}
+
+fn decode_route(value: Value) -> Option<VendorRoute> {
     let RouteEnvelope {
         vendor,
         native_id,
         payload,
-    } = RouteEnvelope::<Value>::deserialize(value).ok()?;
-    payload.as_object()?;
-
+    } = decode_envelope(value)?;
     if vendor == "webhook" {
-        if has_native_id {
-            return None;
-        }
         let WebhookPayload { socket_path } = WebhookPayload::deserialize(payload).ok()?;
         return Some(VendorRoute::Webhook { socket_path });
     }
@@ -622,11 +644,14 @@ mod tests {
         ] {
             let mut candidate = versioned.clone();
             candidate.pointer_mut(field).unwrap()["session_protocol"] = protocol;
+            candidate["entries"]["bea"]["route"]["payload"]["session_protocol"] =
+                serde_json::json!("native");
             let bytes = serde_json::to_vec(&candidate).unwrap();
             fs::write(&primary, &bytes).unwrap();
             for table in [
                 RouteTable::load(Some(&primary)),
                 RouteTable::load_with_legacy(&primary, Some(&fallback)),
+                RouteTable::load_for_dispatch(Some(&primary)).unwrap(),
             ] {
                 assert_eq!(table.entries.len(), 6);
                 assert!(table.get("bea").is_some());
@@ -639,6 +664,55 @@ mod tests {
             assert_eq!(
                 RouteTable::read_writer_file(&primary).unwrap_err().kind(),
                 io::ErrorKind::InvalidData
+            );
+            assert_eq!(fs::read(&primary).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn versioned_protocol_quarantine_still_checks_entry_and_envelope_structure() {
+        let tmp = TempDir::new().unwrap();
+        let primary = tmp.path().join("routes.json");
+        let fallback = tmp.path().join("legacy.json");
+        let (mut versioned, legacy) = envelope_disk_fixture();
+        fs::write(&fallback, legacy.to_string()).unwrap();
+        versioned["entries"]["cy"]["route"]["payload"]["session_protocol"] =
+            serde_json::json!("future_v2");
+        versioned["entries"]["cy"]["hydration_generation"] = Value::Null;
+        for (field, invalid) in [
+            ("/entries/cy/updated_at", serde_json::json!("yesterday")),
+            ("/entries/cy/hydration_generation", serde_json::json!(42)),
+            ("/entries/cy/route/vendor", serde_json::json!("Codex")),
+            ("/entries/cy/route/native_id", Value::Null),
+        ] {
+            let mut candidate = versioned.clone();
+            *candidate
+                .pointer_mut(field)
+                .unwrap_or_else(|| panic!("{field}")) = invalid;
+            let bytes = serde_json::to_vec(&candidate).unwrap();
+            fs::write(&primary, &bytes).unwrap();
+
+            assert!(
+                RouteTable::load(Some(&primary)).get("bea").is_none(),
+                "{field}"
+            );
+            assert!(
+                RouteTable::load_with_legacy(&primary, Some(&fallback))
+                    .get("bea")
+                    .is_none(),
+                "{field}"
+            );
+            assert_eq!(
+                RouteTable::load_for_dispatch(Some(&primary))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData,
+                "{field}"
+            );
+            assert_eq!(
+                RouteTable::read_writer_file(&primary).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "{field}"
             );
             assert_eq!(fs::read(&primary).unwrap(), bytes);
         }

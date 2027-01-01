@@ -1208,6 +1208,20 @@ pub(crate) fn validate_typed_route_entries(
     Ok(())
 }
 
+fn remove_route_protocol_fields(entry: &mut Value, versioned: bool) {
+    let Some(fields) = entry.as_object_mut() else {
+        return;
+    };
+    fields.remove("session_protocol");
+    if let Some(route) = fields.get_mut("route").and_then(Value::as_object_mut) {
+        route.remove("session_protocol");
+        if versioned && let Some(payload) = route.get_mut("payload").and_then(Value::as_object_mut)
+        {
+            payload.remove("session_protocol");
+        }
+    }
+}
+
 /// Quarantine raw rows before serde can either reject the entire table or ignore a
 /// protocol field on a Native route. The retained entries still go through their
 /// original decoder. Validate identities before removing a row so quarantine cannot
@@ -1215,6 +1229,7 @@ pub(crate) fn validate_typed_route_entries(
 fn extract_unsupported_route_protocols(
     value: &mut Value,
     versioned: bool,
+    read_projection: bool,
 ) -> Result<BTreeSet<String>, ()> {
     let wrapped = versioned
         || value
@@ -1229,7 +1244,7 @@ fn extract_unsupported_route_protocols(
         return Ok(BTreeSet::new());
     };
     let mut blocked = BTreeSet::new();
-    for (key, entry) in entries.iter() {
+    for (key, entry) in entries.iter_mut() {
         let route = entry.get("route").unwrap_or(entry);
         let protocol = |object: &Value, supported: &str| {
             object
@@ -1247,7 +1262,15 @@ fn extract_unsupported_route_protocols(
                     .get("payload")
                     .is_some_and(|payload| protocol(payload, supported)));
         if unsupported {
+            if versioned {
+                remove_route_protocol_fields(entry, versioned);
+                persisted::validate_quarantined_entry(entry).ok_or(())?;
+            }
             blocked.insert(normalize_persona(key).ok_or(())?);
+        } else if read_projection && !managed {
+            // Exact Native labels are redundant in a passive projection. Do
+            // not remove them from the strict writer's input.
+            remove_route_protocol_fields(entry, versioned);
         }
     }
     if blocked.is_empty() {
@@ -3132,8 +3155,12 @@ impl RouteTable {
             .and_then(|mut value| {
                 let evidence = observe(&value);
                 let versioned = persisted::is_versioned_route_snapshot(&value);
-                let protocol_blocked =
-                    extract_unsupported_route_protocols(&mut value, versioned).ok()?;
+                let protocol_blocked = extract_unsupported_route_protocols(
+                    &mut value,
+                    versioned,
+                    allow_unsupported_protocols,
+                )
+                .ok()?;
                 if !allow_unsupported_protocols && !protocol_blocked.is_empty() {
                     return None;
                 }
@@ -3594,7 +3621,7 @@ impl RouteTable {
             Err(error) if !versioned && (error.is_syntax() || error.is_eof()) => return Ok(None),
             Err(_) => return Err(()),
         };
-        let protocol_blocked = extract_unsupported_route_protocols(&mut value, versioned)?;
+        let protocol_blocked = extract_unsupported_route_protocols(&mut value, versioned, true)?;
         if versioned {
             let mut table = persisted::decode_versioned_route_snapshot(value).ok_or(())?;
             table.protocol_blocked = protocol_blocked;

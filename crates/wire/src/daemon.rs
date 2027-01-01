@@ -2123,12 +2123,6 @@ where
                     self.commit_worker_receipt(receipt, exact, status, increment, at)
                 },
                 |owns_guard| {
-                    if !matches!(
-                        (self.native_route_reserved)(self.store.as_ref(), recipient, &entry.route),
-                        Ok(false)
-                    ) {
-                        return Err(FenceRecoveryOutcome::HostedBindingUnavailable);
-                    }
                     let binding_check = if let Some(ref expected) = binding {
                         (self.recovery_host_lookup)(self.store.as_ref(), recipient, entry).and_then(
                             |current| match current {
@@ -2178,9 +2172,7 @@ where
                     {
                         return Ok(false);
                     }
-                    if !self.recovery_route_is_current(recipient, entry) {
-                        return Err(FenceRecoveryOutcome::RouteChanged);
-                    }
+                    self.checked_native_probe_route(recipient, Some(entry))?;
                     if matches!(
                         &*direct.authorization.borrow(),
                         DirectDispatch::FirstClaim { .. }
@@ -4249,10 +4241,38 @@ where
         diagnostics.record_fence_recovery(attempt);
     }
 
-    fn recovery_route_is_current(&self, recipient: &str, entry: &RouteEntry) -> bool {
-        lock(&self.routes)
+    /// Read the authoritative route before any native readiness probe or pinned write.
+    /// The writer and live-table guards leave scope before contacting Host.
+    fn checked_native_probe_route(
+        &self,
+        recipient: &str,
+        expected: Option<&RouteEntry>,
+    ) -> Result<RouteEntry, FenceRecoveryOutcome> {
+        let (_writer, routes) = self
+            .lock_route_snapshot(
+                Instant::now() + REGISTER_ROUTE_DEADLINE,
+                RouteTable::load_for_dispatch,
+            )
+            .map_err(|_| FenceRecoveryOutcome::RouteChanged)?;
+        if routes.is_protocol_blocked(recipient) {
+            return Err(FenceRecoveryOutcome::RouteChanged);
+        }
+        let current = routes
             .get(recipient)
-            .is_some_and(|current| entry.same_registration_identity(current))
+            .ok_or(FenceRecoveryOutcome::DeadRoute)?;
+        if expected.is_some_and(|expected| !expected.same_registration_identity(current)) {
+            return Err(FenceRecoveryOutcome::RouteChanged);
+        }
+        if current.route.is_hub_managed() {
+            return Err(FenceRecoveryOutcome::UnsupportedRoute);
+        }
+        if !matches!(
+            (self.native_route_reserved)(self.store.as_ref(), recipient, &current.route),
+            Ok(false)
+        ) {
+            return Err(FenceRecoveryOutcome::HostedBindingUnavailable);
+        }
+        Ok(current.clone())
     }
 
     fn probe_fence_recovery_route(
@@ -4263,15 +4283,7 @@ where
         let Some(route) = route else {
             return Err(FenceRecoveryOutcome::DeadRoute);
         };
-        {
-            let routes = lock(&self.routes);
-            let current = routes
-                .get(recipient)
-                .ok_or(FenceRecoveryOutcome::DeadRoute)?;
-            if !route.same_registration_identity(current) {
-                return Err(FenceRecoveryOutcome::RouteChanged);
-            }
-        }
+        self.checked_native_probe_route(recipient, Some(route))?;
         #[cfg(test)]
         if let Some(hook) = lock(&self.fence_recovery_probe_hook).as_mut() {
             return readiness_result(hook(), true).map(|target| (target, None));
@@ -5449,10 +5461,9 @@ where
                 self.pause_composer_reprobe(&recipient);
                 continue;
             }
-            let route = lock(&self.routes).get(&recipient).map(|e| e.route.clone());
-            let Some(route) = route else {
-                // A missing route still consumes probe budget and is logged, so polling
-                // stays bounded instead of retrying silently forever.
+            let Ok(entry) = self.checked_native_probe_route(&recipient, None) else {
+                // An absent or refused route still consumes probe budget, so
+                // polling stays bounded without probing a stale transport.
                 let counted = {
                     let mut reprobes = lock(&self.composer_occupied_reprobes);
                     reprobes.get_mut(&recipient).map(|entry| {
@@ -5478,21 +5489,22 @@ where
                 }
                 continue;
             };
+            let route = &entry.route;
             let ready = {
                 #[cfg(test)]
                 {
                     let mut hook = lock(&self.composer_probe_hook);
                     if let Some(ref mut f) = *hook {
-                        f(&recipient, &route)
+                        f(&recipient, route)
                     } else if tests::has_test_transport() {
                         None
                     } else {
-                        crate::dispatcher::probe_route_composer_ready(&route)
+                        crate::dispatcher::probe_route_composer_ready(route)
                     }
                 }
                 #[cfg(not(test))]
                 {
-                    crate::dispatcher::probe_route_composer_ready(&route)
+                    crate::dispatcher::probe_route_composer_ready(route)
                 }
             };
             let (probes_run, backoff, payload) = {
@@ -9483,6 +9495,7 @@ mod tests {
 
         let mut disk = serde_json::to_value(&table).unwrap();
         disk["entries"]["held"]["route"]["session_protocol"] = serde_json::json!("future_v2");
+        disk["entries"]["bea"]["route"]["session_protocol"] = serde_json::json!("native");
         let bytes = serde_json::to_vec(&disk).unwrap();
         fs::write(path, &bytes).unwrap();
         let affected_message = run_fault_job(&inner, "held");
@@ -10152,6 +10165,84 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    fn publish_unsupported_wire_protocol(inner: &DaemonInner<FaultStore>) {
+        let path = inner.config.routes_path.as_deref().unwrap();
+        let mut disk = serde_json::to_value(&*lock(&inner.routes)).unwrap();
+        disk["entries"]["held"]["route"]["session_protocol"] = serde_json::json!("future_v2");
+        fs::write(path, serde_json::to_vec(&disk).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn native_recovery_probes_skip_unknown_protocol_in_disk_or_store() {
+        for reserve_in_store in [false, true] {
+            let (_tmp, mut inner, listener, first, since) = timed_recovery_fixture();
+            Arc::get_mut(&mut inner).unwrap().native_route_reserved =
+                |store, name, route| native_route_reserved(&store.inner, name, route);
+            let probes = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&probes);
+            *lock(&inner.fence_recovery_probe_hook) = Some(Box::new(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                RecoveryReadiness::Hold(FenceRecoveryOutcome::SeatBusy)
+            }));
+            if reserve_in_store {
+                put_recovery_runtime(
+                    &inner,
+                    "codex",
+                    serde_json::json!({
+                        "session_id": "codex:held",
+                        "session_protocol": null,
+                        "status": "running",
+                    }),
+                );
+            } else {
+                publish_unsupported_wire_protocol(&inner);
+            }
+
+            inner.poll_retained_fences(At::from_unix_millis(since.unix_millis() + 300_000));
+
+            assert_eq!(probes.load(Ordering::SeqCst), 0, "store={reserve_in_store}");
+            assert!(inner.is_recipient_fenced("held"));
+            let receipt = &inner.store.list_wire_receipts(&first).unwrap()[0];
+            assert_eq!(receipt.status, DeliveryStatus::Pending);
+            assert_eq!(receipt.attempts, 1);
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
+    fn native_recovery_refuses_unsupported_protocol_published_after_the_last_probe() {
+        let (_tmp, inner, listener, first, since) = timed_recovery_fixture();
+        let daemon = Arc::downgrade(&inner);
+        let mut probes = 0;
+        *lock(&inner.fence_recovery_probe_hook) = Some(Box::new(move || {
+            probes += 1;
+            if probes == 2 {
+                publish_unsupported_wire_protocol(&daemon.upgrade().unwrap());
+            }
+            RecoveryReadiness::Ready(crate::dispatcher::RecoveryTarget::FixtureWebhook)
+        }));
+
+        inner.poll_retained_fences(At::from_unix_millis(since.unix_millis() + 300_000));
+
+        wait_on_recovery(|| {
+            !inner
+                .diagnostics_snapshot()
+                .fence_recovery_attempts
+                .is_empty()
+        });
+        assert!(inner.is_recipient_fenced("held"));
+        let receipt = &inner.store.list_wire_receipts(&first).unwrap()[0];
+        assert_eq!(receipt.status, DeliveryStatus::Pending);
+        assert_eq!(receipt.attempts, 1);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]
@@ -26016,6 +26107,57 @@ printf '%s\n' "$3" >> '{}'
             !lock(&inner.composer_occupied_reprobes).contains_key("held"),
             "reprobe state must be cleared once delivery resolves"
         );
+    }
+
+    #[test]
+    fn composer_probe_skips_unknown_protocol_in_disk_or_store() {
+        for reserve_in_store in [false, true] {
+            let (tmp, mut inner) = fault_rig();
+            Arc::get_mut(&mut inner).unwrap().native_route_reserved =
+                |store, name, route| native_route_reserved(&store.inner, name, route);
+            let socket_path = tmp.path().join("composer-protocol.sock");
+            let listener = crate::test_isolation::bind_unix_fixture(&socket_path).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            lock(&inner.routes).upsert_explicit(
+                "held",
+                VendorRoute::Webhook { socket_path },
+                now_at(),
+            );
+            let occupied = "composer_occupied_by_non_wire_input: composer holds non-wire input or active dialog; holding delivery without sending keys";
+            let id = with_transport(Err(occupied.into()), || run_fault_job(&inner, "held"));
+            let probes = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&probes);
+            *lock(&inner.composer_probe_hook) = Some(Box::new(move |_, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Some(false)
+            }));
+            if reserve_in_store {
+                put_recovery_runtime(
+                    &inner,
+                    "codex",
+                    serde_json::json!({
+                        "session_id": "codex:held",
+                        "session_protocol": "future_v2",
+                        "status": "stopped",
+                    }),
+                );
+            } else {
+                publish_unsupported_wire_protocol(&inner);
+            }
+
+            let due = lock(&inner.composer_occupied_reprobes)["held"]
+                .next_probe_at
+                .clone();
+            inner.poll_composer_occupied_holds(due);
+
+            assert_eq!(probes.load(Ordering::SeqCst), 0, "store={reserve_in_store}");
+            assert!(inner.is_recipient_fenced("held"));
+            assert!(inner.store.list_wire_receipts(&id).unwrap()[0].is_unattempted());
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
     }
 
     #[test]
