@@ -4,6 +4,10 @@ use std::collections::{HashSet, VecDeque};
 
 use chrono::{DateTime, SecondsFormat};
 use ferrohost_contracts::AdapterIdentityBinding;
+use ferrohost_contracts::interactive::{
+    InteractiveTranscriptAvailability, InteractiveTranscriptEntry, InteractiveTranscriptRole,
+    InteractiveTranscriptSnapshot,
+};
 use serde_json::Value;
 
 const MAX_ENTRIES: usize = 256;
@@ -85,6 +89,49 @@ pub struct CodexTranscriptSnapshot {
     pub revision: u64,
 }
 
+impl From<CodexTranscriptSnapshot> for InteractiveTranscriptSnapshot {
+    fn from(snapshot: CodexTranscriptSnapshot) -> Self {
+        let availability = match snapshot.availability {
+            TranscriptAvailability::Available => InteractiveTranscriptAvailability::Available,
+            TranscriptAvailability::Partial => InteractiveTranscriptAvailability::Partial,
+            TranscriptAvailability::Unavailable => InteractiveTranscriptAvailability::Unavailable,
+        };
+        let unavailable_reason = (availability == InteractiveTranscriptAvailability::Unavailable)
+            .then(|| {
+                snapshot
+                    .coverage_reason
+                    .map_or("source_not_available", TranscriptCoverageReason::as_str)
+                    .to_owned()
+            });
+        let entries = snapshot
+            .entries
+            .into_iter()
+            .map(|entry| InteractiveTranscriptEntry {
+                role: match entry.role {
+                    TranscriptRole::User => InteractiveTranscriptRole::User,
+                    TranscriptRole::Assistant => InteractiveTranscriptRole::Assistant,
+                },
+                content: entry.content,
+                streaming: entry.streaming,
+                entry_key: Some(entry.entry_key),
+                turn_id: Some(entry.turn_id),
+                message_id: Some(entry.message_id),
+                client_request_id: None,
+                created_at: entry.created_at,
+            })
+            .collect();
+
+        Self {
+            availability,
+            binding: Some(snapshot.binding),
+            unavailable_reason,
+            entries,
+            truncated: snapshot.truncated,
+            revision: snapshot.revision,
+        }
+    }
+}
+
 pub struct CodexTranscriptProjection {
     binding: AdapterIdentityBinding,
     epoch: u64,
@@ -106,7 +153,8 @@ impl CodexTranscriptProjection {
     }
 
     /// A new subscription may replay item starts. Discard the old provisional prefix first.
-    pub fn begin_epoch(&mut self, epoch: u64) {
+    #[cfg(test)]
+    fn begin_epoch(&mut self, epoch: u64) {
         if epoch > self.epoch {
             self.mark_stream_gap();
             self.epoch = epoch;

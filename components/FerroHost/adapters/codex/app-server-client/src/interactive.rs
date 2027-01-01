@@ -14,8 +14,8 @@ use ferrohost_contracts::VendorDaemonLaunchEvidence;
 use super::{
     BoundedWriter, Conn, Frame, MAX_MESSAGE, OP_BINARY, OP_CLOSE, OP_PING, OP_PONG, OP_TEXT,
     SecureRandom, Serialize, SystemRandom, Value, connect_for_steering, decode_server_frame,
-    encode_client_frame, extract_codex_server_version, json, read_with_timeout, unique_json,
-    write_with_progress,
+    encode_client_frame, extract_codex_server_version, json, read_available, read_with_timeout,
+    unique_json, write_with_progress,
 };
 
 const CONTROL_SOCKET_REL: &str = "app-server-control/app-server-control.sock";
@@ -24,6 +24,7 @@ const MAX_METHOD_BYTES: usize = 128;
 const MAX_SERVER_ID_BYTES: usize = 256;
 const MAX_PENDING_REPLIES: usize = 16;
 const MAX_BUFFERED_EVENTS: usize = 64;
+const MAX_POLL_MESSAGES: usize = 8;
 const MAX_SERVER_REQUESTS: usize = 64;
 const MAX_BUFFERED_BYTES: usize = 2 * MAX_MESSAGE;
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -128,6 +129,12 @@ impl std::error::Error for InteractiveWriteError {}
 struct Buffered<T> {
     value: T,
     bytes: usize,
+}
+
+enum ReceiveMode {
+    Wait,
+    Buffered,
+    Poll { read_socket: bool },
 }
 
 pub struct InteractiveConnection {
@@ -302,15 +309,29 @@ impl InteractiveConnection {
                 self.buffered_bytes -= reply.bytes;
                 return Ok(reply.value);
             }
-            self.receive_one(deadline, false)?;
+            self.receive_one(deadline, &mut ReceiveMode::Wait)?;
         }
     }
 
     /// Route complete messages already read into the WebSocket buffer without reading more.
     /// A false result means a partial frame or fragmented message still needs classification.
     pub fn flush_buffered(&mut self, deadline: Instant) -> Result<bool, InteractiveReadError> {
-        while self.receive_one(deadline, true)? {}
+        while self.receive_one(deadline, &mut ReceiveMode::Buffered)? {}
         Ok(self.fragment.is_none() && self.wire.as_ref().is_some_and(|wire| wire.rbuf.is_empty()))
+    }
+
+    /// Route ready events and replies without waiting for socket data.
+    ///
+    /// Reads at most one socket chunk. Pending Pong writes are deferred to a regular read
+    /// or flush so that a snapshot never waits on the peer's receive buffer.
+    pub fn poll_available(&mut self, deadline: Instant) -> Result<(), InteractiveReadError> {
+        let mut mode = ReceiveMode::Poll { read_socket: true };
+        for _ in 0..MAX_POLL_MESSAGES {
+            if !self.receive_one(deadline, &mut mode)? {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Take an already buffered reply for the exact request without reading from the socket.
@@ -341,7 +362,7 @@ impl InteractiveConnection {
             if let Some(event) = self.pop_event() {
                 return Ok(event);
             }
-            self.receive_one(deadline, false)?;
+            self.receive_one(deadline, &mut ReceiveMode::Wait)?;
         }
     }
 
@@ -440,18 +461,16 @@ impl InteractiveConnection {
     fn receive_one(
         &mut self,
         deadline: Instant,
-        buffered_only: bool,
+        mode: &mut ReceiveMode,
     ) -> Result<bool, InteractiveReadError> {
-        let result = self
-            .read_message(deadline, buffered_only)
-            .and_then(|message| {
-                if let Some(bytes) = message {
-                    self.route(bytes)?;
-                    Ok(true)
-                } else {
-                    Ok(false)
-                }
-            });
+        let result = self.read_message(deadline, mode).and_then(|message| {
+            if let Some(bytes) = message {
+                self.route(bytes)?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        });
         if matches!(
             result,
             Err(InteractiveReadError::Closed | InteractiveReadError::Protocol(_))
@@ -464,12 +483,13 @@ impl InteractiveConnection {
     fn read_message(
         &mut self,
         deadline: Instant,
-        buffered_only: bool,
+        mode: &mut ReceiveMode,
     ) -> Result<Option<Vec<u8>>, InteractiveReadError> {
         use InteractiveReadError::{Closed, Protocol};
         loop {
             check_read_deadline(deadline)?;
-            if let Some(payload) = self.pending_pong.take()
+            if !matches!(mode, ReceiveMode::Poll { .. })
+                && let Some(payload) = self.pending_pong.take()
                 && self.write_frame(OP_PONG, &payload, deadline).is_err()
             {
                 if self.is_open() && Instant::now() >= deadline {
@@ -479,13 +499,23 @@ impl InteractiveConnection {
                 return Err(Closed);
             }
             let wire = self.wire.as_mut().ok_or(Closed)?;
-            let frame = if buffered_only {
-                let Some(frame) = take_buffered_frame(wire)? else {
-                    return Ok(None);
-                };
-                frame
-            } else {
-                read_frame(wire, deadline)?
+            let frame = match mode {
+                ReceiveMode::Wait => read_frame(wire, deadline)?,
+                ReceiveMode::Buffered => {
+                    let Some(frame) = take_buffered_frame(wire)? else {
+                        return Ok(None);
+                    };
+                    frame
+                }
+                ReceiveMode::Poll { read_socket } => {
+                    if let Some(frame) = take_buffered_frame(wire)? {
+                        frame
+                    } else if std::mem::take(read_socket) && buffer_available(wire)? {
+                        continue;
+                    } else {
+                        return Ok(None);
+                    }
+                }
             };
             match frame.opcode {
                 OP_PING => self.pending_pong = Some(frame.payload),
@@ -651,6 +681,26 @@ fn take_buffered_frame(wire: &mut Conn) -> Result<Option<Frame>, InteractiveRead
     };
     wire.rbuf.drain(..used);
     Ok(Some(frame))
+}
+
+fn buffer_available(wire: &mut Conn) -> Result<bool, InteractiveReadError> {
+    let mut chunk = [0; 8192];
+    match read_available(&wire.stream, &mut chunk) {
+        Ok(0) => Err(InteractiveReadError::Closed),
+        Ok(n) => {
+            wire.rbuf.extend_from_slice(&chunk[..n]);
+            Ok(true)
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(_) => Err(InteractiveReadError::Closed),
+    }
 }
 
 fn read_frame(wire: &mut Conn, deadline: Instant) -> Result<Frame, InteractiveReadError> {

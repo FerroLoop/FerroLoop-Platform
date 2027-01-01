@@ -141,6 +141,47 @@ fn a_wait_slice_preserves_fragmented_reply_and_exact_pending_id() {
 }
 
 #[test]
+fn nonblocking_poll_routes_events_and_defers_pong_with_partial_reply() {
+    let (_home, endpoint, listener) = fixture();
+    let (prefix_sent, prefix_seen) = mpsc::sync_channel(1);
+    let (continue_tx, continue_rx) = mpsc::sync_channel(1);
+    let server = serve(Box::new(listener), move |conn| {
+        ready(conn);
+        let request = conn.expect_json();
+        let reply = json!({"id":request["id"],"result":{"turn":"exact"}}).to_string();
+        let split = reply.len() / 2;
+        conn.send_frame(true, OP_PING, b"fixture");
+        conn.send_text(r#"{"method":"item/started","params":{}}"#);
+        conn.send_frame(false, OP_TEXT, &reply.as_bytes()[..split]);
+        prefix_sent.send(()).unwrap();
+        continue_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        conn.send_frame(true, OP_CONTINUATION, &reply.as_bytes()[split..]);
+        let pong = conn.read_client_frame().unwrap();
+        assert_eq!(pong.opcode, OP_PONG);
+        assert_eq!(pong.payload, b"fixture");
+        assert_eq!(conn.read_client_frame().unwrap().opcode, OP_CLOSE);
+    });
+
+    let mut conn = InteractiveConnection::connect(&endpoint, deadline()).unwrap();
+    let request = conn.begin_request("read", json!({}), deadline()).unwrap();
+    prefix_seen.recv_timeout(Duration::from_secs(2)).unwrap();
+    conn.poll_available(deadline()).unwrap();
+    assert!(matches!(
+        conn.pop_event(),
+        Some(ServerEvent::Notification { method, .. }) if method == "item/started"
+    ));
+    assert_eq!(conn.pending_pong.as_deref(), Some(b"fixture".as_slice()));
+    assert!(conn.fragment.is_some());
+    continue_tx.send(()).unwrap();
+    assert!(matches!(
+        conn.wait_reply(request, deadline()).unwrap(),
+        RpcReply::Success(value) if value == json!({"turn":"exact"})
+    ));
+    conn.close(deadline());
+    server.join().unwrap();
+}
+
+#[test]
 fn malformed_or_foreign_reply_fences_connection() {
     for invalid in [
         r#"{"id":2,"result":{"turn":"a","turn":"b"}}"#,

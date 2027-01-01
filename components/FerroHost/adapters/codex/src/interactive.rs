@@ -11,9 +11,9 @@ use ferrohost_contracts::interactive::{
     ActiveInterruptTarget, InteractiveLaunchRequest, InteractiveOperationCapability,
     InteractiveOperationSupport, InteractivePendingPermission, InteractiveResumeRequest,
     InteractiveSessionConfig, InteractiveSessionDriver, InteractiveSessionFactory,
-    InteractiveUsageSnapshot, PermissionRespondResult, PermissionResponder, PermissionResponse,
-    PermissionWriteDisposition, SessionObserver, TurnDelivery, TurnInterrupt, TurnReconciliation,
-    TurnRequest, exact_resume_id,
+    InteractiveTranscriptSnapshot, InteractiveUsageSnapshot, PermissionRespondResult,
+    PermissionResponder, PermissionResponse, PermissionWriteDisposition, SessionObserver,
+    TurnDelivery, TurnInterrupt, TurnReconciliation, TurnRequest, exact_resume_id,
 };
 use ferrohost_contracts::{
     Adapter, AdapterIdentityBinding, AdapterReadiness, Posture, TurnDeliveryOutcome,
@@ -23,9 +23,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::interactive_transcript::{
-    CodexTranscriptProjection, CodexTranscriptSnapshot, HistoryCoverage,
-};
+use crate::interactive_transcript::{CodexTranscriptProjection, HistoryCoverage};
 use crate::thread_permissions::ThreadPermissions;
 
 mod state;
@@ -433,12 +431,6 @@ impl std::fmt::Debug for CodexInteractiveSession {
 }
 
 impl CodexInteractiveSession {
-    /// Structured projection before integration with the shared transcript contract.
-    pub fn codex_transcript_snapshot(&self) -> Option<CodexTranscriptSnapshot> {
-        self.snapshot_state()
-            .map(|state| state.transcript.snapshot())
-    }
-
     fn snapshot_state(&self) -> Option<MutexGuard<'_, SessionState>> {
         let mut state = self.state.try_lock().ok()?;
         state.poll_events(&self.binding, Instant::now() + SNAPSHOT_SLICE);
@@ -1024,6 +1016,16 @@ impl InteractiveSessionDriver for CodexInteractiveSession {
             return None;
         }
         state.usage.clone()
+    }
+
+    fn transcript_snapshot(&self) -> InteractiveTranscriptSnapshot {
+        let Ok(mut state) = self.state.try_lock() else {
+            return InteractiveTranscriptSnapshot::unavailable("unstable_or_unreadable")
+                .with_binding(self.binding.clone());
+        };
+        let _ = state.conn.poll_available(Instant::now() + SNAPSHOT_SLICE);
+        state.drain_events(&self.binding);
+        state.transcript.snapshot().into()
     }
 
     fn operation_support(&self) -> InteractiveOperationSupport {

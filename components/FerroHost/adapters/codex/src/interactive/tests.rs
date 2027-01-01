@@ -1,7 +1,10 @@
 use super::*;
 use ferrohost_codex_app_server_client::fake_server::{ServerConn, serve};
 use ferrohost_codex_app_server_protocol::{OP_CLOSE, OP_TEXT};
-use ferrohost_contracts::{AttachOrResumeRequest, interactive::InteractiveResumeMode};
+use ferrohost_contracts::AttachOrResumeRequest;
+use ferrohost_contracts::interactive::{
+    InteractiveResumeMode, InteractiveTranscriptAvailability, InteractiveTranscriptRole,
+};
 use std::os::unix::net::UnixListener;
 use std::sync::mpsc;
 use tempfile::TempDir;
@@ -715,6 +718,53 @@ fn typed_permission_responses_are_one_shot_and_usage_is_thread_scoped() {
 }
 
 #[test]
+fn verified_empty_transcript_is_bound_and_contention_is_unavailable() {
+    let (tmp, factory, listener) = fixture();
+    let cwd = tmp.path().to_owned();
+    let server = serve(Box::new(listener), move |c| {
+        boot(c, &cwd);
+        assert_eq!(c.read_client_frame().unwrap().opcode, OP_CLOSE);
+    });
+
+    let request = launch_request(&tmp);
+    let permissions = interactive_permissions(request.posture, request.sandbox).unwrap();
+    let concrete = Arc::new(
+        factory
+            .open(&request.binding, &request.cwd, permissions, None, TEST_WAIT)
+            .unwrap(),
+    );
+    let driver: Arc<dyn InteractiveSessionDriver> = concrete.clone();
+    let binding = driver.binding();
+    let empty = driver.transcript_snapshot();
+    assert_eq!(
+        empty.availability,
+        InteractiveTranscriptAvailability::Available
+    );
+    assert_eq!(empty.binding.as_ref(), Some(&binding));
+    assert!(empty.entries.is_empty());
+    assert_eq!(empty.unavailable_reason, None);
+    assert!(!empty.truncated);
+
+    let held = concrete.state.lock().unwrap();
+    let unavailable = driver.transcript_snapshot();
+    assert_eq!(
+        unavailable.availability,
+        InteractiveTranscriptAvailability::Unavailable
+    );
+    assert_eq!(unavailable.binding.as_ref(), Some(&binding));
+    assert_eq!(
+        unavailable.unavailable_reason.as_deref(),
+        Some("unstable_or_unreadable")
+    );
+    assert!(unavailable.entries.is_empty());
+    drop(held);
+    assert_eq!(driver.transcript_snapshot(), empty);
+
+    driver.close_session(TEST_WAIT).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
 fn transcript_bootstrap_is_exact_paginated_and_omits_unverified_user_items() {
     let (tmp, factory, listener) = fixture();
     let cwd = tmp.path().to_owned();
@@ -742,16 +792,13 @@ fn transcript_bootstrap_is_exact_paginated_and_omits_unverified_user_items() {
             c,
             &second,
             json!({"data":[{"id":"turn-1","status":"completed","itemsView":"full",
-            "items":[{"type":"agentMessage","id":"a1","text":"first"}]}],"nextCursor":null}),
+            "items":[{"type":"agentMessage","id":"a1","text":"first","startedAtMs":0}]}],
+            "nextCursor":null}),
         );
         c.read_client_frame().unwrap();
     });
-    let request = launch_request(&tmp);
-    let permissions = interactive_permissions(request.posture, request.sandbox).unwrap();
-    let session = factory
-        .open(&request.binding, &request.cwd, permissions, None, TEST_WAIT)
-        .unwrap();
-    let snapshot = session.codex_transcript_snapshot().unwrap();
+    let session = factory.launch(&launch_request(&tmp), TEST_WAIT).unwrap();
+    let snapshot = session.transcript_snapshot();
     let contents: Vec<_> = snapshot
         .entries
         .iter()
@@ -760,8 +807,25 @@ fn transcript_bootstrap_is_exact_paginated_and_omits_unverified_user_items() {
     assert_eq!(contents, ["first", "second"]);
     assert_eq!(
         snapshot.availability,
-        crate::interactive_transcript::TranscriptAvailability::Partial
+        InteractiveTranscriptAvailability::Partial
     );
+    assert_eq!(snapshot.binding, Some(session.binding()));
+    assert_eq!(snapshot.unavailable_reason, None);
+    assert!(snapshot.revision > 0);
+    assert!(!snapshot.truncated);
+    let first = &snapshot.entries[0];
+    assert_eq!(first.role, InteractiveTranscriptRole::Assistant);
+    assert_eq!(first.turn_id.as_deref(), Some("turn-1"));
+    assert_eq!(first.message_id.as_deref(), Some("a1"));
+    assert!(first.entry_key.as_ref().is_some_and(|key| !key.is_empty()));
+    assert_eq!(first.client_request_id, None);
+    assert_eq!(
+        first.created_at.as_deref(),
+        Some("1970-01-01T00:00:00.000Z")
+    );
+    assert_eq!(snapshot.entries[1].created_at, None);
+    assert!(!first.streaming);
+    assert_eq!(session.transcript_snapshot(), snapshot);
     session.close_session(TEST_WAIT).unwrap();
     server.join().unwrap();
 }
@@ -826,8 +890,6 @@ fn both_resume_modes_seed_history_without_dispatching_a_cold_request() {
 
 #[test]
 fn observers_intake_unsolicited_events_after_start_acknowledgement_and_detect_disconnect() {
-    use crate::interactive_transcript::TranscriptAvailability;
-
     let (tmp, factory, listener) = fixture();
     let cwd = tmp.path().to_owned();
     let (publish, await_publish) = mpsc::sync_channel(1);
@@ -872,11 +934,7 @@ fn observers_intake_unsolicited_events_after_start_acknowledgement_and_detect_di
             "the read surfaces must not send RPCs"
         );
     });
-    let request = launch_request(&tmp);
-    let permissions = interactive_permissions(request.posture, request.sandbox).unwrap();
-    let session = factory
-        .open(&request.binding, &request.cwd, permissions, None, TEST_WAIT)
-        .unwrap();
+    let session = factory.launch(&launch_request(&tmp), TEST_WAIT).unwrap();
     let binding = session.binding();
     assert!(matches!(
         session.deliver(
@@ -888,19 +946,28 @@ fn observers_intake_unsolicited_events_after_start_acknowledgement_and_detect_di
     ));
     publish.send(()).unwrap();
     await_published.recv_timeout(TEST_WAIT).unwrap();
+    let snapshot = session.transcript_snapshot();
+    assert_eq!(snapshot.entries[0].content, "unsolicited");
+    assert_eq!(
+        snapshot.availability,
+        InteractiveTranscriptAvailability::Available
+    );
+    assert_eq!(snapshot.binding.as_ref(), Some(&binding));
     assert_eq!(session.pending_permissions().len(), 1);
     assert_eq!(session.usage_snapshot().unwrap().total_tokens, Some(13));
-    let snapshot = session.codex_transcript_snapshot().unwrap();
-    assert_eq!(snapshot.entries[0].content, "unsolicited");
-    assert_eq!(snapshot.availability, TranscriptAvailability::Available);
     disconnect.send(()).unwrap();
     await_closed.recv_timeout(TEST_WAIT).unwrap();
 
+    let disconnected = session.transcript_snapshot();
+    assert_eq!(
+        disconnected.availability,
+        InteractiveTranscriptAvailability::Partial
+    );
+    assert_eq!(disconnected.binding.as_ref(), Some(&binding));
+    assert!(disconnected.revision > snapshot.revision);
+    assert_eq!(disconnected.entries, snapshot.entries);
     assert!(session.pending_permissions().is_empty());
     assert!(session.usage_snapshot().is_none());
-    let snapshot = session.codex_transcript_snapshot().unwrap();
-    assert_eq!(snapshot.availability, TranscriptAvailability::Partial);
-    assert_eq!(snapshot.entries[0].content, "unsolicited");
     server.join().unwrap();
 }
 

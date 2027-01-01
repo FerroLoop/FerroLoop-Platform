@@ -6,7 +6,8 @@ mod doctor;
 mod hosted_launch;
 #[cfg(target_os = "linux")]
 mod interactive;
-pub mod interactive_transcript;
+#[cfg(any(target_os = "linux", test))]
+mod interactive_transcript;
 mod mcp;
 mod startup;
 #[cfg(unix)]
