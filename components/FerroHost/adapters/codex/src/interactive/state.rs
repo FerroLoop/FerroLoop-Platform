@@ -23,7 +23,8 @@ pub(super) struct SessionState {
     pub fenced: bool,
     pub explicitly_closed: bool,
     pub usage: Option<InteractiveUsageSnapshot>,
-    display_revision: Option<u64>,
+    display_read_sequence: Option<u64>,
+    display_settled_sequence: u64,
     display_readiness: Option<DisplayReadiness>,
     permission_nonce: [u8; 16],
     usage_turn: Option<String>,
@@ -92,7 +93,6 @@ struct PendingPermission {
 
 struct DisplayReadiness {
     execution_revision: u64,
-    observation_revision: u64,
     readiness: AdapterReadiness,
 }
 
@@ -113,7 +113,8 @@ impl SessionState {
             fenced: false,
             explicitly_closed: false,
             usage: None,
-            display_revision: Some(0),
+            display_read_sequence: Some(0),
+            display_settled_sequence: 0,
             display_readiness: None,
             permission_nonce,
             usage_turn: None,
@@ -179,17 +180,17 @@ impl SessionState {
             .any(|(key, record)| Some(key.as_str()) != except && record.attempt.blocks_new_turn())
     }
 
-    pub(super) fn advance_display_revision(&mut self) -> Option<u64> {
-        self.display_revision = self
-            .display_revision
-            .and_then(|revision| revision.checked_add(1));
-        self.display_revision
+    pub(super) fn begin_display_read(&mut self) -> Option<u64> {
+        self.display_read_sequence = self
+            .display_read_sequence
+            .and_then(|sequence| sequence.checked_add(1));
+        self.display_read_sequence
     }
 
     pub(super) fn invalidate_display_readiness(&mut self) {
         self.display_readiness = None;
         // In-flight reads must not republish a superseded display snapshot.
-        self.advance_display_revision();
+        self.display_settled_sequence = self.display_read_sequence.unwrap_or(u64::MAX);
     }
 
     pub(super) fn apply_session_observation(
@@ -197,13 +198,16 @@ impl SessionState {
         observation: Observation,
     ) -> AdapterReadiness {
         let execution_revision = self.revision;
-        let observation_revision = observation.display_revision;
-        let current_display_revision = observation_revision.filter(|revision| {
-            observation.revision == execution_revision && Some(*revision) == self.display_revision
+        let observation_sequence = observation.display_sequence;
+        // A completed read can publish ahead of pending reads. Each publication
+        // or invalidation fences earlier sequences.
+        let publish = observation_sequence.filter(|sequence| {
+            observation.revision == execution_revision && *sequence > self.display_settled_sequence
         });
         let observed_readiness = observation.readiness;
         let readiness = self.apply_observation(observation, None);
-        if let Some(observation_revision) = current_display_revision {
+        if let Some(sequence) = publish {
+            self.display_settled_sequence = sequence;
             // Preserve the exact idle observation under any local hold. Activity
             // reads the hold again because a preparing attempt can expire.
             let display_readiness = match (readiness, observed_readiness) {
@@ -214,12 +218,11 @@ impl SessionState {
             };
             self.display_readiness = Some(DisplayReadiness {
                 execution_revision: self.revision,
-                observation_revision,
                 readiness: display_readiness,
             });
         } else if let Some(cached) = &mut self.display_readiness
             && cached.execution_revision == execution_revision
-            && observation_revision.is_some_and(|older| cached.observation_revision > older)
+            && observation_sequence.is_some_and(|older| older < self.display_settled_sequence)
             && matches!(
                 cached.readiness,
                 AdapterReadiness::Starting | AdapterReadiness::Exited

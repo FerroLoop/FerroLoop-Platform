@@ -697,6 +697,53 @@ fn older_observation_cannot_replace_newer_exited_display() {
 }
 
 #[test]
+fn completed_exited_observation_supersedes_idle_while_newer_read_is_pending() {
+    let (exit_started, await_exit) = mpsc::sync_channel(1);
+    let (finish_newer, await_finish) = mpsc::sync_channel(1);
+    run_activity_test(
+        move |c, cwd| {
+            attest_idle(c, cwd);
+            read_thread(c, cwd, "systemError");
+            let exiting = rpc(c, "thread/turns/list");
+            exit_started.send(()).unwrap();
+            let newer = rpc(c, "thread/read");
+            reply(c, &exiting, json!({"data":[],"nextCursor":null}));
+            await_finish.recv_timeout(TEST_WAIT).unwrap();
+            reply(c, &newer, json!({"thread":thread(cwd, THREAD, "idle")}));
+            turns(c, false, json!([]));
+        },
+        |session| {
+            let binding = session.binding();
+            assert_eq!(
+                session.observe(&binding, TEST_WAIT).unwrap(),
+                AdapterReadiness::ReadyIdle,
+            );
+            assert_activity(session, AdapterReadiness::ReadyIdle, Some(false));
+            let activity = std::thread::scope(|scope| {
+                let exiting = scope.spawn(|| session.observe(&binding, TEST_WAIT));
+                await_exit.recv_timeout(TEST_WAIT).unwrap();
+                let newer = scope.spawn(|| session.observe(&binding, TEST_WAIT));
+                assert_eq!(exiting.join().unwrap().unwrap(), AdapterReadiness::Exited,);
+                // Read under the guard because the pending RPC may temporarily hold
+                // it and make the public passive snapshot conservatively unknown.
+                let activity = session.state.lock().unwrap().display_activity();
+                finish_newer.send(()).unwrap();
+                assert_eq!(newer.join().unwrap().unwrap(), AdapterReadiness::ReadyIdle);
+                activity
+            });
+            assert_eq!(
+                activity,
+                InteractiveActivitySnapshot {
+                    readiness: AdapterReadiness::Exited,
+                    active_work: Some(false),
+                },
+            );
+            assert_activity(session, AdapterReadiness::ReadyIdle, Some(false));
+        },
+    );
+}
+
+#[test]
 fn activity_reports_uncertainty_while_exact_status_is_still_buffered() {
     let (publish, await_publish) = mpsc::sync_channel(1);
     let (published, await_publication) = mpsc::sync_channel(1);
