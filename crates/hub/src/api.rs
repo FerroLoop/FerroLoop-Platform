@@ -2654,7 +2654,7 @@ fn handle_post_wire_send(
     };
     let Ok(protocol_reservations) = state
         .open_store()
-        .and_then(|store| lifecycle::unknown_protocol_personas(&*store).map_err(Into::into))
+        .and_then(|store| lifecycle::unknown_protocol_personas(&*store))
     else {
         return respond(msg, receipts);
     };
