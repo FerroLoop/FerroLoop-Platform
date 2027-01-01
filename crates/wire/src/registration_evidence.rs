@@ -2,7 +2,6 @@
 //!
 //! This deliberately does not use `RouteTable::load`: permissive legacy recovery and
 //! passive discovery cannot establish the provenance needed for terminal mutation.
-use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -16,12 +15,7 @@ use crate::identity::{
 const INVALID_SOURCE: &str = "invalid registration source; re-register and resubmit";
 pub(crate) const BLOCKED_REGISTRATION: &str = "registration uses an unsupported session protocol";
 
-struct RegistrationSource {
-    table: RouteTable,
-    blocked_native_ids: BTreeSet<String>,
-}
-
-fn strict_table(source: &Path) -> Result<RegistrationSource, &'static str> {
+fn strict_table(source: &Path) -> Result<RouteTable, &'static str> {
     let raw = std::fs::read(source)
         .map_err(|_| "registration source unavailable; re-register and resubmit")?;
     let mut value = crate::unique_json::from_slice(&raw)
@@ -34,40 +28,14 @@ fn strict_table(source: &Path) -> Result<RegistrationSource, &'static str> {
             .ok_or(INVALID_SOURCE)?;
         validate_typed_route_entries(entries)?;
     }
-    // Keep the native ID for collision checks even though the route cannot
-    // participate in registration selection.
-    let mut blocked_native_ids = BTreeSet::new();
-    let blocked = extract_unsupported_route_protocols(&mut value, versioned, true, |route| {
-        let native_fields: &[&str] = if versioned {
-            &["native_id"]
-        } else {
-            &[
-                "session_id",
-                "thread_id",
-                "conversation_id",
-                "native_session_id",
-            ]
-        };
-        blocked_native_ids.extend(
-            native_fields
-                .iter()
-                .filter_map(|field| route[*field].as_str())
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned),
-        );
-    })
-    .map_err(|_| INVALID_SOURCE)?;
+    let blocked = extract_unsupported_route_protocols(&mut value, versioned, true)
+        .map_err(|_| INVALID_SOURCE)?;
     let table = if versioned {
         persisted::decode_versioned_route_snapshot(value).ok_or(INVALID_SOURCE)?
     } else {
         serde_json::from_value::<RouteTable>(value).map_err(|_| INVALID_SOURCE)?
-    }
-    .with_protocol_blocks(blocked);
-    Ok(RegistrationSource {
-        table,
-        blocked_native_ids,
-    })
+    };
+    Ok(table.with_protocol_blocks(blocked))
 }
 
 /// A source failure is distinct from a source-backed identity refusal, so an
@@ -119,19 +87,11 @@ impl RegistrationBinding {
         policy: &crate::vendor_adapter::HostedPastePolicy,
     ) -> Result<Option<Self>, RegistrationError> {
         let adapter = policy.adapter();
-        let RegistrationSource {
-            table,
-            blocked_native_ids,
-        } = strict_table(&source).map_err(RegistrationError::Source)?;
+        let table = strict_table(&source).map_err(RegistrationError::Source)?;
         let intent = intent.trim();
         let canonical = parse_hosted_identity(intent).ok();
         let bare = normalize_persona(intent);
-        if blocked_native_ids.contains(intent)
-            || table.is_protocol_blocked(intent)
-            || canonical
-                .as_ref()
-                .is_some_and(|(_, persona)| table.is_protocol_blocked(persona))
-        {
+        if table.is_protocol_blocked_selector(intent) {
             return Err(RegistrationError::UnknownSessionProtocol);
         }
         let mut found = Vec::new();
@@ -212,11 +172,8 @@ impl RegistrationBinding {
         policy: &crate::vendor_adapter::HostedPastePolicy,
     ) -> Result<RouteEntry, RegistrationError> {
         let adapter = policy.adapter();
-        let RegistrationSource {
-            table,
-            blocked_native_ids,
-        } = strict_table(source).map_err(RegistrationError::Source)?;
-        if table.is_protocol_blocked(persona) || blocked_native_ids.contains(native_id) {
+        let table = strict_table(source).map_err(RegistrationError::Source)?;
+        if table.is_protocol_blocked(persona) || table.is_protocol_blocked_selector(native_id) {
             return Err(RegistrationError::UnknownSessionProtocol);
         }
         // Find every full-intent collision before checking vendor or invoking policy.

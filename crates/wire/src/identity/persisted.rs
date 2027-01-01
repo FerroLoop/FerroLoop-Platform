@@ -658,6 +658,10 @@ mod tests {
                 assert_eq!(table.entries.len(), 6);
                 assert!(table.get("bea").is_some());
                 assert!(table.get("cy").is_none());
+                let native_id = candidate["entries"]["cy"]["route"]["native_id"]
+                    .as_str()
+                    .unwrap();
+                assert!(table.is_protocol_blocked_selector(native_id));
                 assert_eq!(
                     table.save(Some(&primary)).unwrap_err().kind(),
                     io::ErrorKind::InvalidData

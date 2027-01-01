@@ -961,6 +961,8 @@ pub struct RouteTable {
     /// Kept in memory so discovery and older snapshots cannot revive prior routes.
     #[serde(skip)]
     protocol_blocked: BTreeSet<String>,
+    #[serde(skip)]
+    protocol_blocked_native_ids: BTreeSet<String>,
     /// When [`RouteTable::discover_routes`] last scanned this host; `None` until it has. Kept in
     /// memory only (never in the routes file), so a fresh process starts due for a scan.
     #[serde(skip)]
@@ -1222,6 +1224,36 @@ fn remove_route_protocol_fields(entry: &mut Value, versioned: bool) {
     }
 }
 
+fn quarantined_native_ids(route: &Value, versioned: bool) -> impl Iterator<Item = &str> {
+    let fields: &[&str] = if versioned {
+        &["native_id"]
+    } else {
+        &[
+            "session_id",
+            "thread_id",
+            "conversation_id",
+            "native_session_id",
+        ]
+    };
+    fields
+        .iter()
+        .filter_map(|field| route[*field].as_str())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+}
+
+#[derive(Default)]
+pub(crate) struct BlockedRouteProtocols {
+    personas: BTreeSet<String>,
+    native_ids: BTreeSet<String>,
+}
+
+impl BlockedRouteProtocols {
+    fn is_empty(&self) -> bool {
+        self.personas.is_empty() && self.native_ids.is_empty()
+    }
+}
+
 /// Quarantine raw rows before serde can either reject the entire table or ignore a
 /// protocol field on a Native route. The retained entries still go through their
 /// original decoder. Validate identities before removing a row so quarantine cannot
@@ -1231,8 +1263,7 @@ pub(crate) fn extract_unsupported_route_protocols(
     value: &mut Value,
     versioned: bool,
     read_projection: bool,
-    mut observe_blocked: impl FnMut(&Value),
-) -> Result<BTreeSet<String>, BTreeSet<String>> {
+) -> Result<BlockedRouteProtocols, BlockedRouteProtocols> {
     let wrapped = versioned
         || value
             .get("entries")
@@ -1243,9 +1274,9 @@ pub(crate) fn extract_unsupported_route_protocols(
         value.as_object_mut()
     };
     let Some(entries) = entries else {
-        return Ok(BTreeSet::new());
+        return Ok(BlockedRouteProtocols::default());
     };
-    let mut blocked = BTreeSet::new();
+    let mut blocked = BlockedRouteProtocols::default();
     let mut valid_quarantine = true;
     for (key, entry) in entries.iter_mut() {
         let route = entry.get("route").unwrap_or(entry);
@@ -1266,11 +1297,13 @@ pub(crate) fn extract_unsupported_route_protocols(
                     .is_some_and(|payload| protocol(payload, supported)));
         if unsupported {
             if let Some(persona) = normalize_persona(key) {
-                blocked.insert(persona);
+                blocked.personas.insert(persona);
             } else {
                 valid_quarantine = false;
             }
-            observe_blocked(route);
+            blocked
+                .native_ids
+                .extend(quarantined_native_ids(route, versioned).map(str::to_owned));
             if versioned || wrapped || entry.get("route").is_some() {
                 remove_route_protocol_fields(entry, versioned);
                 valid_quarantine &= if versioned {
@@ -1307,7 +1340,8 @@ pub(crate) fn extract_unsupported_route_protocols(
             return Err(blocked);
         }
     }
-    entries.retain(|key, _| normalize_persona(key).is_none_or(|key| !blocked.contains(&key)));
+    entries
+        .retain(|key, _| normalize_persona(key).is_none_or(|key| !blocked.personas.contains(&key)));
     Ok(blocked)
 }
 
@@ -3196,19 +3230,17 @@ impl RouteTable {
                     &mut value,
                     versioned,
                     allow_unsupported_protocols,
-                    |_| (),
                 )
                 .ok()?;
                 if !allow_unsupported_protocols && !protocol_blocked.is_empty() {
                     return None;
                 }
-                let mut table = if versioned {
+                let table = if versioned {
                     persisted::decode_versioned_route_snapshot(value)
                 } else {
                     Self::decode_writer_table(&value)
                 }?;
-                table.protocol_blocked = protocol_blocked;
-                Some((table, evidence))
+                Some((table.with_protocol_blocks(protocol_blocked), evidence))
             })
             .ok_or_else(|| {
                 io::Error::new(
@@ -3316,8 +3348,10 @@ impl RouteTable {
     }
 
     pub fn merge_newer(&mut self, other: Self) {
-        if !other.protocol_blocked.is_empty() {
+        if other.has_protocol_blocks() {
             self.protocol_blocked.extend(other.protocol_blocked);
+            self.protocol_blocked_native_ids
+                .extend(other.protocol_blocked_native_ids);
             self.remove_protocol_blocked_routes();
         }
         // Apply source revalidation before freshness comparisons. Matching the whole pre-scan
@@ -3660,7 +3694,7 @@ impl RouteTable {
             Err(_) => return Err(()),
         };
         let (table, protocol_blocked) =
-            match extract_unsupported_route_protocols(&mut value, versioned, true, |_| ()) {
+            match extract_unsupported_route_protocols(&mut value, versioned, true) {
                 Ok(blocked) if versioned => {
                     (persisted::decode_versioned_route_snapshot(value), blocked)
                 }
@@ -3677,9 +3711,11 @@ impl RouteTable {
         }
         // Keep reservations even if the snapshot failed structural validation.
         // Neither legacy fallback nor discovery may revive those routes.
-        let mut table = table.unwrap_or_default();
-        table.protocol_blocked = protocol_blocked;
-        Ok(Some(table))
+        Ok(Some(
+            table
+                .unwrap_or_default()
+                .with_protocol_blocks(protocol_blocked),
+        ))
     }
 
     fn decode_legacy_route_file(value: &Value) -> Option<Self> {
@@ -4217,7 +4253,7 @@ impl RouteTable {
     }
 
     fn serialized(&self) -> io::Result<Vec<u8>> {
-        if !self.protocol_blocked.is_empty() {
+        if self.has_protocol_blocks() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "cannot save a route snapshot with unsupported protocols",
@@ -4751,13 +4787,22 @@ impl RouteTable {
         normalize_persona(persona).is_some_and(|persona| self.protocol_blocked.contains(&persona))
     }
 
-    /// Whether a checked read-only projection contains any protocol reservations.
-    pub fn has_protocol_blocks(&self) -> bool {
-        !self.protocol_blocked.is_empty()
+    /// Match a quarantined persona, hosted selector, or opaque native session ID.
+    pub fn is_protocol_blocked_selector(&self, selector: &str) -> bool {
+        self.is_protocol_blocked(selector)
+            || self.protocol_blocked_native_ids.contains(selector.trim())
+            || parse_hosted_identity(selector)
+                .is_ok_and(|(_, persona)| self.is_protocol_blocked(&persona))
     }
 
-    pub(crate) fn with_protocol_blocks(mut self, blocked: BTreeSet<String>) -> Self {
-        self.protocol_blocked = blocked;
+    /// Whether a checked read-only projection contains any protocol reservations.
+    pub fn has_protocol_blocks(&self) -> bool {
+        !(self.protocol_blocked.is_empty() && self.protocol_blocked_native_ids.is_empty())
+    }
+
+    pub(crate) fn with_protocol_blocks(mut self, blocked: BlockedRouteProtocols) -> Self {
+        self.protocol_blocked = blocked.personas;
+        self.protocol_blocked_native_ids = blocked.native_ids;
         self.remove_protocol_blocked_routes();
         self
     }
@@ -4765,6 +4810,8 @@ impl RouteTable {
     pub(crate) fn refresh_protocol_blocks(&mut self, authoritative: &Self) {
         self.protocol_blocked
             .clone_from(&authoritative.protocol_blocked);
+        self.protocol_blocked_native_ids
+            .clone_from(&authoritative.protocol_blocked_native_ids);
         self.remove_protocol_blocked_routes();
     }
 
@@ -7551,6 +7598,14 @@ mod tests {
         .unwrap();
         for table in [projected, checked] {
             assert!(table.is_protocol_blocked("ada"));
+            assert!(table.is_protocol_blocked_selector("codex:ADA"));
+            assert!(table.is_protocol_blocked_selector("predecessor"));
+            assert!(!table.is_protocol_blocked_selector("healthy"));
+            let mut merged = RouteTable::default();
+            merged.merge_newer(table.clone());
+            assert!(merged.is_protocol_blocked_selector("predecessor"));
+            merged.refresh_protocol_blocks(&RouteTable::default());
+            assert!(!merged.is_protocol_blocked_selector("predecessor"));
             assert!(table.get("ada").is_none());
             for healthy in ["bea", "chi", "dee", "eli"] {
                 assert!(table.get(healthy).is_some(), "{healthy}");
@@ -7620,6 +7675,9 @@ mod tests {
                 );
                 let diagnostic = RouteTable::load(Some(&path));
                 assert!(diagnostic.is_protocol_blocked("ada"));
+                if invalid != "route_shape" {
+                    assert!(diagnostic.is_protocol_blocked_selector("blocked"));
+                }
                 assert!(diagnostic.get("bea").is_none());
                 assert_eq!(fs::read(&path).unwrap(), bytes);
             }
@@ -7703,6 +7761,13 @@ mod tests {
                     public.get("ada").is_none() && public.is_protocol_blocked(" ADA "),
                     "{context}: unsupported route loaded"
                 );
+                let native_id = if kind == "hub_managed" {
+                    "native-thread"
+                } else {
+                    "old-thread"
+                };
+                assert!(public.is_protocol_blocked_selector(native_id), "{context}");
+                assert!(!public.is_protocol_blocked_selector("healthy"), "{context}");
                 let mut diagnostic = RouteTable::load_with_legacy(&primary, Some(&legacy));
                 assert!(
                     diagnostic.get("bea").is_some(),
