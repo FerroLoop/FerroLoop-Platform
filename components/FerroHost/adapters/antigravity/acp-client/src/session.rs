@@ -492,9 +492,27 @@ impl WriterLease<'_> {
         permission_publish: Option<&PermissionPublishTarget<'_>>,
         first_byte_written: Option<&AtomicBool>,
     ) -> Result<bool, WriteFrameError> {
+        // When `first_byte_written` is tracked for a newline-terminated NDJSON frame, write the
+        // incomplete prefix strictly before the trailing `'\n'`, store `first_byte_written = true`
+        // with Release ordering once the prefix is written, and only then write the trailing `'\n'`.
+        // That establishes a strict happens-before edge between setting `first_byte_written` and
+        // any server reply decoded from the completed line, while leaving byte-0 stalls/failures
+        // with `first_byte_written == false` and `partial_bytes_written == false`.
+        let split_trailing_newline =
+            first_byte_written.is_some() && bytes.len() >= 2 && bytes.ends_with(b"\n");
+        let prefix_len = if split_trailing_newline {
+            bytes.len() - 1
+        } else {
+            bytes.len()
+        };
         let mut written = 0usize;
         while written < bytes.len() {
-            match writer.write(&bytes[written..]) {
+            let segment_end = if split_trailing_newline && written < prefix_len {
+                prefix_len
+            } else {
+                bytes.len()
+            };
+            match writer.write(&bytes[written..segment_end]) {
                 Ok(0) => {
                     return Err(WriteFrameError {
                         error: AcpClientError::Transport(
@@ -504,12 +522,17 @@ impl WriterLease<'_> {
                     });
                 }
                 Ok(n) => {
-                    if written == 0
-                        && let Some(flag) = first_byte_written
-                    {
-                        flag.store(true, Ordering::Release);
-                    }
+                    let prev_written = written;
                     written += n;
+                    if let Some(flag) = first_byte_written {
+                        if split_trailing_newline {
+                            if prev_written < prefix_len && written >= prefix_len {
+                                flag.store(true, Ordering::Release);
+                            }
+                        } else if prev_written == 0 {
+                            flag.store(true, Ordering::Release);
+                        }
+                    }
                     if written >= bytes.len()
                         && let Some(target) = permission_publish
                     {

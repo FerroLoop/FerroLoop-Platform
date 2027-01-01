@@ -20566,3 +20566,285 @@ fn interrupt_target_rejects_wrong_binding_zero_timeout_and_invalid_vendor_id_on_
     server.join();
     assert_eq!(rec.cancel_count(), 0);
 }
+
+struct HoldAfterPromptNewlineWrite {
+    inner: Box<dyn std::io::Write + Send>,
+    saw_prompt: bool,
+    pause_next_flush: bool,
+    write_entered_tx: Option<std::sync::mpsc::Sender<()>>,
+    write_release_rx: Option<std::sync::mpsc::Receiver<()>>,
+    flush_entered_tx: Option<std::sync::mpsc::Sender<()>>,
+    flush_release_rx: Option<std::sync::mpsc::Receiver<()>>,
+}
+
+impl std::io::Write for HoldAfterPromptNewlineWrite {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if String::from_utf8_lossy(buf).contains("\"session/prompt\"") {
+            self.saw_prompt = true;
+        }
+        let hold_after_inner = self.saw_prompt && buf.ends_with(b"\n");
+        let n = self.inner.write(buf)?;
+        if hold_after_inner && n == buf.len() {
+            self.saw_prompt = false;
+            self.pause_next_flush = true;
+            if let Some(tx) = self.write_entered_tx.take() {
+                tx.send(()).unwrap();
+            }
+            if let Some(rx) = self.write_release_rx.take() {
+                rx.recv_timeout(TIMEOUT).unwrap();
+            }
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.pause_next_flush {
+            self.pause_next_flush = false;
+            if let Some(tx) = self.flush_entered_tx.take() {
+                tx.send(()).unwrap();
+            }
+            if let Some(rx) = self.flush_release_rx.take() {
+                rx.recv_timeout(TIMEOUT).unwrap();
+            }
+        }
+        self.inner.flush()
+    }
+}
+
+#[test]
+fn immediate_before_write_return_untagged_reply_latches_turn_id_while_target_waits_for_flush() {
+    let (write_entered_tx, write_entered_rx) = std::sync::mpsc::channel();
+    let (write_release_tx, write_release_rx) = std::sync::mpsc::channel();
+    let (flush_entered_tx, flush_entered_rx) = std::sync::mpsc::channel();
+    let (flush_release_tx, flush_release_rx) = std::sync::mpsc::channel();
+    let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+
+    let (mut transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        let p1 = s.expect_method("session/prompt");
+        // Emit untagged tool_call + agent_message_chunk immediately after decoding the trailing
+        // `\n`, while the client's `write(b"\n")` call has NOT yet returned to `write_all_segment`.
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-immediate-before-write-return",
+                "title": "Immediate tool",
+                "kind": "execute",
+                "status": "in_progress",
+            }),
+            None,
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "IMMEDIATE-BEFORE-WRITE-RETURN",
+                "content": { "type": "text", "text": "immediate reply before write returns" },
+            }),
+            None,
+        );
+
+        finish_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-immediate-before-write-return",
+                "status": "completed",
+            }),
+            None,
+        );
+        s.send_result(&p1["id"], json!({ "stopReason": "end_turn" }));
+        assert!(s.read_frame().is_none());
+    });
+    transport.writer = Box::new(HoldAfterPromptNewlineWrite {
+        inner: transport.writer,
+        saw_prompt: false,
+        pause_next_flush: false,
+        write_entered_tx: Some(write_entered_tx),
+        write_release_rx: Some(write_release_rx),
+        flush_entered_tx: Some(flush_entered_tx),
+        flush_release_rx: Some(flush_release_rx),
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let binding = session.binding().clone();
+
+    let handle = thread::scope(|scope| {
+        let starting = scope.spawn(|| {
+            session.start_turn(
+                TurnRequest::new(&binding, "req-immediate-before-write-return").unwrap(),
+                "hello immediate",
+            )
+        });
+        // Hold `write(b"\n")` after inner.write pushed '\n' to the pipe, before returning.
+        write_entered_rx.recv_timeout(TIMEOUT).unwrap();
+
+        // Because `first_byte_written` was published before `write(b"\n")`, the immediate
+        // untagged reply MUST latch `observed_turn_id` and NEVER be quarantined as pre-write.
+        assert_eq!(
+            session.wait_for_active_turn_id(TIMEOUT).as_deref(),
+            Some("IMMEDIATE-BEFORE-WRITE-RETURN")
+        );
+        // `active_interrupt_target()` MUST still wait for `flush()`.
+        assert_eq!(session.active_interrupt_target(), None);
+
+        // Release `write(b"\n")` and pause inside `flush()`.
+        write_release_tx.send(()).unwrap();
+        flush_entered_rx.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(session.active_interrupt_target(), None);
+
+        // Release `flush()` so `start_turn` confirms prompt delivery.
+        flush_release_tx.send(()).unwrap();
+        starting.join().unwrap().unwrap()
+    });
+
+    assert_eq!(
+        session.active_interrupt_target(),
+        Some(ActiveInterruptTarget::VendorTurnId {
+            turn_id: "IMMEDIATE-BEFORE-WRITE-RETURN".to_owned(),
+            request_id: Some("req-immediate-before-write-return".to_owned()),
+        })
+    );
+    finish_tx.send(()).unwrap();
+    assert_eq!(
+        session.wait_for_turn(&handle, TIMEOUT),
+        TurnDeliveryOutcome::Accepted {
+            turn_id: Some("IMMEDIATE-BEFORE-WRITE-RETURN".to_owned()),
+        }
+    );
+
+    drop(session);
+    server.join();
+}
+
+#[test]
+fn immediate_before_write_return_untagged_evidence_fences_pre_execution_error() {
+    for include_message_chunk in [true, false] {
+        let (write_entered_tx, write_entered_rx) = std::sync::mpsc::channel();
+        let (write_release_tx, write_release_rx) = std::sync::mpsc::channel();
+
+        let (mut transport, server) = spawn_fake_server(move |s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+
+            let p1 = s.expect_method("session/prompt");
+            if include_message_chunk {
+                s.send_update(
+                    TEST_SESSION_ID,
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "IMMEDIATE-BEFORE-WRITE-RETURN",
+                        "content": { "type": "text", "text": "immediate chunk before error" },
+                    }),
+                    None,
+                );
+            }
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-immediate-err",
+                    "title": "Immediate tool before pre-exec error",
+                    "kind": "execute",
+                    "status": "in_progress",
+                }),
+                None,
+            );
+            // Send a pre-execution JSON-RPC error code right after the untagged update(s),
+            // strictly while `write(b"\n")` has not yet returned to `write_all_segment`.
+            s.send_error(
+                &p1["id"],
+                ERR_INVALID_PARAMS,
+                "invalid params after immediate untagged update",
+            );
+            assert!(s.read_frame().is_none());
+        });
+        transport.writer = Box::new(HoldAfterPromptNewlineWrite {
+            inner: transport.writer,
+            saw_prompt: false,
+            pause_next_flush: false,
+            write_entered_tx: Some(write_entered_tx),
+            write_release_rx: Some(write_release_rx),
+            flush_entered_tx: None,
+            flush_release_rx: None,
+        });
+
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+        let binding = session.binding().clone();
+        let req_id = if include_message_chunk {
+            "req-immediate-err-chunk-and-tool"
+        } else {
+            "req-immediate-err-tool-only"
+        };
+
+        let handle = thread::scope(|scope| {
+            let starting = scope.spawn(|| {
+                session.start_turn(
+                    TurnRequest::new(&binding, req_id).unwrap(),
+                    "hello immediate error",
+                )
+            });
+            write_entered_rx.recv_timeout(TIMEOUT).unwrap();
+
+            // Wait deterministically until the reader processes both the untagged update(s) and
+            // the pre-execution error response while `write(b"\n")` is STILL held before return.
+            let deadline = std::time::Instant::now() + TIMEOUT;
+            let (lock, cvar) = &*session.conn.state;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while guard.completed_prompts.is_empty() {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "include_message_chunk={include_message_chunk}: timed out waiting for pre-return error completion"
+                );
+                let (next_guard, _) = cvar
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next_guard;
+            }
+            drop(guard);
+
+            assert_eq!(session.active_interrupt_target(), None);
+            write_release_tx.send(()).unwrap();
+            starting.join().unwrap().unwrap()
+        });
+
+        let outcome = session.wait_for_turn(&handle, TIMEOUT);
+        assert!(
+            outcome.is_outcome_unknown(),
+            "include_message_chunk={include_message_chunk}: pre-execution error after immediate untagged update must latch OutcomeUnknown (not Rejected), got {outcome:?}"
+        );
+        assert_eq!(session.active_interrupt_target(), None);
+        assert_eq!(
+            session.observe(&binding, TIMEOUT),
+            Ok(AdapterReadiness::Busy)
+        );
+        // S5 uncertainty fence must block follow-up prompts locally with zero wire frames.
+        let follow_up = session.start_turn(
+            TurnRequest::new(&binding, "req-blocked-by-fence").unwrap(),
+            "blocked",
+        );
+        assert!(
+            matches!(follow_up, Err(TurnDeliveryOutcome::Rejected { .. })),
+            "include_message_chunk={include_message_chunk}: fenced session must reject follow-up locally: {follow_up:?}"
+        );
+
+        let rec = server.recorder.clone();
+        drop(session);
+        server.join();
+        assert_eq!(rec.prompt_count(), 1);
+    }
+}
