@@ -1096,6 +1096,13 @@ where
             registry_policy.check_retirement(agent)
         }
         .map_err(|err| failed(err.to_string()))?;
+        if req.decommission_agents {
+            lifecycle::ensure_known_lifecycle_route_protocol(
+                ctx.lifecycle.route_files(),
+                &agent.name_key,
+            )
+            .map_err(|error| delete_lifecycle_error(error, |error| failed(error.to_string())))?;
+        }
     }
 
     // The workspace store's own rows for this project (`fl project add`, the Hub's records):

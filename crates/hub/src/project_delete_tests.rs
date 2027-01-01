@@ -1828,6 +1828,51 @@ fn round_one_protocol_project_delete_refuses_before_any_agent_teardown() {
 }
 
 #[test]
+fn round_one_protocol_project_delete_checks_all_saved_routes_before_teardown() {
+    let fx = Fx::new();
+    fx.project("alpha");
+    fx.agent("Ada", "alpha", AgentRole::Assistant, &[]);
+    fx.agent("Zoe", "alpha", AgentRole::Assistant, &[]);
+    let path = fx.home.join(".cache/agent-bus/routes.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let bytes = serde_json::to_vec(&serde_json::json!({"entries": {
+        "zoe": {
+            "persona": "zoe",
+            "route": {
+                "kind": "codex",
+                "thread_id": "fixture-quarantined-thread",
+                "session_protocol": "future_v2",
+            },
+            "updated_at": fl_exec::stamp::now(),
+        }
+    }}))
+    .unwrap();
+    fs::write(&path, &bytes).unwrap();
+
+    let before = fx.snapshot(&[]);
+    let error = fx
+        .call(
+            "alpha",
+            &DeleteRequest {
+                decommission_agents: true,
+                ..DeleteRequest::default()
+            },
+        )
+        .unwrap_err();
+    let DeleteError::Init(error @ InitError::ProtocolConflict { .. }) = error else {
+        panic!("expected protocol conflict, got {error:?}");
+    };
+    let response = crate::projects_api::init_error_response(&error);
+    assert_eq!(response.status, 409);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&response.body).unwrap()["code"],
+        "unknown_session_protocol"
+    );
+    assert_eq!(fx.snapshot(&[]), before);
+    assert_eq!(fs::read(path).unwrap(), bytes);
+}
+
+#[test]
 fn decommission_retires_the_agents_and_unregisters() {
     let fx = Fx::new();
     fx.project("alpha");

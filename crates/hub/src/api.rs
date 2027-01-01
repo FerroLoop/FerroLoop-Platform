@@ -12836,6 +12836,7 @@ fn lifecycle_candidate(
     let snap = {
         let store = state.try_open_lifecycle_store()?;
         lifecycle::ensure_known_hosted_selector(&*store, session_id)?;
+        ensure_known_prompt_route_protocol(&state.route_files().load(), session_id)?;
         let saved = lifecycle::find_hosted_session(&*store, &[session_id])?;
         if let Some(record) = saved.filter(|record| !lifecycle::is_retired_acp(record)) {
             // Capture the stream while the selected record is still under the same guard.
@@ -12882,6 +12883,7 @@ pub(crate) fn owned_lifecycle_target<'a>(
     persona: &str,
 ) -> Result<(crate::HubStoreGuard<'a>, SessionTarget), LifecycleError> {
     lifecycle::ensure_known_hosted_protocol(&*store, &[session_id], persona)?;
+    lifecycle::ensure_known_lifecycle_route_protocol(state.route_files(), persona)?;
     let saved = lifecycle::find_hosted_session(&*store, &[session_id])?;
     let discovered = if let Some(record) = saved.filter(|record| !lifecycle::is_retired_acp(record))
     {
@@ -18648,6 +18650,49 @@ default_target = "session:{native}"
                 body.to_string().contains("conversation or launch changed"),
                 "{body}"
             );
+        }
+    }
+
+    #[test]
+    fn round_one_protocol_native_lifecycle_http_refuses_without_discovery() {
+        use crate::discovery::cost_counters::measure;
+
+        let tmp = TempDir::new().unwrap();
+        let state = crate::latency_tests::hub_with_ferris(&tmp, 3);
+        let path = state.route_files().primary();
+        let bytes = serde_json::to_vec(&json!({"entries": {
+            "ada": {
+                "persona": "ada",
+                "route": {
+                    "kind": "codex",
+                    "thread_id": "fixture-quarantined-thread",
+                    "session_protocol": "future_v2",
+                },
+                "updated_at": stamp::now(),
+            }
+        }}))
+        .unwrap();
+        fs::write(&path, &bytes).unwrap();
+        for (url, data) in [
+            (
+                "/api/v1/sessions/ada/decommission",
+                json!({"mode": "teardown"}),
+            ),
+            (
+                "/api/v1/sessions/fixture-quarantined-thread/remodel",
+                json!({"vendor": "claude", "mode": "prepare"}),
+            ),
+        ] {
+            let request = HttpRequest::new("POST", url)
+                .with_header("Authorization", "Bearer owner-tok-secret")
+                .with_json_body(&data);
+            let (response, costs) = measure(|| handle_http_request(&state, &request));
+            let body = response.json_value().unwrap();
+            assert_eq!(response.status, 409, "{url}: {body}");
+            assert_eq!(body["code"], "unknown_session_protocol", "{url}: {body}");
+            assert_eq!(costs.route_scans, 0, "{url}");
+            assert_eq!(costs.transcript_finds, 0, "{url}");
+            assert_eq!(fs::read(&path).unwrap(), bytes, "{url}");
         }
     }
 

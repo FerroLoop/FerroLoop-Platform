@@ -313,7 +313,7 @@ pub(crate) fn lookup_host_vendor_adapter(
 }
 
 impl<'a> LifecycleEnv<'a> {
-    fn route_files(&self) -> RouteFiles<'a> {
+    pub(crate) fn route_files(&self) -> RouteFiles<'a> {
         self.hub_route_files
             .unwrap_or_else(|| RouteFiles::for_home(self.home_override))
     }
@@ -8347,6 +8347,19 @@ fn read_known_saved_route(
     Ok(snapshot)
 }
 
+/// Check the selected persona under the existing lifecycle and assignment guards.
+/// Release the route locks before the caller probes or mutates its runtime.
+pub(crate) fn ensure_known_lifecycle_route_protocol(
+    files: RouteFiles<'_>,
+    persona: &str,
+) -> Result<(), LifecycleError> {
+    with_locked_saved_route_paths(files, |paths| {
+        paths
+            .iter()
+            .try_for_each(|path| read_known_saved_route(path, persona).map(|_| ()))
+    })
+}
+
 /// Validate every file before publishing any route changes.
 fn edit_locked_saved_routes<T>(
     paths: &[PathBuf],
@@ -8997,9 +9010,6 @@ where
     if v.cwd.is_none() {
         v.cwd = resolve_spin_up_cwd(store, &v.project, env)?;
     }
-    // Before any side effect: an API vendor whose key is missing would register an agent that
-    // can never run.
-    check_api_key(env, &v.vendor)?;
     // An HTTP API vendor has no CLI to host, so no tmux window is ever opened for it.
     let has_runtime = vendor_has_runtime(&v.vendor);
     // Before the agent is registered: another session's record may hold this session's slug.
@@ -9027,6 +9037,9 @@ where
             existing.as_ref(),
         )?;
     }
+    ensure_known_lifecycle_route_protocol(env.route_files(), &v.persona)?;
+    // A missing API key would leave a registered agent unable to run.
+    check_api_key(env, &v.vendor)?;
     let mut respawn_state = HostedRespawnState::default();
     if let Some(record) = &previous {
         if !recast_staged_in_store && !is_decommissioned(record) {
@@ -11307,13 +11320,7 @@ pub(crate) fn authorize_teardown<S: AgentRegistry + StateStore>(
 ) -> Result<(), LifecycleError> {
     authorize_unmanaged_teardown(store, target, caller)?;
     external_rebind::reject_pending_handback(store, &target.persona)?;
-    // Release the sidecars before runtime authorization can probe Host. Prepare
-    // must refuse a quarantined target before preserving history or changing its generation.
-    with_locked_saved_route_paths(env.route_files(), |paths| {
-        paths
-            .iter()
-            .try_for_each(|path| read_known_saved_route(path, &target.persona).map(|_| ()))
-    })?;
+    ensure_known_lifecycle_route_protocol(env.route_files(), &target.persona)?;
     if let Some(record) = target.hosted.as_ref().filter(|r| r.supervisor_transfer) {
         return supervisor_transfer::authorize(store, env, record, caller);
     }
@@ -11522,6 +11529,7 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
 ) -> Result<DecommissionResponse, LifecycleError> {
     authorize_unmanaged_teardown(store, target, caller)?;
     external_rebind::reject_pending_handback(store, &target.persona)?;
+    ensure_known_lifecycle_route_protocol(env.route_files(), &target.persona)?;
     let adopted;
     let target = if target
         .hosted
@@ -12221,6 +12229,7 @@ where
             record.session_id
         )));
     }
+    ensure_known_lifecycle_route_protocol(env.route_files(), &record.persona)?;
     let automatic = by == AUTO_RESPAWN_ACTOR;
     let now = current_respawn_clock_ms();
     let mut respawn_state = load_hosted_respawn_state(store, &record.session_id)?;
@@ -17352,6 +17361,102 @@ mod tests {
             Some(generation.as_str())
         );
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    enum NativeLifecycleOperation {
+        SpinUp,
+        Restart,
+        Teardown,
+    }
+
+    fn assert_native_lifecycle_refuses_quarantined_route(operation: NativeLifecycleOperation) {
+        let store = MemStore::default();
+        let home = TempDir::new().unwrap();
+        let runtime = FakeRuntime::default();
+        let env = runtime.env(home.path());
+        if operation != NativeLifecycleOperation::SpinUp {
+            let record = hosted_record("claude", "ada", STATUS_STOPPED, false);
+            persist_hosted_session(&store, &record, "fixture").unwrap();
+        }
+        let route_path = webhook_route_file(home.path(), "bea");
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&route_path).unwrap()).unwrap();
+        raw["entries"]["ada"] = serde_json::json!({
+            "persona": "ada",
+            "route": {
+                "kind": "codex",
+                "thread_id": "fixture-quarantined-thread",
+                "session_protocol": "future_v2",
+            },
+            "updated_at": stamp::now(),
+        });
+        let bytes = serde_json::to_vec(&raw).unwrap();
+        std::fs::write(&route_path, &bytes).unwrap();
+
+        let runtime_rows = || {
+            store
+                .list_state(Some(&StateScope::Workspace), Some(StateConcern::Runtime))
+                .unwrap()
+        };
+        let before = runtime_rows();
+        let mut cleared = Vec::new();
+        let result = match operation {
+            NativeLifecycleOperation::SpinUp => spin_up(
+                &store,
+                &env,
+                &req("ada", "assistant", "claude"),
+                "owner",
+                Caller::Owner,
+            )
+            .map(|_| ()),
+            NativeLifecycleOperation::Restart => {
+                restart_hosted_session(&store, &env, "claude:ada", "owner").map(|_| ())
+            }
+            NativeLifecycleOperation::Teardown => {
+                let target = SessionTarget::resolve(&store, "claude:ada", None).unwrap();
+                teardown_session(&store, &env, &target, "owner", Caller::Owner, |key| {
+                    cleared.push(key.to_owned());
+                })
+                .map(|_| ())
+            }
+        };
+        assert!(
+            matches!(
+                result,
+                Err(LifecycleError::ProtocolConflict {
+                    code: "unknown_session_protocol",
+                    ..
+                })
+            ),
+            "{operation:?}: {result:?}"
+        );
+        assert_eq!(runtime_rows(), before, "{operation:?}");
+        assert!(
+            store.list_agents(None, true).unwrap().is_empty(),
+            "{operation:?}"
+        );
+        assert!(runtime.calls.borrow().is_empty(), "{operation:?}");
+        assert!(runtime.presence_calls.borrow().is_empty(), "{operation:?}");
+        assert_eq!(runtime.exists_calls.get(), 0, "{operation:?}");
+        assert_eq!(runtime.owns_calls.get(), 0, "{operation:?}");
+        assert!(cleared.is_empty(), "{operation:?}");
+        assert_eq!(std::fs::read(&route_path).unwrap(), bytes, "{operation:?}");
+    }
+
+    #[test]
+    fn round_one_protocol_native_spin_up_checks_route_before_launch() {
+        assert_native_lifecycle_refuses_quarantined_route(NativeLifecycleOperation::SpinUp);
+    }
+
+    #[test]
+    fn round_one_protocol_native_restart_checks_route_before_launch() {
+        assert_native_lifecycle_refuses_quarantined_route(NativeLifecycleOperation::Restart);
+    }
+
+    #[test]
+    fn round_one_protocol_native_teardown_checks_route_before_cleanup() {
+        assert_native_lifecycle_refuses_quarantined_route(NativeLifecycleOperation::Teardown);
     }
 
     #[test]
