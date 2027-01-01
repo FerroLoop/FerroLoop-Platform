@@ -15,6 +15,7 @@ import type {
   TranscriptTurn,
 } from "../types/api";
 
+const MAX_TRACKED_SESSIONS = 64;
 const MAX_RETIRED_EPOCHS = 64;
 const MAX_SEEN_ENTRY_KEYS = 512;
 
@@ -65,68 +66,100 @@ export interface AcpTranscriptWatermark {
   transcriptRevision: number | null;
 }
 
-export interface AcpIncarnationTracker {
-  /** Last accepted or session-discovered live identity for the current view/agent. */
-  sessionId: string | null;
+export interface AcpSessionIncarnationState {
+  sessionId: string;
   sessionProtocol: SessionProtocolKind | null;
   acpSessionId: string | null;
   currentEpoch: string | null;
   watermark: AcpTranscriptWatermark | null;
-  /** Epochs already superseded for this tracker; late responses carrying them are rejected. */
+  /** Epochs already superseded for this session; late responses carrying them are rejected. */
   retiredEpochs: Set<string>;
+}
+
+export interface AcpIncarnationTracker {
+  /** Per-`sessionId` incarnation store shared across foreground and background reads. */
+  sessions: Map<string, AcpSessionIncarnationState>;
 }
 
 export function createAcpIncarnationTracker(): AcpIncarnationTracker {
   return {
-    sessionId: null,
+    sessions: new Map<string, AcpSessionIncarnationState>(),
+  };
+}
+
+function touchSessionState(
+  tracker: AcpIncarnationTracker,
+  sessionId: string,
+): AcpSessionIncarnationState | undefined {
+  const existing = tracker.sessions.get(sessionId);
+  if (!existing) return undefined;
+  tracker.sessions.delete(sessionId);
+  tracker.sessions.set(sessionId, existing);
+  return existing;
+}
+
+function getOrCreateSessionState(
+  tracker: AcpIncarnationTracker,
+  sessionId: string,
+): { state: AcpSessionIncarnationState; created: boolean } {
+  const existing = touchSessionState(tracker, sessionId);
+  if (existing) {
+    return { state: existing, created: false };
+  }
+  const state: AcpSessionIncarnationState = {
+    sessionId,
     sessionProtocol: null,
     acpSessionId: null,
     currentEpoch: null,
     watermark: null,
     retiredEpochs: new Set<string>(),
   };
+  tracker.sessions.set(sessionId, state);
+  if (tracker.sessions.size > MAX_TRACKED_SESSIONS) {
+    const oldest = tracker.sessions.keys().next().value;
+    if (oldest !== undefined) {
+      tracker.sessions.delete(oldest);
+    }
+  }
+  return { state, created: true };
 }
 
-function retiredEpochKey(sessionId: string | null | undefined, epoch: string): string {
-  const sid = trimOrNull(sessionId) ?? "";
-  return `${sid}\0${epoch}`;
-}
-
-function isEpochRetired(
-  tracker: AcpIncarnationTracker,
-  sessionId: string | null | undefined,
+function isSessionEpochRetired(
+  state: AcpSessionIncarnationState | undefined,
   epoch: string | null | undefined,
 ): boolean {
   const normalized = trimOrNull(epoch);
-  if (!normalized) return false;
-  return tracker.retiredEpochs.has(retiredEpochKey(sessionId, normalized));
+  if (!state || !normalized) return false;
+  return state.retiredEpochs.has(normalized);
 }
 
-function retireEpoch(
-  tracker: AcpIncarnationTracker,
-  sessionId: string | null | undefined,
+function retireSessionEpoch(
+  state: AcpSessionIncarnationState | undefined,
   epoch: string | null | undefined,
 ): void {
   const normalized = trimOrNull(epoch);
-  if (!normalized) return;
-  const key = retiredEpochKey(sessionId, normalized);
-  if (tracker.retiredEpochs.has(key)) return;
-  tracker.retiredEpochs.add(key);
-  if (tracker.retiredEpochs.size > MAX_RETIRED_EPOCHS) {
-    const oldest = tracker.retiredEpochs.values().next().value;
+  if (!state || !normalized) return;
+  if (state.retiredEpochs.has(normalized)) return;
+  state.retiredEpochs.add(normalized);
+  if (state.retiredEpochs.size > MAX_RETIRED_EPOCHS) {
+    const oldest = state.retiredEpochs.values().next().value;
     if (oldest !== undefined) {
-      tracker.retiredEpochs.delete(oldest);
+      state.retiredEpochs.delete(oldest);
     }
   }
 }
 
 export function resetAcpIncarnationTracker(tracker: AcpIncarnationTracker): void {
-  tracker.sessionId = null;
-  tracker.sessionProtocol = null;
-  tracker.acpSessionId = null;
-  tracker.currentEpoch = null;
-  tracker.watermark = null;
-  tracker.retiredEpochs.clear();
+  tracker.sessions.clear();
+}
+
+export function clearSessionIncarnation(
+  tracker: AcpIncarnationTracker,
+  sessionId: string | null | undefined,
+): void {
+  const normalized = trimOrNull(sessionId);
+  if (!normalized) return;
+  tracker.sessions.delete(normalized);
 }
 
 export interface ObserveSessionIncarnationInput {
@@ -144,9 +177,10 @@ export interface ObserveSessionIncarnationResult {
 }
 
 /**
- * Reconciles a `/api/v1/sessions` observation against the tracker without ever regressing to a
- * retired epoch (e.g., if a fresher `/transcript` read already observed `epoch-2` while a stale
- * `/sessions` cache still reports `epoch-1`).
+ * Reconciles a `/api/v1/sessions` observation against the per-session tracker without ever
+ * regressing to a retired epoch (e.g., if a fresher `/transcript` read already observed `epoch-2`
+ * while a stale `/sessions` cache still reports `epoch-1`), and without disturbing other tracked
+ * sessions when switching views.
  */
 export function observeSessionIncarnation(
   tracker: AcpIncarnationTracker,
@@ -158,92 +192,91 @@ export function observeSessionIncarnation(
   const hasExplicitEpoch = input.acpTranscriptEpoch !== undefined;
   const rawNextEpoch = trimOrNull(input.acpTranscriptEpoch);
 
-  const sessionChanged = tracker.sessionId !== nextSessionId;
-  const protocolChanged =
-    tracker.sessionProtocol !== null &&
-    nextProtocol !== null &&
-    tracker.sessionProtocol !== nextProtocol;
-  const acpSessionChanged =
-    tracker.acpSessionId !== null &&
-    nextAcpSessionId !== null &&
-    tracker.acpSessionId !== nextAcpSessionId;
-
-  if (sessionChanged) {
-    // Switching away to another session (or a transient `null` during bootstrap) does NOT mean
-    // the previous session's live driver died — never retire its epoch on a view switch.
-    tracker.sessionId = nextSessionId;
-    tracker.sessionProtocol = nextProtocol;
-    tracker.acpSessionId = nextAcpSessionId;
-    tracker.watermark = null;
-    if (nextProtocol === "acp_v1_stdio") {
-      tracker.currentEpoch =
-        rawNextEpoch && !isEpochRetired(tracker, nextSessionId, rawNextEpoch) ? rawNextEpoch : null;
-    } else {
-      tracker.currentEpoch = null;
-    }
-    return { changed: true, effectiveEpoch: tracker.currentEpoch };
+  if (!nextSessionId) {
+    return {
+      changed: false,
+      effectiveEpoch: nextProtocol === "acp_v1_stdio" ? rawNextEpoch : null,
+    };
   }
+
+  const { state, created } = getOrCreateSessionState(tracker, nextSessionId);
+
+  if (created) {
+    state.sessionProtocol = nextProtocol;
+    state.acpSessionId = nextAcpSessionId;
+    state.currentEpoch = nextProtocol === "acp_v1_stdio" ? rawNextEpoch : null;
+    return { changed: true, effectiveEpoch: state.currentEpoch };
+  }
+
+  const protocolChanged =
+    state.sessionProtocol !== null &&
+    nextProtocol !== null &&
+    state.sessionProtocol !== nextProtocol;
+  const acpSessionChanged =
+    state.acpSessionId !== null &&
+    nextAcpSessionId !== null &&
+    state.acpSessionId !== nextAcpSessionId;
 
   if (protocolChanged || acpSessionChanged) {
     // Same `sessionId`, but its protocol or underlying `acp_session_id` changed (in-place
     // replacement or rollback): retire the superseded incarnation's epoch.
-    retireEpoch(tracker, tracker.sessionId, tracker.currentEpoch);
-    retireEpoch(tracker, tracker.sessionId, tracker.watermark?.transcriptEpoch);
-    tracker.sessionProtocol = nextProtocol;
-    tracker.acpSessionId = nextAcpSessionId;
-    tracker.watermark = null;
+    retireSessionEpoch(state, state.currentEpoch);
+    retireSessionEpoch(state, state.watermark?.transcriptEpoch);
+    state.sessionProtocol = nextProtocol;
+    state.acpSessionId = nextAcpSessionId;
+    state.watermark = null;
     if (nextProtocol === "acp_v1_stdio") {
-      tracker.currentEpoch =
-        rawNextEpoch && !isEpochRetired(tracker, nextSessionId, rawNextEpoch) ? rawNextEpoch : null;
+      state.currentEpoch =
+        rawNextEpoch && !isSessionEpochRetired(state, rawNextEpoch) ? rawNextEpoch : null;
     } else {
-      tracker.currentEpoch = null;
+      state.currentEpoch = null;
     }
-    return { changed: true, effectiveEpoch: tracker.currentEpoch };
+    return { changed: true, effectiveEpoch: state.currentEpoch };
   }
 
   // Same session/protocol/acpSessionId — check if metadata enriched or epoch advanced/stopped.
-  if (tracker.sessionProtocol === null && nextProtocol !== null) {
-    tracker.sessionProtocol = nextProtocol;
+  if (state.sessionProtocol === null && nextProtocol !== null) {
+    state.sessionProtocol = nextProtocol;
   }
-  if (tracker.acpSessionId === null && nextAcpSessionId !== null) {
-    tracker.acpSessionId = nextAcpSessionId;
+  if (state.acpSessionId === null && nextAcpSessionId !== null) {
+    state.acpSessionId = nextAcpSessionId;
   }
 
-  if (nextProtocol !== "acp_v1_stdio" && tracker.sessionProtocol !== "acp_v1_stdio") {
-    tracker.currentEpoch = null;
+  if (nextProtocol !== "acp_v1_stdio" && state.sessionProtocol !== "acp_v1_stdio") {
+    state.currentEpoch = null;
     return { changed: false, effectiveEpoch: null };
   }
 
   if (!hasExplicitEpoch) {
-    return { changed: false, effectiveEpoch: tracker.currentEpoch };
+    return { changed: false, effectiveEpoch: state.currentEpoch };
   }
 
   if (rawNextEpoch === null) {
     // Session explicitly reports no live ACP driver (stopped).
-    if (tracker.currentEpoch !== null || tracker.watermark !== null) {
-      retireEpoch(tracker, tracker.sessionId, tracker.currentEpoch);
-      retireEpoch(tracker, tracker.sessionId, tracker.watermark?.transcriptEpoch);
-      tracker.currentEpoch = null;
-      tracker.watermark = null;
+    if (state.currentEpoch !== null || state.watermark !== null) {
+      retireSessionEpoch(state, state.currentEpoch);
+      retireSessionEpoch(state, state.watermark?.transcriptEpoch);
+      state.currentEpoch = null;
+      state.watermark = null;
       return { changed: true, effectiveEpoch: null };
     }
     return { changed: false, effectiveEpoch: null };
   }
 
-  if (rawNextEpoch === tracker.currentEpoch) {
-    return { changed: false, effectiveEpoch: tracker.currentEpoch };
+  if (rawNextEpoch === state.currentEpoch) {
+    return { changed: false, effectiveEpoch: state.currentEpoch };
   }
 
-  if (isEpochRetired(tracker, tracker.sessionId, rawNextEpoch)) {
+  if (isSessionEpochRetired(state, rawNextEpoch)) {
     // Stale `/sessions` observation carrying an already-superseded epoch — do not regress.
-    return { changed: false, effectiveEpoch: tracker.currentEpoch };
+    return { changed: false, effectiveEpoch: state.currentEpoch };
   }
 
   // Fresh epoch (spin-up, cold-boot Load, or explicit Resume restart on same acp_session_id).
-  retireEpoch(tracker, tracker.sessionId, tracker.currentEpoch);
-  retireEpoch(tracker, tracker.sessionId, tracker.watermark?.transcriptEpoch);
-  tracker.currentEpoch = rawNextEpoch;
-  tracker.watermark = null;
+  retireSessionEpoch(state, state.currentEpoch);
+  retireSessionEpoch(state, state.watermark?.transcriptEpoch);
+  state.currentEpoch = rawNextEpoch;
+  state.watermark = null;
   return { changed: true, effectiveEpoch: rawNextEpoch };
 }
 
@@ -295,6 +328,7 @@ export function evaluateAcpTranscriptResponse(
   const expectedSessionId = trimOrNull(expected.sessionId);
   const expectedProtocol = expected.sessionProtocol ?? null;
   const expectedAcpSessionId = trimOrNull(expected.acpSessionId);
+  const expectedEpoch = trimOrNull(expected.acpTranscriptEpoch);
   const resolvedSessionId = trimOrNull(response.resolved_session_id);
   const responseAcpSessionId = trimOrNull(response.acp_session_id);
   const responseEpoch = trimOrNull(response.transcript_epoch);
@@ -347,15 +381,22 @@ export function evaluateAcpTranscriptResponse(
     };
   }
 
-  const effectiveSessionKey = resolvedSessionId ?? expectedSessionId ?? tracker.sessionId;
-  if (responseEpoch && isEpochRetired(tracker, effectiveSessionKey, responseEpoch)) {
+  const effectiveSessionKey = resolvedSessionId ?? expectedSessionId;
+  const existingState = effectiveSessionKey
+    ? touchSessionState(tracker, effectiveSessionKey)
+    : undefined;
+
+  if (responseEpoch && isSessionEpochRetired(existingState, responseEpoch)) {
     return { accepted: false, reason: "retired_epoch" };
   }
 
-  const prev = tracker.watermark;
-  const effectiveResolvedId = resolvedSessionId ?? expectedSessionId ?? prev?.resolvedSessionId ?? null;
-  const effectiveAcpId = responseAcpSessionId ?? expectedAcpSessionId ?? prev?.acpSessionId ?? null;
-  const prevEpoch = prev?.transcriptEpoch ?? tracker.currentEpoch;
+  const prev = existingState?.watermark ?? null;
+  const effectiveResolvedId = effectiveSessionKey ?? prev?.resolvedSessionId ?? null;
+  const effectiveAcpId =
+    responseAcpSessionId ?? expectedAcpSessionId ?? existingState?.acpSessionId ?? prev?.acpSessionId ?? null;
+  const nonRetiredExpectedEpoch =
+    expectedEpoch && !isSessionEpochRetired(existingState, expectedEpoch) ? expectedEpoch : null;
+  const prevEpoch = prev?.transcriptEpoch ?? existingState?.currentEpoch ?? nonRetiredExpectedEpoch;
 
   const sameSession =
     !prev ||
@@ -385,25 +426,39 @@ export function evaluateAcpTranscriptResponse(
     !sameSession || (responseEpoch !== null && prevEpoch !== null && responseEpoch !== prevEpoch),
   );
 
-  if (epochChanged && sameSession) {
-    retireEpoch(tracker, effectiveResolvedId, prevEpoch);
-    retireEpoch(tracker, effectiveResolvedId, tracker.currentEpoch);
+  const state = effectiveSessionKey
+    ? getOrCreateSessionState(tracker, effectiveSessionKey).state
+    : undefined;
+
+  if (state) {
+    if (epochChanged) {
+      retireSessionEpoch(state, prevEpoch);
+      retireSessionEpoch(state, state.currentEpoch);
+    }
+    state.sessionProtocol = "acp_v1_stdio";
+    if (effectiveAcpId) state.acpSessionId = effectiveAcpId;
+    if (responseEpoch) {
+      state.currentEpoch = responseEpoch;
+    } else if (!state.currentEpoch && nonRetiredExpectedEpoch) {
+      state.currentEpoch = nonRetiredExpectedEpoch;
+    }
+    state.watermark = {
+      resolvedSessionId: effectiveResolvedId,
+      acpSessionId: effectiveAcpId,
+      transcriptEpoch: responseEpoch ?? state.currentEpoch,
+      transcriptRevision:
+        !epochChanged && prev && prev.transcriptRevision !== null && responseRevision !== null
+          ? Math.max(prev.transcriptRevision, responseRevision)
+          : responseRevision,
+    };
   }
 
-  if (effectiveResolvedId) tracker.sessionId = effectiveResolvedId;
-  tracker.sessionProtocol = "acp_v1_stdio";
-  if (effectiveAcpId) tracker.acpSessionId = effectiveAcpId;
-  if (responseEpoch) tracker.currentEpoch = responseEpoch;
-
-  tracker.watermark = {
-    resolvedSessionId: effectiveResolvedId,
-    acpSessionId: effectiveAcpId,
-    transcriptEpoch: responseEpoch ?? tracker.currentEpoch,
-    transcriptRevision:
-      !epochChanged && prev && prev.transcriptRevision !== null && responseRevision !== null
-        ? Math.max(prev.transcriptRevision, responseRevision)
-        : responseRevision,
-  };
+  const finalEpoch = state?.watermark?.transcriptEpoch ?? responseEpoch ?? nonRetiredExpectedEpoch;
+  const finalRevision =
+    state?.watermark?.transcriptRevision ??
+    (!epochChanged && prev && prev.transcriptRevision !== null && responseRevision !== null
+      ? Math.max(prev.transcriptRevision, responseRevision)
+      : responseRevision);
 
   return {
     accepted: true,
@@ -411,8 +466,8 @@ export function evaluateAcpTranscriptResponse(
     epochChanged,
     resolvedSessionId: effectiveResolvedId,
     acpSessionId: effectiveAcpId,
-    transcriptEpoch: tracker.watermark.transcriptEpoch,
-    transcriptRevision: tracker.watermark.transcriptRevision,
+    transcriptEpoch: finalEpoch,
+    transcriptRevision: finalRevision,
     availability,
     truncated,
     totalTurns,
@@ -423,6 +478,9 @@ export interface AcpTranscriptErrorEvaluation {
   accepted: boolean;
   epochChanged: boolean;
   reason?: AcpTranscriptRejectReason;
+  resolvedSessionId?: string | null;
+  acpSessionId?: string | null;
+  transcriptEpoch?: string | null;
 }
 
 /**
@@ -439,7 +497,9 @@ export function evaluateAcpTranscriptError(
     return { accepted: true, epochChanged: false };
   }
   const expectedSessionId = trimOrNull(expected.sessionId);
+  const expectedProtocol = expected.sessionProtocol ?? null;
   const expectedAcpSessionId = trimOrNull(expected.acpSessionId);
+  const expectedEpoch = trimOrNull(expected.acpTranscriptEpoch);
   const errorResolvedId = trimOrNull(details.resolved_session_id);
   const errorAcpId = trimOrNull(details.acp_session_id);
   const errorEpoch = trimOrNull(details.transcript_epoch);
@@ -447,25 +507,49 @@ export function evaluateAcpTranscriptError(
   if (errorResolvedId && expectedSessionId && errorResolvedId !== expectedSessionId) {
     return { accepted: false, epochChanged: false, reason: "session_mismatch" };
   }
+  if (expectedProtocol === "native" && (errorAcpId || errorEpoch)) {
+    return { accepted: false, epochChanged: false, reason: "protocol_mismatch" };
+  }
   if (errorAcpId && expectedAcpSessionId && errorAcpId !== expectedAcpSessionId) {
     return { accepted: false, epochChanged: false, reason: "acp_session_mismatch" };
   }
-  const effectiveSessionKey = errorResolvedId ?? expectedSessionId ?? tracker.sessionId;
-  if (errorEpoch && isEpochRetired(tracker, effectiveSessionKey, errorEpoch)) {
+  const effectiveSessionKey = errorResolvedId ?? expectedSessionId;
+  const existingState = effectiveSessionKey
+    ? touchSessionState(tracker, effectiveSessionKey)
+    : undefined;
+  if (errorEpoch && isSessionEpochRetired(existingState, errorEpoch)) {
     return { accepted: false, epochChanged: false, reason: "retired_epoch" };
   }
 
-  const prevEpoch = tracker.watermark?.transcriptEpoch ?? tracker.currentEpoch;
+  const nonRetiredExpectedEpoch =
+    expectedEpoch && !isSessionEpochRetired(existingState, expectedEpoch) ? expectedEpoch : null;
+  const prevEpoch =
+    existingState?.watermark?.transcriptEpoch ??
+    existingState?.currentEpoch ??
+    nonRetiredExpectedEpoch;
   const epochChanged = Boolean(errorEpoch && prevEpoch && errorEpoch !== prevEpoch);
-  if (epochChanged) {
-    retireEpoch(tracker, effectiveSessionKey, prevEpoch);
-    tracker.currentEpoch = errorEpoch;
-    tracker.watermark = null;
-  } else if (errorEpoch && !tracker.currentEpoch) {
-    tracker.currentEpoch = errorEpoch;
+
+  if (effectiveSessionKey && (errorEpoch || errorAcpId)) {
+    const { state } = getOrCreateSessionState(tracker, effectiveSessionKey);
+    state.sessionProtocol = "acp_v1_stdio";
+    if (errorAcpId) state.acpSessionId = errorAcpId;
+    if (epochChanged) {
+      retireSessionEpoch(state, prevEpoch);
+      retireSessionEpoch(state, state.currentEpoch);
+      state.currentEpoch = errorEpoch;
+      state.watermark = null;
+    } else if (errorEpoch && !state.currentEpoch) {
+      state.currentEpoch = errorEpoch;
+    }
   }
 
-  return { accepted: true, epochChanged };
+  return {
+    accepted: true,
+    epochChanged,
+    ...(errorResolvedId ? { resolvedSessionId: errorResolvedId } : {}),
+    ...(errorAcpId ? { acpSessionId: errorAcpId } : {}),
+    ...(errorEpoch ? { transcriptEpoch: errorEpoch } : {}),
+  };
 }
 
 export interface AcpSeenCursor {

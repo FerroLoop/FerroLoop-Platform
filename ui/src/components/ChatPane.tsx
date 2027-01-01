@@ -1820,12 +1820,6 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   });
   const getAuthEpochRef = React.useRef(getPromptAuthEpoch);
   getAuthEpochRef.current = getPromptAuthEpoch;
-  const initialIncarnation = observeSessionIncarnation(acpTracker, {
-    sessionId: sessionId || null,
-    sessionProtocol,
-    acpSessionId,
-    acpTranscriptEpoch,
-  });
   const ownerRef = React.useRef<TranscriptReadOwner>({
     authEpoch: 0,
     selectionEpoch: 0,
@@ -1834,7 +1828,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     resetEpoch: 0,
     sessionProtocol: sessionProtocol ?? null,
     acpSessionId: acpSessionId ?? null,
-    acpTranscriptEpoch: initialIncarnation.effectiveEpoch,
+    acpTranscriptEpoch: acpTranscriptEpoch ?? null,
   });
   const resetPendingRef = React.useRef(false);
   const previousIdentity = identityRef.current;
@@ -1849,12 +1843,16 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     acpSessionId,
     acpTranscriptEpoch,
   });
+  const trimmedSessionId = sessionId ? sessionId.trim() : "";
+  const trackedState = trimmedSessionId ? acpTracker.sessions.get(trimmedSessionId) : undefined;
+  const effectiveProtocol = sessionProtocol ?? trackedState?.sessionProtocol ?? null;
+  const effectiveAcpSessionId = acpSessionId ?? trackedState?.acpSessionId ?? null;
   const selectionChanged =
     previousIdentity.agentName !== agentName ||
     previousIdentity.sessionId !== sessionId ||
-    previousIdentity.sessionProtocol !== sessionProtocol ||
-    previousIdentity.acpSessionId !== acpSessionId ||
     incarnationObs.changed ||
+    (ownerRef.current.sessionProtocol ?? null) !== effectiveProtocol ||
+    (ownerRef.current.acpSessionId ?? null) !== effectiveAcpSessionId ||
     (ownerRef.current.acpTranscriptEpoch ?? null) !== (incarnationObs.effectiveEpoch ?? null);
   if (authChanged || selectionChanged) {
     resetPendingRef.current = false;
@@ -1865,8 +1863,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       selectionEpoch: ownerRef.current.selectionEpoch + Number(selectionChanged),
       agentKey: agentName || "",
       sessionId: sessionId || null,
-      sessionProtocol: sessionProtocol ?? null,
-      acpSessionId: acpSessionId ?? null,
+      sessionProtocol: effectiveProtocol,
+      acpSessionId: effectiveAcpSessionId,
       acpTranscriptEpoch: incarnationObs.effectiveEpoch,
     };
     identityRef.current = {
@@ -3363,6 +3361,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     setInternalLoading(true);
     setInternalError(null);
     const requestStartedSeq = ++queueTimelineSeq;
+    let effectiveOwner = readOwner;
+    let ownerPromoted = false;
     try {
       const response = await apiClient.getSessionTranscript(targetId);
       if (!accepts()) return;
@@ -3373,28 +3373,48 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       const acpEval = evaluateAcpTranscriptResponse(
         acpTracker,
         {
-          sessionId: sessionId || null,
-          sessionProtocol,
-          acpSessionId,
-          acpTranscriptEpoch,
+          sessionId: readOwner.sessionId,
+          sessionProtocol: readOwner.sessionProtocol,
+          acpSessionId: readOwner.acpSessionId,
+          acpTranscriptEpoch: readOwner.acpTranscriptEpoch ?? undefined,
         },
         response,
       );
       if (!acpEval.accepted) return;
+      if (readOwner.sessionId !== null && acpEval.isAcpResponse) {
+        const nextProtocol: SessionProtocolKind = "acp_v1_stdio";
+        const nextAcpSessionId = acpEval.acpSessionId ?? readOwner.acpSessionId ?? null;
+        const nextAcpEpoch = acpEval.transcriptEpoch ?? readOwner.acpTranscriptEpoch ?? null;
+        if (
+          (readOwner.sessionProtocol ?? null) !== nextProtocol ||
+          (readOwner.acpSessionId ?? null) !== nextAcpSessionId ||
+          (readOwner.acpTranscriptEpoch ?? null) !== nextAcpEpoch
+        ) {
+          effectiveOwner = {
+            ...readOwner,
+            sessionProtocol: nextProtocol,
+            acpSessionId: nextAcpSessionId,
+            acpTranscriptEpoch: nextAcpEpoch,
+          };
+          ownerRef.current = effectiveOwner;
+          readGuard.invalidate();
+          ownerPromoted = true;
+        }
+      }
       const resolvedId = typeof response.resolved_session_id === "string" && response.resolved_session_id.trim()
         ? response.resolved_session_id : null;
       setConfirmedPrompts(null);
       setSnapshot({
-        owner: readOwner,
+        owner: effectiveOwner,
         concreteSessionId: sessionId || resolvedId,
         turns: response.turns,
         availability: acpEval.availability,
         truncated: acpEval.truncated,
         totalTurns: acpEval.totalTurns,
       });
-      setReadState({ owner: readOwner, status: "ready", unavailableReason: null });
-      const prevMetaMatches = sameTranscriptOwner(metadataOwnerRef.current, readOwner);
-      setMetadataOwner(readOwner);
+      setReadState({ owner: effectiveOwner, status: "ready", unavailableReason: null });
+      const prevMetaMatches = sameTranscriptOwner(metadataOwnerRef.current, effectiveOwner);
+      setMetadataOwner(effectiveOwner);
       if (response.queue_unavailable === true) {
         setInternalQueueUnavailable(true);
         setInternalQueueObservation(null);
@@ -3444,7 +3464,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         if (Array.isArray(response.queue)) {
           const completedSeq = ++queueTimelineSeq;
           setInternalQueue(response.queue);
-          setInternalQueueObservation({ owner: readOwner, target: targetId, startedSeq: requestStartedSeq, completedSeq });
+          setInternalQueueObservation({ owner: effectiveOwner, target: targetId, startedSeq: requestStartedSeq, completedSeq });
           reconcileApiUnconfirmedGuards(targetId, response.queue, apiClient, requestStartedSeq, completedSeq);
         } else {
           setInternalQueue([]);
@@ -3456,25 +3476,51 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       setInternalQuotaUsage(response.quota_usage ?? null);
     } catch (err) {
       if (!accepts()) return;
+      let errEpochChanged = false;
+      let isAcpError = isAcpSession;
       if (err instanceof HubApiError && err.details?.code === "transcript_unavailable") {
         const errEval = evaluateAcpTranscriptError(
           acpTracker,
           {
-            sessionId: sessionId || null,
-            sessionProtocol,
-            acpSessionId,
-            acpTranscriptEpoch,
+            sessionId: readOwner.sessionId,
+            sessionProtocol: readOwner.sessionProtocol,
+            acpSessionId: readOwner.acpSessionId,
+            acpTranscriptEpoch: readOwner.acpTranscriptEpoch ?? undefined,
           },
           err.details,
         );
         if (!errEval.accepted) return;
+        errEpochChanged = errEval.epochChanged;
+        if (errEval.acpSessionId || errEval.transcriptEpoch) {
+          isAcpError = true;
+        }
+        if (readOwner.sessionId !== null && (errEval.acpSessionId || errEval.transcriptEpoch)) {
+          const nextProtocol: SessionProtocolKind = "acp_v1_stdio";
+          const nextAcpSessionId = errEval.acpSessionId ?? readOwner.acpSessionId ?? null;
+          const nextAcpEpoch = errEval.transcriptEpoch ?? readOwner.acpTranscriptEpoch ?? null;
+          if (
+            (readOwner.sessionProtocol ?? null) !== nextProtocol ||
+            (readOwner.acpSessionId ?? null) !== nextAcpSessionId ||
+            (readOwner.acpTranscriptEpoch ?? null) !== nextAcpEpoch
+          ) {
+            effectiveOwner = {
+              ...readOwner,
+              sessionProtocol: nextProtocol,
+              acpSessionId: nextAcpSessionId,
+              acpTranscriptEpoch: nextAcpEpoch,
+            };
+            ownerRef.current = effectiveOwner;
+            readGuard.invalidate();
+            ownerPromoted = true;
+          }
+        }
       }
       const denied = err instanceof HubApiError && (err.status === 401 || err.status === 403);
       if (denied) setMetadataOwner(null);
       if (err instanceof HubApiError && err.details?.code === "transcript_unavailable") {
-        const prevMetaMatches = sameTranscriptOwner(metadataOwnerRef.current, readOwner);
+        const prevMetaMatches = sameTranscriptOwner(metadataOwnerRef.current, effectiveOwner);
         if (err.details.queue_unavailable === true) {
-          setMetadataOwner(readOwner);
+          setMetadataOwner(effectiveOwner);
           setInternalQueueUnavailable(true);
           setInternalQueueObservation(null);
           if (!prevMetaMatches) {
@@ -3485,54 +3531,94 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             setInternalInFlightUnconfirmed(false);
             setInternalUncertainPermissionFences([]);
             setInternalUncertainPermissionFencesCount(0);
+          } else {
+            setInternalIsWorking(undefined);
           }
         } else {
           const queue = err.details.queue;
-          if (Array.isArray(queue)) {
-            const completedSeq = ++queueTimelineSeq;
-            setMetadataOwner(readOwner);
+          const hasQueue = Array.isArray(queue);
+          const hasIsBusy = typeof err.details.is_busy === "boolean";
+          const hasIsWorking = typeof err.details.is_working === "boolean";
+          const hasInFlightUnconfirmed = typeof err.details.in_flight_unconfirmed === "boolean";
+          const hasFences =
+            err.details.uncertain_permission_fences !== undefined ||
+            err.details.uncertain_permission_fences_count !== undefined;
+          if (hasQueue || hasIsBusy || hasIsWorking || hasInFlightUnconfirmed || hasFences) {
+            setMetadataOwner(effectiveOwner);
             setInternalQueueUnavailable(false);
-            setInternalQueue(queue);
-            setInternalQueueObservation({ owner: readOwner, target: targetId, startedSeq: requestStartedSeq, completedSeq });
-            reconcileApiUnconfirmedGuards(targetId, queue, apiClient, requestStartedSeq, completedSeq);
-            setInternalQueueEpoch(typeof err.details.queue_epoch === "string" ? err.details.queue_epoch : undefined);
-            if (typeof err.details.is_busy === "boolean") setInternalIsBusy(err.details.is_busy);
-            if (typeof err.details.is_working === "boolean") setInternalIsWorking(err.details.is_working);
-            if (typeof err.details.in_flight_unconfirmed === "boolean") {
-              setInternalInFlightUnconfirmed(err.details.in_flight_unconfirmed);
+            if (hasQueue) {
+              const completedSeq = ++queueTimelineSeq;
+              setInternalQueue(queue);
+              setInternalQueueObservation({ owner: effectiveOwner, target: targetId, startedSeq: requestStartedSeq, completedSeq });
+              reconcileApiUnconfirmedGuards(targetId, queue, apiClient, requestStartedSeq, completedSeq);
+              setInternalQueueEpoch(typeof err.details.queue_epoch === "string" ? err.details.queue_epoch : undefined);
+            } else if (!prevMetaMatches) {
+              setInternalQueue([]);
+              setInternalQueueObservation(null);
+              setInternalQueueEpoch(typeof err.details.queue_epoch === "string" ? err.details.queue_epoch : undefined);
+            } else {
+              setInternalQueueObservation(null);
+              if (typeof err.details.queue_epoch === "string") {
+                setInternalQueueEpoch(err.details.queue_epoch);
+              }
             }
-            const fences = parseUncertainPermissionFences(err.details.uncertain_permission_fences);
-            const fenceCount = extractUncertainPermissionFencesCount(
-              err.details.uncertain_permission_fences_count,
-              fences,
-            );
-            if (
-              err.details.uncertain_permission_fences !== undefined ||
-              err.details.uncertain_permission_fences_count !== undefined
-            ) {
+            if (hasIsBusy) {
+              setInternalIsBusy(err.details.is_busy as boolean);
+            } else if (!prevMetaMatches) {
+              setInternalIsBusy(false);
+            }
+            if (isAcpError && hasIsWorking) {
+              setInternalIsWorking(err.details.is_working as boolean);
+            } else {
+              setInternalIsWorking(hasIsWorking ? false : undefined);
+            }
+            if (hasInFlightUnconfirmed) {
+              setInternalInFlightUnconfirmed(err.details.in_flight_unconfirmed as boolean);
+            } else if (!prevMetaMatches) {
+              setInternalInFlightUnconfirmed(false);
+            }
+            if (hasFences) {
+              const fences = parseUncertainPermissionFences(err.details.uncertain_permission_fences);
+              const fenceCount = extractUncertainPermissionFencesCount(
+                err.details.uncertain_permission_fences_count,
+                fences,
+              );
               setInternalUncertainPermissionFences(fences);
               setInternalUncertainPermissionFencesCount(fenceCount);
+            } else if (!prevMetaMatches) {
+              setInternalUncertainPermissionFences([]);
+              setInternalUncertainPermissionFencesCount(0);
             }
           }
         }
       }
-      const nonRetainable = isNonRetainableTranscriptUnavailableError(err, isAcpSession);
+      const nonRetainable =
+        errEpochChanged || isNonRetainableTranscriptUnavailableError(err, isAcpError);
       const canRetain = !nonRetainable && isTransientTranscriptReadError(err) &&
-        sameTranscriptOwner(snapshotRef.current?.owner ?? null, readOwner) && Boolean(snapshotRef.current?.concreteSessionId);
+        sameTranscriptOwner(snapshotRef.current?.owner ?? null, effectiveOwner) && Boolean(snapshotRef.current?.concreteSessionId);
       if (!canRetain) {
         setSnapshot(null);
         if (!isTransientTranscriptReadError(err) || nonRetainable) setConfirmedPrompts(null);
       }
       setReadState({
-        owner: readOwner,
+        owner: effectiveOwner,
         status: denied ? "denied" : canRetain ? "stale" : "unavailable",
         unavailableReason: extractTranscriptUnavailableReason(err),
       });
       setInternalError(err instanceof Error ? err.message : "Failed to load transcript");
     } finally {
-      if (accepts()) setInternalLoading(false);
+      if (
+        accepts() ||
+        (ownerPromoted &&
+          mountedRef.current &&
+          !resetPendingRef.current &&
+          apiClient.getToken() === requestToken &&
+          sameTranscriptOwner(effectiveOwner, ownerRef.current))
+      ) {
+        setInternalLoading(false);
+      }
     }
-  }, [apiClient, turns, sessionId, agentName, sessionProtocol, acpSessionId, acpTranscriptEpoch, isAcpSession, owner.authEpoch, owner.selectionEpoch, owner.resetEpoch, token, readGuard, acpTracker]);
+  }, [apiClient, turns, sessionId, agentName, sessionProtocol, acpSessionId, acpTranscriptEpoch, isAcpSession, owner.authEpoch, owner.selectionEpoch, owner.resetEpoch, owner.sessionProtocol, owner.acpSessionId, owner.acpTranscriptEpoch, token, readGuard, acpTracker]);
 
   // Snapshot changes must not schedule another read; selection/auth changes do.
   const fetchTranscriptRef = React.useRef(fetchTranscript);

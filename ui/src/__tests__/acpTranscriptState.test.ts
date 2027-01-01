@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { HubApiError } from "../api/client";
 import {
+  clearSessionIncarnation,
   countUnseenAcpAssistantTurns,
   createAcpIncarnationTracker,
   evaluateAcpTranscriptError,
@@ -245,7 +246,145 @@ describe("ACP transcript state helpers", () => {
         acp_session_id: "acp-conv-1",
         transcript_epoch: "epoch-2",
       }),
-    ).toEqual({ accepted: true, epochChanged: false });
+    ).toEqual({
+      accepted: true,
+      epochChanged: false,
+      resolvedSessionId: "hosted-alice",
+      acpSessionId: "acp-conv-1",
+      transcriptEpoch: "epoch-2",
+    });
+  });
+
+  it("tracks incarnations per sessionId across switches so cross-switch restarts retire prior epochs and reject late 200/503", () => {
+    const tracker = createAcpIncarnationTracker();
+
+    // Observe A (epoch-1) and accept rev 5.
+    const aEpoch1 = {
+      sessionId: "hosted-alice",
+      sessionProtocol: "acp_v1_stdio" as const,
+      acpSessionId: "acp-alice-1",
+      acpTranscriptEpoch: "epoch-a1",
+    };
+    observeSessionIncarnation(tracker, aEpoch1);
+    expect(
+      evaluateAcpTranscriptResponse(tracker, aEpoch1, {
+        session_id: "hosted-alice",
+        resolved_session_id: "hosted-alice",
+        acp_session_id: "acp-alice-1",
+        transcript_epoch: "epoch-a1",
+        transcript_availability: "available",
+        transcript_revision: 5,
+        turns: [makeTurn(0, "assistant", "A epoch-1", { entry_key: "acp-a1" })],
+      }).accepted,
+    ).toBe(true);
+
+    // Switch to B (epoch-b1): A's entry stays intact WITHOUT retiring epoch-a1.
+    const bEpoch1 = {
+      sessionId: "hosted-bob",
+      sessionProtocol: "acp_v1_stdio" as const,
+      acpSessionId: "acp-bob-1",
+      acpTranscriptEpoch: "epoch-b1",
+    };
+    observeSessionIncarnation(tracker, bEpoch1);
+    expect(tracker.sessions.get("hosted-alice")?.currentEpoch).toBe("epoch-a1");
+    expect(tracker.sessions.get("hosted-alice")?.retiredEpochs.has("epoch-a1")).toBe(false);
+
+    // While viewing B, A restarts to epoch-a2 (observed on background poll or upon switching back).
+    const aEpoch2 = { ...aEpoch1, acpTranscriptEpoch: "epoch-a2" };
+    expect(observeSessionIncarnation(tracker, aEpoch2)).toEqual({
+      changed: true,
+      effectiveEpoch: "epoch-a2",
+    });
+    expect(tracker.sessions.get("hosted-alice")?.retiredEpochs.has("epoch-a1")).toBe(true);
+
+    // Accept live epoch-a2 with lower revision 1.
+    expect(
+      evaluateAcpTranscriptResponse(tracker, aEpoch2, {
+        session_id: "hosted-alice",
+        resolved_session_id: "hosted-alice",
+        acp_session_id: "acp-alice-1",
+        transcript_epoch: "epoch-a2",
+        transcript_availability: "partial",
+        transcript_revision: 1,
+        turns: [],
+      }).accepted,
+    ).toBe(true);
+
+    // Late stale epoch-a1 200 and 503 MUST both be rejected as retired_epoch (never retiring epoch-a2!).
+    expect(
+      evaluateAcpTranscriptResponse(tracker, aEpoch2, {
+        session_id: "hosted-alice",
+        resolved_session_id: "hosted-alice",
+        acp_session_id: "acp-alice-1",
+        transcript_epoch: "epoch-a1",
+        transcript_availability: "available",
+        transcript_revision: 99,
+        turns: [makeTurn(0, "assistant", "STALE A epoch-1", { entry_key: "acp-a1-old" })],
+      }),
+    ).toEqual({ accepted: false, reason: "retired_epoch" });
+
+    expect(
+      evaluateAcpTranscriptError(tracker, aEpoch2, {
+        code: "transcript_unavailable",
+        reason: "protocol_integrity_fenced",
+        resolved_session_id: "hosted-alice",
+        acp_session_id: "acp-alice-1",
+        transcript_epoch: "epoch-a1",
+      }),
+    ).toEqual({ accepted: false, epochChanged: false, reason: "retired_epoch" });
+
+    // B's entry was completely unaffected; clearSessionIncarnation clears only the targeted session.
+    expect(tracker.sessions.get("hosted-bob")?.currentEpoch).toBe("epoch-b1");
+    clearSessionIncarnation(tracker, "hosted-alice");
+    expect(tracker.sessions.has("hosted-alice")).toBe(false);
+    expect(tracker.sessions.get("hosted-bob")?.currentEpoch).toBe("epoch-b1");
+  });
+
+  it("uses expected.acpTranscriptEpoch as fallback baseline to retire prior epoch when /transcript advances ahead of /sessions", () => {
+    const tracker = createAcpIncarnationTracker();
+    const res = evaluateAcpTranscriptResponse(
+      tracker,
+      {
+        sessionId: "hosted-carol",
+        sessionProtocol: "acp_v1_stdio",
+        acpSessionId: "acp-carol-1",
+        acpTranscriptEpoch: "epoch-1",
+      },
+      {
+        session_id: "hosted-carol",
+        resolved_session_id: "hosted-carol",
+        acp_session_id: "acp-carol-1",
+        transcript_epoch: "epoch-2",
+        transcript_availability: "available",
+        transcript_revision: 1,
+        turns: [makeTurn(0, "assistant", "Carol epoch-2", { entry_key: "acp-c2" })],
+      },
+    );
+    expect(res.accepted).toBe(true);
+    if (res.accepted) {
+      expect(res.epochChanged).toBe(true);
+      expect(res.transcriptEpoch).toBe("epoch-2");
+    }
+    expect(
+      evaluateAcpTranscriptResponse(
+        tracker,
+        {
+          sessionId: "hosted-carol",
+          sessionProtocol: "acp_v1_stdio",
+          acpSessionId: "acp-carol-1",
+          acpTranscriptEpoch: "epoch-2",
+        },
+        {
+          session_id: "hosted-carol",
+          resolved_session_id: "hosted-carol",
+          acp_session_id: "acp-carol-1",
+          transcript_epoch: "epoch-1",
+          transcript_availability: "available",
+          transcript_revision: 10,
+          turns: [],
+        },
+      ),
+    ).toEqual({ accepted: false, reason: "retired_epoch" });
   });
 
   it("tracks ACP unread counts accurately across streaming, partial tail eviction, full anchor eviction, and 0-turn partial baselines", () => {
