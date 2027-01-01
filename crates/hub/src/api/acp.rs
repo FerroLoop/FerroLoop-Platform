@@ -374,18 +374,22 @@ pub(super) fn transcript_view(
     };
     let driver_binding = driver.binding();
     let snapshot = driver.transcript_snapshot();
-    if let Some(snap_binding) = snapshot.binding.as_ref()
-        && (snap_binding != &driver_binding
-            || snap_binding.vendor_session_id != record.acp_session_id
-            || Some(snap_binding.generation) != record.acp_generation)
-    {
-        return unavailable_response("unstable_or_unreadable");
-    }
-
+    let binding_matches = |snap_binding: &AdapterIdentityBinding| {
+        snap_binding == &driver_binding
+            && snap_binding.vendor_session_id == record.acp_session_id
+            && Some(snap_binding.generation) == record.acp_generation
+    };
     let availability = match snapshot.availability {
         InteractiveTranscriptAvailability::Available => "available",
         InteractiveTranscriptAvailability::Partial => "partial",
         InteractiveTranscriptAvailability::Unavailable => {
+            if snapshot
+                .binding
+                .as_ref()
+                .is_some_and(|snap_binding| !binding_matches(snap_binding))
+            {
+                return unavailable_response("unstable_or_unreadable");
+            }
             let reason = snapshot
                 .unavailable_reason
                 .as_deref()
@@ -395,6 +399,9 @@ pub(super) fn transcript_view(
             return unavailable_response(reason);
         }
     };
+    if !snapshot.binding.as_ref().is_some_and(binding_matches) {
+        return unavailable_response("unstable_or_unreadable");
+    }
 
     let all_turns: Vec<TranscriptTurn> = snapshot
         .entries
@@ -436,7 +443,8 @@ pub(super) fn transcript_view(
 
     let mut body = json!({
         "session_id": requested_session_id,
-        "resolved_session_id": record.acp_session_id,
+        "resolved_session_id": record.session_id,
+        "acp_session_id": record.acp_session_id,
         "turns": turns,
         "total_turns": total_turns,
         "context_usage": context_usage,
@@ -10329,7 +10337,8 @@ mod tests {
         );
         let empty = check(request(&state, "GET", &path, None), 200);
         assert_eq!(empty["session_id"], hosted_id);
-        assert_eq!(empty["resolved_session_id"], native_id);
+        assert_eq!(empty["resolved_session_id"], hosted_id);
+        assert_eq!(empty["acp_session_id"], native_id);
         assert_eq!(empty["turns"], json!([]));
         assert_eq!(empty["total_turns"], 0);
         assert!(empty["context_usage"].is_null());
@@ -10811,11 +10820,14 @@ mod tests {
             let tx_path = format!("{SESSIONS}/{target_id}/transcript");
             let owner_body = check(request(&state, "GET", &tx_path, None), 200);
             assert_eq!(owner_body["session_id"], target_id);
-            assert_eq!(owner_body["resolved_session_id"], native_id_1);
+            assert_eq!(owner_body["resolved_session_id"], hosted_id);
+            assert_eq!(owner_body["acp_session_id"], native_id_1);
             assert_eq!(owner_body["turns"][1]["content"], "seat 1 reply");
 
             let peer_body = check(peer_request(&state, "GET", &tx_path, None), 200);
-            assert_eq!(peer_body["resolved_session_id"], native_id_1);
+            assert_eq!(peer_body["session_id"], target_id);
+            assert_eq!(peer_body["resolved_session_id"], hosted_id);
+            assert_eq!(peer_body["acp_session_id"], native_id_1);
             assert_eq!(peer_body["turns"][1]["content"], "seat 1 reply");
         }
 
@@ -10897,7 +10909,8 @@ mod tests {
             ),
             200,
         );
-        assert_eq!(fresh["resolved_session_id"], native_id_2);
+        assert_eq!(fresh["resolved_session_id"], hosted_id);
+        assert_eq!(fresh["acp_session_id"], native_id_2);
         assert_eq!(fresh["turns"], json!([]));
         assert_eq!(fresh["total_turns"], 0);
         assert_eq!(fresh["transcript_availability"], "available");
@@ -11138,5 +11151,361 @@ mod tests {
                 .map(|r| r.session_id.as_str()),
             Some("codex:ada")
         );
+    }
+
+    #[tokio::test]
+    async fn acp_transcript_missing_binding_on_available_or_partial_returns_503() {
+        use fl_core::vendor_adapter::{
+            InteractiveTranscriptRole as Role, InteractiveTranscriptSnapshot,
+        };
+
+        let (home, state, factory) = antigravity_interactive_fixture();
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, ANTIGRAVITY_VENDOR).status,
+            200 | 201
+        ));
+        let hosted_id = format!("{ANTIGRAVITY_VENDOR}:acp-test");
+        let driver = factory.latest_driver();
+        let path = format!("{SESSIONS}/{hosted_id}/transcript");
+        let queue_path = format!("{SESSIONS}/{hosted_id}/queue");
+
+        let available_no_binding = InteractiveTranscriptSnapshot::available(
+            vec![make_transcript_entry(Role::Assistant, "unverified", None)],
+            false,
+            1,
+        );
+        assert!(available_no_binding.binding.is_none());
+        *driver.transcript_snapshot_override.lock().unwrap() = Some(available_no_binding);
+        let resp = check(request(&state, "GET", &path, None), 503);
+        let q = check(request(&state, "GET", &queue_path, None), 200);
+        assert_eq!(resp["code"], "transcript_unavailable");
+        assert_eq!(resp["reason"], "unstable_or_unreadable");
+        assert!(resp.get("turns").is_none());
+        assert_eq!(resp["queue"], q["queue"]);
+        assert_eq!(resp["queue_epoch"], q["queue_epoch"]);
+        assert_eq!(resp["is_busy"], q["is_busy"]);
+
+        let partial_no_binding = InteractiveTranscriptSnapshot::partial(
+            vec![make_transcript_entry(Role::Assistant, "unverified", None)],
+            false,
+            2,
+        );
+        assert!(partial_no_binding.binding.is_none());
+        *driver.transcript_snapshot_override.lock().unwrap() = Some(partial_no_binding);
+        let partial_resp = check(request(&state, "GET", &path, None), 503);
+        assert_eq!(partial_resp["code"], "transcript_unavailable");
+        assert_eq!(partial_resp["reason"], "unstable_or_unreadable");
+        assert!(partial_resp.get("turns").is_none());
+    }
+
+    #[tokio::test]
+    async fn acp_transcript_native_rollback_serves_native_transcript_without_retired_acp_bleed() {
+        use fl_core::vendor_adapter::{
+            InteractiveTranscriptRole as Role, InteractiveTranscriptSnapshot,
+        };
+
+        let (home, state, factory) = antigravity_interactive_fixture();
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, ANTIGRAVITY_VENDOR).status,
+            200 | 201
+        ));
+        let hosted_id = format!("{ANTIGRAVITY_VENDOR}:acp-test");
+        let driver = factory.latest_driver();
+        let old_acp_session_id = driver.vendor_session_id();
+        *driver.transcript_snapshot_override.lock().unwrap() = Some(
+            InteractiveTranscriptSnapshot::available(
+                vec![
+                    make_transcript_entry(Role::User, "retired acp prompt", None),
+                    make_transcript_entry(Role::Assistant, "RETIRED_ACP_ONLY_CONTENT", None),
+                ],
+                false,
+                2,
+            )
+            .with_binding(driver.binding()),
+        );
+
+        let before = check(
+            request(
+                &state,
+                "GET",
+                &format!("{SESSIONS}/acp-test/transcript"),
+                None,
+            ),
+            200,
+        );
+        assert_eq!(before["resolved_session_id"], hosted_id);
+        assert_eq!(before["acp_session_id"], old_acp_session_id);
+        assert_eq!(before["turns"][1]["content"], "RETIRED_ACP_ONLY_CONTENT");
+
+        // Decommission the live ACP seat on persona `acp-test`.
+        check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/decommission"),
+                Some(json!({"mode": "teardown"})),
+            ),
+            200,
+        );
+
+        // Attach a Native Antigravity session with a real transcript file on the same persona.
+        let native_conv_id = "native-rollback-conv-1";
+        let native_logs = home
+            .path()
+            .join(".gemini/antigravity-cli/brain")
+            .join(native_conv_id)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&native_logs).unwrap();
+        let native_body = [
+            json!({
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "content": "native rollback prompt",
+                "created_at": "2027-01-01T00:00:00Z",
+            })
+            .to_string(),
+            json!({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "content": "native rollback reply",
+                "created_at": "2027-01-01T00:00:01Z",
+            })
+            .to_string(),
+        ]
+        .join("\n");
+        std::fs::write(
+            native_logs.join("transcript.jsonl"),
+            format!("{native_body}\n"),
+        )
+        .unwrap();
+        save_native_successor_route(&state.route_files().primary(), native_conv_id);
+        state.discovery_snapshots.invalidate();
+
+        // Bare persona serves the Native transcript with zero retired ACP bleed.
+        let native_tx = check(
+            request(
+                &state,
+                "GET",
+                &format!("{SESSIONS}/acp-test/transcript"),
+                None,
+            ),
+            200,
+        );
+        assert_eq!(native_tx["session_id"], "acp-test");
+        assert_eq!(native_tx["resolved_session_id"], native_conv_id);
+        assert!(native_tx.get("acp_session_id").is_none());
+        let turns = native_tx["turns"].as_array().unwrap();
+        assert_eq!(turns.len(), 2, "{native_tx}");
+        assert_eq!(turns[0]["role"], "user");
+        assert_eq!(turns[0]["content"], "native rollback prompt");
+        assert_eq!(turns[1]["role"], "assistant");
+        assert_eq!(turns[1]["content"], "native rollback reply");
+        assert!(
+            !native_tx.to_string().contains("RETIRED_ACP_ONLY_CONTENT"),
+            "retired ACP history bled into native rollback transcript: {native_tx}"
+        );
+
+        // Old retired ACP native UUID stays 503 transcript_unavailable.
+        let old_acp_503 = check(
+            request(
+                &state,
+                "GET",
+                &format!("{SESSIONS}/{old_acp_session_id}/transcript"),
+                None,
+            ),
+            503,
+        );
+        assert_eq!(old_acp_503["code"], "transcript_unavailable");
+        assert!(old_acp_503.get("turns").is_none());
+
+        // Retired ACP hosted identity also stays 503 transcript_unavailable.
+        let old_hosted_503 = check(
+            request(
+                &state,
+                "GET",
+                &format!("{SESSIONS}/{hosted_id}/transcript"),
+                None,
+            ),
+            503,
+        );
+        assert_eq!(old_hosted_503["code"], "transcript_unavailable");
+    }
+
+    #[tokio::test]
+    async fn acp_transcript_ambiguous_bare_persona_does_not_hijack_onto_acp_while_qualified_serves_acp()
+     {
+        use fl_core::vendor_adapter::{
+            InteractiveTranscriptRole as Role, InteractiveTranscriptSnapshot,
+        };
+
+        let (home, state, factory) = antigravity_interactive_fixture();
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, ANTIGRAVITY_VENDOR).status,
+            200 | 201
+        ));
+        let hosted_id = format!("{ANTIGRAVITY_VENDOR}:acp-test");
+        let driver = factory.latest_driver();
+        let native_acp_id = driver.vendor_session_id();
+        *driver.transcript_snapshot_override.lock().unwrap() = Some(
+            InteractiveTranscriptSnapshot::available(
+                vec![
+                    make_transcript_entry(Role::User, "acp seat prompt", None),
+                    make_transcript_entry(Role::Assistant, "ACP_SEAT_ONLY_REPLY", None),
+                ],
+                false,
+                2,
+            )
+            .with_binding(driver.binding()),
+        );
+
+        // Coexisting non-hub_managed Native Codex route on the same persona `acp-test`.
+        let codex_thread_id = "01999999-9999-7999-8999-999999999999";
+        let codex_dir = home.path().join(".codex/sessions/2026/10/30");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        let codex_rollout = codex_dir.join(format!(
+            "rollout-2026-10-30T01-02-03-{codex_thread_id}.jsonl"
+        ));
+        let codex_body = [
+            json!({"type": "session_meta", "payload": {"id": codex_thread_id}}).to_string(),
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "codex native prompt"}],
+                }
+            })
+            .to_string(),
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "CODEX_NATIVE_REPLY"}],
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n");
+        std::fs::write(&codex_rollout, format!("{codex_body}\n")).unwrap();
+
+        let mut routes = RouteTable::read_writer_file(&state.route_files().primary())
+            .unwrap()
+            .unwrap_or_default();
+        // Replace the hub-managed route entry with a non-hub_managed Native Codex route on the
+        // same persona to simulate an ambiguous cross-vendor route while the ACP seat is live.
+        routes.entries.remove("acp-test");
+        routes.upsert_explicit(
+            "acp-test",
+            VendorRoute::Codex {
+                thread_id: codex_thread_id.into(),
+                cwd: Some(home.path().to_path_buf()),
+            },
+            crate::stamp::now(),
+        );
+        assert!(matches!(
+            routes.get("acp-test").map(|e| &e.route),
+            Some(VendorRoute::Codex { .. })
+        ));
+        routes.save(Some(&state.route_files().primary())).unwrap();
+        state.discovery_snapshots.invalidate();
+
+        // Bare persona MUST NOT hijack onto the Antigravity ACP seat; it falls through to Codex.
+        let bare = check(
+            request(
+                &state,
+                "GET",
+                &format!("{SESSIONS}/acp-test/transcript"),
+                None,
+            ),
+            200,
+        );
+        assert_eq!(bare["session_id"], "acp-test");
+        assert_eq!(bare["resolved_session_id"], codex_thread_id);
+        assert!(bare.get("acp_session_id").is_none());
+        let bare_turns = bare["turns"].as_array().unwrap();
+        assert_eq!(bare_turns.len(), 2, "{bare}");
+        assert_eq!(bare_turns[1]["content"], "CODEX_NATIVE_REPLY");
+        assert!(
+            !bare.to_string().contains("ACP_SEAT_ONLY_REPLY"),
+            "bare persona hijacked onto ACP seat: {bare}"
+        );
+
+        // Qualified `codex:acp-test` also resolves to the Native Codex transcript.
+        let codex_qual = check(
+            request(
+                &state,
+                "GET",
+                &format!("{SESSIONS}/codex:acp-test/transcript"),
+                None,
+            ),
+            200,
+        );
+        assert_eq!(codex_qual["resolved_session_id"], codex_thread_id);
+        assert_eq!(codex_qual["turns"][1]["content"], "CODEX_NATIVE_REPLY");
+
+        // Qualified `antigravity:acp-test` (and `agy:acp-test` / native ACP UUID) serves ACP.
+        for acp_target in [hosted_id.as_str(), "agy:acp-test", native_acp_id.as_str()] {
+            let acp_tx = check(
+                request(
+                    &state,
+                    "GET",
+                    &format!("{SESSIONS}/{acp_target}/transcript"),
+                    None,
+                ),
+                200,
+            );
+            assert_eq!(acp_tx["session_id"], acp_target);
+            assert_eq!(acp_tx["resolved_session_id"], hosted_id);
+            assert_eq!(acp_tx["acp_session_id"], native_acp_id);
+            assert_eq!(acp_tx["turns"][1]["content"], "ACP_SEAT_ONLY_REPLY");
+            assert!(
+                !acp_tx.to_string().contains("CODEX_NATIVE_REPLY"),
+                "native Codex transcript bled into qualified ACP read: {acp_tx}"
+            );
+        }
+
+        // Even when the Codex rollout file is absent, bare persona still refuses to hijack ACP.
+        std::fs::remove_file(&codex_rollout).unwrap();
+        state.discovery_snapshots.invalidate();
+        let bare_no_file = check(
+            request(
+                &state,
+                "GET",
+                &format!("{SESSIONS}/acp-test/transcript"),
+                None,
+            ),
+            503,
+        );
+        assert_eq!(bare_no_file["code"], "transcript_unavailable");
+        assert!(bare_no_file.get("turns").is_none());
+
+        let qual_still_ok = check(
+            request(
+                &state,
+                "GET",
+                &format!("{SESSIONS}/{hosted_id}/transcript"),
+                None,
+            ),
+            200,
+        );
+        assert_eq!(qual_still_ok["resolved_session_id"], hosted_id);
+        assert_eq!(qual_still_ok["acp_session_id"], native_acp_id);
+        assert_eq!(qual_still_ok["turns"][1]["content"], "ACP_SEAT_ONLY_REPLY");
     }
 }

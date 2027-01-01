@@ -5310,7 +5310,8 @@ fn acp_transcript_streaming_private_thought_exclusion_load_replay_resume_partial
     // 1. Freshly spun-up ACP seat returns verified empty 200 transcript.
     let initial = check(fx.owner_request("GET", &tx_path, None), 200);
     assert_eq!(initial["session_id"], hosted_id);
-    assert_eq!(initial["resolved_session_id"], session_uuid);
+    assert_eq!(initial["resolved_session_id"], hosted_id);
+    assert_eq!(initial["acp_session_id"], session_uuid);
     assert_eq!(initial["turns"], json!([]));
     assert_eq!(initial["total_turns"], 0);
     assert!(initial["context_usage"].is_null());
@@ -5352,6 +5353,8 @@ fn acp_transcript_streaming_private_thought_exclusion_load_replay_resume_partial
             }
         },
     );
+    assert_eq!(mid_tx["resolved_session_id"], hosted_id);
+    assert_eq!(mid_tx["acp_session_id"], session_uuid);
     assert_eq!(mid_tx["transcript_availability"], "available");
     assert_eq!(mid_tx["is_busy"], true);
     assert_eq!(mid_tx["total_turns"], 2);
@@ -5417,6 +5420,8 @@ fn acp_transcript_streaming_private_thought_exclusion_load_replay_resume_partial
     assert_eq!(fx.mock_state()["session_load_ids"], json!([session_uuid]));
 
     let replayed = check(fx.owner_request("GET", &tx_path, None), 200);
+    assert_eq!(replayed["resolved_session_id"], hosted_id);
+    assert_eq!(replayed["acp_session_id"], session_uuid);
     assert_eq!(replayed["transcript_availability"], "available");
     assert_eq!(replayed["is_busy"], false);
     assert_eq!(replayed["total_turns"], 2);
@@ -5487,7 +5492,8 @@ fn acp_transcript_streaming_private_thought_exclusion_load_replay_resume_partial
     assert_eq!(post_resume["transcript_availability"], "partial");
     assert_eq!(post_resume["turns"], json!([]));
     assert_eq!(post_resume["total_turns"], 0);
-    assert_eq!(post_resume["resolved_session_id"], session_uuid);
+    assert_eq!(post_resume["resolved_session_id"], hosted_id);
+    assert_eq!(post_resume["acp_session_id"], session_uuid);
 
     check(
         fx.owner_request(
@@ -5618,6 +5624,8 @@ fn acp_transcript_split_old_reply_coalesced_fresh_reply_and_load_replay_zero_dup
     };
 
     let live_tx = check(fx.owner_request("GET", &tx_path, None), 200);
+    assert_eq!(live_tx["resolved_session_id"], hosted_id);
+    assert_eq!(live_tx["acp_session_id"], session_uuid);
     assert_exact_four_turns("live split+coalesced", &live_tx);
 
     // 3. Simulate Hub restart (`session/load` replay of both turns) -> exact same 4 turns,
@@ -5631,6 +5639,8 @@ fn acp_transcript_split_old_reply_coalesced_fresh_reply_and_load_replay_zero_dup
     assert_eq!(fx.mock_state()["session_load_ids"], json!([session_uuid]));
 
     let replayed_tx = check(fx.owner_request("GET", &tx_path, None), 200);
+    assert_eq!(replayed_tx["resolved_session_id"], hosted_id);
+    assert_eq!(replayed_tx["acp_session_id"], session_uuid);
     assert_exact_four_turns("post-restart session/load replay", &replayed_tx);
 }
 
@@ -5754,7 +5764,19 @@ fn acp_transcript_tool_first_stop_isolation_uncertainty_parity_and_replacement_i
 
     let peer_tx = check(fx.peer_request("GET", &tx_path, None), 200);
     assert_eq!(peer_tx["turns"], after_a["turns"]);
-    assert_eq!(peer_tx["resolved_session_id"], session_uuid_1);
+    assert_eq!(peer_tx["resolved_session_id"], hosted_id);
+    assert_eq!(peer_tx["acp_session_id"], session_uuid_1);
+
+    for alias in [persona, session_uuid_1] {
+        let alias_tx = check(
+            fx.owner_request("GET", &format!("{SESSIONS}/{alias}/transcript"), None),
+            200,
+        );
+        assert_eq!(alias_tx["session_id"], alias);
+        assert_eq!(alias_tx["resolved_session_id"], hosted_id);
+        assert_eq!(alias_tx["acp_session_id"], session_uuid_1);
+        assert_eq!(alias_tx["turns"], after_a["turns"]);
+    }
 
     let wrong_vendor = check(
         fx.owner_request(
@@ -5925,7 +5947,8 @@ fn acp_transcript_tool_first_stop_isolation_uncertainty_parity_and_replacement_i
 
     // Replacement seat shows verified empty turns with zero retired history!
     let repl_empty = check(fx.owner_request("GET", &tx_path, None), 200);
-    assert_eq!(repl_empty["resolved_session_id"], session_uuid_2);
+    assert_eq!(repl_empty["resolved_session_id"], hosted_id);
+    assert_eq!(repl_empty["acp_session_id"], session_uuid_2);
     assert_eq!(repl_empty["turns"], json!([]));
     assert_eq!(repl_empty["total_turns"], 0);
     assert_eq!(repl_empty["transcript_availability"], "available");
@@ -5998,6 +6021,8 @@ fn acp_transcript_tool_first_stop_isolation_uncertainty_parity_and_replacement_i
 
     let tx_eof_200 = check(fx.owner_request("GET", &tx_path, None), 200);
     let q_eof_200 = check(fx.owner_request("GET", &queue_path, None), 200);
+    assert_eq!(tx_eof_200["resolved_session_id"], hosted_id);
+    assert_eq!(tx_eof_200["acp_session_id"], session_uuid_2);
     assert_eq!(tx_eof_200["transcript_availability"], "available");
     assert!(
         tx_eof_200["turns"]
