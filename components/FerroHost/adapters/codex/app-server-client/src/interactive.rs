@@ -322,8 +322,8 @@ impl InteractiveConnection {
 
     /// Route ready events and replies without waiting for socket data.
     ///
-    /// Reads at most one socket chunk. Pending Pong writes are deferred to a regular read
-    /// or flush so that a snapshot never waits on the peer's receive buffer.
+    /// Reads at most one socket chunk. A pending Pong uses a nonblocking send and is
+    /// kept for the next read or flush if the peer's receive buffer is full.
     pub fn poll_available(&mut self, deadline: Instant) -> Result<(), InteractiveReadError> {
         let mut mode = ReceiveMode::Poll { read_socket: true };
         for _ in 0..MAX_POLL_MESSAGES {
@@ -424,26 +424,7 @@ impl InteractiveConnection {
         payload: &[u8],
         deadline: Instant,
     ) -> Result<(), InteractiveWriteError> {
-        if Instant::now() >= deadline {
-            return Err(InteractiveWriteError::zero(
-                "app-server write deadline expired",
-            ));
-        }
-        let wire = self
-            .wire
-            .as_mut()
-            .ok_or_else(|| InteractiveWriteError::zero("app-server connection closed"))?;
-        if !path_matches(&self.endpoint, &self.endpoint.socket) {
-            self.disconnect();
-            return Err(InteractiveWriteError::zero(
-                "app-server socket identity changed",
-            ));
-        }
-        let mut mask = [0; 4];
-        wire.rng
-            .fill(&mut mask)
-            .map_err(|_| InteractiveWriteError::zero("app-server frame mask unavailable"))?;
-        let frame = encode_client_frame(opcode, payload, mask);
+        let (wire, frame) = self.prepare_frame(opcode, payload, deadline)?;
         if let Err(error) = write_with_progress(&wire.stream, &frame, deadline) {
             self.disconnect();
             return Err(InteractiveWriteError {
@@ -456,6 +437,67 @@ impl InteractiveConnection {
             });
         }
         Ok(())
+    }
+
+    fn prepare_frame(
+        &mut self,
+        opcode: u8,
+        payload: &[u8],
+        deadline: Instant,
+    ) -> Result<(&Conn, Vec<u8>), InteractiveWriteError> {
+        if Instant::now() >= deadline {
+            return Err(InteractiveWriteError::zero(
+                "app-server write deadline expired",
+            ));
+        }
+        if self.is_open() && !path_matches(&self.endpoint, &self.endpoint.socket) {
+            self.disconnect();
+            return Err(InteractiveWriteError::zero(
+                "app-server socket identity changed",
+            ));
+        }
+        let wire = self
+            .wire
+            .as_ref()
+            .ok_or_else(|| InteractiveWriteError::zero("app-server connection closed"))?;
+        let mut mask = [0; 4];
+        wire.rng
+            .fill(&mut mask)
+            .map_err(|_| InteractiveWriteError::zero("app-server frame mask unavailable"))?;
+        Ok((wire, encode_client_frame(opcode, payload, mask)))
+    }
+
+    fn try_write_pong(
+        &mut self,
+        payload: &[u8],
+        deadline: Instant,
+    ) -> Result<bool, InteractiveReadError> {
+        let Ok((wire, frame)) = self.prepare_frame(OP_PONG, payload, deadline) else {
+            return Err(self.pong_write_error(deadline));
+        };
+        check_read_deadline(deadline)?;
+        let socket = socket2::SockRef::from(&wire.stream);
+        match socket.send_with_flags(&frame, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) {
+            Ok(written) if written == frame.len() => Ok(true),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                Ok(false)
+            }
+            // A short frame poisons the stream. Do not queue the full Pong for another attempt.
+            _ => Err(InteractiveReadError::Closed),
+        }
+    }
+
+    fn pong_write_error(&self, deadline: Instant) -> InteractiveReadError {
+        if self.is_open() && Instant::now() >= deadline {
+            InteractiveReadError::Timeout
+        } else {
+            InteractiveReadError::Closed
+        }
     }
 
     fn receive_one(
@@ -488,15 +530,27 @@ impl InteractiveConnection {
         use InteractiveReadError::{Closed, Protocol};
         loop {
             check_read_deadline(deadline)?;
-            if !matches!(mode, ReceiveMode::Poll { .. })
-                && let Some(payload) = self.pending_pong.take()
-                && self.write_frame(OP_PONG, &payload, deadline).is_err()
-            {
-                if self.is_open() && Instant::now() >= deadline {
-                    self.pending_pong = Some(payload);
-                    return Err(InteractiveReadError::Timeout);
+            if let Some(payload) = self.pending_pong.take() {
+                let sent = if matches!(mode, ReceiveMode::Poll { .. }) {
+                    self.try_write_pong(&payload, deadline)
+                } else {
+                    self.write_frame(OP_PONG, &payload, deadline)
+                        .map(|()| true)
+                        .map_err(|_| self.pong_write_error(deadline))
+                };
+                match sent {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.pending_pong = Some(payload);
+                        return Ok(None);
+                    }
+                    Err(error) => {
+                        if error == InteractiveReadError::Timeout {
+                            self.pending_pong = Some(payload);
+                        }
+                        return Err(error);
+                    }
                 }
-                return Err(Closed);
             }
             let wire = self.wire.as_mut().ok_or(Closed)?;
             let frame = match mode {

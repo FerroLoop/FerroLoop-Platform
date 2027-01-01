@@ -141,7 +141,42 @@ fn a_wait_slice_preserves_fragmented_reply_and_exact_pending_id() {
 }
 
 #[test]
-fn nonblocking_poll_routes_events_and_defers_pong_with_partial_reply() {
+fn snapshot_only_poll_answers_ping_before_peer_publishes() {
+    let (_home, endpoint, listener) = fixture();
+    let server = serve(Box::new(listener), |conn| {
+        ready(conn);
+        conn.send_frame(true, OP_PING, b"snapshot");
+        let pong = conn
+            .read_client_frame()
+            .expect("snapshot poll should answer Ping");
+        assert!(pong.masked);
+        assert_eq!(pong.opcode, OP_PONG);
+        assert_eq!(pong.payload, b"snapshot");
+        conn.send_text(r#"{"method":"item/started","params":{"itemId":"after-pong"}}"#);
+        assert_eq!(conn.read_client_frame().unwrap().opcode, OP_CLOSE);
+    });
+
+    let mut conn = InteractiveConnection::connect(&endpoint, deadline()).unwrap();
+    let end = deadline();
+    let event = loop {
+        conn.poll_available(end)
+            .expect("snapshot poll should receive the notification");
+        if let Some(event) = conn.pop_event() {
+            break event;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert!(matches!(
+        event,
+        ServerEvent::Notification { method, params }
+            if method == "item/started" && params["itemId"] == "after-pong"
+    ));
+    conn.close(deadline());
+    server.join().unwrap();
+}
+
+#[test]
+fn nonblocking_poll_routes_events_and_preserves_partial_reply() {
     let (_home, endpoint, listener) = fixture();
     let (prefix_sent, prefix_seen) = mpsc::sync_channel(1);
     let (continue_tx, continue_rx) = mpsc::sync_channel(1);
@@ -154,11 +189,12 @@ fn nonblocking_poll_routes_events_and_defers_pong_with_partial_reply() {
         conn.send_text(r#"{"method":"item/started","params":{}}"#);
         conn.send_frame(false, OP_TEXT, &reply.as_bytes()[..split]);
         prefix_sent.send(()).unwrap();
-        continue_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        conn.send_frame(true, OP_CONTINUATION, &reply.as_bytes()[split..]);
         let pong = conn.read_client_frame().unwrap();
+        assert!(pong.masked);
         assert_eq!(pong.opcode, OP_PONG);
         assert_eq!(pong.payload, b"fixture");
+        continue_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        conn.send_frame(true, OP_CONTINUATION, &reply.as_bytes()[split..]);
         assert_eq!(conn.read_client_frame().unwrap().opcode, OP_CLOSE);
     });
 
@@ -170,7 +206,7 @@ fn nonblocking_poll_routes_events_and_defers_pong_with_partial_reply() {
         conn.pop_event(),
         Some(ServerEvent::Notification { method, .. }) if method == "item/started"
     ));
-    assert_eq!(conn.pending_pong.as_deref(), Some(b"fixture".as_slice()));
+    assert!(conn.pending_pong.is_none());
     assert!(conn.fragment.is_some());
     continue_tx.send(()).unwrap();
     assert!(matches!(
