@@ -339,6 +339,9 @@ fn load_latest_live_acp_record(state: &HubState, session_id: &str) -> LiveRecord
     let Ok(store) = state.open_store() else {
         return LiveRecordLookup::StoreUnavailable;
     };
+    if lifecycle::ensure_known_hosted_selector(&*store, session_id).is_err() {
+        return LiveRecordLookup::StoreUnavailable;
+    }
     let current = match lifecycle::get_hosted_session_by_id(&*store, session_id) {
         Ok(current) => current,
         Err(_) => return LiveRecordLookup::StoreUnavailable,
@@ -660,6 +663,9 @@ fn load_matching_live_acp_record(
     let Ok(store) = state.open_store() else {
         return LiveRecordLookup::StoreUnavailable;
     };
+    if lifecycle::ensure_known_hosted_selector(&*store, &record.session_id).is_err() {
+        return LiveRecordLookup::StoreUnavailable;
+    }
     let current = match lifecycle::get_hosted_session_by_id(&*store, &record.session_id) {
         Ok(current) => current,
         Err(_) => return LiveRecordLookup::StoreUnavailable,
@@ -1588,7 +1594,8 @@ fn verify_owned_live_session(
         native_session_id: record.acp_session_id.clone()?,
         generation: record.acp_generation?,
     };
-    let routes = RouteTable::read_writer_file(&state.route_files().primary()).ok()??;
+    let routes = RouteTable::read_dispatch_file(&state.route_files().primary()).ok()??;
+    super::ensure_known_prompt_route_protocol(&routes, &record.persona).ok()?;
     let route = routes.get(&record.persona)?;
     if binding.agent_id != agent.id.as_str() || !route.explicit || route.route != expected {
         return None;

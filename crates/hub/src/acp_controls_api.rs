@@ -36,7 +36,9 @@ use crate::HubState;
 use crate::acp_sessions::{
     AcpFenceMutationError, AcpPermissionResponseOutcome, BeginPermissionResponse, EnsureAnnounced,
 };
-use crate::api::{HttpRequest, HttpResponse, percent_decode};
+use crate::api::{
+    HttpRequest, HttpResponse, lifecycle_error_response, percent_decode, recheck_prompt_protocol,
+};
 use crate::auth::HubAuthority;
 use crate::lifecycle::AcpPermissionFenceKey;
 use crate::ws::{
@@ -331,8 +333,9 @@ pub(crate) fn route_with_lookup<L: AcpDriverLookup + ?Sized>(
                     "only Owner authority may change live ACP session model or thought level",
                 ));
             }
-            let Some((canonical_id, driver)) = lookup.resolve_driver(&session_id) else {
-                return Some(acp_session_not_found(&session_id));
+            let (canonical_id, driver) = match resolve_control_driver(state, lookup, &session_id) {
+                Ok(resolved) => resolved,
+                Err(response) => return Some(response),
             };
             Some(handle_post_acp_model_inner(
                 state,
@@ -431,13 +434,31 @@ fn parse_json_object(req: &HttpRequest) -> Result<serde_json::Map<String, Value>
     }
 }
 
+fn resolve_control_driver<L: AcpDriverLookup + ?Sized>(
+    state: &HubState,
+    lookup: &L,
+    session_id: &str,
+) -> Result<(String, Arc<dyn InteractiveSessionDriver>), HttpResponse> {
+    recheck_prompt_protocol(state, session_id, None, None)
+        .map_err(|error| lifecycle_error_response(&error))?;
+    let (canonical, driver) = lookup
+        .resolve_driver(session_id)
+        .ok_or_else(|| acp_session_not_found(session_id))?;
+    if canonical != session_id {
+        recheck_prompt_protocol(state, &canonical, None, None)
+            .map_err(|error| lifecycle_error_response(&error))?;
+    }
+    Ok((canonical, driver))
+}
+
 fn handle_get_permissions<L: AcpDriverLookup + ?Sized>(
     state: &HubState,
     lookup: &L,
     session_id: &str,
 ) -> HttpResponse {
-    let Some((canonical_id, driver)) = lookup.resolve_driver(session_id) else {
-        return acp_session_not_found(session_id);
+    let (canonical_id, driver) = match resolve_control_driver(state, lookup, session_id) {
+        Ok(resolved) => resolved,
+        Err(response) => return response,
     };
     let (permissions, _) = state.sync_acp_driver_events(&canonical_id, &driver);
     HttpResponse::json(
@@ -506,8 +527,9 @@ fn handle_post_permission_respond<L: AcpDriverLookup + ?Sized>(
         Ok(decision) => decision,
         Err(resp) => return resp,
     };
-    let Some((canonical_id, driver)) = lookup.resolve_driver(session_id) else {
-        return acp_session_not_found(session_id);
+    let (canonical_id, driver) = match resolve_control_driver(state, lookup, session_id) {
+        Ok(resolved) => resolved,
+        Err(response) => return response,
     };
 
     if is_test_bypass(lookup, &canonical_id, &driver) {
@@ -1086,8 +1108,9 @@ fn handle_get_acp_config<L: AcpDriverLookup + ?Sized>(
     lookup: &L,
     session_id: &str,
 ) -> HttpResponse {
-    let Some((canonical_id, driver)) = lookup.resolve_driver(session_id) else {
-        return acp_session_not_found(session_id);
+    let (canonical_id, driver) = match resolve_control_driver(state, lookup, session_id) {
+        Ok(resolved) => resolved,
+        Err(response) => return response,
     };
     let (_, usage) = state.sync_acp_driver_events(&canonical_id, &driver);
     let config = driver.config();
@@ -1313,6 +1336,9 @@ fn handle_post_acp_model_inner<L: AcpDriverLookup + ?Sized>(
         return owner_required(
             "only Owner authority may change live ACP session model or thought level",
         );
+    }
+    if let Err(error) = recheck_prompt_protocol(state, session_id, None, None) {
+        return lifecycle_error_response(&error);
     }
     let body: AcpModelPatchBody = match req.json() {
         Ok(body) => body,
@@ -1587,8 +1613,9 @@ fn handle_post_acp_mode<L: AcpDriverLookup + ?Sized>(
             }),
         );
     }
-    let Some((canonical_id, driver)) = lookup.resolve_driver(session_id) else {
-        return acp_session_not_found(session_id);
+    let (canonical_id, driver) = match resolve_control_driver(state, lookup, session_id) {
+        Ok(resolved) => resolved,
+        Err(response) => return response,
     };
 
     let apply_mode = || {

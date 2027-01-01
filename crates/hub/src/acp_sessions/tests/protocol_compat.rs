@@ -914,6 +914,17 @@ fn saved_host_preflight_route(
 #[cfg(unix)]
 #[test]
 fn inline_wire_send_skips_host_liveness_for_reserved_protocol() {
+    assert_inline_wire_reservation_skips_probes(true);
+}
+
+#[cfg(unix)]
+#[test]
+fn r1_inline_wire_send_skips_scan_for_reserved_protocol() {
+    assert_inline_wire_reservation_skips_probes(false);
+}
+
+#[cfg(unix)]
+fn assert_inline_wire_reservation_skips_probes(fresh: bool) {
     use fl_core::agent::{AgentRole, RegisterAgentArgs};
     use fl_core::ferrowire::WireMessage;
     use fl_core::store::MessageStore;
@@ -921,7 +932,9 @@ fn inline_wire_send_skips_host_liveness_for_reserved_protocol() {
     let fx = private_fixture();
     let (listener, route_path) = saved_host_preflight_route(&fx);
     let route_bytes = std::fs::read(&route_path).unwrap();
-    crate::discovery::note_route_file_scan(fx.state.route_files(), std::time::Instant::now());
+    if fresh {
+        crate::discovery::note_route_file_scan(fx.state.route_files(), std::time::Instant::now());
+    }
 
     fx.state
         .open_store()
@@ -942,10 +955,13 @@ fn inline_wire_send_skips_host_liveness_for_reserved_protocol() {
     let env = lifecycle::LifecycleEnv::new(Some(fx.home.path()));
     let (response, costs) = crate::discovery::cost_counters::measure(|| {
         lifecycle::with_lifecycle_fences(&env, &[PERSONA.into()], "inline-wire-test", |_| {
-            assert!(crate::discovery::saved_routes_fresh(
-                fx.state.route_files(),
-                std::time::Instant::now(),
-            ));
+            assert_eq!(
+                crate::discovery::saved_routes_fresh(
+                    fx.state.route_files(),
+                    std::time::Instant::now(),
+                ),
+                fresh,
+            );
             Ok(handle_http_request(
                 &fx.state,
                 &owner_request("POST", "/api/v1/wire/send").with_json_body(&json!({
@@ -981,4 +997,373 @@ fn inline_wire_send_skips_host_liveness_for_reserved_protocol() {
     assert_eq!(body["receipts"][0]["status"], "pending");
     assert_eq!(body["receipts"][0]["attempts"], 0);
     assert_unchanged(&fx, reserved, 0);
+}
+
+#[test]
+fn r1_store_only_claude_prompt_conflict_precedes_registration_lookup() {
+    let fx = private_fixture();
+    let row = unknown_row(&fx, HOSTED_ID, json!("future_v2"), Some(json!("running")));
+    let routes_path = fx.state.route_files().primary();
+    assert!(!routes_path.exists());
+    let response = handle_http_request(
+        &fx.state,
+        &owner_request("POST", "/api/v1/sessions/claude%3Aacp-test/prompt")
+            .with_json_body(&json!({"prompt": "stay fenced"})),
+    );
+    assert_http_conflict(response);
+    assert!(!routes_path.exists());
+    assert!(fx.state.queued_session_keys().is_empty());
+    assert_unchanged(&fx, row, 0);
+}
+
+#[test]
+fn r1_session_controls_refuse_before_touching_unknown_protocol_records() {
+    let fx = private_fixture();
+    let row = unknown_row(&fx, FOREIGN_ID, json!("future_v2"), Some(json!("running")));
+    let generation = lifecycle::next_hydration_generation();
+    let endpoints = [
+        (
+            "POST",
+            "/api/v1/sessions/claude%3Aacp-test/interrupt".into(),
+            json!({}),
+        ),
+        (
+            "POST",
+            "/api/v1/sessions/acp-test/model".into(),
+            json!({"model":"fixture-model"}),
+        ),
+        (
+            "POST",
+            "/api/v1/sessions/acp-test/context-window".into(),
+            json!({"context_window":null}),
+        ),
+        (
+            "POST",
+            "/api/v1/sessions/acp-test/clear".into(),
+            json!({"mode":"clear"}),
+        ),
+        (
+            "GET",
+            "/api/v1/sessions/acp-test/permissions".into(),
+            json!({}),
+        ),
+        (
+            "POST",
+            "/api/v1/sessions/acp-test/permissions/fake/respond".into(),
+            json!({"decision":"deny"}),
+        ),
+        (
+            "GET",
+            "/api/v1/sessions/codex%3Aacp-test/acp/config".into(),
+            json!({}),
+        ),
+        (
+            "POST",
+            "/api/v1/sessions/acp-test/acp/model".into(),
+            json!({"model":"fixture-model"}),
+        ),
+        (
+            "POST",
+            "/api/v1/sessions/acp-test/acp/mode".into(),
+            json!({"mode":"default"}),
+        ),
+        (
+            "GET",
+            format!("/api/v1/hosted-sessions/codex%3Aacp-test/native-menu?generation={generation}"),
+            json!({}),
+        ),
+    ];
+    for (method, path, body) in endpoints {
+        let response = handle_http_request(
+            &fx.state,
+            &owner_request(method, &path).with_json_body(&body),
+        );
+        let data = response.json_value().unwrap();
+        assert_eq!(
+            (response.status, data["code"].as_str()),
+            (409, Some("unknown_session_protocol")),
+            "{method} {path}: {data}",
+        );
+    }
+    assert!(!fx.state.route_files().primary().exists());
+    assert!(fx.state.queued_session_keys().is_empty());
+    assert!(fx.state.session_model_override(PERSONA).is_none());
+    assert_no_factory_attempts(&fx.factory);
+    assert_unchanged(&fx, row, 0);
+}
+
+#[test]
+fn r1_queue_send_now_authenticates_peer_before_reporting_protocol_conflict() {
+    let fx = private_fixture();
+    let mut config = fx.state.config.clone();
+    config.peer_token = Some("protocol-peer-token".into());
+    let state = HubState::new(config);
+    let session = "native-queue-thread";
+    let (item, _) = state.enqueue_session_prompt(
+        session,
+        Some(PERSONA.into()),
+        "hold this".into(),
+        "hold this".into(),
+        "owner".into(),
+        Vec::new(),
+    );
+    let row = unknown_row(&fx, FOREIGN_ID, json!("future_v2"), Some(json!("running")));
+    let path = format!("/api/v1/sessions/{session}/queue/{}/send-now", item.id);
+    let peer = HttpRequest::new("POST", &path)
+        .with_header("Authorization", "Bearer protocol-peer-token")
+        .with_header("X-Fl-Agent", "unrelated-peer");
+    let response = handle_http_request(&state, &peer);
+    assert_eq!(response.status, 403, "{:?}", response.json_value());
+    assert_http_conflict(handle_http_request(&state, &owner_request("POST", &path)));
+    assert_eq!(state.session_queue(session)[0].id, item.id);
+    assert_unchanged(&fx, row, 0);
+}
+
+#[test]
+fn r1_healthy_acp_prompt_accepts_unrelated_unsupported_saved_route() {
+    let fx = private_fixture();
+    fx.opt_in();
+    fx.spin_up(VENDOR).unwrap();
+    let path = fx.state.route_files().primary();
+    let mut routes = RouteTable::read_writer_file(&path).unwrap().unwrap();
+    routes.upsert_explicit(
+        "ada",
+        VendorRoute::Webhook {
+            socket_path: fx.home.path().join("ada.sock"),
+        },
+        fl_exec::stamp::now(),
+    );
+    let mut raw = serde_json::to_value(routes).unwrap();
+    raw["entries"]["ada"]["route"]["session_protocol"] = json!("future_v2");
+    let route_bytes = serde_json::to_vec(&raw).unwrap();
+    std::fs::write(&path, &route_bytes).unwrap();
+    assert!(fx.state.route_files().load().is_protocol_blocked("ada"));
+    let response = handle_http_request(
+        &fx.state,
+        &owner_request("POST", "/api/v1/sessions/claude%3Aacp-test/prompt")
+            .with_json_body(&json!({"prompt": "healthy sibling"})),
+    );
+    assert_eq!(response.status, 200, "{:?}", response.json_value());
+    assert_eq!(std::fs::read(path).unwrap(), route_bytes);
+}
+
+#[test]
+fn r1_opaque_native_controls_conflict_with_an_unsupported_route() {
+    let fx = private_fixture();
+    fx.opt_in();
+    fx.spin_up(VENDOR).unwrap();
+    let native_id = "48000000-0000-4000-8000-000000000007";
+    let path = fx.state.route_files().primary();
+    let mut routes = RouteTable::load_for_write(Some(&path)).unwrap();
+    routes.upsert_explicit(
+        "ada",
+        VendorRoute::Claude {
+            pid: std::process::id(),
+            session_id: native_id.into(),
+            socket_path: fx.home.path().join("blocked.sock"),
+            key_path: None,
+        },
+        fl_exec::stamp::now(),
+    );
+    let mut raw = serde_json::to_value(routes).unwrap();
+    raw["entries"]["ada"]["route"]["session_protocol"] = json!("future_v2");
+    let baseline = serde_json::to_vec(&raw).unwrap();
+    std::fs::write(&path, &baseline).unwrap();
+    for (route, body) in [
+        ("prompt", json!({"prompt": "blocked"})),
+        ("interrupt", json!({})),
+        ("clear", json!({"mode":"clear"})),
+        ("model", json!({"model":"fixture"})),
+        ("context-window", json!({"context_window":null})),
+    ] {
+        let endpoint = format!("/api/v1/sessions/{native_id}/{route}");
+        let (response, costs) = crate::discovery::cost_counters::measure(|| {
+            handle_http_request(
+                &fx.state,
+                &owner_request("POST", &endpoint).with_json_body(&body),
+            )
+        });
+        assert_http_conflict(response);
+        assert_eq!(costs.route_scans, 0, "{route}");
+    }
+    assert!(fx.state.queued_session_keys().is_empty());
+    assert!(fx.state.session_model_override(native_id).is_none());
+    let response = handle_http_request(
+        &fx.state,
+        &owner_request("POST", "/api/v1/sessions/claude%3Aacp-test/prompt")
+            .with_json_body(&json!({"prompt":"unrelated healthy seat"})),
+    );
+    assert_eq!(response.status, 200, "{:?}", response.json_value());
+    assert_eq!(std::fs::read(path).unwrap(), baseline);
+}
+
+#[cfg(unix)]
+#[test]
+fn r1_inline_wire_send_keeps_reserved_recipient_out_of_a_healthy_sibling_scan() {
+    use fl_core::agent::{AgentRole, RegisterAgentArgs};
+    use std::os::unix::net::UnixListener;
+
+    let fx = private_fixture();
+    let (host, route_path) = saved_host_preflight_route(&fx);
+    let healthy_path = fx.home.path().join("bea.sock");
+    let healthy = UnixListener::bind(&healthy_path).unwrap();
+    healthy.set_nonblocking(true).unwrap();
+    let mut routes = RouteTable::load_for_write(Some(&route_path)).unwrap();
+    routes.upsert_explicit(
+        "bea",
+        VendorRoute::Webhook {
+            socket_path: healthy_path,
+        },
+        fl_exec::stamp::now(),
+    );
+    routes.save(Some(&route_path)).unwrap();
+    for persona in [PERSONA, "bea"] {
+        fx.state
+            .open_store()
+            .unwrap()
+            .register_agent(RegisterAgentArgs {
+                display_name: persona.into(),
+                email: None,
+                project: "test-project".into(),
+                role: AgentRole::Assistant,
+                extra_areas: Vec::new(),
+                create_area: true,
+                replace: false,
+                at: fl_exec::stamp::now(),
+                by: "test".into(),
+            })
+            .unwrap();
+    }
+    let row = unknown_row(&fx, FOREIGN_ID, json!(null), Some(json!("stopped")));
+    crate::api::BEFORE_WIRE_DELIVERY_PUSH.with_borrow_mut(|hook| {
+        *hook = Some(Box::new(|_, receipt| {
+            assert_eq!(receipt.recipient_name, "bea")
+        }));
+    });
+    let (response, costs) = crate::discovery::cost_counters::measure(|| {
+        handle_http_request(
+            &fx.state,
+            &owner_request("POST", "/api/v1/wire/send").with_json_body(&json!({
+                "to": "@area:test-project",
+                "subject": "mixed recipients",
+                "body": "only Bea may receive this push",
+            })),
+        )
+    });
+    assert_eq!(costs.route_scans, 1);
+    assert_eq!(
+        host.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let (stream, _) = healthy.accept().unwrap();
+    let message: Value = serde_json::from_reader(stream).unwrap();
+    assert_eq!(message["subject"], "mixed recipients");
+    let body = response_json(response, 200);
+    let receipts = body["receipts"].as_array().unwrap();
+    assert_eq!(receipts.len(), 2);
+    let reserved = receipts
+        .iter()
+        .find(|receipt| receipt["recipient_name"] == PERSONA)
+        .unwrap();
+    assert_eq!(reserved["status"], "pending");
+    assert_eq!(reserved["attempts"], 0);
+    assert_unchanged(&fx, row, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn r1_bulk_compact_rechecks_the_selected_route_before_dispatch() {
+    use std::os::unix::net::UnixListener;
+
+    let fx = private_fixture();
+    let socket_path = fx.home.path().join("compact-target.sock");
+    let listener = UnixListener::bind(&socket_path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let path = fx.state.route_files().primary();
+    let mut routes = RouteTable::default();
+    routes.upsert_explicit(
+        PERSONA,
+        VendorRoute::Webhook { socket_path },
+        fl_exec::stamp::now(),
+    );
+    routes.save(Some(&path)).unwrap();
+    let mut raw = serde_json::to_value(routes).unwrap();
+    raw["entries"][PERSONA]["route"]["session_protocol"] = json!("wrong_case");
+    let raw = serde_json::to_vec(&raw).unwrap();
+    let blocked_bytes = raw.clone();
+    let blocked_path = path.clone();
+    crate::api::after_next_bulk_compact_selection(move || {
+        std::fs::write(blocked_path, blocked_bytes).unwrap();
+    });
+    let body = response_json(
+        handle_http_request(
+            &fx.state,
+            &owner_request("POST", "/api/v1/sessions/bulk-action")
+                .with_json_body(&json!({"action": "compact"})),
+        ),
+        200,
+    );
+    assert_eq!(body["total"], 1, "{body}");
+    assert_eq!(body["succeeded"], 0, "{body}");
+    assert_eq!(body["results"][0]["status"], 409);
+    assert_eq!(body["results"][0]["code"], "unknown_session_protocol");
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(std::fs::read(path).unwrap(), raw);
+}
+
+#[test]
+fn r1_codex_capture_and_queue_lock_keep_healthy_registration_available() {
+    use crate::api::prompt_delivery::{self, Refusal};
+
+    let fx = private_fixture();
+    let path = fx.state.route_files().primary();
+    let thread = "48000000-0000-4000-8000-000000000008";
+    let mut routes = RouteTable::default();
+    routes.upsert_explicit(
+        PERSONA,
+        VendorRoute::codex(thread.into(), Some(fx.home.path().to_path_buf())),
+        fl_exec::stamp::now(),
+    );
+    routes.upsert_explicit(
+        "ada",
+        VendorRoute::Webhook {
+            socket_path: fx.home.path().join("ada.sock"),
+        },
+        fl_exec::stamp::now(),
+    );
+    routes.save(Some(&path)).unwrap();
+    let mut raw = serde_json::to_value(routes).unwrap();
+    raw["entries"]["ada"]["route"]["session_protocol"] = json!("future_v2");
+    let first = serde_json::to_vec(&raw).unwrap();
+    std::fs::write(&path, &first).unwrap();
+    let files = fx.state.route_files();
+    let registration = prompt_delivery::capture_for_persona(files, Some(thread), Some(PERSONA))
+        .unwrap()
+        .unwrap();
+    drop(prompt_delivery::lock_queue_registration(files, thread, &registration).unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(), first);
+
+    let row = unknown_row(&fx, HOSTED_ID, json!("other_v1"), Some(json!("stopped")));
+    let store = fx.state.open_store().unwrap();
+    assert!(matches!(
+        prompt_delivery::lifecycle_authorizes(&store, &registration, thread),
+        Err(LifecycleError::ProtocolConflict {
+            code: "unknown_session_protocol",
+            ..
+        })
+    ));
+    drop(store);
+    assert_unchanged(&fx, row, 0);
+
+    raw["entries"][PERSONA]["route"]["session_protocol"] = json!(null);
+    let blocked = serde_json::to_vec(&raw).unwrap();
+    std::fs::write(&path, &blocked).unwrap();
+    assert!(matches!(
+        prompt_delivery::lock_queue_registration(files, thread, &registration),
+        Err(Refusal::ProtocolConflict(_))
+    ));
+    assert_eq!(std::fs::read(path).unwrap(), blocked);
 }

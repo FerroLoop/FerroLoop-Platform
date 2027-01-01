@@ -1942,11 +1942,14 @@ impl HubState {
                 .strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)
                 .map(str::to_string),
         };
-        let codex_registration =
-            prompt_delivery::capture(self.route_files(), intended_codex_thread_id.as_deref())
-                .ok()
-                .flatten()
-                .map(Arc::new);
+        let codex_registration = prompt_delivery::capture_for_persona(
+            self.route_files(),
+            intended_codex_thread_id.as_deref(),
+            persona.as_deref(),
+        )
+        .ok()
+        .flatten()
+        .map(Arc::new);
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.has_room(session_key) || effective_body.len() > MAX_QUEUED_PROMPT_BYTES {
             return None;
