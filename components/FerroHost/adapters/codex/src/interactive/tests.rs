@@ -949,7 +949,8 @@ fn observers_intake_unsolicited_events_after_start_acknowledgement_and_detect_di
     publish.send(()).unwrap();
     await_published.recv_timeout(TEST_WAIT).unwrap();
     let snapshot = session.transcript_snapshot();
-    assert_eq!(snapshot.entries[0].content, "unsolicited");
+    assert_eq!(snapshot.entries[0].content, "input");
+    assert_eq!(snapshot.entries[1].content, "unsolicited");
     assert_eq!(
         snapshot.availability,
         InteractiveTranscriptAvailability::Available
@@ -1188,3 +1189,6 @@ fn an_observed_native_turn_cannot_acknowledge_a_new_request() {
     session.close_session(TEST_WAIT).unwrap();
     server.join().unwrap();
 }
+
+#[path = "transcript_tests.rs"]
+mod transcript_tests;

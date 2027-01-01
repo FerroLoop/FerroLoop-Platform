@@ -114,6 +114,11 @@ impl SessionState {
         }
     }
 
+    pub(super) fn prepare_operator(&mut self, key: &str, text: &str, digest: [u8; 32]) -> String {
+        self.transcript
+            .prepare_operator(key, text, digest, &self.permission_nonce)
+    }
+
     pub(super) fn change(&mut self) {
         if let Some(next) = self.revision.checked_add(1) {
             self.revision = next;
@@ -271,6 +276,7 @@ impl SessionState {
         }
         if !self.conn.is_open() {
             self.transient_replies.clear();
+            self.transcript.discard_operator();
             self.transcript.mark_gap(binding, PROJECTION_EPOCH);
             return;
         }
@@ -283,7 +289,7 @@ impl SessionState {
         match event {
             ServerEvent::Notification { method, params } => {
                 self.transcript
-                    .apply_event(PROJECTION_EPOCH, &method, &params, |_, _| false);
+                    .apply_event(PROJECTION_EPOCH, &method, &params);
                 self.notification(binding, &method, &params);
             }
             ServerEvent::Request {

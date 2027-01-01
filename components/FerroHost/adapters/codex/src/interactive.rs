@@ -125,7 +125,7 @@ impl CodexInteractiveSessionFactory {
         let binding = binding.clone().with_vendor_session_id(id);
         let mut transcript = CodexTranscriptProjection::new(binding.clone(), PROJECTION_EPOCH)
             .ok_or_else(|| protocol_error("invalid transcript binding"))?;
-        transcript.apply_history(&binding, PROJECTION_EPOCH, &turns, coverage, |_, _| false);
+        transcript.apply_history(&binding, PROJECTION_EPOCH, &turns, coverage);
         let mut state = SessionState::new(conn, transcript, permission_nonce);
         state.seed_history(&turns, id);
         state.drain_events(&binding);
@@ -623,6 +623,11 @@ impl CodexInteractiveSession {
             let outcome = attempt
                 .outcome()
                 .expect("final attempt state has an outcome");
+            if let TurnAttempt::Accepted(turn_id) = &attempt {
+                state.transcript.confirm_operator(turn_id);
+            } else {
+                state.transcript.discard_operator();
+            }
             state.turns.get_mut(key).expect("record retained").attempt = attempt;
             state.change();
             return outcome;
@@ -817,10 +822,12 @@ impl TurnDelivery for CodexInteractiveSession {
             return rejected("exact interactive thread is not ready");
         }
         let submitted_revision = state.revision;
+        let client_message_id = state.prepare_operator(key, text, digest);
         let write = state.conn.begin_request(
             "turn/start",
             json!({
-                "threadId":self.thread_id, "input":[{"type":"text","text":text}]
+                "threadId":self.thread_id, "clientUserMessageId":client_message_id,
+                "input":[{"type":"text","text":text}]
             }),
             write_deadline(deadline),
         );
@@ -835,6 +842,9 @@ impl TurnDelivery for CodexInteractiveSession {
             Err(_) => TurnAttempt::Unknown,
         };
         let outcome = attempt.outcome();
+        if write.is_err() {
+            state.transcript.discard_operator();
+        }
         state.turns.get_mut(key).expect("record retained").attempt = attempt;
         state.change();
         drop(state);

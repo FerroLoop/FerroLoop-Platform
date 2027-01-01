@@ -9,6 +9,7 @@ use ferrohost_contracts::interactive::{
     InteractiveTranscriptSnapshot,
 };
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 const MAX_ENTRIES: usize = 256;
 const MAX_SUPPRESSED_ITEMS: usize = 256;
@@ -75,7 +76,8 @@ pub struct CodexTranscriptEntry {
     /// Opaque within the exact session binding.
     pub entry_key: String,
     pub turn_id: String,
-    pub message_id: String,
+    pub message_id: Option<String>,
+    pub client_request_id: Option<String>,
     pub created_at: Option<String>,
 }
 
@@ -115,8 +117,8 @@ impl From<CodexTranscriptSnapshot> for InteractiveTranscriptSnapshot {
                 streaming: entry.streaming,
                 entry_key: Some(entry.entry_key),
                 turn_id: Some(entry.turn_id),
-                message_id: Some(entry.message_id),
-                client_request_id: None,
+                message_id: entry.message_id,
+                client_request_id: entry.client_request_id,
                 created_at: entry.created_at,
             })
             .collect();
@@ -177,16 +179,72 @@ impl CodexTranscriptProjection {
         self.bump_revision(issue_changed || removed);
     }
 
+    /// Keep a bounded local display copy while the exact RPC receipt is outstanding.
+    pub fn prepare_operator(
+        &mut self,
+        request_id: &str,
+        text: &str,
+        digest: [u8; 32],
+        session_nonce: &[u8; 16],
+    ) -> String {
+        let mut correlation = Sha256::new();
+        correlation.update(b"codex-transcript-operator:");
+        correlation.update(session_nonce);
+        correlation.update(request_id.as_bytes());
+        let client_id = format!("{:x}", correlation.finalize());
+        let prefix = bounded_prefix(text, MAX_ENTRY_BYTES);
+        self.projection.pending_operator = Some(PendingOperator {
+            request_id: request_id.to_owned(),
+            content: prefix.to_owned(),
+            capped: prefix.len() < text.len(),
+            echo: OperatorEcho {
+                client_id: client_id.clone(),
+                digest,
+                item: None,
+            },
+        });
+        client_id
+    }
+
+    /// Only the driver may authenticate a local submit via the exact turn/start receipt.
+    pub fn confirm_operator(&mut self, turn_id: &str) {
+        let Some(mut pending) = self.projection.pending_operator.take() else {
+            return;
+        };
+        if let Some(item) = pending.echo.item.as_ref()
+            && item.turn_id != turn_id
+        {
+            self.suppression.withhold(item.as_ref());
+            pending.echo.item = None;
+            self.projection
+                .note(TranscriptCoverageReason::UnverifiedOperator);
+        }
+        self.projection
+            .window
+            .insert_operator(pending.into_entry(turn_id));
+        self.bump_revision(true);
+    }
+
+    pub fn discard_operator(&mut self) {
+        let Some(pending) = self.projection.pending_operator.take() else {
+            return;
+        };
+        if let Some(item) = pending.echo.item {
+            self.suppression.withhold(item.as_ref());
+            self.projection
+                .note(TranscriptCoverageReason::UnverifiedOperator);
+            self.bump_revision(true);
+        }
+    }
+
     /// Apply history after the driver correlates each response to an exact-thread request.
     /// Feed live notifications buffered during the read after applying this batch.
-    /// Operator provenance comes from the caller, keyed by native turn and item identity.
     pub fn apply_history(
         &mut self,
         binding: &AdapterIdentityBinding,
         epoch: u64,
         turns: &[Value],
         coverage: HistoryCoverage,
-        operator_attested: impl Fn(&str, &str) -> bool,
     ) {
         if self.suppression.exhausted || self.epoch != epoch || &self.binding != binding {
             return;
@@ -216,32 +274,47 @@ impl CodexTranscriptProjection {
             },
             ..Projection::default()
         };
+        let duplicate_turns = duplicate_ids(turns);
         for turn in turns {
+            if let Some(turn_id) = turn["id"].as_str().and_then(bounded_id) {
+                if let Some(local) = self.projection.window.operator(turn_id)
+                    && rebuilt.window.operator(turn_id).is_none()
+                {
+                    rebuilt.window.insert_operator(local.clone());
+                }
+                if duplicate_turns.contains(turn_id) {
+                    if let Some(items) = turn["items"].as_array() {
+                        for item in items {
+                            if let Some(item_id) = item["id"].as_str().and_then(bounded_id) {
+                                self.suppression.withhold(ItemRef { turn_id, item_id });
+                            }
+                        }
+                    }
+                    rebuilt.note(TranscriptCoverageReason::MalformedItem);
+                    continue;
+                }
+            }
             rebuilt.apply_turn(
                 self.binding.vendor_session_id.as_deref(),
                 turn,
-                &operator_attested,
                 &mut self.suppression,
             );
         }
-        // A history read may have captured an unfinished item before we saw its final event.
-        // Retain the exact final entry over replayed provisional content at the same key.
-        rebuilt
+        if rebuilt
             .window
-            .keep_authoritative_entries(&self.projection.window);
+            .keep_authoritative_entries(&self.projection.window)
+        {
+            rebuilt.note(TranscriptCoverageReason::MalformedItem);
+        }
+        let pending_operator = self.projection.pending_operator.take();
         let changed = self.suppression.exhausted || self.projection != rebuilt;
+        rebuilt.pending_operator = pending_operator;
         self.projection = rebuilt;
         self.bump_revision(changed);
     }
 
     /// Only the item lifecycle and public assistant delta feed this projection.
-    pub fn apply_event(
-        &mut self,
-        epoch: u64,
-        method: &str,
-        params: &Value,
-        operator_attested: impl Fn(&str, &str) -> bool,
-    ) {
+    pub fn apply_event(&mut self, epoch: u64, method: &str, params: &Value) {
         if self.suppression.exhausted
             || self.epoch != epoch
             || !matches!(
@@ -267,14 +340,13 @@ impl CodexTranscriptProjection {
         let changed = match method {
             "item/agentMessage/delta" => {
                 self.projection
-                    .apply_delta(turn_id, params, &self.suppression)
+                    .apply_delta(turn_id, params, &mut self.suppression)
             }
             "item/started" => self.projection.apply_item(
                 thread_id,
                 turn_id,
                 &params["item"],
                 ItemStage::Started,
-                &operator_attested,
                 &mut self.suppression,
             ),
             _ => self.projection.apply_item(
@@ -282,7 +354,6 @@ impl CodexTranscriptProjection {
                 turn_id,
                 &params["item"],
                 ItemStage::Completed,
-                &operator_attested,
                 &mut self.suppression,
             ),
         };
@@ -312,22 +383,25 @@ impl CodexTranscriptProjection {
             self.projection.window.truncated || self.projection.history == HistoryCoverage::Limited;
         let withheld_reason = (!self.suppression.keys.is_empty())
             .then_some(TranscriptCoverageReason::UnverifiedVisibility);
-        let coverage_reason =
-            self.projection
-                .issue
-                .or(withheld_reason)
-                .or_else(|| match self.projection.history {
-                    HistoryCoverage::Complete => {
-                        truncated.then_some(TranscriptCoverageReason::RetentionLimit)
-                    }
-                    HistoryCoverage::Limited => Some(TranscriptCoverageReason::HistoryLimited),
-                    HistoryCoverage::Incomplete => {
-                        Some(TranscriptCoverageReason::HistoryIncomplete)
-                    }
-                    HistoryCoverage::Unavailable => {
-                        Some(TranscriptCoverageReason::HistoryUnavailable)
-                    }
-                });
+        let coverage_reason = self
+            .projection
+            .issue
+            .or_else(|| {
+                self.projection
+                    .pending_operator
+                    .as_ref()
+                    .and_then(|p| p.echo.item.as_ref())
+                    .map(|_| TranscriptCoverageReason::UnverifiedOperator)
+            })
+            .or(withheld_reason)
+            .or_else(|| match self.projection.history {
+                HistoryCoverage::Complete => {
+                    truncated.then_some(TranscriptCoverageReason::RetentionLimit)
+                }
+                HistoryCoverage::Limited => Some(TranscriptCoverageReason::HistoryLimited),
+                HistoryCoverage::Incomplete => Some(TranscriptCoverageReason::HistoryIncomplete),
+                HistoryCoverage::Unavailable => Some(TranscriptCoverageReason::HistoryUnavailable),
+            });
         let availability = match (coverage_reason, self.projection.history, entries.is_empty()) {
             (None, _, _) => TranscriptAvailability::Available,
             (_, HistoryCoverage::Unavailable, true) => TranscriptAvailability::Unavailable,
@@ -355,6 +429,7 @@ struct Projection {
     history: HistoryCoverage,
     issue: Option<TranscriptCoverageReason>,
     window: Window,
+    pending_operator: Option<PendingOperator>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -365,13 +440,7 @@ enum ItemStage {
 }
 
 impl Projection {
-    fn apply_turn(
-        &mut self,
-        thread_id: Option<&str>,
-        turn: &Value,
-        operator_attested: &impl Fn(&str, &str) -> bool,
-        suppression: &mut Suppression,
-    ) {
+    fn apply_turn(&mut self, thread_id: Option<&str>, turn: &Value, suppression: &mut Suppression) {
         let (Some(turn_id), Some(items), Some(status)) = (
             turn["id"].as_str().and_then(bounded_id),
             turn["items"].as_array(),
@@ -389,7 +458,15 @@ impl Projection {
             self.note(TranscriptCoverageReason::HistoryIncomplete);
             return;
         }
+        let duplicate_items = duplicate_ids(items);
         for item in items {
+            if let Some(item_id) = item["id"].as_str().and_then(bounded_id)
+                && duplicate_items.contains(item_id)
+            {
+                suppression.withhold(ItemRef { turn_id, item_id });
+                self.note(TranscriptCoverageReason::MalformedItem);
+                continue;
+            }
             let stage = if status == "inProgress"
                 && !item["completedAtMs"].as_i64().is_some_and(|ms| ms > 0)
             {
@@ -397,14 +474,7 @@ impl Projection {
             } else {
                 ItemStage::Completed
             };
-            self.apply_item(
-                thread_id,
-                turn_id,
-                item,
-                stage,
-                operator_attested,
-                suppression,
-            );
+            self.apply_item(thread_id, turn_id, item, stage, suppression);
         }
     }
 
@@ -414,7 +484,6 @@ impl Projection {
         turn_id: &str,
         item: &Value,
         stage: ItemStage,
-        operator_attested: &impl Fn(&str, &str) -> bool,
         suppression: &mut Suppression,
     ) -> bool {
         if suppression.exhausted {
@@ -441,8 +510,12 @@ impl Projection {
             return self.note(TranscriptCoverageReason::UnverifiedVisibility);
         }
         match kind {
+            Some("agentMessage") if self.operator_claims(reference) => {
+                let changed = suppression.withhold(reference);
+                self.note(TranscriptCoverageReason::MalformedItem) || changed
+            }
             Some("agentMessage") => self.apply_agent(reference, item, stage, suppression),
-            Some("userMessage") => self.apply_user(reference, item, operator_attested),
+            Some("userMessage") => self.apply_user(reference, item, suppression),
             _ => self.note(TranscriptCoverageReason::UnverifiedVisibility),
         }
     }
@@ -474,48 +547,63 @@ impl Projection {
         let Some(text) = item["text"].as_str() else {
             return self.note(TranscriptCoverageReason::MalformedItem);
         };
-        let entry = reference.entry(0, TranscriptRole::Assistant, text, stage, timestamp(item));
-        self.window.upsert(entry)
+        let entry = reference.entry(text, stage, timestamp(item));
+        match self.window.upsert(entry) {
+            Ok(changed) => changed,
+            Err(()) => self.note(TranscriptCoverageReason::MalformedItem),
+        }
+    }
+
+    fn operator_claims(&self, reference: ItemRef<'_>) -> bool {
+        let pending = self.pending_operator.as_ref().map(|p| &p.echo);
+        let accepted = self
+            .window
+            .operator(reference.turn_id)
+            .and_then(|entry| entry.operator_echo.as_ref());
+        pending.into_iter().chain(accepted).any(|echo| {
+            echo.item
+                .as_ref()
+                .is_some_and(|item| item.as_ref() == reference)
+        })
     }
 
     fn apply_user(
         &mut self,
         reference: ItemRef<'_>,
         item: &Value,
-        operator_attested: &impl Fn(&str, &str) -> bool,
+        suppression: &mut Suppression,
     ) -> bool {
-        if !operator_attested(reference.turn_id, reference.item_id) {
-            let removed = self.window.remove_item(reference);
-            return self.note(TranscriptCoverageReason::UnverifiedOperator) || removed;
+        // The local row has no server item id. Withholding an echoed item never changes it.
+        if self.window.remove_item(reference) {
+            suppression.withhold(reference);
+            self.note(TranscriptCoverageReason::MalformedItem);
+            return true;
         }
-        let Some(parts) = item["content"].as_array() else {
-            return self.note(TranscriptCoverageReason::MalformedItem);
-        };
-        let mut changed = false;
-        let created_at = timestamp(item);
-        for (index, part) in parts.iter().enumerate() {
-            match part["type"].as_str() {
-                Some("text") => {
-                    let Some(text) = part["text"].as_str() else {
-                        changed |= self.note(TranscriptCoverageReason::MalformedItem);
-                        continue;
-                    };
-                    changed |= self.window.upsert(reference.entry(
-                        index,
-                        TranscriptRole::User,
-                        text,
-                        ItemStage::Completed,
-                        created_at.clone(),
-                    ));
+        let accepted = self
+            .window
+            .operator_mut(reference.turn_id)
+            .and_then(|entry| entry.operator_echo.as_mut());
+        let pending = self.pending_operator.as_mut().map(|p| &mut p.echo);
+        for echo in accepted.into_iter().chain(pending) {
+            if echo.matches(reference, item) {
+                if echo.item.is_some() {
+                    return false;
                 }
-                Some("image" | "localImage" | "audio" | "localAudio" | "skill" | "mention") => {}
-                _ => changed |= self.note(TranscriptCoverageReason::UnverifiedVisibility),
+                echo.item = Some(reference.to_owned());
+                return true;
             }
         }
-        changed
+
+        let changed = suppression.withhold(reference);
+        self.note(TranscriptCoverageReason::UnverifiedOperator) || changed
     }
 
-    fn apply_delta(&mut self, turn_id: &str, params: &Value, suppression: &Suppression) -> bool {
+    fn apply_delta(
+        &mut self,
+        turn_id: &str,
+        params: &Value,
+        suppression: &mut Suppression,
+    ) -> bool {
         let (Some(item_id), Some(delta)) = (
             params["itemId"].as_str().and_then(bounded_id),
             params["delta"].as_str(),
@@ -525,6 +613,10 @@ impl Projection {
         let reference = ItemRef { turn_id, item_id };
         if suppression.contains(reference) {
             return self.note(TranscriptCoverageReason::UnverifiedVisibility);
+        }
+        if self.operator_claims(reference) {
+            let changed = suppression.withhold(reference);
+            return self.note(TranscriptCoverageReason::MalformedItem) || changed;
         }
         match self.window.append_delta(reference, delta) {
             Some(changed) => changed,
@@ -553,62 +645,140 @@ struct Suppression {
 
 impl Suppression {
     fn contains(&self, item: ItemRef<'_>) -> bool {
-        !self.keys.is_empty() && self.keys.contains(&item.key(0))
+        !self.keys.is_empty() && self.keys.contains(&item.identity())
     }
 
-    fn withhold(&mut self, item: ItemRef<'_>) {
+    fn withhold(&mut self, item: ItemRef<'_>) -> bool {
+        if self.exhausted || self.contains(item) {
+            return false;
+        }
         if self.keys.len() == MAX_SUPPRESSED_ITEMS {
             // Once an exact key cannot be remembered, no later replay can be published safely.
             self.keys.clear();
             self.exhausted = true;
         } else {
-            self.keys.insert(item.key(0));
+            self.keys.insert(item.identity());
         }
+        true
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct ItemRef<'a> {
     turn_id: &'a str,
     item_id: &'a str,
 }
 
 impl ItemRef<'_> {
-    fn key(self, part: usize) -> String {
-        format!(
-            "{}:{}{}:{}:{part}",
-            self.turn_id.len(),
-            self.turn_id,
-            self.item_id.len(),
-            self.item_id,
-        )
+    fn identity(self) -> String {
+        format!("{}:{}{}", self.turn_id.len(), self.turn_id, self.item_id)
+    }
+
+    fn key(self) -> String {
+        // Server-backed rows only project assistant text. Local user rows use a distinct key.
+        format!("assistant:{}", self.identity())
+    }
+
+    fn to_owned(self) -> NativeItemId {
+        NativeItemId {
+            turn_id: self.turn_id.to_owned(),
+            item_id: self.item_id.to_owned(),
+        }
     }
 
     fn matches(self, entry: &CodexTranscriptEntry) -> bool {
-        entry.turn_id == self.turn_id && entry.message_id == self.item_id
+        entry.turn_id == self.turn_id && entry.message_id.as_deref() == Some(self.item_id)
     }
 
-    fn entry(
-        self,
-        part: usize,
-        role: TranscriptRole,
-        text: &str,
-        stage: ItemStage,
-        created_at: Option<String>,
-    ) -> RetainedEntry {
+    fn entry(self, text: &str, stage: ItemStage, created_at: Option<String>) -> RetainedEntry {
         let content = bounded_prefix(text, MAX_ENTRY_BYTES);
         RetainedEntry {
             capped: content.len() < text.len(),
             accepts_deltas: stage == ItemStage::Started,
+            final_digest: (stage == ItemStage::Completed).then(|| Sha256::digest(text).into()),
+            operator_echo: None,
             row: CodexTranscriptEntry {
-                role,
+                role: TranscriptRole::Assistant,
                 content: content.to_owned(),
                 streaming: stage != ItemStage::Completed,
-                entry_key: self.key(part),
+                entry_key: self.key(),
                 turn_id: self.turn_id.to_owned(),
-                message_id: self.item_id.to_owned(),
+                message_id: Some(self.item_id.to_owned()),
+                client_request_id: None,
                 created_at,
             },
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct NativeItemId {
+    turn_id: String,
+    item_id: String,
+}
+
+impl NativeItemId {
+    fn as_ref(&self) -> ItemRef<'_> {
+        ItemRef {
+            turn_id: &self.turn_id,
+            item_id: &self.item_id,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct OperatorEcho {
+    client_id: String,
+    digest: [u8; 32],
+    item: Option<NativeItemId>,
+}
+
+impl OperatorEcho {
+    fn matches(&self, reference: ItemRef<'_>, item: &Value) -> bool {
+        if item["clientId"].as_str() != Some(self.client_id.as_str())
+            || self
+                .item
+                .as_ref()
+                .is_some_and(|seen| seen.as_ref() != reference)
+        {
+            return false;
+        }
+        let Some([part]) = item["content"].as_array().map(Vec::as_slice) else {
+            return false;
+        };
+        part["type"].as_str() == Some("text")
+            && part["text"].as_str().is_some_and(|text| {
+                let digest: [u8; 32] = Sha256::digest(text).into();
+                digest == self.digest
+            })
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct PendingOperator {
+    request_id: String,
+    content: String,
+    capped: bool,
+    echo: OperatorEcho,
+}
+
+impl PendingOperator {
+    fn into_entry(self, turn_id: &str) -> RetainedEntry {
+        RetainedEntry {
+            row: CodexTranscriptEntry {
+                role: TranscriptRole::User,
+                content: self.content,
+                streaming: false,
+                entry_key: format!("operator:{}", self.echo.client_id),
+                turn_id: turn_id.to_owned(),
+                message_id: None,
+                client_request_id: Some(self.request_id),
+                created_at: None,
+            },
+            accepts_deltas: false,
+            capped: self.capped,
+            final_digest: Some(self.echo.digest),
+            operator_echo: Some(self.echo),
         }
     }
 }
@@ -618,6 +788,8 @@ struct RetainedEntry {
     row: CodexTranscriptEntry,
     accepts_deltas: bool,
     capped: bool,
+    final_digest: Option<[u8; 32]>,
+    operator_echo: Option<OperatorEcho>,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -628,16 +800,45 @@ struct Window {
 }
 
 impl Window {
-    fn upsert(&mut self, entry: RetainedEntry) -> bool {
+    fn operator(&self, turn_id: &str) -> Option<&RetainedEntry> {
+        self.entries
+            .iter()
+            .find(|entry| entry.row.turn_id == turn_id && entry.operator_echo.is_some())
+    }
+
+    fn operator_mut(&mut self, turn_id: &str) -> Option<&mut RetainedEntry> {
+        self.entries
+            .iter_mut()
+            .find(|entry| entry.row.turn_id == turn_id && entry.operator_echo.is_some())
+    }
+
+    fn insert_operator(&mut self, entry: RetainedEntry) {
+        let index = self
+            .entries
+            .iter()
+            .position(|row| row.row.turn_id == entry.row.turn_id)
+            .unwrap_or(self.entries.len());
+        self.bytes += entry.row.content.len();
+        self.truncated |= entry.capped;
+        self.entries.insert(index, entry);
+        self.enforce_limits();
+    }
+
+    fn upsert(&mut self, entry: RetainedEntry) -> Result<bool, ()> {
         if let Some(existing) = self
             .entries
             .iter_mut()
             .find(|row| row.row.entry_key == entry.row.entry_key)
         {
-            if *existing == entry
-                || (entry.row.streaming && (!existing.row.streaming || existing.accepts_deltas))
-            {
-                return false;
+            if !existing.row.streaming {
+                return if entry.row.streaming || existing.final_digest == entry.final_digest {
+                    Ok(false)
+                } else {
+                    Err(())
+                };
+            }
+            if *existing == entry || (entry.row.streaming && existing.accepts_deltas) {
+                return Ok(false);
             }
             self.bytes -= existing.row.content.len();
             self.bytes += entry.row.content.len();
@@ -649,11 +850,11 @@ impl Window {
             self.entries.push_back(entry);
         }
         self.enforce_limits();
-        true
+        Ok(true)
     }
 
     fn append_delta(&mut self, reference: ItemRef<'_>, delta: &str) -> Option<bool> {
-        let key = reference.key(0);
+        let key = reference.key();
         let entry = self
             .entries
             .iter_mut()
@@ -677,14 +878,16 @@ impl Window {
         Some(changed)
     }
 
-    fn keep_authoritative_entries(&mut self, previous: &Self) {
+    fn keep_authoritative_entries(&mut self, previous: &Self) -> bool {
+        let mut conflict = false;
         for entry in &mut self.entries {
-            if entry.row.streaming
+            if entry.operator_echo.is_none()
                 && let Some(previous) = previous
                     .entries
                     .iter()
                     .find(|old| old.row.entry_key == entry.row.entry_key && !old.row.streaming)
             {
+                conflict |= !entry.row.streaming && entry.final_digest != previous.final_digest;
                 self.bytes -= entry.row.content.len();
                 self.bytes += previous.row.content.len();
                 self.truncated |= previous.capped;
@@ -692,6 +895,7 @@ impl Window {
             }
         }
         self.enforce_limits();
+        conflict
     }
 
     fn discard_provisional(&mut self) -> bool {
@@ -725,6 +929,14 @@ impl Window {
             self.truncated = true;
         }
     }
+}
+
+fn duplicate_ids(rows: &[Value]) -> HashSet<&str> {
+    let mut seen = HashSet::new();
+    rows.iter()
+        .filter_map(|row| row["id"].as_str().and_then(bounded_id))
+        .filter(|id| !seen.insert(*id))
+        .collect()
 }
 
 fn bounded_prefix(text: &str, max: usize) -> &str {
@@ -779,10 +991,6 @@ mod tests {
         CodexTranscriptProjection::new(binding("thread-1"), 1).unwrap()
     }
 
-    fn never_operator(_: &str, _: &str) -> bool {
-        false
-    }
-
     fn turn(id: &str, items: Vec<Value>) -> Value {
         json!({"id": id, "status":"completed", "itemsView":"full", "items":items})
     }
@@ -800,7 +1008,6 @@ mod tests {
             epoch,
             method,
             &json!({"threadId":"thread-1","turnId":"turn-1","item":item}),
-            never_operator,
         );
     }
 
@@ -809,7 +1016,6 @@ mod tests {
             epoch,
             "item/agentMessage/delta",
             &json!({"threadId":"thread-1", "turnId":"turn-1", "itemId":id, "delta":text}),
-            never_operator,
         );
     }
 
@@ -819,7 +1025,7 @@ mod tests {
         turns: &[Value],
         coverage: HistoryCoverage,
     ) {
-        projection.apply_history(&binding("thread-1"), epoch, turns, coverage, never_operator);
+        projection.apply_history(&binding("thread-1"), epoch, turns, coverage);
     }
 
     #[test]
@@ -878,13 +1084,11 @@ mod tests {
             1,
             &[turn("turn-1", vec![agent("a", "foreign")])],
             HistoryCoverage::Complete,
-            never_operator,
         );
         projection.apply_event(
             1,
             "item/completed",
             &json!({"threadId":"wrong", "turnId":"turn-1", "item":agent("a","foreign")}),
-            never_operator,
         );
         projection.mark_gap(&binding("wrong"), 1);
         assert_eq!(projection.snapshot(), original);
@@ -925,7 +1129,6 @@ mod tests {
             1,
             &[turn("turn-1", items)],
             HistoryCoverage::Complete,
-            |turn, item| turn == "turn-1" && item == "u",
         );
         let snapshot = projection.snapshot();
         assert_eq!(snapshot.availability, TranscriptAvailability::Partial);
@@ -935,13 +1138,8 @@ mod tests {
                 .iter()
                 .map(|row| (row.role, row.content.as_str()))
                 .collect::<Vec<_>>(),
-            [
-                (TranscriptRole::User, "visible user"),
-                (TranscriptRole::User, "second part"),
-                (TranscriptRole::Assistant, "visible assistant"),
-            ]
+            [(TranscriptRole::Assistant, "visible assistant")]
         );
-        assert_ne!(snapshot.entries[0].entry_key, snapshot.entries[1].entry_key);
         assert!(!format!("{snapshot:?}").contains("PRIVATE"));
     }
 
@@ -1004,6 +1202,205 @@ mod tests {
         assert_ne!(replayed.entries[1].entry_key, key);
         replay(&mut projection, 2, &payload, HistoryCoverage::Complete);
         assert_eq!(projection.snapshot(), replayed);
+    }
+
+    #[test]
+    fn finalized_transcript_conflicts_preserve_authoritative_text() {
+        let mut projection = new();
+        replay(
+            &mut projection,
+            1,
+            &[turn("turn-1", vec![agent("a", "original")])],
+            HistoryCoverage::Complete,
+        );
+        let original = projection.snapshot();
+        event(&mut projection, 1, "item/completed", agent("a", "original"));
+        assert_eq!(projection.snapshot(), original);
+        event(&mut projection, 1, "item/completed", agent("a", "changed"));
+        let conflict = projection.snapshot();
+        assert_eq!(
+            conflict.coverage_reason,
+            Some(TranscriptCoverageReason::MalformedItem)
+        );
+        assert_eq!(conflict.entries, original.entries);
+
+        event(
+            &mut projection,
+            1,
+            "item/completed",
+            user("a", json!([{"type":"text","text":"PRIVATE_ROLE_FLIP"}])),
+        );
+        assert!(
+            projection
+                .snapshot()
+                .entries
+                .iter()
+                .all(|row| row.content == "original")
+        );
+
+        let mut reversed = new();
+        replay(&mut reversed, 1, &[], HistoryCoverage::Complete);
+        event(
+            &mut reversed,
+            1,
+            "item/completed",
+            user("b", json!([{"type":"text","text":"PRIVATE_UNVERIFIED"}])),
+        );
+        event(
+            &mut reversed,
+            1,
+            "item/completed",
+            agent("b", "PRIVATE_ROLE_FLIP"),
+        );
+        assert!(reversed.snapshot().entries.is_empty());
+    }
+
+    #[test]
+    fn unaccepted_operator_echo_is_withheld_even_when_its_client_and_text_match() {
+        for accepted_turn in [None, Some("different-turn")] {
+            let mut projection = new();
+            replay(&mut projection, 1, &[], HistoryCoverage::Complete);
+            let input = "local";
+            let client = projection.prepare_operator(
+                "request",
+                input,
+                Sha256::digest(input).into(),
+                &[0; 16],
+            );
+            event(
+                &mut projection,
+                1,
+                "item/completed",
+                json!({
+                    "id":"echo","type":"userMessage","clientId":client,
+                    "content":[{"type":"text","text":input}]
+                }),
+            );
+            assert!(projection.snapshot().entries.is_empty());
+            match accepted_turn {
+                Some(turn) => projection.confirm_operator(turn),
+                None => projection.discard_operator(),
+            }
+            let snapshot = projection.snapshot();
+            assert_eq!(
+                snapshot.coverage_reason,
+                Some(TranscriptCoverageReason::UnverifiedOperator)
+            );
+            assert_eq!(snapshot.entries.len(), usize::from(accepted_turn.is_some()));
+            if let Some(local) = snapshot.entries.first() {
+                assert_eq!(Some(local.turn_id.as_str()), accepted_turn);
+                assert!(local.message_id.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn replay_cannot_replace_finalized_text_and_local_operator_rows() {
+        let mut projection = new();
+        replay(&mut projection, 1, &[], HistoryCoverage::Complete);
+        let prompt = format!("{}é", "a".repeat(MAX_ENTRY_BYTES - 1));
+        let client_id =
+            projection.prepare_operator("local", &prompt, Sha256::digest(&prompt).into(), &[0; 16]);
+        let echo = json!({"id":"input","type":"userMessage","clientId":client_id,
+            "content":[{"type":"text","text":prompt}]});
+        event(&mut projection, 1, "item/completed", echo.clone());
+        event(&mut projection, 1, "item/completed", agent("a", "final"));
+        projection.confirm_operator("turn-1");
+        let original = projection.snapshot();
+        assert!(original.truncated);
+        assert_eq!(original.entries[0].content.len(), MAX_ENTRY_BYTES - 1);
+        assert_eq!(
+            original.entries[0].client_request_id.as_deref(),
+            Some("local")
+        );
+
+        replay(
+            &mut projection,
+            1,
+            &[turn("turn-1", vec![echo, agent("a", "changed")])],
+            HistoryCoverage::Complete,
+        );
+        let conflict = projection.snapshot();
+        assert!(conflict.truncated);
+        assert_eq!(
+            conflict.coverage_reason,
+            Some(TranscriptCoverageReason::MalformedItem)
+        );
+        assert_eq!(conflict.entries, original.entries);
+
+        event(
+            &mut projection,
+            1,
+            "item/completed",
+            agent("input", "PRIVATE_ROLE_FLIP"),
+        );
+        assert_eq!(projection.snapshot().entries, original.entries);
+    }
+
+    #[test]
+    fn duplicate_transcript_history_turns_and_items_are_partial() {
+        let mut projection = new();
+        replay(
+            &mut projection,
+            1,
+            &[
+                turn("turn-1", vec![agent("a", "first"), agent("a", "changed")]),
+                turn("turn-1", vec![agent("duplicate-turn", "discarded")]),
+                turn("turn-2", vec![agent("b", "unambiguous")]),
+            ],
+            HistoryCoverage::Complete,
+        );
+        let view = projection.snapshot();
+        assert_eq!(
+            view.coverage_reason,
+            Some(TranscriptCoverageReason::MalformedItem)
+        );
+        assert!(
+            view.entries
+                .iter()
+                .all(|row| row.content != "changed" && row.content != "discarded")
+        );
+        assert!(view.entries.iter().any(|row| row.content == "unambiguous"));
+    }
+
+    #[test]
+    fn transcript_delta_utf8_clipping_and_replay_without_cursor() {
+        let mut projection = new();
+        replay(&mut projection, 1, &[], HistoryCoverage::Complete);
+        let prefix = "x".repeat(MAX_ENTRY_BYTES - 4);
+        event(&mut projection, 1, "item/started", agent("a", &prefix));
+        delta(&mut projection, 1, "a", "💬é");
+        let clipped = projection.snapshot();
+        assert!(clipped.truncated);
+        assert_eq!(clipped.entries[0].content, format!("{prefix}💬"));
+        assert_eq!(clipped.entries[0].content.len(), MAX_ENTRY_BYTES);
+
+        replay(
+            &mut projection,
+            1,
+            &[
+                json!({"id":"turn-1","status":"inProgress","itemsView":"full",
+            "items":[agent("b", "replayed prefix")]}),
+            ],
+            HistoryCoverage::Complete,
+        );
+        let replayed = projection.snapshot();
+        assert!(replayed.entries[0].streaming);
+        assert_eq!(replayed.entries[0].content, "replayed prefix");
+        delta(&mut projection, 1, "b", "duplicated prefix");
+        let gap = projection.snapshot();
+        assert!(gap.entries.is_empty());
+        assert_eq!(
+            gap.coverage_reason,
+            Some(TranscriptCoverageReason::StreamGap)
+        );
+        event(
+            &mut projection,
+            1,
+            "item/completed",
+            agent("b", "authoritative"),
+        );
+        assert_eq!(projection.snapshot().entries[0].content, "authoritative");
     }
 
     #[test]
