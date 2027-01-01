@@ -6228,6 +6228,7 @@ mod tests {
                 "libc",
                 "serde",
                 "serde_json",
+                "sha2",
                 "tempfile",
                 "thiserror",
             ],

@@ -5849,7 +5849,20 @@ fn handle_dynamic_api_routes(
                 let snap = state.cached_discovery_snapshot().unwrap_or_default();
                 let home = state.config.home_override.as_deref();
                 // One route lookup and one read and parse per transcript file serve every step.
-                let sessions = lookup_sessions(&snap, state.route_files());
+                let (sessions, routes) = lookup_sessions_with_routes(&snap, state.route_files());
+                if let Some(record) = acp::target_for_transcript_with_routes(
+                    &snap.acp_records,
+                    &sessions,
+                    Some(&routes),
+                    &session_id,
+                ) {
+                    return acp::transcript_view(
+                        state,
+                        record,
+                        &session_id,
+                        req.query.get("limit").map(String::as_str),
+                    );
+                }
                 let mut files = TranscriptReads::default();
                 let (canonical_id, persona) = resolve_session_target_in(&sessions, &session_id);
                 let legacy = exact_codex_legacy_queue_key(state, &sessions, &canonical_id);

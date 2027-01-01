@@ -899,3 +899,297 @@ fn jarvis_782_legacy_default_must_not_silently_discard_a_request_pin() {
     );
     assert!(got.is_rejected());
 }
+
+#[test]
+fn interactive_transcript_entry_json_round_trip_skips_defaults_and_excludes_reasoning_keys() {
+    let minimal = InteractiveTranscriptEntry {
+        role: InteractiveTranscriptRole::User,
+        content: "hello world".into(),
+        streaming: false,
+        entry_key: None,
+        turn_id: None,
+        message_id: None,
+        client_request_id: None,
+        created_at: None,
+    };
+    let minimal_val = serde_json::to_value(&minimal).unwrap();
+    let minimal_obj = minimal_val.as_object().expect("entry serializes as object");
+    assert_eq!(minimal_obj.get("role"), Some(&serde_json::json!("user")));
+    assert_eq!(
+        minimal_obj.get("content"),
+        Some(&serde_json::json!("hello world"))
+    );
+    assert!(
+        !minimal_obj.contains_key("streaming"),
+        "false streaming should be skipped: {minimal_val}"
+    );
+    assert!(
+        !minimal_obj.contains_key("entry_key"),
+        "None entry_key should be skipped: {minimal_val}"
+    );
+    assert!(
+        !minimal_obj.contains_key("turn_id"),
+        "None turn_id should be skipped: {minimal_val}"
+    );
+    assert!(
+        !minimal_obj.contains_key("message_id"),
+        "None message_id should be skipped: {minimal_val}"
+    );
+    assert!(
+        !minimal_obj.contains_key("client_request_id"),
+        "None client_request_id should be skipped: {minimal_val}"
+    );
+    assert!(
+        !minimal_obj.contains_key("created_at"),
+        "None created_at should be skipped: {minimal_val}"
+    );
+    assert!(!minimal_obj.contains_key("thinking"));
+    assert!(!minimal_obj.contains_key("reasoning"));
+    assert_eq!(
+        serde_json::from_value::<InteractiveTranscriptEntry>(minimal_val).unwrap(),
+        minimal
+    );
+
+    let full = InteractiveTranscriptEntry {
+        role: InteractiveTranscriptRole::Assistant,
+        content: "working through the checklist".into(),
+        streaming: true,
+        entry_key: Some("entry-1:assistant".into()),
+        turn_id: Some("turn-7".into()),
+        message_id: Some("msg-42".into()),
+        client_request_id: Some("req-99".into()),
+        created_at: Some("2027-01-01T07:00:00Z".into()),
+    };
+    let full_val = serde_json::to_value(&full).unwrap();
+    let full_obj = full_val.as_object().expect("entry serializes as object");
+    assert_eq!(full_obj.get("role"), Some(&serde_json::json!("assistant")));
+    assert_eq!(
+        full_obj.get("content"),
+        Some(&serde_json::json!("working through the checklist"))
+    );
+    assert_eq!(full_obj.get("streaming"), Some(&serde_json::json!(true)));
+    assert_eq!(
+        full_obj.get("entry_key"),
+        Some(&serde_json::json!("entry-1:assistant"))
+    );
+    assert_eq!(full_obj.get("turn_id"), Some(&serde_json::json!("turn-7")));
+    assert_eq!(
+        full_obj.get("message_id"),
+        Some(&serde_json::json!("msg-42"))
+    );
+    assert_eq!(
+        full_obj.get("client_request_id"),
+        Some(&serde_json::json!("req-99"))
+    );
+    assert_eq!(
+        full_obj.get("created_at"),
+        Some(&serde_json::json!("2027-01-01T07:00:00Z"))
+    );
+    assert!(
+        !full_obj.contains_key("thinking"),
+        "entry JSON must never contain a thinking key: {full_val}"
+    );
+    assert!(
+        !full_obj.contains_key("reasoning"),
+        "entry JSON must never contain a reasoning key: {full_val}"
+    );
+    assert_eq!(
+        serde_json::from_value::<InteractiveTranscriptEntry>(full_val).unwrap(),
+        full
+    );
+
+    // Even if an untrusted payload supplies thinking/reasoning keys, deserialization drops them
+    // and re-serialization never emits them.
+    let with_private_keys = serde_json::json!({
+        "role": "assistant",
+        "content": "visible reply",
+        "thinking": "secret chain of thought",
+        "reasoning": "internal trace",
+    });
+    let parsed: InteractiveTranscriptEntry = serde_json::from_value(with_private_keys).unwrap();
+    let reserialized = serde_json::to_value(&parsed).unwrap();
+    let reserialized_obj = reserialized.as_object().unwrap();
+    assert!(!reserialized_obj.contains_key("thinking"));
+    assert!(!reserialized_obj.contains_key("reasoning"));
+    assert_eq!(
+        parsed,
+        InteractiveTranscriptEntry {
+            role: InteractiveTranscriptRole::Assistant,
+            content: "visible reply".into(),
+            streaming: false,
+            entry_key: None,
+            turn_id: None,
+            message_id: None,
+            client_request_id: None,
+            created_at: None,
+        }
+    );
+}
+
+#[test]
+fn interactive_transcript_snapshot_json_round_trip_and_constructors() {
+    let entries = vec![
+        InteractiveTranscriptEntry {
+            role: InteractiveTranscriptRole::User,
+            content: "check status".into(),
+            streaming: false,
+            entry_key: Some("k-1".into()),
+            turn_id: Some("turn-1".into()),
+            message_id: None,
+            client_request_id: Some("req-1".into()),
+            created_at: None,
+        },
+        InteractiveTranscriptEntry {
+            role: InteractiveTranscriptRole::Assistant,
+            content: "all checks green".into(),
+            streaming: false,
+            entry_key: Some("k-2".into()),
+            turn_id: Some("turn-1".into()),
+            message_id: Some("msg-1".into()),
+            client_request_id: None,
+            created_at: Some("2027-01-01T07:05:00Z".into()),
+        },
+    ];
+
+    // Verified empty Available([]) is distinct from Partial and Unavailable.
+    let verified_empty = InteractiveTranscriptSnapshot::available(Vec::new(), false, 1);
+    assert_eq!(
+        verified_empty.availability,
+        InteractiveTranscriptAvailability::Available
+    );
+    assert_eq!(verified_empty.binding, None);
+    assert_eq!(verified_empty.unavailable_reason, None);
+    assert!(verified_empty.entries.is_empty());
+    assert!(!verified_empty.truncated);
+    assert_eq!(verified_empty.revision, 1);
+    let verified_empty_val = serde_json::to_value(&verified_empty).unwrap();
+    assert_eq!(verified_empty_val["availability"], "available");
+    assert!(verified_empty_val.get("binding").is_none());
+    assert!(verified_empty_val.get("unavailable_reason").is_none());
+    assert_eq!(verified_empty_val["entries"], serde_json::json!([]));
+    assert!(verified_empty_val.get("truncated").is_none());
+    assert_eq!(verified_empty_val["revision"], 1);
+    assert_eq!(
+        serde_json::from_value::<InteractiveTranscriptSnapshot>(verified_empty_val).unwrap(),
+        verified_empty
+    );
+
+    let bound = binding();
+    let available = InteractiveTranscriptSnapshot::available(entries.clone(), false, 7)
+        .with_binding(bound.clone());
+    assert_eq!(
+        available.availability,
+        InteractiveTranscriptAvailability::Available
+    );
+    assert_eq!(available.binding.as_ref(), Some(&bound));
+    assert_eq!(available.unavailable_reason, None);
+    assert!(!available.truncated);
+    assert_eq!(available.revision, 7);
+    let available_val = serde_json::to_value(&available).unwrap();
+    assert_eq!(available_val["availability"], "available");
+    assert_eq!(
+        available_val["binding"],
+        serde_json::to_value(&bound).unwrap()
+    );
+    assert!(available_val.get("unavailable_reason").is_none());
+    assert!(available_val.get("truncated").is_none());
+    assert_eq!(available_val["revision"], 7);
+    assert_eq!(
+        serde_json::from_value::<InteractiveTranscriptSnapshot>(available_val).unwrap(),
+        available
+    );
+
+    let partial = InteractiveTranscriptSnapshot::partial(entries, true, 12);
+    assert_eq!(
+        partial.availability,
+        InteractiveTranscriptAvailability::Partial
+    );
+    assert_eq!(partial.binding, None);
+    assert_eq!(partial.unavailable_reason, None);
+    assert!(partial.truncated);
+    assert_eq!(partial.revision, 12);
+    let partial_val = serde_json::to_value(&partial).unwrap();
+    assert_eq!(partial_val["availability"], "partial");
+    assert!(partial_val.get("binding").is_none());
+    assert!(partial_val.get("unavailable_reason").is_none());
+    assert_eq!(partial_val["truncated"], true);
+    assert_eq!(partial_val["revision"], 12);
+    assert_eq!(
+        serde_json::from_value::<InteractiveTranscriptSnapshot>(partial_val).unwrap(),
+        partial
+    );
+
+    let unavailable = InteractiveTranscriptSnapshot::unavailable("source_not_available");
+    assert_eq!(
+        unavailable.availability,
+        InteractiveTranscriptAvailability::Unavailable
+    );
+    assert_eq!(unavailable.binding, None);
+    assert_eq!(
+        unavailable.unavailable_reason.as_deref(),
+        Some("source_not_available")
+    );
+    assert!(unavailable.entries.is_empty());
+    assert!(!unavailable.truncated);
+    assert_eq!(unavailable.revision, 0);
+    let unavailable_val = serde_json::to_value(&unavailable).unwrap();
+    assert_eq!(unavailable_val["availability"], "unavailable");
+    assert!(unavailable_val.get("binding").is_none());
+    assert_eq!(
+        unavailable_val["unavailable_reason"],
+        "source_not_available"
+    );
+    assert_eq!(unavailable_val["entries"], serde_json::json!([]));
+    assert!(unavailable_val.get("truncated").is_none());
+    assert_eq!(unavailable_val["revision"], 0);
+    assert_eq!(
+        serde_json::from_value::<InteractiveTranscriptSnapshot>(unavailable_val).unwrap(),
+        unavailable
+    );
+
+    let bound_unavailable = InteractiveTranscriptSnapshot::unavailable("source_not_available")
+        .with_binding(bound.clone());
+    assert_eq!(bound_unavailable.binding.as_ref(), Some(&bound));
+    let bound_unavailable_val = serde_json::to_value(&bound_unavailable).unwrap();
+    assert_eq!(
+        bound_unavailable_val["binding"],
+        serde_json::to_value(&bound).unwrap()
+    );
+    assert_eq!(
+        serde_json::from_value::<InteractiveTranscriptSnapshot>(bound_unavailable_val).unwrap(),
+        bound_unavailable
+    );
+
+    // Defaults apply when omitted fields are absent in serialized JSON.
+    let minimal_snapshot: InteractiveTranscriptSnapshot =
+        serde_json::from_str(r#"{"availability":"available"}"#).unwrap();
+    assert_eq!(
+        minimal_snapshot,
+        InteractiveTranscriptSnapshot::available(Vec::new(), false, 0)
+    );
+}
+
+#[test]
+fn interactive_session_driver_default_transcript_snapshot_is_unavailable() {
+    let synthetic = Synthetic::default();
+    let driver: &dyn InteractiveSessionDriver = &synthetic;
+
+    let snapshot = driver.transcript_snapshot();
+    assert_eq!(
+        snapshot,
+        InteractiveTranscriptSnapshot::unavailable("source_not_available")
+            .with_binding(driver.binding())
+    );
+    assert_eq!(
+        snapshot.availability,
+        InteractiveTranscriptAvailability::Unavailable
+    );
+    assert_eq!(snapshot.binding, Some(driver.binding()));
+    assert_eq!(
+        snapshot.unavailable_reason.as_deref(),
+        Some("source_not_available")
+    );
+    assert!(snapshot.entries.is_empty());
+    assert!(!snapshot.truncated);
+    assert_eq!(snapshot.revision, 0);
+}

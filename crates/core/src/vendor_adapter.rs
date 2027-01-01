@@ -77,7 +77,9 @@ pub use ferrohost_contracts::interactive::driver::{
     InteractiveConfigAxis, InteractiveConfigOption, InteractiveLaunchRequest,
     InteractiveOperationCapability, InteractiveOperationSupport, InteractivePendingPermission,
     InteractiveResumeMode, InteractiveResumeRequest, InteractiveSessionConfig,
-    InteractiveSessionDriver, InteractiveSessionFactory, InteractiveUsageSnapshot,
+    InteractiveSessionDriver, InteractiveSessionFactory, InteractiveTranscriptAvailability,
+    InteractiveTranscriptEntry, InteractiveTranscriptRole, InteractiveTranscriptSnapshot,
+    InteractiveUsageSnapshot,
 };
 pub use ferrohost_contracts::interactive::{
     ActiveInterruptTarget, PendingPermission, PermissionDecision, PermissionRequest,
@@ -385,5 +387,41 @@ mod tests {
         assert!(target.is_valid());
         assert_eq!(target.vendor_turn_id(), None);
         assert_eq!(target.request_id(), Some("req-1"));
+    }
+
+    #[test]
+    fn interactive_transcript_reexports_match_contracts() {
+        let bound = AdapterIdentityBinding::new("agent", 1, "fl-agent", None)
+            .with_vendor_session_id("sid-1");
+        let entry = InteractiveTranscriptEntry {
+            role: InteractiveTranscriptRole::Assistant,
+            content: "ready".into(),
+            streaming: false,
+            entry_key: Some("ek-1".into()),
+            turn_id: Some("turn-1".into()),
+            message_id: Some("msg-1".into()),
+            client_request_id: None,
+            created_at: None,
+        };
+        let available = InteractiveTranscriptSnapshot::available(vec![entry], false, 2)
+            .with_binding(bound.clone());
+        assert_eq!(
+            available.availability,
+            InteractiveTranscriptAvailability::Available
+        );
+        assert_eq!(available.binding, Some(bound));
+        assert_eq!(available.revision, 2);
+
+        let unavailable = InteractiveTranscriptSnapshot::unavailable("source_not_available");
+        assert_eq!(
+            unavailable.availability,
+            InteractiveTranscriptAvailability::Unavailable
+        );
+        assert_eq!(unavailable.binding, None);
+        assert_eq!(
+            unavailable.unavailable_reason.as_deref(),
+            Some("source_not_available")
+        );
+        assert!(unavailable.entries.is_empty());
     }
 }

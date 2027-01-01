@@ -10,9 +10,10 @@ use ferrohost_antigravity_acp_protocol::{
     AcpStopReason, ERR_AUTH_REQUIRED, ERR_INVALID_PARAMS, ERR_SESSION_NOT_FOUND, RpcId,
 };
 use ferrohost_contracts::interactive::{
-    ActiveInterruptTarget, InteractiveOperation, PendingPermission, PermissionDecision,
-    PermissionResponder, Qualification, SessionObserver, TurnDelivery, TurnInterrupt,
-    TurnReconciliation, TurnRequest, conformance,
+    ActiveInterruptTarget, InteractiveOperation, InteractiveTranscriptAvailability,
+    InteractiveTranscriptRole, PendingPermission, PermissionDecision, PermissionResponder,
+    Qualification, SessionObserver, TurnDelivery, TurnInterrupt, TurnReconciliation, TurnRequest,
+    conformance,
 };
 use ferrohost_contracts::{
     Adapter, AdapterIdentityBinding, AdapterReadiness, AttachOrResumeRequest, TurnDeliveryOutcome,
@@ -21338,4 +21339,2250 @@ fn unread_pre_prompt_frame_drained_by_cut_is_quarantined_and_allows_post_cut_unt
     server.join();
     assert_eq!(rec.prompt_count(), 1);
     assert_eq!(rec.cancel_count(), 0);
+}
+
+// ===========================================================================
+// Structured user-visible transcript projection tests
+// ===========================================================================
+
+#[test]
+fn transcript_fresh_session_empty_available_projects_visible_text_and_excludes_thoughts_and_tools()
+{
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        let p1 = s.expect_method("session/prompt");
+        assert_eq!(p1["params"]["prompt"][0]["text"], "Summarize main.rs");
+
+        // Private reasoning, tool calls, config/usage, and empty chunks MUST be excluded.
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_thought_chunk",
+                "content": { "type": "text", "text": "SECRET_CHAIN_OF_THOUGHT" }
+            }),
+            None,
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-read-1",
+                "title": "Read file",
+                "kind": "read",
+                "status": "in_progress",
+                "rawInput": { "path": "src/main.rs" }
+            }),
+            None,
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-read-1",
+                "status": "completed",
+                "rawOutput": { "stdout": "SECRET_TOOL_OUTPUT" }
+            }),
+            None,
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "msg-visible-1",
+                "content": { "type": "text", "text": "" }
+            }),
+            None,
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "msg-visible-1",
+                "content": { "type": "text", "text": "main.rs boots the CLI." }
+            }),
+            None,
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 420,
+                "size": 100000
+            }),
+            None,
+        );
+        s.send_result(&p1["id"], json!({ "stopReason": "end_turn" }));
+        assert!(s.read_frame().is_none());
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let binding = session.binding().clone();
+
+    // Fresh `session/new` starts with verified empty `Available([])`.
+    let initial = session.transcript_snapshot();
+    assert_eq!(
+        initial.availability,
+        InteractiveTranscriptAvailability::Available
+    );
+    assert_eq!(initial.binding.as_ref(), Some(&binding));
+    assert_eq!(initial.unavailable_reason, None);
+    assert!(initial.entries.is_empty());
+    assert!(!initial.truncated);
+    assert_eq!(initial.revision, 0);
+
+    let outcome = session.deliver(
+        TurnRequest::new(&binding, "req-visible-1").unwrap(),
+        "Summarize main.rs",
+        TIMEOUT,
+    );
+    assert_eq!(
+        outcome,
+        TurnDeliveryOutcome::Accepted {
+            turn_id: Some("msg-visible-1".to_owned()),
+        }
+    );
+
+    let snap = session.transcript_snapshot();
+    assert_eq!(
+        snap.availability,
+        InteractiveTranscriptAvailability::Available
+    );
+    assert_eq!(snap.binding.as_ref(), Some(&binding));
+    assert!(!snap.truncated);
+    assert!(snap.revision > initial.revision);
+    assert_eq!(snap.entries.len(), 2);
+
+    assert_eq!(snap.entries[0].role, InteractiveTranscriptRole::User);
+    assert_eq!(snap.entries[0].content, "Summarize main.rs");
+    assert!(!snap.entries[0].streaming);
+    assert_eq!(
+        snap.entries[0].entry_key.as_deref(),
+        Some("prompt:req-visible-1")
+    );
+    assert_eq!(
+        snap.entries[0].client_request_id.as_deref(),
+        Some("req-visible-1")
+    );
+
+    assert_eq!(snap.entries[1].role, InteractiveTranscriptRole::Assistant);
+    assert_eq!(snap.entries[1].content, "main.rs boots the CLI.");
+    assert!(!snap.entries[1].streaming);
+    assert_eq!(
+        snap.entries[1].entry_key.as_deref(),
+        Some("msg:assistant:msg-visible-1")
+    );
+    assert_eq!(snap.entries[1].message_id.as_deref(), Some("msg-visible-1"));
+    assert_eq!(snap.entries[1].turn_id.as_deref(), Some("msg-visible-1"));
+    assert_eq!(
+        snap.entries[1].client_request_id.as_deref(),
+        Some("req-visible-1")
+    );
+
+    // Strict prohibition: zero reasoning or tool leakage anywhere in serialized snapshot.
+    let serialized = serde_json::to_string(&snap).unwrap();
+    assert!(!serialized.contains("SECRET_CHAIN_OF_THOUGHT"));
+    assert!(!serialized.contains("SECRET_TOOL_OUTPUT"));
+
+    drop(session);
+    server.join();
+}
+
+#[test]
+fn transcript_live_user_echo_deduplicates_and_non_echoing_server_retains_prompt() {
+    use std::sync::mpsc::channel;
+
+    // Part A: Echoing server (single-chunk with messageId + multi-chunk without messageId +
+    // immediate-before-flush-return ordering).
+    let (flush_entered_tx, flush_entered_rx) = channel();
+    let (flush_release_tx, flush_release_rx) = channel();
+    let (handled_pre_flush_tx, handled_pre_flush_rx) = channel();
+    let (finish_t3_tx, finish_t3_rx) = channel();
+
+    let (mut transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        // Turn 1: server echoes `user_message_chunk` live with `messageId`.
+        let p1 = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "user_message_chunk",
+                "messageId": "usr-echo-1",
+                "content": { "type": "text", "text": "hello echo" }
+            }),
+            None,
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "asst-echo-1",
+                "content": { "type": "text", "text": "reply one" }
+            }),
+            None,
+        );
+        s.send_result(&p1["id"], json!({ "stopReason": "end_turn" }));
+
+        // Turn 2: server echoes `user_message_chunk` in two untagged chunks (no messageId).
+        let p2 = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "user_message_chunk",
+                "content": { "type": "text", "text": "chunked " }
+            }),
+            None,
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "user_message_chunk",
+                "content": { "type": "text", "text": "user prompt" }
+            }),
+            None,
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "asst-echo-2",
+                "content": { "type": "text", "text": "reply two" }
+            }),
+            None,
+        );
+        s.send_result(&p2["id"], json!({ "stopReason": "end_turn" }));
+
+        // Turn 3: server does NOT echo `user_message_chunk` AND responds with
+        // `agent_message_chunk` strictly BEFORE `flush()` returns!
+        let p3 = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "asst-immediate-3",
+                "content": { "type": "text", "text": "immediate reply" }
+            }),
+            None,
+        );
+        finish_t3_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_result(&p3["id"], json!({ "stopReason": "end_turn" }));
+        assert!(s.read_frame().is_none());
+    });
+
+    // Pause flush ONLY on Turn 3 (after 2 previous prompts have already passed).
+    struct PauseThirdPromptFlush {
+        inner: Box<dyn std::io::Write + Send>,
+        prompts_seen: usize,
+        saw_third_newline: bool,
+        flush_entered_tx: Option<std::sync::mpsc::Sender<()>>,
+        flush_release_rx: Option<std::sync::mpsc::Receiver<()>>,
+    }
+    impl std::io::Write for PauseThirdPromptFlush {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let n = self.inner.write(buf)?;
+            let text = String::from_utf8_lossy(&buf[..n]);
+            if text.contains("\"session/prompt\"") {
+                self.prompts_seen += 1;
+            }
+            if self.prompts_seen == 3 && buf[..n].contains(&b'\n') {
+                self.saw_third_newline = true;
+            }
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.saw_third_newline
+                && let Some(tx) = self.flush_entered_tx.take()
+            {
+                tx.send(()).unwrap();
+                if let Some(rx) = self.flush_release_rx.take() {
+                    rx.recv_timeout(TIMEOUT).unwrap();
+                }
+            }
+            self.inner.flush()
+        }
+    }
+    transport.writer = Box::new(PauseThirdPromptFlush {
+        inner: transport.writer,
+        prompts_seen: 0,
+        saw_third_newline: false,
+        flush_entered_tx: Some(flush_entered_tx),
+        flush_release_rx: Some(flush_release_rx),
+    });
+    // Frame count: 1(init) + 1(new) + 3(T1) + 4(T2) + 1(T3 immediate agent chunk) = 10.
+    transport.notify_after_handled_frames(10, handled_pre_flush_tx);
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let binding = session.binding().clone();
+
+    assert!(
+        session
+            .deliver(
+                TurnRequest::new(&binding, "req-echo-1").unwrap(),
+                "hello echo",
+                TIMEOUT,
+            )
+            .is_accepted()
+    );
+    assert!(
+        session
+            .deliver(
+                TurnRequest::new(&binding, "req-echo-2").unwrap(),
+                "chunked user prompt",
+                TIMEOUT,
+            )
+            .is_accepted()
+    );
+
+    // Turn 3: verify `[User, Assistant]` chronological order even BEFORE `flush()` returns!
+    let h3 = thread::scope(|scope| {
+        let starting = scope.spawn(|| {
+            session.start_turn(
+                TurnRequest::new(&binding, "req-noecho-3").unwrap(),
+                "non-echoed prompt",
+            )
+        });
+        flush_entered_rx.recv_timeout(TIMEOUT).unwrap();
+        handled_pre_flush_rx.recv_timeout(TIMEOUT).unwrap();
+
+        let pre_flush_snap = session.transcript_snapshot();
+        assert_eq!(pre_flush_snap.entries.len(), 6);
+        assert_eq!(
+            pre_flush_snap.entries[4].role,
+            InteractiveTranscriptRole::User
+        );
+        assert_eq!(pre_flush_snap.entries[4].content, "non-echoed prompt");
+        assert_eq!(
+            pre_flush_snap.entries[5].role,
+            InteractiveTranscriptRole::Assistant
+        );
+        assert_eq!(pre_flush_snap.entries[5].content, "immediate reply");
+        assert!(pre_flush_snap.entries[5].streaming);
+
+        flush_release_tx.send(()).unwrap();
+        starting.join().unwrap().unwrap()
+    });
+
+    finish_t3_tx.send(()).unwrap();
+    assert!(session.wait_for_turn(&h3, TIMEOUT).is_accepted());
+
+    let snap = session.transcript_snapshot();
+    assert_eq!(snap.entries.len(), 6, "zero duplicate User entries");
+    let summary: Vec<(InteractiveTranscriptRole, &str, bool)> = snap
+        .entries
+        .iter()
+        .map(|e| (e.role, e.content.as_str(), e.streaming))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (InteractiveTranscriptRole::User, "hello echo", false),
+            (InteractiveTranscriptRole::Assistant, "reply one", false),
+            (
+                InteractiveTranscriptRole::User,
+                "chunked user prompt",
+                false
+            ),
+            (InteractiveTranscriptRole::Assistant, "reply two", false),
+            (InteractiveTranscriptRole::User, "non-echoed prompt", false),
+            (
+                InteractiveTranscriptRole::Assistant,
+                "immediate reply",
+                false
+            ),
+        ]
+    );
+    assert_eq!(snap.entries[0].message_id.as_deref(), Some("usr-echo-1"));
+    assert!(
+        matches!(
+            snap.entries[0].entry_key.as_deref(),
+            Some("prompt:req-echo-1" | "msg:user:usr-echo-1")
+        ),
+        "expected stable prompt key or role-scoped message key, got {:?}",
+        snap.entries[0].entry_key
+    );
+    assert_eq!(
+        snap.entries[2].entry_key.as_deref(),
+        Some("prompt:req-echo-2")
+    );
+    assert_eq!(
+        snap.entries[4].entry_key.as_deref(),
+        Some("prompt:req-noecho-3")
+    );
+
+    drop(session);
+    server.join();
+}
+
+#[test]
+fn transcript_partial_streaming_coalesces_without_duplication_across_polls_and_separates_distinct_ids()
+ {
+    use std::sync::mpsc::channel;
+
+    let (send_chunk2_tx, send_chunk2_rx) = channel();
+    let (send_msg2_tx, send_msg2_rx) = channel();
+    let (finish_t1_tx, finish_t1_rx) = channel();
+    let (c1_done_tx, c1_done_rx) = channel();
+    let (c2_done_tx, c2_done_rx) = channel();
+    let (m2_done_tx, m2_done_rx) = channel();
+
+    let (mut transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        // Turn 1: two untagged chunks coalesced + one distinct messageId entry.
+        let p1 = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Hello " }
+            }),
+            None,
+        );
+        send_chunk2_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "world!" }
+            }),
+            None,
+        );
+        send_msg2_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "msg-second",
+                "content": { "type": "text", "text": "Second block" }
+            }),
+            None,
+        );
+        finish_t1_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_result(&p1["id"], json!({ "stopReason": "end_turn" }));
+
+        // Turn 2: untagged chunk must NEVER merge into Turn 1's completed entry.
+        let p2 = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Fresh turn two" }
+            }),
+            None,
+        );
+        s.send_result(&p2["id"], json!({ "stopReason": "end_turn" }));
+        assert!(s.read_frame().is_none());
+    });
+    transport.notify_after_handled_frames(3, c1_done_tx);
+    transport.notify_after_handled_frames(4, c2_done_tx);
+    transport.notify_after_handled_frames(5, m2_done_tx);
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let binding = session.binding().clone();
+
+    let h1 = session
+        .start_turn(TurnRequest::new(&binding, "req-stream-1").unwrap(), "hi")
+        .unwrap();
+    c1_done_rx.recv_timeout(TIMEOUT).unwrap();
+
+    let snap1a = session.transcript_snapshot();
+    let snap1b = session.transcript_snapshot();
+    assert_eq!(snap1a, snap1b, "repeated polls must be identical");
+    assert_eq!(snap1a.entries.len(), 2);
+    assert_eq!(snap1a.entries[1].content, "Hello ");
+    assert!(snap1a.entries[1].streaming);
+
+    send_chunk2_tx.send(()).unwrap();
+    c2_done_rx.recv_timeout(TIMEOUT).unwrap();
+    let snap2 = session.transcript_snapshot();
+    assert!(snap2.revision > snap1a.revision);
+    assert_eq!(snap2.entries.len(), 2);
+    assert_eq!(snap2.entries[1].content, "Hello world!");
+    assert!(snap2.entries[1].streaming);
+    assert_eq!(snap2.entries[1].entry_key, snap1a.entries[1].entry_key);
+
+    send_msg2_tx.send(()).unwrap();
+    m2_done_rx.recv_timeout(TIMEOUT).unwrap();
+    let snap3 = session.transcript_snapshot();
+    assert_eq!(snap3.entries.len(), 3);
+    assert_eq!(snap3.entries[2].content, "Second block");
+    assert_eq!(snap3.entries[2].message_id.as_deref(), Some("msg-second"));
+    assert!(snap3.entries[2].streaming);
+
+    finish_t1_tx.send(()).unwrap();
+    assert!(session.wait_for_turn(&h1, TIMEOUT).is_accepted());
+
+    let settled = session.transcript_snapshot();
+    assert!(settled.revision > snap3.revision);
+    assert!(settled.entries.iter().all(|e| !e.streaming));
+
+    // Turn 2 stays completely separate.
+    assert!(
+        session
+            .deliver(
+                TurnRequest::new(&binding, "req-stream-2").unwrap(),
+                "next",
+                TIMEOUT,
+            )
+            .is_accepted()
+    );
+    let after_t2 = session.transcript_snapshot();
+    assert_eq!(after_t2.entries.len(), 5);
+    assert_eq!(after_t2.entries[3].role, InteractiveTranscriptRole::User);
+    assert_eq!(after_t2.entries[3].content, "next");
+    assert_eq!(
+        after_t2.entries[4].role,
+        InteractiveTranscriptRole::Assistant
+    );
+    assert_eq!(after_t2.entries[4].content, "Fresh turn two");
+    assert!(!after_t2.entries[4].streaming);
+
+    drop(session);
+    server.join();
+}
+
+#[test]
+fn transcript_split_old_reply_coalesced_fresh_reply_and_session_load_replay_zero_duplication() {
+    use crate::session::test_hooks::{
+        arm_after_nonblocking_try_read_gate, arm_reader_before_wait_readable_gate,
+    };
+    use std::sync::mpsc::channel;
+
+    for with_message_id in [true, false] {
+        struct PauseSecondPrompt {
+            inner: Box<dyn std::io::Write + Send>,
+            prompts_seen: usize,
+            ready: Option<std::sync::mpsc::Sender<()>>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+        impl std::io::Write for PauseSecondPrompt {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if String::from_utf8_lossy(buf).contains("\"session/prompt\"") {
+                    self.prompts_seen += 1;
+                    if self.prompts_seen == 2
+                        && let Some(ready) = self.ready.take()
+                    {
+                        ready.send(()).unwrap();
+                        self.release.recv_timeout(TIMEOUT).unwrap();
+                    }
+                }
+                self.inner.write(buf)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.inner.flush()
+            }
+        }
+
+        let (ready_tx, ready_rx) = channel();
+        let (allow_tx, allow_rx) = channel();
+        let (prefix_sent_tx, prefix_sent_rx) = channel();
+
+        let (mut transport, server) = spawn_fake_server(move |s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+
+            // Turn 1: emits M1 part 1 ("alpha-"), then finishes Turn 1.
+            let p1 = s.expect_method("session/prompt");
+            let mut m1_part1 = json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "alpha-" }
+            });
+            if with_message_id {
+                m1_part1["messageId"] = json!("M1");
+            }
+            s.send_update(TEST_SESSION_ID, m1_part1, None);
+            s.send_result(&p1["id"], json!({ "stopReason": "end_turn" }));
+
+            // Wait until Turn 2 is paused strictly before writing byte 0 of Turn 2's prompt.
+            ready_rx.recv_timeout(TIMEOUT).unwrap();
+
+            // Send M1 part 2 ("omega") MINUS its final byte so it is prefix-buffered at pre-cut
+            // epoch `prompt_seq == 1` (strictly before Turn 2's pre-LF cut advances to `2`).
+            let mut m1_part2_update = json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "omega" }
+            });
+            if with_message_id {
+                m1_part2_update["messageId"] = json!("M1");
+            }
+            let m1_part2_line = json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": TEST_SESSION_ID,
+                    "update": m1_part2_update
+                }
+            })
+            .to_string();
+            s.send_raw_bytes(&m1_part2_line.as_bytes()[..m1_part2_line.len() - 1]);
+            prefix_sent_tx.send(()).unwrap();
+
+            // Now receive Turn 2's `session/prompt` and emit BOTH the final byte + `\n` of M1
+            // part 2 AND Turn 2's fresh M2 reply in ONE SINGLE COALESCED WRITE!
+            let p2 = s.expect_method("session/prompt");
+            let mut m2_update = json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "fresh-reply" }
+            });
+            if with_message_id {
+                m2_update["messageId"] = json!("M2");
+            }
+            let m2_line = json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": TEST_SESSION_ID,
+                    "update": m2_update
+                }
+            })
+            .to_string();
+            let coalesced = format!(
+                "{}\n{}\n",
+                &m1_part2_line[m1_part2_line.len() - 1..],
+                m2_line
+            );
+            s.send_raw_bytes(coalesced.as_bytes());
+            s.send_result(&p2["id"], json!({ "stopReason": "end_turn" }));
+            assert!(s.read_frame().is_none());
+        });
+        assert!(transport.is_nonblocking());
+        transport.writer = Box::new(PauseSecondPrompt {
+            inner: transport.writer,
+            prompts_seen: 0,
+            ready: Some(ready_tx),
+            release: allow_rx,
+        });
+
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+        let binding = session.binding().clone();
+
+        // Turn 1 settles cleanly with "alpha-".
+        assert!(
+            session
+                .deliver(
+                    TurnRequest::new(&binding, "req-split-1").unwrap(),
+                    "turn 1 prompt",
+                    TIMEOUT,
+                )
+                .is_accepted()
+        );
+        let after_t1 = session.transcript_snapshot();
+        assert_eq!(after_t1.entries.len(), 2);
+        assert_eq!(after_t1.entries[1].content, "alpha-");
+
+        // Turn 2: deterministically buffer M1 part 2's prefix BEFORE byte 0 of Turn 2.
+        let conn = session.conn.conn_id;
+        let reading_gate = arm_after_nonblocking_try_read_gate(conn, Some("omega"));
+        let h2 = thread::scope(|scope| {
+            let starting = scope.spawn(|| {
+                session.start_turn(
+                    TurnRequest::new(&binding, "req-split-2").unwrap(),
+                    "turn 2 prompt",
+                )
+            });
+            prefix_sent_rx.recv_timeout(TIMEOUT).unwrap();
+            assert!(reading_gate.wait_until_paused(TIMEOUT));
+            // Handled frames so far: 1(init) + 1(new) + 1(M1 part 1) + 1(p1 result) = 4.
+            let parked = arm_reader_before_wait_readable_gate(conn, 4);
+            reading_gate.release();
+            assert!(parked.wait_until_paused(TIMEOUT));
+
+            allow_tx.send(()).unwrap();
+            let handle = starting.join().unwrap().unwrap();
+            parked.release();
+            handle
+        });
+        assert!(session.wait_for_turn(&h2, TIMEOUT).is_accepted());
+
+        let live_snap = session.transcript_snapshot();
+        assert_eq!(
+            live_snap.availability,
+            InteractiveTranscriptAvailability::Available,
+            "with_message_id={with_message_id}"
+        );
+        assert_eq!(
+            live_snap.entries.len(),
+            4,
+            "with_message_id={with_message_id}: got {:?}",
+            live_snap.entries
+        );
+        let live_pairs: Vec<(InteractiveTranscriptRole, &str, bool)> = live_snap
+            .entries
+            .iter()
+            .map(|e| (e.role, e.content.as_str(), e.streaming))
+            .collect();
+        assert_eq!(
+            live_pairs,
+            vec![
+                (InteractiveTranscriptRole::User, "turn 1 prompt", false),
+                (InteractiveTranscriptRole::Assistant, "alpha-omega", false),
+                (InteractiveTranscriptRole::User, "turn 2 prompt", false),
+                (InteractiveTranscriptRole::Assistant, "fresh-reply", false),
+            ],
+            "with_message_id={with_message_id}: M1 must stay complete in Turn 1 strictly before Turn 2 User, and M2 strictly after Turn 2 User"
+        );
+        if with_message_id {
+            assert_eq!(live_snap.entries[1].message_id.as_deref(), Some("M1"));
+            assert_eq!(live_snap.entries[3].message_id.as_deref(), Some("M2"));
+        }
+
+        drop(session);
+        server.join();
+    }
+
+    // Now verify `AcpSession::resume_with_transport(..., AcpResumeMode::Load)` replaying Turn 1
+    // (split M1 + thought + tool + foreign session noise) & Turn 2 produces the EXACT 4 entries
+    // with ZERO duplicates, and folds any post-response `pre_bind_updates` once without duplication!
+    let (load_transport, load_server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        let load = s.expect_method("session/load");
+        assert_eq!(load["params"]["sessionId"], TEST_SESSION_ID);
+
+        // Foreign session update MUST be ignored.
+        s.send_update(
+            OTHER_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "FOREIGN",
+                "content": { "type": "text", "text": "FOREIGN_LEAK" }
+            }),
+            None,
+        );
+        // Turn 1 replay (including thought & tool which must be filtered out).
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "user_message_chunk",
+                "content": { "type": "text", "text": "turn 1 prompt" }
+            }),
+            None,
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_thought_chunk",
+                "content": { "type": "text", "text": "REPLAY_SECRET_THOUGHT" }
+            }),
+            None,
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-replay-1",
+                "title": "Read",
+                "kind": "read",
+                "status": "completed"
+            }),
+            None,
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "M1",
+                "content": { "type": "text", "text": "alpha-" }
+            }),
+            None,
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "M1",
+                "content": { "type": "text", "text": "omega" }
+            }),
+            None,
+        );
+        // Turn 2 replay.
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "user_message_chunk",
+                "content": { "type": "text", "text": "turn 2 prompt" }
+            }),
+            None,
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "M2",
+                "content": { "type": "text", "text": "fresh-" }
+            }),
+            None,
+        );
+        // Coalesce the `session/load` result + a post-open `pre_bind_updates` continuation chunk
+        // for `M2` in one burst so `pre_bind_updates` folding is exercised deterministically!
+        s.send_burst(&[
+            json!({
+                "jsonrpc": "2.0",
+                "id": load["id"],
+                "result": {
+                    "sessionId": TEST_SESSION_ID,
+                    "configOptions": carbon_config_options(),
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": TEST_SESSION_ID,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "M2",
+                        "content": { "type": "text", "text": "reply" }
+                    }
+                }
+            }),
+        ]);
+        assert!(s.read_frame().is_none());
+    });
+
+    let resume_req = AttachOrResumeRequest::new(bound_binding(TEST_SESSION_ID), TEST_SESSION_ID);
+    let loaded = AcpSession::resume_with_transport(
+        launch_cfg(),
+        &resume_req,
+        AcpResumeMode::Load,
+        load_transport,
+        None,
+        TIMEOUT,
+    )
+    .unwrap();
+
+    // Wait briefly if the post-response chunk landed after `bind_session` rather than in
+    // `pre_bind_updates` (both paths fold M2 cleanly without duplication!).
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    let load_snap = loop {
+        let snap = loaded.transcript_snapshot();
+        if snap.entries.len() == 4 && snap.entries[3].content == "fresh-reply" {
+            break snap;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for loaded replay snapshot: {snap:?}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    };
+
+    assert_eq!(
+        load_snap.availability,
+        InteractiveTranscriptAvailability::Available
+    );
+    assert_eq!(load_snap.binding.as_ref(), Some(loaded.binding()));
+    assert!(!load_snap.truncated);
+    let load_pairs: Vec<(InteractiveTranscriptRole, &str, bool)> = load_snap
+        .entries
+        .iter()
+        .map(|e| (e.role, e.content.as_str(), e.streaming))
+        .collect();
+    assert_eq!(
+        load_pairs,
+        vec![
+            (InteractiveTranscriptRole::User, "turn 1 prompt", false),
+            (InteractiveTranscriptRole::Assistant, "alpha-omega", false),
+            (InteractiveTranscriptRole::User, "turn 2 prompt", false),
+            (InteractiveTranscriptRole::Assistant, "fresh-reply", false),
+        ]
+    );
+    assert_eq!(load_snap.entries[1].message_id.as_deref(), Some("M1"));
+    assert_eq!(load_snap.entries[3].message_id.as_deref(), Some("M2"));
+    let serialized = serde_json::to_string(&load_snap).unwrap();
+    assert!(!serialized.contains("FOREIGN_LEAK"));
+    assert!(!serialized.contains("REPLAY_SECRET_THOUGHT"));
+
+    drop(loaded);
+    load_server.join();
+}
+
+#[test]
+fn transcript_earlier_client_request_id_placement_and_drain_cap_overflow_sets_partial() {
+    use crate::session::test_hooks::arm_reader_before_wait_readable_gate;
+    use std::sync::mpsc::channel;
+
+    // Subcase A: Tier 2 — explicit `clientRequestId` matching earlier Turn 1 arrives during Turn 2
+    // and stays strictly inside Turn 1 (before Turn 2's User slot).
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        let p1 = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "t1-m1",
+                "content": { "type": "text", "text": "turn1-part1" }
+            }),
+            Some(json!({ "clientRequestId": "req-tier2-1" })),
+        );
+        s.send_result(&p1["id"], json!({ "stopReason": "end_turn" }));
+
+        let p2 = s.expect_method("session/prompt");
+        // Late distinct message tagged explicitly with Turn 1's `clientRequestId` arrives after
+        // Turn 2 started!
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "t1-late-m2",
+                "content": { "type": "text", "text": "turn1-late-extra" }
+            }),
+            Some(json!({ "clientRequestId": "req-tier2-1" })),
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "t2-m1",
+                "content": { "type": "text", "text": "turn2-reply" }
+            }),
+            Some(json!({ "clientRequestId": "req-tier2-2" })),
+        );
+        s.send_result(&p2["id"], json!({ "stopReason": "end_turn" }));
+        assert!(s.read_frame().is_none());
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let binding = session.binding().clone();
+
+    assert!(
+        session
+            .deliver(
+                TurnRequest::new(&binding, "req-tier2-1").unwrap(),
+                "turn 1",
+                TIMEOUT,
+            )
+            .is_accepted()
+    );
+    assert!(
+        session
+            .deliver(
+                TurnRequest::new(&binding, "req-tier2-2").unwrap(),
+                "turn 2",
+                TIMEOUT,
+            )
+            .is_accepted()
+    );
+    let snap = session.transcript_snapshot();
+    let pairs: Vec<(InteractiveTranscriptRole, &str)> = snap
+        .entries
+        .iter()
+        .map(|e| (e.role, e.content.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            (InteractiveTranscriptRole::User, "turn 1"),
+            (InteractiveTranscriptRole::Assistant, "turn1-part1"),
+            (InteractiveTranscriptRole::Assistant, "turn1-late-extra"),
+            (InteractiveTranscriptRole::User, "turn 2"),
+            (InteractiveTranscriptRole::Assistant, "turn2-reply"),
+        ]
+    );
+    drop(session);
+    server.join();
+
+    // Subcase B: Pre-LF drain-cap overflow (`unprovable_prompt_order == true`) honestly marks the
+    // transcript snapshot `Partial`.
+    let (send_warmup_tx, send_warmup_rx) = channel();
+    let (send_backlog_tx, send_backlog_rx) = channel();
+    let (backlog_sent_tx, backlog_sent_rx) = channel();
+    let (handled_tx, handled_rx) = channel();
+    let (finish_tx, finish_rx) = channel();
+
+    let (mut transport_ov, server_ov) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        send_warmup_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({ "sessionUpdate": "usage_update", "used": 1, "size": 1000 }),
+            None,
+        );
+
+        send_backlog_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({ "sessionUpdate": "usage_update", "used": 1234, "size": 1000000 }),
+            None,
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "OVERFLOW-CHUNK",
+                "content": { "type": "text", "text": "beyond drain cap" }
+            }),
+            None,
+        );
+        backlog_sent_tx.send(()).unwrap();
+
+        let p = s.expect_method("session/prompt");
+        finish_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_result(&p["id"], json!({ "stopReason": "end_turn" }));
+        assert!(s.read_frame().is_none());
+    });
+    transport_ov.set_epoch_limits_for_test(64, 4096);
+    transport_ov.notify_after_handled_frames(5, handled_tx);
+
+    let session_ov = AcpSession::launch_with_transport(
+        launch_cfg(),
+        binding_seed(),
+        transport_ov,
+        None,
+        TIMEOUT,
+    )
+    .unwrap();
+    let binding_ov = session_ov.binding().clone();
+    let wait_gate = arm_reader_before_wait_readable_gate(session_ov.conn.conn_id, 3);
+    send_warmup_tx.send(()).unwrap();
+    assert!(wait_gate.wait_until_paused(TIMEOUT));
+
+    send_backlog_tx.send(()).unwrap();
+    backlog_sent_rx.recv_timeout(TIMEOUT).unwrap();
+
+    let h = session_ov
+        .start_turn(
+            TurnRequest::new(&binding_ov, "req-ov-partial").unwrap(),
+            "overflow prompt",
+        )
+        .unwrap();
+    wait_gate.release();
+    handled_rx.recv_timeout(TIMEOUT).unwrap();
+
+    let snap_ov = session_ov.transcript_snapshot();
+    assert_eq!(
+        snap_ov.availability,
+        InteractiveTranscriptAvailability::Partial,
+        "overflowed pre-LF drain cap must honestly report Partial availability"
+    );
+
+    finish_tx.send(()).unwrap();
+    assert!(session_ov.wait_for_turn(&h, TIMEOUT).is_accepted());
+    drop(session_ov);
+    server_ov.join();
+}
+
+#[test]
+fn transcript_tool_first_pending_permission_cancelled_then_successor_turn_clean() {
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        // Turn 1: tool-first turn emits thought + tool_call + pending permission, then Stop.
+        let p1 = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_thought_chunk",
+                "content": { "type": "text", "text": "PRIVATE_TOOL_PLAN" }
+            }),
+            None,
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-perm-cancel",
+                "title": "Run dangerous shell command",
+                "kind": "execute",
+                "status": "pending",
+                "rawInput": { "cmd": "rm -rf /tmp/fake" }
+            }),
+            None,
+        );
+        s.send_permission_request(
+            json!("perm-cancel-1"),
+            TEST_SESSION_ID,
+            "tc-perm-cancel",
+            standard_permission_options(),
+        );
+
+        let cancel = s.expect_method("session/cancel");
+        assert_eq!(cancel["params"]["sessionId"], TEST_SESSION_ID);
+        let perm_reply = s.read_frame().expect("permission cancelled response");
+        assert_eq!(perm_reply["id"], "perm-cancel-1");
+        assert_eq!(perm_reply["result"]["outcome"]["outcome"], "cancelled");
+
+        s.send_result(&p1["id"], json!({ "stopReason": "cancelled" }));
+
+        // Queued successor Turn 2: clean visible reply.
+        let p2 = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "msg-turn2-clean",
+                "content": { "type": "text", "text": "Here is the safe explanation." }
+            }),
+            None,
+        );
+        s.send_result(&p2["id"], json!({ "stopReason": "end_turn" }));
+        assert!(s.read_frame().is_none());
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let binding = session.binding().clone();
+
+    let h1 = session
+        .start_turn(
+            TurnRequest::new(&binding, "req-tool-stop-1").unwrap(),
+            "run dangerous command",
+        )
+        .unwrap();
+    let _perm = session
+        .wait_for_pending_permission(TIMEOUT)
+        .expect("pending permission");
+    let target = session
+        .active_interrupt_target()
+        .expect("confirmed pre-TTFT interrupt target");
+    assert_eq!(
+        target,
+        ActiveInterruptTarget::InFlightRequestId("req-tool-stop-1".to_owned())
+    );
+    assert_eq!(
+        session.interrupt_target(&binding, &target, TIMEOUT),
+        TurnDeliveryOutcome::Accepted { turn_id: None }
+    );
+    assert!(session.wait_for_turn(&h1, TIMEOUT).is_accepted());
+
+    let after_cancel = session.transcript_snapshot();
+    assert_eq!(after_cancel.entries.len(), 1);
+    assert_eq!(
+        after_cancel.entries[0].role,
+        InteractiveTranscriptRole::User
+    );
+    assert_eq!(after_cancel.entries[0].content, "run dangerous command");
+    let cancel_json = serde_json::to_string(&after_cancel).unwrap();
+    assert!(!cancel_json.contains("PRIVATE_TOOL_PLAN"));
+    assert!(!cancel_json.contains("tc-perm-cancel"));
+    assert!(!cancel_json.contains("rm -rf"));
+
+    // Queued successor Turn 2.
+    assert_eq!(
+        session.deliver(
+            TurnRequest::new(&binding, "req-tool-stop-2").unwrap(),
+            "explain safely instead",
+            TIMEOUT,
+        ),
+        TurnDeliveryOutcome::Accepted {
+            turn_id: Some("msg-turn2-clean".to_owned()),
+        }
+    );
+
+    let after_t2 = session.transcript_snapshot();
+    assert_eq!(after_t2.entries.len(), 3);
+    assert_eq!(after_t2.entries[1].role, InteractiveTranscriptRole::User);
+    assert_eq!(after_t2.entries[1].content, "explain safely instead");
+    assert_eq!(
+        after_t2.entries[2].role,
+        InteractiveTranscriptRole::Assistant
+    );
+    assert_eq!(after_t2.entries[2].content, "Here is the safe explanation.");
+    assert!(!after_t2.entries[2].streaming);
+
+    drop(session);
+    server.join();
+}
+
+#[test]
+fn transcript_zero_byte_write_failure_and_pre_exec_error_rollback_leave_zero_phantom_entries() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::channel;
+
+    // Subcase A: Zero-byte write failure (`!partial_bytes_written`) drops uncommitted slot cleanly.
+    struct FailOnceOnPromptZeroBytes {
+        inner: Box<dyn std::io::Write + Send>,
+        fail_next_prompt: Arc<AtomicBool>,
+    }
+    impl std::io::Write for FailOnceOnPromptZeroBytes {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if String::from_utf8_lossy(buf).contains("\"session/prompt\"")
+                && self.fail_next_prompt.swap(false, Ordering::AcqRel)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "simulated zero-byte write failure",
+                ));
+            }
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    let fail_once = Arc::new(AtomicBool::new(true));
+    let (flush_entered_tx, flush_entered_rx) = channel();
+    let (flush_release_tx, flush_release_rx) = channel();
+
+    let (mut transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        // Prompt 1 (Subcase B): pre-exec JSON-RPC error after flush -> must drop committed local
+        // User slot cleanly.
+        let p1 = s.expect_method("session/prompt");
+        assert_eq!(p1["params"]["prompt"][0]["text"], "rejected after flush");
+        s.send_error(
+            &p1["id"],
+            ERR_INVALID_PARAMS,
+            "pre-execution invalid params",
+        );
+
+        // Prompt 2 (Subcase C): pre-exec JSON-RPC error racing BEFORE flush() returns!
+        let p2 = s.expect_method("session/prompt");
+        assert_eq!(p2["params"]["prompt"][0]["text"], "rejected before flush");
+        s.send_error(
+            &p2["id"],
+            ERR_SESSION_NOT_FOUND,
+            "pre-execution error before flush returns",
+        );
+
+        // Prompt 3: healthy turn succeeds cleanly with zero prior phantoms.
+        let p3 = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "msg-healthy",
+                "content": { "type": "text", "text": "healthy reply" }
+            }),
+            None,
+        );
+        s.send_result(&p3["id"], json!({ "stopReason": "end_turn" }));
+        assert!(s.read_frame().is_none());
+    });
+
+    struct PauseSecondSentPromptFlush {
+        inner: Box<dyn std::io::Write + Send>,
+        sent_prompts: usize,
+        saw_second_newline: bool,
+        flush_entered_tx: Option<std::sync::mpsc::Sender<()>>,
+        flush_release_rx: Option<std::sync::mpsc::Receiver<()>>,
+    }
+    impl std::io::Write for PauseSecondSentPromptFlush {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let n = self.inner.write(buf)?;
+            if String::from_utf8_lossy(&buf[..n]).contains("\"session/prompt\"") {
+                self.sent_prompts += 1;
+            }
+            if self.sent_prompts == 2 && buf[..n].contains(&b'\n') {
+                self.saw_second_newline = true;
+            }
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.saw_second_newline
+                && let Some(tx) = self.flush_entered_tx.take()
+            {
+                tx.send(()).unwrap();
+                if let Some(rx) = self.flush_release_rx.take() {
+                    rx.recv_timeout(TIMEOUT).unwrap();
+                }
+            }
+            self.inner.flush()
+        }
+    }
+
+    let inner_writer = Box::new(PauseSecondSentPromptFlush {
+        inner: transport.writer,
+        sent_prompts: 0,
+        saw_second_newline: false,
+        flush_entered_tx: Some(flush_entered_tx),
+        flush_release_rx: Some(flush_release_rx),
+    });
+    transport.writer = Box::new(FailOnceOnPromptZeroBytes {
+        inner: inner_writer,
+        fail_next_prompt: Arc::clone(&fail_once),
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let binding = session.binding().clone();
+
+    // Subcase A: zero-byte write failure -> Rejected, zero phantom entry, revision stays 0.
+    let err_zero = session.start_turn(
+        TurnRequest::new(&binding, "req-zero-byte").unwrap(),
+        "phantom zero byte",
+    );
+    assert!(matches!(
+        err_zero,
+        Err(TurnDeliveryOutcome::Rejected { .. })
+    ));
+    let snap_a = session.transcript_snapshot();
+    assert!(snap_a.entries.is_empty());
+    assert_eq!(snap_a.revision, 0);
+    assert!(!snap_a.truncated);
+
+    // Subcase B: pre-execution JSON-RPC error after flush -> Rejected, zero phantom entry.
+    let res_b = session.deliver(
+        TurnRequest::new(&binding, "req-preexec-after").unwrap(),
+        "rejected after flush",
+        TIMEOUT,
+    );
+    assert!(res_b.is_rejected(), "expected Rejected, got {res_b:?}");
+    let snap_b = session.transcript_snapshot();
+    assert!(
+        snap_b.entries.is_empty(),
+        "pre-exec error must drop local User slot: {snap_b:?}"
+    );
+
+    // Subcase C: pre-execution JSON-RPC error arriving BEFORE flush() returns -> still zero
+    // phantom entry even after start_turn finishes flush!
+    let h_c = thread::scope(|scope| {
+        let starting = scope.spawn(|| {
+            session.start_turn(
+                TurnRequest::new(&binding, "req-preexec-before").unwrap(),
+                "rejected before flush",
+            )
+        });
+        flush_entered_rx.recv_timeout(TIMEOUT).unwrap();
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        loop {
+            {
+                let guard = session.conn.state.0.lock().unwrap();
+                if guard.completed_prompts.len() >= 2 {
+                    break;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        flush_release_tx.send(()).unwrap();
+        starting.join().unwrap().unwrap()
+    });
+    assert!(session.wait_for_turn(&h_c, TIMEOUT).is_rejected());
+    let snap_c = session.transcript_snapshot();
+    assert!(
+        snap_c.entries.is_empty(),
+        "pre-exec error before flush must not resurrect phantom User slot: {snap_c:?}"
+    );
+
+    // Follow-up healthy turn appears cleanly with only its 2 entries.
+    assert!(
+        session
+            .deliver(
+                TurnRequest::new(&binding, "req-healthy-after-rollbacks").unwrap(),
+                "real question",
+                TIMEOUT,
+            )
+            .is_accepted()
+    );
+    let snap_final = session.transcript_snapshot();
+    assert_eq!(snap_final.entries.len(), 2);
+    assert_eq!(snap_final.entries[0].content, "real question");
+    assert_eq!(snap_final.entries[1].content, "healthy reply");
+
+    drop(session);
+    server.join();
+}
+
+#[test]
+fn transcript_bounded_retention_entry_count_total_bytes_and_multibyte_utf8_clipping() {
+    // Case 1: Entry-count FIFO eviction (`max_entries = 2`).
+    let (mut t_count, s_count) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        for idx in 1..=2 {
+            let p = s.expect_method("session/prompt");
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": format!("m-{idx}"),
+                    "content": { "type": "text", "text": format!("reply-{idx}") }
+                }),
+                None,
+            );
+            s.send_result(&p["id"], json!({ "stopReason": "end_turn" }));
+        }
+        assert!(s.read_frame().is_none());
+    });
+    t_count.set_transcript_limits_for_test(2, 1024, 64 * 1024);
+    let sess_count =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), t_count, None, TIMEOUT)
+            .unwrap();
+    let b_count = sess_count.binding().clone();
+    assert!(
+        sess_count
+            .deliver(
+                TurnRequest::new(&b_count, "req-c1").unwrap(),
+                "prompt-1",
+                TIMEOUT,
+            )
+            .is_accepted()
+    );
+    assert!(!sess_count.transcript_snapshot().truncated);
+    assert!(
+        sess_count
+            .deliver(
+                TurnRequest::new(&b_count, "req-c2").unwrap(),
+                "prompt-2",
+                TIMEOUT,
+            )
+            .is_accepted()
+    );
+    let snap_count = sess_count.transcript_snapshot();
+    assert!(snap_count.truncated);
+    assert_eq!(snap_count.entries.len(), 2);
+    assert_eq!(snap_count.entries[0].content, "prompt-2");
+    assert_eq!(snap_count.entries[1].content, "reply-2");
+    drop(sess_count);
+    s_count.join();
+
+    // Case 2: Total-bytes FIFO eviction (`max_total_bytes = 20`).
+    let (mut t_bytes, s_bytes) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        for idx in 1..=2 {
+            let p = s.expect_method("session/prompt");
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": format!("mb-{idx}"),
+                    "content": { "type": "text", "text": format!("123456789{idx}") }
+                }),
+                None,
+            );
+            s.send_result(&p["id"], json!({ "stopReason": "end_turn" }));
+        }
+        assert!(s.read_frame().is_none());
+    });
+    t_bytes.set_transcript_limits_for_test(16, 64, 20);
+    let sess_bytes =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), t_bytes, None, TIMEOUT)
+            .unwrap();
+    let b_bytes = sess_bytes.binding().clone();
+    assert!(
+        sess_bytes
+            .deliver(
+                TurnRequest::new(&b_bytes, "req-b1").unwrap(),
+                "aaaaaaaaaa", // 10 bytes
+                TIMEOUT,
+            )
+            .is_accepted()
+    );
+    assert!(!sess_bytes.transcript_snapshot().truncated);
+    assert!(
+        sess_bytes
+            .deliver(
+                TurnRequest::new(&b_bytes, "req-b2").unwrap(),
+                "bbbbbbbbbb", // 10 bytes -> pushes total to 30, then 40 -> FIFO evicts oldest!
+                TIMEOUT,
+            )
+            .is_accepted()
+    );
+    let snap_bytes = sess_bytes.transcript_snapshot();
+    assert!(snap_bytes.truncated);
+    let total_len: usize = snap_bytes.entries.iter().map(|e| e.content.len()).sum();
+    assert!(total_len <= 20);
+    assert_eq!(snap_bytes.entries.len(), 2);
+    assert_eq!(snap_bytes.entries[0].content, "bbbbbbbbbb");
+    assert_eq!(snap_bytes.entries[1].content, "1234567892");
+    drop(sess_bytes);
+    s_bytes.join();
+
+    // Case 3: Multi-byte UTF-8 entry clipping (`max_entry_bytes = 5`) — zero panics, valid UTF-8,
+    // latches `truncated = true`.
+    let (mut t_utf8, s_utf8) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let p = s.expect_method("session/prompt");
+        // Streaming chunks split across a 4-byte emoji ('🦀' = 4 bytes) past the 5-byte cap.
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "m-utf8",
+                "content": { "type": "text", "text": "ab" }
+            }),
+            None,
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "m-utf8",
+                "content": { "type": "text", "text": "🦀!" }
+            }),
+            None,
+        );
+        s.send_result(&p["id"], json!({ "stopReason": "end_turn" }));
+        assert!(s.read_frame().is_none());
+    });
+    t_utf8.set_transcript_limits_for_test(16, 5, 1024);
+    let sess_utf8 =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), t_utf8, None, TIMEOUT)
+            .unwrap();
+    let b_utf8 = sess_utf8.binding().clone();
+    assert!(
+        sess_utf8
+            .deliver(
+                TurnRequest::new(&b_utf8, "req-utf8").unwrap(),
+                "hi 🦀!", // 3 + 4 + 1 = 8 bytes -> clipped to "hi " (3 bytes) on char boundary!
+                TIMEOUT,
+            )
+            .is_accepted()
+    );
+    let snap_utf8 = sess_utf8.transcript_snapshot();
+    assert!(snap_utf8.truncated);
+    assert_eq!(snap_utf8.entries.len(), 2);
+    assert_eq!(snap_utf8.entries[0].content, "hi ");
+    assert_eq!(snap_utf8.entries[1].content, "ab");
+    drop(sess_utf8);
+    s_utf8.join();
+}
+
+#[test]
+fn transcript_honest_partial_on_resume_and_unavailable_on_fence_error_closed_and_unbound() {
+    // 1. Unbound `SessionState` -> Unavailable("source_not_available") with `binding == None`.
+    let unbound = crate::session::SessionState::new_for_test().transcript_snapshot(false, true);
+    assert_eq!(
+        unbound.availability,
+        InteractiveTranscriptAvailability::Unavailable
+    );
+    assert_eq!(
+        unbound.unavailable_reason.as_deref(),
+        Some("source_not_available")
+    );
+    assert_eq!(unbound.binding, None);
+    assert!(unbound.entries.is_empty());
+
+    // 2. Non-replaying `AcpResumeMode::Resume` -> honest `Partial` initially AND after new turns!
+    let (t_resume, s_resume) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        let res = s.expect_method("session/resume");
+        assert_eq!(res["params"]["sessionId"], TEST_SESSION_ID);
+        s.send_result(
+            &res["id"],
+            json!({
+                "sessionId": TEST_SESSION_ID,
+                "configOptions": carbon_config_options(),
+            }),
+        );
+        let p = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "post-resume-m1",
+                "content": { "type": "text", "text": "post-resume reply" }
+            }),
+            None,
+        );
+        s.send_result(&p["id"], json!({ "stopReason": "end_turn" }));
+        let close = s.expect_method("session/close");
+        s.send_result(&close["id"], json!({}));
+        assert!(s.read_frame().is_none());
+    });
+    let resume_req = AttachOrResumeRequest::new(bound_binding(TEST_SESSION_ID), TEST_SESSION_ID);
+    let resumed = AcpSession::resume_with_transport(
+        launch_cfg(),
+        &resume_req,
+        AcpResumeMode::Resume,
+        t_resume,
+        None,
+        TIMEOUT,
+    )
+    .unwrap();
+    let b_resumed = resumed.binding().clone();
+    let init_partial = resumed.transcript_snapshot();
+    assert_eq!(
+        init_partial.availability,
+        InteractiveTranscriptAvailability::Partial
+    );
+    assert_eq!(init_partial.binding.as_ref(), Some(&b_resumed));
+    assert!(init_partial.entries.is_empty());
+
+    assert!(
+        resumed
+            .deliver(
+                TurnRequest::new(&b_resumed, "req-post-resume").unwrap(),
+                "continue",
+                TIMEOUT,
+            )
+            .is_accepted()
+    );
+    let after_resume_turn = resumed.transcript_snapshot();
+    assert_eq!(
+        after_resume_turn.availability,
+        InteractiveTranscriptAvailability::Partial
+    );
+    assert_eq!(after_resume_turn.entries.len(), 2);
+    assert_eq!(after_resume_turn.entries[0].content, "continue");
+    assert_eq!(after_resume_turn.entries[1].content, "post-resume reply");
+
+    // 3. Closed session -> honest `Unavailable("source_not_available")` with binding.
+    resumed.close_session(TIMEOUT).unwrap();
+    let after_close = resumed.transcript_snapshot();
+    assert_eq!(
+        after_close.availability,
+        InteractiveTranscriptAvailability::Unavailable
+    );
+    assert_eq!(
+        after_close.unavailable_reason.as_deref(),
+        Some("source_not_available")
+    );
+    assert_eq!(after_close.binding.as_ref(), Some(&b_resumed));
+    assert!(after_close.entries.is_empty());
+    drop(resumed);
+    s_resume.join();
+
+    // 4. `protocol_integrity_fence` -> honest `Unavailable("protocol_integrity_fenced")`.
+    let (send_corrupt_tx, send_corrupt_rx) = std::sync::mpsc::channel();
+    let (corrupt_done_tx, corrupt_done_rx) = std::sync::mpsc::channel();
+    let (mut t_fence, s_fence) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        send_corrupt_rx.recv_timeout(TIMEOUT).unwrap();
+        // Send corrupt `session/update` (missing `sessionUpdate` field) on the bound session.
+        s.send_json(&json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": TEST_SESSION_ID,
+                "update": { "broken": true }
+            }
+        }));
+        assert!(s.read_frame().is_none());
+    });
+    t_fence.notify_after_handled_frames(3, corrupt_done_tx);
+    let sess_fence =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), t_fence, None, TIMEOUT)
+            .unwrap();
+    send_corrupt_tx.send(()).unwrap();
+    corrupt_done_rx.recv_timeout(TIMEOUT).unwrap();
+    let fenced_snap = sess_fence.transcript_snapshot();
+    assert_eq!(
+        fenced_snap.availability,
+        InteractiveTranscriptAvailability::Unavailable
+    );
+    assert_eq!(
+        fenced_snap.unavailable_reason.as_deref(),
+        Some("protocol_integrity_fenced")
+    );
+    assert_eq!(fenced_snap.binding.as_ref(), Some(sess_fence.binding()));
+    assert!(fenced_snap.entries.is_empty());
+    drop(sess_fence);
+    s_fence.join();
+
+    // 5. Transport/frame error (`reader_closed && reader_error.is_some()`) ->
+    //    honest `Unavailable("unstable_or_unreadable")`.
+    let (send_bad_frame_tx, send_bad_frame_rx) = std::sync::mpsc::channel();
+    let (t_err, s_err) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        send_bad_frame_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_raw("not-valid-json-at-all");
+        assert!(s.read_frame().is_none());
+    });
+    let sess_err =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), t_err, None, TIMEOUT)
+            .unwrap();
+    send_bad_frame_tx.send(()).unwrap();
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    let err_snap = loop {
+        let snap = sess_err.transcript_snapshot();
+        if snap.availability == InteractiveTranscriptAvailability::Unavailable {
+            break snap;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert_eq!(
+        err_snap.unavailable_reason.as_deref(),
+        Some("unstable_or_unreadable")
+    );
+    assert_eq!(err_snap.binding.as_ref(), Some(sess_err.binding()));
+    assert!(err_snap.entries.is_empty());
+    drop(sess_err);
+    s_err.join();
+
+    // 6. Clean EOF / exited session -> honest `Unavailable("source_not_available")`.
+    let (send_eof_tx, send_eof_rx) = std::sync::mpsc::channel();
+    let (t_eof, s_eof) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        send_eof_rx.recv_timeout(TIMEOUT).unwrap();
+        s.close_stdout();
+    });
+    let sess_eof =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), t_eof, None, TIMEOUT)
+            .unwrap();
+    send_eof_tx.send(()).unwrap();
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    let eof_snap = loop {
+        let snap = sess_eof.transcript_snapshot();
+        if snap.availability == InteractiveTranscriptAvailability::Unavailable {
+            break snap;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert_eq!(
+        eof_snap.unavailable_reason.as_deref(),
+        Some("source_not_available")
+    );
+    assert_eq!(eof_snap.binding.as_ref(), Some(sess_eof.binding()));
+    drop(sess_eof);
+    s_eof.join();
+}
+
+#[test]
+fn transcript_visible_assistant_text_never_clears_outcome_unknown_or_s5_permission_fence() {
+    // Subcase A: Visible assistant reply before unconfirmed EOF NEVER clears OutcomeUnknown.
+    let (t_eof, s_eof) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        let _p = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "msg-before-eof",
+                "content": { "type": "text", "text": "Looks totally complete!" }
+            }),
+            None,
+        );
+        // Close stdout without sending `session/prompt` result!
+        s.close_stdout();
+    });
+    let sess_eof =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), t_eof, None, TIMEOUT)
+            .unwrap();
+    let b_eof = sess_eof.binding().clone();
+    let outcome_eof = sess_eof.deliver(
+        TurnRequest::new(&b_eof, "req-eof-proof").unwrap(),
+        "say complete",
+        TIMEOUT,
+    );
+    assert!(
+        outcome_eof.is_outcome_unknown(),
+        "visible text must NEVER clear OutcomeUnknown on EOF: {outcome_eof:?}"
+    );
+    drop(sess_eof);
+    s_eof.join();
+
+    // Subcase B: Visible assistant reply before pre-exec error code NEVER clears unconfirmed
+    // delivery fence, even while transcript honestly displays the visible text!
+    let (t_fence, s_fence) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        let p = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "msg-before-err",
+                "content": { "type": "text", "text": "Visible answer before error" }
+            }),
+            None,
+        );
+        s.send_error(&p["id"], ERR_INVALID_PARAMS, "late invalid params");
+        assert!(s.read_frame().is_none());
+    });
+    let sess_fence =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), t_fence, None, TIMEOUT)
+            .unwrap();
+    let b_fence = sess_fence.binding().clone();
+    let outcome_fence = sess_fence.deliver(
+        TurnRequest::new(&b_fence, "req-fence-proof").unwrap(),
+        "trigger error after text",
+        TIMEOUT,
+    );
+    assert!(
+        outcome_fence.is_outcome_unknown(),
+        "visible text must NEVER turn post-evidence error into Accepted/Rejected: {outcome_fence:?}"
+    );
+    assert_eq!(
+        sess_fence.observe(&b_fence, TIMEOUT),
+        Ok(AdapterReadiness::Busy),
+        "unconfirmed fence must remain Busy"
+    );
+    let snap = sess_fence.transcript_snapshot();
+    assert_eq!(
+        snap.availability,
+        InteractiveTranscriptAvailability::Available
+    );
+    assert_eq!(snap.entries.len(), 2);
+    assert_eq!(snap.entries[1].content, "Visible answer before error");
+    assert!(!snap.entries[1].streaming);
+    // Fence must still block follow-up prompts locally.
+    assert!(
+        sess_fence
+            .start_turn(
+                TurnRequest::new(&b_fence, "req-blocked-by-fence").unwrap(),
+                "blocked",
+            )
+            .is_err()
+    );
+    let rec = s_fence.recorder.clone();
+    drop(sess_fence);
+    s_fence.join();
+    assert_eq!(rec.prompt_count(), 1);
+
+    // Subcase C: Visible assistant text during an S5 pre-publication cancel fence NEVER clears
+    // the S5 permission uncertainty fence.
+    use crate::session::test_hooks::arm_before_publish_io_epoch_gate;
+    let (cancel_sent_tx, cancel_sent_rx) = std::sync::mpsc::channel();
+    let (t_s5, s_s5) = spawn_fake_server(move |s| {
+        s.disable_permission_publish_sync();
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        let p = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "msg-s5-visible",
+                "content": { "type": "text", "text": "Running tool now..." }
+            }),
+            None,
+        );
+        s.send_permission_request(
+            json!("perm-s5-1"),
+            TEST_SESSION_ID,
+            "tc-s5-1",
+            standard_permission_options(),
+        );
+        let _perm_resp = s.read_frame().expect("permission response");
+        // Emit visible text + Cancelled while WriterLease is paused strictly before `io_epoch`
+        // publication cut `P` (WERP schedule -> latches S5 uncertain permission fence).
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "msg-s5-visible",
+                "content": { "type": "text", "text": " done!" }
+            }),
+            None,
+        );
+        s.send_result(&p["id"], json!({ "stopReason": "cancelled" }));
+        cancel_sent_tx.send(()).unwrap();
+        assert!(s.read_frame().is_none());
+    });
+    let sess_s5 =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), t_s5, None, TIMEOUT)
+            .unwrap();
+    let b_s5 = sess_s5.binding().clone();
+    let h_s5 = sess_s5
+        .start_turn(
+            TurnRequest::new(&b_s5, "req-s5-proof").unwrap(),
+            "run s5 tool",
+        )
+        .unwrap();
+    let perm_req = sess_s5
+        .wait_for_pending_permission(TIMEOUT)
+        .expect("pending s5 permission");
+    let perm_resp = PendingPermission::new(perm_req.clone())
+        .unwrap()
+        .decide(&perm_req, PermissionDecision::AllowOnce)
+        .unwrap();
+
+    let pub_gate = arm_before_publish_io_epoch_gate(sess_s5.conn.conn_id);
+    let resp_outcome = thread::scope(|scope| {
+        let responding = scope.spawn(|| sess_s5.respond(perm_resp, TIMEOUT));
+        assert!(pub_gate.wait_until_paused(TIMEOUT));
+        cancel_sent_rx.recv_timeout(TIMEOUT).unwrap();
+        pub_gate.release();
+        responding.join().unwrap()
+    });
+    assert!(
+        resp_outcome.is_outcome_unknown(),
+        "S5 pre-publication cancel must return OutcomeUnknown despite visible assistant text: {resp_outcome:?}"
+    );
+    assert!(sess_s5.wait_for_turn(&h_s5, TIMEOUT).is_accepted());
+    assert_eq!(
+        sess_s5.observe(&b_s5, TIMEOUT),
+        Ok(AdapterReadiness::Busy),
+        "S5 uncertainty fence must stay Busy despite visible assistant text"
+    );
+    assert!(
+        sess_s5
+            .start_turn(
+                TurnRequest::new(&b_s5, "req-s5-blocked").unwrap(),
+                "blocked by s5",
+            )
+            .is_err()
+    );
+    // Transcript still accurately reflects the visible assistant text without clearing the fence.
+    let s5_snap = sess_s5.transcript_snapshot();
+    assert_eq!(s5_snap.entries.len(), 2);
+    assert_eq!(s5_snap.entries[1].content, "Running tool now... done!");
+    assert!(!s5_snap.entries[1].streaming);
+
+    drop(sess_s5);
+    s_s5.join();
+}
+
+#[test]
+fn jarvis_783_timeout_then_untagged_echo() {
+    let (go_tx, go_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let (mut t, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let p = s.expect_method("session/prompt");
+        go_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"the question"}}),
+            None,
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"the answer"}}),
+            None,
+        );
+        s.send_result(&p["id"], json!({"stopReason":"end_turn"}));
+        assert!(s.read_frame().is_none());
+    });
+    t.notify_after_handled_frames(5, done_tx);
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), t, None, TIMEOUT).unwrap();
+    let h = session
+        .start_turn(
+            TurnRequest::new(session.binding(), "req-late").unwrap(),
+            "the question",
+        )
+        .unwrap();
+    assert!(
+        session
+            .wait_for_turn(&h, Duration::ZERO)
+            .is_outcome_unknown()
+    );
+    go_tx.send(()).unwrap();
+    done_rx.recv_timeout(TIMEOUT).unwrap();
+    let snap = session.transcript_snapshot();
+    let readiness = session.observe(session.binding(), TIMEOUT);
+    drop(session);
+    server.join();
+    assert_eq!(readiness, Ok(AdapterReadiness::Busy));
+    assert_eq!(
+        snap.entries
+            .iter()
+            .map(|e| e.content.as_str())
+            .collect::<Vec<_>>(),
+        ["the question", "the answer"]
+    );
+}
+
+#[test]
+fn jarvis_783_unattributed_old_user_on_cap() {
+    use crate::session::test_hooks::arm_reader_before_wait_readable_gate;
+    use std::sync::mpsc::channel;
+    let (send_warmup_tx, send_warmup_rx) = channel();
+    let (send_backlog_tx, send_backlog_rx) = channel();
+    let (backlog_sent_tx, backlog_sent_rx) = channel();
+    let (handled_tx, handled_rx) = channel();
+    let (finish_tx, finish_rx) = channel();
+
+    let (mut transport_ov, server_ov) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        send_warmup_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({ "sessionUpdate": "usage_update", "used": 1, "size": 1000 }),
+            None,
+        );
+
+        send_backlog_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({ "sessionUpdate": "usage_update", "used": 1234, "size": 1000000 }),
+            None,
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "user_message_chunk",
+                "messageId": "OVERFLOW-CHUNK",
+                "content": { "type": "text", "text": "beyond drain cap" }
+            }),
+            None,
+        );
+        backlog_sent_tx.send(()).unwrap();
+
+        let p = s.expect_method("session/prompt");
+        finish_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_result(&p["id"], json!({ "stopReason": "end_turn" }));
+        assert!(s.read_frame().is_none());
+    });
+    transport_ov.set_epoch_limits_for_test(64, 4096);
+    transport_ov.notify_after_handled_frames(5, handled_tx);
+
+    let session_ov = AcpSession::launch_with_transport(
+        launch_cfg(),
+        binding_seed(),
+        transport_ov,
+        None,
+        TIMEOUT,
+    )
+    .unwrap();
+    let binding_ov = session_ov.binding().clone();
+    let wait_gate = arm_reader_before_wait_readable_gate(session_ov.conn.conn_id, 3);
+    send_warmup_tx.send(()).unwrap();
+    assert!(wait_gate.wait_until_paused(TIMEOUT));
+
+    send_backlog_tx.send(()).unwrap();
+    backlog_sent_rx.recv_timeout(TIMEOUT).unwrap();
+
+    let h = session_ov
+        .start_turn(
+            TurnRequest::new(&binding_ov, "req-ov-partial").unwrap(),
+            "overflow prompt",
+        )
+        .unwrap();
+    wait_gate.release();
+    handled_rx.recv_timeout(TIMEOUT).unwrap();
+
+    let snap_ov = session_ov.transcript_snapshot();
+    assert_eq!(
+        snap_ov.availability,
+        InteractiveTranscriptAvailability::Partial,
+        "overflowed pre-LF drain cap must honestly report Partial availability"
+    );
+
+    finish_tx.send(()).unwrap();
+    assert!(session_ov.wait_for_turn(&h, TIMEOUT).is_accepted());
+    drop(session_ov);
+    server_ov.join();
+    assert!(
+        snap_ov
+            .entries
+            .iter()
+            .any(|e| e.content == "overflow prompt"),
+        "{:?}",
+        snap_ov
+    );
+    assert!(
+        !snap_ov
+            .entries
+            .iter()
+            .any(|e| e.content == "beyond drain cap"
+                && e.client_request_id.as_deref() == Some("req-ov-partial"))
+    );
+}
+
+#[test]
+fn jarvis_783r_unattributed_old_user_on_cap_and_timeout() {
+    use crate::session::test_hooks::arm_reader_before_wait_readable_gate;
+    use std::sync::mpsc::channel;
+    let (send_warmup_tx, send_warmup_rx) = channel();
+    let (send_backlog_tx, send_backlog_rx) = channel();
+    let (backlog_sent_tx, backlog_sent_rx) = channel();
+    let (handled_tx, handled_rx) = channel();
+    let (finish_tx, finish_rx) = channel();
+
+    let (mut transport_ov, server_ov) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        send_warmup_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({ "sessionUpdate": "usage_update", "used": 1, "size": 1000 }),
+            None,
+        );
+
+        send_backlog_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({ "sessionUpdate": "usage_update", "used": 1234, "size": 1000000 }),
+            None,
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "user_message_chunk",
+                "messageId": "OVERFLOW-CHUNK",
+                "content": { "type": "text", "text": "overflow" }
+            }),
+            None,
+        );
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "user_message_chunk",
+                "messageId": "OVERFLOW-CHUNK",
+                "content": { "type": "text", "text": "-old" }
+            }),
+            None,
+        );
+        backlog_sent_tx.send(()).unwrap();
+
+        let p = s.expect_method("session/prompt");
+        finish_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_result(&p["id"], json!({ "stopReason": "end_turn" }));
+        assert!(s.read_frame().is_none());
+    });
+    transport_ov.set_epoch_limits_for_test(64, 4096);
+    transport_ov.notify_after_handled_frames(7, handled_tx);
+
+    let session_ov = AcpSession::launch_with_transport(
+        launch_cfg(),
+        binding_seed(),
+        transport_ov,
+        None,
+        TIMEOUT,
+    )
+    .unwrap();
+    let binding_ov = session_ov.binding().clone();
+    let wait_gate = arm_reader_before_wait_readable_gate(session_ov.conn.conn_id, 3);
+    send_warmup_tx.send(()).unwrap();
+    assert!(wait_gate.wait_until_paused(TIMEOUT));
+
+    send_backlog_tx.send(()).unwrap();
+    backlog_sent_rx.recv_timeout(TIMEOUT).unwrap();
+
+    let h = session_ov
+        .start_turn(
+            TurnRequest::new(&binding_ov, "req-ov-partial").unwrap(),
+            "overflow prompt",
+        )
+        .unwrap();
+    assert!(
+        session_ov
+            .wait_for_turn(&h, Duration::ZERO)
+            .is_outcome_unknown()
+    );
+    wait_gate.release();
+    finish_tx.send(()).unwrap();
+    handled_rx.recv_timeout(TIMEOUT).unwrap();
+
+    let snap_ov = session_ov.transcript_snapshot();
+    drop(session_ov);
+    server_ov.join();
+    assert!(
+        snap_ov
+            .entries
+            .iter()
+            .any(|e| e.content == "overflow prompt"
+                && e.client_request_id.as_deref() == Some("req-ov-partial")
+                && e.message_id.as_deref() != Some("OVERFLOW-CHUNK")),
+        "{snap_ov:?}"
+    );
+    assert_eq!(
+        snap_ov.availability,
+        InteractiveTranscriptAvailability::Partial
+    );
+}
+
+#[test]
+fn jarvis_783s_pre_b_two_chunks_after_b_timeout() {
+    use crate::session::test_hooks::arm_reader_before_wait_readable_gate;
+    use std::sync::mpsc::channel;
+    let (warm_tx, warm_rx) = channel();
+    let (send_tx, send_rx) = channel();
+    let (sent_tx, sent_rx) = channel();
+    let (handled_tx, handled_rx) = channel();
+    let (finish_tx, finish_rx) = channel();
+    let (mut transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let a = s.expect_method("session/prompt");
+        s.send_result(&a["id"], json!({"stopReason":"end_turn"}));
+        warm_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({"sessionUpdate":"usage_update","used":1,"size":1000}),
+            None,
+        );
+        send_rx.recv_timeout(TIMEOUT).unwrap();
+        for part in ["hel", "p"] {
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({"sessionUpdate":"user_message_chunk","messageId":"U",
+                "content":{"type":"text","text":part}}),
+                None,
+            );
+        }
+        sent_tx.send(()).unwrap();
+        let b = s.expect_method("session/prompt");
+        finish_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_result(&b["id"], json!({"stopReason":"end_turn"}));
+        assert!(s.read_frame().is_none());
+    });
+    transport.notify_after_handled_frames(7, handled_tx);
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let binding = session.binding().clone();
+    let a = session
+        .start_turn(TurnRequest::new(&binding, "A").unwrap(), "hello")
+        .unwrap();
+    assert!(session.wait_for_turn(&a, TIMEOUT).is_accepted());
+    assert_eq!(session.transcript_snapshot().entries[0].content, "hello");
+    let gate = arm_reader_before_wait_readable_gate(session.conn.conn_id, 4);
+    warm_tx.send(()).unwrap();
+    assert!(gate.wait_until_paused(TIMEOUT));
+    send_tx.send(()).unwrap();
+    sent_rx.recv_timeout(TIMEOUT).unwrap();
+    let b = session
+        .start_turn(TurnRequest::new(&binding, "B").unwrap(), "next")
+        .unwrap();
+    assert!(
+        session
+            .wait_for_turn(&b, Duration::ZERO)
+            .is_outcome_unknown()
+    );
+    gate.release();
+    finish_tx.send(()).unwrap();
+    handled_rx.recv_timeout(TIMEOUT).unwrap();
+    let snap = session.transcript_snapshot();
+    drop(session);
+    server.join();
+    assert_eq!(
+        snap.entries
+            .iter()
+            .find(|e| e.client_request_id.as_deref() == Some("A"))
+            .unwrap()
+            .content,
+        "hello",
+        "{snap:?}"
+    );
+    assert_eq!(
+        snap.entries
+            .iter()
+            .find(|e| e.client_request_id.as_deref() == Some("B"))
+            .unwrap()
+            .content,
+        "next"
+    );
+    assert!(
+        snap.entries
+            .iter()
+            .any(|e| e.content == "help" && e.client_request_id.is_none())
+    );
 }

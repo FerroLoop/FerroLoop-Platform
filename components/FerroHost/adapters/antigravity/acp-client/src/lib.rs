@@ -10,6 +10,7 @@ pub mod error;
 pub mod interactive;
 pub mod process;
 pub mod session;
+pub mod transcript;
 
 #[cfg(test)]
 mod fake_server;
@@ -33,4 +34,7 @@ pub use process::{
 pub use session::{
     ACP_CLIENT_NAME, ACP_CLIENT_VERSION, AcpResumeMode, AcpSession, ActiveTurnHandle,
     ReconcileReplayLoader, StdioReconcileReplayLoader, VENDOR_ID, load_replay_over_transport,
+};
+pub use transcript::{
+    MAX_TRANSCRIPT_ENTRIES, MAX_TRANSCRIPT_ENTRY_BYTES, MAX_TRANSCRIPT_TOTAL_BYTES,
 };

@@ -49,6 +49,10 @@ pub use doctor::{
 };
 pub use error::VendorAdapterError;
 pub use identity::AdapterIdentityBinding;
+pub use interactive::{
+    InteractiveTranscriptAvailability, InteractiveTranscriptEntry, InteractiveTranscriptRole,
+    InteractiveTranscriptSnapshot,
+};
 pub use launch::{
     AttachOrResumeRequest, ConfigEffectiveScope, HostedPermissionFallback, HostedStartupClaim,
     Launch, LaunchPrerequisiteRefusal, LaunchSignInIssue, LaunchSpec, TerminalLaunch,

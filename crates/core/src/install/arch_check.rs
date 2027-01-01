@@ -456,6 +456,7 @@ pub(crate) fn check_config_and_evidence_isolation(
                     | "libc"
                     | "serde"
                     | "serde_json"
+                    | "sha2"
                     | "tempfile"
                     | "thiserror"
             ),
@@ -1561,6 +1562,7 @@ mod tests {
             dep(client_pkg, CONTRACTS_PACKAGE),
             dep(client_pkg, "serde"),
             dep(client_pkg, "serde_json"),
+            dep(client_pkg, "sha2"),
             dep(client_pkg, "thiserror"),
             dep(client_pkg, "libc"),
             dep(proto_pkg, CONTRACTS_PACKAGE),

@@ -515,6 +515,8 @@ pub struct AcpTransport {
     handled_frame_observers: Vec<(usize, std::sync::mpsc::Sender<()>)>,
     #[cfg(test)]
     epoch_limits: Option<(usize, usize)>,
+    #[cfg(test)]
+    transcript_limits: Option<(usize, usize, usize)>,
 }
 
 impl AcpTransport {
@@ -534,6 +536,8 @@ impl AcpTransport {
             handled_frame_observers: Vec::new(),
             #[cfg(test)]
             epoch_limits: None,
+            #[cfg(test)]
+            transcript_limits: None,
         }
     }
 
@@ -556,6 +560,8 @@ impl AcpTransport {
             handled_frame_observers: Vec::new(),
             #[cfg(test)]
             epoch_limits: None,
+            #[cfg(test)]
+            transcript_limits: None,
         }
     }
 
@@ -602,6 +608,21 @@ impl AcpTransport {
     #[cfg(test)]
     pub(crate) fn take_epoch_limits_for_test(&mut self) -> Option<(usize, usize)> {
         self.epoch_limits.take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_transcript_limits_for_test(
+        &mut self,
+        max_entries: usize,
+        max_entry_bytes: usize,
+        max_total_bytes: usize,
+    ) {
+        self.transcript_limits = Some((max_entries, max_entry_bytes, max_total_bytes));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_transcript_limits_for_test(&mut self) -> Option<(usize, usize, usize)> {
+        self.transcript_limits.take()
     }
 
     #[cfg(test)]

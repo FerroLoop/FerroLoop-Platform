@@ -25,8 +25,8 @@ use ferrohost_antigravity_acp_protocol::{
 };
 use ferrohost_contracts::interactive::{
     ActiveInterruptTarget, InteractiveOperation, InteractivePendingPermission,
-    InteractiveUsageSnapshot, PermissionDecision, PermissionRequest, Qualification, TurnRequest,
-    exact_resume_id, require_operation,
+    InteractiveTranscriptSnapshot, InteractiveUsageSnapshot, PermissionDecision, PermissionRequest,
+    Qualification, TurnRequest, exact_resume_id, require_operation,
 };
 use ferrohost_contracts::{AdapterIdentityBinding, AttachOrResumeRequest, TurnDeliveryOutcome};
 use serde_json::Value;
@@ -37,6 +37,9 @@ use crate::process::{
     DEFAULT_SHUTDOWN_GRACE, NonBlockingAcpReader, PIPE_DRAIN_JOIN_GRACE, SupervisedStdioChild,
     ThreadDoneGuard, TryReadStatus, join_thread_bounded, read_acp_frame_line,
 };
+#[cfg(test)]
+use crate::transcript::TranscriptLimits;
+use crate::transcript::{ActivePromptContext, SessionOpenKind, TranscriptBuffer};
 
 /// Canonical FerroHost vendor identifier for Antigravity.
 pub const VENDOR_ID: &str = "antigravity";
@@ -921,6 +924,11 @@ pub(crate) struct SessionState {
     pub(crate) timed_out_prompt_rpcs: HashSet<RpcId>,
     pub(crate) confirmed_prompt_rpc: Option<RpcId>,
     pub(crate) active_prompt_attribution_cut: Option<ActivePromptAttributionCut>,
+    /// Strictly display-only copy of locally timed-out prompt attribution cuts, retained until
+    /// server settlement (`Response` / `ErrorResponse`) or session reset/EOF so unread pre-prompt
+    /// or drain-cap-overflow notifications arriving after `wait_for_turn_until` timeout remain
+    /// quarantined for `TranscriptBuffer` without ever feeding back into tracker/readiness/fences.
+    pub(crate) timed_out_transcript_attribution_cuts: VecDeque<Arc<ActivePromptAttributionCut>>,
     pub(crate) used_prompt_request_ids: HashSet<String>,
     last_prompt_request_id: Option<String>,
     pub(crate) tracked_permissions: Vec<TrackedPermission>,
@@ -951,6 +959,7 @@ pub(crate) struct SessionState {
     last_context_usage: Option<SessionContextUsage>,
     last_turn_usage: Option<AcpTurnUsage>,
     last_streaming_turn_usage: Option<AcpTurnUsage>,
+    pub(crate) transcript: TranscriptBuffer,
     replay_buffer: Option<Vec<AcpSessionUpdate>>,
     replay_error: Option<AcpClientError>,
     pub(crate) reader_closed: bool,
@@ -958,6 +967,11 @@ pub(crate) struct SessionState {
 }
 
 impl SessionState {
+    #[cfg(test)]
+    pub(crate) fn new_for_test() -> Self {
+        Self::new()
+    }
+
     fn new() -> Self {
         Self {
             next_rpc_id: 1,
@@ -984,6 +998,7 @@ impl SessionState {
             timed_out_prompt_rpcs: HashSet::new(),
             confirmed_prompt_rpc: None,
             active_prompt_attribution_cut: None,
+            timed_out_transcript_attribution_cuts: VecDeque::new(),
             used_prompt_request_ids: HashSet::new(),
             last_prompt_request_id: None,
             tracked_permissions: Vec::new(),
@@ -1014,11 +1029,35 @@ impl SessionState {
             last_context_usage: None,
             last_turn_usage: None,
             last_streaming_turn_usage: None,
+            transcript: TranscriptBuffer::default(),
             replay_buffer: None,
             replay_error: None,
             reader_closed: false,
             reader_error: None,
         }
+    }
+
+    pub(crate) fn transcript_snapshot(
+        &self,
+        shutting_down: bool,
+        control_alive: bool,
+    ) -> InteractiveTranscriptSnapshot {
+        let (Some(_tracker), Some(binding)) = (self.tracker.as_ref(), self.binding.clone()) else {
+            return InteractiveTranscriptSnapshot::unavailable("source_not_available");
+        };
+        if self.protocol_integrity_fence {
+            return InteractiveTranscriptSnapshot::unavailable("protocol_integrity_fenced")
+                .with_binding(binding);
+        }
+        if self.reader_closed && self.reader_error.is_some() {
+            return InteractiveTranscriptSnapshot::unavailable("unstable_or_unreadable")
+                .with_binding(binding);
+        }
+        if self.reader_closed || shutting_down || !control_alive {
+            return InteractiveTranscriptSnapshot::unavailable("source_not_available")
+                .with_binding(binding);
+        }
+        self.transcript.snapshot(binding)
     }
 
     fn allocate_config_rpc_seq(&mut self) -> u64 {
@@ -1148,6 +1187,21 @@ impl SessionState {
             self.completed_prompt_order.push_back(rpc_id.clone());
         }
         self.completed_prompts.insert(rpc_id, completion);
+    }
+
+    fn record_timed_out_transcript_attribution_cut(&mut self, cut: ActivePromptAttributionCut) {
+        self.timed_out_transcript_attribution_cuts
+            .retain(|existing| existing.rpc_id != cut.rpc_id);
+        while self.timed_out_transcript_attribution_cuts.len() >= MAX_COMPLETED_PROMPTS {
+            self.timed_out_transcript_attribution_cuts.pop_front();
+        }
+        self.timed_out_transcript_attribution_cuts
+            .push_back(Arc::new(cut));
+    }
+
+    fn clear_timed_out_transcript_attribution_cut(&mut self, rpc_id: &RpcId) {
+        self.timed_out_transcript_attribution_cuts
+            .retain(|cut| cut.rpc_id != *rpc_id);
     }
 
     fn record_rejected_permission_id(&mut self, request_id: &str) {
@@ -1687,7 +1741,28 @@ impl RawConnection {
         #[cfg(test)]
         let mut transport = transport;
         let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
-        let state = Arc::new((Mutex::new(SessionState::new()), Condvar::new()));
+        #[cfg(test)]
+        let handled_frame_observers = transport.take_handled_frame_observers();
+        #[cfg(test)]
+        let test_epoch_limits = transport.take_epoch_limits_for_test();
+        #[cfg(test)]
+        let test_transcript_limits = transport.take_transcript_limits_for_test();
+
+        #[cfg(test)]
+        let mut initial_state = SessionState::new();
+        #[cfg(not(test))]
+        let initial_state = SessionState::new();
+        #[cfg(test)]
+        if let Some((max_entries, max_entry_bytes, max_total_bytes)) = test_transcript_limits {
+            initial_state
+                .transcript
+                .set_limits(TranscriptLimits::with_content_limits(
+                    max_entries,
+                    max_entry_bytes,
+                    max_total_bytes,
+                ));
+        }
+        let state = Arc::new((Mutex::new(initial_state), Condvar::new()));
         let reader_state = Arc::clone(&state);
         let permission_publish_seq = Arc::new(AtomicU64::new(0));
         let reader_publish_seq = Arc::clone(&permission_publish_seq);
@@ -1697,11 +1772,6 @@ impl RawConnection {
         let reader_shutting_down = Arc::clone(&shutting_down);
         let reader_done = Arc::new((Mutex::new(false), Condvar::new()));
         let reader_done_clone = Arc::clone(&reader_done);
-
-        #[cfg(test)]
-        let handled_frame_observers = transport.take_handled_frame_observers();
-        #[cfg(test)]
-        let test_epoch_limits = transport.take_epoch_limits_for_test();
 
         let (reader_kind, writer, control) = transport.into_parts();
         let (epoch_engine, reader_waiter, blocking_reader) = match reader_kind {
@@ -2059,6 +2129,7 @@ impl RawConnection {
         binding: AdapterIdentityBinding,
         session_id: AcpSessionId,
         config: AcpSessionConfig,
+        open_kind: SessionOpenKind,
         replayed: Option<&[AcpSessionUpdate]>,
     ) -> Result<(), AcpClientError> {
         let (lock, cvar) = &*self.state;
@@ -2084,11 +2155,16 @@ impl RawConnection {
         let mut tracker = AcpTurnTracker::new(session_id.clone());
         guard.last_context_usage = None;
         guard.clear_turn_usage();
+        guard.timed_out_transcript_attribution_cuts.clear();
+        guard.transcript.reset_for_open(open_kind);
         if let Some(updates) = replayed {
             tracker.seed_from_replay(updates);
             for update in updates {
                 if update.session_id == *tracker.session_id() {
                     guard.record_replayed_usage_update(&update.kind);
+                    if open_kind == SessionOpenKind::Load {
+                        guard.transcript.project_replayed_update(update);
+                    }
                 }
             }
         }
@@ -2126,7 +2202,8 @@ impl RawConnection {
 
         // Drain any `session/update` notifications that arrived after the open/resume/load
         // response and before `bind_session`, applying them in receive order so
-        // `apply_launch_posture` observes the latest server mode.
+        // `apply_launch_posture` observes the latest server mode and transcript sees every
+        // post-open visible update without duplicating replayed entries.
         let pre_bind = std::mem::take(&mut guard.pre_bind_updates);
         for update in &pre_bind {
             if update.session_id == session_id {
@@ -2135,6 +2212,9 @@ impl RawConnection {
                 }
                 guard.apply_config_update_notification(&update.kind);
                 guard.record_replayed_usage_update(&update.kind);
+                guard
+                    .transcript
+                    .project_live_update(update, None, false, false);
             }
         }
         let pre_bind_corrupt = std::mem::take(&mut guard.pre_bind_corrupt_updates);
@@ -2207,6 +2287,7 @@ impl RawConnection {
             guard.reader_closed = true;
             guard.confirmed_prompt_rpc = None;
             guard.active_prompt_attribution_cut = None;
+            guard.timed_out_transcript_attribution_cuts.clear();
             cvar.notify_all();
         }
         self.shutdown_complete.store(true, Ordering::Release);
@@ -3266,6 +3347,7 @@ fn reader_loop_blocking(
                 guard.reader_closed = true;
                 guard.confirmed_prompt_rpc = None;
                 guard.active_prompt_attribution_cut = None;
+                guard.timed_out_transcript_attribution_cuts.clear();
                 cvar.notify_all();
                 return;
             }
@@ -3286,6 +3368,8 @@ fn mark_reader_closed(lock: &Mutex<SessionState>, cvar: &Condvar, error: Option<
     guard.reader_closed = true;
     guard.confirmed_prompt_rpc = None;
     guard.active_prompt_attribution_cut = None;
+    guard.timed_out_transcript_attribution_cuts.clear();
+    guard.transcript.finish_all_streaming();
     if guard.reader_error.is_none() {
         guard.reader_error = error.clone();
     }
@@ -3677,6 +3761,18 @@ fn is_params_relevant_to_bound_session(state: &SessionState, params: &Value) -> 
     true
 }
 
+fn eval_prompt_attribution_cut(cut: &ActivePromptAttributionCut, prompt_seq: u64) -> (bool, bool) {
+    // Load `cut_seq` with Acquire FIRST; only read `unprovable_receive_order` when `cut_seq > 0`
+    // and `prompt_seq >= cut_seq` (which happens-after `cut_before_prompt_terminator` stored
+    // `unprovable_receive_order` before `cut_seq`).
+    let cut_seq = cut.cut_seq.load(Ordering::Acquire);
+    if cut_seq == 0 || prompt_seq < cut_seq {
+        (true, false)
+    } else {
+        (false, cut.unprovable_receive_order.load(Ordering::Acquire))
+    }
+}
+
 fn handle_incoming_message(
     state: &mut SessionState,
     msg: IncomingMessage,
@@ -3729,6 +3825,10 @@ fn handle_incoming_message(
                         if let Some(tracker) = state.tracker.as_mut() {
                             let _ = tracker.on_prompt_result(&id, prompt_result.clone());
                         }
+                        state.transcript.commit_local_prompt(&id);
+                        state.transcript.finish_streaming_for_prompt(&id);
+                        state.transcript.mark_prompt_server_settled(&id);
+                        state.clear_timed_out_transcript_attribution_cut(&id);
                         if cancelled {
                             state.retain_uncertain_s5_permissions_on_cancel(
                                 &id,
@@ -3761,6 +3861,9 @@ fn handle_incoming_message(
                                 "malformed_prompt_result".to_owned(),
                             );
                         }
+                        state.transcript.finish_streaming_for_prompt(&id);
+                        state.transcript.mark_prompt_server_settled(&id);
+                        state.clear_timed_out_transcript_attribution_cut(&id);
                         state.retire_unanswered_permissions_for_prompt(&id);
                         state.in_flight_permissions.retain(|_, inf| {
                             inf.confirmed || inf.prompt_rpc_id.as_ref() != Some(&id)
@@ -3790,6 +3893,9 @@ fn handle_incoming_message(
                 {
                     state.active_prompt_attribution_cut = None;
                 }
+                state.transcript.finish_streaming_for_prompt(&id);
+                state.transcript.mark_prompt_server_settled(&id);
+                state.clear_timed_out_transcript_attribution_cut(&id);
                 state.record_server_settled_prompt(id.clone(), received_at_publish_seq);
                 match decode_prompt_result(&result) {
                     Ok(prompt_result) => {
@@ -3862,6 +3968,10 @@ fn handle_incoming_message(
                     if let Some(tracker) = state.tracker.as_mut() {
                         let _ = tracker.on_prompt_error(&id);
                     }
+                    state.transcript.drop_rejected_local_prompt(&id);
+                    state.transcript.finish_streaming_for_prompt(&id);
+                    state.transcript.mark_prompt_server_settled(&id);
+                    state.clear_timed_out_transcript_attribution_cut(&id);
                     state.record_completed_prompt(
                         id,
                         PromptCompletion::Rejected {
@@ -3878,6 +3988,9 @@ fn handle_incoming_message(
                             format!("prompt_rpc_error_{}", error.code),
                         );
                     }
+                    state.transcript.finish_streaming_for_prompt(&id);
+                    state.transcript.mark_prompt_server_settled(&id);
+                    state.clear_timed_out_transcript_attribution_cut(&id);
                     state.record_completed_prompt(
                         id,
                         PromptCompletion::OutcomeUnknown {
@@ -3905,6 +4018,9 @@ fn handle_incoming_message(
                 {
                     state.active_prompt_attribution_cut = None;
                 }
+                state.transcript.finish_streaming_for_prompt(&id);
+                state.transcript.mark_prompt_server_settled(&id);
+                state.clear_timed_out_transcript_attribution_cut(&id);
                 state.record_server_settled_prompt(id.clone(), received_at_publish_seq);
                 state.retire_unanswered_permissions_for_prompt(&id);
                 state
@@ -3949,17 +4065,7 @@ fn handle_incoming_message(
                                 .filter(|cut| cut.rpc_id == active.rpc_id)
                         })
                         .map_or((false, false), |cut| {
-                            // Load `cut_seq` with Acquire FIRST; only read
-                            // `unprovable_receive_order` when `cut_seq > 0` and
-                            // `received_at_epoch.prompt_seq >= cut_seq` (which happens-after
-                            // `cut_before_prompt_terminator` stored `unprovable_receive_order`
-                            // before `cut_seq`).
-                            let cut_seq = cut.cut_seq.load(Ordering::Acquire);
-                            if cut_seq == 0 || received_at_epoch.prompt_seq < cut_seq {
-                                (true, false)
-                            } else {
-                                (false, cut.unprovable_receive_order.load(Ordering::Acquire))
-                            }
+                            eval_prompt_attribution_cut(cut, received_at_epoch.prompt_seq)
                         });
                     let allow_untagged_active_attribution =
                         !demonstrably_pre_prompt && !unprovable_prompt_order;
@@ -3988,6 +4094,34 @@ fn handle_incoming_message(
                             allow_untagged_active_attribution,
                         );
                     }
+
+                    // Strictly one-way user-visible transcript projection (never feeds back into
+                    // tracker, evidence, interrupt targets, or S5 permission fences).
+                    let active_ctx =
+                        state
+                            .tracker
+                            .as_ref()
+                            .and_then(|t| t.active_prompt())
+                            .map(|active| ActivePromptContext {
+                                rpc_id: &active.rpc_id,
+                                request_id: active.request_id.as_str(),
+                                observed_turn_id: active.observed_turn_id.as_deref(),
+                            });
+                    let (transcript_demonstrably_pre_prompt, transcript_unprovable_prompt_order) =
+                        if active_ctx.is_some() {
+                            (demonstrably_pre_prompt, unprovable_prompt_order)
+                        } else if let Some(cut) = state.timed_out_transcript_attribution_cuts.back()
+                        {
+                            eval_prompt_attribution_cut(cut, received_at_epoch.prompt_seq)
+                        } else {
+                            (false, false)
+                        };
+                    state.transcript.project_live_update(
+                        &update,
+                        active_ctx,
+                        transcript_demonstrably_pre_prompt,
+                        transcript_unprovable_prompt_order,
+                    );
 
                     match &update.kind {
                         AcpSessionUpdateKind::ConfigOptionUpdate { .. }
@@ -4547,6 +4681,7 @@ impl AcpSession {
             binding.clone(),
             new_res.session_id.clone(),
             new_res.config,
+            SessionOpenKind::New,
             None,
         ) {
             conn.shutdown_with_grace(DEFAULT_SHUTDOWN_GRACE);
@@ -4721,11 +4856,16 @@ impl AcpSession {
 
         let binding = request.binding.clone();
         let operation_support = AcpOperationSupport::from_initialize(&init);
+        let open_kind = match mode {
+            AcpResumeMode::Resume => SessionOpenKind::Resume,
+            AcpResumeMode::Load => SessionOpenKind::Load,
+        };
         open_guard.disarm();
         if let Err(err) = conn.bind_session(
             binding.clone(),
             session_id.clone(),
             session_config,
+            open_kind,
             replayed.as_deref(),
         ) {
             conn.shutdown_with_grace(DEFAULT_SHUTDOWN_GRACE);
@@ -5169,6 +5309,11 @@ impl AcpSession {
                     reason: err.to_string(),
                 });
             }
+            guard.transcript.reserve_local_prompt(
+                rpc_id.clone(),
+                request.request_id().to_owned(),
+                text,
+            );
             let prompt_cut_seq = Arc::new(AtomicU64::new(0));
             let prompt_unprovable_receive_order = Arc::new(AtomicBool::new(false));
             let prior_last_prompt_request_id = guard
@@ -5218,6 +5363,7 @@ impl AcpSession {
                     guard
                         .used_prompt_request_ids
                         .insert(request.request_id().to_owned());
+                    guard.transcript.commit_local_prompt(&rpc_id);
                     if self.conn.is_alive(&guard)
                         && !guard.protocol_integrity_fence
                         && !guard.completed_prompts.contains_key(&rpc_id)
@@ -5255,6 +5401,7 @@ impl AcpSession {
                         guard.active_prompt_attribution_cut = None;
                     }
                     guard.active_prompt_saw_evidence = false;
+                    guard.transcript.drop_uncommitted_prompt(&rpc_id);
                     if let Some(tracker) = guard.tracker.as_mut() {
                         let _ = tracker.on_prompt_error(&rpc_id);
                     }
@@ -5283,6 +5430,8 @@ impl AcpSession {
                         .used_prompt_request_ids
                         .insert(request.request_id().to_owned());
                     guard.active_prompt_saw_evidence = false;
+                    guard.transcript.drop_uncommitted_prompt(&rpc_id);
+                    guard.transcript.finish_streaming_for_prompt(&rpc_id);
                     if let Some(tracker) = guard.tracker.as_mut() {
                         let _ = tracker.on_transport_uncertainty(
                             request.request_id().to_owned(),
@@ -5386,7 +5535,9 @@ impl AcpSession {
                 {
                     guard.active_prompt_attribution_cut = None;
                 }
+                guard.timed_out_transcript_attribution_cuts.clear();
                 guard.active_prompt_saw_evidence = false;
+                guard.transcript.finish_all_streaming();
                 if let Some(tracker) = guard.tracker.as_mut() {
                     let _ = tracker.on_transport_uncertainty(
                         handle.request_id.clone(),
@@ -5412,15 +5563,18 @@ impl AcpSession {
                 if guard.confirmed_prompt_rpc.as_ref() == Some(&handle.rpc_id) {
                     guard.confirmed_prompt_rpc = None;
                 }
-                if guard
+                if let Some(cut) = guard
                     .active_prompt_attribution_cut
-                    .as_ref()
-                    .is_some_and(|cut| cut.rpc_id == handle.rpc_id)
+                    .take_if(|cut| cut.rpc_id == handle.rpc_id)
                 {
-                    guard.active_prompt_attribution_cut = None;
+                    guard.record_timed_out_transcript_attribution_cut(cut);
                 }
                 guard.timed_out_prompt_rpcs.insert(handle.rpc_id.clone());
                 guard.active_prompt_saw_evidence = false;
+                guard.transcript.finish_streaming_for_prompt(&handle.rpc_id);
+                guard
+                    .transcript
+                    .mark_prompt_locally_timed_out(&handle.rpc_id);
                 if let Some(tracker) = guard.tracker.as_mut() {
                     let _ = tracker.on_transport_uncertainty(
                         handle.request_id.clone(),
@@ -5725,6 +5879,24 @@ impl AcpSession {
             return None;
         }
         Some(snapshot)
+    }
+
+    /// Non-blocking snapshot of user-visible conversation messages projected from this bound ACP
+    /// session.
+    ///
+    /// Projects strictly user-visible text from confirmed Operator prompts, `user_message_chunk`,
+    /// and `agent_message_chunk` updates (never private reasoning / `agent_thought_chunk`, tool
+    /// payloads, or vendor database scraping), and NEVER acts as delivery or execution proof.
+    pub fn transcript_snapshot(&self) -> InteractiveTranscriptSnapshot {
+        let (lock, _) = &*self.conn.state;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let shutting_down = self.conn.shutting_down.load(Ordering::Acquire);
+        let control_alive = if shutting_down || guard.reader_closed {
+            false
+        } else {
+            self.conn.control.is_alive()
+        };
+        guard.transcript_snapshot(shutting_down, control_alive)
     }
 
     /// Currently pending actionable server-initiated permission requests with neutral tool and
