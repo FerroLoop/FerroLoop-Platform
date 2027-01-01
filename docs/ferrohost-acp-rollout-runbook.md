@@ -501,29 +501,43 @@ ACP_ID="antigravity:<persona>"
        after `acp_resume_failed`, when no live ACP driver remained).
      Teardown removes only the exact `VendorRoute::HubManaged` entry, archives any unresolved queue
      items as `retired_acp: true` audit history, and retires the experimental agent assignment.
-   - **`409` with `DECOMM_CODE == "acp_queue_busy"`:** A turn or pending permission approval is
-     still active. Recover cleanly in order:
-     1. **Interrupt the active turn (Owner bearer):**
-        ```bash
-        curl -fsS -X POST "$TARGET_HUB/api/v1/sessions/$ACP_ID/interrupt" \
-          -H "Authorization: Bearer $TARGET_OWNER_TOKEN"
-        ```
-     2. **Wait for settlement:** Query BOTH endpoints and confirm the session is completely idle:
-        ```bash
-        curl -fsS "$TARGET_HUB/api/v1/sessions/$ACP_ID/queue" \
-          -H "Authorization: Bearer $TARGET_OWNER_TOKEN"
-        curl -fsS "$TARGET_HUB/api/v1/sessions/$ACP_ID/permissions" \
-          -H "Authorization: Bearer $TARGET_OWNER_TOKEN"
-        ```
-        Verify `/queue` reports `"queue": []` and `"is_busy": false`, AND `/permissions` returns
-        `{"permissions": []}` (confirming WS `acp.permission_resolved` with
-        `"outcome": "cancelled_or_expired"` for any cancelled approval).
-     3. **Retry teardown (preserving status and JSON body):** Re-run the `DECOMM_STATUS` /
-        `DECOMM_BODY` `curl -sS -o "$DECOMM_BODY" -w '%{http_code}'` request above and confirm
-        `200` (`"status": "decommissioned"`, `"unregistered": true`, and `"runtime_stopped": true`
-        for a live driver or `false` if already stopped).
-     4. **Verify removal before Direct PTY restore:** Confirm `GET "$TARGET_HUB/api/v1/sessions"` no
-        longer lists `"$ACP_ID"` before starting or reattaching the Direct PTY seat.
+   - **`409` with `DECOMM_CODE == "acp_queue_busy"`:** Inspect `/queue` and `/permissions` first
+     to distinguish an **active turn** from a **transient queue drain or reconciliation claim with
+     no active turn** (see **§4.1** and **§4.2**):
+     ```bash
+     curl -fsS "$TARGET_HUB/api/v1/sessions/$ACP_ID/queue" \
+       -H "Authorization: Bearer $TARGET_OWNER_TOKEN"
+     curl -fsS "$TARGET_HUB/api/v1/sessions/$ACP_ID/permissions" \
+       -H "Authorization: Bearer $TARGET_OWNER_TOKEN"
+     ```
+     - **If a turn (or pending permission approval) is actively running:**
+       1. **Interrupt the active turn (Owner bearer):**
+          ```bash
+          curl -fsS -X POST "$TARGET_HUB/api/v1/sessions/$ACP_ID/interrupt" \
+            -H "Authorization: Bearer $TARGET_OWNER_TOKEN"
+          ```
+       2. **Wait for settlement:** Re-query `/queue` and `/permissions` until the active turn has
+          settled and `/permissions` returns `{"permissions": []}` (confirming WS
+          `acp.permission_resolved` with `"outcome": "cancelled_or_expired"` for any cancelled
+          approval; when no fenced or queued items remain, `/queue` reports `"queue": []` and
+          `"is_busy": false`).
+       3. **Retry teardown (preserving status and JSON body):** Re-run the `DECOMM_STATUS` /
+          `DECOMM_BODY` `curl -sS -o "$DECOMM_BODY" -w '%{http_code}'` request above and confirm
+          `200` (`"status": "decommissioned"`, `"unregistered": true`, and `"runtime_stopped": true`
+          for a live driver or `false` if already stopped).
+     - **If no turn is active (transient queue drain or reconciliation claim — e.g., an
+       `unconfirmed` EOF head per §4.1 or a fenced S5 uncertain permission per §4.2):**
+       `POST "$TARGET_HUB/api/v1/sessions/$ACP_ID/interrupt"` intentionally fails with
+       `409 no_active_turn` (or `409 interrupt_rejected` if racing turn completion), and queued
+       `pending` or `unconfirmed` items intentionally keep `"is_busy": true` and `"queue"`
+       non-empty. Do **not** issue `/interrupt` and do **not** wait for `"queue": []` or
+       `"is_busy": false`; instead perform bounded retries of the same `DECOMM_STATUS` /
+       `DECOMM_BODY` `POST "$TARGET_HUB/api/v1/sessions/$ACP_ID/decommission"` (`{"mode": "teardown"}`)
+       request once the transient claim clears until it returns `200` (`"status": "decommissioned"`,
+       `"unregistered": true`, `"runtime_stopped": true` for a live driver or `false` if already
+       stopped; remaining queue items are archived as `retired_acp: true` audit history).
+     - **Verify removal before Direct PTY restore:** Confirm `GET "$TARGET_HUB/api/v1/sessions"` no
+       longer lists `"$ACP_ID"` before starting or reattaching the Direct PTY seat.
    - **Any other HTTP status or `409` `.code`:** Stop and inspect `"$DECOMM_BODY"` rather than
      blindly issuing `/interrupt`. Remove the temporary response file (`rm -f "$DECOMM_BODY"`) once
      inspection finishes.

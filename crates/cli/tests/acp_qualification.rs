@@ -2272,8 +2272,49 @@ fn acp_qualification_pending_permissions_allow_once_deny_no_escalation() {
     assert_eq!(delivery_states, vec!["unconfirmed", "pending"]);
     let post_drain_mock = fx.mock_state();
     assert_eq!(post_drain_mock["prompt_count"], 3);
+    assert_eq!(post_drain_mock["session_new_count"], 1);
     assert_eq!(post_drain_mock["session_resume_count"], 1);
     assert_eq!(post_drain_mock["session_load_count"], 0);
+    assert_eq!(
+        post_drain_mock["permission_responses"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // Wait past the real 5s RECONCILE_INTERVAL so the throttle clears and an eligible
+    // reconciliation attempt actually runs against the fresh resumed driver (which does not hold
+    // the prior delivery fence), then verify the unconfirmed head stays protected with zero blind
+    // retries and zero `session/load`.
+    std::thread::sleep(Duration::from_millis(5_250));
+    drain_ready_session_queues(fx.state());
+    std::thread::sleep(Duration::from_millis(200));
+    let post_reconcile_queue = check(
+        fx.owner_request("GET", &format!("{SESSIONS}/{hosted_id}/queue"), None),
+        200,
+    );
+    assert_eq!(post_reconcile_queue["is_busy"], true);
+    assert_eq!(post_reconcile_queue["in_flight_unconfirmed"], true);
+    let post_reconcile_states: Vec<&str> = post_reconcile_queue["queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["delivery_state"].as_str().unwrap())
+        .collect();
+    assert_eq!(post_reconcile_states, vec!["unconfirmed", "pending"]);
+    let post_reconcile_mock = fx.mock_state();
+    assert_eq!(post_reconcile_mock["prompt_count"], 3);
+    assert_eq!(post_reconcile_mock["session_new_count"], 1);
+    assert_eq!(post_reconcile_mock["session_resume_count"], 1);
+    assert_eq!(post_reconcile_mock["session_load_count"], 0);
+    assert_eq!(
+        post_reconcile_mock["permission_responses"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
 
     // Explicit safe recovery for an inconclusive unconfirmed EOF head: teardown cleanly via
     // `POST /decommission`, retrying strictly on transient `409 acp_queue_busy`.
@@ -2302,8 +2343,13 @@ fn acp_qualification_pending_permissions_allow_once_deny_no_escalation() {
     assert_eq!(teardown["unregistered"], true);
     let final_mock = fx.mock_state();
     assert_eq!(final_mock["prompt_count"], 3);
+    assert_eq!(final_mock["session_new_count"], 1);
     assert_eq!(final_mock["session_resume_count"], 1);
     assert_eq!(final_mock["session_load_count"], 0);
+    assert_eq!(
+        final_mock["permission_responses"].as_array().unwrap().len(),
+        3
+    );
 }
 
 // ===========================================================================

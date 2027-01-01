@@ -1224,19 +1224,27 @@ impl SessionState {
         self.prune_unresolved_permission_scopes();
     }
 
-    /// Retain a strictly non-actionable uncertainty hold when an unrequested
-    /// `PromptResult(Cancelled)` (no operator `TurnInterrupt::interrupt` in progress) arrives
+    /// Retain a strictly non-actionable uncertainty hold when a `PromptResult(Cancelled)` arrives
     /// before local post-write publication `P` could prove causality for an armed, in-flight, or
     /// already-exited unconfirmed permission response (`WERP` / `WEPR` / unprovable-order
     /// schedules).
+    ///
+    /// This check intentionally does not early-return when `self.cancel_in_progress > 0`:
+    /// `WriterLease` strictly orders any later `TurnInterrupt::interrupt()` AFTER
+    /// `PermissionResponder::respond()`'s full-line write `W` and post-write publication `P`.
+    /// Consequently, a `PromptResult(Cancelled)` arriving with `pub_seq == 0`,
+    /// `received_at_publish_seq < published_seq`, or `unprovable_receive_order == true` is
+    /// demonstrably (or unprovably) pre-publication S5 evidence that cannot be explained by a
+    /// later interrupt—even if a subsequent `interrupt()` starts and stalls pre-write before
+    /// `reader_loop` processes the buffered cancel. Meanwhile, a genuine post-`P` confirmed
+    /// interrupt arrives with `received_at_publish_seq >= published_seq &&
+    /// !unprovable_receive_order` (and ordinary unanswered-permission interrupts have no armed,
+    /// in-flight, or exited entries), so both cleanly skip latching.
     fn retain_uncertain_s5_permissions_on_cancel(
         &mut self,
         prompt_rpc_id: &RpcId,
         received_at_publish_seq: u64,
     ) {
-        if self.cancel_in_progress > 0 {
-            return;
-        }
         if let Some(tx) = self.transmitting_permission.as_ref()
             && tx
                 .prompt_rpc_id
