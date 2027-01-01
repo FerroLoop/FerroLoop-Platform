@@ -2346,14 +2346,16 @@ where
                         .filter(|entry| entry.explicit)
                         .cloned();
                     let explicit_entry = explicit_entry.filter(|entry| {
-                        matches!(
-                            (self.native_route_reserved)(
-                                self.store.as_ref(),
-                                recipient,
-                                &entry.route
-                            ),
-                            Ok(false)
-                        )
+                        !RouteTable::load(self.config.routes_path.as_deref())
+                            .is_protocol_blocked(recipient)
+                            && matches!(
+                                (self.native_route_reserved)(
+                                    self.store.as_ref(),
+                                    recipient,
+                                    &entry.route
+                                ),
+                                Ok(false)
+                            )
                     });
                     let dead_explicit = explicit_entry.is_some_and(|entry| {
                         crate::identity::explicit_route_entry_is_dead(
@@ -5716,18 +5718,19 @@ where
                     hosted_id.as_deref(),
                     hydration_generation.as_deref(),
                 );
-                if (conflict.is_some() || inc.route.route_pid().is_some())
-                    && matches!(
-                        (self.native_route_reserved)(self.store.as_ref(), &norm, &inc.route),
-                        Ok(false)
-                    )
-                {
+                if conflict.is_some() || inc.route.route_pid().is_some() {
+                    // A permitted incoming Hub route can have a reserved Native incumbent.
                     // Run liveness / host probes completely outside all daemon locks.
-                    current_dead = Some(crate::identity::explicit_route_entry_is_dead(
-                        inc,
-                        Some(&norm),
-                        allow_probes,
-                    ));
+                    current_dead = Some(
+                        matches!(
+                            (self.native_route_reserved)(self.store.as_ref(), &norm, &inc.route),
+                            Ok(false)
+                        ) && crate::identity::explicit_route_entry_is_dead(
+                            inc,
+                            Some(&norm),
+                            allow_probes,
+                        ),
+                    );
                 }
             }
             let peer_matches = if !hosted_claude_route
@@ -9638,6 +9641,66 @@ mod tests {
             "the retry must recheck the exact target"
         );
         assert_eq!(fs::read(primary).unwrap(), bytes);
+    }
+
+    #[test]
+    fn r1_protocol_fallback_rechecks_reservation_after_the_push_returns() {
+        for reserved in [false, true] {
+            let (tmp, mut inner) = fault_rig();
+            Arc::get_mut(&mut inner).unwrap().native_route_reserved =
+                |store, name, route| native_route_reserved(&store.inner, name, route);
+            let socket_path = tmp.path().join("late.sock");
+            let _listener = crate::test_isolation::bind_unix_fixture(&socket_path).unwrap();
+            let mut table = RouteTable::default();
+            table.upsert_explicit(
+                "held",
+                VendorRoute::Webhook {
+                    socket_path: socket_path.clone(),
+                },
+                now_at(),
+            );
+            table.save(inner.config.routes_path.as_deref()).unwrap();
+            inner.refresh_routes_and_wake_hosted().unwrap();
+            let (message, _) = inner.store.send_wire(mail("held", "fallback")).unwrap();
+            let weak = Arc::downgrade(&inner);
+            *lock(&inner.before_worker_receipt_write) = Some(Box::new(move || {
+                // The route was alive during error classification. Make it dead
+                // and optionally reserve it before the daemon's fallback probe.
+                fs::remove_file(socket_path).unwrap();
+                if reserved {
+                    put_recovery_runtime(
+                        &weak.upgrade().unwrap(),
+                        "codex",
+                        serde_json::json!({
+                            "persona": "held", "status": "stopped", "session_protocol": "future_v2"
+                        }),
+                    );
+                }
+            }));
+            let mut report = DispatchReport::default();
+            let (outcome, _) = with_transport(Err("fixture transport error".into()), || {
+                inner
+                    .dispatch_and_propagate(
+                        &message,
+                        "held",
+                        now_at(),
+                        None,
+                        &DirectDispatchAttempt::new(DirectDispatch::Existing),
+                        &mut report,
+                    )
+                    .unwrap()
+            });
+            assert!(matches!(outcome, DispatchOutcome::Unconfirmed));
+            assert_eq!(report.route_dispatch_calls, 1);
+            assert_eq!(
+                report.failure_stages.last(),
+                Some(if reserved {
+                    &FailureStage::UnresolvedReceiptStatus
+                } else {
+                    &FailureStage::DeadExplicitRoute
+                })
+            );
+        }
     }
 
     #[test]

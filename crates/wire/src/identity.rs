@@ -7481,6 +7481,97 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn r1_protocol_checked_snapshot_locks_supported_siblings_and_rejects_writers() {
+        let tmp = TempDir::new().unwrap();
+        let primary = tmp.path().join("routes.json");
+        let legacy = tmp.path().join("fallback.json");
+        let time = At::from_unix_millis(1);
+        let mut table = RouteTable::default();
+        for (name, route) in [
+            ("ada", VendorRoute::codex("predecessor".into(), None)),
+            ("bea", VendorRoute::codex("healthy".into(), None)),
+            (
+                "chi",
+                VendorRoute::Claude {
+                    pid: 0,
+                    session_id: "healthy-claude".into(),
+                    socket_path: tmp.path().join("claude.sock"),
+                    key_path: None,
+                },
+            ),
+            (
+                "dee",
+                VendorRoute::Agy {
+                    conversation_id: "healthy-agy".into(),
+                    ls_pid: None,
+                    ls_address: None,
+                    csrf_token: None,
+                    agentapi_exe: None,
+                },
+            ),
+        ] {
+            table.upsert_explicit(name, route, time.clone());
+        }
+        table
+            .install_hub_managed_route(
+                "eli",
+                VendorRoute::HubManaged {
+                    vendor: "antigravity".into(),
+                    hosted_id: "antigravity:eli".into(),
+                    session_protocol: fl_core::SessionProtocolKind::AcpV1Stdio,
+                    hub_socket_path: tmp.path().join("queue.sock"),
+                    native_session_id: "healthy-acp".into(),
+                    generation: 1,
+                },
+                time,
+            )
+            .unwrap();
+        table.save(Some(&legacy)).unwrap();
+        let (lock, from_legacy) = RouteTable::lock_dispatch_snapshot(
+            &primary,
+            Some(&legacy),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(from_legacy.get("ada").is_some());
+        assert!(lock._legacy.is_some());
+        drop(lock);
+
+        let mut snapshot = serde_json::to_value(&table).unwrap();
+        snapshot["entries"]["ada"]["route"]["session_protocol"] = serde_json::json!("future_v2");
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        fs::write(&primary, &bytes).unwrap();
+        let projected = RouteTable::read_dispatch_file(&primary).unwrap().unwrap();
+        assert!(projected.has_protocol_blocks());
+        let (lock, checked) = RouteTable::lock_dispatch_snapshot(
+            &primary,
+            Some(&legacy),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap();
+        for table in [projected, checked] {
+            assert!(table.is_protocol_blocked("ada"));
+            assert!(table.get("ada").is_none());
+            for healthy in ["bea", "chi", "dee", "eli"] {
+                assert!(table.get(healthy).is_some(), "{healthy}");
+            }
+        }
+        assert!(lock._legacy.is_none());
+        drop(lock);
+        let strict = RouteTable::lock_authoritative_snapshot(
+            &primary,
+            Some(&legacy),
+            Instant::now() + Duration::from_secs(1),
+        );
+        assert!(matches!(strict, Err(error) if error.kind() == io::ErrorKind::InvalidData));
+        assert_eq!(
+            RouteTable::read_writer_file(&primary).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(fs::read(&primary).unwrap(), bytes);
+    }
+
+    #[test]
     fn r1_protocol_quarantine_cannot_hide_malformed_legacy_row_metadata() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("routes.json");
