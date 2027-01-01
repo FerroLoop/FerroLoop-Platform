@@ -190,7 +190,7 @@ impl InteractiveConnection {
         wire.handshake()
             .map_err(|_| Protocol("app-server WebSocket upgrade failed"))?;
         let epoch = NEXT_EPOCH
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| Protocol("app-server connection identity exhausted"))?;
         let mut conn = Self {
             endpoint: endpoint.clone(),
