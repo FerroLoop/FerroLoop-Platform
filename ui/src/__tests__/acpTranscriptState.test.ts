@@ -10,6 +10,7 @@ import {
   extractUncertainPermissionFencesCount,
   formatTranscriptUnavailableReason,
   getTranscriptTurnKey,
+  isSessionSummaryRetired,
   markAcpTurnsSeen,
   observeSessionIncarnation,
   parseUncertainPermissionFences,
@@ -181,7 +182,13 @@ describe("ACP transcript state helpers", () => {
     // Resume restart on the SAME session_id and SAME acp_session_id mints epoch-2 with revision 1 < 10.
     const resumeExpected = { ...expected, acpTranscriptEpoch: "epoch-2" };
     const obs = observeSessionIncarnation(tracker, resumeExpected);
-    expect(obs).toEqual({ changed: true, effectiveEpoch: "epoch-2" });
+    expect(obs).toEqual({
+      changed: true,
+      rejected: false,
+      effectiveProtocol: "acp_v1_stdio",
+      effectiveAcpSessionId: "acp-conv-1",
+      effectiveEpoch: "epoch-2",
+    });
 
     const resumedRev1: SessionTranscriptResponse = {
       session_id: "hosted-alice",
@@ -213,7 +220,13 @@ describe("ACP transcript state helpers", () => {
 
     // Stale /sessions cache still advertising retired epoch-1 must not regress tracker.
     const staleSessionsObs = observeSessionIncarnation(tracker, expected);
-    expect(staleSessionsObs).toEqual({ changed: false, effectiveEpoch: "epoch-2" });
+    expect(staleSessionsObs).toEqual({
+      changed: false,
+      rejected: true,
+      effectiveProtocol: "acp_v1_stdio",
+      effectiveAcpSessionId: "acp-conv-1",
+      effectiveEpoch: "epoch-2",
+    });
   });
 
   it("rejects native archive payloads targeting an ACP replacement and vice versa", () => {
@@ -355,6 +368,9 @@ describe("ACP transcript state helpers", () => {
     const aEpoch2 = { ...aEpoch1, acpTranscriptEpoch: "epoch-a2" };
     expect(observeSessionIncarnation(tracker, aEpoch2)).toEqual({
       changed: true,
+      rejected: false,
+      effectiveProtocol: "acp_v1_stdio",
+      effectiveAcpSessionId: "acp-alice-1",
       effectiveEpoch: "epoch-a2",
     });
     expect(tracker.sessions.get("hosted-alice")?.retiredEpochs.has("epoch-a1")).toBe(true);
@@ -568,7 +584,13 @@ describe("ACP transcript state helpers", () => {
         acpSessionId: "acp-cold-1",
         acpTranscriptEpoch: null,
       }),
-    ).toEqual({ changed: true, effectiveEpoch: null });
+    ).toEqual({
+      changed: true,
+      rejected: false,
+      effectiveProtocol: "acp_v1_stdio",
+      effectiveAcpSessionId: "acp-cold-1",
+      effectiveEpoch: null,
+    });
     expect(tracker.sessions.get("hosted-cold")?.lastObservedSessionEpoch).toBeNull();
 
     // 2. /transcript 200 discovers live "epoch-live" ahead of /sessions.
@@ -602,7 +624,13 @@ describe("ACP transcript state helpers", () => {
         acpSessionId: "acp-cold-1",
         acpTranscriptEpoch: null,
       }),
-    ).toEqual({ changed: false, effectiveEpoch: "epoch-live" });
+    ).toEqual({
+      changed: false,
+      rejected: false,
+      effectiveProtocol: "acp_v1_stdio",
+      effectiveAcpSessionId: "acp-cold-1",
+      effectiveEpoch: "epoch-live",
+    });
     expect(tracker.sessions.get("hosted-cold")?.retiredEpochs.has("epoch-live")).toBe(false);
     expect(tracker.sessions.get("hosted-cold")?.watermark?.transcriptEpoch).toBe("epoch-live");
 
@@ -614,7 +642,13 @@ describe("ACP transcript state helpers", () => {
         acpSessionId: "acp-cold-1",
         acpTranscriptEpoch: "epoch-live",
       }),
-    ).toEqual({ changed: false, effectiveEpoch: "epoch-live" });
+    ).toEqual({
+      changed: false,
+      rejected: false,
+      effectiveProtocol: "acp_v1_stdio",
+      effectiveAcpSessionId: "acp-cold-1",
+      effectiveEpoch: "epoch-live",
+    });
     expect(tracker.sessions.get("hosted-cold")?.lastObservedSessionEpoch).toBe("epoch-live");
 
     // 5. Later genuine stop ("epoch-live" -> null) MUST retire "epoch-live" and reject late reads.
@@ -625,7 +659,13 @@ describe("ACP transcript state helpers", () => {
         acpSessionId: "acp-cold-1",
         acpTranscriptEpoch: null,
       }),
-    ).toEqual({ changed: true, effectiveEpoch: null });
+    ).toEqual({
+      changed: true,
+      rejected: false,
+      effectiveProtocol: "acp_v1_stdio",
+      effectiveAcpSessionId: "acp-cold-1",
+      effectiveEpoch: null,
+    });
     expect(tracker.sessions.get("hosted-cold")?.retiredEpochs.has("epoch-live")).toBe(true);
     expect(
       evaluateAcpTranscriptResponse(
@@ -672,7 +712,13 @@ describe("ACP transcript state helpers", () => {
         acpSessionId: "acp-503-1",
         acpTranscriptEpoch: null,
       }),
-    ).toEqual({ changed: false, effectiveEpoch: "epoch-503" });
+    ).toEqual({
+      changed: false,
+      rejected: false,
+      effectiveProtocol: "acp_v1_stdio",
+      effectiveAcpSessionId: "acp-503-1",
+      effectiveEpoch: "epoch-503",
+    });
     expect(tracker.sessions.get("hosted-503")?.retiredEpochs.has("epoch-503")).toBe(false);
   });
 
@@ -765,6 +811,24 @@ describe("ACP transcript state helpers", () => {
   it("ignores delayed retired-epoch /sessions polls after in-place ACP replacement or ACP->native rollback", () => {
     const tracker = createAcpIncarnationTracker();
 
+    // Untracked/null inputs are never considered retired.
+    expect(isSessionSummaryRetired(tracker, null, "epoch-1")).toBe(false);
+    expect(isSessionSummaryRetired(tracker, "hosted-replace", "epoch-1")).toBe(false);
+    expect(
+      observeSessionIncarnation(tracker, {
+        sessionId: null,
+        sessionProtocol: "acp_v1_stdio",
+        acpSessionId: "acp-unbound",
+        acpTranscriptEpoch: "epoch-unbound",
+      }),
+    ).toEqual({
+      changed: false,
+      rejected: false,
+      effectiveProtocol: "acp_v1_stdio",
+      effectiveAcpSessionId: "acp-unbound",
+      effectiveEpoch: "epoch-unbound",
+    });
+
     // 1. In-place ACP replacement: v1/epoch-1 -> v2/epoch-2 on the same sessionId.
     expect(
       observeSessionIncarnation(tracker, {
@@ -773,7 +837,14 @@ describe("ACP transcript state helpers", () => {
         acpSessionId: "acp-v1",
         acpTranscriptEpoch: "epoch-1",
       }),
-    ).toEqual({ changed: true, effectiveEpoch: "epoch-1" });
+    ).toEqual({
+      changed: true,
+      rejected: false,
+      effectiveProtocol: "acp_v1_stdio",
+      effectiveAcpSessionId: "acp-v1",
+      effectiveEpoch: "epoch-1",
+    });
+    expect(isSessionSummaryRetired(tracker, "hosted-replace", "epoch-1")).toBe(false);
     expect(
       observeSessionIncarnation(tracker, {
         sessionId: "hosted-replace",
@@ -781,9 +852,18 @@ describe("ACP transcript state helpers", () => {
         acpSessionId: "acp-v2",
         acpTranscriptEpoch: "epoch-2",
       }),
-    ).toEqual({ changed: true, effectiveEpoch: "epoch-2" });
+    ).toEqual({
+      changed: true,
+      rejected: false,
+      effectiveProtocol: "acp_v1_stdio",
+      effectiveAcpSessionId: "acp-v2",
+      effectiveEpoch: "epoch-2",
+    });
+    expect(isSessionSummaryRetired(tracker, "hosted-replace", "epoch-1")).toBe(true);
+    expect(isSessionSummaryRetired(tracker, "hosted-replace", "epoch-2")).toBe(false);
+    expect(isSessionSummaryRetired(tracker, "hosted-replace", null)).toBe(false);
 
-    // Delayed /sessions snapshot carrying retired v1/epoch-1 MUST NOT regress acpSessionId or retire live epoch-2.
+    // Delayed /sessions snapshot carrying retired v1/epoch-1 MUST be rejected and return live v2/epoch-2 metadata.
     expect(
       observeSessionIncarnation(tracker, {
         sessionId: "hosted-replace",
@@ -791,7 +871,13 @@ describe("ACP transcript state helpers", () => {
         acpSessionId: "acp-v1",
         acpTranscriptEpoch: "epoch-1",
       }),
-    ).toEqual({ changed: false, effectiveEpoch: "epoch-2" });
+    ).toEqual({
+      changed: false,
+      rejected: true,
+      effectiveProtocol: "acp_v1_stdio",
+      effectiveAcpSessionId: "acp-v2",
+      effectiveEpoch: "epoch-2",
+    });
     const replacedState = tracker.sessions.get("hosted-replace");
     expect(replacedState?.sessionProtocol).toBe("acp_v1_stdio");
     expect(replacedState?.acpSessionId).toBe("acp-v2");
@@ -806,10 +892,18 @@ describe("ACP transcript state helpers", () => {
         acpSessionId: null,
         acpTranscriptEpoch: null,
       }),
-    ).toEqual({ changed: true, effectiveEpoch: null });
+    ).toEqual({
+      changed: true,
+      rejected: false,
+      effectiveProtocol: "native",
+      effectiveAcpSessionId: null,
+      effectiveEpoch: null,
+    });
     expect(tracker.sessions.get("hosted-replace")?.retiredEpochs.has("epoch-2")).toBe(true);
+    expect(isSessionSummaryRetired(tracker, "hosted-replace", "epoch-2")).toBe(true);
+    expect(isSessionSummaryRetired(tracker, "hosted-replace", "epoch-1")).toBe(true);
 
-    // Delayed /sessions snapshot carrying retired ACP v2/epoch-2 MUST NOT revert native rollback.
+    // Delayed /sessions snapshot carrying retired ACP v2/epoch-2 MUST be rejected and preserve native effective metadata.
     expect(
       observeSessionIncarnation(tracker, {
         sessionId: "hosted-replace",
@@ -817,7 +911,13 @@ describe("ACP transcript state helpers", () => {
         acpSessionId: "acp-v2",
         acpTranscriptEpoch: "epoch-2",
       }),
-    ).toEqual({ changed: false, effectiveEpoch: null });
+    ).toEqual({
+      changed: false,
+      rejected: true,
+      effectiveProtocol: "native",
+      effectiveAcpSessionId: null,
+      effectiveEpoch: null,
+    });
     const rolledBackState = tracker.sessions.get("hosted-replace");
     expect(rolledBackState?.sessionProtocol).toBe("native");
     expect(rolledBackState?.acpSessionId).toBeNull();
@@ -866,7 +966,13 @@ describe("ACP transcript state helpers", () => {
         acpSessionId: "acp-res-1",
         acpTranscriptEpoch: null,
       }),
-    ).toEqual({ changed: false, effectiveEpoch: "epoch-2" });
+    ).toEqual({
+      changed: false,
+      rejected: false,
+      effectiveProtocol: "acp_v1_stdio",
+      effectiveAcpSessionId: "acp-res-1",
+      effectiveEpoch: "epoch-2",
+    });
     expect(tracker.sessions.get("hosted-resume-200")?.retiredEpochs.has("epoch-2")).toBe(false);
 
     // Once /sessions confirms epoch-2, a subsequent genuine stop (epoch-2 -> null) DOES retire epoch-2.
@@ -877,7 +983,13 @@ describe("ACP transcript state helpers", () => {
         acpSessionId: "acp-res-1",
         acpTranscriptEpoch: "epoch-2",
       }),
-    ).toEqual({ changed: false, effectiveEpoch: "epoch-2" });
+    ).toEqual({
+      changed: false,
+      rejected: false,
+      effectiveProtocol: "acp_v1_stdio",
+      effectiveAcpSessionId: "acp-res-1",
+      effectiveEpoch: "epoch-2",
+    });
     expect(tracker.sessions.get("hosted-resume-200")?.lastObservedSessionEpoch).toBe("epoch-2");
     expect(
       observeSessionIncarnation(tracker, {
@@ -886,7 +998,13 @@ describe("ACP transcript state helpers", () => {
         acpSessionId: "acp-res-1",
         acpTranscriptEpoch: null,
       }),
-    ).toEqual({ changed: true, effectiveEpoch: null });
+    ).toEqual({
+      changed: true,
+      rejected: false,
+      effectiveProtocol: "acp_v1_stdio",
+      effectiveAcpSessionId: "acp-res-1",
+      effectiveEpoch: null,
+    });
     expect(tracker.sessions.get("hosted-resume-200")?.retiredEpochs.has("epoch-2")).toBe(true);
 
     // Case B: /transcript 503 discovers Resume epoch-2 ahead of /sessions after /sessions saw epoch-1.
@@ -925,7 +1043,13 @@ describe("ACP transcript state helpers", () => {
         acpSessionId: "acp-res-2",
         acpTranscriptEpoch: null,
       }),
-    ).toEqual({ changed: false, effectiveEpoch: "epoch-2" });
+    ).toEqual({
+      changed: false,
+      rejected: false,
+      effectiveProtocol: "acp_v1_stdio",
+      effectiveAcpSessionId: "acp-res-2",
+      effectiveEpoch: "epoch-2",
+    });
     expect(tracker.sessions.get("hosted-resume-503")?.retiredEpochs.has("epoch-2")).toBe(false);
   });
 });

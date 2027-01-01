@@ -26,6 +26,7 @@ import {
   extractUncertainPermissionFencesCount,
   getUnseenAcpAssistantTurns,
   hasAcpEntryKeys,
+  isSessionSummaryRetired,
   markAcpTurnsSeen,
   observeSessionIncarnation,
   parseUncertainPermissionFences,
@@ -395,6 +396,18 @@ export function activeSessionStillCurrent(
 ): boolean {
   if (submitted === null || isSyntheticSessionId(submitted)) return true;
   return current === submitted && submitted === targetId;
+}
+
+function preserveNonRetiredSessionSummaries(
+  tracker: AcpIncarnationTracker,
+  previous: DiscoveredSessionSummary[],
+  incomingList: DiscoveredSessionSummary[],
+): DiscoveredSessionSummary[] {
+  return incomingList.map((incoming) =>
+    isSessionSummaryRetired(tracker, incoming.id, incoming.acp_transcript_epoch)
+      ? (previous.find((row) => row.id === incoming.id) ?? incoming)
+      : incoming,
+  );
 }
 
 export interface ActiveSessionAcpProps {
@@ -1525,10 +1538,9 @@ export const App: React.FC<AppProps> = ({
       acpSessionId: matched?.acp_session_id ?? null,
       acpTranscriptEpoch: matched?.acp_transcript_epoch,
     });
-    const trackedState = matched?.id ? acpTrackerRef.current.sessions.get(matched.id) : undefined;
     advanceTranscriptSelection(key, matched?.id ?? null, {
-      sessionProtocol: matched?.session_protocol ?? trackedState?.sessionProtocol ?? null,
-      acpSessionId: matched?.acp_session_id ?? trackedState?.acpSessionId ?? null,
+      sessionProtocol: incarnationObs.effectiveProtocol,
+      acpSessionId: incarnationObs.effectiveAcpSessionId,
       acpTranscriptEpoch: incarnationObs.effectiveEpoch,
     });
   }, [sessions, routes, advanceTranscriptSelection]);
@@ -2325,7 +2337,13 @@ export const App: React.FC<AppProps> = ({
     if (Array.isArray(agentsRes.areas)) setAreas(agentsRes.areas);
     if (Array.isArray(agentsRes.agents)) setAgents(agentsRes.agents);
     if (Array.isArray(agentsRes.routes)) {
-      setRoutes(agentsRes.routes);
+      setRoutes((previous) =>
+        preserveNonRetiredSessionSummaries(
+          acpTrackerRef.current,
+          previous,
+          agentsRes.routes,
+        ),
+      );
       return agentsRes.routes;
     }
   }, []);
@@ -2379,7 +2397,7 @@ export const App: React.FC<AppProps> = ({
         if (!persona || persona === selectedKey || scannedPersonas.has(persona)) {
           continue;
         }
-        const isAcp = session.session_protocol === "acp_v1_stdio";
+        const isAcpRow = session.session_protocol === "acp_v1_stdio";
         // Roster polls can recheck activity only for an already-proven session ID.
         // Check this BEFORE mutating per-persona incarnation trackers so an earlier
         // alternate route in `/api/v1/agents` cannot perturb the proven route's state.
@@ -2387,21 +2405,34 @@ export const App: React.FC<AppProps> = ({
           continue;
         }
         const trackedBgState = acpTrackerRef.current.sessions.get(session.id);
-        const incarnationObs = isAcp || trackedBgState?.sessionProtocol === "acp_v1_stdio"
+        const incarnationObs = isAcpRow || trackedBgState !== undefined
           ? observeSessionIncarnation(acpTrackerRef.current, {
               sessionId: session.id,
               sessionProtocol: session.session_protocol ?? null,
               acpSessionId: session.acp_session_id ?? null,
               acpTranscriptEpoch: session.acp_transcript_epoch,
             })
-          : { changed: false, effectiveEpoch: null };
+          : {
+              changed: false,
+              rejected: false,
+              effectiveProtocol: session.session_protocol ?? null,
+              effectiveAcpSessionId: session.acp_session_id ?? null,
+              effectiveEpoch: null,
+            };
+        if (incarnationObs.rejected) {
+          scannedPersonas.add(persona);
+          continue;
+        }
+        const effectiveProtocol = incarnationObs.effectiveProtocol;
+        const effectiveAcpSessionId = incarnationObs.effectiveAcpSessionId;
         const effectiveEpoch = incarnationObs.effectiveEpoch;
+        const isAcp = effectiveProtocol === "acp_v1_stdio";
         const isAcpQueueUnavailable = isAcp && session.queue_unavailable === true;
         if (isAcp && !isAcpQueueUnavailable && typeof session.is_working === "boolean") {
           recordAgentBusy(persona, session.is_working);
         }
         const stamp = isAcp
-          ? `${session.id}:${session.session_protocol}:${session.acp_session_id ?? ""}:${session.acp_generation ?? ""}:${effectiveEpoch ?? ""}:${session.updated_at ?? ""}`
+          ? `${session.id}:${effectiveProtocol ?? ""}:${effectiveAcpSessionId ?? ""}:${session.acp_generation ?? ""}:${effectiveEpoch ?? ""}:${session.updated_at ?? ""}`
           : `${session.id}:${session.updated_at ?? ""}`;
         const stampChanged = backgroundStampRef.current[persona] !== stamp || incarnationObs.changed;
         // Roster polls cannot promote a changed stamp or replacement.
@@ -2443,8 +2474,8 @@ export const App: React.FC<AppProps> = ({
           ...viewOwner,
           agentKey: persona,
           sessionId: session.id,
-          sessionProtocol: session.session_protocol ?? null,
-          acpSessionId: session.acp_session_id ?? null,
+          sessionProtocol: effectiveProtocol,
+          acpSessionId: effectiveAcpSessionId,
           acpTranscriptEpoch: effectiveEpoch,
         };
         if (isTranscriptResetPending(bgOwner)) continue;
@@ -2478,8 +2509,8 @@ export const App: React.FC<AppProps> = ({
             acpTrackerRef.current,
             {
               sessionId: session.id,
-              sessionProtocol: session.session_protocol ?? null,
-              acpSessionId: session.acp_session_id ?? null,
+              sessionProtocol: effectiveProtocol,
+              acpSessionId: effectiveAcpSessionId,
               acpTranscriptEpoch: effectiveEpoch ?? undefined,
             },
             bgRes,
@@ -2512,7 +2543,7 @@ export const App: React.FC<AppProps> = ({
             }
             const effectiveStamp =
               isAcp && bgEval.isAcpResponse && bgEval.transcriptEpoch && bgEval.transcriptEpoch !== effectiveEpoch
-                ? `${session.id}:${session.session_protocol}:${bgEval.acpSessionId ?? session.acp_session_id ?? ""}:${session.acp_generation ?? ""}:${bgEval.transcriptEpoch}:${session.updated_at ?? ""}`
+                ? `${session.id}:${effectiveProtocol ?? ""}:${bgEval.acpSessionId ?? effectiveAcpSessionId ?? ""}:${session.acp_generation ?? ""}:${bgEval.transcriptEpoch}:${session.updated_at ?? ""}`
                 : stamp;
             backgroundStampRef.current[persona] = effectiveStamp;
             recordTranscript(finalBgOwner, bgRes.turns);
@@ -2632,9 +2663,8 @@ export const App: React.FC<AppProps> = ({
             acpSessionId: matchedSession?.acp_session_id ?? null,
             acpTranscriptEpoch: matchedSession?.acp_transcript_epoch,
           });
-          const trackedState = concrete ? acpTrackerRef.current.sessions.get(concrete) : undefined;
-          const nextProtocol = matchedSession?.session_protocol ?? trackedState?.sessionProtocol ?? null;
-          const nextAcpSessionId = matchedSession?.acp_session_id ?? trackedState?.acpSessionId ?? null;
+          const nextProtocol = incarnationObs.effectiveProtocol;
+          const nextAcpSessionId = incarnationObs.effectiveAcpSessionId;
           const nextAcpEpoch = incarnationObs.effectiveEpoch;
           if (
             concrete !== ownerRef.current.sessionId ||
@@ -2649,6 +2679,7 @@ export const App: React.FC<AppProps> = ({
             });
           }
           if (
+            !incarnationObs.rejected &&
             matchedSession &&
             matchedSession.session_protocol === "acp_v1_stdio" &&
             matchedSession.queue_unavailable !== true &&
@@ -2660,7 +2691,9 @@ export const App: React.FC<AppProps> = ({
             );
           }
           activeSessionIdRef.current = concrete;
-          setSessions(list);
+          setSessions((previous) =>
+            preserveNonRetiredSessionSummaries(acpTrackerRef.current, previous, list),
+          );
         }
         void scanBackgroundTranscripts(list);
         const target = sessionOverride === null ? null : (concrete ?? sessionOverride ?? selectedAgentNameRef.current);
@@ -2785,7 +2818,13 @@ export const App: React.FC<AppProps> = ({
       }
 
       if (sessionsRes?.sessions) {
-        setSessions(sessionsRes.sessions);
+        setSessions((previous) =>
+          preserveNonRetiredSessionSummaries(
+            acpTrackerRef.current,
+            previous,
+            sessionsRes.sessions,
+          ),
+        );
       }
       if (worktreesRes?.worktrees) {
         setWorktrees(worktreesRes.worktrees);
@@ -2823,9 +2862,8 @@ export const App: React.FC<AppProps> = ({
           acpSessionId: matchedInitial?.acp_session_id ?? null,
           acpTranscriptEpoch: matchedInitial?.acp_transcript_epoch,
         });
-        const trackedInitialState = concrete ? acpTrackerRef.current.sessions.get(concrete) : undefined;
-        const initialProtocol = matchedInitial?.session_protocol ?? trackedInitialState?.sessionProtocol ?? null;
-        const initialAcpSessionId = matchedInitial?.acp_session_id ?? trackedInitialState?.acpSessionId ?? null;
+        const initialProtocol = incarnationObs.effectiveProtocol;
+        const initialAcpSessionId = incarnationObs.effectiveAcpSessionId;
         if (
           concrete !== ownerRef.current.sessionId ||
           (ownerRef.current.sessionProtocol ?? null) !== initialProtocol ||
@@ -3341,14 +3379,10 @@ export const App: React.FC<AppProps> = ({
     acpSessionId: activeSession?.acp_session_id ?? null,
     acpTranscriptEpoch: activeSession?.acp_transcript_epoch,
   });
-  const trackedActiveState = concreteSessionId
-    ? acpTrackerRef.current.sessions.get(concreteSessionId)
-    : undefined;
-  const derivedSessionProtocol =
-    activeSession?.session_protocol ?? trackedActiveState?.sessionProtocol ?? null;
-  const derivedAcpSessionId =
-    activeSession?.acp_session_id ?? trackedActiveState?.acpSessionId ?? null;
+  const derivedSessionProtocol = activeIncarnationObs.effectiveProtocol;
+  const derivedAcpSessionId = activeIncarnationObs.effectiveAcpSessionId;
   const derivedAcpEpoch = activeIncarnationObs.effectiveEpoch;
+  const activeSessionSummaryTrustworthy = !activeIncarnationObs.rejected;
   if (
     ownerRef.current.agentKey !== derivedAgentKey ||
     ownerRef.current.sessionId !== concreteSessionId ||
@@ -3388,10 +3422,12 @@ export const App: React.FC<AppProps> = ({
   const transcriptRefreshState: TranscriptRefreshState = snapshotMatches ? transcriptSnapshot.status : "loading";
   const metadataMatches = sessionMetadataOwner && sameTranscriptOwner(sessionMetadataOwner, ownerRef.current) &&
     transcriptRefreshState !== "denied";
-  const activeSessionIsAcp = activeSession?.session_protocol === "acp_v1_stdio";
+  const activeSessionIsAcp = derivedSessionProtocol === "acp_v1_stdio";
   const activeSessionQueueUnavailable =
-    activeSessionIsAcp && activeSession?.queue_unavailable === true;
-  if (activeSessionIsAcp && activeSession?.id) {
+    activeSessionIsAcp &&
+    activeSessionSummaryTrustworthy &&
+    activeSession?.queue_unavailable === true;
+  if (activeSessionIsAcp && activeSessionSummaryTrustworthy && activeSession?.id) {
     const prevKnown = knownAcpSessionStatusRef.current[activeSession.id];
     const sameKnownIncarnation = Boolean(
       prevKnown &&
@@ -3431,12 +3467,12 @@ export const App: React.FC<AppProps> = ({
         })()
       : undefined;
   const sessionReportedBusy = activeSessionIsAcp
-    ? activeSessionQueueUnavailable
+    ? !activeSessionSummaryTrustworthy || activeSessionQueueUnavailable
       ? knownActiveAcpStatus?.isBusy === true
       : activeSession?.is_busy === true
     : false;
   const sessionReportedUnconfirmed = activeSessionIsAcp
-    ? activeSessionQueueUnavailable
+    ? !activeSessionSummaryTrustworthy || activeSessionQueueUnavailable
       ? knownActiveAcpStatus?.inFlightUnconfirmed === true
       : activeSession?.in_flight_unconfirmed === true
     : false;
@@ -3444,11 +3480,32 @@ export const App: React.FC<AppProps> = ({
   const sessionQueueUnavailable = metadataMatches
     ? rawSessionQueueUnavailable
     : activeSessionQueueUnavailable;
-  const activeAcpProps = resolveActiveSessionAcpProps(
-    activeSession,
-    activeRoute,
-    activeHostedSession,
-  );
+  const trustworthyActiveRoute =
+    activeRoute &&
+    !isSessionSummaryRetired(
+      acpTrackerRef.current,
+      activeRoute.id,
+      activeRoute.acp_transcript_epoch,
+    )
+      ? activeRoute
+      : null;
+  const activeAcpProps: ActiveSessionAcpProps = activeSessionSummaryTrustworthy
+    ? resolveActiveSessionAcpProps(
+        activeSession,
+        trustworthyActiveRoute,
+        activeHostedSession,
+      )
+    : {
+        sessionProtocol: derivedSessionProtocol,
+        acpSessionId: derivedAcpSessionId,
+        acpTranscriptEpoch: derivedAcpEpoch,
+        acpConfig: null,
+        acpOperationSupport: null,
+        acpUsage: null,
+        acpPendingPermissions: undefined,
+        acpUncertainPermissionFences: [],
+        acpUncertainPermissionFencesCount: 0,
+      };
   const effectiveUncertainPermissionFences =
     metadataMatches && !sessionQueueUnavailable
       ? rawUncertainPermissionFences
@@ -3466,6 +3523,7 @@ export const App: React.FC<AppProps> = ({
   const cachedUnconfirmed = unconfirmedBySession[unconfirmedKey];
   const authoritativeSessionUnconfirmed =
     activeSessionIsAcp &&
+    activeSessionSummaryTrustworthy &&
     !activeSessionQueueUnavailable &&
     activeSession?.in_flight_unconfirmed === true;
   const authoritativeReadyTranscriptClearsUnconfirmed = Boolean(
@@ -3500,6 +3558,7 @@ export const App: React.FC<AppProps> = ({
     (transcriptRefreshState === "ready" && transcriptSnapshot?.isWorking === true) ||
     (transcriptRefreshState === "loading" &&
       activeSessionIsAcp &&
+      activeSessionSummaryTrustworthy &&
       !activeSessionQueueUnavailable &&
       activeSession?.is_working === true) ||
     (Boolean(metadataMatches) &&
@@ -4945,13 +5004,14 @@ export const App: React.FC<AppProps> = ({
       acpSessionId: matched?.acp_session_id ?? null,
       acpTranscriptEpoch: matched?.acp_transcript_epoch,
     });
-    const trackedState = acpTrackerRef.current.sessions.get(sessionId);
-    const nextProtocol = matched?.session_protocol ?? trackedState?.sessionProtocol ?? null;
-    const nextAcpSessionId = matched?.acp_session_id ?? trackedState?.acpSessionId ?? null;
+    const nextProtocol = incarnationObs.effectiveProtocol;
+    const nextAcpSessionId = incarnationObs.effectiveAcpSessionId;
     const targetChanged =
       previousOwner.agentKey !== agentKey ||
       previousOwner.sessionId !== sessionId ||
       incarnationObs.changed ||
+      (previousOwner.sessionProtocol ?? null) !== nextProtocol ||
+      (previousOwner.acpSessionId ?? null) !== nextAcpSessionId ||
       (previousOwner.acpTranscriptEpoch ?? null) !== incarnationObs.effectiveEpoch;
     advanceTranscriptSelection(agentKey, sessionId, {
       sessionProtocol: nextProtocol,

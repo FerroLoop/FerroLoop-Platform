@@ -3413,4 +3413,459 @@ describe("ACP Transcript UI Consumer (PR 2)", () => {
     expect(screen.queryByTestId("chat-partial-history-empty")).toBeNull();
     expect(screen.getByTestId("chat-partial-history-banner")).toBeInTheDocument();
   });
+
+  it("ignores delayed retired-epoch /sessions polls after in-place ACP replacement without resurrecting unconfirmed/fences or breaking live v2 reads", async () => {
+    const v1Session: DiscoveredSessionSummary = {
+      id: "hosted-alice",
+      source: "route",
+      adapter: "synthetic",
+      persona: "alice",
+      status: "active",
+      session_protocol: "acp_v1_stdio",
+      acp_session_id: "acp-v1",
+      acp_generation: 1,
+      acp_transcript_epoch: "epoch-1",
+      is_busy: true,
+      is_working: false,
+      in_flight_unconfirmed: true,
+      acp_uncertain_permission_fences: [SAMPLE_FENCE],
+      uncertain_permission_fences_count: 1,
+    };
+    const v2Session: DiscoveredSessionSummary = {
+      id: "hosted-alice",
+      source: "route",
+      adapter: "synthetic",
+      persona: "alice",
+      status: "active",
+      session_protocol: "acp_v1_stdio",
+      acp_session_id: "acp-v2",
+      acp_generation: 2,
+      acp_transcript_epoch: "epoch-2",
+      is_busy: false,
+      is_working: false,
+      in_flight_unconfirmed: false,
+      acp_uncertain_permission_fences: [],
+      uncertain_permission_fences_count: 0,
+    };
+
+    let stage: "v1" | "v2-initial" | "v2-qu" | "v2-followup" = "v1";
+    const h = mountAppHarness({
+      initialSessions: [v1Session],
+      initialAgent: "alice",
+      onTranscript: () => {
+        if (stage === "v1") {
+          return jsonResponse({
+            session_id: "hosted-alice",
+            resolved_session_id: "hosted-alice",
+            acp_session_id: "acp-v1",
+            transcript_epoch: "epoch-1",
+            transcript_availability: "available",
+            transcript_truncated: false,
+            transcript_revision: 1,
+            total_turns: 1,
+            turns: [acpTurn(0, "assistant", "V1 unconfirmed fenced turn", "acp-v1-0", false)],
+            is_busy: true,
+            is_working: false,
+            in_flight_unconfirmed: true,
+            uncertain_permission_fences: [SAMPLE_FENCE],
+            uncertain_permission_fences_count: 1,
+            queue: [],
+            queue_epoch: "q-1",
+          });
+        }
+        if (stage === "v2-initial") {
+          return jsonResponse({
+            session_id: "hosted-alice",
+            resolved_session_id: "hosted-alice",
+            acp_session_id: "acp-v2",
+            transcript_epoch: "epoch-2",
+            transcript_availability: "available",
+            transcript_truncated: false,
+            transcript_revision: 1,
+            total_turns: 1,
+            turns: [acpTurn(0, "assistant", "V2 live initial turn", "acp-v2-0", false)],
+            is_busy: false,
+            is_working: false,
+            in_flight_unconfirmed: false,
+            uncertain_permission_fences: [],
+            uncertain_permission_fences_count: 0,
+            queue: [],
+            queue_epoch: "q-2",
+          });
+        }
+        if (stage === "v2-qu") {
+          return jsonResponse({
+            session_id: "hosted-alice",
+            resolved_session_id: "hosted-alice",
+            acp_session_id: "acp-v2",
+            transcript_epoch: "epoch-2",
+            transcript_availability: "available",
+            transcript_truncated: false,
+            transcript_revision: 2,
+            total_turns: 2,
+            turns: [
+              acpTurn(0, "assistant", "V2 live initial turn", "acp-v2-0", false),
+              acpTurn(1, "assistant", "V2 live turn during delayed v1 poll", "acp-v2-1", false),
+            ],
+            queue_unavailable: true,
+          });
+        }
+        return jsonResponse({
+          session_id: "hosted-alice",
+          resolved_session_id: "hosted-alice",
+          acp_session_id: "acp-v2",
+          transcript_epoch: "epoch-2",
+          transcript_availability: "available",
+          transcript_truncated: false,
+          transcript_revision: 3,
+          total_turns: 3,
+          turns: [
+            acpTurn(0, "assistant", "V2 live initial turn", "acp-v2-0", false),
+            acpTurn(1, "assistant", "V2 live turn during delayed v1 poll", "acp-v2-1", false),
+            acpTurn(2, "assistant", "V2 live subsequent read succeeded", "acp-v2-2", false),
+          ],
+          is_busy: false,
+          is_working: false,
+          in_flight_unconfirmed: false,
+          uncertain_permission_fences: [],
+          uncertain_permission_fences_count: 0,
+          queue: [],
+          queue_epoch: "q-3",
+        });
+      },
+    });
+
+    try {
+      // 1. Start on v1/epoch-1 with unconfirmed + S5 fence latched.
+      await screen.findByText("V1 unconfirmed fenced turn");
+      expect(screen.getByText(/Previous send could not be confirmed/i)).toBeInTheDocument();
+      expect(screen.getByTestId("acp-uncertain-permission-fence-banner")).toBeInTheDocument();
+
+      // 2. In-place ACP replacement to idle v2/epoch-2.
+      stage = "v2-initial";
+      h.setSessions([v2Session]);
+      h.refresh();
+      await screen.findByText("V2 live initial turn");
+      expect(screen.queryByText(/Previous send could not be confirmed/i)).toBeNull();
+      expect(screen.queryByTestId("acp-uncertain-permission-fence-banner")).toBeNull();
+      expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Idle");
+
+      // 3. Delayed /sessions poll carrying retired v1/epoch-1 + unconfirmed + S5 fence arrives
+      // while live v2/epoch-2 transcript returns queue_unavailable: true.
+      stage = "v2-qu";
+      h.setSessions([v1Session]);
+      h.refresh();
+      await screen.findByText("V2 live turn during delayed v1 poll");
+      expect(screen.getByText("V2 live initial turn")).toBeInTheDocument();
+      expect(screen.queryByText(/Previous send could not be confirmed/i)).toBeNull();
+      expect(screen.queryByTestId("acp-uncertain-permission-fence-banner")).toBeNull();
+
+      // 4. Subsequent live v2/epoch-2 /transcript read continues to succeed even if /sessions still lags.
+      stage = "v2-followup";
+      h.refresh();
+      await screen.findByText("V2 live subsequent read succeeded");
+      expect(screen.queryByText(/Previous send could not be confirmed/i)).toBeNull();
+      expect(screen.queryByTestId("acp-uncertain-permission-fence-banner")).toBeNull();
+      expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Idle");
+    } finally {
+      h.unmount();
+    }
+  });
+
+  it("ignores delayed retired-epoch /sessions polls after ACP->native rollback without resurrecting ACP badge/unconfirmed or breaking native reads", async () => {
+    const acpV1Session: DiscoveredSessionSummary = {
+      id: "hosted-alice",
+      source: "route",
+      adapter: "synthetic",
+      persona: "alice",
+      status: "active",
+      session_protocol: "acp_v1_stdio",
+      acp_session_id: "acp-v1",
+      acp_generation: 1,
+      acp_transcript_epoch: "epoch-1",
+      is_busy: true,
+      is_working: false,
+      in_flight_unconfirmed: true,
+      acp_uncertain_permission_fences: [SAMPLE_FENCE],
+      uncertain_permission_fences_count: 1,
+    };
+    const nativeSession: DiscoveredSessionSummary = {
+      id: "hosted-alice",
+      source: "route",
+      adapter: "synthetic",
+      persona: "alice",
+      status: "active",
+      session_protocol: "native",
+      updated_at: "2027-01-01T12:10:00Z",
+    };
+
+    let stage: "acp-v1" | "native-1" | "native-2" = "acp-v1";
+    const h = mountAppHarness({
+      initialSessions: [acpV1Session],
+      initialAgent: "alice",
+      onTranscript: () => {
+        if (stage === "acp-v1") {
+          return jsonResponse({
+            session_id: "hosted-alice",
+            resolved_session_id: "hosted-alice",
+            acp_session_id: "acp-v1",
+            transcript_epoch: "epoch-1",
+            transcript_availability: "available",
+            transcript_truncated: false,
+            transcript_revision: 1,
+            total_turns: 1,
+            turns: [acpTurn(0, "assistant", "ACP v1 before rollback", "acp-rb-0", false)],
+            is_busy: true,
+            is_working: false,
+            in_flight_unconfirmed: true,
+            uncertain_permission_fences: [SAMPLE_FENCE],
+            uncertain_permission_fences_count: 1,
+            queue: [],
+            queue_epoch: "q-1",
+          });
+        }
+        if (stage === "native-1") {
+          return jsonResponse({
+            session_id: "hosted-alice",
+            resolved_session_id: "hosted-alice",
+            turns: [
+              {
+                index: 0,
+                role: "assistant",
+                content: "Native rolled back turn 1",
+                thinking: null,
+                tool_calls: [],
+                created_at: "2027-01-01T12:10:00Z",
+              },
+            ],
+            is_busy: false,
+            queue: [],
+          });
+        }
+        return jsonResponse({
+          session_id: "hosted-alice",
+          resolved_session_id: "hosted-alice",
+          turns: [
+            {
+              index: 0,
+              role: "assistant",
+              content: "Native rolled back turn 1",
+              thinking: null,
+              tool_calls: [],
+              created_at: "2027-01-01T12:10:00Z",
+            },
+            {
+              index: 1,
+              role: "assistant",
+              content: "Native live turn after delayed ACP poll",
+              thinking: null,
+              tool_calls: [],
+              created_at: "2027-01-01T12:11:00Z",
+            },
+          ],
+          is_busy: false,
+          queue: [],
+        });
+      },
+    });
+
+    try {
+      // 1. Start on ACP v1/epoch-1 with badge, unconfirmed, and S5 fence active.
+      await screen.findByText("ACP v1 before rollback");
+      expect(screen.getByTestId("session-acp-transport-badge")).toBeInTheDocument();
+      expect(screen.getByTestId("roster-acp-badge-alice")).toBeInTheDocument();
+      expect(screen.getByText(/Previous send could not be confirmed/i)).toBeInTheDocument();
+
+      // 2. Roll back in-place to native on the same sessionId.
+      stage = "native-1";
+      h.setSessions([nativeSession]);
+      h.refresh();
+      await screen.findByText("Native rolled back turn 1");
+      expect(screen.queryByTestId("session-acp-transport-badge")).toBeNull();
+      expect(screen.queryByTestId("roster-acp-badge-alice")).toBeNull();
+      expect(screen.queryByText(/Previous send could not be confirmed/i)).toBeNull();
+      expect(screen.queryByTestId("acp-uncertain-permission-fence-banner")).toBeNull();
+      expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Idle");
+
+      // 3. Delayed /sessions poll carrying retired ACP v1/epoch-1 + in_flight_unconfirmed: true arrives.
+      // Native turns must stay displayed, ACP badge/unconfirmed must NOT resurrect, and native reads keep succeeding.
+      stage = "native-2";
+      h.setSessions([acpV1Session]);
+      h.refresh();
+      await screen.findByText("Native live turn after delayed ACP poll");
+      expect(screen.getByText("Native rolled back turn 1")).toBeInTheDocument();
+      expect(screen.queryByTestId("session-acp-transport-badge")).toBeNull();
+      expect(screen.queryByTestId("roster-acp-badge-alice")).toBeNull();
+      expect(screen.queryByText(/Previous send could not be confirmed/i)).toBeNull();
+      expect(screen.queryByTestId("acp-uncertain-permission-fence-banner")).toBeNull();
+      expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Idle");
+    } finally {
+      h.unmount();
+    }
+  });
+
+  it("ignores delayed retired-epoch /sessions polls for a replaced background ACP agent without regressing background activity-tag", async () => {
+    const aliceSession: DiscoveredSessionSummary = {
+      id: "hosted-alice",
+      source: "route",
+      adapter: "synthetic",
+      persona: "alice",
+      status: "active",
+      session_protocol: "native",
+      updated_at: "2027-01-01T12:00:00Z",
+    };
+    const bobV1Working: DiscoveredSessionSummary = {
+      id: "hosted-bob",
+      source: "route",
+      adapter: "synthetic",
+      persona: "bob",
+      status: "active",
+      session_protocol: "acp_v1_stdio",
+      acp_session_id: "acp-bob-v1",
+      acp_generation: 1,
+      acp_transcript_epoch: "epoch-b1",
+      is_busy: true,
+      is_working: true,
+      updated_at: "2027-01-01T12:00:00Z",
+    };
+    const bobV2Idle: DiscoveredSessionSummary = {
+      id: "hosted-bob",
+      source: "route",
+      adapter: "synthetic",
+      persona: "bob",
+      status: "active",
+      session_protocol: "acp_v1_stdio",
+      acp_session_id: "acp-bob-v2",
+      acp_generation: 2,
+      acp_transcript_epoch: "epoch-b2",
+      is_busy: false,
+      is_working: false,
+      updated_at: "2027-01-01T12:01:00Z",
+    };
+
+    let aliceSeq = 1;
+    let bobStage: "v1-working" | "v2-idle" | "v2-working" = "v1-working";
+    let bobTranscriptReads = 0;
+
+    const h = mountAppHarness({
+      initialSessions: [aliceSession, bobV1Working],
+      initialAgent: "alice",
+      onTranscript: (target) => {
+        if (target === "hosted-bob") {
+          bobTranscriptReads += 1;
+          if (bobStage === "v1-working") {
+            return jsonResponse({
+              session_id: "hosted-bob",
+              resolved_session_id: "hosted-bob",
+              acp_session_id: "acp-bob-v1",
+              transcript_epoch: "epoch-b1",
+              transcript_availability: "available",
+              transcript_truncated: false,
+              transcript_revision: 1,
+              total_turns: 1,
+              turns: [acpTurn(0, "assistant", "Bob v1 working", "acp-b1-0", true)],
+              is_busy: true,
+              is_working: true,
+              queue: [],
+              queue_epoch: "q-b1",
+            });
+          }
+          if (bobStage === "v2-idle") {
+            return jsonResponse({
+              session_id: "hosted-bob",
+              resolved_session_id: "hosted-bob",
+              acp_session_id: "acp-bob-v2",
+              transcript_epoch: "epoch-b2",
+              transcript_availability: "available",
+              transcript_truncated: false,
+              transcript_revision: 1,
+              total_turns: 1,
+              turns: [acpTurn(0, "assistant", "Bob v2 idle", "acp-b2-0", false)],
+              is_busy: false,
+              is_working: false,
+              queue: [],
+              queue_epoch: "q-b2",
+            });
+          }
+          return jsonResponse({
+            session_id: "hosted-bob",
+            resolved_session_id: "hosted-bob",
+            acp_session_id: "acp-bob-v2",
+            transcript_epoch: "epoch-b2",
+            transcript_availability: "available",
+            transcript_truncated: false,
+            transcript_revision: 2,
+            total_turns: 2,
+            turns: [
+              acpTurn(0, "assistant", "Bob v2 idle", "acp-b2-0", false),
+              acpTurn(1, "assistant", "Bob v2 working again", "acp-b2-1", true),
+            ],
+            is_busy: true,
+            is_working: true,
+            queue: [],
+            queue_epoch: "q-b3",
+          });
+        }
+        return jsonResponse({
+          session_id: "hosted-alice",
+          resolved_session_id: "hosted-alice",
+          turns: [
+            {
+              index: 0,
+              role: "assistant",
+              content: `Alice turn seq ${aliceSeq}`,
+              thinking: null,
+              tool_calls: [],
+              created_at: "2027-01-01T12:00:00Z",
+            },
+          ],
+          is_busy: false,
+          queue: [],
+        });
+      },
+    });
+
+    try {
+      // 1. Background Bob starts working on v1/epoch-b1.
+      await screen.findByText("Alice turn seq 1");
+      await waitFor(() => {
+        expect(screen.getByTestId("activity-tag-bob")).toHaveAttribute("data-activity", "working");
+      });
+
+      // 2. Background Bob is replaced in-place by idle v2/epoch-b2.
+      bobStage = "v2-idle";
+      aliceSeq = 2;
+      h.setSessions([aliceSession, bobV2Idle]);
+      h.refresh();
+      await screen.findByText("Alice turn seq 2");
+      await waitFor(() => {
+        expect(screen.getByTestId("activity-tag-bob")).toHaveAttribute("data-activity", "idle");
+      });
+      const readsAfterV2Idle = bobTranscriptReads;
+
+      // 3. Delayed /sessions poll delivers retired v1/epoch-b1 with is_working: true.
+      // Background Bob must NOT regress to working and must NOT issue a hybrid background read.
+      aliceSeq = 3;
+      h.setSessions([aliceSession, bobV1Working]);
+      h.refresh();
+      await screen.findByText("Alice turn seq 3");
+      expect(screen.getByTestId("activity-tag-bob")).toHaveAttribute("data-activity", "idle");
+      expect(bobTranscriptReads).toBe(readsAfterV2Idle);
+
+      // 4. Subsequent live v2/epoch-b2 update still updates background activity normally.
+      bobStage = "v2-working";
+      aliceSeq = 4;
+      h.setSessions([
+        aliceSession,
+        { ...bobV2Idle, is_busy: true, is_working: true, updated_at: "2027-01-01T12:02:00Z" },
+      ]);
+      h.refresh();
+      await screen.findByText("Alice turn seq 4");
+      await waitFor(() => {
+        expect(screen.getByTestId("activity-tag-bob")).toHaveAttribute("data-activity", "working");
+      });
+    } finally {
+      h.unmount();
+    }
+  });
 });

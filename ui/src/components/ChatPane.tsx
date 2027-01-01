@@ -1846,10 +1846,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     acpSessionId,
     acpTranscriptEpoch,
   });
-  const trimmedSessionId = sessionId ? sessionId.trim() : "";
-  const trackedState = trimmedSessionId ? acpTracker.sessions.get(trimmedSessionId) : undefined;
-  const effectiveProtocol = sessionProtocol ?? trackedState?.sessionProtocol ?? null;
-  const effectiveAcpSessionId = acpSessionId ?? trackedState?.acpSessionId ?? null;
+  const effectiveProtocol = incarnationObs.effectiveProtocol;
+  const effectiveAcpSessionId = incarnationObs.effectiveAcpSessionId;
   const selectionChanged =
     previousIdentity.agentName !== agentName ||
     previousIdentity.sessionId !== sessionId ||
@@ -1877,9 +1875,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       principal,
       agentName,
       sessionId,
-      sessionProtocol,
-      acpSessionId,
-      acpTranscriptEpoch,
+      sessionProtocol: effectiveProtocol,
+      acpSessionId: effectiveAcpSessionId,
+      acpTranscriptEpoch: incarnationObs.effectiveEpoch,
     };
   }
   const owner = ownerRef.current;
@@ -1911,7 +1909,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     string | null
   >(null);
 
-  const isAcpSession = sessionProtocol === "acp_v1_stdio";
+  const isAcpSession = effectiveProtocol === "acp_v1_stdio";
   const [liveAcpState, setLiveAcpState] = React.useState<{
     sessionId: string | null;
     config: InteractiveSessionConfig | null;
@@ -1937,7 +1935,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       permissions: null,
       lastOutcome: null,
     });
-  }, [sessionId, sessionProtocol]);
+  }, [sessionId, effectiveProtocol]);
 
   React.useEffect(() => {
     if (!isAcpSession || !sessionId || !apiClient) return;
@@ -3640,7 +3638,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         setInternalLoading(false);
       }
     }
-  }, [apiClient, turns, sessionId, agentName, sessionProtocol, acpSessionId, acpTranscriptEpoch, isAcpSession, owner.authEpoch, owner.selectionEpoch, owner.resetEpoch, owner.sessionProtocol, owner.acpSessionId, owner.acpTranscriptEpoch, token, readGuard, acpTracker]);
+  }, [apiClient, turns, sessionId, agentName, effectiveProtocol, effectiveAcpSessionId, isAcpSession, owner.authEpoch, owner.selectionEpoch, owner.resetEpoch, owner.sessionProtocol, owner.acpSessionId, owner.acpTranscriptEpoch, token, readGuard, acpTracker]);
 
   // Snapshot changes must not schedule another read; selection/auth changes do.
   const fetchTranscriptRef = React.useRef(fetchTranscript);
@@ -6725,7 +6723,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         returnToSettingsLabel={returnToSettingsLabel}
         onReturnToSettings={onReturnToSettings}
         authority={authority}
-        sessionProtocol={sessionProtocol}
+        sessionProtocol={effectiveProtocol}
         acpConfig={effectiveAcpConfig}
         acpOperationSupport={effectiveAcpOperationSupport}
         acpUsage={effectiveAcpUsage}

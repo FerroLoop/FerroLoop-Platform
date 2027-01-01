@@ -253,6 +253,20 @@ export function clearSessionIncarnation(
   tracker.sessions.delete(normalized);
 }
 
+/**
+ * Returns `true` when `sessionId` is tracked and `acpTranscriptEpoch` is already in its
+ * `retiredEpochs` set.
+ */
+export function isSessionSummaryRetired(
+  tracker: AcpIncarnationTracker,
+  sessionId: string | null | undefined,
+  acpTranscriptEpoch: string | null | undefined,
+): boolean {
+  const normalizedSessionId = trimOrNull(sessionId);
+  if (!normalizedSessionId) return false;
+  return isSessionEpochRetired(tracker.sessions.get(normalizedSessionId), acpTranscriptEpoch);
+}
+
 export interface ObserveSessionIncarnationInput {
   sessionId: string | null;
   sessionProtocol?: SessionProtocolKind | null;
@@ -263,6 +277,12 @@ export interface ObserveSessionIncarnationInput {
 
 export interface ObserveSessionIncarnationResult {
   changed: boolean;
+  /** `true` only when a delayed observation carrying an already-retired epoch was rejected without mutating state. */
+  rejected: boolean;
+  /** Authoritative session protocol (never regresses on a rejected retired-epoch poll). */
+  effectiveProtocol: SessionProtocolKind | null;
+  /** Authoritative ACP session ID (never regresses on a rejected retired-epoch poll). */
+  effectiveAcpSessionId: string | null;
   /** Resolved epoch to place on `TranscriptReadOwner` (never regresses to a retired epoch). */
   effectiveEpoch: string | null;
 }
@@ -286,6 +306,9 @@ export function observeSessionIncarnation(
   if (!nextSessionId) {
     return {
       changed: false,
+      rejected: false,
+      effectiveProtocol: nextProtocol,
+      effectiveAcpSessionId: nextAcpSessionId,
       effectiveEpoch: nextProtocol === "acp_v1_stdio" ? rawNextEpoch : null,
     };
   }
@@ -297,11 +320,24 @@ export function observeSessionIncarnation(
     state.acpSessionId = nextAcpSessionId;
     state.currentEpoch = nextProtocol === "acp_v1_stdio" ? rawNextEpoch : null;
     state.lastObservedSessionEpoch = hasExplicitEpoch ? rawNextEpoch : undefined;
-    return { changed: true, effectiveEpoch: state.currentEpoch };
+    return {
+      changed: true,
+      rejected: false,
+      effectiveProtocol: state.sessionProtocol,
+      effectiveAcpSessionId: state.acpSessionId,
+      effectiveEpoch: state.currentEpoch,
+    };
   }
 
   if (rawNextEpoch && isSessionEpochRetired(state, rawNextEpoch)) {
-    return { changed: false, effectiveEpoch: state.currentEpoch };
+    // Stale `/sessions` observation carrying an already-superseded epoch — reject without mutating state.
+    return {
+      changed: false,
+      rejected: true,
+      effectiveProtocol: state.sessionProtocol,
+      effectiveAcpSessionId: state.acpSessionId,
+      effectiveEpoch: state.currentEpoch,
+    };
   }
 
   const protocolChanged =
@@ -318,10 +354,10 @@ export function observeSessionIncarnation(
     // replacement or rollback): retire the superseded incarnation's epoch.
     retireSessionEpoch(state, state.currentEpoch);
     retireSessionEpoch(state, state.watermark?.transcriptEpoch);
-    state.sessionProtocol = nextProtocol;
+    state.sessionProtocol = nextProtocol ?? state.sessionProtocol;
     state.acpSessionId = nextAcpSessionId;
     state.watermark = null;
-    if (nextProtocol === "acp_v1_stdio") {
+    if (state.sessionProtocol === "acp_v1_stdio") {
       state.currentEpoch =
         rawNextEpoch && !isSessionEpochRetired(state, rawNextEpoch) ? rawNextEpoch : null;
     } else {
@@ -332,7 +368,13 @@ export function observeSessionIncarnation(
         ? null
         : rawNextEpoch
       : undefined;
-    return { changed: true, effectiveEpoch: state.currentEpoch };
+    return {
+      changed: true,
+      rejected: false,
+      effectiveProtocol: state.sessionProtocol,
+      effectiveAcpSessionId: state.acpSessionId,
+      effectiveEpoch: state.currentEpoch,
+    };
   }
 
   // Same session/protocol/acpSessionId — check if metadata enriched or epoch advanced/stopped.
@@ -348,11 +390,23 @@ export function observeSessionIncarnation(
     if (hasExplicitEpoch) {
       state.lastObservedSessionEpoch = rawNextEpoch;
     }
-    return { changed: false, effectiveEpoch: null };
+    return {
+      changed: false,
+      rejected: false,
+      effectiveProtocol: state.sessionProtocol,
+      effectiveAcpSessionId: state.acpSessionId,
+      effectiveEpoch: null,
+    };
   }
 
   if (!hasExplicitEpoch) {
-    return { changed: false, effectiveEpoch: state.currentEpoch };
+    return {
+      changed: false,
+      rejected: false,
+      effectiveProtocol: state.sessionProtocol,
+      effectiveAcpSessionId: state.acpSessionId,
+      effectiveEpoch: state.currentEpoch,
+    };
   }
 
   if (rawNextEpoch === null) {
@@ -367,21 +421,34 @@ export function observeSessionIncarnation(
       retireSessionEpoch(state, state.watermark?.transcriptEpoch);
       state.currentEpoch = null;
       state.watermark = null;
-      return { changed: true, effectiveEpoch: null };
+      return {
+        changed: true,
+        rejected: false,
+        effectiveProtocol: state.sessionProtocol,
+        effectiveAcpSessionId: state.acpSessionId,
+        effectiveEpoch: null,
+      };
     }
     // Unchanged stale `null` (or `undefined -> null`) while `/transcript` may have already
     // discovered a live epoch ahead of `/sessions` — preserve `state.currentEpoch`.
-    return { changed: false, effectiveEpoch: state.currentEpoch };
+    return {
+      changed: false,
+      rejected: false,
+      effectiveProtocol: state.sessionProtocol,
+      effectiveAcpSessionId: state.acpSessionId,
+      effectiveEpoch: state.currentEpoch,
+    };
   }
 
   if (rawNextEpoch === state.currentEpoch) {
     state.lastObservedSessionEpoch = rawNextEpoch;
-    return { changed: false, effectiveEpoch: state.currentEpoch };
-  }
-
-  if (isSessionEpochRetired(state, rawNextEpoch)) {
-    // Stale `/sessions` observation carrying an already-superseded epoch — do not regress.
-    return { changed: false, effectiveEpoch: state.currentEpoch };
+    return {
+      changed: false,
+      rejected: false,
+      effectiveProtocol: state.sessionProtocol,
+      effectiveAcpSessionId: state.acpSessionId,
+      effectiveEpoch: state.currentEpoch,
+    };
   }
 
   // Fresh epoch (spin-up, cold-boot Load, or explicit Resume restart on same acp_session_id).
@@ -390,7 +457,13 @@ export function observeSessionIncarnation(
   state.currentEpoch = rawNextEpoch;
   state.lastObservedSessionEpoch = rawNextEpoch;
   state.watermark = null;
-  return { changed: true, effectiveEpoch: rawNextEpoch };
+  return {
+    changed: true,
+    rejected: false,
+    effectiveProtocol: state.sessionProtocol,
+    effectiveAcpSessionId: state.acpSessionId,
+    effectiveEpoch: rawNextEpoch,
+  };
 }
 
 export type AcpTranscriptRejectReason =
