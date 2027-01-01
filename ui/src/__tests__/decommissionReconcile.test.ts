@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   clearDecommissionMarkersForTarget,
+  clearRetiredDecommissionMarkersForTarget,
   createDecommissionReconcileStore,
   isReplacementForCaptured,
   isSameIncarnationAsCaptured,
@@ -87,6 +88,24 @@ describe("decommissionReconcile pure state machine", () => {
     });
     expect(isReplacementForCaptured(nativeRollback, captured)).toBe(true);
 
+    // Same session_id + persona, ACP-to-Native rollback with omitted session_protocol + null ACP fields -> replacement
+    const omittedProtocolNativeRollback = makeSession({
+      session_protocol: undefined,
+      acp_session_id: null,
+      acp_transcript_epoch: null,
+    });
+    expect(isSameIncarnationAsCaptured(omittedProtocolNativeRollback, captured)).toBe(false);
+    expect(isReplacementForCaptured(omittedProtocolNativeRollback, captured)).toBe(true);
+
+    // Partial ACP row (omitted session_protocol, but matching acp_session_id) -> still same incarnation
+    const partialAcpRow = makeSession({
+      session_protocol: undefined,
+      acp_session_id: "acp-v1",
+      acp_transcript_epoch: null,
+    });
+    expect(isSameIncarnationAsCaptured(partialAcpRow, captured)).toBe(true);
+    expect(isReplacementForCaptured(partialAcpRow, captured)).toBe(false);
+
     // Different concrete session_id for same persona -> replacement
     const newConcreteId = makeSession({ id: "synthetic:qual-stop-2" });
     expect(isReplacementForCaptured(newConcreteId, captured)).toBe(true);
@@ -118,7 +137,6 @@ describe("decommissionReconcile pure state machine", () => {
       personaKey: "qual-stop",
       sessionId: "synthetic:qual-stop",
       minSessionsSeq: 5,
-      minRosterSeq: 5,
       captured: makeCaptured(),
       capturedOwner: makeOwner(),
     });
@@ -167,7 +185,6 @@ describe("decommissionReconcile pure state machine", () => {
       personaKey: "qual-stop",
       sessionId: "synthetic:qual-stop",
       minSessionsSeq: 10,
-      minRosterSeq: 10,
       captured: makeCaptured({ acpSessionId: "acp-v1", acpTranscriptEpoch: "epoch-1" }),
       capturedOwner: makeOwner({ acpSessionId: "acp-v1", acpTranscriptEpoch: "epoch-1" }),
     });
@@ -178,7 +195,6 @@ describe("decommissionReconcile pure state machine", () => {
       personaKey: "qual-stop",
       sessionId: "synthetic:qual-stop",
       minSessionsSeq: 12,
-      minRosterSeq: 12,
       captured: makeCaptured({ acpSessionId: "acp-v2", acpTranscriptEpoch: "epoch-2" }),
       capturedOwner: makeOwner({ acpSessionId: "acp-v2", acpTranscriptEpoch: "epoch-2" }),
     });
@@ -204,7 +220,6 @@ describe("decommissionReconcile pure state machine", () => {
       personaKey: "qual-stop",
       sessionId: "synthetic:qual-stop",
       minSessionsSeq: 15,
-      minRosterSeq: 15,
       captured: makeCaptured({ acpSessionId: "acp-v2", acpTranscriptEpoch: "epoch-2" }),
       capturedOwner: makeOwner({ acpSessionId: "acp-v2", acpTranscriptEpoch: "epoch-2" }),
     });
@@ -246,5 +261,49 @@ describe("decommissionReconcile pure state machine", () => {
     resetDecommissionReconcileStore(store);
     expect(store.pending.size).toBe(0);
     expect(store.retired.size).toBe(0);
+  });
+
+  it("clearRetiredDecommissionMarkersForTarget clears retired markers while preserving pending reconciliation for confirmed_replaced", () => {
+    const store = createDecommissionReconcileStore();
+    registerPendingDecommission(store, {
+      authEpoch: 1,
+      personaKey: "qual-stop",
+      sessionId: "synthetic:qual-stop",
+      minSessionsSeq: 20,
+      captured: makeCaptured({ acpSessionId: "acp-v1", acpTranscriptEpoch: "epoch-1" }),
+      capturedOwner: makeOwner({ acpSessionId: "acp-v1", acpTranscriptEpoch: "epoch-1" }),
+    });
+    markTargetRetiredDecommission(store, {
+      authEpoch: 1,
+      personaKey: "qual-other",
+      sessionId: "synthetic:qual-other",
+      retiredIdentity: makeCaptured({ personaKey: "qual-other", sessionId: "synthetic:qual-other" }),
+    });
+
+    // Clearing retired markers on rapid WS session.spun_up must NOT drop pending qual-stop!
+    expect(
+      clearRetiredDecommissionMarkersForTarget(store, 1, {
+        personaKey: "qual-stop",
+        sessionId: "synthetic:qual-stop",
+      }),
+    ).toBe(false);
+    expect(isTargetPendingDecommission(store, 1, { personaKey: "qual-stop" })).toBe(true);
+
+    // It DOES clear retired markers for a retired target.
+    expect(
+      clearRetiredDecommissionMarkersForTarget(store, 1, { personaKey: "qual-other" }),
+    ).toBe(true);
+    expect(isTargetRetiredDecommission(store, 1, { personaKey: "qual-other" })).toBe(false);
+
+    // Post-spun_up /api/v1/sessions still emits confirmed_replaced for pending qual-stop!
+    const v2 = makeSession({ acp_session_id: "acp-v2", acp_transcript_epoch: "epoch-2" });
+    const result = reconcileSessionsSnapshot(store, {
+      authEpoch: 1,
+      refreshSeq: 21,
+      sessions: [v2],
+    });
+    expect(result.actions).toHaveLength(1);
+    expect(result.actions[0].kind).toBe("confirmed_replaced");
+    expect(result.actions[0].entry.captured.acpSessionId).toBe("acp-v1");
   });
 });

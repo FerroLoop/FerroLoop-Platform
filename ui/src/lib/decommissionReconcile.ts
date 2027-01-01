@@ -48,8 +48,6 @@ export interface PendingDecommissionEntry {
   sessionId: string | null;
   /** Minimum `sessionsRefreshSeq` strictly greater than the invalidation sequence at WS arrival. */
   minSessionsSeq: number;
-  /** Minimum `rosterRefreshSeq` strictly greater than the invalidation sequence at WS arrival. */
-  minRosterSeq: number;
   /** Captured prior incarnation before post-event reconciliation ran. */
   captured: CapturedSessionIdentity;
   /** Owner snapshot matching the captured prior incarnation, for targeted cache discard. */
@@ -139,6 +137,16 @@ export function isSameIncarnationAsCaptured(
   if (captured.acpTranscriptEpoch && nextEpoch && nextEpoch !== captured.acpTranscriptEpoch) {
     return false;
   }
+  // An ACP session rolled back to a Native PTY row (omitted `session_protocol` and null ACP
+  // metadata) is a new incarnation, not the prior ACP incarnation.
+  if (
+    captured.sessionProtocol === "acp_v1_stdio" &&
+    nextProtocol === null &&
+    nextAcpSessionId === null &&
+    nextEpoch === null
+  ) {
+    return false;
+  }
   const nextHydrationGen = trimOrNull(session.hosted_launch?.hydration_generation);
   if (
     captured.hostedHydrationGeneration &&
@@ -211,7 +219,6 @@ export interface RegisterPendingDecommissionInput {
   personaKey: string;
   sessionId: string | null;
   minSessionsSeq: number;
-  minRosterSeq: number;
   captured: CapturedSessionIdentity;
   capturedOwner: TranscriptReadOwner | null;
 }
@@ -219,7 +226,7 @@ export interface RegisterPendingDecommissionInput {
 /**
  * Registers or advances a pending WS `session.decommission` invalidation.
  * Duplicate teardown events preserve the original captured prior identity while advancing
- * `minSessionsSeq`/`minRosterSeq` so reconciliation still waits for a strictly post-event read.
+ * `minSessionsSeq` so reconciliation still waits for a strictly post-event read.
  */
 export function registerPendingDecommission(
   store: DecommissionReconcileStore,
@@ -233,7 +240,6 @@ export function registerPendingDecommission(
   const existing = store.pending.get(key);
   if (existing && existing.authEpoch === input.authEpoch) {
     existing.minSessionsSeq = Math.max(existing.minSessionsSeq, input.minSessionsSeq);
-    existing.minRosterSeq = Math.max(existing.minRosterSeq, input.minRosterSeq);
     if (!existing.sessionId && sessionId) {
       existing.sessionId = sessionId;
     }
@@ -245,7 +251,6 @@ export function registerPendingDecommission(
     personaKey,
     sessionId,
     minSessionsSeq: input.minSessionsSeq,
-    minRosterSeq: input.minRosterSeq,
     captured: {
       ...input.captured,
       personaKey: personaKey || input.captured.personaKey,
@@ -286,8 +291,28 @@ export function markTargetRetiredDecommission(
 }
 
 /**
- * Clears pending and retired markers for a target when an explicit live creation/restart event
- * arrives (`session.spun_up`, `session.remodeled`, `session.restarted`, or local `handleSpinUp`).
+ * Clears ONLY retired markers for a target when an explicit live creation/restart WebSocket event
+ * arrives (`session.spun_up`, `session.remodeled`, `session.restarted`). Preserves any in-flight
+ * `pending` entry so the forced post-event `/api/v1/sessions` read still emits `confirmed_replaced`
+ * and cleanly discards the captured prior incarnation's caches.
+ */
+export function clearRetiredDecommissionMarkersForTarget(
+  store: DecommissionReconcileStore,
+  authEpoch: number,
+  query: TargetQuery,
+): boolean {
+  let changed = false;
+  for (const [key, entry] of Array.from(store.retired.entries())) {
+    if (entry.authEpoch !== authEpoch || entryMatchesQuery(entry, query)) {
+      store.retired.delete(key);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+/**
+ * Clears pending and retired markers for a target when a local `handleSpinUpSession` completes.
  */
 export function clearDecommissionMarkersForTarget(
   store: DecommissionReconcileStore,

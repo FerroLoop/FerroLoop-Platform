@@ -39,8 +39,10 @@ import {
 } from "./lib/acpTranscriptState";
 import {
   clearDecommissionMarkersForTarget,
+  clearRetiredDecommissionMarkersForTarget,
   createDecommissionReconcileStore,
   isReplacementForCaptured,
+  isSameIncarnationAsCaptured,
   isTargetPendingDecommission,
   isTargetPendingOrRetiredDecommission,
   isTargetRetiredDecommission,
@@ -1436,7 +1438,7 @@ export const App: React.FC<AppProps> = ({
   // Entries live only while their authenticated target mutation is in flight.
   const pendingTranscriptResetsRef = useRef(new Set<TranscriptReadOwner>());
   const isTranscriptResetPending = useCallback((owner: TranscriptReadOwner) =>
-    Array.from(pendingTranscriptResetsRef.current).some((reset) => sameTranscriptTarget(reset, owner)), []);
+    Array.from(pendingTranscriptResetsRef.current).some((reset) => sameOwnerIncarnation(reset, owner)), []);
   const [transcriptSnapshot, setTranscriptSnapshot] = useState<{
     owner: TranscriptReadOwner;
     turns: TranscriptTurn[];
@@ -1553,12 +1555,37 @@ export const App: React.FC<AppProps> = ({
       sameIncarnation
       ? { ...previous, owner: nextOwner } : previous);
   }, [transcriptGuard, clearUnconfirmedForSession]);
+  const tornDownTargetsRef = useRef<Set<string>>(new Set());
+  const tornDownIncarnationsRef = useRef<Map<string, CapturedSessionIdentity>>(new Map());
+  const tornDownEntriesRef = useRef<
+    Map<
+      string,
+      {
+        sessionIdLower: string | null;
+        personaKey: string;
+        captured: CapturedSessionIdentity;
+        minSessionsSeq: number;
+      }
+    >
+  >(new Map());
+  const decommissionReconcileRef = useRef(createDecommissionReconcileStore());
+  const [decommissionReconcileVersion, setDecommissionReconcileVersion] = useState(0);
   const selectTranscriptAgent = useCallback((nameKey: string) => {
     const key = nameKey.trim().toLowerCase();
-    const matched =
-      sessions.find((session) => (session.persona ?? "").toLowerCase() === key) ??
-      routes.find((route) => (route.persona ?? "").toLowerCase() === key) ??
-      null;
+    const matchedFromSessions =
+      sessions.find((session) => (session.persona ?? "").toLowerCase() === key) ?? null;
+    const matchedFromRoutes = matchedFromSessions
+      ? null
+      : routes.find(
+          (route) =>
+            (route.persona ?? "").toLowerCase() === key &&
+            !isTargetPendingOrRetiredDecommission(
+              decommissionReconcileRef.current,
+              ownerRef.current.authEpoch,
+              { personaKey: key, sessionId: route.id },
+            ),
+        ) ?? null;
+    const matched = matchedFromSessions ?? matchedFromRoutes;
     const incarnationObs = observeSessionIncarnation(acpTrackerRef.current, {
       sessionId: matched?.id ?? null,
       sessionProtocol: matched?.session_protocol ?? null,
@@ -1571,7 +1598,7 @@ export const App: React.FC<AppProps> = ({
       acpTranscriptEpoch: incarnationObs.effectiveEpoch,
       replaced: incarnationObs.replaced,
     });
-  }, [sessions, routes, advanceTranscriptSelection]);
+  }, [sessions, routes, advanceTranscriptSelection, decommissionReconcileVersion]);
   useEffect(() => { mountedRef.current = true; return () => {
     mountedRef.current = false; transcriptGuard.invalidate();
   }; }, [transcriptGuard]);
@@ -1624,10 +1651,6 @@ export const App: React.FC<AppProps> = ({
   const sessionsAppliedSeqRef = useRef<number>(0);
   const sessionsInvalidationSeqRef = useRef<number>(0);
   const rosterInvalidationSeqRef = useRef<number>(0);
-  const tornDownTargetsRef = useRef<Set<string>>(new Set());
-  const tornDownIncarnationsRef = useRef<Map<string, CapturedSessionIdentity>>(new Map());
-  const decommissionReconcileRef = useRef(createDecommissionReconcileStore());
-  const [decommissionReconcileVersion, setDecommissionReconcileVersion] = useState(0);
   const discardTranscriptTargetRef = useRef<
     (resetOwner: TranscriptReadOwner, teardown?: boolean) => void
   >(() => {});
@@ -1702,6 +1725,7 @@ export const App: React.FC<AppProps> = ({
     rosterInvalidationSeqRef.current = 0;
     tornDownTargetsRef.current.clear();
     tornDownIncarnationsRef.current.clear();
+    tornDownEntriesRef.current.clear();
     resetDecommissionReconcileStore(decommissionReconcileRef.current);
     optimisticPromptRef.current = [];
     backgroundTranscriptsRef.current = {};
@@ -2419,11 +2443,19 @@ export const App: React.FC<AppProps> = ({
         if (!persona || persona === selectedKey || scannedPersonas.has(persona)) {
           continue;
         }
+        const decommQuery = { personaKey: persona, sessionId: session.id };
         if (
-          isTargetPendingDecommission(decommissionReconcileRef.current, ownerRef.current.authEpoch, {
-            personaKey: persona,
-            sessionId: session.id,
-          })
+          isTargetPendingDecommission(
+            decommissionReconcileRef.current,
+            ownerRef.current.authEpoch,
+            decommQuery,
+          ) ||
+          (activityOnly &&
+            isTargetRetiredDecommission(
+              decommissionReconcileRef.current,
+              ownerRef.current.authEpoch,
+              decommQuery,
+            ))
         ) {
           scannedPersonas.add(persona);
           continue;
@@ -2538,7 +2570,19 @@ export const App: React.FC<AppProps> = ({
         const bgRes = await apiClient.getSessionTranscript(session.id).catch(() => null);
         if (activityRead) activityRead.pending = false;
         if (!mountedRef.current || loggedOutRef.current || !sameTranscriptOwner(viewOwner, ownerRef.current)) return;
-        if (isTranscriptResetPending(bgOwner) || !transcriptGuard.accepts(ticket, backgroundOwnersRef.current[persona] ?? bgOwner)) continue;
+        const currentBgOwner = backgroundOwnersRef.current[persona];
+        if (
+          isTranscriptResetPending(bgOwner) ||
+          !currentBgOwner ||
+          !transcriptGuard.accepts(ticket, currentBgOwner) ||
+          isTargetPendingOrRetiredDecommission(
+            decommissionReconcileRef.current,
+            viewOwner.authEpoch,
+            { personaKey: persona, sessionId: session.id },
+          )
+        ) {
+          continue;
+        }
         if (bgRes && isObservedTranscriptTurns(bgRes.turns) && (!bgRes.resolved_session_id || bgRes.resolved_session_id === session.id)) {
           const bgEval = evaluateAcpTranscriptResponse(
             acpTrackerRef.current,
@@ -2609,57 +2653,101 @@ export const App: React.FC<AppProps> = ({
       const normPersona = personaKey.trim().toLowerCase();
       const trimmedSessionId = rawSessionId && rawSessionId.trim() ? rawSessionId.trim() : null;
       const currentOwner = ownerRef.current;
-      const ownerMatches =
-        (normPersona.length > 0 && currentOwner.agentKey === normPersona) ||
-        (trimmedSessionId !== null && currentOwner.sessionId === trimmedSessionId);
+      const matchedByIdInSessions = trimmedSessionId
+        ? sessionsRef.current.find((s) => s.id === trimmedSessionId) ?? null
+        : null;
+      const matchedByPersonaInSessions = normPersona
+        ? sessionsRef.current.find(
+            (s) => (s.persona ?? "").trim().toLowerCase() === normPersona,
+          ) ?? null
+        : null;
+      // Only fall back to persona lookup in sessions when no concrete session_id was supplied.
       const matchedInSessions =
-        (trimmedSessionId
-          ? sessionsRef.current.find((s) => s.id === trimmedSessionId)
-          : undefined) ??
-        (normPersona
-          ? sessionsRef.current.find((s) => (s.persona ?? "").trim().toLowerCase() === normPersona)
-          : undefined) ??
-        null;
-      const cachedOwner = normPersona ? cachedTranscriptOwnersRef.current[normPersona] : undefined;
-      const bgOwner = normPersona ? backgroundOwnersRef.current[normPersona] : undefined;
+        matchedByIdInSessions ?? (!trimmedSessionId ? matchedByPersonaInSessions : null);
+
+      const fallbackPersonaFromOwners = trimmedSessionId
+        ? (currentOwner.sessionId === trimmedSessionId ? currentOwner.agentKey : "") ||
+          Object.values(cachedTranscriptOwnersRef.current).find(
+            (o) => o.sessionId === trimmedSessionId && o.agentKey,
+          )?.agentKey ||
+          Object.values(backgroundOwnersRef.current).find(
+            (o) => o.sessionId === trimmedSessionId && o.agentKey,
+          )?.agentKey ||
+          ""
+        : "";
+      const resolvedPersona =
+        normPersona ||
+        (matchedInSessions?.persona ?? "").trim().toLowerCase() ||
+        fallbackPersonaFromOwners.trim().toLowerCase();
+
+      const cachedOwner = resolvedPersona
+        ? cachedTranscriptOwnersRef.current[resolvedPersona]
+        : undefined;
+      const bgOwner = resolvedPersona
+        ? backgroundOwnersRef.current[resolvedPersona]
+        : undefined;
+      const ownerMatchesPersona =
+        resolvedPersona.length > 0 && currentOwner.agentKey === resolvedPersona;
+      const ownerMatchesSession =
+        trimmedSessionId !== null && currentOwner.sessionId === trimmedSessionId;
+
+      // Prefer explicit `trimmedSessionId` over `currentOwner.sessionId` when both are non-empty and differ.
       const resolvedSessionId =
-        (ownerMatches ? currentOwner.sessionId : null) ??
-        matchedInSessions?.id ??
         trimmedSessionId ??
+        (ownerMatchesPersona ? currentOwner.sessionId : null) ??
+        matchedInSessions?.id ??
         cachedOwner?.sessionId ??
         bgOwner?.sessionId ??
         null;
+
+      const sessionIdCompatible = (candidateSessionId: string | null | undefined): boolean =>
+        !resolvedSessionId || !candidateSessionId || candidateSessionId === resolvedSessionId;
+
+      const ownerIncarnationMatches =
+        (ownerMatchesSession || ownerMatchesPersona) &&
+        sessionIdCompatible(currentOwner.sessionId);
+      const cachedIncarnationMatches = Boolean(
+        cachedOwner && sessionIdCompatible(cachedOwner.sessionId),
+      );
+      const bgIncarnationMatches = Boolean(
+        bgOwner && sessionIdCompatible(bgOwner.sessionId),
+      );
+      const matchedSessionIncarnation =
+        matchedInSessions && sessionIdCompatible(matchedInSessions.id)
+          ? matchedInSessions
+          : null;
+
       const tracked = resolvedSessionId
         ? acpTrackerRef.current.sessions.get(resolvedSessionId)
         : undefined;
       const sessionProtocol =
-        (ownerMatches ? currentOwner.sessionProtocol : null) ??
-        matchedInSessions?.session_protocol ??
+        (ownerIncarnationMatches ? currentOwner.sessionProtocol : null) ??
+        matchedSessionIncarnation?.session_protocol ??
         tracked?.sessionProtocol ??
-        cachedOwner?.sessionProtocol ??
-        bgOwner?.sessionProtocol ??
+        (cachedIncarnationMatches ? cachedOwner?.sessionProtocol : null) ??
+        (bgIncarnationMatches ? bgOwner?.sessionProtocol : null) ??
         null;
       const acpSessionId =
-        (ownerMatches ? currentOwner.acpSessionId : null) ??
-        matchedInSessions?.acp_session_id ??
+        (ownerIncarnationMatches ? currentOwner.acpSessionId : null) ??
+        matchedSessionIncarnation?.acp_session_id ??
         tracked?.acpSessionId ??
-        cachedOwner?.acpSessionId ??
-        bgOwner?.acpSessionId ??
+        (cachedIncarnationMatches ? cachedOwner?.acpSessionId : null) ??
+        (bgIncarnationMatches ? bgOwner?.acpSessionId : null) ??
         null;
       const acpTranscriptEpoch =
-        (ownerMatches ? currentOwner.acpTranscriptEpoch : null) ??
-        (typeof matchedInSessions?.acp_transcript_epoch === "string"
-          ? matchedInSessions.acp_transcript_epoch
+        (ownerIncarnationMatches ? currentOwner.acpTranscriptEpoch : null) ??
+        (typeof matchedSessionIncarnation?.acp_transcript_epoch === "string"
+          ? matchedSessionIncarnation.acp_transcript_epoch
           : null) ??
         tracked?.currentEpoch ??
-        cachedOwner?.acpTranscriptEpoch ??
-        bgOwner?.acpTranscriptEpoch ??
+        (cachedIncarnationMatches ? cachedOwner?.acpTranscriptEpoch : null) ??
+        (bgIncarnationMatches ? bgOwner?.acpTranscriptEpoch : null) ??
         null;
       const hostedHydrationGeneration =
-        matchedInSessions?.hosted_launch?.hydration_generation?.trim() || null;
+        matchedSessionIncarnation?.hosted_launch?.hydration_generation?.trim() || null;
 
       const captured: CapturedSessionIdentity = {
-        personaKey: normPersona,
+        personaKey: resolvedPersona,
         sessionId: resolvedSessionId,
         sessionProtocol,
         acpSessionId,
@@ -2667,13 +2755,13 @@ export const App: React.FC<AppProps> = ({
         hostedHydrationGeneration,
       };
       const capturedOwner: TranscriptReadOwner | null =
-        normPersona || resolvedSessionId
+        resolvedPersona || resolvedSessionId
           ? {
               authEpoch: currentOwner.authEpoch,
-              selectionEpoch: ownerMatches ? currentOwner.selectionEpoch : 0,
-              agentKey: normPersona || (ownerMatches ? currentOwner.agentKey : ""),
+              selectionEpoch: ownerIncarnationMatches ? currentOwner.selectionEpoch : 0,
+              agentKey: resolvedPersona,
               sessionId: resolvedSessionId,
-              resetEpoch: ownerMatches ? currentOwner.resetEpoch : 0,
+              resetEpoch: ownerIncarnationMatches ? currentOwner.resetEpoch : 0,
               sessionProtocol,
               acpSessionId,
               acpTranscriptEpoch,
@@ -2729,6 +2817,195 @@ export const App: React.FC<AppProps> = ({
     }
   }, [apiClient]);
 
+  const clearLocalTornDownForTarget = useCallback(
+    (personaKey?: string | null, sessionId?: string | null): boolean => {
+      const pKey = (personaKey ?? "").trim().toLowerCase();
+      const sKey = (sessionId ?? "").trim().toLowerCase();
+      let removed = false;
+      for (const [entryKey, entry] of Array.from(tornDownEntriesRef.current.entries())) {
+        const matchesEntry =
+          (pKey.length > 0 && entry.personaKey === pKey) ||
+          (sKey.length > 0 && entry.sessionIdLower === sKey);
+        if (matchesEntry) {
+          tornDownEntriesRef.current.delete(entryKey);
+          if (entry.sessionIdLower) {
+            tornDownTargetsRef.current.delete(entry.sessionIdLower);
+            tornDownIncarnationsRef.current.delete(entry.sessionIdLower);
+          }
+          if (entry.personaKey) {
+            tornDownTargetsRef.current.delete(entry.personaKey);
+            tornDownIncarnationsRef.current.delete(entry.personaKey);
+          }
+          removed = true;
+        }
+      }
+      if (pKey && tornDownTargetsRef.current.delete(pKey)) removed = true;
+      if (pKey) tornDownIncarnationsRef.current.delete(pKey);
+      if (sKey && tornDownTargetsRef.current.delete(sKey)) removed = true;
+      if (sKey) tornDownIncarnationsRef.current.delete(sKey);
+      return removed;
+    },
+    [],
+  );
+
+  const filterAndReconcileTornDownSessions = useCallback(
+    (
+      rawSessions: readonly DiscoveredSessionSummary[],
+      refreshSeq: number,
+      isAuthoritative: boolean,
+    ): { list: DiscoveredSessionSummary[]; tornDownCleared: boolean } => {
+      let tornDownCleared = false;
+      if (isAuthoritative && tornDownEntriesRef.current.size > 0) {
+        for (const [entryKey, entry] of Array.from(tornDownEntriesRef.current.entries())) {
+          const hasReplacement = rawSessions.some((s) =>
+            isReplacementForCaptured(s, entry.captured),
+          );
+          const hasSameIncarnation = rawSessions.some((s) => {
+            const sId = s.id.trim().toLowerCase();
+            const sPersona = (s.persona ?? "").trim().toLowerCase();
+            const matchesSlot =
+              (entry.sessionIdLower !== null && sId === entry.sessionIdLower) ||
+              (entry.personaKey.length > 0 && sPersona === entry.personaKey);
+            return matchesSlot && isSameIncarnationAsCaptured(s, entry.captured);
+          });
+          const confirmedAbsent =
+            refreshSeq >= entry.minSessionsSeq && !hasSameIncarnation && !hasReplacement;
+          if (hasReplacement || confirmedAbsent) {
+            tornDownEntriesRef.current.delete(entryKey);
+            if (entry.sessionIdLower) {
+              tornDownTargetsRef.current.delete(entry.sessionIdLower);
+              tornDownIncarnationsRef.current.delete(entry.sessionIdLower);
+            }
+            if (entry.personaKey) {
+              tornDownTargetsRef.current.delete(entry.personaKey);
+              tornDownIncarnationsRef.current.delete(entry.personaKey);
+            }
+            tornDownCleared = true;
+          }
+        }
+      }
+      const list = rawSessions.filter((session) => {
+        const lowerId = session.id.trim().toLowerCase();
+        const personaLower = (session.persona ?? "").trim().toLowerCase();
+        const blockedById = tornDownTargetsRef.current.has(lowerId);
+        const blockedByPersona =
+          personaLower.length > 0 && tornDownTargetsRef.current.has(personaLower);
+        if (!blockedById && !blockedByPersona) return true;
+        const tornIncarnation =
+          tornDownIncarnationsRef.current.get(lowerId) ??
+          (personaLower ? tornDownIncarnationsRef.current.get(personaLower) : undefined);
+        if (tornIncarnation && isReplacementForCaptured(session, tornIncarnation)) {
+          if (clearLocalTornDownForTarget(personaLower, lowerId)) {
+            tornDownCleared = true;
+          }
+          return true;
+        }
+        return false;
+      });
+      return { list, tornDownCleared };
+    },
+    [clearLocalTornDownForTarget],
+  );
+
+  const applyReconciledSessionsSnapshot = useCallback(
+    (authEpoch: number, refreshSeq: number, list: DiscoveredSessionSummary[]) => {
+      let rosterNeedsRefresh = false;
+      let hostedNeedsRefresh = false;
+      sessionsAppliedSeqRef.current = refreshSeq;
+      const reconciliation = reconcileSessionsSnapshot(decommissionReconcileRef.current, {
+        authEpoch,
+        refreshSeq,
+        sessions: list,
+      });
+      if (reconciliation.changed) {
+        setDecommissionReconcileVersion((prev) => prev + 1);
+      }
+      if (reconciliation.unretiredSessions.length > 0) {
+        rosterNeedsRefresh = true;
+      }
+      for (const action of reconciliation.actions) {
+        if (action.kind === "confirmed_gone") {
+          const { entry } = action;
+          if (entry.capturedOwner) {
+            discardTranscriptTargetRef.current(entry.capturedOwner, true);
+          }
+          const targetSessionId = entry.captured.sessionId ?? entry.sessionId;
+          if (targetSessionId) {
+            clearUnconfirmedForSession(targetSessionId);
+            if (selectedSessionIdRef.current === targetSessionId) {
+              selectedSessionIdRef.current = null;
+              setSelectedSessionId(null);
+            }
+          }
+          if (entry.personaKey) {
+            const pKey = entry.personaKey;
+            invalidateHostedVersions(pKey, targetSessionId);
+            setSpunUpByAgent((prev) => {
+              const existing = prev[pKey];
+              if (!existing) return prev;
+              if (targetSessionId && existing.sessionId && existing.sessionId !== targetSessionId) {
+                return prev;
+              }
+              const next = { ...prev };
+              delete next[pKey];
+              return next;
+            });
+            setHostedSessionsByAgent((prev) => {
+              const existing = prev[pKey];
+              if (!existing) return prev;
+              if (targetSessionId && existing.session_id && existing.session_id !== targetSessionId) {
+                return prev;
+              }
+              const next = { ...prev };
+              delete next[pKey];
+              return next;
+            });
+          }
+        } else if (action.kind === "confirmed_replaced") {
+          const { entry, replacement } = action;
+          if (entry.capturedOwner) {
+            discardTranscriptTargetRef.current(entry.capturedOwner, true);
+          }
+          if (clearLocalTornDownForTarget(entry.personaKey, replacement.id)) {
+            hostedNeedsRefresh = true;
+          }
+          if (entry.personaKey) {
+            const pKey = entry.personaKey;
+            const priorSessionId = entry.captured.sessionId ?? entry.sessionId;
+            invalidateHostedVersions(pKey, entry.captured.sessionId, entry.sessionId);
+            hostedNeedsRefresh = true;
+            setSpunUpByAgent((prev) => {
+              const existing = prev[pKey];
+              if (!existing) return prev;
+              if (
+                typeof existing.updatedAtSeq === "number" &&
+                existing.updatedAtSeq >= entry.minSessionsSeq
+              ) {
+                return prev;
+              }
+              if (
+                priorSessionId &&
+                existing.sessionId &&
+                existing.sessionId !== priorSessionId
+              ) {
+                return prev;
+              }
+              const next = { ...prev };
+              delete next[pKey];
+              return next;
+            });
+          }
+          rosterNeedsRefresh = true;
+        }
+      }
+      setSessions((previous) =>
+        preserveNonRetiredSessionSummaries(acpTrackerRef.current, previous, list),
+      );
+      return { rosterNeedsRefresh, hostedNeedsRefresh };
+    },
+    [clearUnconfirmedForSession, invalidateHostedVersions, clearLocalTornDownForTarget],
+  );
+
   const refreshSessionsAndTranscript = useCallback(
     async (sessionOverride?: string | null, force = false) => {
       if (loggedOutRef.current) {
@@ -2758,95 +3035,27 @@ export const App: React.FC<AppProps> = ({
           return;
         }
         // A torn-down target fences stale pre-teardown discovery rows for the same incarnation,
-        // never permanently hiding a fresh external replacement with a new incarnation.
-        const list = (sessRes?.sessions ?? []).filter((session) => {
-          const lowerId = session.id.toLowerCase();
-          if (!tornDownTargetsRef.current.has(lowerId)) return true;
-          const tornIncarnation = tornDownIncarnationsRef.current.get(lowerId);
-          if (tornIncarnation && isReplacementForCaptured(session, tornIncarnation)) {
-            tornDownTargetsRef.current.delete(lowerId);
-            tornDownIncarnationsRef.current.delete(lowerId);
-            const personaLower = (session.persona ?? "").trim().toLowerCase();
-            if (personaLower) {
-              tornDownTargetsRef.current.delete(personaLower);
-              tornDownIncarnationsRef.current.delete(personaLower);
-            }
-            return true;
-          }
-          return false;
-        });
+        // never permanently hiding a fresh external replacement or a post-absence re-creation.
+        const { list, tornDownCleared } = filterAndReconcileTornDownSessions(
+          sessRes?.sessions ?? [],
+          refreshSeq,
+          Boolean(sessRes),
+        );
 
         let rosterNeedsRefresh = false;
+        let hostedNeedsRefresh = tornDownCleared;
         if (sessRes) {
-          sessionsAppliedSeqRef.current = refreshSeq;
-          const reconciliation = reconcileSessionsSnapshot(decommissionReconcileRef.current, {
-            authEpoch: viewOwner.authEpoch,
+          const reconciled = applyReconciledSessionsSnapshot(
+            viewOwner.authEpoch,
             refreshSeq,
-            sessions: list,
-          });
-          if (reconciliation.changed) {
-            setDecommissionReconcileVersion((prev) => prev + 1);
-          }
-          if (reconciliation.unretiredSessions.length > 0) {
-            rosterNeedsRefresh = true;
-          }
-          for (const action of reconciliation.actions) {
-            if (action.kind === "confirmed_gone") {
-              const { entry } = action;
-              if (entry.capturedOwner) {
-                discardTranscriptTargetRef.current(entry.capturedOwner, true);
-              }
-              const targetSessionId = entry.captured.sessionId ?? entry.sessionId;
-              if (targetSessionId) {
-                clearUnconfirmedForSession(targetSessionId);
-                if (selectedSessionIdRef.current === targetSessionId) {
-                  selectedSessionIdRef.current = null;
-                  setSelectedSessionId(null);
-                }
-              }
-              if (entry.personaKey) {
-                const pKey = entry.personaKey;
-                setSpunUpByAgent((prev) => {
-                  const existing = prev[pKey];
-                  if (!existing) return prev;
-                  if (targetSessionId && existing.sessionId && existing.sessionId !== targetSessionId) {
-                    return prev;
-                  }
-                  const next = { ...prev };
-                  delete next[pKey];
-                  return next;
-                });
-                setHostedSessionsByAgent((prev) => {
-                  const existing = prev[pKey];
-                  if (!existing) return prev;
-                  if (targetSessionId && existing.session_id && existing.session_id !== targetSessionId) {
-                    return prev;
-                  }
-                  const next = { ...prev };
-                  delete next[pKey];
-                  return next;
-                });
-              }
-            } else if (action.kind === "confirmed_replaced") {
-              const { entry, replacement } = action;
-              if (entry.capturedOwner) {
-                discardTranscriptTargetRef.current(entry.capturedOwner, true);
-              }
-              const repIdLower = replacement.id.trim().toLowerCase();
-              if (repIdLower) {
-                tornDownTargetsRef.current.delete(repIdLower);
-                tornDownIncarnationsRef.current.delete(repIdLower);
-              }
-              if (entry.personaKey) {
-                tornDownTargetsRef.current.delete(entry.personaKey);
-                tornDownIncarnationsRef.current.delete(entry.personaKey);
-              }
-              rosterNeedsRefresh = true;
-            }
-          }
-          setSessions((previous) =>
-            preserveNonRetiredSessionSummaries(acpTrackerRef.current, previous, list),
+            list,
           );
+          rosterNeedsRefresh = reconciled.rosterNeedsRefresh;
+          hostedNeedsRefresh = hostedNeedsRefresh || reconciled.hostedNeedsRefresh;
+        }
+        if (hostedNeedsRefresh) {
+          hostedRefreshRef.current.applied = ++hostedRefreshRef.current.requested;
+          void refreshHostedSessions();
         }
         if (rosterNeedsRefresh) {
           void refreshRosterAndLiveness(false);
@@ -2919,8 +3128,9 @@ export const App: React.FC<AppProps> = ({
           activeSessionIdRef.current = concrete;
         }
         void scanBackgroundTranscripts(list);
-        const fallbackAgent = viewOwner.agentKey || selectedAgentNameRef.current;
-        const target = sessionOverride === null ? null : (concrete ?? sessionOverride ?? fallbackAgent);
+        const fallbackAgent = viewOwner.agentKey;
+        const target =
+          sessionOverride === null ? null : (concrete ?? sessionOverride ?? (fallbackAgent || null));
         const targetReconciling =
           Boolean(target) &&
           isTargetPendingDecommission(decommissionReconcileRef.current, viewOwner.authEpoch, {
@@ -2958,7 +3168,7 @@ export const App: React.FC<AppProps> = ({
         }
       }
     },
-    [apiClient, scanBackgroundTranscripts, readSelectedTranscript, advanceTranscriptSelection, refreshHostedSessions, refreshRosterAndLiveness, clearUnconfirmedForSession, queueRefreshPending],
+    [apiClient, scanBackgroundTranscripts, readSelectedTranscript, advanceTranscriptSelection, refreshHostedSessions, refreshRosterAndLiveness, clearUnconfirmedForSession, queueRefreshPending, filterAndReconcileTornDownSessions, applyReconciledSessionsSnapshot],
   );
   refreshSessionsAndTranscriptRef.current = refreshSessionsAndTranscript;
 
@@ -2996,6 +3206,7 @@ export const App: React.FC<AppProps> = ({
     const initialOwner = { ...ownerRef.current };
     if (!ownsSnapshot(initialOwner.authEpoch)) return;
     const sequence = ++snapshotSequenceRef.current;
+    const sessionsSeq = ++sessionsRefreshSeqRef.current;
     setLoading(true);
     void refreshHostedSessions();
     try {
@@ -3065,14 +3276,29 @@ export const App: React.FC<AppProps> = ({
         setNodes(nodesRes);
       }
 
-      if (sessionsRes?.sessions) {
-        setSessions((previous) =>
-          preserveNonRetiredSessionSummaries(
-            acpTrackerRef.current,
-            previous,
-            sessionsRes.sessions,
-          ),
+      const sessionsFresh =
+        sessionsSeq >= sessionsInvalidationSeqRef.current &&
+        sessionsSeq >= sessionsAppliedSeqRef.current;
+      let filteredSessions: DiscoveredSessionSummary[] = [];
+      if (sessionsFresh && sessionsRes?.sessions) {
+        const { list, tornDownCleared } = filterAndReconcileTornDownSessions(
+          sessionsRes.sessions,
+          sessionsSeq,
+          true,
         );
+        filteredSessions = list;
+        const reconciled = applyReconciledSessionsSnapshot(
+          initialOwner.authEpoch,
+          sessionsSeq,
+          filteredSessions,
+        );
+        if (tornDownCleared || reconciled.hostedNeedsRefresh) {
+          hostedRefreshRef.current.applied = ++hostedRefreshRef.current.requested;
+          void refreshHostedSessions();
+        }
+        if (reconciled.rosterNeedsRefresh) {
+          void refreshRosterAndLiveness(false);
+        }
       }
       if (worktreesRes?.worktrees) {
         setWorktrees(worktreesRes.worktrees);
@@ -3095,14 +3321,32 @@ export const App: React.FC<AppProps> = ({
         setStats(statsRes);
       }
 
-      if (initialOwner.selectionEpoch === ownerRef.current.selectionEpoch && initialOwner.resetEpoch === ownerRef.current.resetEpoch) {
-        const matchedInitial =
+      if (
+        sessionsFresh &&
+        initialOwner.selectionEpoch === ownerRef.current.selectionEpoch &&
+        initialOwner.resetEpoch === ownerRef.current.resetEpoch
+      ) {
+        const authEpoch = initialOwner.authEpoch;
+        const liveSessions = sessionsRes?.sessions ? filteredSessions : [];
+        const matchedFromSessions =
           (selectedSessionIdRef.current
-            ? sessionsRes?.sessions?.find((session) => session.id === selectedSessionIdRef.current)
+            ? liveSessions.find((session) => session.id === selectedSessionIdRef.current)
             : undefined) ??
-          sessionsRes?.sessions?.find((session) => (session.persona ?? "").toLowerCase() === initialOwner.agentKey) ??
-          agentsRes?.routes?.find((session) => (session.persona ?? "").toLowerCase() === initialOwner.agentKey) ??
+          liveSessions.find((session) => (session.persona ?? "").toLowerCase() === initialOwner.agentKey) ??
           null;
+        const matchedFromRoutes =
+          !matchedFromSessions && sequence >= rosterInvalidationSeqRef.current
+            ? (agentsRes?.routes?.find((session) => {
+                if ((session.persona ?? "").toLowerCase() !== initialOwner.agentKey) return false;
+                if (tornDownTargetsRef.current.has(session.id.trim().toLowerCase())) return false;
+                return !isTargetPendingOrRetiredDecommission(
+                  decommissionReconcileRef.current,
+                  authEpoch,
+                  { personaKey: initialOwner.agentKey, sessionId: session.id },
+                );
+              }) ?? null)
+            : null;
+        const matchedInitial = matchedFromSessions ?? matchedFromRoutes;
         const concrete = matchedInitial?.id ?? selectedSessionIdRef.current ?? null;
         const incarnationObs = observeSessionIncarnation(acpTrackerRef.current, {
           sessionId: concrete,
@@ -3126,16 +3370,35 @@ export const App: React.FC<AppProps> = ({
           });
         }
         activeSessionIdRef.current = concrete;
-        void scanBackgroundTranscripts(sessionsRes?.sessions ?? []);
-        const target = concrete ?? initialOwner.agentKey;
-        if (target && !tornDownTargetsRef.current.has(target.toLowerCase())) {
+        void scanBackgroundTranscripts(liveSessions);
+        const target = concrete ?? (initialOwner.agentKey || null);
+        const targetReconciling =
+          Boolean(target) &&
+          isTargetPendingDecommission(decommissionReconcileRef.current, authEpoch, {
+            personaKey: initialOwner.agentKey,
+            sessionId: concrete,
+            targetId: target,
+          });
+        const targetRetiredWithoutLiveSession =
+          concrete === null &&
+          Boolean(target) &&
+          isTargetRetiredDecommission(decommissionReconcileRef.current, authEpoch, {
+            personaKey: initialOwner.agentKey,
+            targetId: target,
+          });
+        if (
+          target &&
+          !targetReconciling &&
+          !targetRetiredWithoutLiveSession &&
+          !tornDownTargetsRef.current.has(target.toLowerCase())
+        ) {
           await readSelectedTranscript(target, passive);
         }
       }
     } finally {
       if (mountedRef.current && initialOwner.authEpoch === ownerRef.current.authEpoch) setLoading(false);
     }
-  }, [apiClient, refreshProjects, scanBackgroundTranscripts, readSelectedTranscript, advanceTranscriptSelection, refreshHostedSessions, ownsSnapshot, applyRosterSnapshot, applyWireSnapshot]);
+  }, [apiClient, refreshProjects, scanBackgroundTranscripts, readSelectedTranscript, advanceTranscriptSelection, refreshHostedSessions, refreshRosterAndLiveness, ownsSnapshot, applyRosterSnapshot, applyWireSnapshot, filterAndReconcileTornDownSessions, applyReconciledSessionsSnapshot]);
 
   // Startup URL pairing check + Auth session check + initial load
   useEffect(() => {
@@ -3333,14 +3596,12 @@ export const App: React.FC<AppProps> = ({
           data.mode !== "prepare"
         ) {
           invalidateHostedVersions(personaKey, data.session_id, data.previous_session_id);
-          tornDownTargetsRef.current.delete(personaKey);
-          tornDownIncarnationsRef.current.delete(personaKey);
-          if (rawSessionId) {
-            tornDownTargetsRef.current.delete(rawSessionId.toLowerCase());
-            tornDownIncarnationsRef.current.delete(rawSessionId.toLowerCase());
-          }
+          clearLocalTornDownForTarget(personaKey, rawSessionId);
+          // Clear ONLY retired markers so any in-flight pending decommission still emits
+          // `confirmed_replaced` on the forced post-event `/api/v1/sessions` read and
+          // cleanly discards the prior incarnation's cached state.
           if (
-            clearDecommissionMarkersForTarget(
+            clearRetiredDecommissionMarkersForTarget(
               decommissionReconcileRef.current,
               ownerRef.current.authEpoch,
               { personaKey, sessionId: rawSessionId },
@@ -3348,6 +3609,9 @@ export const App: React.FC<AppProps> = ({
           ) {
             setDecommissionReconcileVersion((prev) => prev + 1);
           }
+          rosterInvalidationSeqRef.current = ++snapshotSequenceRef.current;
+          const spinUpSeq = ++sessionsRefreshSeqRef.current;
+          sessionsInvalidationSeqRef.current = spinUpSeq;
           const hydrationStatus = normalizeHydrationStatus(
             data.hydration_status,
           );
@@ -3380,6 +3644,7 @@ export const App: React.FC<AppProps> = ({
                   hydrationDispatched ?? existing?.hydrationDispatched,
                 hydrationStatus,
                 warnings: hydrationWarnings,
+                updatedAtSeq: spinUpSeq,
               },
             };
           });
@@ -3436,8 +3701,6 @@ export const App: React.FC<AppProps> = ({
               },
             };
           });
-          rosterInvalidationSeqRef.current = ++snapshotSequenceRef.current;
-          sessionsInvalidationSeqRef.current = ++sessionsRefreshSeqRef.current;
           void refreshRosterAndLiveness(false);
           void refreshSessionsAndTranscript(undefined, true);
           return;
@@ -3447,19 +3710,17 @@ export const App: React.FC<AppProps> = ({
           (data.status === "decommissioned" || data.mode === "teardown")
         ) {
           // Treat WS teardown as an invalidation trigger, NEVER a permanent name-based
-          // tombstone: force fresh post-event /agents + /sessions reads, pause polling only
-          // for the affected prior target during reconciliation, and clear cached prior state
-          // only once a post-event authoritative HTTP 200 /sessions response confirms removal
-          // or replacement.
-          if (personaKey) {
-            invalidateHostedVersions(personaKey, rawSessionId);
-          }
+          // tombstone: fence pre-event /hosted-sessions reads without pruning live records,
+          // force fresh post-event /agents + /sessions reads, pause polling only for the
+          // affected prior target during reconciliation, and clear cached prior state only
+          // once a post-event authoritative HTTP 200 /sessions response confirms removal or
+          // replacement.
+          hostedRefreshRef.current.applied = ++hostedRefreshRef.current.requested;
           const { captured, capturedOwner } = captureDecommissionPriorState(
             personaKey,
             rawSessionId,
           );
-          const minRosterSeq = ++snapshotSequenceRef.current;
-          rosterInvalidationSeqRef.current = minRosterSeq;
+          rosterInvalidationSeqRef.current = ++snapshotSequenceRef.current;
           const minSessionsSeq = ++sessionsRefreshSeqRef.current;
           sessionsInvalidationSeqRef.current = minSessionsSeq;
           if (
@@ -3468,7 +3729,6 @@ export const App: React.FC<AppProps> = ({
               personaKey: personaKey || captured.personaKey,
               sessionId: rawSessionId ?? captured.sessionId,
               minSessionsSeq: minSessionsSeq + 1,
-              minRosterSeq: minRosterSeq + 1,
               captured,
               capturedOwner,
             })
@@ -3522,7 +3782,7 @@ export const App: React.FC<AppProps> = ({
       unsubSettings();
       wsClient.disconnect();
     };
-  }, [wsClient, apiClient, ownsSnapshot, refreshWireSnapshot, refreshWireAndRoster, refreshRosterAndLiveness, refreshSessionsAndTranscript, refreshWorkflows, adoptPromptMetadata, invalidateHostedVersions, captureDecommissionPriorState]);
+  }, [wsClient, apiClient, ownsSnapshot, refreshWireSnapshot, refreshWireAndRoster, refreshRosterAndLiveness, refreshSessionsAndTranscript, refreshWorkflows, adoptPromptMetadata, invalidateHostedVersions, captureDecommissionPriorState, clearLocalTornDownForTarget]);
 
   // Load worktree diff when selectedWorktreeId changes
   useEffect(() => {
@@ -3577,7 +3837,15 @@ export const App: React.FC<AppProps> = ({
 
     const fromSession =
       sessions.find((s) => (s.persona ?? "").trim().toLowerCase() === key) ??
-      routes.find((r) => (r.persona ?? "").trim().toLowerCase() === key);
+      routes.find(
+        (r) =>
+          (r.persona ?? "").trim().toLowerCase() === key &&
+          !isTargetPendingOrRetiredDecommission(
+            decommissionReconcileRef.current,
+            ownerRef.current.authEpoch,
+            { personaKey: key, sessionId: r.id },
+          ),
+      );
     if (fromSession) {
       const rawPersona = (fromSession.persona ?? key).trim();
       const explicitProject = (
@@ -3606,6 +3874,16 @@ export const App: React.FC<AppProps> = ({
       return agents[0];
     }
 
+    if (
+      isTargetRetiredDecommission(
+        decommissionReconcileRef.current,
+        ownerRef.current.authEpoch,
+        { personaKey: key, targetId: key },
+      )
+    ) {
+      return null;
+    }
+
     if (!authority && (pairingOpen || authRequired)) {
       return null;
     }
@@ -3623,7 +3901,7 @@ export const App: React.FC<AppProps> = ({
       role: "assistant",
       status: "active",
     };
-  }, [agents, liveness, sessions, routes, selectedAgentName, authority, pairingOpen, authRequired]);
+  }, [agents, liveness, sessions, routes, selectedAgentName, authority, pairingOpen, authRequired, decommissionReconcileVersion]);
 
   const [spunUpByAgent, setSpunUpByAgent] = useState<
     Record<
@@ -3635,6 +3913,7 @@ export const App: React.FC<AppProps> = ({
         hydrationDispatched?: boolean;
         hydrationStatus?: HydrationStatus;
         warnings?: string[];
+        updatedAtSeq?: number;
       }
     >
   >({});
@@ -3702,14 +3981,29 @@ export const App: React.FC<AppProps> = ({
   }
   activeSessionIdRef.current = concreteSessionId;
   const activeAgentKey = (selectedAgent?.name_key ?? "").trim().toLowerCase();
-  const activeRoute = useMemo(
-    () =>
-      activeAgentKey
-        ? (routes.find((r) => (r.persona ?? "").toLowerCase() === activeAgentKey) ??
-          null)
-        : null,
-    [routes, activeAgentKey],
-  );
+  const activeRoute = useMemo(() => {
+    if (!activeAgentKey) return null;
+    const route =
+      routes.find((r) => (r.persona ?? "").toLowerCase() === activeAgentKey) ??
+      null;
+    if (!route) return null;
+    const hasLiveSession = sessions.some(
+      (s) =>
+        s.id === route.id ||
+        (s.persona ?? "").trim().toLowerCase() === activeAgentKey,
+    );
+    if (
+      !hasLiveSession &&
+      isTargetPendingOrRetiredDecommission(
+        decommissionReconcileRef.current,
+        ownerRef.current.authEpoch,
+        { personaKey: activeAgentKey, sessionId: route.id },
+      )
+    ) {
+      return null;
+    }
+    return route;
+  }, [routes, sessions, activeAgentKey, decommissionReconcileVersion]);
   const activeLiveness = useMemo(
     () =>
       activeAgentKey
@@ -3723,7 +4017,19 @@ export const App: React.FC<AppProps> = ({
     ? hostedSessionsByAgent[activeAgentKey]
     : undefined;
   const snapshotMatches = transcriptSnapshot && sameTranscriptOwner(transcriptSnapshot.owner, ownerRef.current);
-  const transcriptRefreshState: TranscriptRefreshState = snapshotMatches ? transcriptSnapshot.status : "loading";
+  const activeTargetConfirmedRetired =
+    !activeSession &&
+    Boolean(activeAgentKey) &&
+    isTargetRetiredDecommission(
+      decommissionReconcileRef.current,
+      ownerRef.current.authEpoch,
+      { personaKey: activeAgentKey, targetId: activeAgentKey },
+    );
+  const transcriptRefreshState: TranscriptRefreshState = snapshotMatches
+    ? transcriptSnapshot.status
+    : !selectedAgent || activeTargetConfirmedRetired
+      ? "ready"
+      : "loading";
   const metadataMatches = sessionMetadataOwner && sameTranscriptOwner(sessionMetadataOwner, ownerRef.current) &&
     transcriptRefreshState !== "denied";
   const activeSessionIsAcp = derivedSessionProtocol === "acp_v1_stdio";
@@ -4265,6 +4571,11 @@ export const App: React.FC<AppProps> = ({
     // to pair on this browser never sees (or polls against) it.
     optimisticPromptRef.current = [];
     resetAcpIncarnationTracker(acpTrackerRef.current);
+    tornDownTargetsRef.current.clear();
+    tornDownIncarnationsRef.current.clear();
+    tornDownEntriesRef.current.clear();
+    resetDecommissionReconcileStore(decommissionReconcileRef.current);
+    setDecommissionReconcileVersion((prev) => prev + 1);
     backgroundAcpActivityRef.current = {};
     knownAcpSessionStatusRef.current = {};
     backgroundTranscriptIdentitiesRef.current = {};
@@ -4486,6 +4797,7 @@ export const App: React.FC<AppProps> = ({
       warnings,
     };
     const personaKey = (res.persona || req.persona || "").trim().toLowerCase();
+    const spinUpSeq = ++sessionsRefreshSeqRef.current;
     if (personaKey) {
       invalidateHostedVersions(personaKey, res.session_id);
       setSpunUpByAgent((prev) => ({
@@ -4497,6 +4809,7 @@ export const App: React.FC<AppProps> = ({
           hydrationDispatched: Boolean(res.hydration_dispatched),
           hydrationStatus,
           warnings,
+          updatedAtSeq: spinUpSeq,
         },
       }));
       setHostedSessionsByAgent((prev) => {
@@ -4531,16 +4844,14 @@ export const App: React.FC<AppProps> = ({
     }
     if (req.persona) {
       const pLower = req.persona.trim().toLowerCase();
-      tornDownTargetsRef.current.delete(pLower);
-      tornDownIncarnationsRef.current.delete(pLower);
+      clearLocalTornDownForTarget(pLower, null);
       clearDecommissionMarkersForTarget(decommissionReconcileRef.current, ownerRef.current.authEpoch, {
         personaKey: pLower,
       });
     }
     if (res.persona) {
       const pLower = res.persona.trim().toLowerCase();
-      tornDownTargetsRef.current.delete(pLower);
-      tornDownIncarnationsRef.current.delete(pLower);
+      clearLocalTornDownForTarget(pLower, res.session_id ?? null);
       clearDecommissionMarkersForTarget(decommissionReconcileRef.current, ownerRef.current.authEpoch, {
         personaKey: pLower,
         sessionId: res.session_id ?? null,
@@ -4550,9 +4861,7 @@ export const App: React.FC<AppProps> = ({
       setSelectedAgentName(res.persona);
     }
     if (res.session_id) {
-      const sLower = res.session_id.trim().toLowerCase();
-      tornDownTargetsRef.current.delete(sLower);
-      tornDownIncarnationsRef.current.delete(sLower);
+      clearLocalTornDownForTarget(null, res.session_id);
       clearDecommissionMarkersForTarget(decommissionReconcileRef.current, ownerRef.current.authEpoch, {
         sessionId: res.session_id,
       });
@@ -4591,8 +4900,16 @@ export const App: React.FC<AppProps> = ({
     if (activityRead && sameOwnerIncarnation(activityRead.owner, resetOwner)) {
       delete backgroundActivityReadsRef.current[agentKey];
     }
+    const bgOwner = backgroundOwnersRef.current[agentKey];
+    if (bgOwner && sameOwnerIncarnation(bgOwner, resetOwner)) {
+      // Supersede any in-flight background read ticket for this incarnation before deleting.
+      transcriptGuard.begin(bgOwner);
+      delete backgroundOwnersRef.current[agentKey];
+    }
     const cachedOwner = cachedTranscriptOwnersRef.current[agentKey];
     const cachedMatches = Boolean(cachedOwner && sameOwnerIncarnation(cachedOwner, resetOwner));
+    const ownedByDifferentIncarnation = Boolean(cachedOwner && !cachedMatches);
+    const isNativeReset = resetOwner.sessionProtocol === "native";
     if (cachedMatches) {
       delete backgroundTranscriptsRef.current[agentKey];
       delete backgroundStampRef.current[agentKey];
@@ -4603,6 +4920,8 @@ export const App: React.FC<AppProps> = ({
         const next = { ...previous }; delete next[agentKey]; return next;
       });
     } else if (
+      !ownedByDifferentIncarnation &&
+      !isNativeReset &&
       backgroundTranscriptIdentitiesRef.current[agentKey] &&
       (!sessionId || backgroundTranscriptIdentitiesRef.current[agentKey].sessionId === sessionId) &&
       (!resetOwner.acpSessionId ||
@@ -4632,6 +4951,7 @@ export const App: React.FC<AppProps> = ({
     setAcpSeenCursors((previous) => {
       const existing = previous[agentKey];
       if (!existing) return previous;
+      if (ownedByDifferentIncarnation || isNativeReset) return previous;
       if (!cachedMatches) {
         if (sessionId && existing.sessionId && existing.sessionId !== sessionId) return previous;
         if (resetOwner.acpSessionId && existing.acpSessionId && existing.acpSessionId !== resetOwner.acpSessionId) {
@@ -4650,13 +4970,20 @@ export const App: React.FC<AppProps> = ({
       return next;
     });
     const clearedSessionId = sessionId ?? (cachedMatches ? cachedOwner?.sessionId : null);
-    if (clearedSessionId) {
+    const sessionOwnedByDifferentIncarnation = Boolean(
+      clearedSessionId &&
+        ((ownedByDifferentIncarnation && cachedOwner?.sessionId === clearedSessionId) ||
+          (ownerRef.current.sessionId === clearedSessionId &&
+            !sameOwnerIncarnation(ownerRef.current, resetOwner))),
+    );
+    if (clearedSessionId && !sessionOwnedByDifferentIncarnation) {
       const tracked = acpTrackerRef.current.sessions.get(clearedSessionId);
       const trackerMatchesPrior =
         !tracked ||
-        ((resetOwner.sessionProtocol == null ||
-          tracked.sessionProtocol == null ||
-          tracked.sessionProtocol === resetOwner.sessionProtocol) &&
+        ((!isNativeReset || tracked.sessionProtocol !== "acp_v1_stdio") &&
+          (resetOwner.sessionProtocol == null ||
+            tracked.sessionProtocol == null ||
+            tracked.sessionProtocol === resetOwner.sessionProtocol) &&
           (resetOwner.acpSessionId == null ||
             tracked.acpSessionId == null ||
             tracked.acpSessionId === resetOwner.acpSessionId) &&
@@ -4731,41 +5058,102 @@ export const App: React.FC<AppProps> = ({
       const valid = resetIsCurrentAuth(reset.resetOwner);
       pendingTranscriptResetsRef.current.delete(reset.resetOwner);
       if (!valid) return res;
+      const currentOwner = ownerRef.current;
       const targetLower = targetId.trim().toLowerCase();
-      tornDownTargetsRef.current.add(targetLower);
-      tornDownTargetsRef.current.add(reset.resetOwner.agentKey);
-      if (localCaptured) {
-        tornDownIncarnationsRef.current.set(targetLower, localCaptured);
-        if (reset.resetOwner.agentKey) {
-          tornDownIncarnationsRef.current.set(reset.resetOwner.agentKey, localCaptured);
+      const personaKey = reset.resetOwner.agentKey;
+      const hasReplacementInSessions = Boolean(
+        localCaptured &&
+          sessionsRef.current.some((s) => isReplacementForCaptured(s, localCaptured)),
+      );
+      const ownerReplacedByNewerIncarnation =
+        currentOwner.authEpoch === reset.resetOwner.authEpoch &&
+        currentOwner.agentKey === personaKey &&
+        currentOwner.sessionId !== null &&
+        !sameOwnerIncarnation(reset.resetOwner, currentOwner);
+      if (hasReplacementInSessions || ownerReplacedByNewerIncarnation) {
+        // A live replacement incarnation already owns this slot (e.g. `ws-before-http` rapid
+        // replacement): only discard the captured prior incarnation without blocking or wiping v2.
+        discardTranscriptTarget(reset.resetOwner, true);
+        if (
+          currentOwner.authEpoch === reset.resetOwner.authEpoch &&
+          currentOwner.agentKey === personaKey
+        ) {
+          await Promise.all([
+            refreshWireAndRoster(),
+            refreshSessionsAndTranscript(undefined, true),
+          ]);
         }
-        markTargetRetiredDecommission(decommissionReconcileRef.current, {
-          authEpoch: reset.resetOwner.authEpoch,
-          personaKey: reset.resetOwner.agentKey,
-          sessionId: localCaptured.sessionId ?? targetId,
-          retiredIdentity: localCaptured,
-        });
-        setDecommissionReconcileVersion((prev) => prev + 1);
+        return res;
       }
-      if (reset.resetOwner.agentKey) {
-        const keyToDelete = reset.resetOwner.agentKey;
-        invalidateHostedVersions(keyToDelete, targetId);
-        setSpunUpByAgent((prev) => {
-          if (!(keyToDelete in prev)) return prev;
-          const next = { ...prev };
-          delete next[keyToDelete];
-          return next;
-        });
-        setHostedSessionsByAgent((prev) => {
-          if (!(keyToDelete in prev)) return prev;
-          const next = { ...prev };
-          delete next[keyToDelete];
-          return next;
-        });
+
+      const alreadyConfirmedAbsent = Boolean(
+        localCaptured &&
+          !sessionsRef.current.some((s) => {
+            const sId = s.id.trim().toLowerCase();
+            const sPersona = (s.persona ?? "").trim().toLowerCase();
+            return (
+              (targetLower.length > 0 && sId === targetLower) ||
+              (personaKey.length > 0 && sPersona === personaKey)
+            );
+          }) &&
+          isTargetRetiredDecommission(decommissionReconcileRef.current, reset.resetOwner.authEpoch, {
+            personaKey,
+            sessionId: localCaptured.sessionId ?? targetId,
+          }),
+      );
+
+      if (!alreadyConfirmedAbsent) {
+        const localBoundarySeq = ++sessionsRefreshSeqRef.current;
+        sessionsInvalidationSeqRef.current = localBoundarySeq;
+        if (targetLower) {
+          tornDownTargetsRef.current.add(targetLower);
+        }
+        if (personaKey) {
+          tornDownTargetsRef.current.add(personaKey);
+        }
+        if (localCaptured) {
+          const entryKey = personaKey || targetLower;
+          if (entryKey) {
+            tornDownEntriesRef.current.set(entryKey, {
+              sessionIdLower: targetLower || null,
+              personaKey,
+              captured: localCaptured,
+              minSessionsSeq: localBoundarySeq + 1,
+            });
+          }
+          if (targetLower) {
+            tornDownIncarnationsRef.current.set(targetLower, localCaptured);
+          }
+          if (personaKey) {
+            tornDownIncarnationsRef.current.set(personaKey, localCaptured);
+          }
+          markTargetRetiredDecommission(decommissionReconcileRef.current, {
+            authEpoch: reset.resetOwner.authEpoch,
+            personaKey,
+            sessionId: localCaptured.sessionId ?? targetId,
+            retiredIdentity: localCaptured,
+          });
+          setDecommissionReconcileVersion((prev) => prev + 1);
+        }
+        if (personaKey) {
+          invalidateHostedVersions(personaKey, targetId);
+          setSpunUpByAgent((prev) => {
+            if (!(personaKey in prev)) return prev;
+            const next = { ...prev };
+            delete next[personaKey];
+            return next;
+          });
+          setHostedSessionsByAgent((prev) => {
+            if (!(personaKey in prev)) return prev;
+            const next = { ...prev };
+            delete next[personaKey];
+            return next;
+          });
+        }
       }
       discardTranscriptTarget(reset.resetOwner, true);
-      // Only the captured target loses its view or schedules selected-view follow-up work.
-      if (!sameTranscriptTarget(reset.resetOwner, ownerRef.current)) return res;
+      // Only the captured incarnation loses its view or schedules selected-view follow-up work.
+      if (!sameOwnerIncarnation(reset.resetOwner, ownerRef.current)) return res;
       setSelectedSessionId(null);
       selectedSessionIdRef.current = null;
       setTranscriptTurns([]);
@@ -4936,6 +5324,7 @@ export const App: React.FC<AppProps> = ({
                   res.hydration_status,
                 );
                 const warnings = normalizeHydrationWarnings(res.warnings);
+                const remodelSeq = ++sessionsRefreshSeqRef.current;
                 setSpunUpByAgent((prev) => ({
                   ...prev,
                   [personaKey]: {
@@ -4946,6 +5335,7 @@ export const App: React.FC<AppProps> = ({
                     hydrationDispatched: Boolean(res.hydration_dispatched),
                     hydrationStatus,
                     warnings,
+                    updatedAtSeq: remodelSeq,
                   },
                 }));
                 setHostedSessionsByAgent((prev) => {
@@ -5132,10 +5522,16 @@ export const App: React.FC<AppProps> = ({
   );
 
   const mergedRoutes = useMemo<DiscoveredSessionSummary[]>(() => {
-    if (sessions.length === 0) return routes;
+    const authEpoch = ownerRef.current.authEpoch;
+    const isSuppressedRoute = (route: DiscoveredSessionSummary) =>
+      isTargetPendingOrRetiredDecommission(decommissionReconcileRef.current, authEpoch, {
+        personaKey: (route.persona ?? "").trim().toLowerCase(),
+        sessionId: route.id,
+      });
     if (routes.length === 0) return sessions;
     const matchedSessionIds = new Set<string>();
-    const overlaid = routes.map((route) => {
+    const overlaid: DiscoveredSessionSummary[] = [];
+    for (const route of routes) {
       const routePersona = (route.persona ?? "").trim().toLowerCase();
       const fresh = sessions.find(
         (s) =>
@@ -5144,17 +5540,18 @@ export const App: React.FC<AppProps> = ({
       );
       if (fresh) {
         matchedSessionIds.add(fresh.id);
-        return fresh;
+        overlaid.push(fresh);
+      } else if (!isSuppressedRoute(route)) {
+        overlaid.push(route);
       }
-      return route;
-    });
+    }
     for (const s of sessions) {
       if (!matchedSessionIds.has(s.id)) {
         overlaid.push(s);
       }
     }
     return overlaid;
-  }, [routes, sessions]);
+  }, [routes, sessions, decommissionReconcileVersion]);
 
   const handleOpenAgentSettingsFor = useCallback(
     (nameKey?: string) => {
