@@ -39,6 +39,57 @@ fn ready(conn: &mut ServerConn) {
     assert_eq!(conn.expect_json()["method"], "initialized");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn supervised_connect_retries_same_inode_chmod_without_connecting_to_a_replacement() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let (_home, mut endpoint, listener) = fixture();
+    listener.set_nonblocking(true).unwrap();
+    let initial = endpoint.socket_identity.unwrap();
+    let deadline = deadline();
+    // Ensure the change time differs even on a filesystem that uses a coarse clock.
+    std::thread::sleep(Duration::from_millis(10));
+    std::fs::set_permissions(&endpoint.socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let changed = direct_socket_identity(&endpoint.socket).unwrap().unwrap();
+    assert_eq!((changed.0, changed.1), (initial.0, initial.1));
+    assert_ne!((changed.2, changed.3), (initial.2, initial.3));
+    assert_eq!(
+        InteractiveConnection::connect_supervised(&endpoint, deadline).err(),
+        Some(SupervisedConnectError::SocketMetadataChanged),
+    );
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock,
+    );
+
+    let original = endpoint.socket.with_extension("original");
+    std::fs::rename(&endpoint.socket, &original).unwrap();
+    let replacement = UnixListener::bind(&endpoint.socket).unwrap();
+    replacement.set_nonblocking(true).unwrap();
+    assert_eq!(
+        InteractiveConnection::connect_supervised(&endpoint, deadline).err(),
+        Some(SupervisedConnectError::Failed(ENDPOINT_MISMATCH)),
+    );
+    assert_eq!(
+        replacement.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock,
+    );
+
+    std::fs::remove_file(&endpoint.socket).unwrap();
+    symlink(original, &endpoint.socket).unwrap();
+    endpoint.socket_identity = VendorDaemonLaunchEvidence::socket_identity(&endpoint.socket);
+    assert!(endpoint.socket_identity.is_some());
+    assert_eq!(
+        InteractiveConnection::connect_supervised(&endpoint, deadline).err(),
+        Some(SupervisedConnectError::Failed(ENDPOINT_MISMATCH)),
+    );
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock,
+    );
+}
+
 #[test]
 fn interleaved_replies_and_server_requests_use_independent_typed_ids() {
     let (_home, endpoint, listener) = fixture();

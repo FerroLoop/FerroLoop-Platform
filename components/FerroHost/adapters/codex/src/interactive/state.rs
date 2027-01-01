@@ -23,6 +23,9 @@ pub(super) struct SessionState {
     pub fenced: bool,
     pub explicitly_closed: bool,
     pub usage: Option<InteractiveUsageSnapshot>,
+    display_read_sequence: Option<u64>,
+    display_settled_sequence: u64,
+    display_readiness: Option<DisplayReadiness>,
     permission_nonce: [u8; 16],
     usage_turn: Option<String>,
     tools: BTreeMap<(String, String), ToolKind>,
@@ -88,6 +91,11 @@ struct PendingPermission {
     written: bool,
 }
 
+struct DisplayReadiness {
+    execution_revision: u64,
+    readiness: AdapterReadiness,
+}
+
 impl SessionState {
     pub(super) fn new(
         conn: InteractiveConnection,
@@ -105,6 +113,9 @@ impl SessionState {
             fenced: false,
             explicitly_closed: false,
             usage: None,
+            display_read_sequence: Some(0),
+            display_settled_sequence: 0,
+            display_readiness: None,
             permission_nonce,
             usage_turn: None,
             tools: BTreeMap::new(),
@@ -167,6 +178,104 @@ impl SessionState {
         self.turns
             .iter()
             .any(|(key, record)| Some(key.as_str()) != except && record.attempt.blocks_new_turn())
+    }
+
+    pub(super) fn begin_display_read(&mut self) -> Option<u64> {
+        self.display_read_sequence = self
+            .display_read_sequence
+            .and_then(|sequence| sequence.checked_add(1));
+        self.display_read_sequence
+    }
+
+    pub(super) fn invalidate_display_readiness(&mut self) {
+        self.display_readiness = None;
+        // In-flight reads must not republish a superseded display snapshot.
+        self.display_settled_sequence = self.display_read_sequence.unwrap_or(u64::MAX);
+    }
+
+    pub(super) fn apply_session_observation(
+        &mut self,
+        observation: Observation,
+    ) -> AdapterReadiness {
+        let execution_revision = self.revision;
+        let observation_sequence = observation.display_sequence;
+        // A completed read can publish ahead of pending reads. Each publication
+        // or invalidation fences earlier sequences.
+        let publish = observation_sequence.filter(|sequence| {
+            observation.revision == execution_revision && *sequence > self.display_settled_sequence
+        });
+        let observed_readiness = observation.readiness;
+        let readiness = self.apply_observation(observation, None);
+        if let Some(sequence) = publish {
+            self.display_settled_sequence = sequence;
+            // Preserve the exact idle observation under any local hold. Activity
+            // reads the hold again because a preparing attempt can expire.
+            let display_readiness = match (readiness, observed_readiness) {
+                (AdapterReadiness::Busy, AdapterReadiness::ReadyIdle) => {
+                    AdapterReadiness::ReadyIdle
+                }
+                _ => readiness,
+            };
+            self.display_readiness = Some(DisplayReadiness {
+                execution_revision: self.revision,
+                readiness: display_readiness,
+            });
+        } else if observation_sequence
+            .is_none_or(|sequence| sequence > self.display_settled_sequence)
+        {
+            // A newer read from a superseded execution revision invalidates the cache,
+            // while a later pending read can still publish.
+            self.display_settled_sequence = observation_sequence.unwrap_or(u64::MAX);
+            self.display_readiness = None;
+        } else if let Some(cached) = &mut self.display_readiness
+            && cached.execution_revision == execution_revision
+            && observation_sequence.is_some_and(|older| older < self.display_settled_sequence)
+            && matches!(
+                cached.readiness,
+                AdapterReadiness::Starting | AdapterReadiness::Exited
+            )
+        {
+            // An older read can still update turn authority. Preserve a newer exact
+            // starting or exited status across that read's own change to the execution revision.
+            cached.execution_revision = self.revision;
+        }
+        readiness
+    }
+
+    pub(super) fn display_activity(&self) -> InteractiveActivitySnapshot {
+        use AdapterReadiness::{Busy, Exited, ReadyIdle, Starting, Unknown};
+
+        let (readiness, active_work) = if self.explicitly_closed {
+            (Exited, Some(false))
+        } else if self.fenced {
+            (Unknown, None)
+        } else if !self.conn.is_open() {
+            (Exited, Some(false))
+        } else if self.conn.has_unclassified_input() {
+            // The bounded passive poll can stop before a queued status or turn change.
+            (Unknown, None)
+        } else {
+            let observed = self
+                .display_readiness
+                .as_ref()
+                .filter(|cached| cached.execution_revision == self.revision)
+                .map(|cached| cached.readiness);
+            match observed {
+                Some(readiness @ (Starting | Exited)) => (readiness, Some(false)),
+                _ if self.active_turn.is_some() || !self.tools.is_empty() => (Busy, Some(true)),
+                Some(ReadyIdle)
+                    if self.has_unresolved_turn(None) || !self.permissions.is_empty() =>
+                {
+                    (Busy, Some(false))
+                }
+                Some(ReadyIdle) => (ReadyIdle, Some(false)),
+                _ => (Unknown, None),
+            }
+        };
+        InteractiveActivitySnapshot {
+            readiness,
+            active_work,
+        }
     }
 
     pub(super) fn apply_observation(
@@ -316,6 +425,11 @@ impl SessionState {
             return;
         }
         match method {
+            "thread/status/changed" => {
+                // A status update supersedes cached display readiness and any in-flight
+                // display observation. Execution still needs its own turn and tool evidence.
+                self.invalidate_display_readiness();
+            }
             "turn/started" | "turn/completed" => {
                 let Some(turn) = TurnState::parse(&params["turn"], thread) else {
                     self.fenced = true;

@@ -1,19 +1,27 @@
-//! Offline-only app-server factory for a caller-attested, isolated endpoint.
+//! Offline-only app-server factory for a borrowed or supervised isolated endpoint.
 
+#[cfg(target_os = "linux")]
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::atomic::{
+    AtomicBool,
+    Ordering::{AcqRel, Release},
+};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{Ordering, fence};
+use std::sync::{Arc, LockResult, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use ferrohost_codex_app_server_client::interactive::{
     InteractiveConnection, InteractiveReadError, RpcReply, RpcRequestId, WriteDisposition,
 };
 use ferrohost_contracts::interactive::{
-    ActiveInterruptTarget, InteractiveLaunchRequest, InteractiveOperationCapability,
-    InteractiveOperationSupport, InteractivePendingPermission, InteractiveResumeRequest,
-    InteractiveSessionConfig, InteractiveSessionDriver, InteractiveSessionFactory,
-    InteractiveTranscriptSnapshot, InteractiveUsageSnapshot, PermissionRespondResult,
-    PermissionResponder, PermissionResponse, PermissionWriteDisposition, SessionObserver,
-    TurnDelivery, TurnInterrupt, TurnReconciliation, TurnRequest, exact_resume_id,
+    ActiveInterruptTarget, InteractiveActivitySnapshot, InteractiveLaunchRequest,
+    InteractiveOperationCapability, InteractiveOperationSupport, InteractivePendingPermission,
+    InteractiveResumeRequest, InteractiveSessionConfig, InteractiveSessionDriver,
+    InteractiveSessionFactory, InteractiveTranscriptSnapshot, InteractiveUsageSnapshot,
+    PermissionRespondResult, PermissionResponder, PermissionResponse, PermissionWriteDisposition,
+    SessionObserver, TurnDelivery, TurnInterrupt, TurnReconciliation, TurnRequest, exact_resume_id,
 };
 use ferrohost_contracts::{
     Adapter, AdapterIdentityBinding, AdapterReadiness, Posture, TurnDeliveryOutcome,
@@ -28,6 +36,11 @@ use crate::thread_permissions::ThreadPermissions;
 
 mod state;
 use state::{SessionState, TurnAttempt, TurnRecord, valid_event_id};
+
+#[cfg(target_os = "linux")]
+mod supervision;
+#[cfg(target_os = "linux")]
+use supervision::{SupervisedLaunch, SupervisedWorker};
 
 #[cfg(test)]
 mod tests;
@@ -46,16 +59,51 @@ const MAX_HISTORY_PAGES: usize = 8;
 const HISTORY_PAGE_SIZE: usize = 32;
 const PROJECTION_EPOCH: u64 = 1;
 
-/// Factory for an isolated app-server supplied by the offline conformance caller.
-/// It owns no process and does not resolve an ambient Codex socket.
+/// Factory for an app-server supplied by the offline conformance caller.
 #[derive(Debug)]
 pub struct CodexInteractiveSessionFactory {
-    endpoint: VendorDaemonLaunchEvidence,
+    endpoint: FactoryEndpoint,
+}
+
+#[derive(Debug)]
+enum FactoryEndpoint {
+    Borrowed(VendorDaemonLaunchEvidence),
+    #[cfg(target_os = "linux")]
+    Supervised(SupervisedLaunch),
+}
+
+impl FactoryEndpoint {
+    fn config_home(&self) -> &Path {
+        match self {
+            Self::Borrowed(endpoint) => &endpoint.config_home,
+            #[cfg(target_os = "linux")]
+            Self::Supervised(launch) => &launch.config_home,
+        }
+    }
 }
 
 impl CodexInteractiveSessionFactory {
+    /// Borrow the supplied endpoint without assuming responsibility for its process or files.
     pub fn with_attested_endpoint(endpoint: VendorDaemonLaunchEvidence) -> Self {
-        Self { endpoint }
+        Self {
+            endpoint: FactoryEndpoint::Borrowed(endpoint),
+        }
+    }
+
+    /// Run an explicit foreground app-server executable for offline conformance on Linux.
+    ///
+    /// The caller supplies a trusted absolute executable and a canonical, current-user-owned
+    /// mode 0700 home with a mode 0700 control directory and an unused control socket pathname.
+    /// The caller owns the private home and all of its files, including the socket after close.
+    /// Each driver owns only its launched process and its connection.
+    #[cfg(target_os = "linux")]
+    pub fn with_supervised_endpoint(executable: PathBuf, config_home: PathBuf) -> Self {
+        Self {
+            endpoint: FactoryEndpoint::Supervised(SupervisedLaunch {
+                executable,
+                config_home,
+            }),
+        }
     }
 
     fn open(
@@ -76,8 +124,19 @@ impl CodexInteractiveSessionFactory {
         SystemRandom::new()
             .fill(&mut permission_nonce)
             .map_err(|_| protocol_error("could not establish the interactive permission epoch"))?;
-        let mut conn = InteractiveConnection::connect(&self.endpoint, deadline)
-            .map_err(|_| protocol_error("app-server endpoint or profile was not verified"))?;
+        #[cfg(target_os = "linux")]
+        let mut supervised = None;
+        let mut conn = match &self.endpoint {
+            FactoryEndpoint::Borrowed(endpoint) => {
+                InteractiveConnection::connect(endpoint, deadline).map_err(|_| {
+                    protocol_error("app-server endpoint or profile was not verified")
+                })?
+            }
+            #[cfg(target_os = "linux")]
+            FactoryEndpoint::Supervised(launch) => supervised
+                .insert(launch.start(deadline)?)
+                .connect(deadline)?,
+        };
         let (method, params) = if let Some(id) = existing {
             (
                 "thread/resume",
@@ -134,11 +193,20 @@ impl CodexInteractiveSessionFactory {
                 "interactive state was ambiguous during attach",
             ));
         }
+        #[cfg(target_os = "linux")]
+        if let Some(supervised) = &supervised {
+            supervised.verify_endpoint()?;
+        }
         Ok(CodexInteractiveSession {
             binding,
             thread_id: id.to_owned(),
             cwd: cwd.to_owned(),
             state: Mutex::new(state),
+            display_invalidation_pending: AtomicBool::new(false),
+            #[cfg(test)]
+            before_thread_read: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            supervised: supervised.map(|worker| worker.worker),
         })
     }
 }
@@ -188,7 +256,7 @@ impl InteractiveSessionFactory for CodexInteractiveSessionFactory {
             || attach
                 .home_dir
                 .as_deref()
-                .is_some_and(|home| home != self.endpoint.config_home)
+                .is_some_and(|home| home != self.endpoint.config_home())
             || attach.persona.is_some()
             || attach.model.is_some()
             || attach.thinking_effort.is_some()
@@ -425,7 +493,66 @@ pub struct CodexInteractiveSession {
     thread_id: String,
     cwd: PathBuf,
     state: Mutex<SessionState>,
+    display_invalidation_pending: AtomicBool,
+    #[cfg(test)]
+    before_thread_read: Mutex<Option<ThreadReadSubmissionGate>>,
+    #[cfg(target_os = "linux")]
+    supervised: Option<SupervisedWorker>,
 }
+
+#[cfg(test)]
+struct ThreadReadSubmissionGate {
+    entered: std::sync::mpsc::Sender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(target_os = "linux")]
+struct StateGuard<'a> {
+    inner: Option<MutexGuard<'a, SessionState>>,
+    session: &'a CodexInteractiveSession,
+}
+
+#[cfg(target_os = "linux")]
+impl Deref for StateGuard<'_> {
+    type Target = SessionState;
+
+    fn deref(&self) -> &Self::Target {
+        self.inner.as_deref().expect("state guard has not dropped")
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.inner
+            .as_deref_mut()
+            .expect("state guard has not dropped")
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for StateGuard<'_> {
+    fn drop(&mut self) {
+        if self.session.supervised.is_none() {
+            return;
+        }
+        // Pair this store-load barrier with the closer's barrier. One side must see the
+        // released state lock or the published close gate, even with a zero close budget.
+        drop(self.inner.take());
+        fence(Ordering::SeqCst);
+        if self.session.owned_close_started() {
+            let mut state = match self.session.state.try_lock() {
+                Ok(state) => state,
+                Err(TryLockError::Poisoned(error)) => error.into_inner(),
+                Err(TryLockError::WouldBlock) => return,
+            };
+            self.session.close_locked(&mut state, Instant::now());
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+type StateGuard<'a> = MutexGuard<'a, SessionState>;
 
 impl std::fmt::Debug for CodexInteractiveSession {
     fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -436,8 +563,12 @@ impl std::fmt::Debug for CodexInteractiveSession {
 }
 
 impl CodexInteractiveSession {
-    fn snapshot_state(&self) -> Option<MutexGuard<'_, SessionState>> {
-        let mut state = self.state.try_lock().ok()?;
+    fn snapshot_state(&self) -> Option<StateGuard<'_>> {
+        let mut state = self.try_state_guard()?;
+        #[cfg(target_os = "linux")]
+        if self.owned_close_started() {
+            self.close_locked(&mut state, Instant::now());
+        }
         if !state.fenced {
             let result = state.conn.poll_available(Instant::now() + SNAPSHOT_SLICE);
             state.fence_on_protocol_error(&result);
@@ -446,23 +577,99 @@ impl CodexInteractiveSession {
         Some(state)
     }
 
-    fn lock(&self, deadline: Instant) -> Result<MutexGuard<'_, SessionState>, VendorAdapterError> {
+    fn try_state_guard(&self) -> Option<StateGuard<'_>> {
+        match self.state.try_lock() {
+            Ok(state) => self.state_guard(Ok(state)),
+            Err(TryLockError::Poisoned(error)) => self.state_guard(Err(error)),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+
+    fn state_guard<'a>(
+        &'a self,
+        state: LockResult<MutexGuard<'a, SessionState>>,
+    ) -> Option<StateGuard<'a>> {
+        let poisoned = state.is_err();
+        let state = state.unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(target_os = "linux")]
+        let state = StateGuard {
+            inner: Some(state),
+            session: self,
+        };
+        // Even a refused poisoned guard must release state through the close handoff.
+        (!poisoned).then_some(state)
+    }
+
+    fn has_supervised_worker(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.supervised.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    fn owned_close_started(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.supervised
+                .as_ref()
+                .is_some_and(SupervisedWorker::closing)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    fn lock(&self, deadline: Instant) -> Result<StateGuard<'_>, VendorAdapterError> {
+        if self.owned_close_started() {
+            return Err(protocol_error("the supervised app-server is closing"));
+        }
+        let state = self.lock_local(deadline)?;
+        if self.owned_close_started() {
+            return Err(protocol_error("the supervised app-server is closing"));
+        }
+        Ok(state)
+    }
+
+    // Retained receipts stay readable after owned close. This lock alone grants no wire access.
+    fn lock_local(&self, deadline: Instant) -> Result<StateGuard<'_>, VendorAdapterError> {
+        self.state_guard(self.lock_state(deadline)?)
+            .ok_or_else(|| protocol_error("interactive state is unavailable"))
+    }
+
+    fn lock_state(
+        &self,
+        deadline: Instant,
+    ) -> Result<LockResult<MutexGuard<'_, SessionState>>, VendorAdapterError> {
         loop {
             if Instant::now() >= deadline {
                 return Err(protocol_error("interactive operation deadline expired"));
             }
             match self.state.try_lock() {
-                Ok(state) => return Ok(state),
+                Ok(state) => return Ok(Ok(state)),
+                Err(TryLockError::Poisoned(error)) => return Ok(Err(error)),
                 Err(TryLockError::WouldBlock) => std::thread::sleep(
                     deadline
                         .saturating_duration_since(Instant::now())
                         .min(LOCK_RETRY),
                 ),
-                Err(TryLockError::Poisoned(_)) => {
-                    return Err(protocol_error("interactive state is unavailable"));
-                }
             }
         }
+    }
+
+    fn close_locked(&self, state: &mut SessionState, deadline: Instant) {
+        if state.explicitly_closed && !state.conn.is_open() {
+            return;
+        }
+        state.conn.close(deadline);
+        state.drain_events(&self.binding);
+        state.explicitly_closed = true;
+        state.fenced = true;
+        state.change();
     }
 
     fn read_rpc(
@@ -471,12 +678,31 @@ impl CodexInteractiveSession {
         params: Value,
         deadline: Instant,
     ) -> Result<Value, VendorAdapterError> {
-        let mut state = self.lock(deadline)?;
+        let id = {
+            let mut state = self.lock(deadline)?;
+            self.submit_read_rpc(&mut state, method, params, deadline)?
+        };
+        self.await_read_rpc(id, deadline)
+    }
+
+    fn submit_read_rpc(
+        &self,
+        state: &mut SessionState,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<RpcRequestId, VendorAdapterError> {
         state.drain_events(&self.binding);
-        let id = state
+        state
             .begin_transient_request(method, params, deadline)
-            .map_err(|_| protocol_error("interactive read could not be written"))?;
-        drop(state);
+            .map_err(|_| protocol_error("interactive read could not be written"))
+    }
+
+    fn await_read_rpc(
+        &self,
+        id: RpcRequestId,
+        deadline: Instant,
+    ) -> Result<Value, VendorAdapterError> {
         match self.await_rpc(id, deadline) {
             Ok(RpcReply::Success(result)) => Ok(result),
             _ => Err(protocol_error("interactive read could not be confirmed")),
@@ -508,17 +734,51 @@ impl CodexInteractiveSession {
         Err(InteractiveReadError::Timeout)
     }
 
+    fn invalidate_display_readiness(&self) {
+        // An expired or contended operation can invalidate display evidence
+        // without waiting beyond its deadline to acquire the session state.
+        self.display_invalidation_pending.store(true, Release);
+        if let Some(mut state) = self.try_state_guard() {
+            self.apply_pending_display_invalidation(&mut state);
+        }
+    }
+
+    fn apply_pending_display_invalidation(&self, state: &mut SessionState) {
+        if self.display_invalidation_pending.swap(false, AcqRel) {
+            state.invalidate_display_readiness();
+        }
+    }
+
     fn inspect(&self, deadline: Instant) -> Result<Observation, VendorAdapterError> {
-        let revision = {
-            let state = self.lock(deadline)?;
+        #[cfg(test)]
+        {
+            let gate = self.before_thread_read.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.entered.send(()).unwrap();
+                gate.resume
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+            }
+        }
+        let (id, revision, display_sequence) = {
+            let mut state = self.lock(deadline)?;
+            self.apply_pending_display_invalidation(&mut state);
             if state.fenced || !state.conn.is_open() {
                 return Err(protocol_error(
                     "interactive transport or observed state is unavailable",
                 ));
             }
-            state.revision
+            let revision = state.revision;
+            let id = self.submit_read_rpc(
+                &mut state,
+                "thread/read",
+                read_params(&self.thread_id),
+                deadline,
+            )?;
+            // The same guard serializes the wire writes and their display sequence.
+            (id, revision, state.begin_display_read())
         };
-        let result = self.read_rpc("thread/read", read_params(&self.thread_id), deadline)?;
+        let result = self.await_read_rpc(id, deadline)?;
         let thread = verify_metadata(&result, &self.thread_id, &self.cwd)?;
         let latest = self.read_rpc(
             "thread/turns/list",
@@ -560,9 +820,48 @@ impl CodexInteractiveSession {
         };
         Ok(Observation {
             revision,
+            display_sequence,
             readiness,
             turn,
         })
+    }
+
+    fn reconcile_retained_turn(
+        &self,
+        state: StateGuard<'_>,
+        key: &str,
+        deadline: Instant,
+    ) -> TurnDeliveryOutcome {
+        let Some(record) = state.turns.get(key) else {
+            return unknown("turn/start", "no exact local attempt receipt exists");
+        };
+        match &record.attempt {
+            // The state lock still shows preflight, and the close gate bars submission.
+            TurnAttempt::Preparing(_) if self.owned_close_started() => {
+                rejected("turn preflight aborted by close")
+            }
+            TurnAttempt::Waiting { .. } if self.owned_close_started() => unknown(
+                "turn/start",
+                "app-server write has no exact turn acknowledgement",
+            ),
+            TurnAttempt::Waiting { id, .. } => {
+                let id = *id;
+                drop(state);
+                self.confirm_turn(key, id, deadline)
+            }
+            attempt => attempt.outcome().unwrap_or_else(|| {
+                unknown("turn/start", "exact turn preflight remains in progress")
+            }),
+        }
+    }
+
+    fn inspect_for_control(&self, deadline: Instant) -> Result<Observation, VendorAdapterError> {
+        let observation = self.inspect(deadline);
+        // Control preflights can contradict display evidence even when they refuse
+        // the write. Invalidate after the read so concurrent observations cannot
+        // make evidence from before the preflight completed current again.
+        self.invalidate_display_readiness();
+        observation
     }
 
     fn confirm_turn(&self, key: &str, id: RpcRequestId, deadline: Instant) -> TurnDeliveryOutcome {
@@ -650,7 +949,7 @@ impl CodexInteractiveSession {
             return rejected("interrupt does not name the exact interactive session and turn");
         }
         let deadline = deadline(timeout, CONTROL_LIMIT);
-        let Ok(observation) = self.inspect(deadline) else {
+        let Ok(observation) = self.inspect_for_control(deadline) else {
             return rejected("could not reverify the active native turn");
         };
         let Ok(mut state) = self.lock(deadline) else {
@@ -706,6 +1005,7 @@ impl CodexInteractiveSession {
 
 struct Observation {
     revision: u64,
+    display_sequence: Option<u64>,
     readiness: AdapterReadiness,
     turn: Option<TurnState>,
 }
@@ -754,12 +1054,18 @@ impl SessionObserver for CodexInteractiveSession {
             ));
         }
         let deadline = deadline(timeout, OBSERVE_LIMIT);
-        let observation = self.inspect(deadline)?;
-        let mut state = self.lock(deadline)?;
+        let observation = self.inspect(deadline).inspect_err(|_| {
+            self.invalidate_display_readiness();
+        })?;
+        let mut state = self.lock(deadline).inspect_err(|_| {
+            self.invalidate_display_readiness();
+        })?;
         if !state.flush_buffered_events(&self.binding, deadline) {
+            state.invalidate_display_readiness();
             return Ok(AdapterReadiness::Unknown);
         }
-        Ok(state.apply_observation(observation, None))
+        self.apply_pending_display_invalidation(&mut state);
+        Ok(state.apply_session_observation(observation))
     }
 }
 
@@ -780,17 +1086,23 @@ impl TurnDelivery for CodexInteractiveSession {
         let deadline = deadline(timeout, START_LIMIT);
         let key = request.request_id();
         let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
-        let Ok(mut state) = self.lock(deadline) else {
+        let Ok(mut state) = self.lock_local(deadline) else {
+            if self.has_supervised_worker() {
+                return unknown(
+                    "turn/start",
+                    "could not check for an exact local attempt receipt",
+                );
+            }
             return rejected("turn deadline expired before writing");
         };
         if let Some(record) = state.turns.get(key) {
             if record.digest != digest {
                 return rejected("the turn request id already names different input");
             }
-            drop(state);
-            return self.reconcile(request, deadline.saturating_duration_since(Instant::now()));
+            return self.reconcile_retained_turn(state, key, deadline);
         }
-        if state.fenced
+        if self.owned_close_started()
+            || state.fenced
             || !state.conn.is_open()
             || state.has_unresolved_turn(None)
             || state.turns.len() >= MAX_TURN_REQUESTS
@@ -811,6 +1123,7 @@ impl TurnDelivery for CodexInteractiveSession {
         // the same reservation and the observed revision before writing.
         let observation = self.inspect(deadline);
         let Ok(mut state) = self.lock(deadline) else {
+            self.invalidate_display_readiness();
             return rejected("turn preflight did not finish before its deadline");
         };
         let idle = state.flush_buffered_events(&self.binding, deadline)
@@ -818,6 +1131,7 @@ impl TurnDelivery for CodexInteractiveSession {
                 state.apply_observation(observed, Some(key)) == AdapterReadiness::ReadyIdle
             });
         if !idle || Instant::now() >= deadline {
+            state.invalidate_display_readiness();
             state.turns.get_mut(key).expect("record retained").attempt =
                 TurnAttempt::Rejected("exact interactive thread is not ready");
             return rejected("exact interactive thread is not ready");
@@ -867,22 +1181,10 @@ impl TurnReconciliation for CodexInteractiveSession {
             );
         }
         let deadline = deadline(timeout, START_LIMIT);
-        let Ok(state) = self.lock(deadline) else {
+        let Ok(state) = self.lock_local(deadline) else {
             return unknown("turn/start", "turn state is unavailable");
         };
-        let Some(record) = state.turns.get(request.request_id()) else {
-            return unknown("turn/start", "no exact local attempt receipt exists");
-        };
-        match &record.attempt {
-            TurnAttempt::Waiting { id, .. } => {
-                let id = *id;
-                drop(state);
-                self.confirm_turn(request.request_id(), id, deadline)
-            }
-            attempt => attempt.outcome().unwrap_or_else(|| {
-                unknown("turn/start", "exact turn preflight remains in progress")
-            }),
-        }
+        self.reconcile_retained_turn(state, request.request_id(), deadline)
     }
 }
 
@@ -930,28 +1232,55 @@ impl PermissionResponder for CodexInteractiveSession {
             outcome: rejected(reason),
             write_disposition: PermissionWriteDisposition::ProvedZeroBytesWritten,
         };
+        let uncertain = |reason| PermissionRespondResult {
+            outcome: unknown("permission/response", reason),
+            write_disposition: PermissionWriteDisposition::WrittenOrUnknown,
+        };
+        let already_written = || uncertain("a possible response was already written");
+        let receipt_unavailable =
+            || uncertain("could not check for an exact local permission receipt");
         if request.binding != self.binding {
             return refuse("permission response names a different interactive session");
         }
-        let Ok(state) = self.lock(deadline) else {
-            return refuse("permission deadline expired before writing");
+        let Ok(state) = self.lock_local(deadline) else {
+            return if self.has_supervised_worker() {
+                receipt_unavailable()
+            } else {
+                refuse("permission deadline expired before writing")
+            };
         };
         if state.permission_may_have_written(request) {
-            return PermissionRespondResult {
-                outcome: unknown(
-                    "permission/response",
-                    "a possible response was already written",
-                ),
-                write_disposition: PermissionWriteDisposition::WrittenOrUnknown,
-            };
+            return already_written();
+        }
+        if self.owned_close_started() {
+            return refuse("the supervised app-server is closing");
         }
         drop(state);
-        let Ok(observed) = self.inspect(deadline) else {
-            return refuse("could not reverify the permission's active native turn");
+        // Another responder can write after the first lookup. A failed preflight is not
+        // evidence of a zero-byte write if the matching retained receipt cannot be excluded.
+        let refuse_after_preflight = |reason| {
+            if self.has_supervised_worker() {
+                match self.lock_local(deadline) {
+                    Ok(state) if state.permission_may_have_written(request) => {
+                        return already_written();
+                    }
+                    Err(_) => return receipt_unavailable(),
+                    Ok(_) => {}
+                }
+            }
+            refuse(reason)
+        };
+        let Ok(observed) = self.inspect_for_control(deadline) else {
+            return refuse_after_preflight(
+                "could not reverify the permission's active native turn",
+            );
         };
         let Ok(mut state) = self.lock(deadline) else {
-            return refuse("permission deadline expired before writing");
+            return refuse_after_preflight("permission deadline expired before writing");
         };
+        if self.has_supervised_worker() && state.permission_may_have_written(request) {
+            return already_written();
+        }
         if !state.flush_buffered_events(&self.binding, deadline)
             || state.fenced
             || state.revision != observed.revision
@@ -996,6 +1325,26 @@ impl InteractiveSessionDriver for CodexInteractiveSession {
             turn_id,
             request_id,
         })
+    }
+
+    fn observe_activity(
+        &self,
+        binding: &AdapterIdentityBinding,
+        _timeout: Duration,
+    ) -> Result<InteractiveActivitySnapshot, VendorAdapterError> {
+        if binding != &self.binding {
+            return Err(config_error(
+                "observer does not name the exact interactive session",
+            ));
+        }
+        let Some(mut state) = self.snapshot_state() else {
+            return Ok(InteractiveActivitySnapshot {
+                readiness: AdapterReadiness::Unknown,
+                active_work: None,
+            });
+        };
+        self.apply_pending_display_invalidation(&mut state);
+        Ok(state.display_activity())
     }
 
     fn config(&self) -> InteractiveSessionConfig {
@@ -1070,12 +1419,25 @@ impl InteractiveSessionDriver for CodexInteractiveSession {
 
     fn close_session(&self, timeout: Duration) -> Result<(), VendorAdapterError> {
         let deadline = deadline(timeout, CONTROL_LIMIT);
+        #[cfg(target_os = "linux")]
+        if let Some(worker) = &self.supervised {
+            // Terminate the exact worker even when an operation has the connection locked.
+            let stopped = worker.stop(deadline);
+            fence(Ordering::SeqCst);
+            let state = match self.state.try_lock() {
+                Ok(state) => Ok(Ok(state)),
+                Err(TryLockError::Poisoned(error)) => Ok(Err(error)),
+                Err(TryLockError::WouldBlock) => self.lock_state(deadline),
+            };
+            if let Ok(state) = state {
+                let mut state = state.unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.close_locked(&mut state, Instant::now());
+                return stopped;
+            }
+            return stopped.and(Err(protocol_error("the app-server connection is closing")));
+        }
         let mut state = self.lock(deadline)?;
-        state.conn.close(write_deadline(deadline));
-        state.drain_events(&self.binding);
-        state.explicitly_closed = true;
-        state.fenced = true;
-        state.change();
+        self.close_locked(&mut state, write_deadline(deadline));
         Ok(())
     }
 }
