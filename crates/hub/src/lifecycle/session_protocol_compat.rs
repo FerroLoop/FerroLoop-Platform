@@ -174,7 +174,12 @@ pub(crate) fn ensure_known_hosted_selector<S: StateStore>(
     id: &str,
 ) -> Result<(), LifecycleError> {
     let id = id.trim();
-    let persona = id.rsplit(':').next().unwrap_or(id);
+    let hosted_persona = fl_wire::identity::parse_hosted_identity(id)
+        .ok()
+        .map(|(_, persona)| persona);
+    let persona = hosted_persona
+        .as_deref()
+        .unwrap_or_else(|| id.rsplit(':').next().unwrap_or(id));
     ensure_known_hosted_protocol(store, &[id], persona)
 }
 

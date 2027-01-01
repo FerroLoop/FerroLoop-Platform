@@ -7274,7 +7274,12 @@ fn ensure_known_prompt_protocol(
     selected: Option<&fl_wire::identity::VendorRoute>,
 ) -> Result<(), LifecycleError> {
     let id = id.trim();
-    let selector = persona.unwrap_or_else(|| id.rsplit(':').next().unwrap_or(id));
+    let hosted_persona = fl_wire::identity::parse_hosted_identity(id)
+        .ok()
+        .map(|(_, persona)| persona);
+    let selector = persona
+        .or(hosted_persona.as_deref())
+        .unwrap_or_else(|| id.rsplit(':').next().unwrap_or(id));
     // Only a selected route with this exact native ID disambiguates its vendor.
     // Initial requests by bare native ID still use the unqualified reservation.
     let known_vendor = selected
@@ -8296,6 +8301,72 @@ fn dispatch_unpinned_bridge_prompt(
     result.is_ok()
 }
 
+fn ensure_known_queued_prompt_protocol(
+    store: &impl fl_core::store::StateStore,
+    routes: &RouteTable,
+    session_id: &str,
+    persona: Option<&str>,
+    item: Option<&crate::QueuedOperatorPrompt>,
+) -> Result<(), LifecycleError> {
+    let check = |id: &str,
+                 persona: Option<&str>,
+                 route: Option<&fl_wire::identity::VendorRoute>|
+     -> Result<(), LifecycleError> {
+        ensure_known_prompt_protocol(store, routes, id, persona, route)?;
+        // Older queue keys can retain this spelling. This check only reserves
+        // the identity; it does not add a dispatch alias or permit a new target.
+        if let Some(native) = id
+            .trim()
+            .strip_prefix("codex-session-")
+            .filter(|native| uuid::Uuid::parse_str(native).is_ok())
+        {
+            let alias = format!("{}{native}", codex_route::LEGACY_SESSION_ID_PREFIX);
+            ensure_known_prompt_protocol(store, routes, &alias, persona, route)?;
+        }
+        Ok(())
+    };
+    check(session_id, persona, None)?;
+    let Some(item) = item else { return Ok(()) };
+    if item.session_id != session_id || item.persona.as_deref() != persona {
+        check(&item.session_id, item.persona.as_deref(), None)?;
+    }
+    if let Some(binding) = &item.claude_binding {
+        check(binding.native_session(), Some(binding.persona_name()), None)?;
+    }
+    let codex_registration = item.codex_registration.as_deref();
+    if let Some(thread) = item.intended_codex_thread_id.as_deref() {
+        check(
+            thread,
+            codex_registration
+                .map(|entry| entry.persona.as_str())
+                .or(item.persona.as_deref()),
+            codex_registration.map(|entry| &entry.route),
+        )?;
+    }
+    let antigravity_registration = if let Some(target) = &item.antigravity_target {
+        let registration = target.registration.as_deref();
+        check(
+            &target.session_id,
+            target.persona.as_deref(),
+            registration.map(|entry| &entry.route),
+        )?;
+        registration
+    } else {
+        None
+    };
+    for entry in [codex_registration, antigravity_registration]
+        .into_iter()
+        .flatten()
+    {
+        let id = entry
+            .route
+            .session_identity()
+            .map_or(item.session_id.as_str(), |(_, native)| native);
+        check(id, Some(&entry.persona), Some(&entry.route))?;
+    }
+    Ok(())
+}
+
 /// Automatically drain and dispatch the next queued operator prompt for any session whose
 /// transcript/in-flight state has transitioned from busy to idle.
 pub fn drain_ready_session_queues(state: &HubState) {
@@ -8320,28 +8391,10 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
     let routes = state.route_files().load();
     for session_id in keys {
         let head = state.session_queue(&session_id).into_iter().next();
-        let reserved = |persona| {
-            snap.protocol_reserves_persona(persona) || routes.is_protocol_blocked(persona)
-        };
-        let target = session_id.rsplit(':').next().unwrap_or(&session_id);
-        if reserved(target)
-            || routes.is_protocol_blocked_selector(&session_id)
-            || head
-                .as_ref()
-                .and_then(|item| item.persona.as_deref())
-                .is_some_and(reserved)
-            || head
-                .as_ref()
-                .and_then(|item| item.claude_binding.as_ref())
-                .is_some_and(|binding| reserved(binding.persona_name()))
-            || routes
-                .entries
-                .iter()
-                .any(|(name, entry)| entry.route.matches_session_id(&session_id) && reserved(name))
-            || !state.open_store().is_ok_and(|store| {
-                lifecycle::ensure_known_hosted_selector(&*store, &session_id).is_ok()
-            })
-            || state.schedule_acp_queue_drain(&session_id)
+        if !state.open_store().is_ok_and(|store| {
+            ensure_known_queued_prompt_protocol(&*store, &routes, &session_id, None, head.as_ref())
+                .is_ok()
+        }) || state.schedule_acp_queue_drain(&session_id)
             || acp::target(&snap.acp_records, &session_id)
                 .is_some_and(|record| record.status != lifecycle::STATUS_DECOMMISSIONED)
         {
@@ -8873,34 +8926,17 @@ fn handle_post_queued_prompt_send_now(
     if let Some(refusal) = queued_prompt_refusal(authority, queued_item.as_ref()) {
         return refusal;
     }
-    let queued_persona = queued_item.as_ref().and_then(|item| {
-        item.claude_binding
-            .as_ref()
-            .map(|binding| binding.persona_name())
-    });
     let protocol = (|| -> Result<(), LifecycleError> {
         let store = state.open_store()?;
         let routes = state.route_files().load();
-        ensure_known_prompt_protocol(&*store, &routes, raw_session_id, None, None)?;
-        ensure_known_prompt_protocol(
+        ensure_known_queued_prompt_protocol(&*store, &routes, raw_session_id, None, None)?;
+        ensure_known_queued_prompt_protocol(
             &*store,
             &routes,
             &canonical_id,
             target_persona.as_deref(),
-            None,
-        )?;
-        for persona in [
-            queued_persona,
-            queued_item
-                .as_ref()
-                .and_then(|item| item.persona.as_deref()),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            ensure_known_prompt_protocol(&*store, &routes, &canonical_id, Some(persona), None)?;
-        }
-        Ok(())
+            queued_item.as_ref(),
+        )
     })();
     if let Err(error) = protocol {
         return lifecycle_error_response(&error);
@@ -18774,6 +18810,200 @@ default_target = "session:{native}"
                 ..
             })
         ));
+    }
+
+    fn r2_protocol_queue_item(
+        state: &HubState,
+        key: &str,
+        configure: impl FnOnce(&mut crate::DirectPromptInput),
+    ) -> crate::QueuedOperatorPrompt {
+        let mut input = crate::DirectPromptInput {
+            queue_target: None,
+            intended_codex_thread_id: None,
+            codex_registration: None,
+            claude_terminal: false,
+            claude_binding: None,
+            intended_vendor: None,
+            persona: None,
+            prompt: "queued prompt".into(),
+            effective_body: "queued prompt".into(),
+            by: "owner".into(),
+            attachments: Vec::new(),
+        };
+        configure(&mut input);
+        let mut queues = state.prompt_queues.lock().unwrap();
+        let (mut item, _) = queues.enqueue(key, input);
+        item.admitted_current = false;
+        queues.queues.get_mut(key).unwrap()[0] = item.clone();
+        item
+    }
+
+    fn r2_protocol_queue_refusal(state: &HubState, item: &crate::QueuedOperatorPrompt) {
+        let key = &item.session_id;
+        let mut events = state.subscribe();
+        reset_queued_delivery_calls();
+        drain_ready_session_queues(state);
+        assert_eq!(
+            state.session_queue(key).as_slice(),
+            std::slice::from_ref(item),
+            "{key}"
+        );
+        assert_eq!(queued_delivery_calls(), 0, "{key}");
+        assert!(events.try_recv().is_err(), "{key}");
+
+        state
+            .prompt_queues
+            .lock()
+            .unwrap()
+            .transient_busy_auto_retries
+            .insert(
+                item.id.clone(),
+                (1, Instant::now() + Duration::from_secs(60)),
+            );
+        let request = HttpRequest::new(
+            "POST",
+            format!("/api/v1/sessions/{key}/queue/{}/send-now", item.id),
+        )
+        .with_header("Authorization", "Bearer owner-tok-secret");
+        let response = handle_http_request(state, &request);
+        let body = response.json_value().unwrap();
+        assert_eq!(response.status, 409, "{key}: {body}");
+        assert_eq!(body["code"], "unknown_session_protocol", "{key}: {body}");
+        assert!(state.is_transient_busy_auto_retry_deferred(&item.id));
+        assert_eq!(
+            state.session_queue(key).as_slice(),
+            std::slice::from_ref(item),
+            "{key}"
+        );
+        assert_eq!(queued_delivery_calls(), 0, "{key}");
+        assert!(events.try_recv().is_err(), "{key}");
+    }
+
+    #[test]
+    fn r2_protocol_queue_legacy_codex_keys_are_quarantined() {
+        let tmp = TempDir::new().unwrap();
+        let state = crate::latency_tests::hub_with_ferris(&tmp, 0);
+        let native = "03a7dd33-7392-49c2-b26d-e00451613070";
+        lifecycle::save_unknown_protocol_test_row(
+            &*state.open_store().unwrap(),
+            "hosted-session-codex-reserved",
+            json!({
+                "persona": "reserved", "status": "stopped",
+                "vendor_session_id": native,
+            }),
+        );
+        for prefix in [codex_route::LEGACY_SESSION_ID_PREFIX, "codex-session-"] {
+            let item = r2_protocol_queue_item(&state, &format!("{prefix}{native}"), |_| {});
+            assert!(legacy_owner_unclassified(&item));
+            r2_protocol_queue_refusal(&state, &item);
+        }
+        let healthy = r2_protocol_queue_item(&state, "unreserved", |_| {});
+        drain_ready_session_queues(&state);
+        let view = state.session_prompt_queue_view(&healthy.session_id, None, true);
+        assert_eq!(view[0].id, healthy.id);
+        assert_eq!(view[0].refusal_reason.as_deref(), Some("target_unverified"));
+    }
+
+    #[test]
+    fn r2_protocol_queue_retained_registrations_are_quarantined() {
+        use fl_wire::identity::VendorRoute;
+
+        let tmp = TempDir::new().unwrap();
+        let state = crate::latency_tests::hub_with_ferris(&tmp, 0);
+        lifecycle::save_unknown_protocol_test_row(
+            &*state.open_store().unwrap(),
+            "hosted-session-claude-reserved",
+            json!({"persona":"reserved", "status":"stopped"}),
+        );
+        let mut registrations = RouteTable::default();
+        registrations.upsert_explicit(
+            "reserved",
+            VendorRoute::Codex {
+                thread_id: "03a7dd33-7392-49c2-b26d-e00451613070".into(),
+                cwd: None,
+            },
+            stamp::now(),
+        );
+        let codex = r2_protocol_queue_item(&state, "retained-codex", |input| {
+            input.codex_registration = Some(std::sync::Arc::new(
+                registrations.get("reserved").unwrap().clone(),
+            ));
+        });
+        r2_protocol_queue_refusal(&state, &codex);
+
+        registrations.upsert_explicit(
+            "reserved",
+            VendorRoute::Agy {
+                conversation_id: "retained-agy".into(),
+                ls_pid: None,
+                ls_address: None,
+                csrf_token: None,
+                agentapi_exe: None,
+            },
+            stamp::now(),
+        );
+        let route = std::sync::Arc::new(registrations.get("reserved").unwrap().clone());
+        let agy = r2_protocol_queue_item(&state, "retained-agy", |input| {
+            input.queue_target = Some(crate::PromptQueueTarget {
+                session_id: "retained-agy".into(),
+                persona: None,
+                adapter: ANTIGRAVITY_VENDOR.into(),
+                aliases: Default::default(),
+                registration: Some(route),
+            });
+        });
+        r2_protocol_queue_refusal(&state, &agy);
+    }
+
+    #[test]
+    fn r2_protocol_queue_intended_codex_thread_is_quarantined() {
+        let tmp = TempDir::new().unwrap();
+        let state = crate::latency_tests::hub_with_ferris(&tmp, 0);
+        let native = "03a7dd33-7392-49c2-b26d-e00451613070";
+        let path = state.route_files().primary();
+        let snapshot = json!({"entries": {
+            "reserved": {"persona": "reserved", "route": {
+                "kind": "codex", "thread_id": native, "session_protocol": "future_v2"
+            }, "updated_at": stamp::now()}
+        }});
+        fs::write(path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        let item = r2_protocol_queue_item(&state, "intended-codex", |input| {
+            input.intended_codex_thread_id = Some(native.into());
+        });
+        r2_protocol_queue_refusal(&state, &item);
+    }
+
+    #[test]
+    fn r2_protocol_dot_form_selectors_reserve_store_only_personas() {
+        let tmp = TempDir::new().unwrap();
+        let state = crate::latency_tests::hub_with_ferris(&tmp, 0);
+        lifecycle::save_unknown_protocol_test_row(
+            &*state.open_store().unwrap(),
+            "hosted-session-codex-ada",
+            json!({"persona":"ada", "status":"stopped"}),
+        );
+        for selector in ["Ada.claude", "Ada.codex", "muse.ada"] {
+            assert!(
+                matches!(
+                    lifecycle::ensure_known_hosted_selector(
+                        &*state.open_store().unwrap(),
+                        selector
+                    ),
+                    Err(LifecycleError::ProtocolConflict {
+                        code: "unknown_session_protocol",
+                        ..
+                    })
+                ),
+                "{selector}"
+            );
+            let response = post_agy_prompt(&state, selector, "blocked", "Bearer owner-tok-secret");
+            let body = response.json_value().unwrap();
+            assert_eq!(response.status, 409, "{selector}: {body}");
+            assert_eq!(
+                body["code"], "unknown_session_protocol",
+                "{selector}: {body}"
+            );
+        }
     }
 
     #[test]
