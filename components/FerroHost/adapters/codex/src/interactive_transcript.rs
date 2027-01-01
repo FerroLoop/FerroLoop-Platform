@@ -823,7 +823,7 @@ mod tests {
     }
 
     #[test]
-    fn verified_empty_is_distinct_from_missing_and_limited_history() {
+    fn verified_empty_is_distinct_from_missing_and_partial_history() {
         let mut projection = new();
         let missing = projection.snapshot();
         assert_eq!(missing.availability, TranscriptAvailability::Unavailable);
@@ -836,6 +836,23 @@ mod tests {
         let limited = projection.snapshot();
         assert_eq!(limited.availability, TranscriptAvailability::Partial);
         assert!(limited.truncated);
+
+        replay(&mut projection, 1, &[], HistoryCoverage::Incomplete);
+        let incomplete = projection.snapshot();
+        assert_eq!(incomplete.availability, TranscriptAvailability::Partial);
+        assert_eq!(
+            incomplete.coverage_reason,
+            Some(TranscriptCoverageReason::HistoryIncomplete)
+        );
+
+        let shared = InteractiveTranscriptSnapshot::from(incomplete);
+        assert_eq!(shared.binding, Some(binding("thread-1")));
+        assert_eq!(
+            shared.availability,
+            InteractiveTranscriptAvailability::Partial
+        );
+        assert!(shared.entries.is_empty());
+        assert!(!shared.truncated);
 
         replay(&mut projection, 1, &[], HistoryCoverage::Complete);
         let empty = projection.snapshot();
