@@ -2786,7 +2786,6 @@ where
                 })
                 .cloned();
         }
-        report.rechecking_queue_guard = direct.guard_retry.is_some();
         let admitted_recipient = std::cell::RefCell::new(None);
         let (updated, attempted) = dispatch(
             Some(&|receipt| {
@@ -2816,7 +2815,7 @@ where
                     return DirectAdmission::Skip;
                 }
                 #[cfg(test)]
-                {
+                if msg.to.is_direct() || direct.guard_retry.is_some() {
                     let hook = lock(&self.before_direct_route_admission).take();
                     if let Some(hook) = hook {
                         hook();
@@ -2854,15 +2853,17 @@ where
                 }
                 if direct.guard_retry.is_none()
                     && let Some(entry) = entry
-                    && entry.route.session_identity().is_some()
                 {
-                    // The selected alias can outlive the snapshot it came from.
+                    // The selected route can outlive the snapshot, including on fan-out retries.
                     let latest = RouteTable::load(self.config.routes_path.as_deref());
                     if latest.is_protocol_blocked(recipient)
                         || latest.is_route_protocol_blocked(&entry.route)
                     {
                         return DirectAdmission::Wait;
                     }
+                }
+                if !msg.to.is_direct() {
+                    return DirectAdmission::Permit;
                 }
                 let admission = self.admit_direct_route(receipt, entry, direct, may_have_sent_keys);
                 if direct.guard_retry.is_some() && admission != DirectAdmission::Permit {
@@ -9189,6 +9190,7 @@ mod tests {
         after_awaiting_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         after_inbox_snapshot: SnapshotHook,
         after_queue_guard_inventory: SnapshotHook,
+        after_queue_guard_read: SnapshotHook,
         after_registry_snapshot: SnapshotHook,
         at_delivery_claim: SnapshotHook,
         before_delivery_runtime_lookup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -9216,7 +9218,12 @@ mod tests {
                 self.fail_runtime_reads.store(true, Ordering::SeqCst);
                 return Err(StoreError::Backend(SECRET_FAULT.into()));
             }
-            self.inner.wire_queue_guarded(receipt)
+            let guarded = self.inner.wire_queue_guarded(receipt);
+            let hook = lock(&self.after_queue_guard_read).take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            guarded
         }
 
         fn wire_queue_guarded_receipts(
@@ -9895,6 +9902,110 @@ mod tests {
     }
 
     #[test]
+    fn r1_vendor_scope_fanout_checks_late_quarantine_before_socket_connection() {
+        let (tmp, inner) = fault_rig();
+        let blocked_socket = tmp.path().join("blocked-fanout.sock");
+        let healthy_socket = tmp.path().join("healthy-fanout.sock");
+        let blocked = crate::test_isolation::bind_unix_fixture(&blocked_socket).unwrap();
+        let healthy = crate::test_isolation::bind_unix_fixture(&healthy_socket).unwrap();
+        blocked.set_nonblocking(true).unwrap();
+        healthy.set_nonblocking(true).unwrap();
+
+        for name in ["alias", "bea"] {
+            inner
+                .store
+                .register_agent(RegisterAgentArgs {
+                    display_name: name.into(),
+                    email: None,
+                    project: "fixture".into(),
+                    role: AgentRole::Assistant,
+                    extra_areas: Vec::new(),
+                    create_area: true,
+                    replace: false,
+                    at: At::from_unix_millis(1),
+                    by: "test".into(),
+                })
+                .unwrap();
+        }
+        let key_path = tmp.path().join("0.key");
+        fs::write(&key_path, r#"{"peerToken":"fixture"}"#).unwrap();
+        let path = inner.config.routes_path.clone().unwrap();
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit(
+            "alias",
+            VendorRoute::Claude {
+                pid: 0,
+                session_id: "blocked-fanout-thread".into(),
+                socket_path: blocked_socket,
+                key_path: Some(key_path),
+            },
+            now_at(),
+        );
+        routes.upsert_explicit(
+            "bea",
+            VendorRoute::Webhook {
+                socket_path: healthy_socket,
+            },
+            now_at(),
+        );
+        routes.save(Some(&path)).unwrap();
+
+        let mut disk = serde_json::to_value(&routes).unwrap();
+        let mut ada = disk["entries"]["alias"].clone();
+        ada["persona"] = serde_json::json!("ada");
+        ada["route"]["session_protocol"] = serde_json::json!("future_v2");
+        disk["entries"]["ada"] = ada;
+        disk["entries"].as_object_mut().unwrap().remove("alias");
+        let bytes = serde_json::to_vec(&disk).unwrap();
+        *lock(&inner.store.after_queue_guard_read) = Some(Box::new({
+            let path = path.clone();
+            let bytes = bytes.clone();
+            move || fs::write(path, bytes).unwrap()
+        }));
+
+        let mut args = mail("alias", "fan-out with late quarantine");
+        args.to = WireAddress::All;
+        let (message, receipts) = inner.store.send_wire(args).unwrap();
+        assert_eq!(receipts.len(), 2);
+        let deliver = |name| {
+            let direct = DirectDispatchAttempt::new(DirectDispatch::Existing);
+            let mut report = DispatchReport::default();
+            inner
+                .dispatch_and_propagate(&message, name, now_at(), None, &direct, &mut report)
+                .unwrap();
+            report
+        };
+        let report = deliver("alias");
+        assert!(lock(&inner.store.after_queue_guard_read).is_none());
+        assert_eq!(report.route_dispatch_calls, 0, "{report:?}");
+        assert!(report.waiting_for_hosted_registration, "{report:?}");
+        assert_eq!(
+            blocked.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        deliver("bea");
+        assert!(healthy.accept().is_ok());
+        let receipts = inner.store.list_wire_receipts(&message.id).unwrap();
+        assert!(
+            receipts
+                .iter()
+                .find(|rcpt| rcpt.recipient_name == "alias")
+                .unwrap()
+                .is_unattempted()
+        );
+        assert_eq!(
+            receipts
+                .iter()
+                .find(|rcpt| rcpt.recipient_name == "bea")
+                .unwrap()
+                .status,
+            DeliveryStatus::Acked
+        );
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
     fn dispatch_does_not_open_native_or_managed_socket_for_reserved_future_protocol() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -10012,6 +10123,7 @@ mod tests {
             after_awaiting_snapshot: Mutex::new(None),
             after_inbox_snapshot: Mutex::new(None),
             after_queue_guard_inventory: Mutex::new(None),
+            after_queue_guard_read: Mutex::new(None),
             after_registry_snapshot: Mutex::new(None),
             at_delivery_claim: Mutex::new(None),
             before_delivery_runtime_lookup: Mutex::new(None),
@@ -10083,7 +10195,7 @@ mod tests {
         recipient: &str,
         report: &mut DispatchReport,
         write_receipt: Option<&crate::dispatcher::DispatchReceiptWriter<'_>>,
-        admit_direct: Option<&crate::dispatcher::DirectRouteAdmission<'_>>,
+        admit_route: Option<&crate::dispatcher::RouteDispatchAdmission<'_>>,
         lookup_control_hold: &crate::dispatcher::NativeControlLookup<'_>,
         native_route_reservation: Option<&crate::hub_managed::NativeRouteReservation<'_>>,
     ) -> (Vec<DeliveryReceipt>, Option<bool>) {
@@ -10098,7 +10210,7 @@ mod tests {
                 recipient,
                 report,
                 write_receipt,
-                admit_direct,
+                admit_route,
                 |_, _| {
                     TRANSPORT_CALLS.with(|n| n.set(n.get() + 1));
                     TRANSPORT_PANIC.with(|flag| {
@@ -10120,7 +10232,7 @@ mod tests {
                 recipient,
                 report,
                 write_receipt,
-                admit_direct,
+                admit_route,
                 lookup_control_hold,
                 native_route_reservation,
             )

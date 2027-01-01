@@ -95,7 +95,12 @@ fn read_effective(primary: &Path, fallback: Option<&Path>) -> io::Result<Option<
 }
 
 fn exact_entry(table: &RouteTable, thread_id: &str) -> Result<Option<RouteEntry>, Refusal> {
-    api::ensure_known_prompt_route_protocol(table, thread_id).map_err(Refusal::ProtocolConflict)?;
+    api::ensure_known_native_prompt_route_protocol(
+        table,
+        ferrohost_codex_route_evidence::VENDOR_ID,
+        thread_id,
+    )
+    .map_err(Refusal::ProtocolConflict)?;
     let key = thread_key(thread_id);
     let mut matches = table.entries.values().filter(|entry| {
         entry

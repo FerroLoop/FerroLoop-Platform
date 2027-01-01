@@ -7244,6 +7244,19 @@ pub(crate) fn ensure_known_prompt_route_protocol(
     Ok(())
 }
 
+pub(crate) fn ensure_known_native_prompt_route_protocol(
+    routes: &RouteTable,
+    vendor: &str,
+    native_id: &str,
+) -> Result<(), LifecycleError> {
+    if routes.is_protocol_blocked(native_id)
+        || routes.is_native_session_protocol_blocked(vendor, native_id)
+    {
+        return Err(unknown_prompt_route_protocol(native_id));
+    }
+    Ok(())
+}
+
 fn unknown_prompt_route_protocol(selector: &str) -> LifecycleError {
     LifecycleError::ProtocolConflict {
         code: "unknown_session_protocol",
@@ -7262,7 +7275,21 @@ fn ensure_known_prompt_protocol(
 ) -> Result<(), LifecycleError> {
     let id = id.trim();
     let selector = persona.unwrap_or_else(|| id.rsplit(':').next().unwrap_or(id));
-    ensure_known_prompt_route_protocol(routes, id)?;
+    // Only a selected route with this exact native ID disambiguates its vendor.
+    // Initial requests by bare native ID still use the unqualified reservation.
+    let known_vendor = selected
+        .or_else(|| persona.and_then(|name| routes.get(name).map(|entry| &entry.route)))
+        .filter(|route| {
+            route
+                .session_identity()
+                .is_some_and(|(_, native)| native == id)
+        })
+        .map(fl_wire::identity::VendorRoute::canonical_vendor);
+    if let Some(vendor) = known_vendor {
+        ensure_known_native_prompt_route_protocol(routes, vendor, id)?;
+    } else {
+        ensure_known_prompt_route_protocol(routes, id)?;
+    }
     if selector != id {
         ensure_known_prompt_route_protocol(routes, selector)?;
     }
@@ -7275,7 +7302,8 @@ fn ensure_known_prompt_protocol(
     // filters that persona out of the discovery results.
     for (name, entry) in &routes.entries {
         if !name.eq_ignore_ascii_case(selector)
-            && (entry.route.matches_session_id(id)
+            && ((entry.route.matches_session_id(id)
+                && known_vendor.is_none_or(|vendor| entry.route.canonical_vendor() == vendor))
                 || selected.is_some_and(|route| route == &entry.route))
         {
             ensure_known_prompt_route_protocol(routes, name)?;
@@ -18757,6 +18785,74 @@ default_target = "session:{native}"
                 .unwrap(),
             Some(original)
         );
+    }
+
+    #[test]
+    fn r1_vendor_scope_qualified_prompt_keeps_cross_vendor_native_id_sibling() {
+        let tmp = TempDir::new().unwrap();
+        let state = Arc::new(hosted_agy_prompt_fixture(&tmp));
+        let path = state.route_files().primary();
+        let mut raw = serde_json::to_value(state.route_files().load()).unwrap();
+        raw["entries"]["ada"] = json!({
+            "persona": "ada",
+            "route": {"kind": "codex", "thread_id": HOSTED_AGY_NATIVE, "session_protocol": "future_v2"},
+            "updated_at": stamp::now(),
+        });
+        let bytes = serde_json::to_vec(&raw).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let prompt = |id| post_agy_prompt(&state, id, "wait in queue", "Bearer owner-tok-secret");
+        for ambiguous_or_blocked in [HOSTED_AGY_NATIVE, "ada"] {
+            let response = prompt(ambiguous_or_blocked);
+            let body = response.json_value().unwrap();
+            assert_eq!(response.status, 409, "{body}");
+            assert_eq!(body["code"], "unknown_session_protocol", "{body}");
+        }
+
+        let concurrent = Arc::clone(&state);
+        before_next_prompt_admission(move || {
+            record_test_agy_dispatch(&concurrent, false);
+        });
+        let response = prompt(HOSTED_AGY_ALIAS);
+        let body = response.json_value().unwrap();
+        assert_eq!(response.status, 200, "{body}");
+        assert_eq!(body["queued"], true, "{body}");
+        assert_eq!(body["session_id"], HOSTED_AGY_NATIVE, "{body}");
+        assert_eq!(state.session_queue(HOSTED_AGY_NATIVE).len(), 1);
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        assert!(!tmp.path().join(".local/bin/agy.calls").exists());
+    }
+
+    #[test]
+    fn r1_vendor_scope_exact_codex_capture_keeps_cross_vendor_native_id_sibling() {
+        let tmp = TempDir::new().unwrap();
+        let state = crate::latency_tests::hub_with_ferris(&tmp, 3);
+        let path = state.route_files().primary();
+        let thread = "03a7dd33-7392-49c2-b26d-e00451613070";
+        let route = fl_wire::identity::VendorRoute::codex(thread.into(), None);
+        let mut raw = json!({"entries": {
+            "ada": {
+                "persona": "ada",
+                "route": {"kind": "agy", "conversation_id": thread, "session_protocol": "future_v2"},
+                "updated_at": stamp::now()
+            },
+            "bea": {"persona": "bea", "route": route, "updated_at": stamp::now()}
+        }});
+        fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let capture =
+            || prompt_delivery::capture_for_persona(state.route_files(), Some(thread), Some("bea"));
+        assert_eq!(capture().unwrap().unwrap().route, route);
+
+        raw["entries"]["bea"]["route"]["session_protocol"] = json!("future_v2");
+        fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert!(matches!(
+            capture(),
+            Err(prompt_delivery::Refusal::ProtocolConflict(
+                LifecycleError::ProtocolConflict {
+                    code: "unknown_session_protocol",
+                    ..
+                }
+            ))
+        ));
     }
 
     #[test]

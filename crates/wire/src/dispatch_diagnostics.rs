@@ -489,7 +489,6 @@ pub(crate) struct DispatchReport {
     pub(crate) recipient_assignment_inbox_only: bool,
     pub(crate) assignment_check_deferred: bool,
     pub(crate) assignment_eligible_receipt_id: Option<Iri>,
-    pub(crate) rechecking_queue_guard: bool,
     pub(crate) waiting_for_hosted_registration: bool,
     /// This pass was admitted as a first local direct delivery, without requiring a hosted route.
     pub(crate) observe_external_codex_refusal: bool,

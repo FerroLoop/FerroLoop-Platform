@@ -8506,7 +8506,7 @@ pub(crate) enum DirectAdmission {
     DeferQueueGuard,
 }
 
-pub(crate) type DirectRouteAdmission<'a> =
+pub(crate) type RouteDispatchAdmission<'a> =
     dyn Fn(&DeliveryReceipt, Option<&RouteEntry>, bool) -> DirectAdmission + 'a;
 
 /// An uncertain earlier transport may already have submitted the mail. Leave
@@ -8687,7 +8687,7 @@ pub(crate) fn dispatch_message_for_recipient_with_report<S: MessageStore>(
     recipient: &str,
     report: &mut DispatchReport,
     write_receipt: Option<&DispatchReceiptWriter<'_>>,
-    admit_direct: Option<&DirectRouteAdmission<'_>>,
+    admit_route: Option<&RouteDispatchAdmission<'_>>,
     lookup_control_hold: &NativeControlLookup<'_>,
     native_route_reservation: Option<&NativeRouteReservation<'_>>,
 ) -> (Vec<DeliveryReceipt>, Option<bool>) {
@@ -8702,7 +8702,7 @@ pub(crate) fn dispatch_message_for_recipient_with_report<S: MessageStore>(
         report,
         None,
         write_receipt,
-        admit_direct,
+        admit_route,
         Some(lookup_control_hold),
         native_route_reservation,
         dispatch_to_route_for_recipient_with_push_error,
@@ -8767,7 +8767,7 @@ pub(crate) fn dispatch_message_for_recipient_with_test_dispatch<S: MessageStore>
     recipient: &str,
     report: &mut DispatchReport,
     write_receipt: Option<&DispatchReceiptWriter<'_>>,
-    admit_direct: Option<&DirectRouteAdmission<'_>>,
+    admit_route: Option<&RouteDispatchAdmission<'_>>,
     mut dispatch: impl FnMut(&VendorRoute, &WireMessage) -> Result<(), String>,
 ) -> (Vec<DeliveryReceipt>, Option<bool>) {
     dispatch_message_selected_with_status(
@@ -8781,7 +8781,7 @@ pub(crate) fn dispatch_message_for_recipient_with_test_dispatch<S: MessageStore>
         report,
         None,
         write_receipt,
-        admit_direct,
+        admit_route,
         None,
         None,
         |route, _recipient, msg, _guard, _native_refusal| {
@@ -8848,7 +8848,7 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
     report: &mut DispatchReport,
     mut recovery: Option<FixedRecoveryDispatch<'_>>,
     write_receipt: Option<&DispatchReceiptWriter<'_>>,
-    admit_direct: Option<&DirectRouteAdmission<'_>>,
+    admit_route: Option<&RouteDispatchAdmission<'_>>,
     lookup_control_hold: Option<&NativeControlLookup<'_>>,
     native_route_reservation: Option<&NativeRouteReservation<'_>>,
     mut dispatch: impl FnMut(
@@ -8914,7 +8914,6 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
     let permitted_route = |persona: &str, route: &VendorRoute| {
         native_route_reservation.is_none_or(|check| matches!(check(persona, route), Ok(false)))
     };
-    let admit_direct = admit_direct.filter(|_| msg.to.is_direct() || report.rechecking_queue_guard);
     let mut updated = Vec::new();
     let mut attempted = false;
     let mut assignment_eligible = None;
@@ -8971,7 +8970,7 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
             }
             continue;
         }
-        match admit_direct.map_or(DirectAdmission::Permit, |admit| admit(&rcpt, entry, false)) {
+        match admit_route.map_or(DirectAdmission::Permit, |admit| admit(&rcpt, entry, false)) {
             DirectAdmission::Permit => (),
             DirectAdmission::Wait => {
                 report.waiting_for_hosted_registration = true;
@@ -9026,7 +9025,8 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         };
         if report.observe_external_codex_refusal
             && report.route_dispatch_calls == 1
-            && admit_direct.is_some()
+            && msg.to.is_direct()
+            && admit_route.is_some()
             && routes.has_registered_external_codex_thread(&entry)
             && let Some(observation) = slot.and_then(|slot| report.route_observations.get_mut(slot))
         {
@@ -9082,7 +9082,7 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                     && let Some(fresh) = routes.get(&rcpt.recipient_name).cloned()
                     && permitted_route(&rcpt.recipient_name, &fresh.route)
                     && check_assignment.is_none_or(|check| matches!(check(&rcpt), Ok(true)))
-                    && admit_direct.is_none_or(|admit| {
+                    && admit_route.is_none_or(|admit| {
                         admit(&rcpt, Some(&fresh), may_have_sent_keys) == DirectAdmission::Permit
                     })
                     && !uncertain_direct_submission
