@@ -82,6 +82,9 @@ interface HarnessOptions {
   onHostedSessions?: (callIndex: number) => Promise<Response> | Response;
   onTranscript: (target: string, url: string) => Promise<Response> | Response;
   onDecommission?: (target: string, body: unknown) => Promise<Response> | Response;
+  onQueue?: (target: string, url: string) => Promise<Response> | Response;
+  onCancelQueued?: (target: string, promptId: string) => Promise<Response> | Response;
+  onSendPrompt?: (target: string, body: Record<string, unknown>) => Promise<Response> | Response;
 }
 
 function mountDecommissionHarness(opts: HarnessOptions) {
@@ -168,6 +171,45 @@ function mountDecommissionHarness(opts: HarnessOptions) {
         runtime_stopped: true,
       });
     }
+    const cancelQueueMatch = url.match(/\/api\/v1\/sessions\/([^/?#]+)\/queue\/([^/?#]+)/);
+    if (cancelQueueMatch && method === "DELETE") {
+      const target = decodeURIComponent(cancelQueueMatch[1]);
+      const promptId = decodeURIComponent(cancelQueueMatch[2]);
+      if (opts.onCancelQueued) return await opts.onCancelQueued(target, promptId);
+      return jsonResponse({
+        session_id: target,
+        status: "cancelled",
+        prompt_id: promptId,
+        is_busy: false,
+        queue: [],
+      });
+    }
+    const queueMatch = url.match(/\/api\/v1\/sessions\/([^/?#]+)\/queue(?:\?|$)/);
+    if (queueMatch && method === "GET") {
+      const target = decodeURIComponent(queueMatch[1]);
+      if (opts.onQueue) return await opts.onQueue(target, url);
+      return jsonResponse({
+        session_id: target,
+        is_busy: false,
+        is_working: false,
+        queue: [],
+      });
+    }
+    const promptMatch = url.match(/\/api\/v1\/sessions\/([^/?#]+)\/prompt(?:\?|$)/);
+    if (promptMatch && method === "POST") {
+      const target = decodeURIComponent(promptMatch[1]);
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (opts.onSendPrompt) return await opts.onSendPrompt(target, body);
+      return jsonResponse({
+        session_id: target,
+        queued: false,
+        delivered: true,
+        effective_body: String(body.prompt ?? ""),
+        accepted_at: new Date().toISOString(),
+        is_busy: true,
+        queue: [],
+      });
+    }
     if (url.match(/\/api\/v1\/sessions\/([^/?#]+)\/acp\/config/)) {
       return jsonResponse({
         session_id: "x",
@@ -220,7 +262,9 @@ function mountDecommissionHarness(opts: HarnessOptions) {
     <App
       apiClient={apiClient}
       wsClient={wsStub}
-      initialSelectedAgentName={opts.initialSelectedAgentName ?? "qual-stop"}
+      initialSelectedAgentName={
+        "initialSelectedAgentName" in opts ? opts.initialSelectedAgentName : "qual-stop"
+      }
     />,
   );
 
@@ -2471,6 +2515,1022 @@ describe("ACP decommission WS invalidation, reconciliation, and 503 elimination"
       h.refresh();
       await waitFor(() => {
         expect(screen.getByTestId("unread-badge-qual-stop")).toHaveTextContent("1");
+      });
+    } finally {
+      h.unmount();
+    }
+  });
+
+  it("default-mount (initialSelectedAgentName=undefined) sole non-ferris agent retirement renders empty state with no ghost Ferris and zero 503/404 polling", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let stopDecommissioned = false;
+    const qualStopAgent = makeAgent("qual-stop", "Qual-stop");
+    const qualStopSession = makeAcpSession("qual-stop", "acp-default-1", "epoch-default-1");
+
+    const h = mountDecommissionHarness({
+      initialSelectedAgentName: undefined,
+      initialAgents: [qualStopAgent],
+      initialRoutes: [makeHubManagedRoute("qual-stop")],
+      initialLiveness: [makeLiveness("qual-stop")],
+      initialSessions: [qualStopSession],
+      onTranscript: (target) => {
+        if (target === "antigravity:qual-stop" && !stopDecommissioned) {
+          return jsonResponse({
+            session_id: "antigravity:qual-stop",
+            resolved_session_id: "antigravity:qual-stop",
+            acp_session_id: "acp-default-1",
+            transcript_epoch: "epoch-default-1",
+            transcript_availability: "available",
+            transcript_truncated: false,
+            transcript_revision: 1,
+            total_turns: 1,
+            turns: [acpTurn(0, "assistant", "Sole default-mount turn", "acp-def-0")],
+            is_busy: false,
+            is_working: false,
+            queue: [],
+          } satisfies SessionTranscriptResponse);
+        }
+        return jsonResponse(
+          { code: "transcript_unavailable", reason: "source_not_available" },
+          503,
+        );
+      },
+    });
+
+    try {
+      await screen.findByText("Sole default-mount turn");
+      expect(screen.getByTitle("Active Agent Name")).toHaveTextContent("Qual-stop");
+
+      stopDecommissioned = true;
+      h.setAgents([]);
+      h.setRoutes([]);
+      h.setLiveness([]);
+      h.setSessions([]);
+      const callsBefore = h.transcriptCalls.length;
+
+      h.emitWs("sessions", "session.decommission", {
+        session_id: "antigravity:qual-stop",
+        persona: "qual-stop",
+        mode: "teardown",
+        status: "decommissioned",
+      });
+
+      await waitFor(() => {
+        expect(screen.queryByTestId("agent-row-qual-stop")).toBeNull();
+        expect(screen.getByTestId("tier-agent-name")).toHaveTextContent("No Agent Selected");
+        expect(screen.queryByTestId("chat-loading-state")).toBeNull();
+        expect(screen.getByTestId("chat-empty-state")).toBeInTheDocument();
+      });
+      expect(screen.queryByText("Ferris")).toBeNull();
+      expect(screen.queryByText("Loading history…")).toBeNull();
+
+      // Advance across multiple poll intervals (11s): ZERO /sessions/ferris/transcript or qual-stop 503 polling!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(11_000);
+      });
+      const postCalls = h.transcriptCalls.slice(callsBefore);
+      expect(postCalls).toEqual([]);
+    } finally {
+      h.unmount();
+    }
+  });
+
+  it("does not wipe live ACP seen cursors or identities when discarding a protocol-less (null/null/null) Native PTY same-ID incarnation", async () => {
+    let stage: "native" | "acp-1" | "acp-2" = "native";
+    let resolveDecommission!: (res: Response) => void;
+    const decommissionPromise = new Promise<Response>((resolve) => {
+      resolveDecommission = resolve;
+    });
+
+    const qualStopAgent = makeAgent("qual-stop", "Qual-stop");
+    const qualAlphaAgent = makeAgent("qual-alpha", "Qual-alpha");
+    // Omitted session_protocol (null/null/null), matching hub_managed route / older native discovery rows.
+    const omittedProtocolNativeSession: DiscoveredSessionSummary = {
+      id: "antigravity:qual-stop",
+      source: "route",
+      adapter: "antigravity",
+      persona: "qual-stop",
+      status: "active",
+    };
+    const acpStopSession = (updatedAt: string) =>
+      makeAcpSession("qual-stop", "acp-null-upg-v2", "epoch-null-upg-v2", {
+        updated_at: updatedAt,
+      });
+    const qualAlphaSession = makeAcpSession("qual-alpha", "acp-alpha-null", "epoch-alpha-null");
+
+    const h = mountDecommissionHarness({
+      initialSelectedAgentName: "qual-stop",
+      initialAgents: [qualStopAgent, qualAlphaAgent],
+      initialRoutes: [makeHubManagedRoute("qual-stop"), makeHubManagedRoute("qual-alpha")],
+      initialLiveness: [makeLiveness("qual-stop"), makeLiveness("qual-alpha")],
+      initialSessions: [omittedProtocolNativeSession, qualAlphaSession],
+      onSessions: () =>
+        jsonResponse({
+          sessions: [
+            stage === "native"
+              ? omittedProtocolNativeSession
+              : acpStopSession(stage === "acp-1" ? "t-acp-1" : "t-acp-2"),
+            qualAlphaSession,
+          ],
+        }),
+      onDecommission: () => decommissionPromise,
+      onTranscript: (target) => {
+        if (target === "antigravity:qual-alpha" || target === "qual-alpha") {
+          return jsonResponse({
+            session_id: "antigravity:qual-alpha",
+            resolved_session_id: "antigravity:qual-alpha",
+            acp_session_id: "acp-alpha-null",
+            transcript_epoch: "epoch-alpha-null",
+            transcript_availability: "available",
+            transcript_truncated: false,
+            transcript_revision: 1,
+            total_turns: 1,
+            turns: [acpTurn(0, "assistant", "Alpha view null", "acp-alpha-null-0")],
+            is_busy: false,
+            is_working: false,
+            queue: [],
+          } satisfies SessionTranscriptResponse);
+        }
+        if (stage === "native") {
+          return jsonResponse({
+            session_id: "antigravity:qual-stop",
+            turns: [
+              {
+                index: 0,
+                role: "assistant",
+                content: "Omitted-protocol native turn",
+                thinking: null,
+                tool_calls: [],
+                created_at: null,
+              },
+            ],
+            is_busy: false,
+            queue: [],
+          } satisfies SessionTranscriptResponse);
+        }
+        const turns =
+          stage === "acp-1"
+            ? [acpTurn(0, "assistant", "ACP v2 seen after null-proto", "acp-null-upg-0")]
+            : [
+                acpTurn(0, "assistant", "ACP v2 seen after null-proto", "acp-null-upg-0"),
+                acpTurn(1, "assistant", "ACP v2 single new unread", "acp-null-upg-1"),
+              ];
+        return jsonResponse({
+          session_id: "antigravity:qual-stop",
+          resolved_session_id: "antigravity:qual-stop",
+          acp_session_id: "acp-null-upg-v2",
+          transcript_epoch: "epoch-null-upg-v2",
+          transcript_availability: "available",
+          transcript_truncated: false,
+          transcript_revision: turns.length,
+          total_turns: turns.length,
+          turns,
+          is_busy: false,
+          is_working: false,
+          queue: [],
+        } satisfies SessionTranscriptResponse);
+      },
+    });
+
+    try {
+      await screen.findByText("Omitted-protocol native turn");
+
+      // Start local teardown of protocol-less Native qual-stop (held in flight).
+      fireEvent.click(screen.getByTestId("agent-settings-btn-qual-stop"));
+      fireEvent.click(screen.getByTestId("open-decommission-modal-btn"));
+      fireEvent.click(screen.getByTestId("decommission-teardown-btn"));
+      fireEvent.click(screen.getByTestId("decommission-confirm-submit-btn"));
+
+      // Same-ID ACP replacement becomes live and is viewed (recording ACP seen cursor).
+      stage = "acp-1";
+      h.refresh();
+      await screen.findByText("ACP v2 seen after null-proto");
+
+      // Switch to qual-alpha so qual-stop is in background with acp-null-upg-0 seen.
+      fireEvent.click(screen.getByTestId("agent-row-qual-alpha"));
+      await screen.findByText("Alpha view null");
+      expect(screen.queryByTestId("unread-badge-qual-stop")).toBeNull();
+
+      // Resolve delayed protocol-less POST /decommission -> MUST NOT wipe ACP v2 cursor!
+      await act(async () => {
+        resolveDecommission(
+          jsonResponse({
+            session_id: "antigravity:qual-stop",
+            persona: "qual-stop",
+            mode: "teardown",
+            status: "decommissioned",
+            handshake_dispatched: false,
+            unregistered: true,
+            runtime_stopped: true,
+          }),
+        );
+        await decommissionPromise;
+      });
+
+      h.refresh();
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      expect(screen.queryByTestId("unread-badge-qual-stop")).toBeNull();
+
+      stage = "acp-2";
+      h.refresh();
+      await waitFor(() => {
+        expect(screen.getByTestId("unread-badge-qual-stop")).toHaveTextContent("1");
+      });
+    } finally {
+      h.unmount();
+    }
+  });
+
+  it("refreshQueueAfterMutation failure during pending WS teardown does not trigger a 503 transcript read or overwrite retained turns", async () => {
+    let holdSessions = false;
+    let releaseSessions: ((res: Response) => void) | null = null;
+    let releaseQueue: ((res: Response) => void) | null = null;
+    let stopDecommissioned = false;
+
+    const qualStopAgent = makeAgent("qual-stop", "Qual-stop");
+    const qualStopSession = makeAcpSession("qual-stop", "acp-q-1", "epoch-q-1", {
+      is_busy: true,
+      is_working: true,
+    });
+    const stopQueuedPrompt: QueuedOperatorPrompt = {
+      ...ALPHA_QUEUED_PROMPT,
+      id: "q-stop-1",
+      session_id: "antigravity:qual-stop",
+      persona: "qual-stop",
+      prompt: "Queued stop prompt",
+    };
+
+    const h = mountDecommissionHarness({
+      initialSelectedAgentName: "qual-stop",
+      initialAgents: [qualStopAgent],
+      initialRoutes: [makeHubManagedRoute("qual-stop")],
+      initialLiveness: [makeLiveness("qual-stop")],
+      initialSessions: [qualStopSession],
+      onSessions: () => {
+        if (holdSessions) {
+          return new Promise<Response>((resolve) => {
+            releaseSessions = resolve;
+          });
+        }
+        return jsonResponse({ sessions: stopDecommissioned ? [] : [qualStopSession] });
+      },
+      onQueue: () =>
+        new Promise<Response>((resolve) => {
+          releaseQueue = resolve;
+        }),
+      onTranscript: () => {
+        if (stopDecommissioned) {
+          return jsonResponse(
+            { code: "transcript_unavailable", reason: "source_not_available" },
+            503,
+          );
+        }
+        return jsonResponse({
+          session_id: "antigravity:qual-stop",
+          resolved_session_id: "antigravity:qual-stop",
+          acp_session_id: "acp-q-1",
+          transcript_epoch: "epoch-q-1",
+          transcript_availability: "available",
+          transcript_truncated: false,
+          transcript_revision: 1,
+          total_turns: 1,
+          turns: [acpTurn(0, "assistant", "Retained during queue failure", "acp-q-turn-0")],
+          is_busy: true,
+          is_working: true,
+          queue: [stopQueuedPrompt],
+        } satisfies SessionTranscriptResponse);
+      },
+    });
+
+    try {
+      await screen.findByText("Retained during queue failure");
+      expect(screen.getByTestId("queued-cancel-q-stop-1")).toBeInTheDocument();
+
+      // Cancel queued prompt -> launches getSessionQueue (held in flight).
+      fireEvent.click(screen.getByTestId("queued-cancel-q-stop-1"));
+      await waitFor(() => expect(releaseQueue).not.toBeNull());
+
+      // WS session.decommission arrives while /sessions is held in flight -> target is pending.
+      stopDecommissioned = true;
+      holdSessions = true;
+      const callsBefore = h.transcriptCalls.length;
+      h.emitWs("sessions", "session.decommission", {
+        session_id: "antigravity:qual-stop",
+        persona: "qual-stop",
+        mode: "teardown",
+        status: "decommissioned",
+      });
+      await waitFor(() => expect(releaseSessions).not.toBeNull());
+
+      // Now fail getSessionQueue (503) -> refreshQueueAfterMutation MUST NOT fire a 503 readSelectedTranscript!
+      await act(async () => {
+        releaseQueue!(jsonResponse({ error: "session gone" }, 503));
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 30));
+      });
+
+      expect(h.transcriptCalls.slice(callsBefore)).toEqual([]);
+      expect(screen.getByText("Retained during queue failure")).toBeInTheDocument();
+      expect(screen.queryByTestId("chat-history-unavailable")).toBeNull();
+
+      // Release held /sessions cleanly before unmount.
+      await act(async () => {
+        releaseSessions!(jsonResponse({ sessions: [] }));
+      });
+    } finally {
+      h.unmount();
+    }
+  });
+
+  it("preserves switched-to agent's in-flight /sessions refresh and still refreshes roster when local teardown resolves after switching away", async () => {
+    let resolveDecommission!: (res: Response) => void;
+    const decommissionPromise = new Promise<Response>((resolve) => {
+      resolveDecommission = resolve;
+    });
+    let holdNextSessions = false;
+    let releaseAlphaSessions: ((res: Response) => void) | null = null;
+    let alphaUpdated = false;
+
+    const qualStopAgent = makeAgent("qual-stop", "Qual-stop");
+    const qualAlphaAgent = makeAgent("qual-alpha", "Qual-alpha");
+    const qualStopSession = makeAcpSession("qual-stop", "acp-sw-stop-1", "epoch-sw-stop-1");
+    const qualAlphaSessionV1 = makeAcpSession("qual-alpha", "acp-sw-alpha-1", "epoch-sw-alpha-1");
+    const qualAlphaSessionV2 = makeAcpSession("qual-alpha", "acp-sw-alpha-1", "epoch-sw-alpha-2");
+
+    const h = mountDecommissionHarness({
+      initialSelectedAgentName: "qual-stop",
+      initialAgents: [qualStopAgent, qualAlphaAgent],
+      initialRoutes: [makeHubManagedRoute("qual-stop"), makeHubManagedRoute("qual-alpha")],
+      initialLiveness: [makeLiveness("qual-stop"), makeLiveness("qual-alpha")],
+      initialSessions: [qualStopSession, qualAlphaSessionV1],
+      onSessions: () => {
+        if (holdNextSessions) {
+          holdNextSessions = false;
+          return new Promise<Response>((resolve) => {
+            releaseAlphaSessions = resolve;
+          });
+        }
+        return jsonResponse({
+          sessions: alphaUpdated
+            ? [qualAlphaSessionV2]
+            : [qualStopSession, qualAlphaSessionV1],
+        });
+      },
+      onDecommission: () => decommissionPromise,
+      onTranscript: (target) => {
+        if (target === "antigravity:qual-stop" || target === "qual-stop") {
+          return jsonResponse({
+            session_id: "antigravity:qual-stop",
+            resolved_session_id: "antigravity:qual-stop",
+            acp_session_id: "acp-sw-stop-1",
+            transcript_epoch: "epoch-sw-stop-1",
+            transcript_availability: "available",
+            transcript_truncated: false,
+            transcript_revision: 1,
+            total_turns: 1,
+            turns: [acpTurn(0, "assistant", "Stop before switch", "acp-sw-s-0")],
+            is_busy: false,
+            is_working: false,
+            queue: [],
+          } satisfies SessionTranscriptResponse);
+        }
+        return jsonResponse({
+          session_id: "antigravity:qual-alpha",
+          resolved_session_id: "antigravity:qual-alpha",
+          acp_session_id: "acp-sw-alpha-1",
+          transcript_epoch: alphaUpdated ? "epoch-sw-alpha-2" : "epoch-sw-alpha-1",
+          transcript_availability: "available",
+          transcript_truncated: false,
+          transcript_revision: alphaUpdated ? 2 : 1,
+          total_turns: 1,
+          turns: [
+            acpTurn(
+              0,
+              "assistant",
+              alphaUpdated ? "Alpha refreshed after switch" : "Alpha initial turn",
+              alphaUpdated ? "acp-sw-a-2" : "acp-sw-a-1",
+            ),
+          ],
+          is_busy: false,
+          is_working: false,
+          queue: [],
+        } satisfies SessionTranscriptResponse);
+      },
+    });
+
+    try {
+      await screen.findByText("Stop before switch");
+
+      // Start local teardown of qual-stop (held in flight).
+      fireEvent.click(screen.getByTestId("agent-settings-btn-qual-stop"));
+      fireEvent.click(screen.getByTestId("open-decommission-modal-btn"));
+      fireEvent.click(screen.getByTestId("decommission-teardown-btn"));
+      fireEvent.click(screen.getByTestId("decommission-confirm-submit-btn"));
+
+      // Switch to qual-alpha, let the initial view settle, then start an in-flight /sessions refresh
+      // for qual-alpha (held in flight while qual-stop's POST /decommission resolves).
+      fireEvent.click(screen.getByTestId("agent-row-qual-alpha"));
+      await screen.findByText("Alpha initial turn");
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      holdNextSessions = true;
+      h.refresh();
+      await waitFor(() => expect(releaseAlphaSessions).not.toBeNull());
+      const sessionsCountBeforeDecommResolve = h.getSessionsCallCount();
+
+      // Now qual-stop's POST /decommission resolves BEFORE qual-alpha's /sessions refresh finishes!
+      h.setAgents([qualAlphaAgent]);
+      h.setRoutes([makeHubManagedRoute("qual-alpha")]);
+      h.setLiveness([makeLiveness("qual-alpha")]);
+      const agentsBefore = h.getAgentsCallCount();
+
+      await act(async () => {
+        resolveDecommission(
+          jsonResponse({
+            session_id: "antigravity:qual-stop",
+            persona: "qual-stop",
+            mode: "teardown",
+            status: "decommissioned",
+            handshake_dispatched: false,
+            unregistered: true,
+            runtime_stopped: true,
+          }),
+        );
+        await decommissionPromise;
+      });
+
+      // Roster refresh MUST run on switched-away early return to remove qual-stop!
+      await waitFor(() => {
+        expect(h.getAgentsCallCount()).toBeGreaterThan(agentsBefore);
+        expect(screen.queryByTestId("agent-row-qual-stop")).toBeNull();
+      });
+
+      // Now release qual-alpha's previously in-flight /sessions refresh -> MUST NOT be dropped!
+      alphaUpdated = true;
+      await act(async () => {
+        releaseAlphaSessions!(jsonResponse({ sessions: [qualStopSession, qualAlphaSessionV2] }));
+      });
+
+      await screen.findByText("Alpha refreshed after switch");
+      expect(h.getSessionsCallCount()).toBe(sessionsCountBeforeDecommResolve);
+      expect(screen.queryByTestId("agent-row-qual-stop")).toBeNull();
+    } finally {
+      h.unmount();
+    }
+  });
+
+  it("triggers roster recovery on confirmed_gone after a transient /api/v1/agents 500", async () => {
+    let stopDecommissioned = false;
+    let failFirstPostTeardownAgents = false;
+    let holdPostTeardownSessions = false;
+    let releasePostTeardownSessions: ((res: Response) => void) | null = null;
+
+    const qualStopAgent = makeAgent("qual-stop", "Qual-stop");
+    const qualAlphaAgent = makeAgent("qual-alpha", "Qual-alpha");
+    const qualStopSession = makeAcpSession("qual-stop", "acp-r500-stop", "epoch-r500-stop");
+    const qualAlphaSession = makeAcpSession("qual-alpha", "acp-r500-alpha", "epoch-r500-alpha");
+
+    const h = mountDecommissionHarness({
+      initialSelectedAgentName: "qual-stop",
+      initialAgents: [qualStopAgent, qualAlphaAgent],
+      initialRoutes: [makeHubManagedRoute("qual-stop"), makeHubManagedRoute("qual-alpha")],
+      initialLiveness: [makeLiveness("qual-stop"), makeLiveness("qual-alpha")],
+      initialSessions: [qualStopSession, qualAlphaSession],
+      onAgents: () => {
+        if (failFirstPostTeardownAgents) {
+          failFirstPostTeardownAgents = false;
+          return jsonResponse({ error: "transient agents 500" }, 500);
+        }
+        return jsonResponse({
+          agents: stopDecommissioned ? [qualAlphaAgent] : [qualStopAgent, qualAlphaAgent],
+          areas: [],
+          routes: stopDecommissioned
+            ? [makeHubManagedRoute("qual-alpha")]
+            : [makeHubManagedRoute("qual-stop"), makeHubManagedRoute("qual-alpha")],
+        });
+      },
+      onSessions: () => {
+        if (holdPostTeardownSessions) {
+          holdPostTeardownSessions = false;
+          return new Promise<Response>((resolve) => {
+            releasePostTeardownSessions = resolve;
+          });
+        }
+        return jsonResponse({
+          sessions: stopDecommissioned ? [qualAlphaSession] : [qualStopSession, qualAlphaSession],
+        });
+      },
+      onTranscript: (target) => {
+        if (target === "antigravity:qual-stop" || target === "qual-stop") {
+          if (stopDecommissioned) {
+            return jsonResponse(
+              { code: "transcript_unavailable", reason: "source_not_available" },
+              503,
+            );
+          }
+          return jsonResponse({
+            session_id: "antigravity:qual-stop",
+            resolved_session_id: "antigravity:qual-stop",
+            acp_session_id: "acp-r500-stop",
+            transcript_epoch: "epoch-r500-stop",
+            transcript_availability: "available",
+            transcript_truncated: false,
+            transcript_revision: 1,
+            total_turns: 1,
+            turns: [acpTurn(0, "assistant", "Stop before 500", "acp-r500-s-0")],
+            is_busy: false,
+            is_working: false,
+            queue: [],
+          } satisfies SessionTranscriptResponse);
+        }
+        return jsonResponse({
+          session_id: "antigravity:qual-alpha",
+          resolved_session_id: "antigravity:qual-alpha",
+          acp_session_id: "acp-r500-alpha",
+          transcript_epoch: "epoch-r500-alpha",
+          transcript_availability: "available",
+          transcript_truncated: false,
+          transcript_revision: 1,
+          total_turns: 1,
+          turns: [acpTurn(0, "assistant", "Alpha after 500 recovery", "acp-r500-a-0")],
+          is_busy: false,
+          is_working: false,
+          queue: [],
+        } satisfies SessionTranscriptResponse);
+      },
+    });
+
+    try {
+      await screen.findByText("Stop before 500");
+
+      // First post-teardown /agents fails with 500 while /sessions is held briefly.
+      stopDecommissioned = true;
+      failFirstPostTeardownAgents = true;
+      holdPostTeardownSessions = true;
+      h.setLiveness([makeLiveness("qual-alpha")]);
+
+      h.emitWs("sessions", "session.decommission", {
+        session_id: "antigravity:qual-stop",
+        persona: "qual-stop",
+        mode: "teardown",
+        status: "decommissioned",
+      });
+
+      await waitFor(() => expect(releasePostTeardownSessions).not.toBeNull());
+      // Initial /agents returned 500 so qual-stop is still in sidebar before confirmed_gone.
+      expect(screen.getByTestId("agent-row-qual-stop")).toBeInTheDocument();
+
+      // Release post-event /sessions -> confirmed_gone MUST trigger a fresh /agents call and remove qual-stop!
+      await act(async () => {
+        releasePostTeardownSessions!(jsonResponse({ sessions: [qualAlphaSession] }));
+      });
+
+      await waitFor(() => {
+        expect(screen.queryByTestId("agent-row-qual-stop")).toBeNull();
+      });
+      await screen.findByText("Alpha after 500 recovery");
+    } finally {
+      h.unmount();
+    }
+  });
+
+  it("does not supersede or abort the active selected agent's in-flight transcript read when an unrelated background agent is decommissioned", async () => {
+    let holdNextAlphaTranscript = false;
+    let releaseAlphaTranscript: ((res: Response) => void) | null = null;
+    let holdNextSessions = false;
+    let releaseSessions: ((res: Response) => void) | null = null;
+
+    const qualAlphaAgent = makeAgent("qual-alpha", "Qual-alpha");
+    const qualStopAgent = makeAgent("qual-stop", "Qual-stop");
+    const qualAlphaSession = makeAcpSession("qual-alpha", "acp-iso-alpha", "epoch-iso-alpha");
+    const qualStopSession = makeAcpSession("qual-stop", "acp-iso-stop", "epoch-iso-stop");
+
+    const h = mountDecommissionHarness({
+      initialSelectedAgentName: "qual-alpha",
+      initialAgents: [qualAlphaAgent, qualStopAgent],
+      initialRoutes: [makeHubManagedRoute("qual-alpha"), makeHubManagedRoute("qual-stop")],
+      initialLiveness: [makeLiveness("qual-alpha"), makeLiveness("qual-stop")],
+      initialSessions: [qualAlphaSession, qualStopSession],
+      onSessions: () => {
+        if (holdNextSessions) {
+          holdNextSessions = false;
+          return new Promise<Response>((resolve) => {
+            releaseSessions = resolve;
+          });
+        }
+        return jsonResponse({ sessions: [qualAlphaSession, qualStopSession] });
+      },
+      onTranscript: (target) => {
+        if (target === "antigravity:qual-alpha" || target === "qual-alpha") {
+          if (holdNextAlphaTranscript) {
+            holdNextAlphaTranscript = false;
+            return new Promise<Response>((resolve) => {
+              releaseAlphaTranscript = resolve;
+            });
+          }
+          return jsonResponse({
+            session_id: "antigravity:qual-alpha",
+            resolved_session_id: "antigravity:qual-alpha",
+            acp_session_id: "acp-iso-alpha",
+            transcript_epoch: "epoch-iso-alpha",
+            transcript_availability: "available",
+            transcript_truncated: false,
+            transcript_revision: 1,
+            total_turns: 1,
+            turns: [acpTurn(0, "assistant", "Alpha baseline", "acp-iso-a-0")],
+            is_busy: false,
+            is_working: false,
+            queue: [],
+          } satisfies SessionTranscriptResponse);
+        }
+        return jsonResponse({
+          session_id: "antigravity:qual-stop",
+          resolved_session_id: "antigravity:qual-stop",
+          acp_session_id: "acp-iso-stop",
+          transcript_epoch: "epoch-iso-stop",
+          transcript_availability: "available",
+          transcript_truncated: false,
+          transcript_revision: 1,
+          total_turns: 1,
+          turns: [acpTurn(0, "assistant", "Stop bg", "acp-iso-s-0")],
+          is_busy: false,
+          is_working: false,
+          queue: [],
+        } satisfies SessionTranscriptResponse);
+      },
+    });
+
+    try {
+      await screen.findByText("Alpha baseline");
+
+      // Hold qual-alpha's active transcript read in flight.
+      holdNextAlphaTranscript = true;
+      h.refresh();
+      await waitFor(() => expect(releaseAlphaTranscript).not.toBeNull());
+      const alphaCallsBeforeBgTeardown = h.transcriptCalls.filter(
+        (t) => t === "antigravity:qual-alpha",
+      ).length;
+
+      // Hold the WS-triggered /sessions refresh so we isolate the passive useEffect reaction
+      // to decommissionReconcileVersion bumping when unrelated qual-stop enters pending!
+      holdNextSessions = true;
+      h.emitWs("sessions", "session.decommission", {
+        session_id: "antigravity:qual-stop",
+        persona: "qual-stop",
+        mode: "teardown",
+        status: "decommissioned",
+      });
+      await waitFor(() => expect(releaseSessions).not.toBeNull());
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 20));
+      });
+
+      // ZERO extra passive transcript reads for qual-alpha!
+      const alphaCallsAfterBgTeardown = h.transcriptCalls.filter(
+        (t) => t === "antigravity:qual-alpha",
+      ).length;
+      expect(alphaCallsAfterBgTeardown).toBe(alphaCallsBeforeBgTeardown);
+
+      // Releasing qual-alpha's held active read MUST still be accepted (ticket NOT superseded)!
+      await act(async () => {
+        releaseAlphaTranscript!(
+          jsonResponse({
+            session_id: "antigravity:qual-alpha",
+            resolved_session_id: "antigravity:qual-alpha",
+            acp_session_id: "acp-iso-alpha",
+            transcript_epoch: "epoch-iso-alpha",
+            transcript_availability: "available",
+            transcript_truncated: false,
+            transcript_revision: 2,
+            total_turns: 2,
+            turns: [
+              acpTurn(0, "assistant", "Alpha baseline", "acp-iso-a-0"),
+              acpTurn(1, "assistant", "Alpha in-flight active reply accepted", "acp-iso-a-1"),
+            ],
+            is_busy: false,
+            is_working: false,
+            queue: [],
+          } satisfies SessionTranscriptResponse),
+        );
+      });
+      await screen.findByText("Alpha in-flight active reply accepted");
+
+      // Release held /sessions cleanly before unmount.
+      await act(async () => {
+        releaseSessions!(jsonResponse({ sessions: [qualAlphaSession] }));
+      });
+    } finally {
+      h.unmount();
+    }
+  });
+
+  it("ws-before-http preserves optimistic prompt submitted to v2 and preserves v2 spunUpByAgent across duplicate WS teardowns", async () => {
+    let stage: "v1" | "v2" = "v1";
+    let resolveDecommission!: (res: Response) => void;
+    const decommissionPromise = new Promise<Response>((resolve) => {
+      resolveDecommission = resolve;
+    });
+    let holdSessions = false;
+    const pendingSessionResolvers: Array<(res: Response) => void> = [];
+    let resolveSendPrompt!: (res: Response) => void;
+    const sendPromptPromise = new Promise<Response>((resolve) => {
+      resolveSendPrompt = resolve;
+    });
+
+    const qualStopAgent = makeAgent("qual-stop", "Qual-stop");
+    const v1Session = makeAcpSession("qual-stop", "acp-dup-v1", "epoch-dup-v1");
+    const v2Session = makeAcpSession("qual-stop", "acp-dup-v2", "epoch-dup-v2", {
+      acp_generation: 2,
+    });
+
+    const h = mountDecommissionHarness({
+      initialSelectedAgentName: "qual-stop",
+      initialAgents: [qualStopAgent],
+      initialRoutes: [makeHubManagedRoute("qual-stop")],
+      initialLiveness: [makeLiveness("qual-stop")],
+      initialSessions: [v1Session],
+      onSessions: () => {
+        if (holdSessions) {
+          return new Promise<Response>((resolve) => {
+            pendingSessionResolvers.push(resolve);
+          });
+        }
+        return jsonResponse({ sessions: [stage === "v1" ? v1Session : v2Session] });
+      },
+      onDecommission: () => decommissionPromise,
+      onSendPrompt: () => sendPromptPromise,
+      onTranscript: () =>
+        jsonResponse({
+          session_id: "antigravity:qual-stop",
+          resolved_session_id: "antigravity:qual-stop",
+          acp_session_id: stage === "v1" ? "acp-dup-v1" : "acp-dup-v2",
+          transcript_epoch: stage === "v1" ? "epoch-dup-v1" : "epoch-dup-v2",
+          transcript_availability: "available",
+          transcript_truncated: false,
+          transcript_revision: 1,
+          total_turns: 1,
+          turns: [
+            acpTurn(
+              0,
+              "assistant",
+              stage === "v1" ? "Old dup v1 turn" : "Live dup v2 turn",
+              stage === "v1" ? "acp-dup-t1" : "acp-dup-t2",
+            ),
+          ],
+          is_busy: false,
+          is_working: false,
+          queue: [],
+          context_usage:
+            stage === "v2"
+              ? { used_tokens: 40_000, max_tokens: 1_000_000, source: "reported" }
+              : { used_tokens: 10_000, max_tokens: 1_000_000, source: "reported" },
+        } satisfies SessionTranscriptResponse),
+    });
+
+    try {
+      await screen.findByText("Old dup v1 turn");
+
+      // Start local teardown of v1 (held in flight).
+      fireEvent.click(screen.getByTestId("agent-settings-btn-qual-stop"));
+      fireEvent.click(screen.getByTestId("open-decommission-modal-btn"));
+      fireEvent.click(screen.getByTestId("decommission-teardown-btn"));
+      fireEvent.click(screen.getByTestId("decommission-confirm-submit-btn"));
+
+      // WS sequence: teardown #1 -> spin_up for v2 (sets spunUpByAgent.updatedAtSeq) -> DUPLICATE teardown #2!
+      stage = "v2";
+      holdSessions = true;
+      h.emitWs("sessions", "session.decommission", {
+        session_id: "antigravity:qual-stop",
+        persona: "qual-stop",
+        mode: "teardown",
+        status: "decommissioned",
+      });
+      h.emitWs("sessions", "session.spun_up", {
+        session_id: "antigravity:qual-stop",
+        persona: "qual-stop",
+        vendor: "antigravity",
+        hydration_dispatched: true,
+        hydration_status: "confirmed",
+        hosted: true,
+      });
+      // Duplicate WS teardown raises minSessionsSeq while initialSeq stays anchored at teardown #1!
+      h.emitWs("sessions", "session.decommission", {
+        session_id: "antigravity:qual-stop",
+        persona: "qual-stop",
+        mode: "teardown",
+        status: "decommissioned",
+      });
+
+      // Now release post-event /sessions with v2 -> confirmed_replaced MUST preserve v2 spunUpByAgent!
+      holdSessions = false;
+      await act(async () => {
+        for (const resolve of pendingSessionResolvers.splice(0)) {
+          resolve(jsonResponse({ sessions: [v2Session] }));
+        }
+      });
+
+      await screen.findByText("Live dup v2 turn");
+      expect(screen.getByTestId("session-hydration-status-badge")).toHaveAttribute(
+        "data-hydration-status",
+        "confirmed",
+      );
+      expect(screen.getByTestId("context-ring-qual-stop")).toHaveAttribute("data-percent", "4");
+
+      // Submit an optimistic prompt to live same-ID v2 BEFORE v1's POST /decommission resolves!
+      const composer = screen.getByLabelText("Message");
+      fireEvent.change(composer, { target: { value: "Optimistic prompt for v2" } });
+      fireEvent.click(screen.getByRole("button", { name: /Send Message/i }));
+      await screen.findByText("Optimistic prompt for v2");
+
+      // Now delayed v1 POST /decommission resolves -> MUST NOT wipe v2's optimistic prompt, context, or hydration badge!
+      await act(async () => {
+        resolveDecommission(
+          jsonResponse({
+            session_id: "antigravity:qual-stop",
+            persona: "qual-stop",
+            mode: "teardown",
+            status: "decommissioned",
+            handshake_dispatched: false,
+            unregistered: true,
+            runtime_stopped: true,
+          }),
+        );
+        await decommissionPromise;
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 30));
+      });
+
+      expect(screen.getByText("Optimistic prompt for v2")).toBeInTheDocument();
+      expect(screen.getByText("Live dup v2 turn")).toBeInTheDocument();
+      expect(screen.getByTestId("session-hydration-status-badge")).toHaveAttribute(
+        "data-hydration-status",
+        "confirmed",
+      );
+      expect(screen.getByTestId("context-ring-qual-stop")).toHaveAttribute("data-percent", "4");
+
+      // Cleanly settle the held sendPrompt so ChatPane module-level pendingPrompts does not leak to later tests.
+      await act(async () => {
+        resolveSendPrompt(
+          jsonResponse({
+            session_id: "antigravity:qual-stop",
+            queued: false,
+            delivered: true,
+            effective_body: "Optimistic prompt for v2",
+            accepted_at: new Date().toISOString(),
+            is_busy: false,
+            queue: [],
+          }),
+        );
+        await sendPromptPromise;
+      });
+    } finally {
+      h.unmount();
+    }
+  });
+
+  it("handles ws-before-http Native-to-Native same-ID rapid re-creation without hydration_generation via slotRecreatedSeqRef", async () => {
+    let stage: "v1" | "v2" = "v1";
+    let resolveDecommission!: (res: Response) => void;
+    const decommissionPromise = new Promise<Response>((resolve) => {
+      resolveDecommission = resolve;
+    });
+
+    const qualStopAgent = makeAgent("qual-stop", "Qual-stop");
+    // Identical Native PTY rows with NO hosted_launch.hydration_generation!
+    const nativeSession: DiscoveredSessionSummary = {
+      id: "antigravity:qual-stop",
+      source: "route",
+      adapter: "antigravity",
+      persona: "qual-stop",
+      status: "active",
+      session_protocol: "native",
+    };
+
+    const h = mountDecommissionHarness({
+      initialSelectedAgentName: "qual-stop",
+      initialAgents: [qualStopAgent],
+      initialRoutes: [makeHubManagedRoute("qual-stop")],
+      initialLiveness: [makeLiveness("qual-stop")],
+      initialSessions: [nativeSession],
+      onSessions: () => jsonResponse({ sessions: [nativeSession] }),
+      onDecommission: () => decommissionPromise,
+      onTranscript: () =>
+        jsonResponse({
+          session_id: "antigravity:qual-stop",
+          turns: [
+            {
+              index: 0,
+              role: "assistant",
+              content:
+                stage === "v1" ? "Native v1 before teardown" : "Native v2 live without hydration_generation",
+              thinking: null,
+              tool_calls: [],
+              created_at: null,
+            },
+          ],
+          is_busy: false,
+          queue: [],
+        } satisfies SessionTranscriptResponse),
+    });
+
+    try {
+      await screen.findByText("Native v1 before teardown");
+      await waitFor(() => {
+        expect(h.getSessionsCallCount()).toBeGreaterThan(0);
+      });
+      // Allow concrete session ownership (`antigravity:qual-stop`) to settle before opening modal.
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 10));
+      });
+
+      // Start local teardown of Native v1 (held in flight).
+      fireEvent.click(screen.getByTestId("agent-settings-btn-qual-stop"));
+      fireEvent.click(screen.getByTestId("open-decommission-modal-btn"));
+      fireEvent.click(screen.getByTestId("decommission-teardown-btn"));
+      fireEvent.click(screen.getByTestId("decommission-confirm-submit-btn"));
+
+      // Rapid Native v2 spins up on the exact same session_id with NO hydration_generation!
+      stage = "v2";
+      h.emitWs("sessions", "session.spun_up", {
+        session_id: "antigravity:qual-stop",
+        persona: "qual-stop",
+        vendor: "antigravity",
+        hydration_dispatched: true,
+        hydration_status: "confirmed",
+        hosted: true,
+      });
+
+      // Resolve delayed v1 POST /decommission -> slotRecreatedSeqRef MUST recognize v2 and NOT mark qual-stop tornDown!
+      await act(async () => {
+        resolveDecommission(
+          jsonResponse({
+            session_id: "antigravity:qual-stop",
+            persona: "qual-stop",
+            mode: "teardown",
+            status: "decommissioned",
+            handshake_dispatched: false,
+            unregistered: true,
+            runtime_stopped: true,
+          }),
+        );
+        await decommissionPromise;
+      });
+
+      await screen.findByText("Native v2 live without hydration_generation");
+      expect(screen.getByTestId("agent-row-qual-stop")).toBeInTheDocument();
+      expect(screen.getByTestId("session-hydration-status-badge")).toHaveAttribute(
+        "data-hydration-status",
+        "confirmed",
+      );
+
+      // Subsequent refresh MUST keep Native v2 visible (never hidden by tornDownTargetsRef)!
+      h.refresh();
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      expect(screen.getByText("Native v2 live without hydration_generation")).toBeInTheDocument();
+    } finally {
+      h.unmount();
+    }
+  });
+
+  it("local persona-only teardown (sessionId === null) renders ready empty state without getting stuck on Loading history", async () => {
+    const qualStopAgent = makeAgent("qual-stop", "Qual-stop");
+
+    const h = mountDecommissionHarness({
+      initialSelectedAgentName: "qual-stop",
+      initialAgents: [qualStopAgent],
+      initialRoutes: [],
+      initialLiveness: [],
+      initialSessions: [],
+      onTranscript: () =>
+        jsonResponse(
+          { code: "transcript_unavailable", reason: "source_not_available" },
+          503,
+        ),
+    });
+
+    try {
+      await waitFor(() => {
+        expect(screen.getByTestId("agent-row-qual-stop")).toBeInTheDocument();
+      });
+
+      // Keep agent briefly in roster after local persona-only teardown (sessionId === null) to
+      // verify activeTargetConfirmedRetired resolves transcriptRefreshState to "ready" (not "loading").
+      fireEvent.click(screen.getByTestId("agent-settings-btn-qual-stop"));
+      fireEvent.click(screen.getByTestId("open-decommission-modal-btn"));
+      fireEvent.click(screen.getByTestId("decommission-teardown-btn"));
+      fireEvent.click(screen.getByTestId("decommission-confirm-submit-btn"));
+
+      await waitFor(() => {
+        expect(screen.queryByTestId("chat-loading-state")).toBeNull();
+        expect(screen.queryByText("Loading history…")).toBeNull();
+        expect(screen.getByTestId("chat-empty-state")).toBeInTheDocument();
       });
     } finally {
       h.unmount();
