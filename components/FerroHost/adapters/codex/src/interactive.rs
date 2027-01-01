@@ -39,6 +39,7 @@ const OBSERVE_LIMIT: Duration = Duration::from_secs(2);
 const CONTROL_LIMIT: Duration = Duration::from_secs(5);
 const START_LIMIT: Duration = Duration::from_secs(30);
 const READ_SLICE: Duration = Duration::from_millis(15);
+const SNAPSHOT_SLICE: Duration = Duration::from_millis(3);
 const WRITE_SLICE: Duration = Duration::from_millis(100);
 const LOCK_RETRY: Duration = Duration::from_millis(1);
 const MAX_INPUT_BYTES: usize = 256 * 1024;
@@ -113,9 +114,14 @@ impl CodexInteractiveSessionFactory {
         let metadata = bootstrap_rpc(&mut conn, "thread/read", read_params(id), deadline)?;
         verify_metadata(&metadata, id, cwd)?;
         let (turns, coverage) = history(&mut conn, id, deadline);
-        if !conn.is_open() {
+        if !conn.is_open() || Instant::now() >= deadline {
             return Err(protocol_error(
-                "app-server connection was lost during exact history read",
+                "app-server connection or attach deadline expired during exact history read",
+            ));
+        }
+        if existing.is_some() && coverage != HistoryCoverage::Complete {
+            return Err(protocol_error(
+                "cold attachment requires complete history for active-tool evidence",
             ));
         }
         let binding = binding.clone().with_vendor_session_id(id);
@@ -123,7 +129,7 @@ impl CodexInteractiveSessionFactory {
             .ok_or_else(|| protocol_error("invalid transcript binding"))?;
         transcript.apply_history(&binding, PROJECTION_EPOCH, &turns, coverage, |_, _| false);
         let mut state = SessionState::new(conn, transcript, permission_nonce);
-        state.seed_active_tools(&turns, id);
+        state.seed_history(&turns, id);
         state.drain_events(&binding);
         if state.fenced {
             return Err(protocol_error(
@@ -429,10 +435,14 @@ impl std::fmt::Debug for CodexInteractiveSession {
 impl CodexInteractiveSession {
     /// Structured projection before integration with the shared transcript contract.
     pub fn codex_transcript_snapshot(&self) -> Option<CodexTranscriptSnapshot> {
-        self.state
-            .try_lock()
-            .ok()
+        self.snapshot_state()
             .map(|state| state.transcript.snapshot())
+    }
+
+    fn snapshot_state(&self) -> Option<MutexGuard<'_, SessionState>> {
+        let mut state = self.state.try_lock().ok()?;
+        state.poll_events(&self.binding, Instant::now() + SNAPSHOT_SLICE);
+        Some(state)
     }
 
     fn lock(&self, deadline: Instant) -> Result<MutexGuard<'_, SessionState>, VendorAdapterError> {
@@ -460,11 +470,12 @@ impl CodexInteractiveSession {
         params: Value,
         deadline: Instant,
     ) -> Result<Value, VendorAdapterError> {
-        let id = self
-            .lock(deadline)?
-            .conn
-            .begin_request(method, params, write_deadline(deadline))
+        let mut state = self.lock(deadline)?;
+        state.drain_events(&self.binding);
+        let id = state
+            .begin_transient_request(method, params, deadline)
             .map_err(|_| protocol_error("interactive read could not be written"))?;
+        drop(state);
         match self.await_rpc(id, deadline) {
             Ok(RpcReply::Success(result)) => Ok(result),
             _ => Err(protocol_error("interactive read could not be confirmed")),
@@ -483,10 +494,12 @@ impl CodexInteractiveSession {
             let result = state
                 .conn
                 .wait_reply(id, deadline.min(Instant::now() + READ_SLICE));
-            state.drain_events(&self.binding);
             if !matches!(result, Err(InteractiveReadError::Timeout)) {
+                state.finish_transient_request(id);
+                state.drain_events(&self.binding);
                 return result;
             }
+            state.drain_events(&self.binding);
             drop(state);
             handoff_to_other_operations(deadline);
         }
@@ -561,6 +574,12 @@ impl CodexInteractiveSession {
             if let Some(outcome) = record.attempt.outcome() {
                 return outcome;
             }
+            let TurnAttempt::Waiting {
+                submitted_revision, ..
+            } = record.attempt
+            else {
+                return unknown("turn/start", "turn attempt was not written");
+            };
             let reply = state
                 .conn
                 .wait_reply(id, deadline.min(Instant::now() + READ_SLICE));
@@ -577,6 +596,7 @@ impl CodexInteractiveSession {
                             .active_turn
                             .as_ref()
                             .is_none_or(|active| active == &turn.id)
+                        && state.is_new_turn_receipt(&turn.id, submitted_revision)
                     {
                         if turn.active && !state.finished.contains(&turn.id) {
                             state.set_active_turn(turn.id.clone());
@@ -646,12 +666,12 @@ impl CodexInteractiveSession {
             return rejected("interrupt is stale, in flight, or lacks exact active-turn evidence");
         }
         state.change();
-        let id = state.conn.begin_request(
+        let id = state.begin_transient_request(
             "turn/interrupt",
             json!({
                 "threadId": self.thread_id, "turnId":turn
             }),
-            write_deadline(deadline),
+            deadline,
         );
         drop(state);
         match id {
@@ -787,6 +807,7 @@ impl TurnDelivery for CodexInteractiveSession {
                 TurnAttempt::Rejected("exact interactive thread is not ready");
             return rejected("exact interactive thread is not ready");
         }
+        let submitted_revision = state.revision;
         let write = state.conn.begin_request(
             "turn/start",
             json!({
@@ -795,7 +816,10 @@ impl TurnDelivery for CodexInteractiveSession {
             write_deadline(deadline),
         );
         let attempt = match write {
-            Ok(id) => TurnAttempt::Waiting(id),
+            Ok(id) => TurnAttempt::Waiting {
+                id,
+                submitted_revision,
+            },
             Err(error) if error.disposition == WriteDisposition::ProvedZeroBytesWritten => {
                 TurnAttempt::Rejected(error.reason)
             }
@@ -825,7 +849,7 @@ impl TurnReconciliation for CodexInteractiveSession {
             return unknown("turn/start", "no exact local attempt receipt exists");
         };
         match &record.attempt {
-            TurnAttempt::Waiting(id) => {
+            TurnAttempt::Waiting { id, .. } => {
                 let id = *id;
                 drop(state);
                 self.confirm_turn(request.request_id(), id, deadline)
@@ -926,14 +950,14 @@ impl InteractiveSessionDriver for CodexInteractiveSession {
     }
 
     fn active_turn_id(&self) -> Option<String> {
-        let state = self.state.try_lock().ok()?;
+        let state = self.snapshot_state()?;
         (!state.fenced && state.conn.is_open())
             .then(|| state.active_turn.clone())
             .flatten()
     }
 
     fn active_interrupt_target(&self) -> Option<ActiveInterruptTarget> {
-        let state = self.state.try_lock().ok()?;
+        let state = self.snapshot_state()?;
         if state.fenced || !state.conn.is_open() {
             return None;
         }
@@ -982,14 +1006,14 @@ impl InteractiveSessionDriver for CodexInteractiveSession {
     }
 
     fn pending_permissions(&self) -> Vec<InteractivePendingPermission> {
-        let Ok(state) = self.state.try_lock() else {
+        let Some(state) = self.snapshot_state() else {
             return Vec::new();
         };
         state.pending_permissions()
     }
 
     fn usage_snapshot(&self) -> Option<InteractiveUsageSnapshot> {
-        let state = self.state.try_lock().ok()?;
+        let state = self.snapshot_state()?;
         if state.fenced || !state.conn.is_open() {
             return None;
         }

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ferrohost_codex_app_server_client::interactive::{
-    ServerEvent, ServerRequestId, ServerRequestToken,
+    InteractiveWriteError, ServerEvent, ServerRequestId, ServerRequestToken,
 };
 use ferrohost_contracts::interactive::{PermissionDecision, PermissionRequest};
 
@@ -9,7 +9,9 @@ use super::*;
 
 const MAX_NATIVE_ID_BYTES: usize = 256;
 const MAX_PENDING_CONTROLS: usize = 64;
-const MAX_EVIDENCE_TURNS: usize = 256;
+const MAX_EVIDENCE_TURNS: usize = MAX_HISTORY_PAGES * HISTORY_PAGE_SIZE + MAX_TURN_REQUESTS;
+const MAX_EXPIRED_REPLIES: usize = 8;
+const SNAPSHOT_EVENT_LIMIT: usize = 8;
 
 pub(super) struct SessionState {
     pub conn: InteractiveConnection,
@@ -23,8 +25,10 @@ pub(super) struct SessionState {
     pub usage: Option<InteractiveUsageSnapshot>,
     permission_nonce: [u8; 16],
     usage_turn: Option<String>,
-    tools: BTreeSet<(String, String)>,
+    tools: BTreeMap<(String, String), ToolKind>,
     permissions: BTreeMap<String, PendingPermission>,
+    known_native_turns: BTreeMap<String, u64>,
+    transient_replies: Vec<(RpcRequestId, Instant)>,
 }
 
 pub(super) struct TurnRecord {
@@ -34,7 +38,10 @@ pub(super) struct TurnRecord {
 
 pub(super) enum TurnAttempt {
     Preparing(Instant),
-    Waiting(RpcRequestId),
+    Waiting {
+        id: RpcRequestId,
+        submitted_revision: u64,
+    },
     Accepted(String),
     Rejected(&'static str),
     Unknown,
@@ -59,14 +66,14 @@ impl TurnAttempt {
             Self::Preparing(deadline) if Instant::now() >= *deadline => {
                 Some(rejected("turn preflight expired before writing"))
             }
-            Self::Preparing(_) | Self::Waiting(_) => None,
+            Self::Preparing(_) | Self::Waiting { .. } => None,
         }
     }
 
     fn blocks_new_turn(&self) -> bool {
         match self {
             Self::Preparing(deadline) => Instant::now() < *deadline,
-            Self::Waiting(_) | Self::Unknown => true,
+            Self::Waiting { .. } | Self::Unknown => true,
             _ => false,
         }
     }
@@ -99,8 +106,10 @@ impl SessionState {
             usage: None,
             permission_nonce,
             usage_turn: None,
-            tools: BTreeSet::new(),
+            tools: BTreeMap::new(),
             permissions: BTreeMap::new(),
+            known_native_turns: BTreeMap::new(),
+            transient_replies: Vec::new(),
         }
     }
 
@@ -124,6 +133,30 @@ impl SessionState {
         self.active_turn = Some(turn);
     }
 
+    fn remember_turn(&mut self, turn: &str) -> bool {
+        if self.known_native_turns.contains_key(turn) {
+            return true;
+        }
+        if self.known_native_turns.len() >= MAX_EVIDENCE_TURNS {
+            self.fenced = true;
+            self.change();
+            return false;
+        }
+        self.known_native_turns.insert(turn.into(), self.revision);
+        true
+    }
+
+    pub(super) fn is_new_turn_receipt(&mut self, turn: &str, submitted_revision: u64) -> bool {
+        self.known_native_turns
+            .get(turn)
+            .is_none_or(|first_seen| *first_seen > submitted_revision)
+            && !self
+                .turns
+                .values()
+                .any(|record| record.attempt.accepted_turn() == Some(turn))
+            && self.remember_turn(turn)
+    }
+
     pub(super) fn has_unresolved_turn(&self, except: Option<&str>) -> bool {
         self.turns
             .iter()
@@ -140,6 +173,12 @@ impl SessionState {
             return Unknown;
         }
         let observed_turn = observation.turn;
+        if observed_turn
+            .as_ref()
+            .is_some_and(|turn| !self.remember_turn(&turn.id))
+        {
+            return Unknown;
+        }
         match observation.readiness {
             Busy => {
                 let Some(turn) = observed_turn else {
@@ -178,24 +217,80 @@ impl SessionState {
         }
     }
 
+    pub(super) fn begin_transient_request(
+        &mut self,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<RpcRequestId, InteractiveWriteError> {
+        let id = self
+            .conn
+            .begin_request(method, params, write_deadline(deadline))?;
+        self.transient_replies.push((id, deadline));
+        Ok(id)
+    }
+
+    pub(super) fn finish_transient_request(&mut self, id: RpcRequestId) {
+        self.transient_replies.retain(|(tracked, _)| *tracked != id);
+    }
+
+    fn reap_expired_transient_replies(&mut self) {
+        let now = Instant::now();
+        let mut unconfirmed = 0;
+        self.transient_replies.retain(|(id, deadline)| {
+            if *deadline > now {
+                return true;
+            }
+            let missing = self.conn.take_reply(*id).is_none();
+            unconfirmed += usize::from(missing);
+            missing
+        });
+        if unconfirmed >= MAX_EXPIRED_REPLIES {
+            // No new requests may overwrite IDs that still have no exact replies.
+            // Close the connection before abandoned requests exhaust its reserved slots.
+            self.conn.close(now);
+            self.fenced = true;
+            self.change();
+        }
+    }
+
+    pub(super) fn poll_events(&mut self, binding: &AdapterIdentityBinding, deadline: Instant) {
+        self.drain_events(binding);
+        for _ in 0..SNAPSHOT_EVENT_LIMIT {
+            let Ok(event) = self.conn.next_event(deadline) else {
+                break;
+            };
+            self.apply_event(binding, event);
+        }
+        self.drain_events(binding);
+    }
+
     pub(super) fn drain_events(&mut self, binding: &AdapterIdentityBinding) {
+        if self.conn.is_open() {
+            self.reap_expired_transient_replies();
+        }
         if !self.conn.is_open() {
+            self.transient_replies.clear();
             self.transcript.mark_gap(binding, PROJECTION_EPOCH);
             return;
         }
         while let Some(event) = self.conn.pop_event() {
-            match event {
-                ServerEvent::Notification { method, params } => {
-                    self.transcript
-                        .apply_event(PROJECTION_EPOCH, &method, &params, |_, _| false);
-                    self.notification(binding, &method, &params);
-                }
-                ServerEvent::Request {
-                    token,
-                    method,
-                    params,
-                } => self.server_request(binding, token, &method, &params),
+            self.apply_event(binding, event);
+        }
+    }
+
+    fn apply_event(&mut self, binding: &AdapterIdentityBinding, event: ServerEvent) {
+        match event {
+            ServerEvent::Notification { method, params } => {
+                self.transcript
+                    .apply_event(PROJECTION_EPOCH, &method, &params, |_, _| false);
+                self.notification(binding, &method, &params);
             }
+            ServerEvent::Request {
+                token,
+                method,
+                params,
+            } => self.server_request(binding, token, &method, &params),
         }
     }
 
@@ -213,6 +308,9 @@ impl SessionState {
                     self.change();
                     return;
                 };
+                if !self.remember_turn(&turn.id) {
+                    return;
+                }
                 if method == "turn/started" && turn.active {
                     if !self.finished.contains(&turn.id) {
                         if self.active_turn.as_ref().is_some_and(|old| old != &turn.id) {
@@ -271,62 +369,86 @@ impl SessionState {
         }
     }
 
-    pub(super) fn seed_active_tools(&mut self, turns: &[Value], expected_thread: &str) {
-        for turn in turns {
-            let Some(turn_id) = turn["id"].as_str().filter(|id| valid_event_id(id)) else {
-                continue;
+    pub(super) fn seed_history(&mut self, turns: &[Value], thread: &str) {
+        for row in turns {
+            let Some(turn) = TurnState::parse(row, thread) else {
+                self.fenced = true;
+                return;
             };
-            if turn
-                .get("threadId")
-                .is_some_and(|id| id.as_str() != Some(expected_thread))
-            {
-                continue;
+            if self.known_native_turns.contains_key(&turn.id) || !self.remember_turn(&turn.id) {
+                self.fenced = true;
+                return;
             }
-            if let Some(items) = turn["items"].as_array() {
-                for item in items.iter().filter(|item| item["status"] == "inProgress") {
-                    self.tool_event(true, expected_thread, Some(turn_id), item);
+            let Some(items) = row["items"]
+                .as_array()
+                .filter(|_| row["itemsView"] == "full")
+            else {
+                self.fenced = true;
+                return;
+            };
+            let mut item_ids = BTreeSet::new();
+            for item in items {
+                let Some((id, evidence)) = scoped_item(thread, &turn.id, item) else {
+                    self.fenced = true;
+                    return;
+                };
+                if !item_ids.insert(id) {
+                    self.fenced = true;
+                    return;
                 }
+                if let ItemEvidence::Tool(kind, ToolStatus::Running) = evidence {
+                    if self.tools.len() >= MAX_PENDING_CONTROLS {
+                        self.fenced = true;
+                        return;
+                    }
+                    self.tools.insert((turn.id.clone(), id.into()), kind);
+                }
+            }
+            if turn.active {
+                if self.active_turn.is_some() {
+                    self.fenced = true;
+                    return;
+                }
+                self.set_active_turn(turn.id);
+            } else {
+                self.finished.insert(turn.id);
             }
         }
     }
 
     fn tool_event(&mut self, started: bool, thread: &str, turn: Option<&str>, item: &Value) {
-        if matches!(
-            item["type"].as_str(),
-            Some("userMessage" | "agentMessage" | "reasoning" | "plan")
-        ) {
-            return;
-        }
         let Some(turn) = turn.filter(|id| valid_event_id(id)) else {
             self.fenced = true;
             self.change();
             return;
         };
-        if item
-            .get("threadId")
-            .is_some_and(|id| id.as_str() != Some(thread))
-            || item
-                .get("turnId")
-                .is_some_and(|id| id.as_str() != Some(turn))
-        {
-            self.fenced = true;
-            self.change();
+        if !self.remember_turn(turn) {
             return;
         }
-        let Some(item_id) = item["id"].as_str().filter(|id| valid_event_id(id)) else {
+        let Some(item_id) = scoped_item_id(thread, turn, item) else {
             self.fenced = true;
             self.change();
             return;
         };
         let key = (turn.into(), item_id.into());
-        if started {
-            if self.tools.len() >= MAX_PENDING_CONTROLS && !self.tools.contains(&key) {
-                self.fenced = true;
-            } else {
-                self.tools.insert(key);
+        let previous = self.tools.get(&key);
+        match (started, item_evidence(item)) {
+            (true, Some(ItemEvidence::Tool(kind, ToolStatus::Running)))
+                if previous.is_none() && self.tools.len() < MAX_PENDING_CONTROLS =>
+            {
+                self.tools.insert(key, kind);
             }
-        } else {
-            self.tools.remove(&key);
+            (false, Some(ItemEvidence::Tool(kind, ToolStatus::Terminal)))
+                if previous == Some(&kind) =>
+            {
+                self.tools.remove(&key);
+            }
+            (_, _) if previous.is_some() => {
+                // Contradictory evidence leaves the existing hold in place.
+            }
+            (_, Some(ItemEvidence::Passive))
+            | (false, Some(ItemEvidence::Tool(_, ToolStatus::Terminal))) => return,
+            _ => self.fenced = true,
         }
         self.change();
     }
@@ -349,6 +471,9 @@ impl SessionState {
             self.change();
             return;
         };
+        if !self.remember_turn(turn_id) {
+            return;
+        }
         if self.permissions.len() >= MAX_PENDING_CONTROLS {
             self.fenced = true;
             self.change();
@@ -476,6 +601,65 @@ impl SessionState {
             }
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolKind {
+    Command,
+    FileChange,
+    Mcp,
+    Dynamic,
+    Collaboration,
+}
+
+enum ToolStatus {
+    Running,
+    Terminal,
+}
+
+enum ItemEvidence {
+    Passive,
+    Tool(ToolKind, ToolStatus),
+}
+
+fn scoped_item_id<'a>(thread: &str, turn: &str, item: &'a Value) -> Option<&'a str> {
+    if item
+        .get("threadId")
+        .is_some_and(|id| id.as_str() != Some(thread))
+        || item
+            .get("turnId")
+            .is_some_and(|id| id.as_str() != Some(turn))
+    {
+        return None;
+    }
+    item["id"].as_str().filter(|id| valid_event_id(id))
+}
+
+fn scoped_item<'a>(thread: &str, turn: &str, item: &'a Value) -> Option<(&'a str, ItemEvidence)> {
+    Some((scoped_item_id(thread, turn, item)?, item_evidence(item)?))
+}
+
+fn item_evidence(item: &Value) -> Option<ItemEvidence> {
+    use ToolKind::{Collaboration, Command, Dynamic, FileChange, Mcp};
+    let kind = match item["type"].as_str()? {
+        "commandExecution" => Command,
+        "fileChange" => FileChange,
+        "mcpToolCall" => Mcp,
+        "dynamicToolCall" => Dynamic,
+        "collabAgentToolCall" => Collaboration,
+        "userMessage" | "hookPrompt" | "agentMessage" | "functionCallOutput" | "plan"
+        | "reasoning" | "subAgentActivity" | "imageView" | "enteredReviewMode"
+        | "exitedReviewMode" | "contextCompaction" => return Some(ItemEvidence::Passive),
+        _ => return None,
+    };
+    let status = match (kind, item["status"].as_str()?) {
+        (_, "inProgress") => ToolStatus::Running,
+        (_, "completed" | "failed")
+        | (Command | FileChange, "declined")
+        | (Collaboration, "interrupted") => ToolStatus::Terminal,
+        _ => return None,
+    };
+    Some(ItemEvidence::Tool(kind, status))
 }
 
 pub(super) fn valid_event_id(value: &str) -> bool {

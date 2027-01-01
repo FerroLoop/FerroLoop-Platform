@@ -299,6 +299,17 @@ impl InteractiveConnection {
         }
     }
 
+    /// Take an already buffered reply for the exact request without reading from the socket.
+    pub fn take_reply(&mut self, id: RpcRequestId) -> Option<RpcReply> {
+        if !self.is_open() || id.epoch != self.epoch {
+            return None;
+        }
+        let reply = self.replies.get_mut(&id.wire)?.take()?;
+        self.replies.remove(&id.wire);
+        self.buffered_bytes -= reply.bytes;
+        Some(reply.value)
+    }
+
     pub fn pop_event(&mut self) -> Option<ServerEvent> {
         self.events.pop_front().map(|event| {
             self.buffered_bytes -= event.bytes;

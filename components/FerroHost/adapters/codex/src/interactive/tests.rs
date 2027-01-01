@@ -297,7 +297,7 @@ fn known_tool_keeps_idle_thread_blocked_until_exact_item_completion() {
             c,
             "item/started",
             json!({"threadId":THREAD,"turnId":"one",
-            "item":{"type":"commandExecution","id":"tool"}}),
+            "item":{"type":"commandExecution","id":"tool","status":"inProgress"}}),
         );
         notice(
             c,
@@ -312,16 +312,31 @@ fn known_tool_keeps_idle_thread_blocked_until_exact_item_completion() {
             c,
             "item/completed",
             json!({"threadId":OTHER,"turnId":"one",
-            "item":{"type":"commandExecution","id":"tool"}}),
+            "item":{"type":"commandExecution","id":"tool","status":"completed"}}),
         );
         reply(c, &read, json!({"thread":thread(&cwd,THREAD,"idle")}));
         turns(c, false, json!([exact_turn("one", "completed")]));
+        for item in [
+            json!({"type":"fileChange","id":"tool","status":"completed"}),
+            json!({"type":"commandExecution","id":"tool","status":"inProgress"}),
+        ] {
+            let read = rpc(c, "thread/read");
+            notice(
+                c,
+                "item/completed",
+                json!({"threadId":THREAD,"turnId":"one","item":item}),
+            );
+            reply(c, &read, json!({"thread":thread(&cwd,THREAD,"idle")}));
+            turns(c, false, json!([exact_turn("one", "completed")]));
+            read_thread(c, &cwd, "idle");
+            turns(c, false, json!([exact_turn("one", "completed")]));
+        }
         let read = rpc(c, "thread/read");
         notice(
             c,
             "item/completed",
             json!({"threadId":THREAD,"turnId":"one",
-            "item":{"type":"commandExecution","id":"tool"}}),
+            "item":{"type":"commandExecution","id":"tool","status":"completed"}}),
         );
         reply(c, &read, json!({"thread":thread(&cwd,THREAD,"idle")}));
         turns(c, false, json!([exact_turn("one", "completed")]));
@@ -347,6 +362,16 @@ fn known_tool_keeps_idle_thread_blocked_until_exact_item_completion() {
         session.observe(&binding, TEST_WAIT).unwrap(),
         AdapterReadiness::Busy
     );
+    for _ in 0..2 {
+        assert_ne!(
+            session.observe(&binding, TEST_WAIT).unwrap(),
+            AdapterReadiness::ReadyIdle
+        );
+        assert_eq!(
+            session.observe(&binding, TEST_WAIT).unwrap(),
+            AdapterReadiness::Busy
+        );
+    }
     assert_ne!(
         session.observe(&binding, TEST_WAIT).unwrap(),
         AdapterReadiness::ReadyIdle
@@ -649,4 +674,300 @@ fn both_resume_modes_seed_history_without_dispatching_a_cold_request() {
         session.close_session(TEST_WAIT).unwrap();
         server.join().unwrap();
     }
+}
+
+#[test]
+fn observers_intake_unsolicited_events_after_start_acknowledgement_and_detect_disconnect() {
+    use crate::interactive_transcript::TranscriptAvailability;
+
+    let (tmp, factory, listener) = fixture();
+    let cwd = tmp.path().to_owned();
+    let (publish, await_publish) = mpsc::sync_channel(1);
+    let (published, await_published) = mpsc::sync_channel(1);
+    let (disconnect, await_disconnect) = mpsc::sync_channel(1);
+    let (closed, await_closed) = mpsc::sync_channel(1);
+    let server = serve(Box::new(listener), move |c| {
+        boot(c, &cwd);
+        read_thread(c, &cwd, "idle");
+        turns(c, false, json!([]));
+        let start = rpc(c, "turn/start");
+        reply(c, &start, json!({"turn":exact_turn("one","inProgress")}));
+        await_publish.recv_timeout(TEST_WAIT).unwrap();
+        c.send_text(
+            &json!({"id":7,"method":"item/commandExecution/requestApproval",
+            "params":{"threadId":THREAD,"turnId":"one","itemId":"tool",
+                "availableDecisions":["accept","decline"]}})
+            .to_string(),
+        );
+        notice(
+            c,
+            "thread/tokenUsage/updated",
+            json!({"threadId":THREAD,"turnId":"one",
+                "tokenUsage":{"total":{"totalTokens":13}}}),
+        );
+        notice(
+            c,
+            "item/completed",
+            json!({"threadId":THREAD,"turnId":"one",
+                "item":{"id":"message","type":"agentMessage","text":"unsolicited"}}),
+        );
+        published.send(()).unwrap();
+        await_disconnect.recv_timeout(TEST_WAIT).unwrap();
+        c.send_frame(
+            true,
+            ferrohost_codex_app_server_protocol::OP_CLOSE,
+            &1000u16.to_be_bytes(),
+        );
+        closed.send(()).unwrap();
+        assert!(
+            c.read_client_frame().is_none(),
+            "the read surfaces must not send RPCs"
+        );
+    });
+    let request = launch_request(&tmp);
+    let permissions = interactive_permissions(request.posture, request.sandbox).unwrap();
+    let session = factory
+        .open(&request.binding, &request.cwd, permissions, None, TEST_WAIT)
+        .unwrap();
+    let binding = session.binding();
+    assert!(matches!(
+        session.deliver(
+            TurnRequest::new(&binding, "request").unwrap(),
+            "input",
+            TEST_WAIT
+        ),
+        TurnDeliveryOutcome::Accepted { .. }
+    ));
+    publish.send(()).unwrap();
+    await_published.recv_timeout(TEST_WAIT).unwrap();
+    assert_eq!(session.pending_permissions().len(), 1);
+    assert_eq!(session.usage_snapshot().unwrap().total_tokens, Some(13));
+    let snapshot = session.codex_transcript_snapshot().unwrap();
+    assert_eq!(snapshot.entries[0].content, "unsolicited");
+    assert_eq!(snapshot.availability, TranscriptAvailability::Available);
+    disconnect.send(()).unwrap();
+    await_closed.recv_timeout(TEST_WAIT).unwrap();
+
+    assert!(session.pending_permissions().is_empty());
+    assert!(session.usage_snapshot().is_none());
+    let snapshot = session.codex_transcript_snapshot().unwrap();
+    assert_eq!(snapshot.availability, TranscriptAvailability::Partial);
+    assert_eq!(snapshot.entries[0].content, "unsolicited");
+    server.join().unwrap();
+}
+
+#[test]
+fn cold_resume_refuses_incomplete_or_unattested_control_history() {
+    let candidates = [
+        json!({"error":{"code":-32601,"message":"history denied"}}),
+        json!({"result":{"threadId":OTHER,"data":[],"nextCursor":null}}),
+        json!({"result":{"data":[{
+            "id":"unknown","status":"completed","itemsView":"notLoaded"
+        }],"nextCursor":null}}),
+        json!({"result":{"data":[{
+            "id":"unknown","status":"completed","itemsView":"full",
+            "items":[{"id":"tool","type":"commandExecution","status":"unproven"}]
+        }],"nextCursor":null}}),
+        json!({"result":{"data":[],"nextCursor": "repeated"}}),
+    ];
+    for history in candidates {
+        let (tmp, factory, listener) = fixture();
+        let cwd = tmp.path().to_owned();
+        let server = serve(Box::new(listener), move |c| {
+            ready(c);
+            let resume = rpc(c, "thread/resume");
+            reply(c, &resume, allocation(&cwd, THREAD));
+            read_thread(c, &cwd, "idle");
+            let request = rpc(c, "thread/turns/list");
+            let mut envelope = history;
+            envelope["id"] = request["id"].clone();
+            c.send_text(&envelope.to_string());
+            if envelope["result"]["nextCursor"] == "repeated" {
+                let next = rpc(c, "thread/turns/list");
+                assert_eq!(next["params"]["cursor"], "repeated");
+                envelope["id"] = next["id"].clone();
+                c.send_text(&envelope.to_string());
+            }
+            assert!(c.read_client_frame().is_none());
+        });
+        let request = InteractiveResumeRequest {
+            request: AttachOrResumeRequest::new(bind().with_vendor_session_id(THREAD), THREAD),
+            cwd: tmp.path().to_owned(),
+            posture: Posture::Ask,
+            sandbox: true,
+            binary_override: None,
+            extra_env: Vec::new(),
+            mode: InteractiveResumeMode::Load,
+        };
+        assert!(factory.resume(&request, TEST_WAIT).is_err());
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn late_observation_replies_do_not_accumulate_transport_slots() {
+    let (tmp, factory, listener) = fixture();
+    let cwd = tmp.path().to_owned();
+    let (release, await_release) = mpsc::sync_channel(1);
+    let (released, await_released) = mpsc::sync_channel(1);
+    let server = serve(Box::new(listener), move |c| {
+        boot(c, &cwd);
+        for _ in 0..20 {
+            let request = rpc(c, "thread/read");
+            await_release.recv_timeout(TEST_WAIT).unwrap();
+            reply(c, &request, json!({"thread":thread(&cwd,THREAD,"idle")}));
+            released.send(()).unwrap();
+        }
+        read_thread(c, &cwd, "idle");
+        turns(c, false, json!([]));
+        let start = rpc(c, "turn/start");
+        reply(c, &start, json!({"turn":exact_turn("one","inProgress")}));
+        assert_eq!(
+            c.read_client_frame().unwrap().opcode,
+            ferrohost_codex_app_server_protocol::OP_CLOSE
+        );
+    });
+    let request = launch_request(&tmp);
+    let permissions = interactive_permissions(request.posture, request.sandbox).unwrap();
+    let session = factory
+        .open(&request.binding, &request.cwd, permissions, None, TEST_WAIT)
+        .unwrap();
+    for _ in 0..20 {
+        let result = session.read_rpc(
+            "thread/read",
+            read_params(THREAD),
+            Instant::now() + Duration::from_millis(25),
+        );
+        assert!(result.is_err());
+        release.send(()).unwrap();
+        await_released.recv_timeout(TEST_WAIT).unwrap();
+        assert!(session.pending_permissions().is_empty());
+    }
+    let binding = session.binding();
+    assert!(matches!(
+        session.deliver(
+            TurnRequest::new(&binding, "request").unwrap(),
+            "input",
+            TEST_WAIT
+        ),
+        TurnDeliveryOutcome::Accepted { .. }
+    ));
+    session.close_session(TEST_WAIT).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn a_native_turn_id_cannot_acknowledge_two_distinct_requests() {
+    let (tmp, factory, listener) = fixture();
+    let cwd = tmp.path().to_owned();
+    let server = serve(Box::new(listener), move |c| {
+        boot(c, &cwd);
+        read_thread(c, &cwd, "idle");
+        turns(c, false, json!([]));
+        let first = rpc(c, "turn/start");
+        notice(
+            c,
+            "turn/completed",
+            json!({"threadId":THREAD,"turn":exact_turn("one","completed")}),
+        );
+        reply(c, &first, json!({"turn":exact_turn("one","completed")}));
+        read_thread(c, &cwd, "idle");
+        turns(c, false, json!([exact_turn("one", "completed")]));
+        let second = rpc(c, "turn/start");
+        reply(c, &second, json!({"turn":exact_turn("one","inProgress")}));
+        assert_eq!(
+            c.read_client_frame().unwrap().opcode,
+            ferrohost_codex_app_server_protocol::OP_CLOSE
+        );
+    });
+    let session = factory.launch(&launch_request(&tmp), TEST_WAIT).unwrap();
+    let binding = session.binding();
+    let first = TurnRequest::new(&binding, "first").unwrap();
+    let second = TurnRequest::new(&binding, "second").unwrap();
+    assert!(matches!(
+        session.deliver(first, "input", TEST_WAIT),
+        TurnDeliveryOutcome::Accepted { turn_id } if turn_id.as_deref() == Some("one")
+    ));
+    assert!(matches!(
+        session.deliver(second, "another input", TEST_WAIT),
+        TurnDeliveryOutcome::OutcomeUnknown { .. }
+    ));
+    assert!(session.active_interrupt_target().is_none());
+    session.close_session(TEST_WAIT).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn missing_transient_replies_explicitly_close_the_connection() {
+    let (tmp, factory, listener) = fixture();
+    let cwd = tmp.path().to_owned();
+    let server = serve(Box::new(listener), move |c| {
+        boot(c, &cwd);
+        while let Some(frame) = c.read_client_frame() {
+            assert_eq!(frame.json()["method"], "thread/read");
+        }
+    });
+    let request = launch_request(&tmp);
+    let permissions = interactive_permissions(request.posture, request.sandbox).unwrap();
+    let session = factory
+        .open(&request.binding, &request.cwd, permissions, None, TEST_WAIT)
+        .unwrap();
+    for _ in 0..16 {
+        let result = session.read_rpc(
+            "thread/read",
+            read_params(THREAD),
+            Instant::now() + Duration::from_millis(25),
+        );
+        assert!(result.is_err());
+    }
+    let binding = session.binding();
+    assert!(matches!(
+        session.deliver(
+            TurnRequest::new(&binding, "request").unwrap(),
+            "input",
+            TEST_WAIT
+        ),
+        TurnDeliveryOutcome::Rejected { .. }
+    ));
+    assert!(!session.state.lock().unwrap().conn.is_open());
+    let trace = server.join().unwrap();
+    let observation_count = trace
+        .iter()
+        .filter(|frame| frame.json()["method"] == "thread/read")
+        .count();
+    assert!((2..17).contains(&observation_count));
+}
+
+#[test]
+fn an_observed_native_turn_cannot_acknowledge_a_new_request() {
+    let (tmp, factory, listener) = fixture();
+    let cwd = tmp.path().to_owned();
+    let server = serve(Box::new(listener), move |c| {
+        boot(c, &cwd);
+        read_thread(c, &cwd, "idle");
+        turns(c, false, json!([exact_turn("preexisting", "completed")]));
+        let start = rpc(c, "turn/start");
+        reply(
+            c,
+            &start,
+            json!({"turn":exact_turn("preexisting","completed")}),
+        );
+        assert_eq!(
+            c.read_client_frame().unwrap().opcode,
+            ferrohost_codex_app_server_protocol::OP_CLOSE
+        );
+    });
+    let session = factory.launch(&launch_request(&tmp), TEST_WAIT).unwrap();
+    let binding = session.binding();
+    assert!(matches!(
+        session.deliver(
+            TurnRequest::new(&binding, "request").unwrap(),
+            "input",
+            TEST_WAIT
+        ),
+        TurnDeliveryOutcome::OutcomeUnknown { .. }
+    ));
+    assert!(session.active_interrupt_target().is_none());
+    session.close_session(TEST_WAIT).unwrap();
+    server.join().unwrap();
 }
