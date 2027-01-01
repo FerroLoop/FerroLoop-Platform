@@ -8905,7 +8905,7 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
     let stale_table =
         || routes.discovery_due(ROUTE_REDISCOVERY_INTERVAL) && receipts.iter().any(routable);
     if recovery.is_none() && (home_override.is_some() || missing_route || stale_table()) {
-        routes.discover_routes(home_override, now.clone());
+        routes.discover_routes_for_dispatch(home_override, now.clone(), native_route_reservation);
     }
     let allow_probes = crate::identity::host_probes_allowed(home_override);
     let permitted_route = |persona: &str, route: &VendorRoute| {
@@ -9064,7 +9064,15 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                     && matches!(&entry.route, VendorRoute::Codex { .. });
                 if recovery.is_none()
                     && !matches!(entry.route, VendorRoute::HubManaged { .. })
-                    && routes.refresh_persona(&rcpt.recipient_name, home_override, now.clone())
+                    && {
+                        routes.discover_routes_for_dispatch(
+                            home_override,
+                            now.clone(),
+                            native_route_reservation,
+                        );
+                        routes.get(&rcpt.recipient_name).map(|fresh| &fresh.route)
+                            != Some(&entry.route)
+                    }
                     && let Some(fresh) = routes.get(&rcpt.recipient_name).cloned()
                     && permitted_route(&rcpt.recipient_name, &fresh.route)
                     && check_assignment.is_none_or(|check| matches!(check(&rcpt), Ok(true)))

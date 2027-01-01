@@ -94,6 +94,72 @@ fn assert_lifecycle_conflict<T: std::fmt::Debug>(result: Result<T, LifecycleErro
 }
 
 #[test]
+fn persisted_scan_does_not_publish_native_routes_for_reserved_future_protocol() {
+    let fx = Fixture::new();
+    let files = fx.state.route_files();
+    let base = RouteTable::default();
+    base.save(Some(&files.primary())).unwrap();
+    let codex_home = fx.home.path().join(".codex");
+    std::fs::create_dir(&codex_home).unwrap();
+    std::fs::write(
+        codex_home.join("session_index.jsonl"),
+        concat!(
+            r#"{"id":"reserved-thread","agentName":"acp-test"}"#,
+            "\n",
+            r#"{"id":"healthy-thread","agentName":"Bea"}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    let started = std::time::Instant::now();
+    let mut pre_reservation_scan = base.clone();
+    crate::discovery::discover_routes_into(&mut pre_reservation_scan, files.home_override);
+    assert!(pre_reservation_scan.get(PERSONA).is_some());
+
+    let reserved = unknown_row(&fx, FOREIGN_ID, json!("future_v2"), Some(json!("stopped")));
+    let scanned = crate::discovery::scan_and_save_route_table(files);
+    let saved = RouteTable::load_for_write(Some(&files.primary())).unwrap();
+    for table in [&scanned, &saved] {
+        assert!(table.get("bea").is_some(), "healthy discovery must survive");
+        assert!(table.get(PERSONA).is_none(), "reserved route was published");
+    }
+    base.save(Some(&files.primary())).unwrap();
+    crate::discovery::save_route_scan(files, &base, &pre_reservation_scan, started);
+    let saved = RouteTable::load_for_write(Some(&files.primary())).unwrap();
+    assert!(
+        saved.get(PERSONA).is_none(),
+        "stale scan published reserved route"
+    );
+    assert!(
+        saved.get("bea").is_some(),
+        "healthy stale-scan result was lost"
+    );
+    base.save(Some(&files.primary())).unwrap();
+    {
+        // Native lifecycle scans can already hold the store and exclusive
+        // authority. Publishing healthy routes must not reacquire either.
+        let store = fx.state.open_store().unwrap();
+        let _authority =
+            fl_store::registry_authority::RegistryAuthorityGuard::acquire(&store, true).unwrap();
+        let scanned =
+            crate::discovery::scan_and_save_route_table(files.with_guarded_store(&*store));
+        let saved = RouteTable::load_for_write(Some(&files.primary())).unwrap();
+        for table in [&scanned, &saved] {
+            assert!(
+                table.get("bea").is_some(),
+                "guarded scan lost a healthy route"
+            );
+            assert!(
+                table.get(PERSONA).is_none(),
+                "guarded scan published reserved route"
+            );
+        }
+    }
+    assert_unchanged(&fx, reserved, 0);
+}
+
+#[test]
 fn spin_up_fences_unknown_protocols_across_vendors_on_native_and_acp() {
     for (protocol, status) in [
         (json!("codex_app_server_v1"), Some(json!("running"))),

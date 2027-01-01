@@ -25,7 +25,7 @@ pub(super) fn reject_unknown_protocol(
     Ok(())
 }
 
-fn unknown_protocol_rows<S: StateStore>(
+fn unknown_protocol_rows<S: StateStore + ?Sized>(
     store: &S,
 ) -> Result<Vec<(String, serde_json::Value)>, fl_core::store::StoreError> {
     Ok(store
@@ -63,7 +63,7 @@ fn personas<'a>(slug: &'a str, value: &'a serde_json::Value) -> impl Iterator<It
     persona.into_iter().chain(id_persona).chain(slug_persona)
 }
 
-pub(crate) fn unknown_protocol_personas<S: StateStore>(
+pub(crate) fn unknown_protocol_personas<S: StateStore + ?Sized>(
     store: &S,
 ) -> Result<BTreeSet<String>, fl_core::store::StoreError> {
     let mut names = BTreeSet::new();

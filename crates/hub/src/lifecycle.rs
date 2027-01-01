@@ -8114,14 +8114,14 @@ impl HydrationOutcome {
 
 /// Best-effort ordinary delivery. Only proven non-delivery permits rediscovery and retry.
 fn deliver_prompt(
-    env: &LifecycleEnv<'_>,
+    files: RouteFiles<'_>,
     persona: &str,
     session_id: &str,
     by: &str,
     prompt: &str,
 ) -> HydrationOutcome {
     deliver_prompt_matching(
-        env,
+        files,
         persona,
         session_id,
         by,
@@ -8132,7 +8132,7 @@ fn deliver_prompt(
 }
 
 fn deliver_prompt_matching(
-    env: &LifecycleEnv<'_>,
+    files: RouteFiles<'_>,
     persona: &str,
     session_id: &str,
     by: &str,
@@ -8141,7 +8141,7 @@ fn deliver_prompt_matching(
     accepts: impl Fn(&VendorRoute) -> bool,
 ) -> HydrationOutcome {
     HydrationOutcome::from_delivery(dispatch_with_route_scan(
-        env.route_files(),
+        files,
         RouteQuery::persona(persona, session_id),
         scan,
         |route| {
@@ -9779,9 +9779,15 @@ where
         } else {
             RouteScan::Persist
         };
-        deliver_prompt_matching(env, &v.persona, &session_id, by, &prompt, scan, |route| {
-            spin_up_accepts_hydration_route(&v.vendor, route)
-        })
+        deliver_prompt_matching(
+            env.route_files().with_guarded_store(store),
+            &v.persona,
+            &session_id,
+            by,
+            &prompt,
+            scan,
+            |route| spin_up_accepts_hydration_route(&v.vendor, route),
+        )
     };
     record.runtime_spawned = (record.runtime_spawned || spawned) && survived;
     record.hydration_dispatched = hydration.dispatched;
@@ -10143,9 +10149,9 @@ fn record_for_target<S: AgentRegistry>(
 }
 
 /// `true` when the persona has a live route outside a hosted record (see [`find_route`]).
-fn has_live_route(env: &LifecycleEnv<'_>, target: &SessionTarget) -> bool {
+fn has_live_route(files: RouteFiles<'_>, target: &SessionTarget) -> bool {
     find_route(
-        env.route_files(),
+        files,
         RouteQuery::persona(&target.persona, &target.session_id),
     )
     .is_some()
@@ -10187,7 +10193,7 @@ fn retired_acp_native_successor<S: AgentRegistry>(
 
 /// A caller with local runtime management can treat a decommissioned record as absent
 /// when the persona has a live route (issue #485).
-fn may_adopt_over_decommissioned<S: AgentRegistry>(
+fn may_adopt_over_decommissioned<S: AgentRegistry + StateStore>(
     store: &S,
     env: &LifecycleEnv<'_>,
     target: &SessionTarget,
@@ -10200,7 +10206,10 @@ fn may_adopt_over_decommissioned<S: AgentRegistry>(
     if target.hosted.as_ref().is_some_and(is_retired_acp) {
         return retired_acp_native_successor(store, env, target);
     }
-    Ok(has_live_route(env, target))
+    Ok(has_live_route(
+        env.route_files().with_guarded_store(store),
+        target,
+    ))
 }
 
 /// `target` with its decommissioned record dropped, so adoption creates a new hosted record
@@ -10313,7 +10322,14 @@ fn prepare_decommission_fenced<S: AgentRegistry + StateStore>(
         if let Some(record) = target.hosted.as_ref().filter(|r| r.supervisor_transfer) {
             supervisor_transfer::prepare_handshake(store, env, record, by, &prompt)?
         } else {
-            deliver_prompt(env, &target.persona, &target.session_id, by, &prompt).dispatched
+            deliver_prompt(
+                env.route_files().with_guarded_store(store),
+                &target.persona,
+                &target.session_id,
+                by,
+                &prompt,
+            )
+            .dispatched
         };
 
     let mut record = record_for_target(store, target)?;
@@ -12985,7 +13001,13 @@ where
             }
         }
     } else {
-        deliver_prompt(env, &record.persona, &record.session_id, by, &prompt)
+        deliver_prompt(
+            env.route_files().with_guarded_store(store),
+            &record.persona,
+            &record.session_id,
+            by,
+            &prompt,
+        )
     };
     record.hydration_dispatched = hydration.dispatched;
     record.hydration_status = hydration.status;
@@ -16210,7 +16232,13 @@ mod tests {
     fn hydration_status_webhook_transport_is_unconfirmed_and_no_route_is_failed() {
         let home = TempDir::new().unwrap();
         let env = env(&home);
-        let missing = deliver_prompt(&env, "ada", "claude:ada", "owner", "hydrate once");
+        let missing = deliver_prompt(
+            env.route_files(),
+            "ada",
+            "claude:ada",
+            "owner",
+            "hydrate once",
+        );
         assert!(!missing.dispatched);
         assert_eq!(serde_json::to_value(missing.status).unwrap(), "failed");
         webhook_route_file(home.path(), "ada");
@@ -16221,7 +16249,13 @@ mod tests {
             RouteFiles::for_home(Some(home.path())),
             Instant::now(),
         );
-        let sent = deliver_prompt(&env, "ada", "claude:ada", "owner", "hydrate once");
+        let sent = deliver_prompt(
+            env.route_files(),
+            "ada",
+            "claude:ada",
+            "owner",
+            "hydrate once",
+        );
         assert!(sent.dispatched);
         assert_eq!(serde_json::to_value(sent.status).unwrap(), "unconfirmed");
         let (mut stream, _) = listener.accept().unwrap();

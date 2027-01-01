@@ -4756,6 +4756,59 @@ impl RouteTable {
                 .all(|(k, e)| other.entries.get(k).is_some_and(|o| o.route == e.route))
     }
 
+    /// Keep the pre-scan route and registration evidence for reserved personas.
+    pub fn preserve_reserved_routes(
+        &mut self,
+        base: &Self,
+        permitted: impl Fn(&str, &VendorRoute) -> bool,
+    ) {
+        let reserved: Vec<_> = self
+            .entries
+            .keys()
+            .chain(base.entries.keys())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|key| {
+                let before = base.entries.get(*key);
+                let after = self.entries.get(*key);
+                !before.is_none_or(|entry| permitted(key, &entry.route))
+                    || (before.map(|entry| &entry.route) != after.map(|entry| &entry.route)
+                        && !after.is_none_or(|entry| permitted(key, &entry.route)))
+            })
+            .cloned()
+            .collect();
+        for key in reserved {
+            self.unregister_route(&key);
+            self.passive_agy_revalidation.remove(&key);
+            if let Some(entry) = base.entries.get(&key) {
+                self.entries.insert(key.clone(), entry.clone());
+            }
+            if let Some(registration) = base.external_codex_registrations.get(&key) {
+                self.external_codex_registrations
+                    .insert(key.clone(), registration.clone());
+            }
+            if let Some(revalidation) = base.passive_agy_revalidation.get(&key) {
+                self.passive_agy_revalidation
+                    .insert(key, revalidation.clone());
+            }
+        }
+    }
+
+    pub(crate) fn discover_routes_for_dispatch(
+        &mut self,
+        home_override: Option<&Path>,
+        at: At,
+        reservation: Option<&crate::hub_managed::NativeRouteReservation<'_>>,
+    ) {
+        let base = reservation.map(|_| self.clone());
+        self.discover_routes(home_override, at);
+        if let Some((base, check)) = base.as_ref().zip(reservation) {
+            self.preserve_reserved_routes(base, |persona, route| {
+                matches!(check(persona, route), Ok(false))
+            });
+        }
+    }
+
     /// Rescan the host's session files and report whether the route held for `persona` changed
     /// (appeared, vanished, or differs). A push that failed uses it to learn that the session was
     /// replaced since the last scan.

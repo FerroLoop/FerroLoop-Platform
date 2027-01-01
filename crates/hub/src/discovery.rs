@@ -77,11 +77,12 @@ use fl_core::arch::{
     ArchConformanceReport, ArchitectureModel, PackageDep, SourceReference,
     check_architecture_conformance,
 };
-use fl_core::store::{AgentRegistry, Catalog, Ledger};
+use fl_core::store::{AgentRegistry, Catalog, Ledger, StateStore};
 use fl_core::telemetry::AdapterKind;
 use fl_core::vendor_adapter::ModelContextLookup;
 use fl_exec::stamp;
 use fl_store::AnyStore;
+use fl_store::registry_authority::RegistryAuthorityGuard;
 use fl_wire::identity::{RouteEntry, RouteTable, VendorRoute, is_native_session_id};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -406,11 +407,24 @@ pub(crate) mod cost_counters {
 }
 
 /// The launcher-selected route file and the home used for native session discovery.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub(crate) struct RouteFiles<'a> {
     pub(crate) home_override: Option<&'a Path>,
     pub(crate) primary_override: Option<&'a Path>,
     pub(crate) socket: Option<&'a Mutex<Option<PathBuf>>>,
+    pub(crate) workspace: Option<&'a crate::HubState>,
+    pub(crate) guarded_store: Option<&'a dyn StateStore>,
+}
+
+impl std::fmt::Debug for RouteFiles<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RouteFiles")
+            .field("home_override", &self.home_override)
+            .field("primary_override", &self.primary_override)
+            .field("socket", &self.socket)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> RouteFiles<'a> {
@@ -419,6 +433,23 @@ impl<'a> RouteFiles<'a> {
             home_override,
             primary_override: None,
             socket: None,
+            workspace: None,
+            guarded_store: None,
+        }
+    }
+
+    /// Reuse the store already held by the caller's lifecycle operation.
+    /// The owner must keep its existing lifecycle and registry authority.
+    pub(crate) fn with_guarded_store<'short>(
+        self,
+        store: &'short dyn StateStore,
+    ) -> RouteFiles<'short>
+    where
+        'a: 'short,
+    {
+        RouteFiles {
+            guarded_store: Some(store),
+            ..self
         }
     }
 
@@ -666,7 +697,7 @@ pub(crate) fn scan_and_save_route_table_excluding(
     let mut scanned = saved.clone();
     discover_routes_into(&mut scanned, files.home_override);
     preserve_excluded_routes(&saved, &mut scanned, excluded);
-    save_route_scan(files, &saved, &scanned, started);
+    publish_route_scan(files, &saved, &mut scanned, started);
     scanned
 }
 
@@ -675,16 +706,11 @@ fn preserve_excluded_routes(
     scanned: &mut RouteTable,
     excluded: &BTreeSet<String>,
 ) {
-    scanned
-        .entries
-        .retain(|key, _| !excluded.contains(&key.to_ascii_lowercase()));
-    scanned.entries.extend(
-        saved
-            .entries
-            .iter()
-            .filter(|(key, _)| excluded.contains(&key.to_ascii_lowercase()))
-            .map(|(key, entry)| (key.clone(), entry.clone())),
-    );
+    if !excluded.is_empty() {
+        scanned.preserve_reserved_routes(saved, |persona, _| {
+            !excluded.contains(&persona.to_ascii_lowercase())
+        });
+    }
 }
 
 /// Scan the host's vendor session files into `routes` (one [`RouteTable::discover_routes`]).
@@ -704,7 +730,16 @@ pub(crate) fn save_route_scan(
     scanned: &RouteTable,
     started: Instant,
 ) {
-    save_changed_route_scan(files, base, scanned, started, |path| {
+    publish_route_scan(files, base, &mut scanned.clone(), started);
+}
+
+fn publish_route_scan(
+    files: RouteFiles<'_>,
+    base: &RouteTable,
+    scanned: &mut RouteTable,
+    started: Instant,
+) {
+    save_changed_route_scan(files, base, scanned, started, |path, scanned| {
         let Ok(_lock) = RouteTable::lock_registration_file(path) else {
             return false;
         };
@@ -723,17 +758,43 @@ pub(crate) fn save_route_scan(
 fn save_changed_route_scan(
     files: RouteFiles<'_>,
     base: &RouteTable,
-    scanned: &RouteTable,
+    scanned: &mut RouteTable,
     started: Instant,
-    save: impl FnOnce(&Path) -> bool,
+    save: impl FnOnce(&Path, &RouteTable) -> bool,
 ) {
+    // Take workspace authority before the route writer. Lifecycle mutations
+    // take the same authority exclusively, so they cannot claim the persona
+    // between this fresh read and publication.
+    let _authority = if let Some(store) = files.guarded_store {
+        let Ok(names) = crate::lifecycle::unknown_protocol_personas(store) else {
+            *scanned = base.clone();
+            return;
+        };
+        preserve_excluded_routes(base, scanned, &names);
+        None
+    } else if let Some(state) = files.workspace {
+        let reserved = (|| {
+            let store = state.try_open_lifecycle_store().ok()?;
+            let authority = RegistryAuthorityGuard::acquire(&store, false).ok()?;
+            let names = crate::lifecycle::unknown_protocol_personas(&*store).ok()?;
+            Some((authority, names))
+        })();
+        let Some((authority, names)) = reserved else {
+            *scanned = base.clone();
+            return;
+        };
+        preserve_excluded_routes(base, scanned, &names);
+        Some(authority)
+    } else {
+        None
+    };
     if scanned.same_routes(base) {
         // The file already held what the scan found.
         note_route_file_scan(files, started);
         return;
     }
     let path = files.primary();
-    let saved = with_route_file_lock(|| save(&path));
+    let saved = with_route_file_lock(|| save(&path, scanned));
     if saved {
         note_route_file_scan(files, started);
     }
@@ -1112,7 +1173,7 @@ pub(crate) fn bulk_compact_targets(
     if let Some(hook) = BEFORE_BULK_COMPACT_SAVE.with_borrow_mut(Option::take) {
         hook(&routes);
     }
-    save_changed_route_scan(files, &saved, &routes, started, |path| {
+    save_changed_route_scan(files, &saved, &mut routes, started, |path, routes| {
         let fallback = files.durable_fallback(path);
         let deadline = Instant::now() + Duration::from_secs(2);
         let (_guards, mut live) =

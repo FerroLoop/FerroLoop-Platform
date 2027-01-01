@@ -2840,7 +2840,18 @@ where
             .as_ref()
             .and_then(|hold| hold.attempted_route.clone())
             .or_else(|| working.get(recipient).cloned());
-        let changed = !working.same_routes(&base);
+        let _publication_authority = match self
+            .workspace_registry
+            .as_deref()
+            .map(|store| RegistryAuthorityGuard::acquire(store, false))
+            .transpose()
+        {
+            Ok(authority) => authority,
+            Err(error) => {
+                warn(&format!("cannot update route discovery: {error}"));
+                return Ok((updated, attempted, attempted_route));
+            }
+        };
         let (writer, mut live) =
             match self.lock_route_writer(Instant::now() + REGISTER_ROUTE_DEADLINE) {
                 Ok(writer) => writer,
@@ -2849,6 +2860,16 @@ where
                     return Ok((updated, attempted, attempted_route));
                 }
             };
+        let permitted = |persona: &str, route: &VendorRoute| {
+            matches!(
+                (self.native_route_reserved)(self.store.as_ref(), persona, route),
+                Ok(false)
+            )
+        };
+        // The dispatch may have used an earlier reservation view. Recheck the
+        // entire scan under publication authority before sharing discoveries.
+        working.preserve_reserved_routes(&base, permitted);
+        let changed = !working.same_routes(&base);
         let before = live.clone();
         // Dispatch discovery has no new registration diagnostics of its own.
         working.registration_diagnostics.clear();
@@ -2856,7 +2877,10 @@ where
         if changed && let Err(error) = self.persist_route_change(before, &mut live) {
             warn(&format!("cannot save route discovery: {error}"));
         }
-        let winning_after_merge = live.get(recipient).map(|e| e.route.clone());
+        let winning_after_merge = live
+            .get(recipient)
+            .filter(|entry| permitted(recipient, &entry.route))
+            .map(|entry| entry.route.clone());
         drop(live);
         drop(writer);
         if let Some(winning) = winning_after_merge {
@@ -9587,6 +9611,48 @@ mod tests {
                 "managed={managed}"
             );
             assert_eq!(fs::read(route_file).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn dispatch_scan_does_not_publish_native_routes_for_reserved_future_protocol() {
+        let (tmp, mut inner) = fault_rig();
+        Arc::get_mut(&mut inner).unwrap().native_route_reserved =
+            |store, name, route| native_route_reserved(&store.inner, name, route);
+
+        let home = tmp.path().join(".codex");
+        fs::create_dir(&home).unwrap();
+        fs::write(
+            home.join("session_index.jsonl"),
+            concat!(
+                r#"{"id":"reserved-thread","agentName":"Held"}"#,
+                "\n",
+                r#"{"id":"healthy-thread","agentName":"Bea"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let route_file = inner.config.routes_path.as_deref().unwrap();
+        RouteTable::default().save(Some(route_file)).unwrap();
+        lock(&inner.routes).entries.clear();
+        put_recovery_runtime(
+            &inner,
+            "antigravity",
+            serde_json::json!({
+                "session_id": "antigravity:held",
+                "session_protocol": "future_v2",
+                "status": "stopped",
+            }),
+        );
+
+        let message = run_fault_job(&inner, "held");
+        assert!(inner.store.list_wire_receipts(&message).unwrap()[0].is_unattempted());
+        let saved = RouteTable::load_for_write(Some(route_file)).unwrap();
+        let live = lock(&inner.routes);
+        for table in [&saved, &*live] {
+            assert!(table.get("bea").is_some(), "healthy discovery must survive");
+            assert!(table.get("held").is_none(), "reserved route was published");
         }
     }
 

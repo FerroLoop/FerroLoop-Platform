@@ -1517,6 +1517,8 @@ impl HubState {
             home_override: self.config.home_override.as_deref(),
             primary_override: self.wire_routes_path.as_deref(),
             socket: Some(&self.wire_socket),
+            workspace: Some(self),
+            guarded_store: None,
         }
     }
 
