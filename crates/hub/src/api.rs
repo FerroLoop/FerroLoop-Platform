@@ -5849,10 +5849,13 @@ fn handle_dynamic_api_routes(
                 let snap = state.cached_discovery_snapshot().unwrap_or_default();
                 let home = state.config.home_override.as_deref();
                 // One route lookup and one read and parse per transcript file serve every step.
-                let sessions = lookup_sessions(&snap, state.route_files());
-                if let Some(record) =
-                    acp::target_for_transcript(&snap.acp_records, &sessions, &session_id)
-                {
+                let (sessions, routes) = lookup_sessions_with_routes(&snap, state.route_files());
+                if let Some(record) = acp::target_for_transcript_with_routes(
+                    &snap.acp_records,
+                    &sessions,
+                    Some(&routes),
+                    &session_id,
+                ) {
                     return acp::transcript_view(
                         state,
                         record,

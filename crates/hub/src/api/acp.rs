@@ -66,9 +66,19 @@ fn match_cardinality<T>(mut iter: impl Iterator<Item = T>) -> MatchCardinality<T
     }
 }
 
+#[cfg(test)]
 pub(super) fn target_for_transcript<'a>(
     records: &'a [HostedSessionRecord],
     discovered: &[DiscoveredSessionSummary],
+    raw: &str,
+) -> Option<&'a HostedSessionRecord> {
+    target_for_transcript_with_routes(records, discovered, None, raw)
+}
+
+pub(super) fn target_for_transcript_with_routes<'a>(
+    records: &'a [HostedSessionRecord],
+    discovered: &[DiscoveredSessionSummary],
+    routes: Option<&RouteTable>,
     raw: &str,
 ) -> Option<&'a HostedSessionRecord> {
     let requested = raw.trim();
@@ -107,15 +117,30 @@ pub(super) fn target_for_transcript<'a>(
     };
     let conflicts_with_non_managed = discovered.iter().any(|session| {
         session.source != "hub_managed"
-            && session
-                .persona
-                .as_deref()
-                .is_some_and(|persona| persona.eq_ignore_ascii_case(requested))
+            && (session.id == requested
+                || session
+                    .persona
+                    .as_deref()
+                    .is_some_and(|persona| persona.eq_ignore_ascii_case(requested)))
             && !(canonical_vendor_id(&session.adapter).eq_ignore_ascii_case(&first.vendor)
                 && (session.id == first.session_id
                     || first.acp_session_id.as_deref() == Some(session.id.as_str())))
     });
-    (!conflicts_with_non_managed).then_some(first)
+    let conflicts_with_routes = routes.is_some_and(|route_table| {
+        route_table.entries.iter().any(|(persona, entry)| {
+            !entry.route.is_hub_managed()
+                && (persona.eq_ignore_ascii_case(requested)
+                    || entry.route.matches_session_id(requested))
+                && !(canonical_vendor_id(entry.route.canonical_vendor())
+                    .eq_ignore_ascii_case(&first.vendor)
+                    && (entry.route.matches_session_id(&first.session_id)
+                        || first
+                            .acp_session_id
+                            .as_deref()
+                            .is_some_and(|native_id| entry.route.matches_session_id(native_id))))
+        })
+    });
+    (!conflicts_with_non_managed && !conflicts_with_routes).then_some(first)
 }
 
 /// A persisted managed route is never permission to attempt a native delivery.
@@ -298,12 +323,136 @@ impl AcpQueueProjection {
     }
 }
 
-fn acp_queue_projection(state: &HubState, record: &HostedSessionRecord) -> AcpQueueProjection {
+fn same_acp_conversation(expected: &HostedSessionRecord, current: &HostedSessionRecord) -> bool {
+    current.session_protocol == SessionProtocolKind::AcpV1Stdio
+        && current.session_id == expected.session_id
+        && current.vendor == expected.vendor
+        && current.acp_session_id == expected.acp_session_id
+        && current.acp_generation == expected.acp_generation
+        && current.acp_assignment == expected.acp_assignment
+        && lifecycle::is_live_hosted(current)
+}
+
+fn load_matching_live_acp_record(
+    state: &HubState,
+    record: &HostedSessionRecord,
+) -> Option<HostedSessionRecord> {
+    let store = state.open_store().ok()?;
+    let current = lifecycle::get_hosted_session_by_id(&*store, &record.session_id).ok()??;
+    drop(store);
+    same_acp_conversation(record, &current).then_some(current)
+}
+
+fn driver_still_owned_live(
+    state: &HubState,
+    record: &HostedSessionRecord,
+    driver: &Arc<dyn InteractiveSessionDriver>,
+) -> Option<HostedSessionRecord> {
+    let current = load_matching_live_acp_record(state, record)?;
+    if current.status != STATUS_RUNNING {
+        return None;
+    }
+    let installed = state.acp_driver(&record.session_id)?;
+    Arc::ptr_eq(&installed, driver).then_some(current)
+}
+
+fn retired_record_queue_projection(
+    state: &HubState,
+    record: &HostedSessionRecord,
+) -> AcpQueueProjection {
     let id = &record.session_id;
-    let queue = state.acp_queue_with_history(id);
+    let queue = state
+        .retired_acp_queue(id)
+        .into_iter()
+        .filter(|item| {
+            item.retired_acp
+                && record
+                    .acp_session_id
+                    .as_deref()
+                    .is_some_and(|native_id| item.acp_same_conversation(id, native_id))
+        })
+        .collect();
+    AcpQueueProjection {
+        queue,
+        queue_epoch: state.queue_epoch,
+        is_busy: false,
+        in_flight_unconfirmed: false,
+        uncertain_permission_fences: Vec::new(),
+    }
+}
+
+fn stopped_or_unpinned_queue_projection(
+    state: &HubState,
+    record: &HostedSessionRecord,
+    current: &HostedSessionRecord,
+) -> AcpQueueProjection {
+    let id = &current.session_id;
+    let queue: Vec<_> = state
+        .acp_queue_with_history(id)
+        .into_iter()
+        .filter(|item| {
+            item.retired_acp
+                || current
+                    .acp_session_id
+                    .as_deref()
+                    .is_some_and(|native_id| item.acp_same_conversation(id, native_id))
+        })
+        .collect();
+    let Some(fresh_current) = load_matching_live_acp_record(state, record) else {
+        return retired_record_queue_projection(state, record);
+    };
+    let in_flight_unconfirmed = queue.iter().any(|item| {
+        !item.retired_acp
+            && item.delivery_state == QueuedDeliveryState::Unconfirmed
+            && fresh_current
+                .acp_session_id
+                .as_deref()
+                .is_some_and(|native_id| item.acp_same_conversation(id, native_id))
+    });
+    let uncertain_permission_fences = fresh_current
+        .acp_uncertain_permission_fences
+        .iter()
+        .filter(|fence| fence.key.matches_record_session(&fresh_current))
+        .cloned()
+        .collect();
+    AcpQueueProjection {
+        queue,
+        queue_epoch: state.queue_epoch,
+        is_busy: true,
+        in_flight_unconfirmed,
+        uncertain_permission_fences,
+    }
+}
+
+fn live_queue_projection(
+    state: &HubState,
+    record: &HostedSessionRecord,
+    driver: &Arc<dyn InteractiveSessionDriver>,
+    driver_binding: &AdapterIdentityBinding,
+) -> Option<AcpQueueProjection> {
+    let idle = matches!(
+        driver.observe(driver_binding, Duration::from_millis(250)),
+        Ok(AdapterReadiness::ReadyIdle)
+    );
+    let current = driver_still_owned_live(state, record, driver)?;
+    let id = &current.session_id;
+    let uncertain_permission_fences =
+        state.acp_uncertain_permission_fences_for_binding(id, driver_binding)?;
+    let queue: Vec<_> = state
+        .acp_queue_with_history(id)
+        .into_iter()
+        .filter(|item| {
+            item.retired_acp
+                || current
+                    .acp_session_id
+                    .as_deref()
+                    .is_some_and(|native_id| item.acp_same_conversation(id, native_id))
+        })
+        .collect();
+    driver_still_owned_live(state, record, driver)?;
     let mut current_items = queue.iter().filter(|item| {
         !item.retired_acp
-            && record
+            && current
                 .acp_session_id
                 .as_deref()
                 .is_some_and(|native_id| item.acp_same_conversation(id, native_id))
@@ -312,14 +461,7 @@ fn acp_queue_projection(state: &HubState, record: &HostedSessionRecord) -> AcpQu
         .clone()
         .any(|item| item.delivery_state == QueuedDeliveryState::Unconfirmed);
     let is_sending = current_items.any(|item| item.delivery_state == QueuedDeliveryState::Sending);
-    let uncertain_permission_fences = matching_uncertain_permission_fences(state, record);
-    let idle = active_driver(state, record).is_some_and(|driver| {
-        matches!(
-            driver.observe(&driver.binding(), Duration::from_millis(250)),
-            Ok(AdapterReadiness::ReadyIdle)
-        )
-    });
-    AcpQueueProjection {
+    Some(AcpQueueProjection {
         queue,
         queue_epoch: state.queue_epoch,
         is_busy: !idle
@@ -328,7 +470,26 @@ fn acp_queue_projection(state: &HubState, record: &HostedSessionRecord) -> AcpQu
             || !uncertain_permission_fences.is_empty(),
         in_flight_unconfirmed,
         uncertain_permission_fences,
+    })
+}
+
+fn attach_checked_projection(state: &HubState, body: &mut Value, projection: AcpQueueProjection) {
+    if state.queue_available() {
+        projection.attach_to(body);
+    } else {
+        body["queue_unavailable"] = json!(true);
     }
+}
+
+fn driver_changed_transcript_unavailable(state: &HubState) -> HttpResponse {
+    let mut body = json!({
+        "code": "transcript_unavailable",
+        "reason": "unstable_or_unreadable",
+    });
+    if !state.queue_available() {
+        body["queue_unavailable"] = json!(true);
+    }
+    HttpResponse::json(503, body)
 }
 
 pub(super) fn queue_view(state: &HubState, record: &HostedSessionRecord) -> HttpResponse {
@@ -336,11 +497,44 @@ pub(super) fn queue_view(state: &HubState, record: &HostedSessionRecord) -> Http
     if !state.queue_available() {
         return queue_unavailable(id);
     }
+    let Some(current) = load_matching_live_acp_record(state, record) else {
+        let projection = retired_record_queue_projection(state, record);
+        if !state.queue_available() {
+            return queue_unavailable(id);
+        }
+        let mut body = json!({
+            "session_id": id,
+        });
+        projection.attach_to(&mut body);
+        return HttpResponse::json(200, body);
+    };
     state.schedule_acp_queue_drain(id);
+    let projection = if let Some(driver) = active_driver(state, &current) {
+        let driver_binding = driver.binding();
+        match live_queue_projection(state, record, &driver, &driver_binding) {
+            Some(projection) => projection,
+            None => {
+                if !state.queue_available() {
+                    return queue_unavailable(id);
+                }
+                match load_matching_live_acp_record(state, record) {
+                    Some(fresh_current) => {
+                        stopped_or_unpinned_queue_projection(state, record, &fresh_current)
+                    }
+                    None => retired_record_queue_projection(state, record),
+                }
+            }
+        }
+    } else {
+        stopped_or_unpinned_queue_projection(state, record, &current)
+    };
+    if !state.queue_available() {
+        return queue_unavailable(id);
+    }
     let mut body = json!({
         "session_id": id,
     });
-    acp_queue_projection(state, record).attach_to(&mut body);
+    projection.attach_to(&mut body);
     HttpResponse::json(200, body)
 }
 
@@ -350,34 +544,72 @@ pub(super) fn transcript_view(
     requested_session_id: &str,
     limit_raw: Option<&str>,
 ) -> HttpResponse {
-    if state.queue_available() {
-        state.schedule_acp_queue_drain(&record.session_id);
-    }
-    let attach_queue = |body: &mut Value| {
+    let Some(current) = load_matching_live_acp_record(state, record) else {
+        let mut body = json!({
+            "code": "transcript_unavailable",
+            "reason": "source_not_available",
+        });
         if state.queue_available() {
-            acp_queue_projection(state, record).attach_to(body);
+            let projection = retired_record_queue_projection(state, record);
+            attach_checked_projection(state, &mut body, projection);
         } else {
             body["queue_unavailable"] = json!(true);
         }
+        return HttpResponse::json(503, body);
     };
-    let unavailable_response = |reason: &str| {
+    if state.queue_available() {
+        state.schedule_acp_queue_drain(&current.session_id);
+    }
+
+    let Some(driver) = active_driver(state, &current) else {
+        let mut body = json!({
+            "code": "transcript_unavailable",
+            "reason": "source_not_available",
+        });
+        if state.queue_available() {
+            let projection = stopped_or_unpinned_queue_projection(state, record, &current);
+            attach_checked_projection(state, &mut body, projection);
+        } else {
+            body["queue_unavailable"] = json!(true);
+        }
+        return HttpResponse::json(503, body);
+    };
+    let driver_binding = driver.binding();
+    let snapshot = driver.transcript_snapshot();
+    if driver_still_owned_live(state, record, &driver).is_none() {
+        return driver_changed_transcript_unavailable(state);
+    }
+
+    let attach_live_queue = |body: &mut Value| -> bool {
+        if state.queue_available() {
+            let Some(projection) = live_queue_projection(state, record, &driver, &driver_binding)
+            else {
+                return false;
+            };
+            attach_checked_projection(state, body, projection);
+        } else {
+            if driver_still_owned_live(state, record, &driver).is_none() {
+                return false;
+            }
+            body["queue_unavailable"] = json!(true);
+        }
+        true
+    };
+    let live_unavailable_response = |reason: &str| {
         let mut body = json!({
             "code": "transcript_unavailable",
             "reason": reason,
         });
-        attach_queue(&mut body);
+        if !attach_live_queue(&mut body) {
+            return driver_changed_transcript_unavailable(state);
+        }
         HttpResponse::json(503, body)
     };
 
-    let Some(driver) = active_driver(state, record) else {
-        return unavailable_response("source_not_available");
-    };
-    let driver_binding = driver.binding();
-    let snapshot = driver.transcript_snapshot();
     let binding_matches = |snap_binding: &AdapterIdentityBinding| {
         snap_binding == &driver_binding
-            && snap_binding.vendor_session_id == record.acp_session_id
-            && Some(snap_binding.generation) == record.acp_generation
+            && snap_binding.vendor_session_id == current.acp_session_id
+            && Some(snap_binding.generation) == current.acp_generation
     };
     let availability = match snapshot.availability {
         InteractiveTranscriptAvailability::Available => "available",
@@ -388,7 +620,7 @@ pub(super) fn transcript_view(
                 .as_ref()
                 .is_some_and(|snap_binding| !binding_matches(snap_binding))
             {
-                return unavailable_response("unstable_or_unreadable");
+                return live_unavailable_response("unstable_or_unreadable");
             }
             let reason = snapshot
                 .unavailable_reason
@@ -396,11 +628,11 @@ pub(super) fn transcript_view(
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .unwrap_or("source_not_available");
-            return unavailable_response(reason);
+            return live_unavailable_response(reason);
         }
     };
     if !snapshot.binding.as_ref().is_some_and(binding_matches) {
-        return unavailable_response("unstable_or_unreadable");
+        return live_unavailable_response("unstable_or_unreadable");
     }
 
     let all_turns: Vec<TranscriptTurn> = snapshot
@@ -443,8 +675,8 @@ pub(super) fn transcript_view(
 
     let mut body = json!({
         "session_id": requested_session_id,
-        "resolved_session_id": record.session_id,
-        "acp_session_id": record.acp_session_id,
+        "resolved_session_id": current.session_id,
+        "acp_session_id": current.acp_session_id,
         "turns": turns,
         "total_turns": total_turns,
         "context_usage": context_usage,
@@ -453,7 +685,9 @@ pub(super) fn transcript_view(
         "transcript_truncated": snapshot.truncated,
         "transcript_revision": snapshot.revision,
     });
-    attach_queue(&mut body);
+    if !attach_live_queue(&mut body) {
+        return driver_changed_transcript_unavailable(state);
+    }
     HttpResponse::json(200, body)
 }
 
@@ -2095,6 +2329,7 @@ mod tests {
         reconcile_calls: std::sync::atomic::AtomicUsize,
         close_calls: std::sync::atomic::AtomicUsize,
         observe_calls: std::sync::atomic::AtomicUsize,
+        on_transcript_snapshot: OneShotHook,
         on_observe: OneShotHook,
         on_binding: NthBindingHook,
         fenced_on_unknown_permission: std::sync::atomic::AtomicBool,
@@ -2243,6 +2478,7 @@ mod tests {
                 reconcile_calls: std::sync::atomic::AtomicUsize::new(0),
                 close_calls: std::sync::atomic::AtomicUsize::new(0),
                 observe_calls: std::sync::atomic::AtomicUsize::new(0),
+                on_transcript_snapshot: OneShotHook::default(),
                 on_observe: OneShotHook::default(),
                 on_binding: NthBindingHook::default(),
                 fenced_on_unknown_permission: std::sync::atomic::AtomicBool::new(false),
@@ -2661,6 +2897,7 @@ mod tests {
         }
 
         fn transcript_snapshot(&self) -> fl_core::vendor_adapter::InteractiveTranscriptSnapshot {
+            self.on_transcript_snapshot.fire();
             if let Some(snapshot) = self.transcript_snapshot_override.lock().unwrap().clone() {
                 return snapshot;
             }
@@ -10307,6 +10544,252 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jarvis_783_snapshot_restart_same_binding() {
+        use fl_core::vendor_adapter::{
+            InteractiveTranscriptRole as Role, InteractiveTranscriptSnapshot,
+        };
+        let (home, state, factory) = antigravity_interactive_fixture();
+        *factory.allow_resume.lock().unwrap() = true;
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in":true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, ANTIGRAVITY_VENDOR).status,
+            200 | 201
+        ));
+        let id = format!("{ANTIGRAVITY_VENDOR}:acp-test");
+        let d1 = factory.latest_driver();
+        *d1.transcript_snapshot_override.lock().unwrap() = Some(
+            InteractiveTranscriptSnapshot::available(
+                vec![make_transcript_entry(
+                    Role::Assistant,
+                    "pre-restart-only",
+                    None,
+                )],
+                false,
+                1,
+            )
+            .with_binding(d1.binding()),
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel();
+        d1.on_transcript_snapshot.arm(move || {
+            tx.send(()).unwrap();
+            wait.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+        });
+        let path = format!("{SESSIONS}/{id}/transcript");
+        let state2 = state.clone();
+        let reader = std::thread::spawn(move || request(&state2, "GET", &path, None));
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let restart = request(
+            &state,
+            "POST",
+            &format!("/api/v1/hosted-sessions/{id}/restart"),
+            None,
+        );
+        if restart.status == 409 {
+            go.send(()).unwrap();
+            reader.join().unwrap();
+            return;
+        }
+        check(restart, 200);
+        let d2 = factory.latest_driver();
+        assert!(!Arc::ptr_eq(&d1, &d2));
+        assert_eq!(d1.binding(), d2.binding());
+        *d2.readiness.lock().unwrap() = fl_core::vendor_adapter::AdapterReadiness::Busy;
+        state
+            .enqueue_acp_prompt(
+                &id,
+                &d2.binding(),
+                test_acp_prompt_input(ANTIGRAVITY_VENDOR, "post-restart-only"),
+                None,
+            )
+            .ok()
+            .flatten()
+            .expect("prompt queued");
+        go.send(()).unwrap();
+        let response = reader.join().unwrap().json_value().unwrap();
+        let body = response.to_string();
+        assert!(
+            !(body.contains("pre-restart-only") && body.contains("post-restart-only")),
+            "mixed driver incarnations: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn jarvis_783_old_native_id_does_not_expose_successor_queue() {
+        let (home, state, factory) = antigravity_interactive_fixture();
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in":true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, ANTIGRAVITY_VENDOR).status,
+            200 | 201
+        ));
+        let id = format!("{ANTIGRAVITY_VENDOR}:acp-test");
+        let old_native = factory.latest_driver().vendor_session_id();
+        let snap = state.cached_discovery_snapshot().unwrap();
+        let old = super::target_for_transcript(&snap.acp_records, &[], &old_native).unwrap();
+        check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{id}/decommission"),
+                Some(json!({"mode":"teardown"})),
+            ),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, ANTIGRAVITY_VENDOR).status,
+            200 | 201
+        ));
+        let next = factory.latest_driver();
+        assert_ne!(next.vendor_session_id(), old_native);
+        *next.readiness.lock().unwrap() = fl_core::vendor_adapter::AdapterReadiness::Busy;
+        state
+            .enqueue_acp_prompt(
+                &id,
+                &next.binding(),
+                test_acp_prompt_input(ANTIGRAVITY_VENDOR, "replacement-only"),
+                None,
+            )
+            .ok()
+            .flatten()
+            .expect("prompt queued");
+        let r = check(super::transcript_view(&state, old, &old_native, None), 503);
+        assert!(
+            !r.to_string().contains("replacement-only"),
+            "retired ID returned successor data: {r}"
+        );
+    }
+
+    #[tokio::test]
+    async fn jarvis_783_checkpoint_fails_during_projection() {
+        let (home, state, factory) = antigravity_interactive_fixture();
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in":true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, ANTIGRAVITY_VENDOR).status,
+            200 | 201
+        ));
+        let d = factory.latest_driver();
+        let id = d.vendor_session_id();
+        let snap = state.cached_discovery_snapshot().unwrap();
+        let old = super::target_for_transcript(&snap.acp_records, &[], &id).unwrap();
+        assert!(state.prompt_queues.lock().unwrap().checkpoint());
+        let blocker = home.path().join("store.fls.operator-queue/write.tmp");
+        let state2 = state.clone();
+        d.on_observe.arm(move || {
+            std::fs::create_dir(&blocker).unwrap();
+            assert!(!state2.prompt_queues.lock().unwrap().checkpoint());
+        });
+        let r = check(super::transcript_view(&state, old, &id, None), 503);
+        assert!(!state.queue_available());
+        assert!(
+            r.get("queue").is_none() && r["queue_unavailable"] == true,
+            "stale response {r}"
+        );
+    }
+
+    #[tokio::test]
+    async fn jarvis_783_native_alias_collapse() {
+        use fl_core::agent::{AgentRole, RegisterAgentArgs};
+        use fl_core::store::AgentRegistry;
+        use fl_core::vendor_adapter::{
+            InteractiveTranscriptRole as Role, InteractiveTranscriptSnapshot,
+        };
+        let (home, state, factory) = antigravity_interactive_fixture();
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in":true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, ANTIGRAVITY_VENDOR).status,
+            200 | 201
+        ));
+        let d = factory.latest_driver();
+        *d.transcript_snapshot_override.lock().unwrap() = Some(
+            InteractiveTranscriptSnapshot::available(
+                vec![make_transcript_entry(Role::Assistant, "acp-only", None)],
+                false,
+                1,
+            )
+            .with_binding(d.binding()),
+        );
+        state
+            .open_store()
+            .unwrap()
+            .register_agent(RegisterAgentArgs {
+                display_name: "aaa".into(),
+                email: None,
+                project: "test-project".into(),
+                role: AgentRole::Assistant,
+                extra_areas: vec![],
+                create_area: false,
+                replace: true,
+                at: crate::stamp::now(),
+                by: "owner".into(),
+            })
+            .unwrap();
+        let mut routes = RouteTable::default();
+        let at = crate::stamp::now();
+        for name in ["acp-test", "aaa"] {
+            routes.upsert_explicit(
+                name,
+                if name == "aaa" {
+                    VendorRoute::Agy {
+                        conversation_id: "01999999-9999-7999-8999-999999999999".into(),
+                        ls_pid: None,
+                        ls_address: None,
+                        csrf_token: None,
+                        agentapi_exe: None,
+                    }
+                } else {
+                    VendorRoute::Codex {
+                        thread_id: "01999999-9999-7999-8999-999999999999".into(),
+                        cwd: Some(home.path().to_path_buf()),
+                    }
+                },
+                at.clone(),
+            );
+        }
+        assert_eq!(routes.entries.len(), 2);
+        routes.save(Some(&state.route_files().primary())).unwrap();
+        state.discovery_snapshots.invalidate();
+        let snap = state.cached_discovery_snapshot().unwrap();
+        let (rows, table) =
+            crate::discovery::lookup_sessions_with_routes(&snap, state.route_files());
+        assert!(table.get("acp-test").is_some() && table.get("aaa").is_some());
+        assert!(rows.iter().any(|s| s.persona.as_deref() == Some("aaa")));
+        assert!(
+            !rows
+                .iter()
+                .any(|s| s.persona.as_deref() == Some("acp-test"))
+        );
+        let r = request(
+            &state,
+            "GET",
+            &format!("{SESSIONS}/acp-test/transcript"),
+            None,
+        )
+        .json_value()
+        .unwrap();
+        assert!(
+            !r.to_string().contains("acp-only"),
+            "ambiguous bare name selected ACP {r}"
+        );
+    }
+
     #[tokio::test]
     async fn acp_transcript_available_empty_partial_truncated_limit_and_nullable_context_usage() {
         use fl_core::vendor_adapter::{
@@ -11032,6 +11515,65 @@ mod tests {
     }
 
     #[test]
+    fn jarvis_783_exact_discovered_id_beats_bare_persona() {
+        let make_record = |vendor: &str, persona: &str, native_id: &str, status: &str| {
+            serde_json::from_value::<lifecycle::HostedSessionRecord>(json!({
+                "session_id": format!("{vendor}:{persona}"),
+                "persona": persona,
+                "project": "proj",
+                "role": "assistant",
+                "vendor": vendor,
+                "model": null,
+                "node_id": "node-local",
+                "hosted": true,
+                "status": status,
+                "restart_policy": "never",
+                "restart_count": 0,
+                "tmux_target": null,
+                "cwd": "/tmp/proj",
+                "hydration_dispatched": false,
+                "created_at_ms": 1,
+                "updated_at_ms": 1,
+                "session_protocol": "acp_v1_stdio",
+                "acp_session_id": native_id,
+                "acp_generation": 1,
+            }))
+            .unwrap()
+        };
+        let make_discovered = |source: &str, adapter: &str, persona: &str, id: &str| {
+            super::DiscoveredSessionSummary {
+                id: id.into(),
+                source: source.into(),
+                adapter: adapter.into(),
+                persona: Some(persona.into()),
+                hosted_launch: None,
+                status: "active".into(),
+                updated_at: None,
+                cwd: None,
+                record_id: None,
+                transcript_path: None,
+                quota_usage: None,
+                model: None,
+                thinking_level: None,
+                available_models: Vec::new(),
+                context_usage: None,
+                execution_mode: None,
+                model_is_default: false,
+            }
+        };
+
+        let id = "abaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+        let hosted = make_record(
+            "antigravity",
+            id,
+            "native-acp-id",
+            lifecycle::STATUS_RUNNING,
+        );
+        let native = make_discovered("route", "codex", "another-persona", id);
+        assert!(super::target_for_transcript(&[hosted], &[native], id).is_none());
+    }
+
+    #[test]
     fn target_for_transcript_enforces_unambiguous_live_acp_and_bare_persona_isolation() {
         let make_record = |vendor: &str, persona: &str, native_id: &str, status: &str| {
             serde_json::from_value::<lifecycle::HostedSessionRecord>(json!({
@@ -11507,5 +12049,107 @@ mod tests {
         assert_eq!(qual_still_ok["resolved_session_id"], hosted_id);
         assert_eq!(qual_still_ok["acp_session_id"], native_acp_id);
         assert_eq!(qual_still_ok["turns"][1]["content"], "ACP_SEAT_ONLY_REPLY");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn acp_transcript_restart_during_observe_fails_closed_without_mixing_incarnations() {
+        use fl_core::vendor_adapter::{
+            InteractiveTranscriptRole as Role, InteractiveTranscriptSnapshot,
+        };
+
+        let (home, state, factory) = antigravity_interactive_fixture();
+        *factory.allow_resume.lock().unwrap() = true;
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, ANTIGRAVITY_VENDOR).status,
+            200 | 201
+        ));
+        let id = format!("{ANTIGRAVITY_VENDOR}:acp-test");
+        let d1 = factory.latest_driver();
+        *d1.transcript_snapshot_override.lock().unwrap() = Some(
+            InteractiveTranscriptSnapshot::available(
+                vec![make_transcript_entry(
+                    Role::Assistant,
+                    "pre-observe-restart-only",
+                    None,
+                )],
+                false,
+                1,
+            )
+            .with_binding(d1.binding()),
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel();
+        d1.on_observe.arm(move || {
+            tx.send(()).unwrap();
+            wait.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+        });
+        let path = format!("{SESSIONS}/{id}/transcript");
+        let state2 = state.clone();
+        let reader = std::thread::spawn(move || request(&state2, "GET", &path, None));
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let restart = request(
+            &state,
+            "POST",
+            &format!("/api/v1/hosted-sessions/{id}/restart"),
+            None,
+        );
+        check(restart, 200);
+        let d2 = factory.latest_driver();
+        assert!(!Arc::ptr_eq(&d1, &d2));
+        assert_eq!(d1.binding(), d2.binding());
+        *d2.readiness.lock().unwrap() = fl_core::vendor_adapter::AdapterReadiness::Busy;
+        state
+            .enqueue_acp_prompt(
+                &id,
+                &d2.binding(),
+                test_acp_prompt_input(ANTIGRAVITY_VENDOR, "post-observe-restart-only"),
+                None,
+            )
+            .ok()
+            .flatten()
+            .expect("prompt queued");
+        go.send(()).unwrap();
+        let resp = check(reader.join().unwrap(), 503);
+        assert_eq!(resp["code"], "transcript_unavailable");
+        assert_eq!(resp["reason"], "unstable_or_unreadable");
+        let body = resp.to_string();
+        assert!(!body.contains("pre-observe-restart-only"), "{body}");
+        assert!(!body.contains("post-observe-restart-only"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn acp_queue_view_revalidates_queue_health_after_observe() {
+        let (home, state, factory) = antigravity_interactive_fixture();
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, ANTIGRAVITY_VENDOR).status,
+            200 | 201
+        ));
+        let id = format!("{ANTIGRAVITY_VENDOR}:acp-test");
+        let d = factory.latest_driver();
+        assert!(state.prompt_queues.lock().unwrap().checkpoint());
+        let blocker = home.path().join("store.fls.operator-queue/write.tmp");
+        let state2 = state.clone();
+        d.on_observe.arm(move || {
+            std::fs::create_dir(&blocker).unwrap();
+            assert!(!state2.prompt_queues.lock().unwrap().checkpoint());
+        });
+        let resp = check(
+            request(&state, "GET", &format!("{SESSIONS}/{id}/queue"), None),
+            503,
+        );
+        assert!(!state.queue_available());
+        assert_eq!(resp["refusal_reason"], "queue_unavailable");
+        assert!(resp.get("queue").is_none(), "{resp}");
     }
 }
