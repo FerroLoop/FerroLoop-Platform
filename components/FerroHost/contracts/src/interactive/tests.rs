@@ -133,6 +133,7 @@ fn delivery_requires_a_bound_session_and_a_stable_caller_id() {
 struct Synthetic {
     writes: Mutex<Vec<String>>,
     interrupted: Mutex<bool>,
+    interrupt_calls: Mutex<usize>,
     decisions: Mutex<Vec<PermissionDecision>>,
 }
 
@@ -214,6 +215,7 @@ impl TurnInterrupt for Synthetic {
         turn_id: &str,
         _: Duration,
     ) -> TurnDeliveryOutcome {
+        *self.interrupt_calls.lock().unwrap() += 1;
         if target != &binding() || turn_id != "turn" {
             return refused();
         }
@@ -242,7 +244,7 @@ impl InteractiveSessionDriver for Synthetic {
     }
 
     fn active_turn_id(&self) -> Option<String> {
-        Some("turn".into())
+        (!*self.interrupted.lock().unwrap()).then(|| "turn".into())
     }
 
     fn config(&self) -> InteractiveSessionConfig {
@@ -685,4 +687,197 @@ fn permission_responder_default_respond_with_disposition_fails_closed() {
         live_result.write_disposition,
         PermissionWriteDisposition::WrittenOrUnknown
     );
+}
+
+#[test]
+fn active_interrupt_target_accessors_validation_and_json_round_trip() {
+    let turn_only = ActiveInterruptTarget::VendorTurnId {
+        turn_id: "turn-1".into(),
+        request_id: None,
+    };
+    assert!(turn_only.is_valid());
+    assert_eq!(turn_only.vendor_turn_id(), Some("turn-1"));
+    assert_eq!(turn_only.request_id(), None);
+    let turn_only_val = serde_json::to_value(&turn_only).unwrap();
+    assert!(
+        turn_only_val["VendorTurnId"].get("request_id").is_none(),
+        "absent request_id should be omitted from JSON: {turn_only_val}"
+    );
+    assert_eq!(
+        serde_json::from_value::<ActiveInterruptTarget>(turn_only_val).unwrap(),
+        turn_only
+    );
+
+    let pinned = ActiveInterruptTarget::VendorTurnId {
+        turn_id: "turn-1".into(),
+        request_id: Some("req-1".into()),
+    };
+    assert!(pinned.is_valid());
+    assert_eq!(pinned.vendor_turn_id(), Some("turn-1"));
+    assert_eq!(pinned.request_id(), Some("req-1"));
+    let pinned_json = serde_json::to_string(&pinned).unwrap();
+    assert_eq!(
+        serde_json::from_str::<ActiveInterruptTarget>(&pinned_json).unwrap(),
+        pinned
+    );
+
+    let in_flight = ActiveInterruptTarget::InFlightRequestId("req-2".into());
+    assert!(in_flight.is_valid());
+    assert_eq!(in_flight.vendor_turn_id(), None);
+    assert_eq!(in_flight.request_id(), Some("req-2"));
+    let in_flight_json = serde_json::to_string(&in_flight).unwrap();
+    assert_eq!(
+        serde_json::from_str::<ActiveInterruptTarget>(&in_flight_json).unwrap(),
+        in_flight
+    );
+
+    for invalid in ["", " ", " id", "id ", "id\n", "id\t", "bad\0id"] {
+        assert!(
+            !ActiveInterruptTarget::VendorTurnId {
+                turn_id: invalid.into(),
+                request_id: None,
+            }
+            .is_valid(),
+            "turn_id {invalid:?} must be invalid"
+        );
+        assert!(
+            !ActiveInterruptTarget::VendorTurnId {
+                turn_id: invalid.into(),
+                request_id: Some("req-1".into()),
+            }
+            .is_valid(),
+            "turn_id {invalid:?} with valid request_id must be invalid"
+        );
+        assert!(
+            !ActiveInterruptTarget::VendorTurnId {
+                turn_id: "turn-1".into(),
+                request_id: Some(invalid.into()),
+            }
+            .is_valid(),
+            "request_id {invalid:?} must be invalid"
+        );
+        assert!(
+            !ActiveInterruptTarget::InFlightRequestId(invalid.into()).is_valid(),
+            "in-flight request_id {invalid:?} must be invalid"
+        );
+    }
+}
+
+#[test]
+fn turn_interrupt_default_interrupt_target_delegates_valid_vendor_turn_and_rejects_others_without_calling_interrupt()
+ {
+    let synthetic = Synthetic::default();
+    let control: &dyn TurnInterrupt = &synthetic;
+    let target_binding = binding();
+
+    // Request-only in-flight target must be rejected without calling `interrupt()`.
+    let in_flight = ActiveInterruptTarget::InFlightRequestId("req-1".into());
+    assert!(
+        control
+            .interrupt_target(&target_binding, &in_flight, Duration::from_secs(1))
+            .is_rejected()
+    );
+    assert_eq!(*synthetic.interrupt_calls.lock().unwrap(), 0);
+    assert!(!*synthetic.interrupted.lock().unwrap());
+
+    // Invalid targets (bad in-flight ID, bad turn_id, or valid turn_id with bad request_id)
+    // must be rejected before calling `interrupt()`.
+    for invalid_target in [
+        ActiveInterruptTarget::InFlightRequestId("".into()),
+        ActiveInterruptTarget::InFlightRequestId(" req-1".into()),
+        ActiveInterruptTarget::VendorTurnId {
+            turn_id: "".into(),
+            request_id: None,
+        },
+        ActiveInterruptTarget::VendorTurnId {
+            turn_id: "turn\n".into(),
+            request_id: None,
+        },
+        ActiveInterruptTarget::VendorTurnId {
+            turn_id: "turn".into(),
+            request_id: Some("".into()),
+        },
+        ActiveInterruptTarget::VendorTurnId {
+            turn_id: "turn".into(),
+            request_id: Some(" req".into()),
+        },
+        ActiveInterruptTarget::VendorTurnId {
+            turn_id: "turn".into(),
+            request_id: Some("bad\0req".into()),
+        },
+    ] {
+        assert!(
+            control
+                .interrupt_target(&target_binding, &invalid_target, Duration::from_secs(1))
+                .is_rejected(),
+            "invalid target {invalid_target:?} must be rejected"
+        );
+        assert_eq!(
+            *synthetic.interrupt_calls.lock().unwrap(),
+            0,
+            "invalid target {invalid_target:?} must not invoke interrupt()"
+        );
+        assert!(!*synthetic.interrupted.lock().unwrap());
+    }
+
+    // Valid VendorTurnId with request_id delegates to `interrupt()`.
+    let pinned = ActiveInterruptTarget::VendorTurnId {
+        turn_id: "turn".into(),
+        request_id: Some("req-1".into()),
+    };
+    assert_eq!(
+        control.interrupt_target(&target_binding, &pinned, Duration::from_secs(1)),
+        accepted()
+    );
+    assert_eq!(*synthetic.interrupt_calls.lock().unwrap(), 1);
+    assert!(*synthetic.interrupted.lock().unwrap());
+
+    // Valid VendorTurnId without request_id delegates to `interrupt()` as well.
+    let synthetic_unpinned = Synthetic::default();
+    let control_unpinned: &dyn TurnInterrupt = &synthetic_unpinned;
+    let unpinned = ActiveInterruptTarget::VendorTurnId {
+        turn_id: "turn".into(),
+        request_id: None,
+    };
+    assert_eq!(
+        control_unpinned.interrupt_target(&target_binding, &unpinned, Duration::from_secs(1)),
+        accepted()
+    );
+    assert_eq!(*synthetic_unpinned.interrupt_calls.lock().unwrap(), 1);
+    assert!(*synthetic_unpinned.interrupted.lock().unwrap());
+
+    // Valid syntax with mismatched turn_id still delegates to `interrupt()`.
+    let mismatched = ActiveInterruptTarget::VendorTurnId {
+        turn_id: "other-turn".into(),
+        request_id: None,
+    };
+    assert!(
+        control_unpinned
+            .interrupt_target(&target_binding, &mismatched, Duration::from_secs(1))
+            .is_rejected()
+    );
+    assert_eq!(*synthetic_unpinned.interrupt_calls.lock().unwrap(), 2);
+}
+
+#[test]
+fn interactive_session_driver_default_active_interrupt_target_maps_active_turn_id() {
+    let synthetic = Synthetic::default();
+    let driver: &dyn InteractiveSessionDriver = &synthetic;
+
+    assert_eq!(driver.active_turn_id().as_deref(), Some("turn"));
+    assert_eq!(
+        driver.active_interrupt_target(),
+        Some(ActiveInterruptTarget::VendorTurnId {
+            turn_id: "turn".into(),
+            request_id: None,
+        })
+    );
+
+    assert!(
+        driver
+            .interrupt(&binding(), "turn", Duration::from_secs(1))
+            .is_accepted()
+    );
+    assert_eq!(driver.active_turn_id(), None);
+    assert_eq!(driver.active_interrupt_target(), None);
 }

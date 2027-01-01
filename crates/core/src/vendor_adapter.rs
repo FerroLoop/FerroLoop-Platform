@@ -80,9 +80,9 @@ pub use ferrohost_contracts::interactive::driver::{
     InteractiveSessionDriver, InteractiveSessionFactory, InteractiveUsageSnapshot,
 };
 pub use ferrohost_contracts::interactive::{
-    PendingPermission, PermissionDecision, PermissionRequest, PermissionRespondResult,
-    PermissionResponder, PermissionResponse, PermissionWriteDisposition, SessionObserver,
-    TurnDelivery, TurnInterrupt, TurnReconciliation, TurnRequest,
+    ActiveInterruptTarget, PendingPermission, PermissionDecision, PermissionRequest,
+    PermissionRespondResult, PermissionResponder, PermissionResponse, PermissionWriteDisposition,
+    SessionObserver, TurnDelivery, TurnInterrupt, TurnReconciliation, TurnRequest,
 };
 
 /// Dependency-inverted port over `fl-host` session lifecycle and terminal I/O.
@@ -377,5 +377,13 @@ mod tests {
             InteractiveOperationCapability::Unsupported
         );
         assert!(registry.lookup("missing").is_none());
+    }
+
+    #[test]
+    fn active_interrupt_target_reexport_matches_contracts() {
+        let target = ActiveInterruptTarget::InFlightRequestId("req-1".into());
+        assert!(target.is_valid());
+        assert_eq!(target.vendor_turn_id(), None);
+        assert_eq!(target.request_id(), Some("req-1"));
     }
 }
