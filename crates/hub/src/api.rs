@@ -8136,8 +8136,19 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
         snapshot_discovery_store(&store)
     };
     let home = state.config.home_override.as_deref();
+    let routes = state.route_files().load();
     for session_id in keys {
-        if state.schedule_acp_queue_drain(&session_id)
+        let head = state.session_queue(&session_id).into_iter().next();
+        let reserved = |persona| {
+            snap.protocol_reserves_persona(persona) || routes.is_protocol_blocked(persona)
+        };
+        let target = session_id.rsplit(':').next().unwrap_or(&session_id);
+        if reserved(target)
+            || head
+                .as_ref()
+                .and_then(|item| item.persona.as_deref())
+                .is_some_and(reserved)
+            || state.schedule_acp_queue_drain(&session_id)
             || acp::target(&snap.acp_records, &session_id)
                 .is_some_and(|record| record.status != lifecycle::STATUS_DECOMMISSIONED)
         {
@@ -8145,7 +8156,6 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
         }
         // Keep the discovered path across the dispatch: if the file disappears before
         // the post-send observation, it is unknown rather than a new empty transcript.
-        let head = state.session_queue(&session_id).into_iter().next();
         if head
             .as_ref()
             .is_some_and(crate::QueuedOperatorPrompt::is_recovered)
@@ -12425,6 +12435,7 @@ fn lifecycle_candidate(
 ) -> Result<(SessionTarget, bool), LifecycleError> {
     let snap = {
         let store = state.try_open_lifecycle_store()?;
+        lifecycle::ensure_known_hosted_selector(&*store, session_id)?;
         let saved = lifecycle::find_hosted_session(&*store, &[session_id])?;
         if let Some(record) = saved.filter(|record| !lifecycle::is_retired_acp(record)) {
             // Capture the stream while the selected record is still under the same guard.
@@ -12470,6 +12481,7 @@ pub(crate) fn owned_lifecycle_target<'a>(
     session_id: &str,
     persona: &str,
 ) -> Result<(crate::HubStoreGuard<'a>, SessionTarget), LifecycleError> {
+    lifecycle::ensure_known_hosted_protocol(&*store, &[session_id], persona)?;
     let saved = lifecycle::find_hosted_session(&*store, &[session_id])?;
     let discovered = if let Some(record) = saved.filter(|record| !lifecycle::is_retired_acp(record))
     {
@@ -13072,6 +13084,7 @@ fn handle_post_hosted_session_restart(
     }
     let selected = (|| {
         let store = state.try_open_lifecycle_store()?;
+        lifecycle::ensure_known_hosted_selector(&*store, id)?;
         lifecycle::find_hosted_session(&*store, &[id])?
             .ok_or_else(|| LifecycleError::NotFound(format!("no hosted session `{id}`")))
     })();
@@ -13086,6 +13099,7 @@ fn handle_post_hosted_session_restart(
         lifecycle::with_lifecycle_fence(&env, &selected.persona, "restart", |env| {
             let store = state.open_store().map_err(LifecycleError::from)?;
             let assignments = lifecycle::protect_hosted_launch(&store)?;
+            lifecycle::ensure_known_hosted_protocol(&*store, &[id], &selected.persona)?;
             let current = lifecycle::find_hosted_session(&*store, &[id])?
                 .ok_or_else(|| LifecycleError::NotFound(format!("no hosted session `{id}`")))?;
             if current.session_id != selected.session_id

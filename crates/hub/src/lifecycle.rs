@@ -65,8 +65,12 @@ mod fence_tests;
 pub(crate) mod launch_versions;
 mod lock;
 mod native_teardown;
+mod session_protocol_compat;
 use native_teardown::NativeTeardown;
 pub(crate) use native_teardown::ensure_teardown_selection;
+pub(crate) use session_protocol_compat::{
+    ensure_known_hosted_protocol, ensure_known_hosted_selector, unknown_protocol_personas,
+};
 mod recovery;
 pub(crate) mod session_history;
 mod supervisor_transfer;
@@ -4834,15 +4838,17 @@ fn check_slug_free<S: StateStore>(store: &S, session_id: &str) -> Result<(), Lif
     else {
         return Ok(());
     };
-    if let StatePayload::Runtime(rt) = entry.payload
-        && let Ok(stored) = serde_json::from_value::<HostedSessionRecord>(rt.value)
-        && stored.session_id != session_id
-    {
-        return Err(LifecycleError::Conflict(format!(
-            "session `{session_id}` would overwrite the hosted record of session `{}`: both use \
-             the state slug `{slug}`",
-            stored.session_id
-        )));
+    if let StatePayload::Runtime(rt) = entry.payload {
+        session_protocol_compat::reject_unknown_protocol(&slug, &rt.value)?;
+        if let Ok(stored) = serde_json::from_value::<HostedSessionRecord>(rt.value)
+            && stored.session_id != session_id
+        {
+            return Err(LifecycleError::Conflict(format!(
+                "session `{session_id}` would overwrite the hosted record of session `{}`: both use \
+                 the state slug `{slug}`",
+                stored.session_id
+            )));
+        }
     }
     Ok(())
 }
@@ -8650,6 +8656,11 @@ fn reload_background_session<S: StateStore>(
 ) -> Result<Option<HostedSessionRecord>, LifecycleError> {
     let record = get_hosted_session_record(store, id)?;
     if let Some(record) = &record
+        && unknown_protocol_personas(store)?.contains(&record.persona.to_ascii_lowercase())
+    {
+        return Ok(None);
+    }
+    if let Some(record) = &record
         && !env
             .lifecycle_fence
             .is_some_and(|f| f.covers(&record.persona))
@@ -8865,6 +8876,8 @@ where
         return Err(acp_native_lifecycle_refusal());
     }
     let (mut v, validated_options) = req.validate_with_permission(env)?;
+    let session_id = format!("{}:{}", v.vendor, v.persona);
+    ensure_known_hosted_protocol(store, &[&session_id], &v.persona)?;
     if list_hosted_sessions(store)?.iter().any(|record| {
         record.persona == v.persona
             && record.session_protocol == SessionProtocolKind::AcpV1Stdio
@@ -8900,7 +8913,6 @@ where
     check_api_key(env, &v.vendor)?;
     // An HTTP API vendor has no CLI to host, so no tmux window is ever opened for it.
     let has_runtime = vendor_has_runtime(&v.vendor);
-    let session_id = format!("{}:{}", v.vendor, v.persona);
     // Before the agent is registered: another session's record may hold this session's slug.
     check_slug_free(store, &session_id)?;
     // The unfiltered record carries `created_at_ms`, `restart_count` and `runtime_spawned` over;
@@ -9895,6 +9907,7 @@ impl SessionTarget {
         let persona_guess = disc_persona
             .map(|p| p.rsplit(':').next().unwrap_or(&p).to_ascii_lowercase())
             .unwrap_or(derived);
+        ensure_known_hosted_protocol(store, &[raw, &disc_id], &persona_guess)?;
         if validate_slug(&hosted_session_slug(raw)).is_ok()
             && let Some(retired) = get_hosted_session_record(store, raw)?.filter(is_retired_acp)
         {
@@ -11933,6 +11946,7 @@ pub fn restart_agent_session<S: StateStore + AgentRegistry + Catalog + MessageSt
     caller: Caller,
 ) -> Result<RestartResponse, LifecycleError> {
     require_manual_restart_authority(caller, by)?;
+    ensure_known_hosted_selector(store, target)?;
     let id = select_restart_target(&list_hosted_sessions(store)?, target)?;
     restart_hosted_session_with_options(store, || Ok(store), env, &id, by, Some(target))
 }
@@ -11980,6 +11994,7 @@ where
     G: std::ops::Deref<Target = S>,
     F: FnMut() -> Result<G, LifecycleError>,
 {
+    ensure_known_hosted_selector(&*store_guard, strict_target.unwrap_or(id))?;
     let initial_record = find_hosted_session(&*store_guard, &[id])?
         .ok_or_else(|| LifecycleError::NotFound(format!("no hosted session `{id}`")))?;
     if env
@@ -12034,6 +12049,7 @@ where
     F: FnMut() -> Result<G, LifecycleError>,
 {
     let store: &S = &store_guard;
+    ensure_known_hosted_selector(store, id)?;
     let mut record = get_hosted_session_by_id(store, id)?
         .ok_or_else(|| LifecycleError::NotFound(format!("no hosted session `{id}`")))?;
     if record.session_protocol != SessionProtocolKind::Native {
@@ -14166,6 +14182,7 @@ fn plan_remodel<S: AgentRegistry + StateStore + Catalog>(
     caller: Caller,
 ) -> Result<RemodelPlan, LifecycleError> {
     let mode = RemodelMode::parse(req.mode.as_deref())?;
+    ensure_known_hosted_protocol(store, &[&target.session_id], &target.persona)?;
     if target.hosted.as_ref().is_some_and(|record| {
         record.session_protocol != SessionProtocolKind::Native && is_live_hosted(record)
     }) {

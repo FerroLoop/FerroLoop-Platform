@@ -292,7 +292,15 @@ pub struct DiscoveryStoreSnapshot {
     decommissioned_session_ids: BTreeSet<String>,
     pub(crate) acp_records: Vec<crate::lifecycle::HostedSessionRecord>,
     pub(crate) retired_acp_ids: BTreeSet<String>,
+    unknown_protocol_personas: BTreeSet<String>,
     hosted_slots: BTreeMap<String, HostedSlot>,
+}
+
+impl DiscoveryStoreSnapshot {
+    pub(crate) fn protocol_reserves_persona(&self, persona: &str) -> bool {
+        self.unknown_protocol_personas
+            .contains(&persona.to_ascii_lowercase())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -567,19 +575,55 @@ const ROUTE_DISCOVERY_TTL: Duration = Duration::from_millis(2500);
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RouteScanKey {
     primary: PathBuf,
-    legacy: Option<PathBuf>,
+    primary_revision: RouteInputRevision,
+    legacy: Option<(PathBuf, RouteInputRevision)>,
     host_discovery_disabled: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RouteInputRevision {
+    Missing,
+    #[cfg(unix)]
+    Present(FileStamp),
+    #[cfg(not(unix))]
+    Present(Vec<u8>),
+}
+
+impl RouteInputRevision {
+    fn read(path: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        let revision = FileStamp::read(path);
+        // Without a stable identity for atomic file replacement, compare the source
+        // bytes. This still reuses the expensive host scan for an unchanged file.
+        #[cfg(not(unix))]
+        let revision = fs::read(path);
+        match revision {
+            Ok(revision) => Some(Self::Present(revision)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Self::Missing),
+            Err(_) => None,
+        }
+    }
+}
+
 impl RouteScanKey {
-    fn current(files: RouteFiles<'_>) -> Self {
+    fn current(files: RouteFiles<'_>) -> Option<Self> {
         let primary = files.primary();
-        Self {
-            legacy: files.durable_fallback(&primary),
+        let primary_revision = RouteInputRevision::read(&primary)?;
+        let legacy = if matches!(primary_revision, RouteInputRevision::Missing)
+            && let Some(path) = files.durable_fallback(&primary)
+        {
+            let revision = RouteInputRevision::read(&path)?;
+            Some((path, revision))
+        } else {
+            None
+        };
+        Some(Self {
             primary,
+            primary_revision,
+            legacy,
             host_discovery_disabled: std::env::var("FL_WIRE_DISABLE_HOST_DISCOVERY").as_deref()
                 == Ok("1"),
-        }
+        })
     }
 }
 
@@ -593,11 +637,26 @@ pub(crate) fn discovered_route_table(files: RouteFiles<'_>) -> RouteTable {
     if files.home_override.is_some() {
         return scan_route_table(files);
     }
-    let Ok(table) =
-        ROUTE_DISCOVERY_CACHE.get_or_load(RouteScanKey::current(files), Instant::now, || {
-            Ok::<_, std::convert::Infallible>(scan_route_table(files))
-        });
-    table
+    cached_route_table(&ROUTE_DISCOVERY_CACHE, files, || scan_route_table(files))
+}
+
+fn cached_route_table(
+    cache: &TtlCache<RouteScanKey, RouteTable>,
+    files: RouteFiles<'_>,
+    scan: impl Fn() -> RouteTable,
+) -> RouteTable {
+    let Some(key) = RouteScanKey::current(files) else {
+        return scan();
+    };
+    let Ok(table) = cache.get_or_load(key.clone(), Instant::now, || {
+        Ok::<_, std::convert::Infallible>(scan())
+    });
+    // A publication that overtook a cached lookup must be read before serving the scan.
+    if RouteScanKey::current(files).as_ref() == Some(&key) {
+        table
+    } else {
+        scan()
+    }
 }
 
 /// Forget the shared route scan, so the next discovery reads the host again. Called when the hub
@@ -621,12 +680,37 @@ pub(crate) fn invalidate_route_discovery_cache() {
 /// during the scan stays removed ([`merge_route_scan`]). Like the daemon, it writes only when
 /// the scan changed a route. Hub writers are serialized ([`with_route_file_lock`]).
 pub(crate) fn scan_and_save_route_table(files: RouteFiles<'_>) -> RouteTable {
+    scan_and_save_route_table_excluding(files, &BTreeSet::new())
+}
+
+pub(crate) fn scan_and_save_route_table_excluding(
+    files: RouteFiles<'_>,
+    excluded: &BTreeSet<String>,
+) -> RouteTable {
     let started = Instant::now();
     let saved = files.load();
     let mut scanned = saved.clone();
     discover_routes_into(&mut scanned, files.home_override);
+    preserve_excluded_routes(&saved, &mut scanned, excluded);
     save_route_scan(files, &saved, &scanned, started);
     scanned
+}
+
+fn preserve_excluded_routes(
+    saved: &RouteTable,
+    scanned: &mut RouteTable,
+    excluded: &BTreeSet<String>,
+) {
+    scanned
+        .entries
+        .retain(|key, _| !excluded.contains(&key.to_ascii_lowercase()));
+    scanned.entries.extend(
+        saved
+            .entries
+            .iter()
+            .filter(|(key, _)| excluded.contains(&key.to_ascii_lowercase()))
+            .map(|(key, entry)| (key.clone(), entry.clone())),
+    );
 }
 
 /// Scan the host's vendor session files into `routes` (one [`RouteTable::discover_routes`]).
@@ -818,6 +902,8 @@ pub(crate) fn snapshot_discovery_names_with_records(
         registered_names,
         retired_names,
         attempts: Vec::new(),
+        unknown_protocol_personas: crate::lifecycle::unknown_protocol_personas(store)
+            .unwrap_or_default(),
         decommissioned_session_ids: hosted
             .iter()
             .flat_map(crate::lifecycle::record_native_ids)
@@ -944,29 +1030,30 @@ pub(crate) fn saved_reset_targets(
     let routes = files.load();
     let file_decommissioned =
         fl_wire::identity::load_decommissioned_session_ids(files.home_override);
-    let mut ordered: Vec<_> = routes.entries.into_iter().collect();
+    let mut ordered: Vec<_> = routes.entries.iter().collect();
     ordered.sort_by_key(|(persona, entry)| {
         (
             !snap
                 .registered_names
                 .contains(&persona.to_ascii_lowercase()),
             std::cmp::Reverse(entry.updated_at.unix_millis()),
-            persona.clone(),
+            *persona,
         )
     });
     let mut seen = BTreeSet::new();
     ordered
         .into_iter()
         .filter_map(|(persona, entry)| {
-            if (!entry.explicit && snap.retired_names.contains(&persona.to_ascii_lowercase()))
+            if protocol_blocks_route(snap, &routes, persona)
+                || (!entry.explicit && snap.retired_names.contains(&persona.to_ascii_lowercase()))
                 || route_was_decommissioned(&snap.decommissioned_session_ids, &entry.route)
                 || route_was_decommissioned(&file_decommissioned, &entry.route)
             {
                 return None;
             }
-            let id = route_session_id(&persona, &entry.route);
+            let id = route_session_id(persona, &entry.route);
             seen.insert(id.clone())
-                .then_some((id, persona, entry.route))
+                .then(|| (id, persona.clone(), entry.route.clone()))
         })
         .collect()
 }
@@ -984,9 +1071,10 @@ pub(crate) fn usage_route_claims(
         fl_wire::identity::load_decommissioned_session_ids(files.home_override);
     routes
         .entries
-        .into_iter()
+        .iter()
         .filter_map(|(persona, entry)| {
-            if entry.registered_hosted_native_id.is_some()
+            if protocol_blocks_route(snap, &routes, persona)
+                || entry.registered_hosted_native_id.is_some()
                 || (!entry.explicit && snap.retired_names.contains(&persona.to_ascii_lowercase()))
                 || route_was_decommissioned(&snap.decommissioned_session_ids, &entry.route)
                 || route_was_decommissioned(&file_decommissioned, &entry.route)
@@ -997,7 +1085,7 @@ pub(crate) fn usage_route_claims(
             if id.trim().is_empty() {
                 return None;
             }
-            Some((id.to_owned(), persona, vendor.to_owned()))
+            Some((id.to_owned(), persona.clone(), vendor.to_owned()))
         })
         .collect()
 }
@@ -1045,6 +1133,7 @@ pub(crate) fn bulk_compact_targets(
     let saved = files.load();
     let mut routes = saved.clone();
     discover_routes_into(&mut routes, files.home_override);
+    preserve_excluded_routes(&saved, &mut routes, &snap.unknown_protocol_personas);
     #[cfg(test)]
     if let Some(hook) = BEFORE_BULK_COMPACT_SAVE.with_borrow_mut(Option::take) {
         hook(&routes);
@@ -1086,6 +1175,14 @@ pub(crate) fn bulk_compact_targets(
 /// `true` when `route`'s native session id is in `banned`.
 /// An empty id matches nothing. A webhook route is not a vendor session.
 /// A hosted `vendor:persona` id or other persona-derived id does not match.
+fn protocol_blocks_route(
+    snap: &DiscoveryStoreSnapshot,
+    routes: &RouteTable,
+    persona: &str,
+) -> bool {
+    routes.is_protocol_blocked(persona) || snap.protocol_reserves_persona(persona)
+}
+
 fn route_was_decommissioned(banned: &BTreeSet<String>, route: &VendorRoute) -> bool {
     if banned.is_empty() {
         return false;
@@ -1107,6 +1204,7 @@ pub(crate) fn routes_have_other_vendor_persona(
 ) -> bool {
     let mut candidates = routes.entries.iter().filter(|(route_persona, entry)| {
         route_persona.eq_ignore_ascii_case(persona)
+            && !protocol_blocks_route(snap, routes, route_persona)
             && (entry.explicit
                 || !snap
                     .retired_names
@@ -1190,7 +1288,9 @@ pub(crate) fn lookup_one_route_session_with_routes(
         .filter(|(vendor, _)| vendor == codex_route::VENDOR_ID)
         .map(|(_, persona)| persona);
     let persona = ordered.into_iter().find_map(|(persona, entry)| {
-        if !entry.explicit && snap.retired_names.contains(&persona.to_ascii_lowercase()) {
+        if protocol_blocks_route(snap, &routes, persona)
+            || (!entry.explicit && snap.retired_names.contains(&persona.to_ascii_lowercase()))
+        {
             return None;
         }
         let id = route_session_id(persona, &entry.route);
@@ -1316,7 +1416,9 @@ fn discover_sessions_from_routes(
         if only_persona.is_some_and(|selected| selected != persona) {
             continue;
         }
-        if !entry.explicit && snap.retired_names.contains(&persona.to_ascii_lowercase()) {
+        if protocol_blocks_route(snap, routes, persona)
+            || (!entry.explicit && snap.retired_names.contains(&persona.to_ascii_lowercase()))
+        {
             continue;
         }
         let raw_id = route_session_id(persona, &entry.route);
@@ -2577,7 +2679,7 @@ struct TranscriptStamp {
     agy_full: Option<FileStamp>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct FileStamp {
     modified: std::time::SystemTime,
     len: u64,
@@ -2587,25 +2689,29 @@ struct FileStamp {
     change_nanos: i64,
 }
 
+impl FileStamp {
+    #[cfg(unix)]
+    fn read(path: &Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(path)?;
+        Ok(Self {
+            modified: meta.modified()?,
+            len: meta.len(),
+            device: meta.dev(),
+            inode: meta.ino(),
+            change_seconds: meta.ctime(),
+            change_nanos: meta.ctime_nsec(),
+        })
+    }
+}
+
 impl TranscriptReads {
     #[cfg(unix)]
     fn stamp(path: &str) -> Option<TranscriptStamp> {
-        use std::os::unix::fs::MetadataExt;
-        fn one(path: &Path) -> std::io::Result<FileStamp> {
-            let meta = fs::metadata(path)?;
-            Ok(FileStamp {
-                modified: meta.modified()?,
-                len: meta.len(),
-                device: meta.dev(),
-                inode: meta.ino(),
-                change_seconds: meta.ctime(),
-                change_nanos: meta.ctime_nsec(),
-            })
-        }
         let path = Path::new(path);
-        let main = one(path).ok()?;
+        let main = FileStamp::read(path).ok()?;
         let agy_full = if agy_route::is_compact_transcript(path) {
-            match one(&agy_route::full_transcript_path(path)) {
+            match FileStamp::read(&agy_route::full_transcript_path(path)) {
                 Ok(stamp) => Some(stamp),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(_) => return None,
@@ -10464,6 +10570,62 @@ not json
     }
 
     #[test]
+    fn route_cache_reloads_immediately_when_primary_publishes_an_unknown_protocol() {
+        let home = TempDir::new().unwrap();
+        let primary = home.path().join("routes.json");
+        let files = RouteFiles {
+            primary_override: Some(&primary),
+            ..RouteFiles::for_home(None)
+        };
+        let cache = TtlCache::new(ROUTE_DISCOVERY_TTL);
+        let scans = std::cell::Cell::new(0);
+        let load = || {
+            cached_route_table(&cache, files, || {
+                scans.set(scans.get() + 1);
+                files.load()
+            })
+        };
+
+        let mut routes = RouteTable::default();
+        for (name, thread) in [
+            ("ada", "stale-native-thread"),
+            ("bea", "unrelated-native-thread"),
+        ] {
+            routes.upsert_explicit(name, VendorRoute::codex(thread.into(), None), stamp::now());
+        }
+        routes.save(Some(&primary)).unwrap();
+        assert!(load().get("ada").is_some());
+        assert!(load().get("bea").is_some());
+        assert_eq!(scans.get(), 1);
+
+        let managed = VendorRoute::HubManaged {
+            vendor: "codex".into(),
+            hosted_id: "codex:ada".into(),
+            native_session_id: "new-managed-thread".into(),
+            session_protocol: fl_core::SessionProtocolKind::AcpV1Stdio,
+            hub_socket_path: home.path().join("hub.sock"),
+            generation: 7,
+        };
+        let mut updated = RouteTable::default();
+        updated
+            .install_hub_managed_route("ada", managed, stamp::now())
+            .unwrap();
+        let native = routes.get("bea").unwrap();
+        updated.upsert_explicit("bea", native.route.clone(), native.updated_at.clone());
+        let mut value = serde_json::to_value(updated).unwrap();
+        value["entries"]["ada"]["route"]["session_protocol"] = serde_json::json!("future_v2");
+        fs::write(&primary, serde_json::to_vec(&value).unwrap()).unwrap();
+
+        let current = load();
+        assert!(current.is_protocol_blocked("ada"));
+        assert!(current.get("ada").is_none());
+        assert_eq!(current.get("bea"), routes.get("bea"));
+        assert_eq!(scans.get(), 2);
+        assert!(load().is_protocol_blocked("ada"));
+        assert_eq!(scans.get(), 2);
+    }
+
+    #[test]
     fn a_decommissioned_route_is_skipped_even_when_the_route_file_still_has_it() {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path();
@@ -10504,6 +10666,7 @@ not json
         let snap = DiscoveryStoreSnapshot {
             acp_records: Vec::new(),
             retired_acp_ids: BTreeSet::new(),
+            unknown_protocol_personas: BTreeSet::new(),
             hosted_slots: BTreeMap::new(),
             registered_names: BTreeSet::new(),
             retired_names: BTreeSet::new(),
@@ -10578,6 +10741,7 @@ not json
         let snap = DiscoveryStoreSnapshot {
             acp_records: Vec::new(),
             retired_acp_ids: BTreeSet::new(),
+            unknown_protocol_personas: BTreeSet::new(),
             hosted_slots: BTreeMap::new(),
             registered_names: BTreeSet::from(["registered".into()]),
             retired_names: BTreeSet::from(["retired-passive".into(), "retired-explicit".into()]),
@@ -10626,6 +10790,7 @@ not json
         let snap = DiscoveryStoreSnapshot {
             acp_records: Vec::new(),
             retired_acp_ids: BTreeSet::new(),
+            unknown_protocol_personas: BTreeSet::new(),
             hosted_slots: BTreeMap::new(),
             registered_names: BTreeSet::from(["fiona".to_string(), "mira".to_string()]),
             retired_names: BTreeSet::from(["fiona".to_string(), "mira".to_string()]),
@@ -10667,6 +10832,7 @@ not json
         let snap = DiscoveryStoreSnapshot {
             acp_records: Vec::new(),
             retired_acp_ids: BTreeSet::new(),
+            unknown_protocol_personas: BTreeSet::new(),
             hosted_slots: BTreeMap::new(),
             registered_names: BTreeSet::new(),
             retired_names: BTreeSet::new(),
@@ -10714,6 +10880,7 @@ not json
         let snap = DiscoveryStoreSnapshot {
             acp_records: Vec::new(),
             retired_acp_ids: BTreeSet::new(),
+            unknown_protocol_personas: BTreeSet::new(),
             hosted_slots: BTreeMap::new(),
             registered_names: BTreeSet::new(),
             retired_names: BTreeSet::new(),
@@ -10913,6 +11080,7 @@ not json
         let snap = DiscoveryStoreSnapshot {
             acp_records: Vec::new(),
             retired_acp_ids: BTreeSet::new(),
+            unknown_protocol_personas: BTreeSet::new(),
             hosted_slots: BTreeMap::new(),
             registered_names: BTreeSet::new(),
             retired_names: BTreeSet::new(),

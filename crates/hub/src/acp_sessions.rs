@@ -1944,6 +1944,8 @@ fn valid_session_id(id: &str) -> bool {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod protocol_compat;
+
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::{Receiver, Sender};
 

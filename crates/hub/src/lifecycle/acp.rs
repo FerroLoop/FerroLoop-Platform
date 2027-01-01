@@ -18,46 +18,46 @@ pub(crate) fn spin_up_acp_http(
 ) -> Result<SpinUpResponse, LifecycleError> {
     use crate::acp_sessions::{self, AcpActivation};
 
-    acp_sessions::check_opt_in(
-        req.session_protocol,
-        crate::artifact_dirs::current_settings(state).acp_opt_in,
-        None,
-    )?;
-    let vendor = req.vendor.trim().to_ascii_lowercase();
-    let factory = state
-        .acp_factory(&vendor)
-        .ok_or_else(acp_vendor_unsupported)?;
-    let (mut v, _) = req.validate_with_permission(env)?;
-    if !v.hosted || v.node_id != DEFAULT_NODE_ID {
-        return Err(acp_sessions::conflict(
-            "acp_local_host_required",
-            "ACP requires a hosted session on this Hub",
-        ));
-    }
-    // The transport contract has no context-window control.
-    if v.context_window.is_some() {
-        return Err(acp_sessions::conflict(
-            "acp_context_window_unsupported",
-            "ACP cannot apply a context window override",
-        ));
-    }
-    acp_sessions::sandbox_for(&v.permission)?;
-    let socket = acp_wire_socket(state)?;
+    let factory = || {
+        acp_sessions::check_opt_in(
+            req.session_protocol,
+            crate::artifact_dirs::current_settings(state).acp_opt_in,
+            None,
+        )?;
+        state
+            .acp_factory(&req.vendor)
+            .ok_or_else(acp_vendor_unsupported)
+    };
+    let (mut v, _) = req
+        .validate_with_permission(env)
+        .or_else(|error| factory().and(Err(error)))?;
     let persona = v.persona.clone();
     let session_id = format!("{}:{persona}", v.vendor);
     with_lifecycle_fence(env, &persona, "ACP spin-up", |env| {
-        let (assignments, agent, mut record) = {
+        let (assignments, agent, mut record, factory, socket) = {
             let record_lock = state.acp_record_mutation_lock(&session_id);
             let _record_guard = record_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let store = state.open_store()?;
             let assignments = protect_hosted_launch(&store)?;
-            acp_sessions::check_opt_in(
-                req.session_protocol,
-                crate::artifact_dirs::current_settings(state).acp_opt_in,
-                None,
-            )?;
+            ensure_known_hosted_protocol(&*store, &[&session_id], &persona)?;
+            let factory = factory()?;
+            if !v.hosted || v.node_id != DEFAULT_NODE_ID {
+                return Err(acp_sessions::conflict(
+                    "acp_local_host_required",
+                    "ACP requires a hosted session on this Hub",
+                ));
+            }
+            // The transport contract has no context-window control.
+            if v.context_window.is_some() {
+                return Err(acp_sessions::conflict(
+                    "acp_context_window_unsupported",
+                    "ACP cannot apply a context window override",
+                ));
+            }
+            acp_sessions::sandbox_for(&v.permission)?;
+            let socket = acp_wire_socket(state)?;
             external_rebind::reject_pending_handback(&*store, &persona)?;
             validate_catalog_role(&*store, &v.role)?;
             check_slug_free(&*store, &session_id)?;
@@ -160,7 +160,7 @@ pub(crate) fn spin_up_acp_http(
             // Publish the ACP intent before launch so all readers keep this persona off native
             // transports, including if the Hub exits before publishing its new route.
             persist_hosted_session(&*store, &record, by)?;
-            (assignments, agent, record)
+            (assignments, agent, record, factory, socket)
         };
         let activation = acp_sessions::activate(
             factory.as_ref(),
@@ -533,6 +533,7 @@ fn reload_acp_record<S: StateStore>(
     store: &S,
     selected: &HostedSessionRecord,
 ) -> Result<HostedSessionRecord, LifecycleError> {
+    ensure_known_hosted_protocol(store, &[&selected.session_id], &selected.persona)?;
     get_hosted_session_record(store, &selected.session_id)?
         .filter(|record| {
             record.hosted
@@ -562,19 +563,25 @@ fn resume_acp_fenced(
     mode: fl_core::vendor_adapter::InteractiveResumeMode,
 ) -> Result<RestartResponse, LifecycleError> {
     use crate::acp_sessions::{self, AcpActivation};
-    let store = state.open_store()?;
-    let assignments = protect_hosted_launch(&store)?;
-    let mut record = reload_acp_record(&*store, selected)?;
-    if !matches!(record.status.as_str(), STATUS_RUNNING | STATUS_STOPPED) {
-        return Err(acp_sessions::conflict(
-            "acp_restart_unavailable",
-            "This ACP session is decommissioning or decommissioned",
-        ));
-    }
-    state.preflight_acp_queue_idle(&record.session_id)?;
-    external_rebind::reject_pending_handback(&*store, &record.persona)?;
-    let agent = ensure_acp_assignment(&*store, &record);
-    drop(store);
+    let (assignments, mut record, agent) = {
+        let record_lock = state.acp_record_mutation_lock(&selected.session_id);
+        let _record_guard = record_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let store = state.open_store()?;
+        let assignments = protect_hosted_launch(&store)?;
+        let record = reload_acp_record(&*store, selected)?;
+        if !matches!(record.status.as_str(), STATUS_RUNNING | STATUS_STOPPED) {
+            return Err(acp_sessions::conflict(
+                "acp_restart_unavailable",
+                "This ACP session is decommissioning or decommissioned",
+            ));
+        }
+        state.preflight_acp_queue_idle(&record.session_id)?;
+        external_rebind::reject_pending_handback(&*store, &record.persona)?;
+        let agent = ensure_acp_assignment(&*store, &record);
+        (assignments, record, agent)
+    };
     let inputs = (|| {
         acp_sessions::check_opt_in(
             record.session_protocol,
@@ -681,6 +688,14 @@ pub(super) fn reconcile_exited_acp_drivers(
     use crate::acp_sessions::{EXIT_OBSERVATION_TIMEOUT, record_matches_driver};
 
     for (id, driver) in state.active_acp_drivers() {
+        let candidate = {
+            let store = state.try_open_lifecycle_store()?;
+            let record = get_hosted_session_record(&*store, &id)?;
+            record.filter(|record| record.status == STATUS_RUNNING)
+        };
+        let Some(candidate) = candidate else {
+            continue;
+        };
         let binding = driver.binding();
         if !matches!(
             driver.observe(&binding, EXIT_OBSERVATION_TIMEOUT),
@@ -688,14 +703,6 @@ pub(super) fn reconcile_exited_acp_drivers(
         ) {
             continue;
         }
-
-        let candidate = {
-            let store = state.try_open_lifecycle_store()?;
-            get_hosted_session_record(&*store, &id)?
-        };
-        let Some(candidate) = candidate.filter(|record| record.status == STATUS_RUNNING) else {
-            continue;
-        };
 
         with_background_lifecycle_fence(env, &candidate, "ACP exit reconciliation", |_| {
             let (removed, _assignments) = {
