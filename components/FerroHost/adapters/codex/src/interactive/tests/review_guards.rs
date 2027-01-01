@@ -77,6 +77,92 @@ fn transcript_withholds_entries_when_a_protocol_violation_fences_the_state() {
 }
 
 #[test]
+fn observe_wire_protocol_error_withholds_transcript() {
+    assert_rpc_wire_protocol_error_withholds_transcript("thread/read");
+}
+
+#[test]
+fn delivery_wire_protocol_error_withholds_transcript() {
+    assert_rpc_wire_protocol_error_withholds_transcript("turn/start");
+}
+
+fn assert_rpc_wire_protocol_error_withholds_transcript(method: &'static str) {
+    let (tmp, factory, listener) = fixture();
+    let cwd = tmp.path().to_owned();
+    let (published, await_publication) = mpsc::sync_channel(1);
+    let server = serve(Box::new(listener), move |c| {
+        boot(c, &cwd);
+        assistant_item(c);
+        published.send(()).unwrap();
+        if method == "turn/start" {
+            read_thread(c, &cwd, "idle");
+            turns(c, false, json!([exact_turn("one", "completed")]));
+        }
+        let request = rpc(c, method);
+        c.send_text(&json!({"id":request["id"],"result":{},"method":"invalidReply"}).to_string());
+        assert!(c.read_client_frame().is_none());
+    });
+
+    let session = factory.launch(&launch_request(&tmp), TEST_WAIT).unwrap();
+    await_publication.recv_timeout(TEST_WAIT).unwrap();
+    let snapshot = session.transcript_snapshot();
+    assert_eq!(snapshot.entries[0].content, "retained public reply");
+    let binding = session.binding();
+    if method == "turn/start" {
+        let request = TurnRequest::new(&binding, "malformed-turn-reply").unwrap();
+        assert!(matches!(
+            session.deliver(request, "prompt", TEST_WAIT),
+            TurnDeliveryOutcome::OutcomeUnknown { .. }
+        ));
+    } else {
+        assert!(session.observe(&binding, TEST_WAIT).is_err());
+    }
+    assert_unavailable(session.as_ref(), "protocol_integrity_fenced");
+    server.join().unwrap();
+}
+
+#[test]
+fn buffered_wire_protocol_error_withholds_transcript() {
+    let (tmp, factory, listener) = fixture();
+    let cwd = tmp.path().to_owned();
+    let (published, await_publication) = mpsc::sync_channel(1);
+    let (flush, await_flush) = mpsc::sync_channel(1);
+    let (buffered, await_buffered) = mpsc::sync_channel(1);
+    let server = serve(Box::new(listener), move |c| {
+        boot(c, &cwd);
+        assistant_item(c);
+        published.send(()).unwrap();
+        await_flush.recv_timeout(TEST_WAIT).unwrap();
+        c.send_text_batch(&[r#"{"method":"marker","params":{}}"#, "not-json"]);
+        buffered.send(()).unwrap();
+        assert!(c.read_client_frame().is_none());
+    });
+
+    let request = launch_request(&tmp);
+    let permissions = interactive_permissions(request.posture, request.sandbox).unwrap();
+    let session = factory
+        .open(&request.binding, &request.cwd, permissions, None, TEST_WAIT)
+        .unwrap();
+    await_publication.recv_timeout(TEST_WAIT).unwrap();
+    assert_eq!(
+        session.transcript_snapshot().entries[0].content,
+        "retained public reply"
+    );
+    flush.send(()).unwrap();
+    await_buffered.recv_timeout(TEST_WAIT).unwrap();
+    {
+        let mut state = session.state.lock().unwrap();
+        let deadline = Instant::now() + TEST_WAIT;
+        // Consume the first event so the malformed frame from the same write stays buffered.
+        state.conn.next_event(deadline).unwrap();
+        assert!(!state.flush_buffered_events(&session.binding(), deadline));
+        assert!(!state.conn.is_open());
+    }
+    assert_unavailable(&session, "protocol_integrity_fenced");
+    server.join().unwrap();
+}
+
+#[test]
 fn passive_search_and_generation_items_preserve_readiness_and_transcript() {
     let (tmp, factory, listener) = fixture();
     let cwd = tmp.path().to_owned();

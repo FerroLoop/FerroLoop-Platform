@@ -440,10 +440,7 @@ impl CodexInteractiveSession {
         let mut state = self.state.try_lock().ok()?;
         if !state.fenced {
             let result = state.conn.poll_available(Instant::now() + SNAPSHOT_SLICE);
-            if matches!(result, Err(InteractiveReadError::Protocol(_))) {
-                state.fenced = true;
-                state.change();
-            }
+            state.fence_on_protocol_error(&result);
             state.drain_events(&self.binding);
         }
         Some(state)
@@ -498,6 +495,7 @@ impl CodexInteractiveSession {
             let result = state
                 .conn
                 .wait_reply(id, deadline.min(Instant::now() + READ_SLICE));
+            state.fence_on_protocol_error(&result);
             if !matches!(result, Err(InteractiveReadError::Timeout)) {
                 state.finish_transient_request(id);
                 state.drain_events(&self.binding);
@@ -587,6 +585,7 @@ impl CodexInteractiveSession {
             let reply = state
                 .conn
                 .wait_reply(id, deadline.min(Instant::now() + READ_SLICE));
+            state.fence_on_protocol_error(&reply);
             state.drain_events(&self.binding);
             let attempt = match reply {
                 Ok(RpcReply::Success(response))

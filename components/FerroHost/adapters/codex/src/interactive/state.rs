@@ -260,14 +260,22 @@ impl SessionState {
         }
     }
 
+    pub(super) fn fence_on_protocol_error<T>(&mut self, result: &Result<T, InteractiveReadError>) {
+        if !self.fenced && matches!(result, Err(InteractiveReadError::Protocol(_))) {
+            self.fenced = true;
+            self.change();
+        }
+    }
+
     pub(super) fn flush_buffered_events(
         &mut self,
         binding: &AdapterIdentityBinding,
         deadline: Instant,
     ) -> bool {
-        let complete = self.conn.flush_buffered(write_deadline(deadline)) == Ok(true);
+        let result = self.conn.flush_buffered(write_deadline(deadline));
+        self.fence_on_protocol_error(&result);
         self.drain_events(binding);
-        complete && self.conn.is_open()
+        result == Ok(true) && self.conn.is_open()
     }
 
     pub(super) fn drain_events(&mut self, binding: &AdapterIdentityBinding) {
