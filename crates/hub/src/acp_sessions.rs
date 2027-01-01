@@ -198,6 +198,12 @@ pub(crate) enum EnsureAnnounced {
     DriverUnavailable,
 }
 
+pub(crate) enum BeginAcpInterrupt {
+    Acquired(Box<AcpInterruptGuard>),
+    AlreadyInProgress,
+    Unavailable,
+}
+
 /// RAII guard bracketing an active `driver.interrupt(...)` call on a live ACP driver.
 ///
 /// While active (`interrupt_in_progress > 0`), concurrent permission claims, announcements, and
@@ -1046,29 +1052,35 @@ impl HubState {
         false
     }
 
-    /// Begin an interrupt boundary for the exact live, non-closing driver without holding
-    /// `acp_sessions.drivers` across the blocking `driver.interrupt(...)` call.
+    /// Begin a single-flight interrupt boundary for the exact live, non-closing driver
+    /// without holding `acp_sessions.drivers` across the blocking `driver.interrupt_target(...)`
+    /// call.
     pub(crate) fn begin_acp_interrupt(
         &self,
         session_id: &str,
         driver: &Arc<dyn InteractiveSessionDriver>,
-    ) -> Option<AcpInterruptGuard> {
+    ) -> BeginAcpInterrupt {
         let mut drivers = self
             .acp_sessions
             .drivers
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let entry = drivers.get_mut(session_id)?;
+        let Some(entry) = drivers.get_mut(session_id) else {
+            return BeginAcpInterrupt::Unavailable;
+        };
         if entry.closing || !Arc::ptr_eq(&entry.driver, driver) {
-            return None;
+            return BeginAcpInterrupt::Unavailable;
+        }
+        if entry.interrupt_in_progress > 0 {
+            return BeginAcpInterrupt::AlreadyInProgress;
         }
         entry.interrupt_in_progress += 1;
-        Some(AcpInterruptGuard {
+        BeginAcpInterrupt::Acquired(Box::new(AcpInterruptGuard {
             state: self.clone(),
             session_id: session_id.to_string(),
             driver: Arc::clone(driver),
             finished: false,
-        })
+        }))
     }
 
     /// Snapshot the current monotonic permission state epoch for the exact live, non-closing

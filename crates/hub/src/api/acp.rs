@@ -372,6 +372,15 @@ pub(super) fn interrupt(
     reason: Option<String>,
     by: &str,
 ) -> HttpResponse {
+    enum InterruptAttempt {
+        Dispatched {
+            outcome: TurnDeliveryOutcome,
+            guard: Box<crate::acp_sessions::AcpInterruptGuard>,
+        },
+        NoActiveTurn,
+        AlreadyInProgress,
+    }
+
     let id = &record.session_id;
     let Some(driver) = active_driver(state, record) else {
         return unavailable(id);
@@ -379,27 +388,71 @@ pub(super) fn interrupt(
     if !driver.operation_support().interrupt.is_supported() {
         return legacy_control_refused("interrupt");
     }
-    let Some(turn_id) = driver.active_turn_id() else {
+    let binding = driver.binding();
+    let Some(target) = driver.active_interrupt_target() else {
         return HttpResponse::json(
             409,
             json!({"error": "No active ACP turn", "code": "no_active_turn"}),
         );
     };
-    let binding = driver.binding();
-    let Some((outcome, interrupt_guard)) =
-        with_owned_live_driver(state, id, &driver, |_, active, _| {
-            if *active != binding {
-                return None;
+    if !target.is_valid() {
+        return HttpResponse::json(
+            409,
+            json!({"error": "No active ACP turn", "code": "no_active_turn"}),
+        );
+    }
+    let Some(attempt) = with_owned_live_driver(state, id, &driver, |owned_record, active, _| {
+        if *active != binding || owned_record.acp_generation != Some(binding.generation) {
+            return None;
+        }
+        if let Some(req_id) = target.request_id()
+            && !state.acp_sending_head_matches(id, &binding, req_id)
+        {
+            return Some(InterruptAttempt::NoActiveTurn);
+        }
+        let interrupt_guard = match state.begin_acp_interrupt(id, &driver) {
+            crate::acp_sessions::BeginAcpInterrupt::Acquired(guard) => guard,
+            crate::acp_sessions::BeginAcpInterrupt::AlreadyInProgress => {
+                return Some(InterruptAttempt::AlreadyInProgress);
             }
-            let interrupt_guard = state.begin_acp_interrupt(id, &driver)?;
-            let outcome = driver.interrupt(&binding, &turn_id, Duration::from_secs(5));
-            Some((outcome, interrupt_guard))
+            crate::acp_sessions::BeginAcpInterrupt::Unavailable => return None,
+        };
+        if let Some(req_id) = target.request_id()
+            && !state.acp_sending_head_matches(id, &binding, req_id)
+        {
+            interrupt_guard.finish_rejected();
+            return Some(InterruptAttempt::NoActiveTurn);
+        }
+        let outcome = driver.interrupt_target(&binding, &target, Duration::from_secs(5));
+        Some(InterruptAttempt::Dispatched {
+            outcome,
+            guard: interrupt_guard,
         })
-    else {
+    }) else {
         return unavailable(id);
     };
+    let (outcome, interrupt_guard) = match attempt {
+        InterruptAttempt::Dispatched { outcome, guard } => (outcome, guard),
+        InterruptAttempt::NoActiveTurn => {
+            return HttpResponse::json(
+                409,
+                json!({"error": "No active ACP turn", "code": "no_active_turn"}),
+            );
+        }
+        InterruptAttempt::AlreadyInProgress => {
+            return HttpResponse::json(
+                409,
+                json!({
+                    "error": "ACP interrupt is already in progress",
+                    "code": "interrupt_rejected",
+                }),
+            );
+        }
+    };
     match outcome {
-        TurnDeliveryOutcome::Accepted { .. } => {
+        TurnDeliveryOutcome::Accepted {
+            turn_id: confirmed_turn_id,
+        } => {
             interrupt_guard.finish_invalidating();
             let _ = state.sync_acp_driver_events(id, &driver);
             let data = json!({
@@ -407,7 +460,7 @@ pub(super) fn interrupt(
                 "interrupted": true,
                 "vendor": record.vendor,
                 "method": "acp",
-                "turn_id": turn_id,
+                "turn_id": confirmed_turn_id,
             });
             let mut event = data.clone();
             event["persona"] = json!(record.persona);
@@ -1732,10 +1785,15 @@ mod tests {
         set_model_gate: std::sync::Mutex<Option<SyncGate>>,
         set_mode_gate: std::sync::Mutex<Option<SyncGate>>,
         active_turn: std::sync::Mutex<Option<String>>,
+        active_interrupt_target_override:
+            std::sync::Mutex<Option<fl_core::vendor_adapter::ActiveInterruptTarget>>,
         interrupt_clears_permissions: std::sync::atomic::AtomicBool,
         interrupt_outcome_override:
             std::sync::Mutex<Option<fl_core::vendor_adapter::TurnDeliveryOutcome>>,
         interrupt_gate: std::sync::Mutex<Option<SyncGate>>,
+        interrupt_calls: std::sync::atomic::AtomicUsize,
+        last_interrupt_target:
+            std::sync::Mutex<Option<fl_core::vendor_adapter::ActiveInterruptTarget>>,
         respond_outcome_override:
             std::sync::Mutex<Option<fl_core::vendor_adapter::TurnDeliveryOutcome>>,
         respond_disposition_override:
@@ -1878,9 +1936,12 @@ mod tests {
                 set_model_gate: std::sync::Mutex::new(None),
                 set_mode_gate: std::sync::Mutex::new(None),
                 active_turn: std::sync::Mutex::new(None),
+                active_interrupt_target_override: std::sync::Mutex::new(None),
                 interrupt_clears_permissions: std::sync::atomic::AtomicBool::new(false),
                 interrupt_outcome_override: std::sync::Mutex::new(None),
                 interrupt_gate: std::sync::Mutex::new(None),
+                interrupt_calls: std::sync::atomic::AtomicUsize::new(0),
+                last_interrupt_target: std::sync::Mutex::new(None),
                 respond_outcome_override: std::sync::Mutex::new(None),
                 respond_disposition_override: std::sync::Mutex::new(None),
                 respond_gate: std::sync::Mutex::new(None),
@@ -1999,13 +2060,13 @@ mod tests {
         }
     }
 
-    impl fl_core::vendor_adapter::TurnInterrupt for InteractiveControlDriver {
-        fn interrupt(
+    impl InteractiveControlDriver {
+        fn execute_interrupt(
             &self,
-            _: &fl_core::vendor_adapter::AdapterIdentityBinding,
-            turn_id: &str,
-            _: std::time::Duration,
+            default_turn_id: Option<String>,
         ) -> fl_core::vendor_adapter::TurnDeliveryOutcome {
+            self.interrupt_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self
                 .interrupt_clears_permissions
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -2021,8 +2082,35 @@ mod tests {
                 return outcome;
             }
             fl_core::vendor_adapter::TurnDeliveryOutcome::Accepted {
-                turn_id: Some(turn_id.to_string()),
+                turn_id: default_turn_id,
             }
+        }
+    }
+
+    impl fl_core::vendor_adapter::TurnInterrupt for InteractiveControlDriver {
+        fn interrupt(
+            &self,
+            _: &fl_core::vendor_adapter::AdapterIdentityBinding,
+            turn_id: &str,
+            _: std::time::Duration,
+        ) -> fl_core::vendor_adapter::TurnDeliveryOutcome {
+            *self.last_interrupt_target.lock().unwrap() = Some(
+                fl_core::vendor_adapter::ActiveInterruptTarget::VendorTurnId {
+                    turn_id: turn_id.to_string(),
+                    request_id: None,
+                },
+            );
+            self.execute_interrupt(Some(turn_id.to_string()))
+        }
+
+        fn interrupt_target(
+            &self,
+            _: &fl_core::vendor_adapter::AdapterIdentityBinding,
+            target: &fl_core::vendor_adapter::ActiveInterruptTarget,
+            _: std::time::Duration,
+        ) -> fl_core::vendor_adapter::TurnDeliveryOutcome {
+            *self.last_interrupt_target.lock().unwrap() = Some(target.clone());
+            self.execute_interrupt(target.vendor_turn_id().map(str::to_owned))
         }
     }
 
@@ -2132,6 +2220,25 @@ mod tests {
 
         fn active_turn_id(&self) -> Option<String> {
             self.active_turn.lock().unwrap().clone()
+        }
+
+        fn active_interrupt_target(
+            &self,
+        ) -> Option<fl_core::vendor_adapter::ActiveInterruptTarget> {
+            if let Some(target) = self
+                .active_interrupt_target_override
+                .lock()
+                .unwrap()
+                .clone()
+            {
+                return Some(target);
+            }
+            self.active_turn_id().map(|turn_id| {
+                fl_core::vendor_adapter::ActiveInterruptTarget::VendorTurnId {
+                    turn_id,
+                    request_id: None,
+                }
+            })
         }
 
         fn config(&self) -> fl_core::vendor_adapter::InteractiveSessionConfig {
@@ -9124,5 +9231,543 @@ mod tests {
                 "remove_driver={remove_driver}: stale driver must broadcast ZERO acp.config_updated: {config_frames:?}"
             );
         }
+    }
+
+    fn test_acp_prompt_input(vendor: &str, body: &str) -> DirectPromptInput {
+        DirectPromptInput {
+            queue_target: None,
+            claude_terminal: false,
+            claude_binding: None,
+            intended_vendor: Some(vendor.into()),
+            intended_codex_thread_id: None,
+            codex_registration: None,
+            persona: Some("acp-test".into()),
+            prompt: body.into(),
+            effective_body: body.into(),
+            by: "owner".into(),
+            attachments: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_ttft_in_flight_request_id_interrupt_returns_null_turn_id_and_broadcasts_null() {
+        use fl_core::vendor_adapter::ActiveInterruptTarget;
+
+        let (home, state, factory) = interactive_fixture(false, false);
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let id = format!("{}:acp-test", factory.vendor_id());
+        let driver = factory.latest_driver();
+        let binding = driver.binding();
+
+        let (item, _) = state
+            .enqueue_acp_prompt(
+                &id,
+                &binding,
+                test_acp_prompt_input(factory.vendor_id(), "pre-ttft prompt"),
+                None,
+            )
+            .ok()
+            .flatten()
+            .expect("prompt admitted");
+        let req_id = item.acp_request_id.clone().expect("acp_request_id");
+        {
+            let mut queues = state.prompt_queues.lock().unwrap();
+            queues.queues.get_mut(&id).unwrap()[0].delivery_state = QueuedDeliveryState::Sending;
+        }
+        let target = ActiveInterruptTarget::InFlightRequestId(req_id.clone());
+        *driver.active_interrupt_target_override.lock().unwrap() = Some(target.clone());
+        assert!(driver.active_turn_id().is_none());
+
+        let mut ws = state.subscribe();
+        let body = check(
+            request(&state, "POST", &format!("{SESSIONS}/{id}/interrupt"), None),
+            200,
+        );
+        assert_eq!(body["session_id"], id);
+        assert_eq!(body["interrupted"], true);
+        assert_eq!(body["method"], "acp");
+        assert!(
+            body["turn_id"].is_null(),
+            "pre-TTFT interrupt must return turn_id: null (never invent a vendor turn_id): {body:?}"
+        );
+        assert_eq!(
+            driver
+                .interrupt_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            *driver.last_interrupt_target.lock().unwrap(),
+            Some(target)
+        );
+
+        let interrupted_frames: Vec<_> = std::iter::from_fn(|| ws.try_recv().ok())
+            .filter(|f| f.channel == "sessions" && f.event == "session.interrupted")
+            .collect();
+        assert_eq!(interrupted_frames.len(), 1, "{interrupted_frames:?}");
+        assert_eq!(interrupted_frames[0].data["interrupted"], true);
+        assert!(
+            interrupted_frames[0].data["turn_id"].is_null(),
+            "WS session.interrupted must carry turn_id: null for pre-TTFT cancel: {:?}",
+            interrupted_frames[0].data
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_ttft_in_flight_request_id_interrupt_propagates_refined_vendor_turn_id() {
+        use fl_core::vendor_adapter::{ActiveInterruptTarget, TurnDeliveryOutcome};
+
+        let (home, state, factory) = interactive_fixture(false, false);
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let id = format!("{}:acp-test", factory.vendor_id());
+        let driver = factory.latest_driver();
+        let binding = driver.binding();
+
+        let (item, _) = state
+            .enqueue_acp_prompt(
+                &id,
+                &binding,
+                test_acp_prompt_input(factory.vendor_id(), "refined turn prompt"),
+                None,
+            )
+            .ok()
+            .flatten()
+            .expect("prompt admitted");
+        let req_id = item.acp_request_id.clone().expect("acp_request_id");
+        {
+            let mut queues = state.prompt_queues.lock().unwrap();
+            queues.queues.get_mut(&id).unwrap()[0].delivery_state = QueuedDeliveryState::Sending;
+        }
+        *driver.active_interrupt_target_override.lock().unwrap() =
+            Some(ActiveInterruptTarget::InFlightRequestId(req_id.clone()));
+        *driver.interrupt_outcome_override.lock().unwrap() = Some(TurnDeliveryOutcome::Accepted {
+            turn_id: Some("msg-refined".into()),
+        });
+
+        let mut ws = state.subscribe();
+        let body = check(
+            request(&state, "POST", &format!("{SESSIONS}/{id}/interrupt"), None),
+            200,
+        );
+        assert_eq!(body["interrupted"], true);
+        assert_eq!(body["turn_id"], "msg-refined");
+        assert_ne!(body["turn_id"], req_id);
+
+        let interrupted_frames: Vec<_> = std::iter::from_fn(|| ws.try_recv().ok())
+            .filter(|f| f.channel == "sessions" && f.event == "session.interrupted")
+            .collect();
+        assert_eq!(interrupted_frames.len(), 1, "{interrupted_frames:?}");
+        assert_eq!(interrupted_frames[0].data["turn_id"], "msg-refined");
+    }
+
+    #[tokio::test]
+    async fn pre_ttft_interrupt_rejects_mismatched_or_non_sending_queue_head_without_calling_driver()
+    {
+        use fl_core::vendor_adapter::ActiveInterruptTarget;
+
+        let (home, state, factory) = interactive_fixture(false, false);
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let id = format!("{}:acp-test", factory.vendor_id());
+        let driver = factory.latest_driver();
+        let binding = driver.binding();
+        let interrupt_path = format!("{SESSIONS}/{id}/interrupt");
+
+        let mut ws = state.subscribe();
+        let assert_refused_no_driver_call =
+            |label: &str, ws: &mut tokio::sync::broadcast::Receiver<crate::HubWsFrame>| {
+                let body = check(request(&state, "POST", &interrupt_path, None), 409);
+                assert_eq!(body["code"], "no_active_turn", "{label}: {body:?}");
+                assert_eq!(
+                    driver
+                        .interrupt_calls
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "{label}: driver.interrupt_target must not be called"
+                );
+                let interrupted_frames: Vec<_> = std::iter::from_fn(|| ws.try_recv().ok())
+                    .filter(|f| f.event == "session.interrupted")
+                    .collect();
+                assert!(
+                    interrupted_frames.is_empty(),
+                    "{label}: must broadcast ZERO session.interrupted events: {interrupted_frames:?}"
+                );
+            };
+
+        // 0. Invalid target identity is rejected before touching the driver.
+        *driver.active_interrupt_target_override.lock().unwrap() =
+            Some(ActiveInterruptTarget::InFlightRequestId("   ".into()));
+        assert_refused_no_driver_call("invalid_target", &mut ws);
+
+        // 1a. Empty queue -> 409 no_active_turn.
+        *driver.active_interrupt_target_override.lock().unwrap() =
+            Some(ActiveInterruptTarget::InFlightRequestId("req-missing".into()));
+        assert_refused_no_driver_call("empty_queue", &mut ws);
+
+        // Enqueue head item.
+        let (head_item, _) = state
+            .enqueue_acp_prompt(
+                &id,
+                &binding,
+                test_acp_prompt_input(factory.vendor_id(), "head prompt"),
+                None,
+            )
+            .ok()
+            .flatten()
+            .expect("head prompt admitted");
+        let head_req_id = head_item.acp_request_id.clone().expect("head req_id");
+        assert_ne!(head_item.id, head_req_id);
+
+        // 1b. Pending head with matching acp_request_id -> 409 no_active_turn.
+        *driver.active_interrupt_target_override.lock().unwrap() =
+            Some(ActiveInterruptTarget::InFlightRequestId(head_req_id.clone()));
+        assert_refused_no_driver_call("pending_head", &mut ws);
+
+        // 1c. Unconfirmed head with matching acp_request_id -> 409 no_active_turn.
+        {
+            let mut queues = state.prompt_queues.lock().unwrap();
+            queues.queues.get_mut(&id).unwrap()[0].delivery_state =
+                QueuedDeliveryState::Unconfirmed;
+        }
+        assert_refused_no_driver_call("unconfirmed_head", &mut ws);
+
+        // 2. Row item.id equals expected_request_id while item.acp_request_id differs -> 409.
+        {
+            let mut queues = state.prompt_queues.lock().unwrap();
+            queues.queues.get_mut(&id).unwrap()[0].delivery_state = QueuedDeliveryState::Sending;
+        }
+        *driver.active_interrupt_target_override.lock().unwrap() =
+            Some(ActiveInterruptTarget::InFlightRequestId(head_item.id.clone()));
+        assert_refused_no_driver_call("row_id_instead_of_acp_request_id", &mut ws);
+
+        // Also prove VendorTurnId with mismatched request_id fails closed via acp_sending_head_matches.
+        *driver.active_interrupt_target_override.lock().unwrap() =
+            Some(ActiveInterruptTarget::VendorTurnId {
+                turn_id: "msg-1".into(),
+                request_id: Some("req-mismatch".into()),
+            });
+        assert_refused_no_driver_call("vendor_turn_id_request_mismatch", &mut ws);
+
+        // 3. Binding generation mismatch on the Sending head -> 409 no_active_turn.
+        let mut wrong_gen_binding = binding.clone();
+        wrong_gen_binding.generation = binding.generation + 1;
+        {
+            let mut queues = state.prompt_queues.lock().unwrap();
+            queues.queues.get_mut(&id).unwrap()[0].acp_binding =
+                crate::acp_queue::AcpQueueBinding::capture_for_test(&wrong_gen_binding);
+        }
+        *driver.active_interrupt_target_override.lock().unwrap() =
+            Some(ActiveInterruptTarget::InFlightRequestId(head_req_id.clone()));
+        assert_refused_no_driver_call("generation_mismatch", &mut ws);
+
+        // Restore exact binding on head item, enqueue a second item in the same conversation,
+        // and verify targeting the SECOND item fails closed while head is a different item.
+        {
+            let mut queues = state.prompt_queues.lock().unwrap();
+            queues.queues.get_mut(&id).unwrap()[0].acp_binding =
+                crate::acp_queue::AcpQueueBinding::capture_for_test(&binding);
+        }
+        let (second_item, _) = state
+            .enqueue_acp_prompt(
+                &id,
+                &binding,
+                test_acp_prompt_input(factory.vendor_id(), "second prompt"),
+                None,
+            )
+            .ok()
+            .flatten()
+            .expect("second prompt admitted");
+        let second_req_id = second_item.acp_request_id.clone().expect("second req_id");
+        {
+            let mut queues = state.prompt_queues.lock().unwrap();
+            queues.queues.get_mut(&id).unwrap()[1].delivery_state = QueuedDeliveryState::Sending;
+        }
+        *driver.active_interrupt_target_override.lock().unwrap() =
+            Some(ActiveInterruptTarget::InFlightRequestId(second_req_id));
+        assert_refused_no_driver_call("second_item_not_conversation_head", &mut ws);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hub_interrupt_enforces_single_flight_exclusion_while_in_progress() {
+        use fl_core::vendor_adapter::ActiveInterruptTarget;
+
+        let (home, state, factory) = interactive_fixture(false, false);
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let id = format!("{}:acp-test", factory.vendor_id());
+        let driver = factory.latest_driver();
+        let binding = driver.binding();
+
+        let (item, _) = state
+            .enqueue_acp_prompt(
+                &id,
+                &binding,
+                test_acp_prompt_input(factory.vendor_id(), "single-flight prompt"),
+                None,
+            )
+            .ok()
+            .flatten()
+            .expect("prompt admitted");
+        let req_id = item.acp_request_id.clone().expect("acp_request_id");
+        {
+            let mut queues = state.prompt_queues.lock().unwrap();
+            queues.queues.get_mut(&id).unwrap()[0].delivery_state = QueuedDeliveryState::Sending;
+        }
+        *driver.active_interrupt_target_override.lock().unwrap() =
+            Some(ActiveInterruptTarget::InFlightRequestId(req_id));
+
+        let interrupt_path = format!("{SESSIONS}/{id}/interrupt");
+        let mut ws = state.subscribe();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *driver.interrupt_gate.lock().unwrap() = Some((entered_tx, release_rx));
+
+        let first_state = state.clone();
+        let first_path = interrupt_path.clone();
+        let first_thread =
+            std::thread::spawn(move || request(&first_state, "POST", &first_path, None));
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("first POST /interrupt should pause inside driver.interrupt_target");
+
+        // Second concurrent Stop MUST fail immediately with 409 interrupt_rejected and never reach driver.
+        let duplicate = check(request(&state, "POST", &interrupt_path, None), 409);
+        assert_eq!(duplicate["code"], "interrupt_rejected");
+        assert_eq!(duplicate["error"], "ACP interrupt is already in progress");
+        assert_eq!(
+            driver
+                .interrupt_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "duplicate concurrent POST /interrupt must not invoke driver.interrupt_target twice"
+        );
+
+        release_tx.send(()).unwrap();
+        let first_body = check(first_thread.join().unwrap(), 200);
+        assert_eq!(first_body["interrupted"], true);
+        assert!(first_body["turn_id"].is_null());
+        assert_eq!(
+            driver
+                .interrupt_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        let interrupted_frames: Vec<_> = std::iter::from_fn(|| ws.try_recv().ok())
+            .filter(|f| f.channel == "sessions" && f.event == "session.interrupted")
+            .collect();
+        assert_eq!(interrupted_frames.len(), 1, "{interrupted_frames:?}");
+        assert!(interrupted_frames[0].data["turn_id"].is_null());
+    }
+
+    #[tokio::test]
+    async fn rejected_zero_byte_pre_ttft_interrupt_preserves_pending_permission_and_emits_no_events()
+    {
+        use crate::ws::{
+            ACP_EVENT_PERMISSION_REQUESTED as REQ, ACP_EVENT_PERMISSION_RESOLVED as RES,
+        };
+        use fl_core::vendor_adapter::{ActiveInterruptTarget, TurnDeliveryOutcome};
+
+        let (home, state, factory) = interactive_fixture(true, false);
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let id = format!("{}:acp-test", factory.vendor_id());
+        let driver = factory.latest_driver();
+        let binding = driver.binding();
+
+        let perms_path = format!("{SESSIONS}/{id}/permissions");
+        let mut ws = state.subscribe();
+        let initial_perms = check(request(&state, "GET", &perms_path, None), 200);
+        assert_eq!(initial_perms["permissions"].as_array().unwrap().len(), 1);
+        assert_eq!(ws.try_recv().unwrap().event, REQ);
+
+        let (item, _) = state
+            .enqueue_acp_prompt(
+                &id,
+                &binding,
+                test_acp_prompt_input(factory.vendor_id(), "tool-first prompt"),
+                None,
+            )
+            .ok()
+            .flatten()
+            .expect("prompt admitted");
+        let req_id = item.acp_request_id.clone().expect("acp_request_id");
+        {
+            let mut queues = state.prompt_queues.lock().unwrap();
+            queues.queues.get_mut(&id).unwrap()[0].delivery_state = QueuedDeliveryState::Sending;
+        }
+        *driver.active_interrupt_target_override.lock().unwrap() =
+            Some(ActiveInterruptTarget::InFlightRequestId(req_id));
+        driver
+            .interrupt_clears_permissions
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        *driver.interrupt_outcome_override.lock().unwrap() = Some(TurnDeliveryOutcome::Rejected {
+            reason: "zero-byte cancel write failed".into(),
+        });
+
+        let body = check(
+            request(&state, "POST", &format!("{SESSIONS}/{id}/interrupt"), None),
+            409,
+        );
+        assert_eq!(body["code"], "interrupt_rejected");
+        assert_eq!(body["error"], "zero-byte cancel write failed");
+
+        let frames: Vec<_> = std::iter::from_fn(|| ws.try_recv().ok()).collect();
+        assert!(
+            !frames.iter().any(|f| f.event == "session.interrupted"),
+            "rejected zero-byte interrupt must not emit session.interrupted: {frames:?}"
+        );
+        assert!(
+            !frames.iter().any(|f| f.event == RES),
+            "rejected zero-byte interrupt must not emit acp.permission_resolved: {frames:?}"
+        );
+
+        let after_perms = check(request(&state, "GET", &perms_path, None), 200);
+        let perms = after_perms["permissions"].as_array().unwrap();
+        assert_eq!(perms.len(), 1, "permission must remain live: {after_perms:?}");
+        assert_eq!(perms[0]["request"]["request_id"], "perm-init-1");
+    }
+
+    #[tokio::test]
+    async fn in_flight_request_id_and_rejected_interrupt_preserve_durable_uncertain_permission_fences()
+    {
+        use fl_core::vendor_adapter::{ActiveInterruptTarget, TurnDeliveryOutcome};
+
+        let (home, state, factory) = interactive_fixture(false, false);
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let id = format!("{}:acp-test", factory.vendor_id());
+        let driver = factory.latest_driver();
+        let binding = driver.binding();
+
+        let fence_key = lifecycle::AcpPermissionFenceKey {
+            hosted_session_id: id.clone(),
+            vendor_session_id: binding.vendor_session_id.clone().unwrap(),
+            agent_id: binding.agent_id.clone(),
+            generation: binding.generation,
+            turn_id: "turn-prior".into(),
+            permission_id: "perm-preserved".into(),
+            attempt_id: "att-preserved".into(),
+        };
+        let latched = {
+            let store = state.open_store().unwrap();
+            let auth = RegistryAuthorityGuard::acquire(&store, false).unwrap();
+            drop(store);
+            let dyn_driver: Arc<dyn InteractiveSessionDriver> = driver.clone();
+            state
+                .latch_acp_uncertain_permission_fence(
+                    &auth,
+                    &id,
+                    &dyn_driver,
+                    fence_key,
+                    "allow_once",
+                    "must-survive-interrupt",
+                    "owner",
+                )
+                .unwrap()
+        };
+
+        let (item, _) = state
+            .enqueue_acp_prompt(
+                &id,
+                &binding,
+                test_acp_prompt_input(factory.vendor_id(), "prompt with pre-existing fence"),
+                None,
+            )
+            .ok()
+            .flatten()
+            .expect("prompt admitted");
+        let req_id = item.acp_request_id.clone().expect("acp_request_id");
+        {
+            let mut queues = state.prompt_queues.lock().unwrap();
+            queues.queues.get_mut(&id).unwrap()[0].delivery_state = QueuedDeliveryState::Sending;
+        }
+        *driver.active_interrupt_target_override.lock().unwrap() =
+            Some(ActiveInterruptTarget::InFlightRequestId(req_id));
+
+        // 1. Accepted InFlightRequestId interrupt preserves durable + mirrored fence untouched.
+        let accepted = check(
+            request(&state, "POST", &format!("{SESSIONS}/{id}/interrupt"), None),
+            200,
+        );
+        assert_eq!(accepted["interrupted"], true);
+        assert!(accepted["turn_id"].is_null());
+        {
+            let store = state.open_store().unwrap();
+            let saved = lifecycle::get_hosted_session_by_id(&*store, &id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.acp_uncertain_permission_fences, vec![latched.clone()]);
+        }
+        assert_eq!(
+            state.acp_uncertain_permission_fences_for_binding(&id, &binding),
+            Some(vec![latched.clone()])
+        );
+
+        // 2. Rejected interrupt also preserves durable + mirrored fence untouched.
+        *driver.interrupt_outcome_override.lock().unwrap() = Some(TurnDeliveryOutcome::Rejected {
+            reason: "cancel rejected while fenced".into(),
+        });
+        let rejected = check(
+            request(&state, "POST", &format!("{SESSIONS}/{id}/interrupt"), None),
+            409,
+        );
+        assert_eq!(rejected["code"], "interrupt_rejected");
+        {
+            let store = state.open_store().unwrap();
+            let saved = lifecycle::get_hosted_session_by_id(&*store, &id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.acp_uncertain_permission_fences, vec![latched.clone()]);
+        }
+        assert_eq!(
+            state.acp_uncertain_permission_fences_for_binding(&id, &binding),
+            Some(vec![latched])
+        );
     }
 }

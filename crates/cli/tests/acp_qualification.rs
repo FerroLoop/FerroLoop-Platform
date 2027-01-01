@@ -31,9 +31,9 @@ use fl_core::agent::{AgentRole, RegisterAgentArgs};
 use fl_core::ferrowire::{DeliveryStatus, MessageKind, MessageUrgency, SendWireArgs, WireAddress};
 use fl_core::store::{AgentRegistry, MessageStore};
 use fl_core::vendor_adapter::{
-    Adapter, InteractiveLaunchRequest, InteractiveOperationSupport, InteractiveResumeRequest,
-    InteractiveSessionDriver, InteractiveSessionFactory, InteractiveSessionRegistry,
-    VendorAdapterError,
+    ActiveInterruptTarget, Adapter, InteractiveLaunchRequest, InteractiveOperationSupport,
+    InteractiveResumeRequest, InteractiveSessionDriver, InteractiveSessionFactory,
+    InteractiveSessionRegistry, VendorAdapterError,
 };
 use fl_core::{At, SessionProtocolKind};
 use fl_hub::lifecycle::{self, Caller, LifecycleEnv, SpinUpRequest};
@@ -86,6 +86,8 @@ const RUNTIMES_PROBE: &str = "/api/v1/runtimes/probe";
 static GLOBAL_ADAPTERS_INIT: Once = Once::new();
 static BINARY_OVERRIDES: LazyLock<Mutex<HashMap<PathBuf, PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static LAUNCHED_DRIVERS: LazyLock<Mutex<HashMap<PathBuf, Arc<dyn InteractiveSessionDriver>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Thin 20-line wrapper around the real `AntigravityInteractiveSessionFactory` that injects a
 /// per-test executable mock `agy acp` script path keyed by canonical `request.cwd`.
@@ -95,9 +97,21 @@ struct BinaryOverrideFactory {
 }
 
 impl BinaryOverrideFactory {
+    fn canonical_key(cwd: &Path) -> PathBuf {
+        cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf())
+    }
+
     fn lookup(cwd: &Path) -> Option<PathBuf> {
-        let key = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+        let key = Self::canonical_key(cwd);
         BINARY_OVERRIDES.lock().unwrap().get(&key).cloned()
+    }
+
+    fn record_driver(cwd: &Path, driver: &Arc<dyn InteractiveSessionDriver>) {
+        let key = Self::canonical_key(cwd);
+        LAUNCHED_DRIVERS
+            .lock()
+            .unwrap()
+            .insert(key, Arc::clone(driver));
     }
 }
 
@@ -117,7 +131,9 @@ impl InteractiveSessionFactory for BinaryOverrideFactory {
         if let Some(bin) = Self::lookup(&request.cwd) {
             patched.binary_override = Some(bin);
         }
-        self.inner.launch(&patched, timeout)
+        let driver = self.inner.launch(&patched, timeout)?;
+        Self::record_driver(&request.cwd, &driver);
+        Ok(driver)
     }
 
     fn resume(
@@ -129,7 +145,9 @@ impl InteractiveSessionFactory for BinaryOverrideFactory {
         if let Some(bin) = Self::lookup(&request.cwd) {
             patched.binary_override = Some(bin);
         }
-        self.inner.resume(&patched, timeout)
+        let driver = self.inner.resume(&patched, timeout)?;
+        Self::record_driver(&request.cwd, &driver);
+        Ok(driver)
     }
 
     fn operation_support(&self) -> InteractiveOperationSupport {
@@ -207,6 +225,7 @@ def default_state():
         "cancel_before_prompt_2": None,
         "permission_responses": [],
         "permission_reply_received": False,
+        "turn_stop_reasons": [],
         "replay_updates": [],
         "turn1_received": False,
         "model": "gemini-4-carbon",
@@ -357,6 +376,7 @@ def main():
 
     pending_perm = None
     held_cancel_prompt = None
+    issued_tool_first_perm_ids = set()
 
     for raw_line in sys.stdin:
         line = raw_line.strip()
@@ -378,6 +398,31 @@ def main():
                     st["permission_reply_received"] = True
 
                 mutate_state(_rec_perm)
+                if pending_perm.get("tool_first"):
+                    prompt_rpc_id = pending_perm["prompt_rpc_id"]
+                    turn_num = pending_perm["turn_num"]
+                    marker_path = pending_perm.get("marker_path")
+                    pending_perm = None
+                    if outcome.get("outcome") == "cancelled":
+                        finish_active_prompt_counter()
+                        mutate_state(
+                            lambda st: st.setdefault("turn_stop_reasons", []).append(
+                                {"turn_num": turn_num, "stopReason": "cancelled"}
+                            )
+                        )
+                        send_result(prompt_rpc_id, {"stopReason": "cancelled"})
+                    else:
+                        if option_id in ("opt-allow-once", "opt-allow-always") and marker_path:
+                            with open(marker_path, "w", encoding="utf-8") as mfh:
+                                mfh.write(f"approved:{resp_id}\n")
+                        finish_active_prompt_counter()
+                        mutate_state(
+                            lambda st: st.setdefault("turn_stop_reasons", []).append(
+                                {"turn_num": turn_num, "stopReason": "end_turn"}
+                            )
+                        )
+                        send_result(prompt_rpc_id, {"stopReason": "end_turn"})
+                    continue
                 if read_control().get("exit_on_permission_reply"):
                     with stdout_lock:
                         sys.stdout.flush()
@@ -475,6 +520,16 @@ def main():
                     )
                     finish_active_prompt_counter()
                     send_result(prompt_rpc_id, {"stopReason": "end_turn"})
+            elif resp_id in issued_tool_first_perm_ids:
+                outcome = msg.get("result", {}).get("outcome", {})
+                option_id = outcome.get("optionId")
+
+                def _rec_dup_perm(st):
+                    st["permission_responses"].append(
+                        {"id": resp_id, "optionId": option_id, "outcome": outcome}
+                    )
+
+                mutate_state(_rec_dup_perm)
             continue
 
         method = msg.get("method")
@@ -601,15 +656,26 @@ def main():
                     st["cancel_before_prompt_2"] = st["prompt_count"] == 1
 
             mutate_state(_on_cancel)
-            if pending_perm is not None and read_control().get("cancel_permission"):
+            if pending_perm is not None and pending_perm.get("tool_first"):
+                # Wait for the paired permission cancellation JSON-RPC response written in the
+                # same client write batch before completing the cancelled prompt RPC.
+                pending_perm["cancel_received"] = True
+            elif pending_perm is not None and read_control().get("cancel_permission"):
                 held_rpc = pending_perm["prompt_rpc_id"]
                 pending_perm = None
                 finish_active_prompt_counter()
                 send_result(held_rpc, {"stopReason": "cancelled"})
             if held_cancel_prompt is not None:
                 held_rpc = held_cancel_prompt["rpc_id"]
+                held_turn_num = held_cancel_prompt.get("turn_num")
                 held_cancel_prompt = None
                 finish_active_prompt_counter()
+                if held_turn_num is not None:
+                    mutate_state(
+                        lambda st: st.setdefault("turn_stop_reasons", []).append(
+                            {"turn_num": held_turn_num, "stopReason": "cancelled"}
+                        )
+                    )
                 send_result(held_rpc, {"stopReason": "cancelled"})
             continue
 
@@ -636,6 +702,67 @@ def main():
 
             turn_num = mutate_state(_on_prompt)
             mode = ctrl.get("prompt_mode", "normal")
+
+            if mode == "hold_before_first_chunk" and turn_num == 1:
+                # Hold BEFORE emitting any user/agent/thought chunk or messageId.
+                held_cancel_prompt = {
+                    "rpc_id": rpc_id,
+                    "session_id": sid,
+                    "turn_num": turn_num,
+                }
+                continue
+
+            if mode == "tool_first_permission":
+                # Emit session/request_permission directly with ZERO text/thought/user chunks
+                # and NO messageId. Write marker_path ONLY if explicitly approved.
+                perm_id = f"perm-tf-{turn_num}"
+                tc_id = f"tc-tf-{turn_num}"
+                marker_path = ctrl.get("tool_marker_path")
+                issued_tool_first_perm_ids.add(perm_id)
+                pending_perm = {
+                    "perm_id": perm_id,
+                    "prompt_rpc_id": rpc_id,
+                    "tool_call_id": tc_id,
+                    "session_id": sid,
+                    "turn_num": turn_num,
+                    "tool_first": True,
+                    "marker_path": marker_path,
+                    "cancel_received": False,
+                }
+                send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": perm_id,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": sid,
+                            "toolCall": {
+                                "toolCallId": tc_id,
+                                "title": "Run tool-first qualification action",
+                                "kind": "execute",
+                                "status": "pending",
+                            },
+                            "options": [
+                                {
+                                    "optionId": "opt-allow-once",
+                                    "name": "Allow once",
+                                    "kind": "allow_once",
+                                },
+                                {
+                                    "optionId": "opt-allow-always",
+                                    "name": "Allow always",
+                                    "kind": "allow_always",
+                                },
+                                {
+                                    "optionId": "opt-reject-once",
+                                    "name": "Reject once",
+                                    "kind": "reject_once",
+                                },
+                            ],
+                        },
+                    }
+                )
+                continue
 
             if mode == "permission":
                 perm_id = f"perm-{turn_num}"
@@ -916,6 +1043,11 @@ def main():
                 },
             )
             finish_active_prompt_counter()
+            mutate_state(
+                lambda st: st.setdefault("turn_stop_reasons", []).append(
+                    {"turn_num": turn_num, "stopReason": "end_turn"}
+                )
+            )
             send_result(rpc_id, {"stopReason": "end_turn"})
             continue
 
@@ -1009,6 +1141,15 @@ impl QualificationFixture {
 
     fn state(&self) -> &HubState {
         self.state.as_ref().expect("HubState is active")
+    }
+
+    fn driver(&self) -> Arc<dyn InteractiveSessionDriver> {
+        LAUNCHED_DRIVERS
+            .lock()
+            .unwrap()
+            .get(&self.cwd)
+            .cloned()
+            .expect("launched ACP driver recorded for fixture")
     }
 
     fn routes_path(&self) -> PathBuf {
@@ -1175,6 +1316,7 @@ impl Drop for QualificationFixture {
         self.ingress.take();
         self.state.take();
         BINARY_OVERRIDES.lock().unwrap().remove(&self.cwd);
+        LAUNCHED_DRIVERS.lock().unwrap().remove(&self.cwd);
     }
 }
 
@@ -4382,4 +4524,525 @@ fn acp_qualification_s5_permission_fence_survives_hub_reboot_and_recovers_explic
             1
         );
     }
+}
+
+// ===========================================================================
+// Scenario 12: Pre-TTFT Interrupt Cancels Before First Chunk & Drains Successor Once
+// ===========================================================================
+
+#[test]
+fn acp_pre_ttft_interrupt_cancels_before_first_chunk_and_drains_successor_once() {
+    let session_uuid = "cccccccc-cccc-4ccc-8ccc-ccccccccccc1";
+    let fx = QualificationFixture::new(json!({
+        "session_id": session_uuid,
+        "prompt_mode": "hold_before_first_chunk",
+    }));
+
+    fx.set_acp_opt_in(true);
+    let hosted_id = fx.spin_up_acp_ok("qual-pre-ttft");
+    let prompt_path = format!("{SESSIONS}/{hosted_id}/prompt");
+    let queue_path = format!("{SESSIONS}/{hosted_id}/queue");
+    let interrupt_path = format!("{SESSIONS}/{hosted_id}/interrupt");
+
+    let mut ws_rx = fx.state().subscribe();
+    let mut ws_events = Vec::new();
+
+    // 1. Enqueue Prompt 1 (held before ANY chunk or messageId) and Prompt 2 behind it.
+    let p1 = check(
+        fx.owner_request(
+            "POST",
+            &prompt_path,
+            Some(json!({"prompt": "Prompt 1 held before first chunk"})),
+        ),
+        200,
+    );
+    let p1_id = p1["prompt_id"].as_str().unwrap().to_owned();
+    check(
+        fx.owner_request(
+            "POST",
+            &prompt_path,
+            Some(json!({"prompt": "Prompt 2 queued behind pre-TTFT cancel"})),
+        ),
+        200,
+    );
+
+    // 2. Wait until Prompt 1 is Sending on wire, active_turn_id() is None, and
+    //    active_interrupt_target() is Some(InFlightRequestId(req_1)).
+    let driver = fx.driver();
+    let mut req_1 = String::new();
+    wait_until(
+        Duration::from_secs(5),
+        "Prompt 1 is Sending on wire with InFlightRequestId target and no native turn_id",
+        || {
+            drain_ready_session_queues(fx.state());
+            let q = check(fx.owner_request("GET", &queue_path, None), 200);
+            let items = q["queue"].as_array().unwrap();
+            if items.len() != 2
+                || items[0]["delivery_state"] != "sending"
+                || items[1]["delivery_state"] != "pending"
+            {
+                return false;
+            }
+            let Some(head_req_id) = items[0]["acp_request_id"].as_str() else {
+                return false;
+            };
+            if fx.mock_state()["prompt_count"] != 1 {
+                return false;
+            }
+            if driver.active_turn_id().is_some() {
+                return false;
+            }
+            if driver.active_interrupt_target()
+                != Some(ActiveInterruptTarget::InFlightRequestId(
+                    head_req_id.to_owned(),
+                ))
+            {
+                return false;
+            }
+            req_1 = head_req_id.to_owned();
+            true
+        },
+    );
+    assert!(!req_1.is_empty());
+    assert_ne!(req_1, p1_id);
+    assert_eq!(driver.active_turn_id(), None);
+    assert_eq!(
+        driver.active_interrupt_target(),
+        Some(ActiveInterruptTarget::InFlightRequestId(req_1.clone()))
+    );
+
+    // 3. Interrupt Prompt 1 before TTFT -> 200 with turn_id: null in HTTP and WS.
+    let interrupted = check(fx.owner_request("POST", &interrupt_path, None), 200);
+    assert_eq!(interrupted["session_id"], hosted_id);
+    assert_eq!(interrupted["interrupted"], true);
+    assert_eq!(interrupted["method"], "acp");
+    assert!(
+        interrupted["turn_id"].is_null(),
+        "pre-TTFT interrupt must not invent a turn_id: {interrupted:?}"
+    );
+
+    drain_ws_events(&mut ws_rx, &mut ws_events);
+    let interrupted_ws: Vec<_> = ws_events
+        .iter()
+        .filter(|f| {
+            f.channel == "sessions"
+                && f.event == "session.interrupted"
+                && f.data["session_id"] == hosted_id
+        })
+        .collect();
+    assert_eq!(
+        interrupted_ws.len(),
+        1,
+        "expected exactly one sessions:session.interrupted WS event: {interrupted_ws:?}"
+    );
+    assert_eq!(interrupted_ws[0].data["interrupted"], true);
+    assert_eq!(interrupted_ws[0].data["method"], "acp");
+    assert!(
+        interrupted_ws[0].data["turn_id"].is_null(),
+        "WS session.interrupted must carry turn_id: null (never invent turn_id): {:?}",
+        interrupted_ws[0].data
+    );
+
+    let mock_mid = fx.mock_state();
+    assert_eq!(mock_mid["cancel_count"], 1);
+    assert_eq!(mock_mid["cancel_before_prompt_2"], true);
+
+    // 4. Wait for queued Prompt 2 to drain and execute EXACTLY ONCE.
+    wait_until(
+        Duration::from_secs(5),
+        "queued Prompt 2 drains and settles cleanly after pre-TTFT cancel",
+        || {
+            drain_ready_session_queues(fx.state());
+            let q = check(fx.owner_request("GET", &queue_path, None), 200);
+            fx.mock_state()["prompt_count"] == 2
+                && q["queue"].as_array().unwrap().is_empty()
+                && q["is_busy"] == false
+        },
+    );
+
+    // Extra drain pass to confirm Prompt 2 is never re-dispatched.
+    drain_ready_session_queues(fx.state());
+    std::thread::sleep(Duration::from_millis(50));
+
+    let final_mock = fx.mock_state();
+    assert_eq!(final_mock["cancel_count"], 1);
+    assert_eq!(final_mock["cancel_before_prompt_2"], true);
+    assert_eq!(final_mock["prompt_count"], 2);
+    assert_eq!(final_mock["max_concurrent_prompts"], 1);
+    let prompts = final_mock["prompts"].as_array().unwrap();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[0]["text"], "Prompt 1 held before first chunk");
+    assert_eq!(prompts[0]["clientRequestId"], req_1);
+    assert_eq!(prompts[1]["text"], "Prompt 2 queued behind pre-TTFT cancel");
+    let stop_reasons = final_mock["turn_stop_reasons"].as_array().unwrap();
+    assert_eq!(
+        stop_reasons,
+        &vec![
+            json!({"turn_num": 1, "stopReason": "cancelled"}),
+            json!({"turn_num": 2, "stopReason": "end_turn"}),
+        ]
+    );
+}
+
+// ===========================================================================
+// Scenario 13: Tool-First Pending Permission Interrupt & Busy Teardown Recovery
+// ===========================================================================
+
+#[test]
+fn acp_tool_first_pending_permission_interrupt_and_busy_teardown_recovery() {
+    let session_uuid = "dddddddd-dddd-4ddd-8ddd-ddddddddddd1";
+    let mut fx_control_seed = json!({
+        "session_id": session_uuid,
+        "prompt_mode": "tool_first_permission",
+    });
+    let fx = QualificationFixture::new(fx_control_seed.clone());
+    let marker_1 = fx.cwd.join("tool_first_marker_1.txt");
+    let marker_2 = fx.cwd.join("tool_first_marker_2.txt");
+    fx_control_seed["tool_marker_path"] = json!(marker_1.to_string_lossy().into_owned());
+    fx.update_control(fx_control_seed);
+
+    fx.set_acp_opt_in(true);
+    let hosted_id = fx.spin_up_acp_ok("qual-tool-first");
+    let prompt_path = format!("{SESSIONS}/{hosted_id}/prompt");
+    let queue_path = format!("{SESSIONS}/{hosted_id}/queue");
+    let perms_path = format!("{SESSIONS}/{hosted_id}/permissions");
+    let interrupt_path = format!("{SESSIONS}/{hosted_id}/interrupt");
+    let decommission_path = format!("{SESSIONS}/{hosted_id}/decommission");
+
+    let driver = fx.driver();
+    let mut ws_rx = fx.state().subscribe();
+    let mut ws_events = Vec::new();
+
+    // -----------------------------------------------------------------------
+    // Part A: Tool-first pending permission interrupt + queued Prompt 2
+    // -----------------------------------------------------------------------
+    check(
+        fx.owner_request(
+            "POST",
+            &prompt_path,
+            Some(json!({"prompt": "Prompt 1 tool-first permission before TTFT"})),
+        ),
+        200,
+    );
+
+    wait_until(
+        Duration::from_secs(5),
+        "Part A WS acp.permission_requested and GET /permissions non-empty for perm-tf-1",
+        || {
+            drain_ready_session_queues(fx.state());
+            drain_ws_events(&mut ws_rx, &mut ws_events);
+            let ws_seen = ws_events.iter().any(|f| {
+                f.channel == ACP_WS_CHANNEL
+                    && f.event == ACP_EVENT_PERMISSION_REQUESTED
+                    && f.data["session_id"] == hosted_id
+                    && f.data["permission"]["request"]["request_id"] == "perm-tf-1"
+            });
+            if !ws_seen {
+                return false;
+            }
+            let p = check(fx.owner_request("GET", &perms_path, None), 200);
+            p["permissions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["request"]["request_id"] == "perm-tf-1")
+        },
+    );
+    assert_eq!(
+        driver.active_turn_id(),
+        None,
+        "tool-first permission prompt must have no server-assigned native turn_id"
+    );
+    assert!(
+        matches!(
+            driver.active_interrupt_target(),
+            Some(ActiveInterruptTarget::InFlightRequestId(_))
+        ),
+        "tool-first permission prompt must expose InFlightRequestId target: {:?}",
+        driver.active_interrupt_target()
+    );
+
+    // Enqueue Prompt 2 behind Prompt 1 and switch mock to normal mode for Prompt 2.
+    check(
+        fx.owner_request(
+            "POST",
+            &prompt_path,
+            Some(json!({"prompt": "Prompt 2 after tool-first interrupt"})),
+        ),
+        200,
+    );
+    fx.update_control(json!({
+        "session_id": session_uuid,
+        "prompt_mode": "normal",
+    }));
+
+    // Interrupt Prompt 1 -> 200 with turn_id: null in HTTP and WS.
+    let int_a = check(fx.owner_request("POST", &interrupt_path, None), 200);
+    assert_eq!(int_a["session_id"], hosted_id);
+    assert_eq!(int_a["interrupted"], true);
+    assert_eq!(int_a["method"], "acp");
+    assert!(
+        int_a["turn_id"].is_null(),
+        "Part A tool-first interrupt must return turn_id: null: {int_a:?}"
+    );
+
+    wait_until(
+        Duration::from_secs(5),
+        "Part A acp.permission_resolved(cancelled_or_expired) for perm-tf-1",
+        || {
+            drain_ready_session_queues(fx.state());
+            drain_ws_events(&mut ws_rx, &mut ws_events);
+            ws_events.iter().any(|f| {
+                f.channel == ACP_WS_CHANNEL
+                    && f.event == ACP_EVENT_PERMISSION_RESOLVED
+                    && f.data["session_id"] == hosted_id
+                    && f.data["permission_id"] == "perm-tf-1"
+                    && f.data["outcome"] == "cancelled_or_expired"
+            })
+        },
+    );
+
+    // GET /permissions empty (and second poll emits zero duplicates).
+    assert_eq!(
+        check(fx.owner_request("GET", &perms_path, None), 200)["permissions"],
+        json!([])
+    );
+    assert_eq!(
+        check(fx.owner_request("GET", &perms_path, None), 200)["permissions"],
+        json!([])
+    );
+
+    // Wait for queued Prompt 2 to execute EXACTLY ONCE and settle idle.
+    wait_until(
+        Duration::from_secs(5),
+        "Part A queued Prompt 2 executes once and settles idle",
+        || {
+            drain_ready_session_queues(fx.state());
+            let q = check(fx.owner_request("GET", &queue_path, None), 200);
+            fx.mock_state()["prompt_count"] == 2
+                && q["queue"].as_array().unwrap().is_empty()
+                && q["is_busy"] == false
+        },
+    );
+    drain_ws_events(&mut ws_rx, &mut ws_events);
+
+    let int_a_ws: Vec<_> = ws_events
+        .iter()
+        .filter(|f| {
+            f.channel == "sessions"
+                && f.event == "session.interrupted"
+                && f.data["session_id"] == hosted_id
+        })
+        .collect();
+    assert_eq!(int_a_ws.len(), 1, "{int_a_ws:?}");
+    assert!(int_a_ws[0].data["turn_id"].is_null());
+
+    let resolved_tf_1: Vec<_> = ws_events
+        .iter()
+        .filter(|f| {
+            f.channel == ACP_WS_CHANNEL
+                && f.event == ACP_EVENT_PERMISSION_RESOLVED
+                && f.data["session_id"] == hosted_id
+                && f.data["permission_id"] == "perm-tf-1"
+        })
+        .collect();
+    assert_eq!(
+        resolved_tf_1.len(),
+        1,
+        "perm-tf-1 must emit acp.permission_resolved(cancelled_or_expired) exactly once: {resolved_tf_1:?}"
+    );
+    assert_eq!(resolved_tf_1[0].data["outcome"], "cancelled_or_expired");
+    assert!(
+        !marker_1.exists(),
+        "tool-first permission cancelled by interrupt must leave ZERO tool side-effect"
+    );
+
+    let mock_after_a = fx.mock_state();
+    assert_eq!(mock_after_a["cancel_count"], 1);
+    assert_eq!(mock_after_a["cancel_before_prompt_2"], true);
+    assert_eq!(mock_after_a["prompt_count"], 2);
+    assert_eq!(mock_after_a["max_concurrent_prompts"], 1);
+    let perm_resps_a = mock_after_a["permission_responses"].as_array().unwrap();
+    assert_eq!(
+        perm_resps_a.len(),
+        1,
+        "mock must receive exactly 1 permission cancellation response (zero duplicates): {perm_resps_a:?}"
+    );
+    assert_eq!(perm_resps_a[0]["id"], "perm-tf-1");
+    assert_eq!(perm_resps_a[0]["outcome"], json!({"outcome": "cancelled"}));
+    assert!(perm_resps_a[0]["optionId"].is_null());
+    assert_eq!(
+        mock_after_a["prompts"][1]["text"],
+        "Prompt 2 after tool-first interrupt"
+    );
+
+    // -----------------------------------------------------------------------
+    // Part B: Tool-first busy teardown recovery (409 -> 200 -> 200)
+    // -----------------------------------------------------------------------
+    fx.update_control(json!({
+        "session_id": session_uuid,
+        "prompt_mode": "tool_first_permission",
+        "tool_marker_path": marker_2.to_string_lossy().into_owned(),
+    }));
+    check(
+        fx.owner_request(
+            "POST",
+            &prompt_path,
+            Some(json!({"prompt": "Prompt 3 tool-first permission before teardown"})),
+        ),
+        200,
+    );
+
+    wait_until(
+        Duration::from_secs(5),
+        "Part B pending permission perm-tf-3 arrives",
+        || {
+            drain_ready_session_queues(fx.state());
+            drain_ws_events(&mut ws_rx, &mut ws_events);
+            let p = check(fx.owner_request("GET", &perms_path, None), 200);
+            p["permissions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["request"]["request_id"] == "perm-tf-3")
+        },
+    );
+    assert_eq!(
+        driver.active_turn_id(),
+        None,
+        "Part B tool-first permission prompt must also have no native turn_id"
+    );
+
+    // Busy teardown MUST fail closed with 409 acp_queue_busy.
+    let busy_teardown = check(
+        fx.owner_request("POST", &decommission_path, Some(json!({"mode": "teardown"}))),
+        409,
+    );
+    assert_eq!(busy_teardown["code"], "acp_queue_busy");
+
+    // Interrupt Prompt 3 -> 200 with turn_id: null.
+    let int_b = check(fx.owner_request("POST", &interrupt_path, None), 200);
+    assert_eq!(int_b["session_id"], hosted_id);
+    assert_eq!(int_b["interrupted"], true);
+    assert_eq!(int_b["method"], "acp");
+    assert!(
+        int_b["turn_id"].is_null(),
+        "Part B tool-first interrupt must return turn_id: null: {int_b:?}"
+    );
+
+    wait_until(
+        Duration::from_secs(5),
+        "Part B acp.permission_resolved(cancelled_or_expired) for perm-tf-3",
+        || {
+            drain_ready_session_queues(fx.state());
+            drain_ws_events(&mut ws_rx, &mut ws_events);
+            ws_events.iter().any(|f| {
+                f.channel == ACP_WS_CHANNEL
+                    && f.event == ACP_EVENT_PERMISSION_RESOLVED
+                    && f.data["session_id"] == hosted_id
+                    && f.data["permission_id"] == "perm-tf-3"
+                    && f.data["outcome"] == "cancelled_or_expired"
+            })
+        },
+    );
+
+    // Queue settles completely idle and permissions are empty.
+    wait_until(
+        Duration::from_secs(5),
+        "Part B queue settles idle with empty permissions",
+        || {
+            drain_ready_session_queues(fx.state());
+            let q = check(fx.owner_request("GET", &queue_path, None), 200);
+            let p = check(fx.owner_request("GET", &perms_path, None), 200);
+            q["queue"].as_array().unwrap().is_empty()
+                && q["is_busy"] == false
+                && p["permissions"].as_array().unwrap().is_empty()
+        },
+    );
+    assert_eq!(
+        check(fx.owner_request("GET", &perms_path, None), 200)["permissions"],
+        json!([])
+    );
+    drain_ws_events(&mut ws_rx, &mut ws_events);
+
+    let int_all_ws: Vec<_> = ws_events
+        .iter()
+        .filter(|f| {
+            f.channel == "sessions"
+                && f.event == "session.interrupted"
+                && f.data["session_id"] == hosted_id
+        })
+        .collect();
+    assert_eq!(int_all_ws.len(), 2, "{int_all_ws:?}");
+    assert!(int_all_ws.iter().all(|f| f.data["turn_id"].is_null()));
+
+    let resolved_tf_3: Vec<_> = ws_events
+        .iter()
+        .filter(|f| {
+            f.channel == ACP_WS_CHANNEL
+                && f.event == ACP_EVENT_PERMISSION_RESOLVED
+                && f.data["session_id"] == hosted_id
+                && f.data["permission_id"] == "perm-tf-3"
+        })
+        .collect();
+    assert_eq!(
+        resolved_tf_3.len(),
+        1,
+        "perm-tf-3 must emit acp.permission_resolved(cancelled_or_expired) exactly once: {resolved_tf_3:?}"
+    );
+    assert_eq!(resolved_tf_3[0].data["outcome"], "cancelled_or_expired");
+    assert!(
+        !marker_2.exists(),
+        "Part B cancelled tool-first permission must leave ZERO tool side-effect"
+    );
+
+    let mock_before_teardown = fx.mock_state();
+    assert_eq!(mock_before_teardown["cancel_count"], 2);
+    assert_eq!(mock_before_teardown["prompt_count"], 3);
+    let perm_resps_b = mock_before_teardown["permission_responses"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        perm_resps_b.len(),
+        2,
+        "expected exactly 1 cancellation response per tool-first permission: {perm_resps_b:?}"
+    );
+    assert_eq!(perm_resps_b[1]["id"], "perm-tf-3");
+    assert_eq!(perm_resps_b[1]["outcome"], json!({"outcome": "cancelled"}));
+    assert!(perm_resps_b[1]["optionId"].is_null());
+
+    // Retry teardown -> 200 decommissioned, unregistered: true, runtime_stopped: true.
+    let mut teardown = None;
+    wait_until(
+        Duration::from_secs(5),
+        "Part B retry POST /decommission teardown succeeds cleanly",
+        || {
+            let resp = fx.owner_request(
+                "POST",
+                &decommission_path,
+                Some(json!({"mode": "teardown"})),
+            );
+            let body = resp.json_value().unwrap();
+            if resp.status == 409 && body["code"] == "acp_queue_busy" {
+                return false;
+            }
+            assert_eq!(resp.status, 200, "{body:?}");
+            teardown = Some(body);
+            true
+        },
+    );
+    let teardown = teardown.expect("teardown succeeded");
+    assert_eq!(teardown["status"], "decommissioned");
+    assert_eq!(teardown["unregistered"], true);
+    assert_eq!(teardown["runtime_stopped"], true);
+
+    let sessions = check(fx.owner_request("GET", SESSIONS, None), 200);
+    assert!(
+        sessions["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["id"] != hosted_id),
+        "decommissioned ACP session must disappear from /api/v1/sessions: {sessions}"
+    );
 }
